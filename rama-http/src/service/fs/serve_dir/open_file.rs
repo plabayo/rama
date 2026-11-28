@@ -16,6 +16,7 @@ use rama_core::bytes::Bytes;
 use rama_core::telemetry::tracing;
 use rama_http_types::mime::Mime;
 use rama_net::uri::Uri;
+use rama_utils::byte_set::is_http_token;
 use rama_utils::include_dir::{Dir, Metadata as EmbeddedMetadata};
 use rama_utils::octets::kib_u64;
 #[cfg(windows)]
@@ -175,7 +176,9 @@ impl FileRequest {
     ) -> Self {
         Self {
             preconditions: Preconditions::from_headers(&parts.headers),
-            range_header: parts.headers.get(header::RANGE).cloned(),
+            range_header: (parts.method == Method::GET)
+                .then(|| parts.headers.get(header::RANGE).cloned())
+                .flatten(),
             is_head: parts.method == Method::HEAD,
             ignore_multi_range_requests,
             buf_chunk_size,
@@ -910,6 +913,14 @@ fn try_parse_range(
     ignore_multi_range_requests: bool,
 ) -> Option<Result<RangeInclusive<u64>, RangeError>> {
     let header_value = maybe_range_ref?;
+    // RFC 9110 §14.2 requires ignoring an unrecognized range unit.
+    if let Some((unit, _)) = header_value.split_once('=')
+        && !unit.eq_ignore_ascii_case("bytes")
+        && is_http_token(unit.as_bytes())
+    {
+        return None;
+    }
+
     // ServeDir and ServeFile do not support multipart responses. Optionally
     // ignore the Range header before semantic and overlap validation.
     let multiple = || {

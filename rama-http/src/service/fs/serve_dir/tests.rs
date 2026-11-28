@@ -1,6 +1,5 @@
 use crate::body::util::BodyExt;
 use crate::header::ALLOW;
-use crate::layer::compression::{Compression, predicate::Always};
 #[cfg(unix)]
 use crate::service::fs::ServeDirSymlinkPolicy;
 use crate::service::fs::serve_dir::DirSource;
@@ -978,6 +977,123 @@ async fn test_access_space_percent_encoded_uri_path(svc: ServeDir) {
 
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["content-type"], "text/plain");
+}
+
+#[tokio::test]
+async fn range_applicability() {
+    test_range_applicability(ServeDir::new("../rama-http")).await;
+    test_range_applicability(ServeDir::new_embedded(include_dir!("$CARGO_MANIFEST_DIR"))).await;
+    test_range_applicability(ServeFile::new("../rama-http/README.md")).await;
+}
+
+async fn test_range_applicability(
+    svc: impl Service<Request, Output = Response, Error = Infallible>,
+) {
+    let request = || Request::builder().uri("/README.md");
+    let full = svc
+        .serve(request().body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(full.status(), StatusCode::OK);
+    let (full_parts, full_body) = full.into_parts();
+    let full_body = full_body.collect().await.unwrap().to_bytes();
+    let etag = &full_parts.headers[header::ETAG];
+
+    for range in ["ByTeS=0-1", "bytes=9999999-", "bytes=bad", "bytes=0-1,3-4"] {
+        let req = request()
+            .method(Method::HEAD)
+            .header(header::RANGE, range)
+            .header(header::IF_RANGE, etag.clone())
+            .body(Body::empty())
+            .unwrap();
+        let res = svc.serve(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{range}");
+        assert_eq!(*res.headers(), full_parts.headers, "{range}");
+        assert!(
+            res.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+    }
+
+    for range in ["items=0-1", "BYTES-OTHER=custom,start/end"] {
+        let req = request()
+            .header(header::RANGE, range)
+            .body(Body::empty())
+            .unwrap();
+        let res = svc.serve(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{range}");
+        assert_eq!(*res.headers(), full_parts.headers, "{range}");
+        assert_eq!(
+            res.into_body().collect().await.unwrap().to_bytes(),
+            full_body
+        );
+    }
+
+    let req = request()
+        .header(header::RANGE, "ByTeS=1-2")
+        .header(header::IF_RANGE, etag.clone())
+        .body(Body::empty())
+        .unwrap();
+    let res = svc.serve(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers()[header::CONTENT_RANGE],
+        format!("bytes 1-2/{}", full_body.len())
+    );
+    assert_eq!(res.headers()[header::CONTENT_LENGTH], "2");
+    assert_eq!(res.headers()[header::ETAG], *etag);
+    assert_eq!(
+        res.into_body().collect().await.unwrap().to_bytes(),
+        full_body.slice(1..3)
+    );
+
+    let req = request()
+        .header(header::RANGE, "invalid unit=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let res = svc.serve(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        res.headers()[header::CONTENT_RANGE],
+        format!("bytes */{}", full_body.len())
+    );
+
+    for method in [Method::HEAD, Method::GET] {
+        for (name, value, expected) in [
+            (
+                header::IF_NONE_MATCH,
+                etag.clone(),
+                StatusCode::NOT_MODIFIED,
+            ),
+            (
+                header::IF_MATCH,
+                HeaderValue::from_static("\"different\""),
+                StatusCode::PRECONDITION_FAILED,
+            ),
+        ] {
+            let req = request()
+                .method(method.clone())
+                .header(header::RANGE, "bytes=0-1")
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            let res = svc.serve(req).await.unwrap();
+            assert_eq!(res.status(), expected, "{method}");
+            assert!(!res.headers().contains_key(header::CONTENT_RANGE));
+            assert!(
+                res.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty()
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2969,6 +3085,7 @@ async fn fallback_sees_the_original_request() {
     }
 }
 
+#[cfg(feature = "compression")]
 const ACCEPT_ENCODING_TABLE: [&str; 6] = [
     "*",
     "*;q=0",
@@ -2979,6 +3096,7 @@ const ACCEPT_ENCODING_TABLE: [&str; 6] = [
 ];
 
 /// Status, `Content-Encoding` and `Vary` of a response, for negotiation comparisons.
+#[cfg(feature = "compression")]
 fn negotiation_outcome<B>(res: &Response<B>) -> (StatusCode, Option<String>, Option<String>) {
     let header = |name| {
         res.headers()
@@ -2992,10 +3110,13 @@ fn negotiation_outcome<B>(res: &Response<B>) -> (StatusCode, Option<String>, Opt
     )
 }
 
+#[cfg(feature = "compression")]
 async fn compression_layer_outcome(
     accept_encoding: &str,
     enforce_not_acceptable: bool,
 ) -> (StatusCode, Option<String>, Option<String>) {
+    use crate::layer::compression::{Compression, predicate::Always};
+
     let svc = Compression::new(service_fn(async |_req: Request| {
         Ok::<_, Infallible>(
             Response::builder()
@@ -3017,6 +3138,7 @@ async fn compression_layer_outcome(
     negotiation_outcome(&svc.serve(req).await.unwrap())
 }
 
+#[cfg(feature = "compression")]
 async fn serve_dir_negotiation_matches_compression_layer(
     svc: ServeDir,
     enforce_not_acceptable: bool,
@@ -3033,6 +3155,7 @@ async fn serve_dir_negotiation_matches_compression_layer(
     }
 }
 
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn precompressed_negotiation_matches_compression_layer() {
     const EMBEDDED_FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/../test-files");

@@ -133,11 +133,7 @@ impl Range {
 
     /// The `byte-range-set`, i.e. everything after the `bytes=` unit prefix.
     fn range_set(&self) -> &str {
-        self.0
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("bytes="))
-            .unwrap_or("")
+        byte_range_set(&self.0).unwrap_or("")
     }
 }
 
@@ -189,6 +185,11 @@ impl fmt::Display for ByteRangeSpec {
     }
 }
 
+fn byte_range_set(value: &HeaderValue) -> Option<&str> {
+    let (unit, range_set) = value.to_str().ok()?.split_once('=')?;
+    unit.eq_ignore_ascii_case("bytes").then_some(range_set)
+}
+
 fn parse_spec(spec: &str) -> Option<ByteRangeSpec> {
     let (first, last) = spec.trim().split_once('-')?;
     match (first, last) {
@@ -214,13 +215,8 @@ impl HeaderDecode for Range {
     fn decode<'i, I: Iterator<Item = &'i HeaderValue>>(values: &mut I) -> Result<Self, Error> {
         values
             .next()
-            .and_then(|val| {
-                if val.to_str().ok()?.starts_with("bytes=") {
-                    Some(Self(val.clone()))
-                } else {
-                    None
-                }
-            })
+            .filter(|val| byte_range_set(val).is_some())
+            .map(|val| Self(val.clone()))
             .ok_or_else(Error::invalid)
     }
 }
@@ -274,6 +270,13 @@ mod tests {
         assert!(test_decode::<Range>(&["seconds=1-2"]).is_none());
         assert!(test_decode::<Range>(&["1-2"]).is_none());
         assert!(test_decode::<Range>(&["bytes"]).is_none());
+    }
+
+    #[test]
+    fn decode_accepts_case_insensitive_bytes_unit() {
+        let range = range("ByTeS=1-2");
+        assert_eq!(range.first_satisfiable_range(3), Some((1, 2)));
+        assert_eq!(test_encode(range)["range"], "ByTeS=1-2");
     }
 
     #[test]
