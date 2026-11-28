@@ -790,18 +790,17 @@ impl Sender {
         if largest_newly_acked.is_none() {
             return;
         }
-        self.controller
-            .on_end_acks(now, self.in_flight, self.app_limited, largest_newly_acked);
-
         if new_largest && largest_sent.is_some() {
             let ack_delay = ack.delay.min(self.peer_max_ack_delay);
-            self.rtt.update(
-                ack_delay,
-                now.saturating_duration_since(self.largest_acked_sent),
-            );
+            let sample = now.saturating_duration_since(self.largest_acked_sent);
+            self.rtt.update(ack_delay, sample);
+            self.controller.on_rtt_sample(now, sample);
             self.first_packet_after_rtt_sample
                 .get_or_insert(self.next_packet);
         }
+
+        self.controller
+            .on_end_acks(now, self.in_flight, self.app_limited, largest_newly_acked);
 
         self.detect_lost_packets(now, true);
         self.pto_count = 0;

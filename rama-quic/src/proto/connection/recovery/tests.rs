@@ -102,6 +102,35 @@ impl super::Connection {
         .unwrap();
     }
 
+    pub(crate) fn assert_bbr_uses_current_ack_rtt(&mut self, now: Instant) {
+        use crate::proto::congestion::{BbrConfig, ControllerFactory};
+        use std::sync::Arc;
+
+        self.skip_no_packet_number();
+        self.path.congestion = Arc::new(BbrConfig::default()).build(now, self.path.current_mtu());
+        self.app_limited = true; // Stay in Startup while measuring the initial pacing rate.
+        let old_rtt = Duration::from_millis(10);
+        self.path.rtt = RttEstimator::new(old_rtt);
+        self.path.rtt.update(Duration::ZERO, old_rtt);
+
+        let first = self.record_sent_for_test(1, now);
+        self.path.congestion.on_sent(now, 1200, first);
+        self.acknowledge_for_test(now + Duration::from_millis(40), first..=first);
+
+        // The second ACK is the first with a measurable delivery rate. Its new RTT
+        // sample must already be available when BBR calculates its initial pacing rate.
+        let sent = now + Duration::from_millis(40);
+        let second = self.record_sent_for_test(1, sent);
+        self.path.congestion.on_sent(sent, 1200, second);
+        self.acknowledge_for_test(sent + Duration::from_millis(30), second..=second);
+
+        assert_eq!(self.path.rtt.min(), old_rtt);
+        assert_eq!(
+            self.path.congestion.metrics().pacing_rate,
+            Some(8 * self.path.congestion.initial_window() * 1_000 / 30)
+        );
+    }
+
     fn is_awaiting_ack_for_test(&self, packet: u64) -> bool {
         self.spaces[SpaceId::Data]
             .sent_packets

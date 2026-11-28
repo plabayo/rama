@@ -54,6 +54,16 @@ fn padded_initial_ack_at_a_full_window_recovers_on_pto() {
 }
 
 #[test]
+fn bbr_uses_the_current_ack_rtt_for_its_pacing_rate() {
+    let mut pair = Pair::default();
+    let (_, server) = pair.connect();
+    pair.drive();
+    let now = pair.time;
+    pair.server_conn_mut(server)
+        .assert_bbr_uses_current_ack_rtt(now);
+}
+
+#[test]
 fn handshake_acks_are_not_suppressed_by_congested_crypto_or_streams() {
     for gso in [false, true] {
         let mut config = server_config();
