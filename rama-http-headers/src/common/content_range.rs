@@ -127,8 +127,7 @@ impl HeaderDecode for ContentRange {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| split_in_two(s, ' '))
             .and_then(|(unit, spec)| {
-                if unit != "bytes" {
-                    // For now, this only supports bytes-content-range. nani?
+                if !unit.eq_ignore_ascii_case("bytes") {
                     return None;
                 }
 
@@ -325,6 +324,17 @@ mod tests {
     }
 
     #[test]
+    fn decode_accepts_case_insensitive_bytes_unit() {
+        for (value, expected) in [
+            ("ByTeS 0-499/500", "bytes 0-499/500"),
+            ("BYTES */500", "bytes */500"),
+        ] {
+            let content_range: ContentRange = test_decode(&[value]).unwrap();
+            assert_eq!(test_encode(content_range)["content-range"], expected);
+        }
+    }
+
+    #[test]
     fn small_inputs_never_panic() {
         for_each_small_input(b"01-/* ", 6, |input| {
             let Ok(value) = HeaderValue::from_bytes(&[b"bytes ".as_slice(), input].concat()) else {
@@ -354,6 +364,9 @@ mod tests {
             "",
             "bytes",
             "seconds 1-2",
+            "SECONDS 1-2/500",
+            "ByTeS */*",
+            "BYTES 499-0/500",
             "bytes 0-499",
             "bytes 499-0/500",
             "bytes 0-500/500",
