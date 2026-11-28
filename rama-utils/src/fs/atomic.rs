@@ -1,7 +1,4 @@
-use super::{create_temp_entry, run_blocking};
-use crate::rng::HasherRng;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
+use super::run_blocking;
 use std::{
     fs,
     io::{self, Write},
@@ -12,12 +9,17 @@ use std::{
 ///
 /// Use a trusted path and a directory that untrusted users cannot modify. A
 /// symbolic link at the destination is replaced as a directory entry. Parent
-/// symlinks are followed normally.
+/// symlinks are followed normally. On Unix targets with directory-relative
+/// filesystem operations, including Linux, macOS, iOS and Android, the helper
+/// opens the parent once and uses that directory for staging, replacement and
+/// cleanup, even if the parent is subsequently moved. Unix targets without
+/// the required operations return [`io::ErrorKind::Unsupported`]. On non-Unix
+/// targets the parent path is resolved by each filesystem operation.
 ///
 /// # Atomic visibility
 ///
 /// This writes and syncs a new, exclusively created sibling file and publishes
-/// it with one [rename](fs::rename). On filesystems that support atomic
+/// it with one rename. On filesystems that support atomic
 /// replacement, readers opening the destination see either the complete old
 /// file or the complete new file. The helper does not fall back to copying or
 /// removing the destination. Network and other filesystems may offer weaker
@@ -72,78 +74,142 @@ pub fn atomic_write_sync(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> 
     atomic_write_with(path.as_ref(), |file| file.write_all(contents))
 }
 
-fn atomic_write_with(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
-    // Inspect the final component before absolute() normalizes paths such as
-    // "file/." into "file".
-    let last = path
-        .as_os_str()
-        .as_encoded_bytes()
-        .rsplit(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
-        .next();
-    let path = std::path::absolute(path)?;
-    let Some((parent, name)) = path
-        .parent()
-        .zip(path.file_name())
-        .filter(|_| !matches!(last, Some(b"" | b"." | b"..")))
-    else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "destination must name a file",
-        ));
-    };
-    #[cfg(windows)]
-    validate_windows_destination(&path, name)?;
-
-    // Resolve the parent as a directory before opening it, so a FIFO at
-    // that path fails with ENOTDIR instead of blocking.
-    #[cfg(unix)]
-    let parent_dir = fs::File::open(parent.join("."))?;
-
-    // On first creation the destination must stay absent until rename. A
-    // different first letter keeps both the staging name and its Windows 8.3
-    // alias (e.g. RAMA-A~1) from exposing the unfinished file at that path.
-    let prefix = if name.as_encoded_bytes()[0].eq_ignore_ascii_case(&b'r') {
-        "stage-"
-    } else {
-        "rama-atomic-"
-    };
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-
-    let (mut file, staging_path) =
-        create_temp_entry(prefix.as_ref(), &mut HasherRng::new(), |name| {
-            let staging_path = parent.join(name);
-            Ok((options.open(&staging_path)?, staging_path))
-        })?;
-
-    let prepared = write(&mut file).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = prepared.and_then(|()| fs::rename(&staging_path, &path)) {
-        if let Err(cleanup) = fs::remove_file(&staging_path)
-            && cleanup.kind() != io::ErrorKind::NotFound
-        {
-            tracing::debug!(
-                ?staging_path,
-                "failed to remove atomic write staging file: {cleanup}"
-            );
+core::cfg_select! {
+    // rustix lacks one or more required directory-relative operations on
+    // these Unix targets.
+    all(unix, any(
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "redox",
+        target_os = "vita"
+    )) => {
+        fn atomic_write_with(
+            _path: &Path,
+            _write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+        ) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
         }
-        return Err(err);
     }
+    _ => {
+        fn atomic_write_with(
+            path: &Path,
+            write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+        ) -> io::Result<()> {
+            use super::create_temp_entry;
+            use crate::rng::HasherRng;
 
-    #[cfg(unix)]
-    parent_dir.sync_all().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("replaced the file but failed to sync its parent directory: {err}"),
-        )
-    })?;
+            // Inspect the final component before absolute() normalizes paths
+            // such as "file/." into "file".
+            let last = path
+                .as_os_str()
+                .as_encoded_bytes()
+                .rsplit(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
+                .next();
+            let path = std::path::absolute(path)?;
+            let Some((parent, name)) = path
+                .parent()
+                .zip(path.file_name())
+                .filter(|_| !matches!(last, Some(b"" | b"." | b"..")))
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination must name a file",
+                ));
+            };
+            #[cfg(windows)]
+            validate_windows_destination(&path, name)?;
 
-    Ok(())
+            // On first creation the destination must stay absent until rename.
+            // A different first letter keeps both the staging name and its
+            // Windows 8.3 alias from exposing the unfinished file at that path.
+            let prefix = if name.as_encoded_bytes()[0].eq_ignore_ascii_case(&b'r') {
+                "stage-"
+            } else {
+                "rama-atomic-"
+            };
+
+            core::cfg_select! {
+                unix => {
+                    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+
+                    let directory = fs::File::from(open(
+                        parent,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?);
+                    let (file, staging_name) = create_temp_entry(
+                        prefix.as_ref(),
+                        &mut HasherRng::new(),
+                        |staging_name| {
+                            let fd = openat(
+                                &directory,
+                                &staging_name,
+                                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                                Mode::RUSR | Mode::WUSR,
+                            )?;
+                            Ok((fs::File::from(fd), staging_name))
+                        },
+                    )?;
+                    prepare_and_publish(
+                        file,
+                        write,
+                        || renameat(&directory, &staging_name, &directory, name).map_err(Into::into),
+                        || unlinkat(&directory, &staging_name, AtFlags::empty()).map_err(Into::into),
+                        Path::new(&staging_name),
+                    )?;
+
+                    directory.sync_all().map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!("replaced the file but failed to sync its parent directory: {err}"),
+                        )
+                    })
+                }
+                _ => {
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).create_new(true);
+                    let (file, staging_path) = create_temp_entry(
+                        prefix.as_ref(),
+                        &mut HasherRng::new(),
+                        |staging_name| {
+                            let staging_path = parent.join(staging_name);
+                            Ok((options.open(&staging_path)?, staging_path))
+                        },
+                    )?;
+
+                    prepare_and_publish(
+                        file,
+                        write,
+                        || fs::rename(&staging_path, &path),
+                        || fs::remove_file(&staging_path),
+                        &staging_path,
+                    )
+                }
+            }
+        }
+
+        fn prepare_and_publish(
+            mut file: fs::File,
+            write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+            publish: impl FnOnce() -> io::Result<()>,
+            remove: impl FnOnce() -> io::Result<()>,
+            staging_path: &Path,
+        ) -> io::Result<()> {
+            let prepared = write(&mut file).and_then(|()| file.sync_all());
+            drop(file);
+            let result = prepared.and_then(|()| publish());
+            if result.is_err()
+                && let Err(cleanup) = remove()
+                && cleanup.kind() != io::ErrorKind::NotFound
+            {
+                tracing::debug!(
+                    ?staging_path,
+                    "failed to remove atomic write staging file: {cleanup}"
+                );
+            }
+            result
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -162,7 +228,19 @@ fn validate_windows_destination(path: &Path, name: &std::ffi::OsStr) -> io::Resu
     Ok(())
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(
+    test,
+    not(loom),
+    not(all(
+        unix,
+        any(
+            target_os = "espidf",
+            target_os = "horizon",
+            target_os = "redox",
+            target_os = "vita"
+        )
+    ))
+))]
 mod tests {
     use super::*;
     use crate::fs::{atomic_write, atomic_write_sync, tempdir};
@@ -269,6 +347,59 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert_eq!(fs::read(&path).unwrap(), b"initial");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    mod pinned_parent {
+        use super::*;
+
+        #[test]
+        fn replacement_follows_the_open_parent_directory() {
+            let root = tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let moved = root.path().join("moved");
+            fs::create_dir(&parent).unwrap();
+            let path = parent.join("config");
+            fs::write(&path, b"initial").unwrap();
+
+            atomic_write_with(&path, |file| {
+                fs::rename(&parent, &moved)?;
+                fs::create_dir(&parent)?;
+                fs::write(&path, b"sentinel")?;
+                file.write_all(b"updated")
+            })
+            .unwrap();
+
+            assert_eq!(fs::read(&path).unwrap(), b"sentinel");
+            assert_eq!(fs::read(moved.join("config")).unwrap(), b"updated");
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn staging_cleanup_follows_the_open_parent_directory() {
+            let root = tempdir().unwrap();
+            let parent = root.path().join("parent");
+            let moved = root.path().join("moved");
+            fs::create_dir(&parent).unwrap();
+            let path = parent.join("config");
+            fs::write(&path, b"initial").unwrap();
+
+            let err = atomic_write_with(&path, |file| {
+                fs::rename(&parent, &moved)?;
+                fs::create_dir(&parent)?;
+                fs::write(&path, b"sentinel")?;
+                file.write_all(b"partial")?;
+                Err(io::ErrorKind::WriteZero.into())
+            })
+            .unwrap_err();
+
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert_eq!(fs::read(&path).unwrap(), b"sentinel");
+            assert_eq!(fs::read(moved.join("config")).unwrap(), b"initial");
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        }
     }
 
     #[test]

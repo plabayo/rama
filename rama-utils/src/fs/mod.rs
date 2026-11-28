@@ -2,11 +2,9 @@
 //!
 //! Async helpers are the default. Use the `_sync` variants from blocking code.
 //!
-//! These helpers are implemented with `std`/`tokio` path APIs. Helpers offering
-//! path confinement reject lexical traversal and static symlink escapes, but
-//! they cannot make path-based checks race-free if an attacker can concurrently
-//! mutate the checked directory. Use them with roots that are not writable by
-//! untrusted actors.
+//! The path-confinement helpers reject lexical traversal and static symlink
+//! escapes. Use them with roots that untrusted actors cannot modify, because
+//! path-based checks can race with concurrent directory changes.
 
 mod atomic;
 mod sanitize;

@@ -5755,6 +5755,7 @@ dependencies = [
  "quickcheck",
  "rama-macros",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "serde_test",

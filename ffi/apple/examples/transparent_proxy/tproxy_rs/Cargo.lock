@@ -3055,6 +3055,7 @@ dependencies = [
  "pin-project-lite",
  "rama-macros",
  "regex",
+ "rustix",
  "serde",
  "smallvec",
  "smol_str",
