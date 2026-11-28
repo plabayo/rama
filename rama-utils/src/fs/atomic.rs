@@ -102,8 +102,9 @@ fn atomic_write_with(
     #[cfg(unix)]
     let parent_dir = fs::File::open(parent.join("."))?;
 
-    // Use distinct initial letters even on case-insensitive filesystems and
-    // when Windows creates an 8.3 alias for the staging name.
+    // On first creation the destination must stay absent until rename. A
+    // different first letter keeps both the staging name and its Windows 8.3
+    // alias (e.g. RAMA-A~1) from exposing the unfinished file at that path.
     let prefix = if name.as_encoded_bytes()[0].eq_ignore_ascii_case(&b'r') {
         "stage-"
     } else {
@@ -318,6 +319,25 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn short_name_destination_stays_absent_until_publication() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("RAMA-A~1");
+
+        atomic_write_with(&path, |file| {
+            file.write_all(b"first")?;
+            assert_eq!(
+                fs::File::open(&path).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            file.write_all(b" second")
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"first second");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn replacement_requires_delete_sharing() {
         use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -325,9 +345,10 @@ mod tests {
         let path = root.path().join("config");
         atomic_write_sync(&path, b"initial").unwrap();
         const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
         let handle = fs::OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&path)
             .unwrap();
 
