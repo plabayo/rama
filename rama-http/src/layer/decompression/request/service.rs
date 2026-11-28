@@ -1,5 +1,5 @@
 use crate::StreamingBody;
-use crate::headers::encoding::{AcceptEncoding, SupportedEncodings};
+use crate::headers::encoding::{AcceptEncoding, Encoding};
 use crate::layer::{
     body_limit::AppliedRequestBodyLimit,
     decompression::DecompressionBody,
@@ -16,7 +16,8 @@ use rama_utils::macros::define_inner_service_accessors;
 
 /// Decompresses request bodies and calls its underlying service.
 ///
-/// Transparently decompresses request bodies based on the `Content-Encoding` header.
+/// Transparently decompresses request bodies with one supported coding in the
+/// `Content-Encoding` header.
 /// When the encoding in the `Content-Encoding` header is not accepted an `Unsupported Media Type`
 /// status code will be returned with the accepted encodings in the `Accept-Encoding` header.
 ///
@@ -49,36 +50,32 @@ where
     async fn serve(&self, req: Request<ReqBody>) -> Result<Self::Output, Self::Error> {
         let (mut parts, body) = req.into_parts();
 
-        let body =
-            if let header::Entry::Occupied(entry) = parts.headers.entry(header::CONTENT_ENCODING) {
-                match entry.get().as_bytes() {
-                    b"gzip" if self.accept.gzip() => {
-                        entry.remove();
-                        parts.headers.remove(header::CONTENT_LENGTH);
-                        BodyInner::gzip(WrapBody::new(body, CompressionLevel::default()))
-                    }
-                    b"deflate" if self.accept.deflate() => {
-                        entry.remove();
-                        parts.headers.remove(header::CONTENT_LENGTH);
-                        BodyInner::deflate(WrapBody::new(body, CompressionLevel::default()))
-                    }
-                    b"br" if self.accept.br() => {
-                        entry.remove();
-                        parts.headers.remove(header::CONTENT_LENGTH);
-                        BodyInner::brotli(WrapBody::new(body, CompressionLevel::default()))
-                    }
-                    b"zstd" if self.accept.zstd() => {
-                        entry.remove();
-                        parts.headers.remove(header::CONTENT_LENGTH);
-                        BodyInner::zstd(WrapBody::new(body, CompressionLevel::default()))
-                    }
-                    b"identity" => BodyInner::identity(body),
-                    _ if self.pass_through_unaccepted => BodyInner::identity(body),
-                    _ => return unsupported_encoding(self.accept),
-                }
-            } else {
+        let encoding = Encoding::maybe_from_content_encoding_header(&parts.headers, self.accept);
+        let body = match encoding {
+            Some(Encoding::Identity) => BodyInner::identity(body),
+            Some(Encoding::Gzip) => {
+                BodyInner::gzip(WrapBody::new(body, CompressionLevel::default()))
+            }
+            Some(Encoding::Deflate) => {
+                BodyInner::deflate(WrapBody::new(body, CompressionLevel::default()))
+            }
+            Some(Encoding::Brotli) => {
+                BodyInner::brotli(WrapBody::new(body, CompressionLevel::default()))
+            }
+            Some(Encoding::Zstd) => {
+                BodyInner::zstd(WrapBody::new(body, CompressionLevel::default()))
+            }
+            None if self.pass_through_unaccepted
+                || !parts.headers.contains_key(header::CONTENT_ENCODING) =>
+            {
                 BodyInner::identity(body)
-            };
+            }
+            None => return unsupported_encoding(self.accept),
+        };
+        if !matches!(body, BodyInner::Identity { .. }) {
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(header::CONTENT_LENGTH);
+        }
         let decoded_limit = decoded_request_limit(self.max_decoded_size, &parts.extensions);
         let body = DecompressionBody::new(body).with_decoded_limit(decoded_limit);
         let req = Request::from_parts(parts, body);

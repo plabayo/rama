@@ -127,6 +127,9 @@ pub use self::request::layer::RequestDecompressionLayer;
 pub use self::request::service::RequestDecompression;
 
 #[cfg(test)]
+mod content_encoding_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

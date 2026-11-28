@@ -1,5 +1,5 @@
 use super::{DecompressedFrom, DecompressionBody, body::BodyInner};
-use crate::headers::encoding::{AcceptEncoding, SupportedEncodings};
+use crate::headers::encoding::{AcceptEncoding, Encoding};
 use crate::layer::remove_header::remove_payload_metadata_headers;
 use crate::layer::util::compression::{CompressionLevel, WrapBody};
 use crate::{
@@ -18,7 +18,8 @@ use std::convert::Infallible;
 /// Decompresses response bodies of the underlying service.
 ///
 /// This adds the `Accept-Encoding` header to requests and transparently decompresses response
-/// bodies based on the `Content-Encoding` header.
+/// bodies with one supported coding in the `Content-Encoding` header. Responses with
+/// unsupported codings or multiple codings pass through unchanged.
 ///
 /// See the [module docs](crate::layer::decompression) for more details.
 #[derive(Debug, Clone, ExtensionsRef)]
@@ -238,65 +239,54 @@ where
 
         let (mut parts, body) = res.into_parts();
 
-        let res = if should_decompress.is_some()
-            && let header::Entry::Occupied(entry) = parts.headers.entry(header::CONTENT_ENCODING)
-        {
-            let maybe_marker = match entry.get().as_bytes() {
-                b"gzip" if self.accept.gzip() => Some(DecompressedFrom::Gzip),
-                b"deflate" if self.accept.deflate() => Some(DecompressedFrom::Deflate),
-                b"br" if self.accept.br() => Some(DecompressedFrom::Brotli),
-                b"zstd" if self.accept.zstd() => Some(DecompressedFrom::Zstd),
-                _ => None,
-            };
-
-            let Some(marker) = maybe_marker else {
+        let encoding = should_decompress.and_then(|()| {
+            Encoding::maybe_from_content_encoding_header(&parts.headers, self.accept)
+        });
+        let marker = match encoding {
+            Some(Encoding::Gzip) => DecompressedFrom::Gzip,
+            Some(Encoding::Deflate) => DecompressedFrom::Deflate,
+            Some(Encoding::Brotli) => DecompressedFrom::Brotli,
+            Some(Encoding::Zstd) => DecompressedFrom::Zstd,
+            None | Some(Encoding::Identity) => {
                 return Ok(Response::from_parts(
                     parts,
                     DecompressionBody::new(BodyInner::identity(body)),
                 ));
-            };
-
-            // A bodyless response (such as to HEAD) describes the decoded representation
-            // its GET would have, without an encoded stream to decode.
-            if is_head || body.is_end_stream() {
-                entry.remove();
-                remove_payload_metadata_headers(&mut parts.headers);
-                parts.extensions.insert(marker);
-                return Ok(Response::from_parts(
-                    parts,
-                    DecompressionBody::new(BodyInner::Empty { _inner: body }),
-                ));
             }
-
-            let body = match marker {
-                DecompressedFrom::Gzip => DecompressionBody::new(BodyInner::gzip(
-                    WrapBody::new(body, CompressionLevel::default())
-                        .with_tolerate_decode_errors(self.tolerate_decode_errors),
-                )),
-                DecompressedFrom::Deflate => DecompressionBody::new(BodyInner::deflate(
-                    WrapBody::new(body, CompressionLevel::default())
-                        .with_tolerate_decode_errors(self.tolerate_decode_errors),
-                )),
-                DecompressedFrom::Brotli => DecompressionBody::new(BodyInner::brotli(
-                    WrapBody::new(body, CompressionLevel::default())
-                        .with_tolerate_decode_errors(self.tolerate_decode_errors),
-                )),
-                DecompressedFrom::Zstd => DecompressionBody::new(BodyInner::zstd(
-                    WrapBody::new(body, CompressionLevel::default())
-                        .with_tolerate_decode_errors(self.tolerate_decode_errors),
-                )),
-            }
-            .with_decoded_limit(self.max_decoded_size);
-
-            entry.remove();
-            remove_payload_metadata_headers(&mut parts.headers);
-            parts.extensions.insert(marker);
-
-            Response::from_parts(parts, body)
-        } else {
-            Response::from_parts(parts, DecompressionBody::new(BodyInner::identity(body)))
         };
 
-        Ok(res)
+        remove_payload_metadata_headers(&mut parts.headers);
+        parts.extensions.insert(marker);
+
+        // A bodyless response (such as to HEAD) describes the decoded representation
+        // its GET would have, without an encoded stream to decode.
+        if is_head || body.is_end_stream() {
+            return Ok(Response::from_parts(
+                parts,
+                DecompressionBody::new(BodyInner::Empty { _inner: body }),
+            ));
+        }
+
+        let body = match marker {
+            DecompressedFrom::Gzip => BodyInner::gzip(
+                WrapBody::new(body, CompressionLevel::default())
+                    .with_tolerate_decode_errors(self.tolerate_decode_errors),
+            ),
+            DecompressedFrom::Deflate => BodyInner::deflate(
+                WrapBody::new(body, CompressionLevel::default())
+                    .with_tolerate_decode_errors(self.tolerate_decode_errors),
+            ),
+            DecompressedFrom::Brotli => BodyInner::brotli(
+                WrapBody::new(body, CompressionLevel::default())
+                    .with_tolerate_decode_errors(self.tolerate_decode_errors),
+            ),
+            DecompressedFrom::Zstd => BodyInner::zstd(
+                WrapBody::new(body, CompressionLevel::default())
+                    .with_tolerate_decode_errors(self.tolerate_decode_errors),
+            ),
+        };
+        let body = DecompressionBody::new(body).with_decoded_limit(self.max_decoded_size);
+
+        Ok(Response::from_parts(parts, body))
     }
 }
