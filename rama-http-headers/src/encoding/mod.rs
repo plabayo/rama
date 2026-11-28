@@ -318,6 +318,37 @@ mod tests {
     }
 
     #[test]
+    fn content_encoding_lookup_requires_one_supported_coding() {
+        use rama_http_types::{HeaderMap, HeaderValue, header::CONTENT_ENCODING};
+
+        for (values, supported, expected) in [
+            (&[][..], true, None),
+            (&["GZIP"][..], true, Some(Encoding::Gzip)),
+            (&["x-GZip"][..], true, Some(Encoding::Gzip)),
+            (&["GZIP"][..], false, None),
+            (&["IdEnTiTy"][..], false, Some(Encoding::Identity)),
+            (&["", " , \tBr , ", " "][..], true, Some(Encoding::Brotli)),
+            (&["", " , "][..], true, None),
+            (&["gzip", "gzip"][..], true, None),
+            (&["gzip", "identity"][..], true, None),
+            (&["gzip, br"][..], true, None),
+            (&["gzip", "unknown"][..], true, None),
+            (&["unknown", "gzip"][..], true, None),
+            (&["gzip;q=1"][..], true, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CONTENT_ENCODING, HeaderValue::from_static(value));
+            }
+            assert_eq!(
+                Encoding::maybe_from_content_encoding_header(&headers, supported),
+                expected,
+                "{values:?} with compression support {supported}"
+            );
+        }
+    }
+
+    #[test]
     fn no_accept_encoding_header() {
         let encoding = Encoding::from_accept_encoding_headers(
             &rama_http_types::HeaderMap::new(),
