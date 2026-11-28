@@ -633,6 +633,82 @@ fn the_configured_congestion_controller_is_the_one_the_path_starts_with() {
     }
 }
 
+#[test]
+fn bbr_adapts_to_a_delay_step_on_the_same_connection() {
+    let delivered_after_settling = |step| {
+        let mut config = client_config_with_deterministic_pns();
+        Arc::get_mut(&mut config.transport)
+            .unwrap()
+            .set_congestion_control(CongestionControl::Bbr)
+            .set_send_window(256 * 1024)
+            .maybe_set_mtu_discovery_config(None)
+            .try_set_initial_congestion_window(12_000)
+            .unwrap();
+        let mut pair = Pair::default_with_deterministic_pns();
+        pair.latency = Duration::from_millis(5);
+        let (client, server) = pair.connect_with(config);
+        let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+        let payload = [0x5a; 64 * 1024];
+        let start = pair.time;
+        let mut forward_link_available = start;
+        let mut received = 0;
+        let mut received_at_20s = 0;
+        let mut accepted = false;
+
+        for second in 1..=24 {
+            // The existing connection keeps sending while new datagrams take longer.
+            if second == 5 && step {
+                pair.latency = Duration::from_millis(40);
+            }
+            let deadline = start + Duration::from_secs(second);
+            for _ in 0..10_000 {
+                if pair.time >= deadline {
+                    break;
+                }
+                assert_matches!(
+                    pair.client_send(client, stream).write(&payload),
+                    Ok(_) | Err(WriteError::Blocked)
+                );
+                let queued = pair.server.inbound.len();
+                pair.drive_client();
+                // Serialize the forward link at roughly 1 ms per 1200 bytes.
+                for datagram in pair.server.inbound.iter_mut().skip(queued) {
+                    forward_link_available = forward_link_available.max(pair.time)
+                        + Duration::from_nanos(datagram.packet.len() as u64 * 833);
+                    datagram.at = forward_link_available + pair.latency;
+                }
+                pair.drive_server();
+                if !accepted {
+                    accepted = pair.server_streams(server).accept(Dir::Uni) == Some(stream);
+                }
+                if accepted {
+                    received += stream_chunks(pair.server_recv(server, stream)).len();
+                }
+                pair.time = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+                    .unwrap_or(deadline)
+                    .clamp(pair.time, deadline);
+            }
+            assert_eq!(pair.time, deadline, "the simulator makes progress");
+            // Measure after BBR has had time to age its pre-step RTT sample.
+            if second == 20 {
+                received_at_20s = received;
+            }
+        }
+        received - received_at_20s
+    };
+
+    let stable = delivered_after_settling(false);
+    let slower = delivered_after_settling(true);
+    assert!(
+        stable >= 4_000_000,
+        "stable path delivered only {stable} bytes"
+    );
+    assert!(
+        slower >= stable * 9 / 10,
+        "after the delay step BBR delivered {slower} bytes against {stable} on the stable path",
+    );
+}
+
 /// The window a connection may be configured with, at its edges: below the floor it is
 /// refused, and at the floor, a mebibyte and the top of the range it connects, carries data,
 /// and starts a fresh path from the same window.
