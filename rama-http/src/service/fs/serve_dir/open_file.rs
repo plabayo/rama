@@ -913,14 +913,6 @@ fn try_parse_range(
     ignore_multi_range_requests: bool,
 ) -> Option<Result<RangeInclusive<u64>, RangeError>> {
     let header_value = maybe_range_ref?;
-    // RFC 9110 §14.2 requires ignoring an unrecognized range unit.
-    if let Some((unit, _)) = header_value.split_once('=')
-        && !unit.eq_ignore_ascii_case("bytes")
-        && is_http_token(unit.as_bytes())
-    {
-        return None;
-    }
-
     // ServeDir and ServeFile do not support multipart responses. Optionally
     // ignore the Range header before semantic and overlap validation.
     let multiple = || {
@@ -932,6 +924,15 @@ fn try_parse_range(
     };
     let parsed = match http_range_header::parse_range_header(header_value) {
         Ok(parsed) => parsed,
+        // The parser has already ruled out a case-insensitive `bytes=` prefix.
+        // RFC 9110 §14.2 requires ignoring an unrecognized range unit.
+        Err(RangeUnsatisfiableError::Invalid(RangeInvalid::DoesNotStartWithToken))
+            if header_value
+                .split_once('=')
+                .is_some_and(|(unit, _)| is_http_token(unit.as_bytes())) =>
+        {
+            return None;
+        }
         // A reversed spec fails the whole header while parsing, before its range count is known.
         Err(RangeUnsatisfiableError::Invalid(RangeInvalid::Reversed))
             if header_value.contains(',') =>

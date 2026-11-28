@@ -9,6 +9,8 @@ use crate::{
     util::{self, parse_digits},
 };
 
+const BYTES_PREFIX: &str = "bytes=";
+
 /// `Range` header, defined in [RFC7233](https://tools.ietf.org/html/rfc7233#section-3.1)
 ///
 /// The "Range" header field on a GET request modifies the method
@@ -133,7 +135,11 @@ impl Range {
 
     /// The `byte-range-set`, i.e. everything after the `bytes=` unit prefix.
     fn range_set(&self) -> &str {
-        byte_range_set(&self.0).unwrap_or("")
+        self.0
+            .to_str()
+            .ok()
+            .and_then(|value| value.get(BYTES_PREFIX.len()..))
+            .unwrap_or("")
     }
 }
 
@@ -185,9 +191,12 @@ impl fmt::Display for ByteRangeSpec {
     }
 }
 
-fn byte_range_set(value: &HeaderValue) -> Option<&str> {
-    let (unit, range_set) = value.to_str().ok()?.split_once('=')?;
-    unit.eq_ignore_ascii_case("bytes").then_some(range_set)
+fn has_bytes_prefix(value: &HeaderValue) -> bool {
+    value.to_str().is_ok_and(|value| {
+        value.get(..BYTES_PREFIX.len()).is_some_and(|prefix| {
+            prefix == BYTES_PREFIX || prefix.eq_ignore_ascii_case(BYTES_PREFIX)
+        })
+    })
 }
 
 fn parse_spec(spec: &str) -> Option<ByteRangeSpec> {
@@ -215,7 +224,7 @@ impl HeaderDecode for Range {
     fn decode<'i, I: Iterator<Item = &'i HeaderValue>>(values: &mut I) -> Result<Self, Error> {
         values
             .next()
-            .filter(|val| byte_range_set(val).is_some())
+            .filter(|val| has_bytes_prefix(val))
             .map(|val| Self(val.clone()))
             .ok_or_else(Error::invalid)
     }
