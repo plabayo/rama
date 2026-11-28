@@ -2,12 +2,16 @@
 //!
 //! Async helpers are the default. Use the `_sync` variants from blocking code.
 //!
-//! These helpers are implemented with `std`/`tokio` path APIs. They reject
-//! lexical traversal and static symlink escapes, but they cannot make path-based
-//! checks race-free if an attacker can concurrently mutate the checked directory.
-//! Use them with roots that are not writable by untrusted actors.
+//! These helpers are implemented with `std`/`tokio` path APIs. Helpers offering
+//! path confinement reject lexical traversal and static symlink escapes, but
+//! they cannot make path-based checks race-free if an attacker can concurrently
+//! mutate the checked directory. Use them with roots that are not writable by
+//! untrusted actors.
 
+mod atomic;
 mod sanitize;
+#[doc(inline)]
+pub use atomic::{atomic_write, atomic_write_sync};
 #[doc(inline)]
 pub use sanitize::{
     UnsafePathError, is_reserved_device_name, sanitize_path, sanitize_relative_path,
@@ -563,7 +567,8 @@ pub fn safe_create_dir_all_in_sync(
 }
 
 /// Write `contents` to a file below `root`, creating missing parent
-/// directories.
+/// directories. This truncates an existing file before writing. For atomic
+/// replacement of a file at a trusted path, use [`atomic_write`].
 ///
 /// `path` is treated as relative to `root`; absolute paths, `..` traversal,
 /// reserved device names, smuggled prefixes, and symbolic links that resolve
