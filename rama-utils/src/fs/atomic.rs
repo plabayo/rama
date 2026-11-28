@@ -75,11 +75,11 @@ pub fn atomic_write_sync(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> 
 }
 
 core::cfg_select! {
-    // rustix lacks one or more required directory-relative operations on
-    // these Unix targets.
+    // These targets lack one or more required directory-relative operations.
     all(unix, any(
         target_os = "espidf",
         target_os = "horizon",
+        target_os = "l4re",
         target_os = "redox",
         target_os = "vita"
     )) => {
@@ -130,31 +130,27 @@ core::cfg_select! {
 
             core::cfg_select! {
                 unix => {
-                    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+                    use std::os::unix::fs::OpenOptionsExt as _;
 
-                    let directory = fs::File::from(open(
-                        parent,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )?);
-                    let (file, staging_name) = create_temp_entry(
+                    let destination = unix::c_name(name)?;
+                    let directory = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY)
+                        .open(parent)?;
+                    let (file, staging_name, staging) = create_temp_entry(
                         prefix.as_ref(),
                         &mut HasherRng::new(),
                         |staging_name| {
-                            let fd = openat(
-                                &directory,
-                                &staging_name,
-                                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                                Mode::RUSR | Mode::WUSR,
-                            )?;
-                            Ok((fs::File::from(fd), staging_name))
+                            let staging = unix::c_name(&staging_name)?;
+                            let file = unix::create(&directory, &staging)?;
+                            Ok((file, staging_name, staging))
                         },
                     )?;
                     prepare_and_publish(
                         file,
                         write,
-                        || renameat(&directory, &staging_name, &directory, name).map_err(Into::into),
-                        || unlinkat(&directory, &staging_name, AtFlags::empty()).map_err(Into::into),
+                        || unix::publish(&directory, &staging, &destination),
+                        || unix::remove(&directory, &staging),
                         Path::new(&staging_name),
                     )?;
 
@@ -185,6 +181,91 @@ core::cfg_select! {
                         &staging_path,
                     )
                 }
+            }
+        }
+
+        #[cfg(unix)]
+        mod unix {
+            use std::{
+                ffi::{CStr, CString, OsStr},
+                fs, io,
+                os::{
+                    fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+                    unix::ffi::OsStrExt as _,
+                },
+            };
+
+            pub(super) fn c_name(name: &OsStr) -> io::Result<CString> {
+                CString::new(name.as_bytes()).map_err(|err| {
+                    io::Error::new(io::ErrorKind::InvalidInput, err)
+                })
+            }
+
+            pub(super) fn create(directory: &fs::File, name: &CStr) -> io::Result<fs::File> {
+                let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+                // Let 32-bit Linux and Android stage files beyond the 32-bit offset limit.
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "android"),
+                    target_pointer_width = "32"
+                ))]
+                let flags = flags | libc::O_LARGEFILE;
+
+                // On these targets mode_t is u16, which C promotes to int in varargs.
+                let mode = core::cfg_select! {
+                    any(
+                        target_vendor = "apple",
+                        target_os = "freebsd",
+                        target_os = "dragonfly",
+                        all(target_os = "android", target_pointer_width = "32")
+                    ) => { 0o600 as libc::c_int }
+                    _ => { 0o600 as libc::mode_t }
+                };
+
+                // SAFETY: POSIX openat reads the NUL-terminated name for the
+                // duration of the call. CStr::as_ptr supplies that readable
+                // buffer and the shared borrow keeps it live. The borrowed
+                // File keeps its descriptor open during the call. O_CREAT
+                // requires the mode argument, supplied with the C-promoted
+                // type above. Success returns a new descriptor to this caller.
+                let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, mode) };
+                if fd == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+
+                // SAFETY: POSIX openat returned a newly opened descriptor, as
+                // checked above. No other owner was constructed for that
+                // descriptor. OwnedFd takes sole responsibility for closing it.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                Ok(fs::File::from(owned))
+            }
+
+            pub(super) fn publish(
+                directory: &fs::File,
+                staging: &CStr,
+                destination: &CStr,
+            ) -> io::Result<()> {
+                let fd = directory.as_raw_fd();
+                // SAFETY: POSIX renameat reads both NUL-terminated names
+                // only during the call. Both pointers point to their live
+                // CStr buffers, and the borrowed File keeps fd open.
+                let status = unsafe {
+                    libc::renameat(fd, staging.as_ptr(), fd, destination.as_ptr())
+                };
+                if status == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+
+            pub(super) fn remove(directory: &fs::File, staging: &CStr) -> io::Result<()> {
+                // SAFETY: POSIX unlinkat reads the NUL-terminated name only
+                // during the call. The pointer refers to the live CStr
+                // buffer, and the borrowed File keeps its descriptor open.
+                let status = unsafe { libc::unlinkat(directory.as_raw_fd(), staging.as_ptr(), 0) };
+                if status == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
             }
         }
 
@@ -236,6 +317,7 @@ fn validate_windows_destination(path: &Path, name: &std::ffi::OsStr) -> io::Resu
         any(
             target_os = "espidf",
             target_os = "horizon",
+            target_os = "l4re",
             target_os = "redox",
             target_os = "vita"
         )
@@ -350,8 +432,43 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod pinned_parent {
+    mod unix_tests {
         use super::*;
+
+        #[test]
+        fn nul_in_destination_is_rejected_without_staging() {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+            let root = tempdir().unwrap();
+            let path = root.path().join("config");
+            fs::write(&path, b"initial").unwrap();
+
+            let invalid = root.path().join(OsStr::from_bytes(b"config\0suffix"));
+            let err = atomic_write_sync(invalid, b"updated").unwrap_err();
+
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&path).unwrap(), b"initial");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn replaces_a_non_utf8_filename_without_touching_its_lossy_spelling() {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+            let root = tempdir().unwrap();
+            let name = OsStr::from_bytes(b"config-\xff");
+            let path = root.path().join(name);
+            let lossy_path = root.path().join(name.to_string_lossy().as_ref());
+            fs::write(&lossy_path, b"sentinel").unwrap();
+
+            atomic_write_sync(&path, b"initial").unwrap();
+            atomic_write_sync(&path, b"updated").unwrap();
+
+            assert_eq!(fs::read(&path).unwrap(), b"updated");
+            assert_eq!(fs::read(&lossy_path).unwrap(), b"sentinel");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        }
 
         #[test]
         fn replacement_follows_the_open_parent_directory() {

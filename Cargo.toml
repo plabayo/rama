@@ -243,7 +243,6 @@ regex = { version = "1.13", default-features = false }
 regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "meta", "perf", "std"] }
 ring = "0.17"
 rustc-hash = "2"
-rustix = "1.1"
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "^1"
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std"] }
