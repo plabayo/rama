@@ -117,6 +117,17 @@ impl Encoding {
         supported_encoding: impl SupportedEncodings,
     ) -> Option<Self> {
         let values = headers.get_all(rama_http_types::header::CONTENT_ENCODING);
+        let mut fields = values.iter();
+        let first = fields.next()?;
+        if fields.next().is_none()
+            && let Some(encoding) = first
+                .to_str()
+                .ok()
+                .and_then(|value| Self::parse(value, supported_encoding))
+        {
+            return Some(encoding);
+        }
+
         let mut codings = values
             .iter()
             .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
