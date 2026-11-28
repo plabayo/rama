@@ -9,6 +9,8 @@ use crate::{
     util::{self, parse_digits},
 };
 
+const BYTES_PREFIX: &str = "bytes=";
+
 /// `Range` header, defined in [RFC7233](https://tools.ietf.org/html/rfc7233#section-3.1)
 ///
 /// The "Range" header field on a GET request modifies the method
@@ -136,7 +138,7 @@ impl Range {
         self.0
             .to_str()
             .ok()
-            .and_then(|s| s.strip_prefix("bytes="))
+            .and_then(|value| value.get(BYTES_PREFIX.len()..))
             .unwrap_or("")
     }
 }
@@ -189,6 +191,14 @@ impl fmt::Display for ByteRangeSpec {
     }
 }
 
+fn has_bytes_prefix(value: &HeaderValue) -> bool {
+    value.to_str().is_ok_and(|value| {
+        value.get(..BYTES_PREFIX.len()).is_some_and(|prefix| {
+            prefix == BYTES_PREFIX || prefix.eq_ignore_ascii_case(BYTES_PREFIX)
+        })
+    })
+}
+
 fn parse_spec(spec: &str) -> Option<ByteRangeSpec> {
     let (first, last) = spec.trim().split_once('-')?;
     match (first, last) {
@@ -214,13 +224,8 @@ impl HeaderDecode for Range {
     fn decode<'i, I: Iterator<Item = &'i HeaderValue>>(values: &mut I) -> Result<Self, Error> {
         values
             .next()
-            .and_then(|val| {
-                if val.to_str().ok()?.starts_with("bytes=") {
-                    Some(Self(val.clone()))
-                } else {
-                    None
-                }
-            })
+            .filter(|val| has_bytes_prefix(val))
+            .map(|val| Self(val.clone()))
             .ok_or_else(Error::invalid)
     }
 }
@@ -274,6 +279,13 @@ mod tests {
         assert!(test_decode::<Range>(&["seconds=1-2"]).is_none());
         assert!(test_decode::<Range>(&["1-2"]).is_none());
         assert!(test_decode::<Range>(&["bytes"]).is_none());
+    }
+
+    #[test]
+    fn decode_accepts_case_insensitive_bytes_unit() {
+        let range = range("ByTeS=1-2");
+        assert_eq!(range.first_satisfiable_range(3), Some((1, 2)));
+        assert_eq!(test_encode(range)["range"], "ByTeS=1-2");
     }
 
     #[test]

@@ -44,6 +44,7 @@ pub(crate) struct Bbr {
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    min_rtt_sampled_at: Option<Instant>,
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
@@ -85,6 +86,7 @@ impl Bbr {
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
+            min_rtt_sampled_at: None,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -209,11 +211,11 @@ impl Bbr {
         }
     }
 
-    fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
+    fn is_probe_rtt_due(&self, now: Instant, app_limited: bool) -> bool {
         !app_limited
             && self
                 .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
+                .map(|last| now.saturating_duration_since(last) > MIN_RTT_FILTER_LEN)
                 .unwrap_or(true)
     }
 
@@ -224,8 +226,10 @@ impl Bbr {
         bytes_in_flight: u64,
         app_limited: bool,
     ) {
-        let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
-        if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
+        if self.is_probe_rtt_due(now, app_limited)
+            && !self.exiting_quiescence
+            && self.mode != Mode::ProbeRtt
+        {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
@@ -407,13 +411,20 @@ impl Controller for Bbr {
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        rtt: &RttEstimator,
+        _rtt: &RttEstimator,
     ) {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
+    }
+
+    fn on_rtt_sample(&mut self, now: Instant, sample: Duration) {
+        let expired = self
+            .min_rtt_sampled_at
+            .is_none_or(|last| now.saturating_duration_since(last) > MIN_RTT_FILTER_LEN);
+        if expired || sample <= self.min_rtt {
+            self.min_rtt = sample;
+            self.min_rtt_sampled_at = Some(now);
         }
     }
 
@@ -658,6 +669,8 @@ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 // Do not allow initial congestion window to be greater than 200 packets.
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
+const MIN_RTT_FILTER_LEN: Duration = Duration::from_secs(10);
+
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
 
@@ -665,6 +678,76 @@ const DRAIN_TO_TARGET: bool = true;
 mod tests {
     use super::*;
     use crate::proto::connection::RttEstimator;
+
+    #[test]
+    fn min_rtt_refreshes_on_a_slower_path_after_ten_seconds() {
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+        let fast = Duration::from_millis(10);
+        let slow = Duration::from_millis(30);
+        let mut path_rtt = RttEstimator::new(Duration::from_millis(333));
+
+        // Hold the delivery rate at 1 MB/s to isolate the RTT's effect on the BBR target.
+        bbr.max_bandwidth.update_max_for_test(1_000_000);
+        path_rtt.update(Duration::ZERO, fast);
+        bbr.on_rtt_sample(start, fast);
+        assert_eq!(bbr.min_rtt, fast);
+        assert_eq!(bbr.get_target_cwnd(2.0), 20_000);
+
+        let boundary = start + MIN_RTT_FILTER_LEN;
+        path_rtt.update(Duration::ZERO, slow);
+        bbr.on_rtt_sample(boundary, slow);
+        assert_eq!(bbr.min_rtt, fast);
+
+        bbr.on_rtt_sample(boundary + Duration::from_millis(1), slow);
+        assert_eq!(path_rtt.min(), fast);
+        assert_eq!(bbr.min_rtt, slow);
+        assert_eq!(bbr.get_target_cwnd(2.0), 60_000);
+
+        bbr.on_rtt_sample(boundary + Duration::from_millis(2), fast);
+        assert_eq!(bbr.min_rtt, fast);
+        assert_eq!(bbr.get_target_cwnd(2.0), 20_000);
+    }
+
+    #[test]
+    fn an_equal_rtt_sample_renews_the_filter() {
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+        let fast = Duration::from_millis(10);
+        let slow = Duration::from_millis(30);
+
+        bbr.on_rtt_sample(start, fast);
+        bbr.on_rtt_sample(start + Duration::from_secs(5), fast);
+        bbr.on_rtt_sample(start + Duration::from_secs(11), slow);
+        assert_eq!(bbr.min_rtt, fast);
+        bbr.on_rtt_sample(start + Duration::from_secs(16), slow);
+        assert_eq!(bbr.min_rtt, slow);
+    }
+
+    #[test]
+    fn app_limited_samples_refresh_the_filter_without_starting_probe_rtt() {
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+        bbr.on_rtt_sample(start, Duration::from_millis(10));
+        bbr.on_end_acks(start, 0, false, Some(1));
+        assert_eq!(bbr.mode, Mode::ProbeRtt);
+        bbr.maybe_enter_or_exit_probe_rtt(start + Duration::from_millis(200), true, 0, false);
+        assert_eq!(bbr.mode, Mode::Startup);
+
+        let boundary = start + MIN_RTT_FILTER_LEN;
+        bbr.on_end_acks(boundary, 0, false, Some(2));
+        assert_eq!(bbr.mode, Mode::Startup);
+
+        let now = boundary + Duration::from_millis(1);
+        let slow = Duration::from_millis(30);
+        bbr.on_rtt_sample(now, slow);
+        bbr.on_end_acks(now, 0, true, Some(3));
+        assert_eq!(bbr.min_rtt, slow);
+        assert_eq!(bbr.mode, Mode::Startup);
+
+        bbr.on_end_acks(now, 0, false, Some(4));
+        assert_eq!(bbr.mode, Mode::ProbeRtt);
+    }
 
     /// BBR at the top of the accepted window range: the bandwidth-delay product and the rate
     /// it reports saturate instead of wrapping, and the sequence a connection drives runs
@@ -705,6 +788,7 @@ mod tests {
             let acked = sent + Duration::from_millis(10);
             bbr.on_sent(sent, BASE_DATAGRAM_SIZE, round);
             bbr.on_ack(acked, sent, BASE_DATAGRAM_SIZE, false, &rtt);
+            bbr.on_rtt_sample(acked, acked.duration_since(sent));
             bbr.on_end_acks(acked, BASE_DATAGRAM_SIZE, false, Some(round));
         }
         assert!(

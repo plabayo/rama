@@ -127,6 +127,9 @@ pub use self::request::layer::RequestDecompressionLayer;
 pub use self::request::service::RequestDecompression;
 
 #[cfg(test)]
+mod content_encoding_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -135,7 +138,9 @@ mod tests {
     use std::time::Duration;
 
     use crate::layer::compression::Compression;
-    use crate::{Body, HeaderMap, HeaderName, Request, Response, body::util::BodyExt};
+    use crate::{
+        Body, HeaderMap, HeaderName, Request, Response, StreamingBody, body::util::BodyExt,
+    };
     use rama_core::error::ErrorContext;
     use rama_core::extensions::ExtensionsRef;
     use rama_core::futures::{StreamExt as _, stream};
@@ -179,13 +184,18 @@ mod tests {
             (rama_http_types::Method::GET, 200, "0"),
             (rama_http_types::Method::GET, 304, "123"),
         ] {
-            let client = Decompression::new(service_fn(move |_req: Request<Body>| {
+            let client = Decompression::new(service_fn(move |req: Request<Body>| {
+                let body = if req.method() == rama_http_types::Method::HEAD {
+                    Body::from("unexpected HEAD body")
+                } else {
+                    Body::empty()
+                };
                 std::future::ready(Ok::<_, Infallible>(
                     Response::builder()
                         .status(status)
                         .header(header::CONTENT_ENCODING, "gzip")
                         .header(header::CONTENT_LENGTH, length)
-                        .body(Body::empty())
+                        .body(body)
                         .unwrap(),
                 ))
             }));
@@ -209,6 +219,8 @@ mod tests {
                 !res.headers().contains_key(header::CONTENT_LENGTH),
                 "{case}"
             );
+            assert!(res.body().is_end_stream(), "{case}");
+            assert_eq!(res.body().size_hint().exact(), Some(0), "{case}");
             let body = res.into_body().collect().await.unwrap().to_bytes();
             assert!(body.is_empty(), "{case}");
         }

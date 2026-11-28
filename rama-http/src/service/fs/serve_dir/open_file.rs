@@ -16,6 +16,7 @@ use rama_core::bytes::Bytes;
 use rama_core::telemetry::tracing;
 use rama_http_types::mime::Mime;
 use rama_net::uri::Uri;
+use rama_utils::byte_set::is_http_token;
 use rama_utils::include_dir::{Dir, Metadata as EmbeddedMetadata};
 use rama_utils::octets::kib_u64;
 #[cfg(windows)]
@@ -175,7 +176,9 @@ impl FileRequest {
     ) -> Self {
         Self {
             preconditions: Preconditions::from_headers(&parts.headers),
-            range_header: parts.headers.get(header::RANGE).cloned(),
+            range_header: (parts.method == Method::GET)
+                .then(|| parts.headers.get(header::RANGE).cloned())
+                .flatten(),
             is_head: parts.method == Method::HEAD,
             ignore_multi_range_requests,
             buf_chunk_size,
@@ -921,6 +924,15 @@ fn try_parse_range(
     };
     let parsed = match http_range_header::parse_range_header(header_value) {
         Ok(parsed) => parsed,
+        // The parser has already ruled out a case-insensitive `bytes=` prefix.
+        // RFC 9110 §14.2 requires ignoring an unrecognized range unit.
+        Err(RangeUnsatisfiableError::Invalid(RangeInvalid::DoesNotStartWithToken))
+            if header_value
+                .split_once('=')
+                .is_some_and(|(unit, _)| is_http_token(unit.as_bytes())) =>
+        {
+            return None;
+        }
         // A reversed spec fails the whole header while parsing, before its range count is known.
         Err(RangeUnsatisfiableError::Invalid(RangeInvalid::Reversed))
             if header_value.contains(',') =>

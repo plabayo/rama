@@ -1,6 +1,6 @@
 //! Utility types and functions that can be used in context of encoding headers.
 
-use rama_utils::macros::match_ignore_ascii_case_str;
+use rama_utils::{bytes::trim_ows, macros::match_ignore_ascii_case_str};
 use std::fmt;
 
 mod accept_encoding;
@@ -110,14 +110,35 @@ impl Encoding {
         }
     }
 
+    /// Returns the encoding if all Content-Encoding field lines describe exactly one
+    /// supported coding. Empty list members are ignored as required by RFC 9110 §5.6.1.2.
     pub fn maybe_from_content_encoding_header(
         headers: &rama_http_types::HeaderMap,
         supported_encoding: impl SupportedEncodings,
     ) -> Option<Self> {
-        headers
-            .get(rama_http_types::header::CONTENT_ENCODING)
-            .and_then(|hval| hval.to_str().ok())
-            .and_then(|s| Self::parse(s, supported_encoding))
+        let values = headers.get_all(rama_http_types::header::CONTENT_ENCODING);
+        let mut fields = values.iter();
+        let first = fields.next()?;
+        if fields.next().is_none()
+            && let Some(encoding) = first
+                .to_str()
+                .ok()
+                .and_then(|value| Self::parse(value, supported_encoding))
+        {
+            return Some(encoding);
+        }
+
+        let mut codings = values
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+            .map(trim_ows)
+            .filter(|coding| !coding.is_empty());
+
+        let coding = std::str::from_utf8(codings.next()?).ok()?;
+        if codings.next().is_some() {
+            return None;
+        }
+        Self::parse(coding, supported_encoding)
     }
 
     #[inline]
@@ -293,6 +314,37 @@ mod tests {
 
         fn zstd(&self) -> bool {
             true
+        }
+    }
+
+    #[test]
+    fn content_encoding_lookup_requires_one_supported_coding() {
+        use rama_http_types::{HeaderMap, HeaderValue, header::CONTENT_ENCODING};
+
+        for (values, supported, expected) in [
+            (&[][..], true, None),
+            (&["GZIP"][..], true, Some(Encoding::Gzip)),
+            (&["x-GZip"][..], true, Some(Encoding::Gzip)),
+            (&["GZIP"][..], false, None),
+            (&["IdEnTiTy"][..], false, Some(Encoding::Identity)),
+            (&["", " , \tBr , ", " "][..], true, Some(Encoding::Brotli)),
+            (&["", " , "][..], true, None),
+            (&["gzip", "gzip"][..], true, None),
+            (&["gzip", "identity"][..], true, None),
+            (&["gzip, br"][..], true, None),
+            (&["gzip", "unknown"][..], true, None),
+            (&["unknown", "gzip"][..], true, None),
+            (&["gzip;q=1"][..], true, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CONTENT_ENCODING, HeaderValue::from_static(value));
+            }
+            assert_eq!(
+                Encoding::maybe_from_content_encoding_header(&headers, supported),
+                expected,
+                "{values:?} with compression support {supported}"
+            );
         }
     }
 

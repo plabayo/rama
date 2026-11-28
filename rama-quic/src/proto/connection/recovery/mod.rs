@@ -133,15 +133,6 @@ impl Connection {
         }
         self.spaces[space].deduplicate_crypto();
 
-        if largest_current_acked.is_some() {
-            self.path.congestion.on_end_acks(
-                now,
-                self.path.in_flight.bytes,
-                self.app_limited,
-                largest_current_acked,
-            );
-        }
-
         if new_largest && largest_on_current_path && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
@@ -159,10 +150,22 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            if self.path.challenge.is_none() {
+                self.path.congestion.on_rtt_sample(now, rtt);
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
             }
+        }
+
+        if largest_current_acked.is_some() {
+            self.path.congestion.on_end_acks(
+                now,
+                self.path.in_flight.bytes,
+                self.app_limited,
+                largest_current_acked,
+            );
         }
 
         // Must be called before crypto/pto_count are clobbered

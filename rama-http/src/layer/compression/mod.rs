@@ -427,6 +427,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn respect_content_encoding_negotiates_the_same_for_split_and_comma_lists() {
+        for codings in [&["gzip", "br"][..], &["gzip, br"]] {
+            let svc = service_fn(move |_| async move {
+                let mut res = Response::new(Body::from("Hello, World!"));
+                for coding in codings {
+                    res.headers_mut()
+                        .append(CONTENT_ENCODING, HeaderValue::from_static(coding));
+                }
+                Ok::<_, Infallible>(res)
+            });
+            let svc = Compression::new(svc)
+                .with_respect_content_encoding_if_possible()
+                .with_compress_predicate(Always);
+
+            let req = Request::builder()
+                .header(ACCEPT_ENCODING, "gzip;q=0.5, br")
+                .body(Body::empty())
+                .unwrap();
+            let res = svc.serve(req).await.unwrap();
+            assert_eq!(res.headers()[CONTENT_ENCODING], "br", "{codings:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn no_recompress() {
         const DATA: &str = "Hello, World! I'm already compressed with br!";
 

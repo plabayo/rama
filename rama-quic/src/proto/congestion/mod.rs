@@ -1,7 +1,7 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::proto::Instant;
 use crate::proto::connection::RttEstimator;
+use crate::proto::{Duration, Instant};
 use std::sync::Arc;
 
 mod bbr;
@@ -38,6 +38,10 @@ pub(crate) trait Controller: Send + Sync {
         rtt: &RttEstimator,
     ) {
     }
+
+    /// Acknowledgements yielded a new raw RTT sample on the current path.
+    /// Called before `on_end_acks` so the batch can use the new sample.
+    fn on_rtt_sample(&mut self, _now: Instant, _sample: Duration) {}
 
     /// Packets are acked in batches, all with the same `now` argument. This indicates one of those batches has completed.
     #[expect(
