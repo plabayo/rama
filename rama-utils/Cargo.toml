@@ -28,6 +28,7 @@ targets = [
 default = ["std"]
 std = [
     "dep:atomic-waker",
+    "dep:libc",
     "rama-macros/std",
     "smallvec/write",
     "smol_str/std",
@@ -57,6 +58,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "rt", "time", "macros",
 # Keep default features (std) off for no_std builds.
 tracing = { workspace = true, default-features = false }
 wildcard = { workspace = true }
+
+[target.'cfg(all(unix, not(any(target_os = "espidf", target_os = "horizon", target_os = "l4re", target_os = "redox", target_os = "vita"))))'.dependencies]
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 ahash = { workspace = true }

@@ -1921,6 +1921,7 @@ dependencies = [
  "atomic-waker",
  "base64",
  "const_format",
+ "libc",
  "memchr",
  "parking_lot 0.13.0",
  "pin-project-lite",
