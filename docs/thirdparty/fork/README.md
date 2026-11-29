@@ -22,9 +22,9 @@ as a distant relative.
     - Original: <https://github.com/hyperium/h3/blob/43745ad87e95b0c035ac9c547aad467303213425/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h3](./licenses/h3)
-- hyper: <https://github.com/hyperium/hyper/tree/21da6a59db9a90631302e7b173c106b723b9065f>
+- hyper: <https://github.com/hyperium/hyper/tree/55247767429fb29753f724b467869aa6203db532>
   - License:
-    - Original: <https://github.com/hyperium/hyper/blob/21da6a59db9a90631302e7b173c106b723b9065f/LICENSE>
+    - Original: <https://github.com/hyperium/hyper/blob/55247767429fb29753f724b467869aa6203db532/LICENSE>
     - Type: MIT
     - Copy: [./licenses/hyper](./licenses/hyper)
 - hyper-util: <https://github.com/hyperium/hyper-util/tree/8a1e01a1f759ff82414407c73f172efeba071218>
@@ -37,12 +37,12 @@ as a distant relative.
     - Original: <https://github.com/hyperium/headers/blob/6a091bf3ae6ae39b22f4185a981efffe60a8b8e5/LICENSE>
     - Type: MIT
     - Copy: [./licenses/headers](./licenses/headers)
-- tonic: <https://github.com/grpc/grpc-rust/tree/90ffb4e6bb1838ca4c4e423941b99a2ce1a71d2a>
+- tonic: <https://github.com/grpc/grpc-rust/tree/c7e68c59d40ee667ec09cbe9e056a440fc58550d>
   - developed upstream as `grpc/grpc-rust` (formerly `hyperium/tonic`); rama tracks the `tonic`,
     `tonic-prost`, `tonic-types`, `tonic-web`, `tonic-health` and build crates, not the new
     `grpc` crates
   - License:
-    - Original: <https://github.com/grpc/grpc-rust/blob/90ffb4e6bb1838ca4c4e423941b99a2ce1a71d2a/LICENSE>
+    - Original: <https://github.com/grpc/grpc-rust/blob/c7e68c59d40ee667ec09cbe9e056a440fc58550d/LICENSE>
     - Type: MIT
     - Copy: [./licenses/tonic](./licenses/tonic)
 - http: <https://github.com/hyperium/http/tree/a8309a93ce24c19c89cf36bfac504ebed7b96dc7>
@@ -116,23 +116,23 @@ as a distant relative.
 These are forks made within other code repositories,
 but still directly in function of Rama.
 
-- <https://github.com/cloudflare/boring/tree/8ceea15cc9b04de2427dd8d26f7f3e9882c478f0>
+- <https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b>
   - boring:
     - Fork: <https://github.com/plabayo/rama-boring/tree/master/boring>
     - License:
-      - Original: <https://github.com/cloudflare/boring/blob/e71b24328f1cd787f64036d8208a4470ae58e200/boring/LICENSE>
+      - Original: <https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring/LICENSE>
       - Type: Apache 2.0
       - Copy: [./licenses/boring](./licenses/boring)
   - boring-sys:
     - Fork: <https://github.com/plabayo/rama-boring/tree/master/boring-sys>
     - License:
-      - Original: <https://github.com/cloudflare/boring/blob/e71b24328f1cd787f64036d8208a4470ae58e200/boring-sys/LICENSE-MIT>
+      - Original: <https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/LICENSE-MIT>
       - Type: MIT
       - Copy: [./licenses/boring-sys](./licenses/boring-sys)
   - tokio-boring:
     - Fork: <https://github.com/plabayo/rama-boring/tree/master/tokio-boring>
     - License:
-      - Original: <https://github.com/cloudflare/boring/blob/e71b24328f1cd787f64036d8208a4470ae58e200/tokio-boring/LICENSE-MIT>
+      - Original: <https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/tokio-boring/LICENSE-MIT>
       - Type: MIT
       - Copy: [./licenses/tokio-boring](./licenses/tokio-boring)
 
@@ -223,13 +223,13 @@ not be kept in sync with upstream — they are now part of `rama`.
     - Original: <https://github.com/quinn-rs/quinn/blob/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/quinn-udp](./licenses/quinn-udp)
-- <https://github.com/tokio-rs/axum/tree/8d60d69eb195dad2f983926ab11fc91a79b98e06>
+- <https://github.com/tokio-rs/axum/tree/216d1aebdd00e94fcd0ca0af8561dcdc42a899de>
   - IntoResponse Code
   - (Optional)FromRequest/ (Optional)FromRequestParts code
   - Error/BoxError
   - web::extract inspiration + Path (param) deserializion code
   - License:
-    - Original: <https://github.com/tokio-rs/axum/blob/8d60d69eb195dad2f983926ab11fc91a79b98e06/LICENSE>
+    - Original: <https://github.com/tokio-rs/axum/blob/216d1aebdd00e94fcd0ca0af8561dcdc42a899de/LICENSE>
     - Type: MIT
     - Copy: [./licenses/axum](./licenses/axum)
 - <https://github.com/dtolnay/paste/tree/6a302522990cbfd9de4e0c61d91854622f7b2999>
@@ -307,7 +307,7 @@ of the rama ecosystem.
     - Original: <https://github.com/thomcc/arcstr/blob/faa7692b0d6662bb177b3aefa80a6a13f897554d/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/arcstr](./licenses/arcstr)
-- <https://github.com/rustls/rustls-native-certs/tree/61437e0ce7803161778424c3fbc667148ba011d8>
+- <https://github.com/rustls/rustls-native-certs/tree/43b49578c7f06481959fa71a51f8a812e7eea93b>
   - Forked into [`rama-crypto::native_certs`](https://github.com/plabayo/rama/tree/main/rama-crypto/src/native_certs)
     as rama's tls-implementation agnostic native trust store loader, used by
     both the rustls and boring client connectors.
@@ -320,15 +320,15 @@ of the rama ecosystem.
     - Broaden the Windows reader to both the current-user and local-machine
       ROOT + CA stores (carried over from rama's previous boring-only logic).
   - License:
-    - Original: <https://github.com/rustls/rustls-native-certs/blob/61437e0ce7803161778424c3fbc667148ba011d8/LICENSE-MIT>
+    - Original: <https://github.com/rustls/rustls-native-certs/blob/43b49578c7f06481959fa71a51f8a812e7eea93b/LICENSE-MIT>
     - Type: MIT (offered as Apache-2.0 OR ISC OR MIT)
     - Copy: [../licenses/rustls-native-certs](../licenses/rustls-native-certs)
-- <https://github.com/rustls/rustls-platform-verifier/tree/6e4c1c4fbb9ec5355fcf505995724d6aa9ebf84b>
+- <https://github.com/rustls/rustls-platform-verifier/tree/e374512dea607c7d2c0dc8f4119abb747d428639>
   - Forked into [`rama-crypto::platform_verifier`](https://github.com/plabayo/rama/tree/main/rama-crypto/src/platform_verifier)
   - Reasons for forking: usable by both TLS backends (not only rustls), returns
     the verified chain, and verifies on Android without a separate app component.
   - License:
-    - Original: <https://github.com/rustls/rustls-platform-verifier/blob/6e4c1c4fbb9ec5355fcf505995724d6aa9ebf84b/LICENSE-MIT>
+    - Original: <https://github.com/rustls/rustls-platform-verifier/blob/e374512dea607c7d2c0dc8f4119abb747d428639/LICENSE-MIT>
     - Type: MIT (offered as Apache-2.0 OR MIT)
     - Copy: [../licenses/rustls-platform-verifier](../licenses/rustls-platform-verifier)
 
