@@ -38,7 +38,7 @@ anything rama related.
 
 In case you also want to help resolve it by contributing to the code base you would continue as follows:
 
-2. Install Rust and configure correctly (https://www.rust-lang.org/tools/install).
+2. Install Rust and configure correctly (https://rust-lang.org/tools/install/).
 3. [Fork the repo](https://github.com/plabayo/rama/fork) to your own GitHub account.
    This gives you a personal copy of rama that you are allowed to push to.
 4. Clone _your fork_ (not the upstream repo): `git clone git@github.com:GITHUB_USERNAME/rama.git`
@@ -126,7 +126,7 @@ just qa
 
 Before you can do this you do require the following to be installed:
 
-* `Rust`, version 1.96 or beyond: <https://www.rust-lang.org/tools/install>
+* `Rust`, version 1.96 or beyond: <https://rust-lang.org/tools/install/>
 * `just` (to run _just_ (config) files): <https://just.systems/man/en/packages.html>
 
 What you will also need to have installed is:

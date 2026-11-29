@@ -21,7 +21,7 @@
 [license-apache-badge]: https://img.shields.io/badge/license-APACHE-blue.svg
 [license-apache-url]: https://github.com/plabayo/rama/blob/main/LICENSE-APACHE
 [rust-version-badge]: https://img.shields.io/badge/rustc-1.96+-blue?style=flat-square&logo=rust
-[rust-version-url]: https://www.rust-lang.org
+[rust-version-url]: https://rust-lang.org/
 [actions-badge]: https://github.com/plabayo/rama/workflows/CI/badge.svg
 [actions-url]: https://github.com/plabayo/rama/actions
 
@@ -94,7 +94,7 @@ The outbound connector ([`TlsConnector`](src/client/connector.rs) / `TlsConnecto
 | **Signed Certificate Timestamps** | `enable_signed_cert_timestamps()`. Default off. | [connector_data.rs](src/client/connector_data.rs) |
 | **Delegated credentials** | `set_delegated_credential_schemes` from a `SignatureScheme` list. | [connector_data.rs](src/client/connector_data.rs) |
 | **record_size_limit** | `set_record_size_limit(u16)`; `0` omits the extension. | [connector_data.rs](src/client/connector_data.rs) |
-| **ECH GREASE** ([RFC 9849](https://www.rfc-editor.org/rfc/rfc9849)) | `TlsClientConfig::with_encrypted_client_hello(true)` - decoy ECH only; no real ECHConfigList/HPKE key is consumed. Default off. | [connector_data.rs](src/client/connector_data.rs) |
+| **ECH GREASE** ([RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html)) | `TlsClientConfig::with_encrypted_client_hello(true)` - decoy ECH only; no real ECHConfigList/HPKE key is consumed. Default off. | [connector_data.rs](src/client/connector_data.rs) |
 | **Server verification** | `ServerVerifyMode::Auto` (default) requires an identity and verifies both the chain and that identity; `Disable` installs a `NONE` verify callback that always accepts. | [connector_data.rs](src/client/connector_data.rs) |
 | **Trust store** | Common policy supports native roots (webpki/CCADB fallback), explicit bundled WebPKI roots, custom-only roots, the platform verifier (Apple platforms, Windows and Android; elsewhere it falls back to native roots), and additional private roots with the same semantics as rustls. Stores for the exact native and WebPKI sets are cached process-wide. A custom `Arc<X509Store>` overrides the common policy. | [connector_data.rs](src/client/connector_data.rs), [verify.rs](src/client/verify.rs) |
 | **mTLS / client auth** | `ClientAuth::SelfSigned` (fresh 4096-bit RSA self-signed) or `Single` (supplied chain+key as DER) via `set_private_key`/`set_certificate`/`add_extra_chain_cert`. | [connector_data.rs](src/client/connector_data.rs) |

@@ -58,9 +58,9 @@ start a conversation with us by sending an email to [glen@plabayo.tech](mailto:g
 #### Premium Partners
 
 * [fly.io](https://fly.io)
-* [BrowserStack](https://browserstack.com)
+* [BrowserStack](https://www.browserstack.com/)
 
-Rama (ラマ) is bundled with Http/Tls emulation data, gathered for all major platforms and browsers using real devices by [BrowserStack](https://browserstack.com). It does this automatically every day by using [our public Fingerprinting service](https://fp.ramaproxy.org) which is hosted together with a database on [fly.io](https://fly.io).
+Rama (ラマ) is bundled with Http/Tls emulation data, gathered for all major platforms and browsers using real devices by [BrowserStack](https://www.browserstack.com/). It does this automatically every day by using [our public Fingerprinting service](https://fp.ramaproxy.org) which is hosted together with a database on [fly.io](https://fly.io).
 
 We are grateful to both sponsors for sponsoring us these valuable cloud resources. Thank you!
 

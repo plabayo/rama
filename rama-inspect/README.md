@@ -9,6 +9,6 @@ crates; encryption is provided by `rama-crypto` with `inspect` and `boring` enab
 Through the `rama` facade, combine `inspect` with the protocol and crypto features
 your application needs.
 
-See the [API documentation](https://docs.rs/rama-inspect),
+See the [API documentation](https://docs.rs/rama-inspect/latest/rama_inspect/),
 [core modules](src/lib.rs), [storage contracts](src/storage/mod.rs), and
 [MITM guide](../docs/book/src/proxies/mitm.md).

@@ -17,7 +17,7 @@
 [license-apache-badge]: https://img.shields.io/badge/license-APACHE-blue.svg
 [license-apache-url]: https://github.com/plabayo/rama/blob/main/LICENSE-APACHE
 [rust-version-badge]: https://img.shields.io/badge/rustc-1.96+-blue?style=flat-square&logo=rust
-[rust-version-url]: https://www.rust-lang.org
+[rust-version-url]: https://rust-lang.org/
 [actions-badge]: https://github.com/plabayo/rama/actions/workflows/CI-status.yml/badge.svg?branch=main
 [actions-url]: https://github.com/plabayo/rama/actions/workflows/CI.yml
 [loc-badge]: https://img.shields.io/endpoint?url=https://ramaproxy.org/static/badges/loc.json
@@ -83,7 +83,7 @@ Rama, browse the [examples](./examples/README.md), run one close to what you
 want to build, and make it your own. Try swapping a connector or writing a layer
 in Rust.
 The [Rama Book](https://ramaproxy.org/book/intro.html) explains how the pieces
-compose, and the [edge API docs](https://ramaproxy.org/docs/rama) cover the code
+compose, and the [edge API docs](https://ramaproxy.org/docs/rama/) cover the code
 you’re working with on `main`.
 
 The [`rama` CLI](https://ramaproxy.org/book/deploy/rama-cli.html) lets you run ready-made stacks from the terminal.

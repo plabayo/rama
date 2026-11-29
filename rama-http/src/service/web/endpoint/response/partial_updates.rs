@@ -10,7 +10,7 @@
 //! smallest thing that satisfies that check. Mirrors the spirit of
 //! [Google's photo-album demo].
 //!
-//! [Chrome declarative partial updates]: https://developer.chrome.com/blog/declarative-partial-updates
+//! [Chrome declarative partial updates]: https://developer.chrome.com/docs/web-platform/declarative-partial-updates
 //! [official polyfill]: https://github.com/GoogleChromeLabs/template-for-polyfill
 //! [Google's photo-album demo]: https://github.com/GoogleChromeLabs/web-perf-demos/blob/main/patching-demos/server.js
 

@@ -18,23 +18,23 @@ As a 🍒 cherry on the cake you can import the [`HttpClientExt`](https://ramapr
 
 ## Http Client Example
 
-See for a full and tested "high level" example of _a_ http client at <https://github.com/plabayo/rama/tree/main/examples/src/http_high_level_client.rs>.
+See for a full and tested "high level" example of _a_ http client at <https://github.com/plabayo/rama/blob/main/examples/src/http_high_level_client.rs>.
 
 For opt-in resumed requests and gateway policy, see [Early data and HTTP 425](./early_data.md).
 
 More client examples:
 
-- [/examples/src/http3_client_server.rs](https://github.com/plabayo/rama/tree/main/examples/src/http3_client_server.rs):
+- [/examples/src/http3_client_server.rs](https://github.com/plabayo/rama/blob/main/examples/src/http3_client_server.rs):
   an authenticated HTTP/3 client and server using common request, response and body types,
   with pooled requests, streaming uploads, trailers and graceful shutdown;
-- [/examples/src/http_datagram_echo.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_datagram_echo.rs):
+- [/examples/src/http_datagram_echo.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_datagram_echo.rs):
   HTTP Datagrams (RFC 9297) over HTTP/3 Extended CONNECT with a custom upgrade token,
   native QUIC datagrams when negotiated and DATAGRAM capsules otherwise;
-- [/examples/src/http_blocking_https_client.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_blocking_https_client.rs):
+- [/examples/src/http_blocking_https_client.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_blocking_https_client.rs):
   a blocking HTTPS client that creates and owns its runtime thread;
-- [/examples/src/http_pooled_client.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_pooled_client.rs):
+- [/examples/src/http_pooled_client.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_pooled_client.rs):
   an example demonstrating how to create a pooled HTTP client that can be used to make concurrent requests to the same host;
-- [/examples/src/http_proxy_db_exclude_broken.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_proxy_db_exclude_broken.rs):
+- [/examples/src/http_proxy_db_exclude_broken.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_proxy_db_exclude_broken.rs):
   a client that selects its proxy from an in-memory proxy database and stops selecting a proxy once a connection through it fails;
 
 ## Alternative services and custom connectors
@@ -118,8 +118,8 @@ An ECH-capable client discovering only ECH-bearing compatible services therefore
 fails closed instead of falling back without ECH. Real ECH also disables QUIC
 early data for that endpoint; endpoints without ECH configuration keep their
 existing early-data policy.
-See the [custom resolver](https://github.com/plabayo/rama/tree/main/examples/src/http_https_discovery_custom_resolver.rs)
-and [ECH preknowledge](https://github.com/plabayo/rama/tree/main/examples/src/http_ech_preknowledge.rs)
+See the [custom resolver](https://github.com/plabayo/rama/blob/main/examples/src/http_https_discovery_custom_resolver.rs)
+and [ECH preknowledge](https://github.com/plabayo/rama/blob/main/examples/src/http_ech_preknowledge.rs)
 examples for both integration paths.
 
 ECH protects the inner ClientHello, not DNS queries or traffic patterns; resolver
@@ -324,7 +324,7 @@ custom rustls verifier, it sees the chain as the server presented it. Without
 verification a policy only judges what the server chose to present, so it
 cannot stop an attacker who presents another chain.
 
-- [/examples/src/tls_rustls_cert_pinning.rs](https://github.com/plabayo/rama/tree/main/examples/src/tls_rustls_cert_pinning.rs):
+- [/examples/src/tls_rustls_cert_pinning.rs](https://github.com/plabayo/rama/blob/main/examples/src/tls_rustls_cert_pinning.rs):
   HTTPS certificate pinning using rustls;
-- [/examples/src/tls_boring_cert_pinning.rs](https://github.com/plabayo/rama/tree/main/examples/src/tls_boring_cert_pinning.rs):
+- [/examples/src/tls_boring_cert_pinning.rs](https://github.com/plabayo/rama/blob/main/examples/src/tls_boring_cert_pinning.rs):
   HTTPS certificate pinning using BoringSSL.

@@ -29,7 +29,7 @@ These fingerprints are layered and are generated on:
 
 By use of [upstream proxies](https://ramaproxy.org/docs/rama/proxy/trait.ProxyDB.html) and [distort proxies](../proxies/distort.md) you can effectively emulate the more common User Agents (UA), desired physical location and user profile.
 
-Rama's UA emulation capabilities are powered by [its automated fingerprinting service](https://github.com/plabayo/rama/blob/main/rama-fp/browserstack/main.py) that is publicly available at <https://fp.ramaproxy.org/>. This infrastructure is sponsored by 💖 <https://fly.io/> and 💖 [BrowserStack](https://browserstack.com). You can run the same service yourself to profile the browsers and apps you care about: see [Capturing your own profiles](./user_agent_capture.md).
+Rama's UA emulation capabilities are powered by [its automated fingerprinting service](https://github.com/plabayo/rama/blob/main/rama-fp/browserstack/main.py) that is publicly available at <https://fp.ramaproxy.org/>. This infrastructure is sponsored by 💖 <https://fly.io/> and 💖 [BrowserStack](https://www.browserstack.com/). You can run the same service yourself to profile the browsers and apps you care about: see [Capturing your own profiles](./user_agent_capture.md).
 
 > 🔁 <https://echo.ramaproxy.org/> is another service publicly exposed.
 > In contrast to the Fingerprinting Service it is aimed at developers

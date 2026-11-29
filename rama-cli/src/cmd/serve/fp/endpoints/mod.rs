@@ -182,7 +182,7 @@ fn consent_body() -> impl IntoHtml {
             ),
             p!(
                 "You can learn move about rama at in ",
-                a!(href = "https://ramaproxy.org/book", "the rama book"),
+                a!(href = "https://ramaproxy.org/book/", "the rama book"),
                 ". And the source code for this service is available at ",
                 a!(
                     href = "https://github.com/plabayo/rama",

@@ -40,7 +40,7 @@ transport parameters and first flight, HTTP/3 SETTINGS and header order.
 2. Open `https://your-host/` in the browser or app to profile and choose
    *Get Fingerprint Report*. The report page also runs fetch, XHR, WebSocket and form
    requests, so every kind of request is captured. Mobile devices only need to reach the
-   host; [BrowserStack](https://browserstack.com) works as well, see
+   host; [BrowserStack](https://www.browserstack.com/) works as well, see
    [`rama-fp/browserstack`](https://github.com/plabayo/rama/tree/main/rama-fp/browserstack)
    for the automated journey we run every night.
 3. Export what was stored and check it:

@@ -10,7 +10,7 @@
 
 [Examples](https://github.com/plabayo/rama/tree/main/examples):
 
-- [/examples/src/tls_rustls_termination.rs](https://github.com/plabayo/rama/tree/main/examples/src/tls_rustls_termination.rs):
+- [/examples/src/tls_rustls_termination.rs](https://github.com/plabayo/rama/blob/main/examples/src/tls_rustls_termination.rs):
   Spawns a mini handmade http server, as well as a TLS termination proxy, forwarding the
   plain text stream to the first.
 - [/examples/src/mtls_tunnel_and_service.rs](https://github.com/plabayo/rama/blob/main/examples/src/mtls_tunnel_and_service.rs):
@@ -67,5 +67,5 @@ on the same resource but over a secure connection instead.
 
 [Examples](https://github.com/plabayo/rama/tree/main/examples):
 
-- [/examples/src/https_web_service_with_hsts.rs](https://github.com/plabayo/rama/tree/main/examples/src/https_web_service_with_hsts.rs):
+- [/examples/src/https_web_service_with_hsts.rs](https://github.com/plabayo/rama/blob/main/examples/src/https_web_service_with_hsts.rs):
   HTTP Strict Transport Security (HSTS) example

@@ -6,7 +6,7 @@
 //! consume the metrics of this example in tools such as Prometheus and Grafana.
 //!
 //! [`opentelemetry`]: https://opentelemetry.io/
-//! [`tracing`]: https://tracing.rs/
+//! [`tracing`]: https://tracing.rs/tracing/
 //!
 //! This example will create a server that listens on `127.0.0.1:12113`.
 //!

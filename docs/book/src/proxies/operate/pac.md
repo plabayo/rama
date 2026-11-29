@@ -135,7 +135,7 @@ See the [`rama::js::pac` module docs][pac-docs] for the API, and
 generated script.
 
 [pac-docs]: https://ramaproxy.org/docs/rama/js/pac/index.html
-[pac-example]: https://github.com/plabayo/rama/tree/main/examples/src/http_pac_client.rs
+[pac-example]: https://github.com/plabayo/rama/blob/main/examples/src/http_pac_client.rs
 
 ### Runtimes and performance
 
@@ -191,5 +191,5 @@ passed.
 ## More Resources
 
 * **[MDN: Proxy Auto-Configuration](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Proxy_servers_and_tunneling/Proxy_Auto-Configuration_PAC_file)**: Reference for the built-in helper functions (like `shExpMatch`).
-* **[Cloudflare: PAC Best Practices](https://developers.cloudflare.com/cloudflare-one/networks/resolvers-and-proxies/proxy-endpoints/best-practices/)**: Modern performance tips.
+* **[Cloudflare: PAC Best Practices](https://developers.cloudflare.com/cloudflare-one/traffic-controls/proxy-endpoints/best-practices/)**: Modern performance tips.
 * **[Microsoft: WinHTTP IPv6 Extensions](https://learn.microsoft.com/en-us/windows/win32/winhttp/ipv6-aware-proxy-helper-api-definitions)**: Information on `FindProxyForURLEx` and the other IPv6-aware helpers. Microsoft defines all six helpers; Chromium defines five (omitting `getClientVersion`), and Firefox defines none, so a script cannot assume the full set exists everywhere.

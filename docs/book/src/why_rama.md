@@ -48,7 +48,7 @@ both forward and reverse proxies.
 
 [Cloudflare]: https://www.cloudflare.com/
 [`pingora`]: https://github.com/cloudflare/pingora
-[ByteDance]: https://www.bytedance.com/en/
+[ByteDance]: https://www.bytedance.com/
 [`g3proxy`]: https://github.com/bytedance/g3
 
 ## More than proxies

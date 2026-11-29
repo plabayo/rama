@@ -1,7 +1,7 @@
 //! Declarative Partial Updates — stream an HTML shell first, fill in
 //! slow fragments out-of-order as each future completes.
 //!
-//! Based on: <https://developer.chrome.com/blog/declarative-partial-updates>
+//! Based on: <https://developer.chrome.com/docs/web-platform/declarative-partial-updates>
 //!
 //! # Run the example
 //!

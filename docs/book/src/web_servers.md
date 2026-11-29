@@ -37,7 +37,7 @@ Common examples include:
 
 ## Comparison with Axum
 
-[Axum](https://docs.rs/axum/latest/axum) is a web framework that shares many similarities with Rama. Both run on Tokio and can be used to build web services. The key differences are:
+[Axum](https://docs.rs/axum/latest/axum/) is a web framework that shares many similarities with Rama. Both run on Tokio and can be used to build web services. The key differences are:
 
 - **Philosophy**: Axum focuses on providing high-level abstractions for common web patterns, while Rama emphasizes control and flexibility
 - **Scope**: Axum is specifically designed for web services, while Rama is a broader service framework that includes web capabilities
@@ -94,12 +94,12 @@ For runnable examples see:
 Rama has built-in support for [🚀 Datastar](https://data-star.dev).
 You can see it in action in [Examples](https://github.com/plabayo/rama/tree/main/examples):
 
-- [/examples/src/http_sse_datastar_hello.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_sse_datastar_hello.rs):
+- [/examples/src/http_sse_datastar_hello.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_sse_datastar_hello.rs):
   SSE Example, showcasing a very simple datastar example,
   which is supported by rama both on the client as well as the server side.
-- [/examples/src/http_sse_datastar_svg.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_sse_datastar_svg.rs):
+- [/examples/src/http_sse_datastar_svg.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_sse_datastar_svg.rs):
   Minimal example of server-rendered SVG updates.
-- [/examples/src/http_sse_datastar_test_suite.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_sse_datastar_test_suite.rs):
+- [/examples/src/http_sse_datastar_test_suite.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_sse_datastar_test_suite.rs):
   Datastar Test Suite Server
 
 Rama rust docs:
@@ -112,7 +112,7 @@ Rama rust docs:
 <img style="width: 50%" src="img/rama_datastar.jpg" alt="llama cruising through space with rama and datastar">
 </div>
 
-You can join the discord server of [🚀 Datastar](https://data-star.dev) at <https://discord.gg/sGfFuw9k>,
+You can join the discord server of [🚀 Datastar](https://data-star.dev) at <https://discord.com/invite/sGfFuw9k>,
 after which you can join [the #general-rust channel](https://discord.com/channels/1296224603642925098/1315397669954392146)
 for any datastar specific help.
 
@@ -151,24 +151,24 @@ See the [SSE chapter](./http/sse.md).
 - [/examples/src/http_anti_bot_zip_bomb.rs`](https://github.com/plabayo/rama/blob/main/examples/src/http_anti_bot_zip_bomb.rs): example demonstrating how to serve a zip bomb
 
 ### Production-Ready Examples
-- [/examples/src/http_k8s_health.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_k8s_health.rs): A production-ready Kubernetes health service
-- [/examples/src/http_key_value_store.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_key_value_store.rs): A key-value store API
-- [/examples/src/http_router_dir_and_api.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_router_dir_and_api.rs): A full web application with API
+- [/examples/src/http_k8s_health.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_k8s_health.rs): A production-ready Kubernetes health service
+- [/examples/src/http_key_value_store.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_key_value_store.rs): A key-value store API
+- [/examples/src/http_router_dir_and_api.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_router_dir_and_api.rs): A full web application with API
 
 ### ACME to get server certificates
 The following examples show how you can integrate ACME into you webservices (ACME support in Rama is currently still under heavy development)
-- [/examples/src/acme_http_challenge.rs](https://github.com/plabayo/rama/tree/main/examples/src/acme_http_challenge.rs): Authenticate to an acme server using a http challenge
-- [/examples/src/acme_tls_challenge_using_boring.rs](https://github.com/plabayo/rama/tree/main/examples/src/acme_tls_challenge_using_boring.rs): Authenticate to an acme server using a tls challenge backed by boringssl
-- [/examples/src/acme_tls_challenge_using_rustls.rs](https://github.com/plabayo/rama/tree/main/examples/src/acme_tls_challenge_using_rustls.rs): Authenticate to an acme server using a tls challenge backed by rustls
+- [/examples/src/acme_http_challenge.rs](https://github.com/plabayo/rama/blob/main/examples/src/acme_http_challenge.rs): Authenticate to an acme server using a http challenge
+- [/examples/src/acme_tls_challenge_using_boring.rs](https://github.com/plabayo/rama/blob/main/examples/src/acme_tls_challenge_using_boring.rs): Authenticate to an acme server using a tls challenge backed by boringssl
+- [/examples/src/acme_tls_challenge_using_rustls.rs](https://github.com/plabayo/rama/blob/main/examples/src/acme_tls_challenge_using_rustls.rs): Authenticate to an acme server using a tls challenge backed by rustls
 
 ### More Examples
-- [/examples/src/http_web_router.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_web_router.rs): Path-based routing, something you are probably already familiar with
-- [/examples/src/http_form.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_form.rs): Form handling
-- [/examples/src/http_octet_stream.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_octet_stream.rs): Binary data responses with file downloads
-- [/examples/src/http_service_fs.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_service_fs.rs): Static file serving
-- [/examples/src/http_service_include_dir.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_service_include_dir.rs): Embedded file serving
-- [/examples/src/http_user_agent_classifier.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_user_agent_classifier.rs): Request classification
-- [/examples/src/http_advanced_router.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_advanced_router.rs): Advanced http router composition examples
+- [/examples/src/http_web_router.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_web_router.rs): Path-based routing, something you are probably already familiar with
+- [/examples/src/http_form.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_form.rs): Form handling
+- [/examples/src/http_octet_stream.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_octet_stream.rs): Binary data responses with file downloads
+- [/examples/src/http_service_fs.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_service_fs.rs): Static file serving
+- [/examples/src/http_service_include_dir.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_service_include_dir.rs): Embedded file serving
+- [/examples/src/http_user_agent_classifier.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_user_agent_classifier.rs): Request classification
+- [/examples/src/http_advanced_router.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_advanced_router.rs): Advanced http router composition examples
 
 For a real-world example, check out the [rama cli `fp` source code](https://github.com/plabayo/rama/tree/main/rama-cli/src/cmd/serve/fp), which implements a production web service for the Rama fingerprinting service.
 

@@ -42,5 +42,5 @@ See the `[features]` table in
 
 Features pull in what they need: `pac` enables `js`, `dns` and `http`, and
 `masque` enables `http`, `udp` and `dns`. The API docs on
-[docs.rs](https://docs.rs/rama) are built with all features and mark each item
+[docs.rs](https://docs.rs/rama/latest/rama/) are built with all features and mark each item
 with the features it needs.

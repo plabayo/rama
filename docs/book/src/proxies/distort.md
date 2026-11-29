@@ -10,7 +10,7 @@
 
 [Examples](https://github.com/plabayo/rama/tree/main/examples):
 
-- [/examples/src/http_mitm_relay_proxy_boring.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_mitm_relay_proxy_boring.rs):
+- [/examples/src/http_mitm_relay_proxy_boring.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_mitm_relay_proxy_boring.rs):
   An HTTP(S) MITM relay proxy which mirrors the client's TLS ClientHello towards the target,
   and uses `ProfileEmulateLayer` to auto-detect the client's user-agent profile and
   emulate its outgoing request headers.

@@ -1,4 +1,11 @@
-exclude_path = ["./target", "./docs/book/book", "(^|/)test-files/", "(^|/)specifications/"]
+# lychee/out.md is the report of the first Links pass, read by the recheck.
+exclude_path = [
+    "./target",
+    "./docs/book/book",
+    "(^|/)test-files/",
+    "(^|/)specifications/",
+    "(^|/)lychee/out\\.md$",
+]
 exclude = [
     "^https://api.star-history.com",
     "hub.docker.com",
@@ -13,4 +20,6 @@ exclude = [
     "^https://www\\.buymeacoffee\\.com/plabayo/?$",
     # Certificate-rejection demo endpoints intentionally use distrusted issuers.
     "^https://(g3|aaa)\\.emsign\\.filippo\\.io/?$",
+    # TMview routes by fragment, so a check only reaches its slow app shell.
+    "^https://www\\.tmdn\\.org/tmview/",
 ]

@@ -68,5 +68,5 @@ https://github.com/plabayo/rama
 > [!NOTE]
 > Credits of recording and production go to the FOSDEM 2026 team.
 >
-> Original video found at <https://fosdem.org/2026/schedule/event/CKANPK-programmable_networking_with_rama/>.
+> Original video found at <https://archive.fosdem.org/2026/schedule/event/CKANPK-programmable_networking_with_rama/>.
 > You can also report issues there and find the slide deck in PDF format.

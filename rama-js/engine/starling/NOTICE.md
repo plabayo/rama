@@ -14,7 +14,7 @@
 
 The links above identify the exact corresponding sources. License texts are
 available as `LICENSE` files at those revisions; the MPL 2.0 text is also at
-<https://www.mozilla.org/MPL/2.0/>. Downloaded release archives are verified
+<https://www.mozilla.org/en-US/MPL/2.0/>. Downloaded release archives are verified
 against their publishers' SHA-256 digests by `build.mjs` before use.
 
 Rama's boundary and build-integration code in `runtime.js`,

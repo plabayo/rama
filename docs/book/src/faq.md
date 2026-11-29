@@ -62,23 +62,23 @@ if you're planning to make use of it.
 
 Yes you can, there are even some examples:
 
-- [http_k8s_health.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_k8s_health.rs):
+- [http_k8s_health.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_k8s_health.rs):
   built-in web service that can be used as a k8s health service for proxies deploying as a k8s deployment;
-- [http_key_value_store.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_key_value_store.rs):
+- [http_key_value_store.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_key_value_store.rs):
   a web service example showcasing how one might do a key value store web service using `Rama`;
-- [http_router_dir_and_api.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_router_dir_and_api.rs):
+- [http_router_dir_and_api.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_router_dir_and_api.rs):
   a web service example showcasing how one can make a web service to serve a website which includes an XHR API;
-- [/examples/src/http_web_router.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_web_router.rs):
+- [/examples/src/http_web_router.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_web_router.rs):
   a web service example showcasing demonstrating how to create a web router,
   which is excellent for the typical path-centric routing,
   and an approach you'll recognise from most other web frameworks out there.
-- [/examples/src/http_record_har.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_record_har.rs)
+- [/examples/src/http_record_har.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_record_har.rs)
   Demo of HAR HTTP layer provided by rama
 
 In light of Rama's support for the development of proxy services
 these capabilities are also useful to write web services that run as part of a proxy service, e.g.:
 
-- a k8s health service ([/examples/src/http_k8s_health.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_k8s_health.rs));
+- a k8s health service ([/examples/src/http_k8s_health.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_k8s_health.rs));
 - a metric exposure service;
 - a minimal api service (e.g. to expose device profiles or certificates);
 - a graphical interface / control panel;

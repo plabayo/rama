@@ -7,7 +7,7 @@
         news articles, and especially podcast episodes. A feed reader, podcast app,
         or aggregator polls the feed and renders the new items.
         <p>— <a href="https://www.rssboard.org/rss-specification">RSS Advisory Board</a> /
-        <a href="https://www.rfc-editor.org/rfc/rfc4287">RFC 4287 — The Atom Syndication Format</a></p>
+        <a href="https://www.rfc-editor.org/rfc/rfc4287.html">RFC 4287 — The Atom Syndication Format</a></p>
     </div>
 </div>
 
@@ -27,7 +27,7 @@ left open for. The ones that matter in the wild:
 | Namespace | Used for |
 |---|---|
 | `itunes:` | Apple Podcasts metadata (artwork, explicit flag, episode/season numbers) |
-| `podcast:` | [Podcasting 2.0](https://podcastindex.org/namespace/1.0) — chapters, transcripts, persons, locations, funding |
+| `podcast:` | [Podcasting 2.0](https://github.com/Podcastindex-org/podcast-namespace/blob/main/docs/1.0.md) — chapters, transcripts, persons, locations, funding |
 | `media:` | [Media RSS](https://www.rssboard.org/media-rss) — alternate media renditions, thumbnails |
 | `dc:` | [Dublin Core](https://www.dublincore.org/specifications/dublin-core/dces/) — generic bibliographic metadata |
 | `dcterms:` | [DCMI Metadata Terms](https://www.dublincore.org/specifications/dublin-core/dcmi-terms/) — typed resource relationships, including versions, parts, formats, references, replacements, and requirements |

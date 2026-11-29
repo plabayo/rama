@@ -67,7 +67,7 @@ See also [the gRPC examples README at ./grpc/README.md](./grpc/README.md) for th
 
 ### Streaming HTML
 
-- [`http_declarative_partial_updates`](./src/http_declarative_partial_updates.rs) - stream an HTML shell with `<?marker ...>` placeholders, then fill them in out-of-order via `<template for=...>` as each async fragment completes ([Chrome declarative partial updates](https://developer.chrome.com/blog/declarative-partial-updates))
+- [`http_declarative_partial_updates`](./src/http_declarative_partial_updates.rs) - stream an HTML shell with `<?marker ...>` placeholders, then fill them in out-of-order via `<template for=...>` as each async fragment completes ([Chrome declarative partial updates](https://developer.chrome.com/docs/web-platform/declarative-partial-updates))
 
 ### Server-Sent Events (SSE)
 - [`http_sse`](./src/http_sse.rs) - simple example demonstrating how one can expose an SSE endpoint

@@ -264,7 +264,7 @@ docker run --rm glendc/rama:latest example.com
 Free code signing for the windows (rama CLI) binary is provided by [SignPath.io](https://about.signpath.io/),
 certificate by [SignPath Foundation](https://signpath.org/).
 
-- Authors: [Glen De Cauwsemaecker (@glendc)](https://glendc.com)
+- Authors: [Glen De Cauwsemaecker (@glendc)](https://www.glendc.com/)
 
 ### MacOS
 

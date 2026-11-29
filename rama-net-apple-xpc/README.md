@@ -16,7 +16,7 @@
 [license-apache-badge]: https://img.shields.io/badge/license-APACHE-blue.svg
 [license-apache-url]: https://github.com/plabayo/rama/blob/main/LICENSE-APACHE
 [rust-version-badge]: https://img.shields.io/badge/rustc-1.96+-blue?style=flat-square&logo=rust
-[rust-version-url]: https://www.rust-lang.org
+[rust-version-url]: https://rust-lang.org/
 [actions-badge]: https://github.com/plabayo/rama/actions/workflows/CI-status.yml/badge.svg?branch=main
 [actions-url]: https://github.com/plabayo/rama/actions/workflows/CI.yml
 
@@ -46,7 +46,7 @@ Primary Apple references:
 - XPC framework overview:
   <https://developer.apple.com/documentation/xpc>
 - Creating XPC services:
-  <https://developer.apple.com/documentation/xpc/creating_xpc_services>
+  <https://developer.apple.com/documentation/xpc/creating-xpc-services>
 - XPC connections:
   <https://developer.apple.com/documentation/xpc/xpc-connections?language=objc>
 - XPC updates, including peer requirement APIs:

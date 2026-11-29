@@ -28,4 +28,4 @@ service is slow or unavailable.
 
 [api]: https://ramaproxy.org/docs/rama/icap/index.html
 [example]: https://github.com/plabayo/rama/blob/main/examples/src/http_icap_proxy.rs
-[rfc]: https://www.rfc-editor.org/rfc/rfc3507
+[rfc]: https://www.rfc-editor.org/rfc/rfc3507.html

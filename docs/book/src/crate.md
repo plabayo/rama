@@ -12,7 +12,7 @@ for what to enable for a client, a server or a proxy.
 ## Quick Links
 
 * Crates Page: <https://crates.io/crates/rama>
-* Official Docs Page (for releases): <https://docs.rs/rama>
+* Official Docs Page (for releases): <https://docs.rs/rama/latest/rama/>
     * Edge (main branch): <https://ramaproxy.org/docs/rama/index.html>
 * Github repo: <https://github.com/plabayo/rama>
 
@@ -68,9 +68,9 @@ Most organisations running rama in production do so on a variety of Linux system
 
 | platform | tested | test platform |
 |----------|--------|---------------|
-| MacOS    | ✅     | developer machine (arm64) + [GitHub Action](https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners) (arm64 and intel) |
-| Linux    | ✅     | AMD x64 developer machine with Ubuntu 25 + [GitHub Action (Ubuntu 24.04)](https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners) (arm64 and amd64) |
-| Windows  | ✅     | Windows 11 AMD x64 developer machine + [GitHub Action](https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners) (arm64 and amd64) |
+| MacOS    | ✅     | developer machine (arm64) + [GitHub Action](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners) (arm64 and intel) |
+| Linux    | ✅     | AMD x64 developer machine with Ubuntu 25 + [GitHub Action (Ubuntu 24.04)](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners) (arm64 and amd64) |
+| Windows  | ✅     | Windows 11 AMD x64 developer machine + [GitHub Action](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners) (arm64 and amd64) |
 
 GNU/Linux binaries can also be cross-compiled from macOS and Windows using
 [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild). This is tested

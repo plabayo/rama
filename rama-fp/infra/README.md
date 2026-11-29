@@ -174,7 +174,7 @@ free credentials:
 
 | Variable                                    | From |
 | ------------------------------------------- | ---- |
-| `MAXMIND_ACCOUNT_ID` + `MAXMIND_LICENSE_KEY` | <https://www.maxmind.com/en/geolite2/signup> → Manage License Keys |
+| `MAXMIND_ACCOUNT_ID` + `MAXMIND_LICENSE_KEY` | <https://www.maxmind.com/en/create-account> → Manage License Keys |
 | `IP2LOCATION_TOKEN`                          | <https://lite.ip2location.com> → account Download page |
 
 ```sh

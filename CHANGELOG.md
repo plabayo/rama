@@ -1074,6 +1074,8 @@ as a compiled, compressed binary, so loading it only decodes.
     by Maarten Deprez).
   * Added a `no_std` hex module (`rama::utils::hex`) replacing the `hex` crate
     (#1171), and strict and case-sensitive `enum_builder!` modes (#1290).
+  * Added `rama::utils::fs::{atomic_write, atomic_write_sync}` to create or
+    replace a file atomically in an existing directory (#1381).
   * Added positional file reads with a sharded block cache
     (`rama::io::{ReadAt, ReadAtFiles, BlockCache}`) and an MMDB reader that
     follows file replacements without loading the database into memory
@@ -1232,7 +1234,13 @@ as a compiled, compressed binary, so loading it only decodes.
 * `ServeDir` no longer serves dot-prefixed and hidden entries by default, and
   its `HEAD` answers match `GET`. With precompressed variants configured, its
   `304` and `412` answers also carry `Vary: Accept-Encoding` (#1321, #1355,
-  #1359).
+  #1359). It ignores `Range` on `HEAD` and ranges in a unit other than
+  `bytes`, and the typed `Range` and `Content-Range` headers accept that unit
+  in any case (#1380).
+* Fixed the decompression layers matching only the first `Content-Encoding`
+  field, case-sensitively: a body with stacked codings is passed on undecoded
+  with its `Content-Encoding` and payload headers intact, and the compression
+  layer treats split and comma-separated codings alike (#1380).
 * Fixed TCP and Unix listeners spinning on accept errors such as `EMFILE`:
   they now back off, and binding a Unix socket only replaces stale socket files
   (#1321).

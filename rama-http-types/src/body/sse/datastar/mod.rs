@@ -7,7 +7,7 @@
 //! this module implements the event data types used from the server-side to send to the client,
 //! which makes use of this JS library.
 //!
-//! You can join the discord server of [🚀 Datastar] at <https://discord.gg/sGfFuw9k>,
+//! You can join the discord server of [🚀 Datastar] at <https://discord.com/invite/sGfFuw9k>,
 //! after which you can join [the #general-rust channel](https://discord.com/channels/1296224603642925098/1315397669954392146)
 //! for any datastar specific help.
 //!

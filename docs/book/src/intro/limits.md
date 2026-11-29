@@ -57,7 +57,7 @@ capacity. Deployments serving such allocations should use a broader prefix,
 raise the key bound, or both. You can also key on anything else with a plain
 closure extractor.
 
-See [/examples/src/http_rate_limit.rs](https://github.com/plabayo/rama/tree/main/examples/src/http_rate_limit.rs)
+See [/examples/src/http_rate_limit.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_rate_limit.rs)
 for all of the above in action, including the matcher policy map and the
 `429` + `Retry-After` mapping.
 
@@ -95,7 +95,7 @@ the same hooks serve other policies, such as byte accounting.
 HTTP/1.1 and HTTP/2 run over one byte stream instead: its throttle paces all
 the requests of a connection together, as HTTP/2 streams share that budget.
 
-See [/examples/src/tcp_listener_layers.rs](https://github.com/plabayo/rama/tree/main/examples/src/tcp_listener_layers.rs).
+See [/examples/src/tcp_listener_layers.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_listener_layers.rs).
 
 ## Pacing datagrams
 
@@ -108,7 +108,7 @@ or dropped: sending stays atomic and the budget is repaid before the next
 item is accepted. The `Stream` half is passed through untouched, so duplex
 transports stay bridgeable.
 
-See [/examples/src/udp_codec.rs](https://github.com/plabayo/rama/tree/main/examples/src/udp_codec.rs).
+See [/examples/src/udp_codec.rs](https://github.com/plabayo/rama/blob/main/examples/src/udp_codec.rs).
 
 ## UDP tunnels: CONNECT-UDP
 

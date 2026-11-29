@@ -6,7 +6,7 @@
         and then fill in slow fragments out-of-order — in the same response —
         as each fragment becomes ready. The page lays out instantly; each
         panel pops in when its data arrives.
-        <p>— <a href="https://developer.chrome.com/blog/declarative-partial-updates">developer.chrome.com</a></p>
+        <p>— <a href="https://developer.chrome.com/docs/web-platform/declarative-partial-updates">developer.chrome.com</a></p>
     </div>
 </div>
 

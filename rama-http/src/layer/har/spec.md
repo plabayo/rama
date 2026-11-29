@@ -10,8 +10,8 @@ This markdown document is a cleaned up export of the original source found at ti
 One of the goals of the HTTP Archive format is to be flexible enough so, it can be adopted across projects and various tools. This should allow effective processing and analyzing data coming from various sources. Notice that resulting HAR file can contain privacy & security sensitive data and user-agents should find some way to notify the user of this fact before they transfer the file to anyone else.
 
 - The format described below is based on HTTP Archive 1.1.
-- The format is based on [JSON](http://www.ietf.org/rfc/rfc4627.txt).
-- Please follow-up in the [newsgroup](http://groups.google.com/group/http-archive-specification?hl=en).
+- The format is based on [JSON](https://www.rfc-editor.org/rfc/rfc4627.txt).
+- Please follow-up in the [newsgroup](https://groups.google.com/g/http-archive-specification?hl=en).
 - An online [HAR viewer](http://www.softwareishard.com/blog/har-viewer/) is available.
 - Report any problems in the [issue list](https://code.google.com/archive/p/http-archive-specification/issues).
 - See [list of tools](http://www.softwareishard.com/blog/har-adopters/) supporting HAR.
@@ -107,7 +107,7 @@ This object represents list of exported pages.
 ]
 ```
 
-- _startedDateTime \[string\]_ - Date and time stamp for the beginning of the page load ([ISO 8601](http://www.w3.org/TR/NOTE-datetime) - YYYY-MM-DDThh:mm:ss.sTZD, e.g. 2009-07-24T19:20:30.45+01:00).
+- _startedDateTime \[string\]_ - Date and time stamp for the beginning of the page load ([ISO 8601](https://www.w3.org/TR/NOTE-datetime) - YYYY-MM-DDThh:mm:ss.sTZD, e.g. 2009-07-24T19:20:30.45+01:00).
 - _id \[string\]_ - Unique identifier of a page within the [log](#log). Entries use it to refer the parent page.
 - _title \[string\]_ - Page title.
 - _pageTimings\[object\]_ - Detailed timing info about page load.
@@ -162,7 +162,7 @@ However the reader application should always make sure the array is sorted (if r
 ```
 
 - _pageref \[string, unique, optional\]_ - Reference to the parent page. Leave out this field if the application does not support grouping by pages.
-- _startedDateTime \[string\]_ - Date and time stamp of the request start ([ISO 8601](http://www.w3.org/TR/NOTE-datetime) - YYYY-MM-DDThh:mm:ss.sTZD).
+- _startedDateTime \[string\]_ - Date and time stamp of the request start ([ISO 8601](https://www.w3.org/TR/NOTE-datetime) - YYYY-MM-DDThh:mm:ss.sTZD).
 - _time \[number\]_ - Total elapsed time of the request in milliseconds. This is the sum of all timings available in the timings object (i.e. not including -1 values) .
 - _request \[object\]_ - Detailed info about the request.
 - _response \[object\]_ - Detailed info about the response.
@@ -269,7 +269,7 @@ This object contains list of all cookies (used in [request](#request) and [respo
 - _value \[string\]_ - The cookie value.
 - _path \[string, optional\]_ - The path pertaining to the cookie.
 - _domain \[string, optional\]_ - The host of the cookie.
-- _expires \[string, optional\]_ - Cookie expiration time. ([ISO 8601](http://www.w3.org/TR/NOTE-datetime) - YYYY-MM-DDThh:mm:ss.sTZD, e.g. 2009-07-24T19:20:30.123+02:00).
+- _expires \[string, optional\]_ - Cookie expiration time. ([ISO 8601](https://www.w3.org/TR/NOTE-datetime) - YYYY-MM-DDThh:mm:ss.sTZD, e.g. 2009-07-24T19:20:30.123+02:00).
 - _httpOnly \[boolean, optional\]_ - Set to true if the cookie is HTTP only, false otherwise.
 - _secure \[boolean, optional\]_ (new in 1.2) - True if the cookie was transmitted over ssl, false otherwise.
 - _comment \[string, optional\]_ (new in 1.2) - A comment provided by the user or the application.
@@ -587,7 +587,7 @@ In this example a tool throws an exception if the version is e.g.: 0.8, 0.9, 1.0
 
 ### HAR With Padding
 
-Support for [JSONP](http://en.wikipedia.org/wiki/JSON#JSONP) (JSON with padding) is not part of the core HAR spec. However, it represents very good feature for consuming HAR files online.
+Support for [JSONP](https://en.wikipedia.org/wiki/JSON#JSONP) (JSON with padding) is not part of the core HAR spec. However, it represents very good feature for consuming HAR files online.
 
 In order to server HAR files online the URL might include a callback URL parameter that should wrap HAR into a callback to a function (you might want to use \*.harp extension for HAR files with padding).
 
@@ -608,4 +608,4 @@ Compression of the HAR file is not part of the core HAR spec. However, in order 
 
 Anyway, an application supporting HAR, is not required to support compressed HAR files. If the application doesn't support compressed HAR then it's the responsibility of the user to decompress before passing the HAR file into it.
 
-[HTTP Compression](http://en.wikipedia.org/wiki/HTTP_compression) is one of the best practices how to speed up web applications and it's also recommended for HAR files.
+[HTTP Compression](https://en.wikipedia.org/wiki/HTTP_compression) is one of the best practices how to speed up web applications and it's also recommended for HAR files.

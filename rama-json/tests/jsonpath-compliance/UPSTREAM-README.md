@@ -1,7 +1,7 @@
 # JSONPath Compliance Test Suite
 
 This Compliance Test Suite may be used to test implementations of JSONPath
-[RFC 9535](https://www.rfc-editor.org/rfc/rfc9535).
+[RFC 9535](https://www.rfc-editor.org/rfc/rfc9535.html).
 
 See [cts.json](cts.json) for the Compliance Test Suite.
 

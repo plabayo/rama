@@ -199,8 +199,9 @@ check-nostd:
     cargo check -p rama --no-default-features --features icap --target x86_64-unknown-none
     cargo check -p rama --no-default-features --features net --target x86_64-unknown-none
 
+# Tracked files only, as in the Links workflow's fresh checkout.
 check-links:
-    lychee .
+    git ls-files -z '*.md' '*.html' '*.rst' | RUST_LOG= xargs -0 lychee --no-progress --max-concurrency 8
 
 # HTTP and native relays resolve without user-agent profile support (cargo tree only).
 check-http-features:

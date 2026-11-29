@@ -5,11 +5,11 @@
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>https://ramaproxy.org/docs/rama</loc>
+    <loc>https://ramaproxy.org/docs/rama/</loc>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://ramaproxy.org/book</loc>
+    <loc>https://ramaproxy.org/book/</loc>
     <priority>0.8</priority>
   </url>
 </urlset>

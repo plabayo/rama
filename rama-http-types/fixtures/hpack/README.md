@@ -3,7 +3,7 @@
 ## Spec
 
 HPACK: Header Compression for HTTP/2
-https://tools.ietf.org/html/rfc7541
+https://www.rfc-editor.org/rfc/rfc7541.html
 
 
 ## Directory

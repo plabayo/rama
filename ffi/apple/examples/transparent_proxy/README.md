@@ -781,7 +781,7 @@ The test harness wires no storage directory through, so it stays plain.
 The trace is a self-describing binary stream from
 [`dial9`](https://github.com/dial9-rs/dial9).
 Triage with `dial9-viewer` (GUI timeline), or decode programmatically
-with [`dial9-trace-format`](https://docs.rs/dial9-trace-format). Follow
+with [`dial9-trace-format`](https://docs.rs/dial9-trace-format/latest/dial9_trace_format/). Follow
 the upstream docs for current install + command surface.
 
 The extension emits structured `tracing` events on the

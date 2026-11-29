@@ -242,7 +242,7 @@ fn decode_entity(body: &str) -> Option<char> {
 /// placeholder in a [Chrome declarative partial updates] shell. The name is
 /// HTML-escaped via [`escape_into`] on render.
 ///
-/// [Chrome declarative partial updates]: https://developer.chrome.com/blog/declarative-partial-updates
+/// [Chrome declarative partial updates]: https://developer.chrome.com/docs/web-platform/declarative-partial-updates
 #[inline]
 pub fn marker<S: AsRef<str>>(name: S) -> Marker<S> {
     Marker(name)

@@ -79,5 +79,5 @@ versions and the [edge docs] for the API on `main`.
 [HTTP services]: https://ramaproxy.org/book/web_servers.html
 [Rama CLI]: https://ramaproxy.org/book/deploy/rama-cli.html
 [project README]: https://github.com/plabayo/rama#how-the-pieces-fit-together
-[docs.rs]: https://docs.rs/rama
-[edge docs]: https://ramaproxy.org/docs/rama
+[docs.rs]: https://docs.rs/rama/latest/rama/
+[edge docs]: https://ramaproxy.org/docs/rama/

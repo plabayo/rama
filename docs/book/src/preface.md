@@ -126,5 +126,5 @@ You can get help, share ideas and follow development in several places:
 
 The latest API documentation is available at:
 
-* Stable docs: [https://docs.rs/rama](https://docs.rs/rama)
+* Stable docs: [https://docs.rs/rama](https://docs.rs/rama/latest/rama/)
 * Edge docs (main branch): [https://ramaproxy.org/docs/rama/index.html](https://ramaproxy.org/docs/rama/index.html)

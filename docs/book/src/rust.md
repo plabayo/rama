@@ -3,7 +3,7 @@
 <div class="book-article-intro">
     <img src="./img/llama_rust.jpeg" alt="artistical representation of a llama on top of a crab">
     <div>
-        Rama (ラマ) is built using <a href="https://www.rust-lang.org/">Rust</a>, a language empowering
+        Rama (ラマ) is built using <a href="https://rust-lang.org/">Rust</a>, a language empowering
         everyone to build reliable and efficient software. Rama is developed and maintained by
         <a href="https://plabayo.tech/">Plabayo</a>, a Free and Open Source software R&D and Consultancy studio,
         with a deep appreciation for Rust.
