@@ -989,7 +989,7 @@ mod tests {
 
     #[cfg(feature = "embed-profiles")]
     #[test]
-    fn embedded_derived_offers_match_whole_ordinary_offers() {
+    fn embedded_derived_offers_follow_whole_capture_evidence() {
         let mut counts = BTreeMap::new();
         for analysis in
             decode_compiled_profiles(include_bytes!("../../format/embed_profiles.bin")).unwrap()
@@ -1039,13 +1039,20 @@ mod tests {
                 if !cache.ech_connection(&analysis, index) {
                     continue;
                 }
-                for variant in scope.observations.variants.iter() {
+                for (variant_index, variant) in scope.observations.variants.iter().enumerate() {
                     let value = variant.value.canonical().unwrap();
                     let mut joint =
                         JointCapture::from_canonical(&value, JointCaptureLimits::default())
                             .unwrap();
-                    let outer = connection_hellos(variant).unwrap().outer.unwrap();
-                    if evidence.transport(outer.transport).offers.is_empty() {
+                    let mut captured_outer = connection_hellos(variant)
+                        .unwrap()
+                        .outer
+                        .unwrap()
+                        .with_grease_placeholders()
+                        .unwrap();
+                    let transport = captured_outer.transport;
+                    let ordinary = evidence.transport(transport);
+                    if ordinary.offers.is_empty() {
                         continue;
                     }
                     let captured_version = joint
@@ -1061,20 +1068,34 @@ mod tests {
                             .flight
                             .version
                         });
-                    let ordinary_has_ech =
-                        evidence
-                            .transport(outer.transport)
-                            .offers
-                            .iter()
-                            .any(|offer| {
-                                offer.extensions.iter().any(|(id, _)| {
-                                    *id == u16::from(ExtensionId::ENCRYPTED_CLIENT_HELLO)
-                                })
-                            });
-                    derived::derive(&mut joint, cache.ordinary_evidence(&analysis), || {
-                        database.family_evidence(analysis.id)
-                    })
-                    .unwrap();
+                    let ech_id = u16::from(ExtensionId::ENCRYPTED_CLIENT_HELLO);
+                    let ordinary_has_ech = ordinary
+                        .offers
+                        .iter()
+                        .any(|offer| offer.extensions.iter().any(|(id, _)| *id == ech_id));
+                    assert_eq!(
+                        cache.grease_variant(&analysis, index, variant_index),
+                        evidence.covers(&captured_outer),
+                        "GREASE eligibility must use the captured outer and strict ordinary evidence"
+                    );
+                    if !ordinary_has_ech {
+                        captured_outer.extensions = captured_outer
+                            .extensions
+                            .into_vec()
+                            .into_iter()
+                            .filter(|extension| extension.id != ech_id)
+                            .collect();
+                    }
+                    let captured_shape = OfferShape::of(&captured_outer);
+                    let matches_ordinary = ordinary
+                        .offers
+                        .iter()
+                        .any(|offer| offer.same_contents(&captured_shape));
+                    let order =
+                        derived::derive(&mut joint, cache.ordinary_evidence(&analysis), || {
+                            database.family_evidence(analysis.id)
+                        })
+                        .unwrap();
                     assert_eq!(joint.ech_outer_slot().is_some(), ordinary_has_ech);
                     if let Some(version) = captured_version {
                         let flight = joint
@@ -1104,10 +1125,19 @@ mod tests {
                     .unwrap()
                     .with_grease_placeholders()
                     .unwrap();
-                    let actual = OfferShape::of(&outer);
-                    let expected = &evidence.transport(outer.transport).offers;
                     let family = &analysis.key.client;
-                    let transport = outer.transport;
+                    assert_eq!(outer.transport, transport, "{family}: capture transport");
+                    let anchors = |extension: &&TlsCapturedExtension| {
+                        extension.id == u16::from(ExtensionId::TRUST_ANCHORS)
+                    };
+                    assert!(
+                        outer
+                            .extensions
+                            .iter()
+                            .filter(anchors)
+                            .eq(captured_outer.extensions.iter().filter(anchors)),
+                        "{family} {transport:?}: captured trust anchors"
+                    );
                     if transport == TlsCaptureTransport::Quic {
                         let length = outer
                             .extensions
@@ -1129,53 +1159,71 @@ mod tests {
                             "{family} {transport:?}: quic_parameters tuple"
                         );
                     }
-                    assert!(
-                        expected
-                            .iter()
-                            .any(|offer| offer.protocol_version == actual.protocol_version),
-                        "{family} {transport:?}: protocol_version"
-                    );
-                    assert!(
-                        expected.iter().any(|offer| offer.ciphers == actual.ciphers),
-                        "{family} {transport:?}: ciphers"
-                    );
-                    assert!(
-                        expected
-                            .iter()
-                            .any(|offer| offer.compression == actual.compression),
-                        "{family} {transport:?}: compression"
-                    );
-                    for extension in &actual.extensions {
+                    let (whole_ordinary, whole_captured) = counts
+                        .entry((family.clone(), transport == TlsCaptureTransport::Quic))
+                        .or_insert((0usize, 0usize));
+                    if matches_ordinary {
                         assert!(
-                            expected
-                                .iter()
-                                .any(|offer| offer.extensions.contains(extension)),
-                            "{family} {transport:?}: extension {} {:?}",
-                            extension.0,
-                            extension.1
+                            evidence.covers(&outer),
+                            "{family} {transport:?}: whole ordinary offer and varying evidence"
                         );
+                        *whole_ordinary += 1;
+                    } else {
+                        // Without a matching ordinary offer, the captured outer supplies the
+                        // complete fixed shape and its order. Only ECH and QUIC parameters
+                        // can take values from the separately observed ordinary evidence.
+                        assert!(
+                            order.is_none(),
+                            "{family} {transport:?}: unsupported order rule"
+                        );
+                        assert!(
+                            OfferShape::of(&outer).same_contents(&captured_shape),
+                            "{family} {transport:?}: whole captured outer offer"
+                        );
+                        assert_eq!(
+                            outer.extensions.len(),
+                            captured_outer.extensions.len(),
+                            "{family} {transport:?}: captured extension count"
+                        );
+                        for (actual, captured) in
+                            outer.extensions.iter().zip(&captured_outer.extensions)
+                        {
+                            assert_eq!(
+                                actual.id, captured.id,
+                                "{family} {transport:?}: captured extension order"
+                            );
+                            if !varies(captured.id) {
+                                assert_eq!(
+                                    actual.value, captured.value,
+                                    "{family} {transport:?}: captured extension {} contents",
+                                    captured.id
+                                );
+                            }
+                        }
+                        assert!(
+                            outer
+                                .extensions
+                                .iter()
+                                .filter(|ext| varies(ext.id))
+                                .all(|ext| {
+                                    ordinary
+                                        .varying
+                                        .iter()
+                                        .any(|(id, value)| *id == ext.id && *value == ext.value)
+                                }),
+                            "{family} {transport:?}: varying extension evidence"
+                        );
+                        *whole_captured += 1;
                     }
-                    assert!(
-                        evidence.covers(&outer),
-                        "{family} {transport:?}: whole offer or varying extension {:?}",
-                        outer.extensions
-                    );
-                    *counts
-                        .entry((
-                            family.clone(),
-                            if transport == TlsCaptureTransport::Tcp {
-                                "tcp"
-                            } else {
-                                "quic"
-                            },
-                        ))
-                        .or_insert(0) += 1;
                 }
             }
         }
-        for ((family, transport), count) in &counts {
-            eprintln!("{family} {transport}: {count} matched, 0 diverged");
+        for ((family, quic), (ordinary, captured_outer)) in &counts {
+            let transport = if *quic { "quic" } else { "tcp" };
+            eprintln!(
+                "{family} {transport}: {ordinary} whole ordinary, {captured_outer} captured outer"
+            );
         }
-        assert!(!counts.is_empty());
+        assert!(counts.values().any(|(ordinary, _)| *ordinary > 0));
     }
 }
