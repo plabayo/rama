@@ -71,6 +71,18 @@ fn receive_messages() {
     );
 }
 
+#[test]
+fn a_registered_bad_gateway_close_reaches_the_client() {
+    let incoming = Cursor::new(b"\x88\x0d\x03\xf6bad gateway");
+    let mut socket = WebSocket::from_raw_socket(WriteMoc::new(incoming), Role::Client, None);
+
+    let Message::Close(Some(frame)) = socket.read().unwrap() else {
+        panic!("expected a close frame");
+    };
+    assert_eq!(u16::from(frame.code), 1014);
+    assert_eq!(frame.reason.as_str(), "bad gateway");
+}
+
 #[cfg(feature = "compression")]
 #[test]
 #[traced_test]
