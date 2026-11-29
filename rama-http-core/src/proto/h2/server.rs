@@ -66,6 +66,8 @@ pub(crate) struct Config {
     pub(crate) send_alt_svc: bool,
     pub(crate) observe_early_frames: bool,
     pub(crate) max_concurrent_streams: Option<u32>,
+    pub(crate) max_concurrent_reset_streams: Option<usize>,
+    pub(crate) reset_stream_duration: Option<Duration>,
     pub(crate) max_pending_accept_reset_streams: Option<usize>,
     pub(crate) refused_stream_budget: Option<RateBudget>,
     pub(crate) data_frame_budget: Option<usize>,
@@ -92,6 +94,8 @@ impl Default for Config {
             send_alt_svc: false,
             observe_early_frames: false,
             max_concurrent_streams: Some(200),
+            max_concurrent_reset_streams: None,
+            reset_stream_duration: None,
             max_pending_accept_reset_streams: None,
             refused_stream_budget: Some(DEFAULT_REFUSED_STREAM_BUDGET),
             data_frame_budget: None,
@@ -105,6 +109,49 @@ impl Default for Config {
             header_read_timeout: Some(HeaderReadTimeout::default()),
             idle_timeout: Some(IdleTimeout::default()),
         }
+    }
+}
+
+impl Config {
+    pub(crate) fn new_h2_builder(&self) -> crate::h2::server::Builder {
+        let mut builder = crate::h2::server::Builder::default()
+            .with_initial_window_size(self.initial_stream_window_size)
+            .with_initial_connection_window_size(self.initial_conn_window_size)
+            .with_max_frame_size(self.max_frame_size)
+            .with_max_header_list_size(self.max_header_list_size)
+            .with_max_headers(self.max_headers)
+            .maybe_with_refused_stream_budget(self.refused_stream_budget)
+            .maybe_with_data_frame_budget(self.data_frame_budget)
+            .with_max_send_buffer_size(self.max_send_buffer_size);
+
+        if let Some(max) = self.max_concurrent_streams {
+            builder.set_max_concurrent_streams(max);
+        }
+        if let Some(size) = self.header_table_size {
+            builder.set_header_table_size(size);
+        }
+
+        if let Some(max) = self.max_concurrent_reset_streams {
+            builder.set_max_concurrent_reset_streams(max);
+        }
+        if let Some(duration) = self.reset_stream_duration {
+            builder.set_reset_stream_duration(duration);
+        }
+
+        if let Some(max) = self.max_pending_accept_reset_streams {
+            builder.set_max_pending_accept_reset_streams(max);
+        }
+
+        if self.enable_connect_protocol {
+            builder.set_enable_connect_protocol();
+        }
+
+        if let Some(settings) = &self.initial_settings {
+            builder.set_initial_settings(settings.clone());
+        }
+        builder.set_alt_svc(self.send_alt_svc);
+        builder.set_observe_early_frames(self.observe_early_frames);
+        builder
     }
 }
 
@@ -172,37 +219,7 @@ where
         scope: WeakScope,
         mut timer: ConnTimer,
     ) -> Self {
-        let mut builder = crate::h2::server::Builder::default()
-            .with_initial_window_size(config.initial_stream_window_size)
-            .with_initial_connection_window_size(config.initial_conn_window_size)
-            .with_max_frame_size(config.max_frame_size)
-            .with_max_header_list_size(config.max_header_list_size)
-            .with_max_headers(config.max_headers)
-            .maybe_with_refused_stream_budget(config.refused_stream_budget)
-            .maybe_with_data_frame_budget(config.data_frame_budget)
-            .with_max_send_buffer_size(config.max_send_buffer_size);
-
-        if let Some(max) = config.max_concurrent_streams {
-            builder.set_max_concurrent_streams(max);
-        }
-        if let Some(size) = config.header_table_size {
-            builder.set_header_table_size(size);
-        }
-
-        if let Some(max) = config.max_pending_accept_reset_streams {
-            builder.set_max_pending_accept_reset_streams(max);
-        }
-
-        if config.enable_connect_protocol {
-            builder.set_enable_connect_protocol();
-        }
-
-        if let Some(settings) = &config.initial_settings {
-            builder.set_initial_settings(settings.clone());
-        }
-        builder.set_alt_svc(config.send_alt_svc);
-        builder.set_observe_early_frames(config.observe_early_frames);
-        let handshake = builder.handshake(io);
+        let handshake = config.new_h2_builder().handshake(io);
 
         let bdp = config
             .adaptive_window

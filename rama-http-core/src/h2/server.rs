@@ -279,7 +279,7 @@ pub struct Builder {
     observe_early_frames: bool,
 
     /// Maximum number of locally reset streams to keep at a time.
-    reset_stream_max: usize,
+    reset_stream_max: Option<usize>,
 
     /// Maximum number of remotely reset streams to allow in the pending
     /// accept queue.
@@ -896,7 +896,7 @@ impl Builder {
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             send_alt_svc: false,
             observe_early_frames: false,
-            reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
+            reset_stream_max: None,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
             initial_settings: None,
             settings: Settings::default(),
@@ -906,6 +906,11 @@ impl Builder {
             refused_stream_budget: Some(DEFAULT_REFUSED_STREAM_BUDGET),
             data_frame_budget: proto::DataFrameBudget::Auto,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_retention(&self) -> (Option<usize>, Duration) {
+        (self.reset_stream_max, self.reset_stream_duration)
     }
 
     rama_utils::macros::generate_set_and_with! {
@@ -1174,15 +1179,19 @@ impl Builder {
         /// to implement the behavior. This state grows linearly with the number of
         /// streams that are locally reset.
         ///
-        /// The `max_concurrent_reset_streams` setting configures sets an upper
+        /// The `max_concurrent_reset_streams` setting sets an upper
         /// bound on the amount of state that is maintained. When this max value is
         /// reached, the oldest reset stream is purged from memory.
         ///
-        /// Once the stream has been fully purged from memory, any additional frames
-        /// received for that stream will result in a connection level protocol
-        /// error, forcing the connection to terminate.
+        /// Once the stream has been purged, subsequent frames follow the normal
+        /// rules for closed streams.
         ///
-        /// The default value is 50.
+        /// By default, this limit is twice the effective local
+        /// [maximum concurrent streams], bounded between 50 and 8192. If the
+        /// connection has no such limit, the default is 8192. An explicit
+        /// override can be zero or exceed 8192.
+        ///
+        /// [maximum concurrent streams]: Self::with_max_concurrent_streams
         ///
         /// # Examples
         ///
@@ -1205,7 +1214,7 @@ impl Builder {
         /// # pub fn main() {}
         /// ```
         pub fn max_concurrent_reset_streams(mut self, max: usize) -> Self {
-            self.reset_stream_max = max;
+            self.reset_stream_max = Some(max);
             self
         }
     }
@@ -1246,8 +1255,10 @@ impl Builder {
         ///
         /// Small DATA frames consume this budget. The budget is restored when
         /// buffered frames are consumed by the application, while sufficiently
-        /// large frames may also restore budget. Empty DATA frames are limited
-        /// separately and do not consume this budget.
+        /// large frames may also restore budget. Each stream starts with an
+        /// allowance for one empty DATA frame without END_STREAM. Receiving
+        /// nonempty DATA for delivery restores that allowance. Additional empty
+        /// frames count toward a separate connection-wide limit.
         ///
         /// When this budget is exhausted, the connection is closed with
         /// `ENHANCE_YOUR_CALM`.
@@ -1342,11 +1353,10 @@ impl Builder {
         /// this state will be maintained in memory. Once the duration elapses, the
         /// stream state is purged from memory.
         ///
-        /// Once the stream has been fully purged from memory, any additional frames
-        /// received for that stream will result in a connection level protocol
-        /// error, forcing the connection to terminate.
+        /// Once the stream has been purged, subsequent frames follow the normal
+        /// rules for closed streams.
         ///
-        /// The default value is 30 seconds.
+        /// The default value is 5 seconds.
         ///
         /// # Examples
         ///
