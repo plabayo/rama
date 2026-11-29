@@ -61,40 +61,47 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
-        self.acks.insert(range);
+        if range.start == base_offset && self.acks.is_empty() {
+            self.advance((range.end - range.start) as usize);
+            return;
+        }
 
+        self.acks.insert(range);
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             #[expect(
                 clippy::unwrap_used,
                 reason = "the `while` condition just observed `acks.min() == Some(..)`"
             )]
             let prefix = self.acks.pop_min().unwrap();
-            let mut to_advance = (prefix.end - prefix.start) as usize;
+            self.advance((prefix.end - prefix.start) as usize);
+        }
+    }
 
-            self.unacked_len -= to_advance;
-            while to_advance > 0 {
-                #[expect(
-                    clippy::expect_used,
-                    reason = "`unacked_len` counts exactly the bytes in `unacked_segments`, so `to_advance > 0` implies a front segment"
-                )]
-                let front = self
-                    .unacked_segments
-                    .front_mut()
-                    .expect("Expected buffered data");
+    /// Release an acknowledged prefix from the buffered data.
+    fn advance(&mut self, mut to_advance: usize) {
+        self.unacked_len -= to_advance;
+        while to_advance > 0 {
+            #[expect(
+                clippy::expect_used,
+                reason = "the bytes being advanced are present in unacked_segments"
+            )]
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
 
-                if front.data.len() <= to_advance {
-                    to_advance -= front.data.len();
-                    self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
+            if front.data.len() <= to_advance {
+                to_advance -= front.data.len();
+                self.unacked_segments.pop_front();
+                self.front_trimmed = 0;
 
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
-                    }
-                } else {
-                    front.data.advance(to_advance);
-                    self.front_trimmed += to_advance;
-                    to_advance = 0;
+                if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+                    self.unacked_segments.shrink_to_fit();
                 }
+            } else {
+                front.data.advance(to_advance);
+                self.front_trimmed += to_advance;
+                to_advance = 0;
             }
         }
     }

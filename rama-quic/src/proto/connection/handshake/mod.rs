@@ -194,6 +194,9 @@ impl Connection {
                 self.qlog_connection_error(now, error);
                 self.qlog_discarded(now);
             })?;
+        if self.state.is_closed() {
+            self.finish_close_transition(now);
+        }
         self.qlog_observe_state(now);
         if let Some(data) = remaining {
             self.handle_coalesced(now, remote, local, ecn, &data);

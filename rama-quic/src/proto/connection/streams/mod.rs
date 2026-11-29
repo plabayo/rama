@@ -183,6 +183,32 @@ pub(crate) struct RecvStream<'a> {
 }
 
 impl RecvStream<'_> {
+    pub(crate) fn set_receive_window(
+        &mut self,
+        window: VarInt,
+    ) -> Result<ShouldTransmit, ClosedStream> {
+        // An idle peer stream may have a reserved slot, but applications cannot tune it until
+        // the peer has opened it. A missing slot can also mean the receive half closed.
+        if self.state.is_unopened_remote(self.id) {
+            return Err(ClosedStream::new());
+        }
+        let initial_window = self.state.receive_window_for(self.id);
+        let slot = self
+            .state
+            .recv
+            .get_mut(&self.id)
+            .ok_or_else(ClosedStream::new)?;
+        let stream = get_or_insert_recv(initial_window)(slot);
+        if !stream.can_send_flow_control() {
+            return Err(ClosedStream::new());
+        }
+        let transmit = stream.set_receive_window(window);
+        if transmit.should_transmit() {
+            self.pending.max_stream_data.insert(self.id);
+        }
+        Ok(transmit)
+    }
+
     /// Whether an authenticated 0-RTT STREAM frame has reached this stream.
     pub(crate) fn received_early(&self) -> bool {
         self.state

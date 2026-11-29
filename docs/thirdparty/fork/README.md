@@ -67,13 +67,16 @@ as a distant relative.
 
 ### quinn-rs
 
-- <https://github.com/quinn-rs/quinn/tree/0f9432f7c1cab0ea1469d02a935a89dae28693b7>
+- <https://github.com/quinn-rs/quinn/tree/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea>
   - QUIC transport adapted into `rama-quic`, reusing Rama's UDP, TLS, runtime and
     utilities while preserving useful upstream structure.
-  - reviewed against upstream `main` (`0f9432f`, 2026-11-20): the client bounds Retry tokens and
+  - reviewed against upstream `main` (`2abc5bc`, 2026-11-29): the client bounds Retry tokens and
     rejects inbound 0-RTT before packet buffering or decryption. Rama holds early handshake
-    and 1-RTT packets within per-connection packet and byte limits. Not carried over are
-    DATA_BLOCKED/STREAM_DATA_BLOCKED emission, the pending-incoming server-config snapshot, the
+    and 1-RTT packets within per-connection packet and byte limits. The first Initial's close
+    starts draining, repeated stream resets validate the final size without charging flow control
+    again, and in-order ACKs can release queued data without updating the ACK range set.
+  - Earlier review decisions omit DATA_BLOCKED/STREAM_DATA_BLOCKED emission, the
+    pending-incoming server-config snapshot, the
     DATAGRAM-instead-of-PING tail-loss probe, the assembler's sorted `VecDeque` storage,
     lazily allocated remote stream slots, padding Initial datagrams to `min_mtu` (the profile decides the
     Initial size), and the batched `Connection::read_datagrams` (rama's per-datagram admission
@@ -83,8 +86,8 @@ as a distant relative.
     including Initials that arrive before or during the accept (a ClientHello spanning
     several datagrams), so the handshake signature never holds the lock.
   - License:
-    - Original: <https://github.com/quinn-rs/quinn/blob/0f9432f7c1cab0ea1469d02a935a89dae28693b7/LICENSE-MIT>
-      and <https://github.com/quinn-rs/quinn/blob/0f9432f7c1cab0ea1469d02a935a89dae28693b7/LICENSE-APACHE>
+    - Original: <https://github.com/quinn-rs/quinn/blob/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea/LICENSE-MIT>
+      and <https://github.com/quinn-rs/quinn/blob/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea/LICENSE-APACHE>
     - Type: MIT OR Apache-2.0 (Copyright (c) 2018 The quinn Developers)
     - Copy: [./licenses/quinn/LICENSE-MIT](./licenses/quinn/LICENSE-MIT),
       [./licenses/quinn/LICENSE-APACHE](./licenses/quinn/LICENSE-APACHE)
@@ -210,14 +213,14 @@ not be kept in sync with upstream — they are now part of `rama`.
 
 ## Relative Forks
 
-- <https://github.com/quinn-rs/quinn/tree/0f9432f7c1cab0ea1469d02a935a89dae28693b7/quinn-udp>
+- <https://github.com/quinn-rs/quinn/tree/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea/quinn-udp>
   - Generic UDP socket code adapted for Rama.
-  - reviewed against upstream `main` (`0f9432f`, 2026-11-20): not carried over are the opt-in
-    Linux transport-error queue (`IP_RECVERR` stays off), the WASI backend, and building the
-    Windows socket state before `bind`; truncated control data marks the datagram truncated
-    (so it is dropped) instead of failing the socket.
+  - Reviewed against upstream `main` (`2abc5bc`, 2026-11-29). Rama pairs the socket and its UDP
+    state under one shared owner. Its Linux ICMP receiver enables the transport error queue for
+    the lifetime of that receiver. Rama builds the Windows socket state after `bind` and drops
+    datagrams with truncated control data. WASI is outside the supported socket backends.
   - License:
-    - Original: <https://github.com/quinn-rs/quinn/blob/0f9432f7c1cab0ea1469d02a935a89dae28693b7/LICENSE-MIT>
+    - Original: <https://github.com/quinn-rs/quinn/blob/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/quinn-udp](./licenses/quinn-udp)
 - <https://github.com/tokio-rs/axum/tree/8d60d69eb195dad2f983926ab11fc91a79b98e06>

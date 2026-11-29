@@ -308,6 +308,32 @@ impl RecvStream {
         Ok(())
     }
 
+    /// Override this stream's receive window.
+    ///
+    /// This affects only stream-level flow control. The peer is still limited by the
+    /// connection's receive window. Reducing this window, including to zero, preserves credit
+    /// already advertised. Reads replenish credit once the new window permits a larger limit.
+    ///
+    /// Returns [`ClosedStream`] if this receive half or its connection is closed, or if the
+    /// peer has already declared the final size of this stream.
+    pub fn set_receive_window(&mut self, window: impl Into<VarInt>) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.state.lock();
+        if self.all_data_read
+            || conn.inner.is_closed()
+            || (self.is_0rtt && conn.check_0rtt().is_err())
+        {
+            return Err(ClosedStream::new());
+        }
+        let transmit = conn
+            .inner
+            .recv_stream(self.stream)
+            .set_receive_window(window.into())?;
+        if transmit.should_transmit() {
+            conn.wake();
+        }
+        Ok(())
+    }
+
     /// Whether this stream used replayable early data.
     ///
     /// Locally opened client streams retain their early admission. Incoming streams

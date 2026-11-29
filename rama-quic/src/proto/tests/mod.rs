@@ -2879,8 +2879,14 @@ fn instant_close_1() {
         VarInt::from_u32(0),
         Bytes::new(),
     );
+    let started = pair.time;
     pair.drive();
     let server_ch = pair.server.assert_accept();
+    assert!(pair.server_conn_mut(server_ch).is_drained());
+    assert!(
+        pair.time - started < Duration::from_secs(10),
+        "the first packet's close must drain before the idle timeout"
+    );
     match pair.client_conn_mut(client_ch).poll() {
         None => {}
         other => panic!("assertion failed: `{other:?}` does not match `None`"),
