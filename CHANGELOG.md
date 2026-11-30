@@ -633,7 +633,8 @@ stays at 1.96 and the edition at 2024.
   `with_dial9_attach_options`, and `--cfg tokio_unstable` is optional (#1147, by
   Julián Montes de Oca). The OpenTelemetry re-exports moved to `opentelemetry`
   0.33 and `tracing-opentelemetry` 0.34, and `rama::tls::boring::core`
-  re-exports rama-boring 0.8, a breaking release with soundness fixes.
+  re-exports rama-boring 0.9, a breaking release with soundness fixes and an
+  updated BoringSSL.
 * **Network and CLI defaults**: `TCP_NODELAY` is on for TCP sockets Rama
   creates (set `tcp_no_delay` in `SocketOptions` to change it). The proxy
   started by `rama serve proxy` serves HTTP and SOCKS5 on `--bind` by default
@@ -670,7 +671,9 @@ request is proxied.
   with `with_socks5()`, `with_http_connect()`, `with_http_forward()` and
   `with_http_connect_udp()`. What used to be a custom transport or TLS
   connector for proxies is a stage of this builder (`with_custom_tcp_connector`,
-  `with_custom_tls_connector`, `map_connector(..)`).
+  `with_custom_tls_connector`, `map_connector(..)`), and
+  `with_custom_connector(layer)` wraps the connector built so far at any stage,
+  the HTTP connector towards proxies included (#1376, by Brecht Stamper).
 * **Custom proxy connectors**: a proxy method is a connector over a
   `ProxyDialer`, which dials the connection to the proxy for an origin
   request (`ConnectorService<ProxyDialRequest>`). `::new(connector)` and the
@@ -924,7 +927,7 @@ as a compiled, compressed binary, so loading it only decodes.
   * Profile replay and the BoringSSL MITM relay reproduce legacy hellos: TLS
     1.1 and 1.0 when the captured or mirrored hello lists them (other clients
     and servers keep TLS 1.2 as minimum), the 3DES and CBC cipher suites and
-    RFC 7919 FFDHE groups that rama-boring 0.8 adds (off by default), and
+    RFC 7919 FFDHE groups that rama-boring adds since 0.8 (off by default), and
     `extended_master_secret` without `renegotiation_info`
     (`BoringExtensionPresence::omit_renegotiation_info`), also through
     `TlsClientConfig::new_from_client_hello`. Values the backend cannot
@@ -1130,7 +1133,8 @@ as a compiled, compressed binary, so loading it only decodes.
   places them itself (#1258).
 * The embedded user-agent profiles are a compiled, compressed set that is
   analysed at export time, so loading only decodes it. The set was refreshed
-  throughout the cycle (#1258, #1282, #1286, #1310, #1329, #1355, #1364).
+  throughout the cycle (#1258, #1282, #1286, #1310, #1329, #1355, #1364,
+  #1382).
   `rama ua export --embed` reads every profile and reports what it leaves out
   and why (`-v` lists them).
 * Profile emulation offers a secure TCP request without a target version or
@@ -1180,13 +1184,16 @@ as a compiled, compressed binary, so loading it only decodes.
 * Endpoint diagnostics explain the `From<Rejection>` requirement, and
   streaming-body plumbing is shared across the rewrite and capture layers
   (#1189, #1244, by Abdelkader Boudih).
-* Synced the maintained forks with upstream in five rounds: hyper, h2, http,
+* Synced the maintained forks with upstream in six rounds: hyper, h2, http,
   http-body, http-body-util, hyper-util, headers, h3, tower-http, axum, tonic,
   tungstenite, lol-html, quinn, quinn-udp and rustls-native-certs (#1139,
-  #1239, #1241, #1298, #1318, #1368).
-* Raised `rama-boring` to 0.8 and OpenTelemetry to 0.33, unpinned `time`
-  (#1220, by Abdelkader Boudih), and refreshed dependencies, including venndb
-  0.7.1 for the in-memory proxy database (#1310, #1369).
+  #1239, #1241, #1298, #1318, #1368, #1382). HTTP/2 bounds how many reset
+  streams it retains and tolerates isolated empty `DATA` frames, QUIC streams
+  get their own receive windows, and WebSocket knows close code 1014.
+* Raised `rama-boring` to 0.9 (#1382), with an updated BoringSSL and pending
+  reads kept through a Tokio TLS shutdown, and OpenTelemetry to 0.33, unpinned
+  `time` (#1220, by Abdelkader Boudih), and refreshed dependencies, including
+  venndb 0.7.1 for the in-memory proxy database (#1310, #1369).
 * Release workflows separate build and test jobs from privileged signing and
   publishing, with deny-by-default permissions and no persisted checkout
   credentials (#1197).
