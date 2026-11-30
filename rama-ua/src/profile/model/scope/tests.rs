@@ -4,7 +4,7 @@ use rama_utils::octets::kib;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::profile::model::identity::{ConnectionIpFamily, ResumptionContext};
+use crate::profile::model::identity::{ConnectionIpFamily, ResumptionContext, Transport};
 
 fn scope() -> ProfileObservationScope {
     ProfileObservationScope {
@@ -16,6 +16,13 @@ fn scope() -> ProfileObservationScope {
         revision: 0,
     }
 }
+
+const TRANSPORTS: [Transport; 4] = [
+    Transport::Tcp,
+    Transport::TlsTcp,
+    Transport::QuicTls,
+    Transport::Quic,
+];
 
 fn rehash(bytes: Vec<u8>) -> CanonicalValue {
     CanonicalValue {
@@ -58,6 +65,15 @@ fn scope_identity_separates_authorization_references_and_observed_context() {
     for family in [ConnectionIpFamily::V4, ConnectionIpFamily::V6] {
         let mut other = base.clone();
         other.connection.ip_family = Some(family);
+        variants.push(other);
+    }
+    for transport in TRANSPORTS {
+        let mut other = base.clone();
+        other.connection.transport = Some(transport);
+        variants.push(other);
+        let mut other = base.clone();
+        other.connection.ip_family = Some(ConnectionIpFamily::V6);
+        other.connection.transport = Some(transport);
         variants.push(other);
     }
     for revision in [1, u16::MAX] {
@@ -162,6 +178,42 @@ fn a_revision_extends_the_revision_zero_encoding_and_is_never_explicitly_zero() 
     for tail in [&[0, 0][..], &[0, 1, 0][..]] {
         let mut bytes = legacy.bytes.to_vec();
         bytes.extend_from_slice(tail);
+        ProfileObservationScope::from_canonical(&rehash(bytes), kib(1)).unwrap_err();
+    }
+}
+
+#[test]
+fn a_known_transport_keeps_the_length_and_the_structure_and_revision_tail() {
+    let mut unknown = scope();
+    unknown.flow = Some(ValueId([3; 32]));
+    unknown.connection.ip_family = Some(ConnectionIpFamily::V4);
+    unknown.revision = 7;
+    let legacy = unknown.canonical(kib(1)).unwrap();
+    // Offset of the packed IP-family and transport byte, before the structure frame.
+    let packed = legacy.bytes.len() - 2 - 40 - 1;
+    assert_eq!(legacy.bytes[packed], 1);
+    for transport in TRANSPORTS {
+        let mut known = unknown.clone();
+        known.connection.transport = Some(transport);
+        let canonical = known.canonical(kib(1)).unwrap();
+        assert_eq!(canonical.bytes.len(), legacy.bytes.len());
+        assert_eq!(canonical.bytes[packed + 1..], legacy.bytes[packed + 1..]);
+        assert_eq!(canonical.bytes[..packed], legacy.bytes[..packed]);
+        let restored = ProfileObservationScope::from_canonical(&canonical, kib(1)).unwrap();
+        assert_eq!(restored.connection.transport, Some(transport));
+        assert_eq!(restored.connection.ip_family, Some(ConnectionIpFamily::V4));
+        assert_eq!(restored.revision, 7);
+    }
+    assert_eq!(
+        ProfileObservationScope::from_canonical(&legacy, kib(1))
+            .unwrap()
+            .connection
+            .transport,
+        None
+    );
+    for forged in [0x51, 0xf1, 0x13] {
+        let mut bytes = legacy.bytes.to_vec();
+        bytes[packed] = forged;
         ProfileObservationScope::from_canonical(&rehash(bytes), kib(1)).unwrap_err();
     }
 }

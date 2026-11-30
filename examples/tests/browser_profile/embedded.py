@@ -30,10 +30,14 @@ A WebSocket flow is sent to a `wss://` URI: the HTTP/1.1 upgrade, or Extended CO
 HTTP/2 and HTTP/3. Echo runs with `--ws`, accepts the handshake and puts its report on the
 handshake response as `x-rama-fingerprint-*` headers, which `rama send -v` prints and
 which judge the run like echo's JSON report judges any other. A client that then rejects
-the handshake response is reported with its error, apart from the verdict. Browsers send
-Fetch metadata in every secure context, so a capture without it beside captures with it
-(WebSocket handshakes counted apart) is a plaintext page: on HTTP/1.1 it replays over
-`http://` or `ws://` against a plaintext echo, where JA4 is reported as "plaintext".
+the handshake response is reported with its error, apart from the verdict. A run that
+ends without an echo report (no response or a timeout) has nothing to judge and is run
+again, at most twice; the first report is final, and the summary counts the rerun runs.
+A flow recorded on a cleartext TCP transport is a plaintext page: on HTTP/1.1 it replays
+over `http://` or `ws://` against a plaintext echo, where JA4 is reported as "plaintext".
+An HTTP/1.1 flow recorded without a transport is taken as plaintext when it lacks Fetch
+metadata beside captures with it (WebSocket handshakes counted apart), since browsers
+send that metadata in every secure context.
 `Alt-Used` is never supplied by the caller: the Alt-Svc layer writes it only when the
 request goes through an alternative. A flow with captured `Alt-Used` variants runs
 "direct" (no alternative in use): it is judged against its variants without `Alt-Used`,
@@ -122,6 +126,8 @@ SEPARATOR = re.compile(r"[\s,]*")
 ALPN_EXTENSION = 16
 # Seconds; an HTTP/3 handshake that never completes must not stall the pool.
 SEND_TIMEOUT = 60
+# Further attempts of a run that ends without an echo report, which leaves nothing to judge.
+REPORTLESS_RERUNS = 2
 # Serves HTTP/1.1, HTTP/2 and HTTP/3 with the fixture identity, advertising its HTTP/3.
 ALT_SVC = "alt-svc"
 # Serves HTTP/1.1 and HTTP/2 with the fixture identity, advertising only a second HTTP/2
@@ -197,6 +203,22 @@ def request_fields(capture):
     return []
 
 
+def transport(flow):
+    """The transport a flow was recorded on, or None when the capture did not record it."""
+    return (flow.get("connection") or {}).get("transport")
+
+
+def is_plaintext(flow, metadata):
+    """Whether a flow was captured on a cleartext connection."""
+    recorded = transport(flow)
+    if recorded is not None:
+        return recorded == "Tcp"
+    # Revisit once every capture records its transport: an HTTP/1.1 flow lacking Fetch
+    # metadata beside flows with it is a plaintext page.
+    return (flow["version"] == "HTTP/1.1" and flow["fetch"] is None
+            and (flow["version"], flow["initiator"] == "ws") in metadata)
+
+
 def flow_label(flow, plaintext=False):
     """Stable, human-readable name of one flow."""
     fetch = flow["fetch"]
@@ -216,8 +238,7 @@ def unsupported_reason(flow, plaintext):
     if flow["method"] == "CONNECT" and flow["initiator"] != "ws":
         return "CONNECT tunnel not replayed"
     if plaintext and flow["version"] != "HTTP/1.1":
-        # Over TLS, selection skips shapes without Fetch metadata when the profile has some.
-        return "captured without Fetch metadata beside TLS captures with it"
+        return "cleartext flow on a version echo serves only over TLS"
     return None
 
 
@@ -265,6 +286,7 @@ def profile_plans(rama):
     plans = []
     for profile in embedded_profiles(rama):
         candidates, hellos, metadata = {}, {"TcpTls": [], "QuicTls": []}, set()
+        requests = []
         http1_reference = False
         # Per flow kind, the versions holding a flow a fresh connection can replay.
         kind_versions = {}
@@ -278,29 +300,32 @@ def profile_plans(rama):
                         hellos[kind] += tls_extensions(capture, kind)
                     http1_reference |= http1_only_offer(capture)
                 elif capture.get("level") == "Request" and flow:
-                    key = json.dumps({name: flow[name] for name in
-                                      ("version", "method", "initiator", "fetch")},
-                                     sort_keys=True)
                     # A direct run is pinned to a variant without Alt-Used where there is one.
-                    rank = (not fresh, has_alt_used(variant))
-                    candidates.setdefault(key, []).append((rank, flow, variant))
+                    requests.append(((not fresh, has_alt_used(variant)), flow, variant))
                     if replayable_context(flow):
                         kind_versions.setdefault(flow_kind(flow), set()).add(flow["version"])
                     if flow["fetch"] is not None:
                         metadata.add((flow["version"], flow["initiator"] == "ws"))
-        flows, unsupported, unselectable = [], [], []
+        # Selection serves a flow's recorded and unrecorded transports to the same connection,
+        # so one plan flow holds every variant with the same plaintext verdict.
+        for rank, flow, variant in requests:
+            key = json.dumps({**{name: flow[name] for name in
+                                 ("version", "method", "initiator", "fetch")},
+                              "plaintext": is_plaintext(flow, metadata)}, sort_keys=True)
+            candidates.setdefault(key, []).append((rank, flow, variant))
+        flows, unsupported, unselectable, labels = [], [], [], set()
         for key in sorted(candidates):
             _, flow, variant = min(candidates[key], key=lambda c: c[0])
             fields = request_fields(variant["capture"])
             owned = [field["name"].lower() for field in fields
                      if isinstance(field.get("value"), dict) and "Request" in field["value"]]
             version = flow["version"]
-            # Browsers send Fetch metadata in every secure context: a capture without it
-            # beside ones with it is a plaintext page. Selection weighs WebSocket handshakes
-            # only against each other, and some browsers send them without metadata.
-            plaintext = (flow["fetch"] is None
-                         and (version, flow["initiator"] == "ws") in metadata)
+            plaintext = json.loads(key)["plaintext"]
             label = flow_label(flow, plaintext)
+            # Results and logs are keyed by label: a collision would overwrite a flow.
+            if label in labels:
+                raise ValueError(f"two planned flows share the label {label!r}")
+            labels.add(label)
             reason = unsupported_reason(flow, plaintext)
             if reason is None and not replayable_context(flow):
                 reason = "captured only on resumed or early-data connections"
@@ -548,27 +573,40 @@ def emulate(args, plan, flow, port, root, mode="forced"):
     """Replay one flow in one mode and judge what echo reports for it."""
     command = send_command(args, plan, flow, port, mode)
     log = root / (slug(run_label(flow, mode)) + ".log")
-    try:
-        # A WebSocket exchanges stdin lines; at end of input it closes.
-        result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
-                                timeout=SEND_TIMEOUT)
-    except subprocess.TimeoutExpired as error:
-        log.write_bytes(error.stderr or b"")
-        return {"mode": mode, "kind": flow["kind"], "passed": False,
-                "reason": "rama send timed out"}
-    log.write_bytes(result.stderr)
-    verdict = {"mode": mode, "kind": flow["kind"], "exit": result.returncode}
     websocket = flow["initiator"] == "ws"
-    if websocket:
-        echoed = echoed_headers(result.stderr)
-    else:
+    logged = []
+    for attempt in range(1, REPORTLESS_RERUNS + 2):
+        if attempt > 1:
+            logged.append(f"--- attempt {attempt} ---\n".encode())
         try:
-            echoed = json.loads(result.stdout)
-        except ValueError:
-            echoed = None
-    if echoed is None:
-        return dict(verdict, passed=False, reason="no echo response",
-                    client_error=client_error(result.stderr))
+            # A WebSocket exchanges stdin lines; at end of input it closes.
+            result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                                    timeout=SEND_TIMEOUT)
+        except subprocess.TimeoutExpired as error:
+            logged.append(error.stderr or b"")
+            failure = {"mode": mode, "kind": flow["kind"], "passed": False,
+                       "reason": "rama send timed out"}
+            continue
+        logged.append(result.stderr)
+        verdict = {"mode": mode, "kind": flow["kind"], "exit": result.returncode}
+        if websocket:
+            echoed = echoed_headers(result.stderr)
+        else:
+            try:
+                echoed = json.loads(result.stdout)
+            except ValueError:
+                echoed = None
+        # The first echo report is judged and final: a rerun never replaces a mismatch.
+        if echoed is not None:
+            break
+        failure = dict(verdict, passed=False, reason="no echo response",
+                       client_error=client_error(result.stderr))
+    else:
+        log.write_bytes(b"".join(logged))
+        return dict(failure, attempts=attempt) if attempt > 1 else failure
+    log.write_bytes(b"".join(logged))
+    if attempt > 1:
+        verdict["attempts"] = attempt
 
     def matched(fingerprint):
         profile = (fingerprint or {}).get("profile") or {}
@@ -686,7 +724,7 @@ def main(argv=None):
                 emulate, args, report, flow, ports[server_name(flow, mode)], root, mode))
                 for flow in report["flows"] for mode in flow["modes"]])
         totals = {"passed": 0, "failed": 0, "unsupported": 0, "ws_h1_offer": 0,
-                  "flow_narrowed": 0, "ws_client_error": 0}
+                  "flow_narrowed": 0, "ws_client_error": 0, "rerun": 0}
         # Per mode and flow kind.
         per_kind = {}
         per_mode = {mode: {"passed": 0, "failed": 0}
@@ -701,6 +739,7 @@ def main(argv=None):
                 kind = per_kind.setdefault(f"{result['mode']} {result['kind']}",
                                            {"passed": 0, "failed": 0})
                 kind[outcome] += 1
+                totals["rerun"] += "attempts" in result
                 totals["ws_client_error"] += (result["kind"] == "websocket"
                                               and "ja4h" in result and result["exit"] != 0)
                 totals["ws_h1_offer"] += (" ws " in label
@@ -741,7 +780,8 @@ def main(argv=None):
           f"{totals['ws_h1_offer']} WebSocket runs on the http/1.1-only offer status, "
           f"{totals['flow_narrowed']} auto runs narrowed to their flow's version, "
           f"{totals['ws_client_error']} WebSocket runs whose client then rejected the "
-          f"handshake response ({modes})", flush=True)
+          f"handshake response, {totals['rerun']} runs rerun after ending without an echo "
+          f"report ({modes})", flush=True)
     print(f"per mode and kind: {kinds}",
           flush=True)
     return 0 if counts["passed"] and not counts["failed"] else 1

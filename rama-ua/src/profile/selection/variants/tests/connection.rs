@@ -516,6 +516,7 @@ fn connection_ticket_matches_exact_context_and_literal_pin() {
         early_data: Some(false),
         token_present: Some(true),
         ip_family: None,
+        transport: None,
     };
     let database: UserAgentDatabase = [profile("complete", h3_capabilities(), context.clone())]
         .into_iter()

@@ -364,7 +364,7 @@ fn closest_capture_follows_the_documented_field_order() {
 }
 
 #[test]
-fn a_request_pin_to_a_shape_without_fetch_metadata_is_refused_on_a_secure_flow() {
+fn a_request_pin_to_an_http3_shape_without_fetch_metadata_replays() {
     let mut profile = profile_with_flows(
         "browser",
         &[
@@ -384,7 +384,8 @@ fn a_request_pin_to_a_shape_without_fetch_metadata_is_refused_on_a_secure_flow()
     let database: UserAgentDatabase = [profile].into_iter().collect();
     let flow = http_flow(Method::GET, None, None);
     let context = ConnectionContext::default();
-    for (pin, eligible) in [(request_variant().id, true), (plaintext.id, false)] {
+    // Only HTTP/1.1 shapes without a recorded transport may be plaintext pages.
+    for (pin, eligible) in [(request_variant().id, true), (plaintext.id, true)] {
         let mut query = SelectionRequest {
             flow: flow.clone(),
             ..request(context.clone())

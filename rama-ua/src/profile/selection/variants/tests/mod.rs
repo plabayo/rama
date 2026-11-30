@@ -1,4 +1,3 @@
-use crate::profile::selection::capabilities::SelectionTransport;
 use rama_net::tls::{ApplicationProtocol, TlsAlpn};
 use std::ptr;
 
@@ -238,5 +237,6 @@ mod connection;
 mod flow;
 mod profile;
 mod request;
+mod transport;
 
 mod bootstrap;

@@ -1074,18 +1074,21 @@ fn scope_bound_keeps_the_first_listed_scopes_and_reports_the_rest() {
     ));
     for scope in &normalized.evidence.scopes {
         assert_eq!(
-            normalized_scope_id(&scope.scope, &scope.structure, kib(16)).unwrap(),
+            normalized_scope_id(&scope.scope, scope.flow.as_ref(), &scope.structure, kib(16))
+                .unwrap(),
             scope.scope.id
         );
     }
     for scope in &input.scopes {
-        let id = normalized_scope_id(&scope.scope, &scope.structure, kib(16)).unwrap();
+        let id = normalized_scope_id(&scope.scope, scope.flow.as_ref(), &scope.structure, kib(16))
+            .unwrap();
         assert_ne!(id, scope.scope.id);
     }
 }
 
 #[cfg(feature = "embed-profiles")]
 mod bootstrap;
+mod transport;
 
 /// One HTTP/3 request per index, each naming its path by that dynamic table index.
 fn dynamic_path_evidence(indexes: impl IntoIterator<Item = u64>) -> ProfileEvidence {

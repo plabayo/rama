@@ -32,7 +32,7 @@ use crate::{
     UserAgent,
     profile::{
         model::{
-            identity::{ConnectionContext, FetchContext, FlowKey},
+            identity::{ConnectionContext, FetchContext, FlowKey, Transport},
             runtime_hints::RequestInitiator,
         },
         replay::{
@@ -43,7 +43,7 @@ use crate::{
         },
         selection::{
             DrawKey, ProfileSeed,
-            capabilities::{CapabilitySet, SelectionTransport},
+            capabilities::CapabilitySet,
             database::UserAgentDatabase,
             variants::{
                 ConnectionSelection, EmulationContext, ProfileSelector, SelectionError,
@@ -809,7 +809,7 @@ fn required_capabilities<Body>(
     let configured = req.extensions().get_ref::<TlsAlpn>().cloned();
     if version == Version::HTTP_3 {
         let alpn = configured.unwrap_or_else(|| alpn_for_version(version));
-        return CapabilitySet::for_alpn(&alpn, SelectionTransport::Quic);
+        return CapabilitySet::for_alpn(&alpn, Transport::QuicTls);
     }
     if req
         .target_protocol()
@@ -825,9 +825,9 @@ fn required_capabilities<Body>(
                     .map(|_| TlsAlpn::http_auto())
             })
             .unwrap_or_else(|| alpn_for_version(version));
-        CapabilitySet::for_alpn(&alpn, SelectionTransport::TcpTls)
+        CapabilitySet::for_alpn(&alpn, Transport::TlsTcp)
     } else {
-        CapabilitySet::for_alpn(&alpn_for_version(version), SelectionTransport::TcpPlain)
+        CapabilitySet::for_alpn(&alpn_for_version(version), Transport::Tcp)
     }
 }
 

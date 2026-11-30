@@ -26,6 +26,9 @@ use rama::{
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
+// Only a hung dial or peek reaches this; a loaded machine needs more than a couple of seconds.
+const IO_BUDGET: Duration = Duration::from_secs(15);
+
 #[tokio::test]
 async fn caller_tls_ceiling_lowers_the_selected_tcp_tls_recipe() {
     let capture = native_tls13_capture().await;
@@ -60,12 +63,12 @@ async fn caller_tls_ceiling_lowers_the_selected_tcp_tls_recipe() {
     let client = new_hermetic(&cfg).await.unwrap();
     let request = build_request(&cfg, &cfg.req, false).await.unwrap();
     let send = tokio::spawn(async move { drop(client.serve(request).await) });
-    let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+    let (stream, _) = tokio::time::timeout(IO_BUDGET, listener.accept())
         .await
         .expect("the CLI dials despite the profile's TLS 1.3 recipe")
         .unwrap();
     let (_, hello) = tokio::time::timeout(
-        Duration::from_secs(2),
+        IO_BUDGET,
         peek_client_hello_from_input(ServiceInput::new(stream)),
     )
     .await
@@ -108,7 +111,7 @@ async fn native_tls13_capture() -> TlsCapture {
     };
     let peer = async {
         let (_, hello) = tokio::time::timeout(
-            Duration::from_secs(2),
+            IO_BUDGET,
             peek_client_hello_from_input(ServiceInput::new(peer)),
         )
         .await

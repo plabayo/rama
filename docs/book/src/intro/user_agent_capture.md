@@ -2,7 +2,9 @@
 
 Rama's embedded profiles cover common browsers. To emulate a browser version, device or
 app of your own choice, capture its traffic and export a profile archive that
-`rama send --emulate=FILE` and `UserAgentDatabase` load. There are two ways.
+`rama send --emulate=FILE` and `UserAgentDatabase` load. There are two ways. Either way a
+captured request records the transport it travelled on (cleartext TCP, TLS over TCP or
+QUIC with TLS), and emulation replays it only on that transport.
 
 ## With your own fingerprinting service
 

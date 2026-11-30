@@ -3,15 +3,7 @@
 use rama_net::tls::{ApplicationProtocol, TlsAlpn};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::selection::variants::SelectionError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// Transport used to validate an advertised HTTP ALPN set.
-pub enum SelectionTransport {
-    TcpPlain,
-    TcpTls,
-    Quic,
-}
+use crate::profile::{model::identity::Transport, selection::variants::SelectionError};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// Protocol components a selected profile must provide together.
@@ -25,7 +17,8 @@ pub struct CapabilitySet {
 }
 
 impl CapabilitySet {
-    pub fn for_alpn(alpn: &TlsAlpn, transport: SelectionTransport) -> Result<Self, SelectionError> {
+    /// Capabilities of a connection on `transport` offering `alpn`.
+    pub fn for_alpn(alpn: &TlsAlpn, transport: Transport) -> Result<Self, SelectionError> {
         let mut required = Self::default();
         for protocol in &alpn.0 {
             match protocol {
@@ -46,27 +39,33 @@ impl CapabilitySet {
         if !required.h1 && !required.h2 && !required.h3 {
             return Err(SelectionError::MissingHttpAlpn);
         }
-        match transport {
-            SelectionTransport::TcpPlain => {
-                if required.h3 {
-                    return Err(SelectionError::IncompatibleTransport);
-                }
-            }
-            SelectionTransport::TcpTls => {
-                if required.h3 {
-                    return Err(SelectionError::IncompatibleTransport);
-                }
-                required.tls_tcp = true;
-            }
-            SelectionTransport::Quic => {
-                if required.h1 || required.h2 || !required.h3 {
-                    return Err(SelectionError::IncompatibleTransport);
-                }
-                required.tls_quic = true;
-                required.quic = true;
-            }
+        let quic = matches!(transport, Transport::QuicTls | Transport::Quic);
+        if quic != required.h3 || (quic && (required.h1 || required.h2)) {
+            return Err(SelectionError::IncompatibleTransport);
         }
+        required.tls_tcp = transport == Transport::TlsTcp;
+        required.tls_quic = transport == Transport::QuicTls;
+        required.quic = quic;
         Ok(required)
+    }
+
+    /// The transport of a connection that provides these capabilities; the inverse of
+    /// [`Self::for_alpn`].
+    pub(crate) fn transport(self) -> Transport {
+        if self.tls_quic {
+            Transport::QuicTls
+        } else if self.quic {
+            Transport::Quic
+        } else if self.tls_tcp {
+            Transport::TlsTcp
+        } else {
+            Transport::Tcp
+        }
+    }
+
+    /// Whether the connection is secured by TLS; every other one is cleartext.
+    pub(crate) fn is_secure(self) -> bool {
+        matches!(self.transport(), Transport::TlsTcp | Transport::QuicTls)
     }
 
     pub(super) fn supports(self, required: Self) -> bool {

@@ -206,6 +206,7 @@ fn flow_round_trip_retains_explicit_fetch_and_connection_context() {
                     early_data,
                     token_present: early_data,
                     ip_family,
+                    transport: None,
                 },
             };
             let value = flow.canonical(kib(4)).unwrap();
@@ -309,6 +310,7 @@ fn http_flow_fixed_vectors_cover_all_owned_context_tags() {
                 early_data: booleans[index % 3],
                 token_present: booleans[(index + 1) % 3],
                 ip_family: families[(index + 2) % 3],
+                transport: None,
             },
         };
         let value = flow.canonical(kib(4)).unwrap();
@@ -321,5 +323,51 @@ fn http_flow_fixed_vectors_cover_all_owned_context_tags() {
                 .bytes,
             value.bytes
         );
+    }
+}
+
+#[test]
+fn a_flow_transport_round_trips_in_the_ip_family_byte() {
+    let flow = |transport| FlowKey::Http {
+        version: Version::HTTP_2,
+        method: Method::CONNECT,
+        initiator: Some(RequestInitiator::Ws),
+        fetch: None,
+        connection: ConnectionContext {
+            ip_family: Some(ConnectionIpFamily::V6),
+            transport,
+            ..ConnectionContext::default()
+        },
+    };
+    let unknown = flow(None).canonical(kib(4)).unwrap();
+    assert_eq!(*unknown.bytes.last().unwrap(), 2);
+    let mut ids = BTreeSet::from([unknown.id]);
+    for (tag, transport) in [
+        Transport::Tcp,
+        Transport::TlsTcp,
+        Transport::QuicTls,
+        Transport::Quic,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = flow(Some(transport)).canonical(kib(4)).unwrap();
+        assert!(ids.insert(value.id));
+        assert_eq!(value.bytes.len(), unknown.bytes.len());
+        assert_eq!(*value.bytes.last().unwrap(), 2 | ((tag as u8 + 1) << 4));
+        let FlowKey::Http { connection, .. } = FlowKey::from_canonical(&value, kib(4)).unwrap()
+        else {
+            panic!("decoded flow is HTTP");
+        };
+        assert_eq!(connection.transport, Some(transport));
+        assert_eq!(connection.ip_family, Some(ConnectionIpFamily::V6));
+    }
+    for forged in [0x52, 0x03] {
+        let bytes = edited(&unknown.bytes, |bytes| *bytes.last_mut().unwrap() = forged);
+        let forged = CanonicalValue {
+            id: ValueId(Sha256::digest(&bytes).into()),
+            bytes,
+        };
+        FlowKey::from_canonical(&forged, kib(4)).unwrap_err();
     }
 }

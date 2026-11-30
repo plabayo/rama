@@ -1,7 +1,11 @@
 use std::time::{Duration, SystemTime};
 
 use rama_core::telemetry::tracing;
-use rama_http::{Version, inspect::capture::HttpExchangeSummary};
+use rama_http::{
+    Version,
+    inspect::capture::{CaptureDetails, HttpExchangeSummary},
+};
+use rama_net::Protocol;
 #[cfg(feature = "tls")]
 use rama_tls::{
     inspect::TlsObservation,
@@ -31,7 +35,9 @@ use crate::profile::{
     evidence::{collector::ProfileEvidenceCollector, transaction::CaptureRunId},
     format::{archive::ProfileArchiveEntry, canonical::ProfileDataError},
     model::{
-        identity::{ConnectionContext, ConnectionIpFamily, FetchContext, FlowKey, ProfileKey},
+        identity::{
+            ConnectionContext, ConnectionIpFamily, FetchContext, FlowKey, ProfileKey, Transport,
+        },
         time::profile_utc_day,
     },
 };
@@ -61,6 +67,29 @@ fn h3_evidence(
         .map_err(Clone::clone)?
         .to_vec();
     Ok((facts, request))
+}
+
+/// TLS on an observed ClientHello, cleartext on a plain HTTP ingress with a cleartext scheme.
+fn tcp_transport(
+    details: &CaptureDetails,
+    #[cfg_attr(not(feature = "tls"), expect(unused_variables))] metadata: &CaptureMetadata,
+) -> Option<Transport> {
+    #[cfg(feature = "tls")]
+    {
+        let connection = &metadata.connection;
+        if connection.contains::<Arc<ServerHandshakeHellos>>()
+            || connection
+                .get_ref::<TlsObservation>()
+                .is_some_and(|tls| tls.client_hello.is_some())
+        {
+            return Some(Transport::TlsTcp);
+        }
+    }
+    let plain_ingress = details
+        .connection
+        .as_ref()
+        .is_some_and(|connection| connection.ingress_protocol == Protocol::HTTP);
+    (plain_ingress && !details.summary.protocol.is_secure()).then_some(Transport::Tcp)
 }
 
 impl ProfileExport {
@@ -155,8 +184,13 @@ impl ProfileExport {
                 };
                 let (h3, h3_request) = h3.unzip();
                 let h3 = h3.as_deref();
+                let transport = match h3 {
+                    Some(_) => Some(Transport::QuicTls),
+                    None => tcp_transport(&details, metadata),
+                };
                 let connection = ConnectionContext {
                     token_present: h3.map(|facts| facts.token_present),
+                    transport,
                     ip_family: details
                         .connection
                         .as_ref()
@@ -301,7 +335,11 @@ impl ProfileExport {
                             revision: CAPTURE_REVISION,
                             profile: profile.clone(),
                             flow: None,
-                            connection,
+                            // The slots name the transport.
+                            connection: ConnectionContext {
+                                transport: None,
+                                ..connection
+                            },
                             joint: JointCapture {
                                 completeness: ProfileCaptureCompleteness::Complete,
                                 level: CaptureLevel::Connection,

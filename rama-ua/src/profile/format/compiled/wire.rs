@@ -2,6 +2,7 @@
 //! stored, and a repeated value names the stored copy that holds its bytes.
 
 use rama_core::{bytes::Bytes, error::BoxError};
+use rama_http::{Method, Version};
 use serde::{Deserialize, Serialize};
 
 use super::compact::{CompiledCapture, CompiledField, CompiledHeaders};
@@ -16,38 +17,45 @@ use crate::profile::{
     },
     evidence::counts::ObservationLosses,
     format::canonical::{CanonicalDomain, ValueId},
-    model::identity::{ConnectionContext, FlowKey, ProfileKey},
+    model::{
+        identity::{
+            ConnectionContext, ConnectionIpFamily, FetchContext, FlowKey, ProfileKey,
+            ResumptionContext,
+        },
+        runtime_hints::RequestInitiator,
+    },
 };
 
+/// The connection context and flow types are parameters only for older layouts.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct WireSet {
+pub(super) struct WireSet<C = ConnectionContext, F = FlowKey> {
     pub(super) classifier_revision: u16,
     /// Distinct header fields of every profile.
     pub(super) fields: Vec<CompiledField>,
     /// Distinct header captures, naming positions in `fields`.
     pub(super) headers: Vec<CompiledHeaders>,
-    pub(super) profiles: Vec<WireProfile>,
+    pub(super) profiles: Vec<WireProfile<C, F>>,
 }
 
 /// A profile without its id, which is the digest of its key.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct WireProfile {
+pub(super) struct WireProfile<C = ConnectionContext, F = FlowKey> {
     pub(super) format_version: u16,
     pub(super) classifier_revision: u16,
     pub(super) key: ProfileKey,
     pub(super) current_day: u32,
     pub(super) horizon: u32,
     pub(super) components: AnalyzedProfileComponents,
-    pub(super) scopes: Vec<WireScope>,
+    pub(super) scopes: Vec<WireScope<C, F>>,
 }
 
 /// A scope without its id or the ids its context repeats from the profile, flow and structure.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct WireScope {
+pub(super) struct WireScope<C = ConnectionContext, F = FlowKey> {
     pub(super) authorized: bool,
-    pub(super) connection: ConnectionContext,
+    pub(super) connection: C,
     pub(super) revision: u16,
-    pub(super) flow: Option<FlowKey>,
+    pub(super) flow: Option<F>,
     pub(super) structure: WireValue,
     pub(super) observations: WireObservations,
 }
@@ -159,4 +167,109 @@ pub(super) fn for_each_value(
         }
     }
     Ok(())
+}
+
+// Backward compatibility: format versions 4 and 5 store contexts without a transport;
+// revisit together with their reading.
+/// A connection context as format versions 4 and 5 store it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub(super) struct LegacyConnectionContext {
+    pub(super) resumption: ResumptionContext,
+    pub(super) early_data: Option<bool>,
+    pub(super) token_present: Option<bool>,
+    pub(super) ip_family: Option<ConnectionIpFamily>,
+}
+
+/// A flow as format versions 4 and 5 store it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub(super) enum LegacyFlowKey {
+    Http {
+        version: Version,
+        method: Method,
+        initiator: Option<RequestInitiator>,
+        fetch: Option<FetchContext>,
+        connection: LegacyConnectionContext,
+    },
+    Other {
+        protocol: Box<str>,
+        operation: Box<str>,
+    },
+}
+
+/// A set in the layout of format versions 4 and 5.
+pub(super) type LegacyWireSet = WireSet<LegacyConnectionContext, LegacyFlowKey>;
+
+impl From<LegacyConnectionContext> for ConnectionContext {
+    fn from(legacy: LegacyConnectionContext) -> Self {
+        Self {
+            resumption: legacy.resumption,
+            early_data: legacy.early_data,
+            token_present: legacy.token_present,
+            ip_family: legacy.ip_family,
+            transport: None,
+        }
+    }
+}
+
+impl From<LegacyFlowKey> for FlowKey {
+    fn from(legacy: LegacyFlowKey) -> Self {
+        match legacy {
+            LegacyFlowKey::Http {
+                version,
+                method,
+                initiator,
+                fetch,
+                connection,
+            } => Self::Http {
+                version,
+                method,
+                initiator,
+                fetch,
+                connection: connection.into(),
+            },
+            LegacyFlowKey::Other {
+                protocol,
+                operation,
+            } => Self::Other {
+                protocol,
+                operation,
+            },
+        }
+    }
+}
+
+impl From<LegacyWireSet> for WireSet {
+    fn from(legacy: LegacyWireSet) -> Self {
+        Self {
+            classifier_revision: legacy.classifier_revision,
+            fields: legacy.fields,
+            headers: legacy.headers,
+            profiles: legacy
+                .profiles
+                .into_iter()
+                .map(|profile| WireProfile {
+                    format_version: profile.format_version,
+                    classifier_revision: profile.classifier_revision,
+                    key: profile.key,
+                    current_day: profile.current_day,
+                    horizon: profile.horizon,
+                    components: profile.components,
+                    scopes: profile
+                        .scopes
+                        .into_iter()
+                        .map(|scope| WireScope {
+                            authorized: scope.authorized,
+                            connection: scope.connection.into(),
+                            revision: scope.revision,
+                            flow: scope.flow.map(FlowKey::from),
+                            structure: scope.structure,
+                            observations: scope.observations,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
 }

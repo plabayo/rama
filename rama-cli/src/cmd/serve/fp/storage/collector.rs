@@ -39,6 +39,7 @@ use rama::{
             model::{
                 identity::{
                     ConnectionContext, ConnectionIpFamily, FetchContext, FlowKey, ProfileKey,
+                    Transport,
                 },
                 runtime_hints::RequestInitiator,
             },
@@ -47,7 +48,10 @@ use rama::{
     utils::octets::kib,
 };
 
-use super::super::data::{Http3Info, Initiator};
+use super::super::{
+    CleartextConnection,
+    data::{Http3Info, Initiator},
+};
 
 /// The exact observed User-Agent separates unknown implementations. Missing
 /// identity is not collapsed into one shared anonymous client profile.
@@ -65,9 +69,19 @@ pub(super) fn profile_key(ua: &str) -> Result<ProfileKey, ProfileDataError> {
 }
 
 pub(super) fn connection_context(ext: &Extensions) -> ConnectionContext {
+    let quic = ext.get_ref::<QuicObservation>();
+    // Cleartext is recorded only on positive evidence, never as a fallback.
+    let transport = if quic.is_some() {
+        Some(Transport::QuicTls)
+    } else if ext.contains::<SecureTransport>() {
+        Some(Transport::TlsTcp)
+    } else if ext.contains::<CleartextConnection>() {
+        Some(Transport::Tcp)
+    } else {
+        None
+    };
     ConnectionContext {
-        token_present: ext
-            .get_ref::<QuicObservation>()
+        token_present: quic
             .and_then(|observation| observation.first_flight.as_ref())
             .map(|flight| flight.token_len != 0),
         ip_family: SocketInfo::ingress(ext).map(|socket| {
@@ -77,6 +91,7 @@ pub(super) fn connection_context(ext: &Extensions) -> ConnectionContext {
                 ConnectionIpFamily::V6
             }
         }),
+        transport,
         // Offered PSK/early_data does not prove acceptance or session reuse.
         ..ConnectionContext::default()
     }
@@ -173,7 +188,7 @@ pub(super) fn request_capture(
 
 pub(super) fn connection_capture(
     profile: ProfileKey,
-    connection: ConnectionContext,
+    mut connection: ConnectionContext,
     version: Version,
     ext: &Extensions,
     h3: Option<&Http3Info>,
@@ -300,10 +315,12 @@ pub(super) fn connection_capture(
     )?);
     // A complete empty tuple records the cleartext HTTP/1 connection.
     // Dropping it would make an exported header-only profile unselectable.
-    if slots.is_empty() && !ext.contains::<super::super::CleartextConnection>() {
+    if slots.is_empty() && !ext.contains::<CleartextConnection>() {
         return Err(ProfileDataError::Incomplete("cleartext connection provenance").into());
     }
     slots.sort_unstable_by_key(|slot| slot.kind);
+    // The slots name the transport.
+    connection.transport = None;
     Ok(Some(ProfileCapture {
         revision: CAPTURE_REVISION,
         profile,
@@ -613,7 +630,7 @@ pub(super) mod tests {
                 "cleartext connection provenance"
             ))
         ));
-        ext.insert(super::super::super::CleartextConnection);
+        ext.insert(CleartextConnection);
         let capture = connection_capture(
             profile_key("synthetic/1").unwrap(),
             connection_context(&ext),
@@ -704,6 +721,55 @@ pub(super) mod tests {
                 Some(ProfileDataError::Incomplete("TLS ClientHello"))
             ));
         }
+    }
+
+    #[test]
+    fn request_contexts_record_the_transport_only_on_positive_evidence() {
+        let cases: [(fn(&Extensions), Option<Transport>); 4] = [
+            (|_| {}, None),
+            (
+                |ext| {
+                    ext.insert(CleartextConnection);
+                },
+                Some(Transport::Tcp),
+            ),
+            (
+                |ext| {
+                    ext.insert(SecureTransport::default());
+                },
+                Some(Transport::TlsTcp),
+            ),
+            (
+                |ext| {
+                    ext.insert(observed());
+                },
+                Some(Transport::QuicTls),
+            ),
+        ];
+        for (evidence, expected) in cases {
+            let ext = Extensions::new();
+            evidence(&ext);
+            assert_eq!(connection_context(&ext).transport, expected);
+        }
+    }
+
+    #[test]
+    fn a_connection_capture_leaves_its_transport_to_its_slots() {
+        let ext = Extensions::new();
+        ext.insert(CleartextConnection);
+        let context = connection_context(&ext);
+        assert_eq!(context.transport, Some(Transport::Tcp));
+        let capture = connection_capture(
+            profile_key("synthetic/1").unwrap(),
+            context,
+            Version::HTTP_11,
+            &ext,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(capture.connection.transport, None);
     }
 }
 
