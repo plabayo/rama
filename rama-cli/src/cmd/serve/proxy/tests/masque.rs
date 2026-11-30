@@ -970,6 +970,41 @@ async fn inspector_get(inspector: std::net::SocketAddr, path: &str) -> Bytes {
     body
 }
 
+/// Id of the `user_agent` capture once replayable: its request end can trail the response.
+async fn completed_capture_id(inspector: std::net::SocketAddr, user_agent: &str) -> u64 {
+    let client = EasyHttpWebClient::default();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let view: serde_json::Value =
+                serde_json::from_slice(&inspector_get(inspector, "/api/captures").await).unwrap();
+            let id = view["exchanges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|exchange| exchange["user_agent"] == user_agent)
+                .map(|exchange| exchange["id"].as_u64().unwrap());
+            if let Some(id) = id {
+                // The cURL export reads the capture as a replay does.
+                let response = client
+                    .serve(dashboard_request(
+                        Request::builder()
+                            .uri(format!("http://{inspector}/api/capture/{id}/curl"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                if response.status().is_success() {
+                    return id;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the inspector recorded the request to its end")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_inspector_records_and_exports_tunneled_http3_with_its_quic_hello() {
     let (port, origin) = h3_origin().await;
@@ -1007,23 +1042,7 @@ async fn mitm_inspector_records_and_exports_tunneled_http3_with_its_quic_hello()
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await.unwrap();
 
-    let id = timeout(Duration::from_secs(5), async {
-        loop {
-            let view: serde_json::Value =
-                serde_json::from_slice(&inspector_get(inspector, "/api/captures").await).unwrap();
-            if let Some(exchange) = view["exchanges"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|exchange| exchange["user_agent"] == "tunneled-h3/1")
-            {
-                return exchange["id"].as_u64().unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the inspector captured the tunneled HTTP/3 exchange");
+    let id = completed_capture_id(inspector, "tunneled-h3/1").await;
     let archive = inspector_get(inspector, &format!("/api/profiles.json?ids={id}")).await;
     let profiles =
         load_profile_archive_snapshot(&archive, false, ProfileArchiveLimits::default()).unwrap();
@@ -1176,16 +1195,7 @@ async fn mitm_replay_offers_the_captured_quic_client_hello_of_an_emulated_browse
     // Through the relay, the origin sees the client's hello as the relay mirrors it.
     let mirrored = next_h3_hello(&mut reports).await;
 
-    let view: serde_json::Value =
-        serde_json::from_slice(&inspector_get(inspector, "/api/captures").await).unwrap();
-    let id = view["exchanges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|exchange| exchange["user_agent"] == user_agent.as_str())
-        .expect("the inspector captured the emulated request")["id"]
-        .as_u64()
-        .unwrap();
+    let id = completed_capture_id(inspector, &user_agent).await;
     // The capture carries the client's TLS ClientHello over QUIC.
     let archive = inspector_get(inspector, &format!("/api/profiles.json?ids={id}")).await;
     let profiles =
