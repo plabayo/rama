@@ -40,8 +40,9 @@ use serde::Serialize;
 use crate::path::{JsonPath, PathElement};
 use crate::select::ValuePath;
 use crate::tokenizer::{
-    DEFAULT_MAX_BUFFERED_BYTES, JsonNumber, Token, TokenSink, Tokenizer, tokenize,
+    DEFAULT_MAX_BUFFERED_BYTES, JsonNumber, Token, TokenOrigin, TokenSink, tokenize,
 };
+use crate::transform::{JsonOutput, JsonTransform, JsonTransformer};
 use crate::{JsonError, JsonErrorKind};
 
 /// Result returned by JSON rewrite handlers.
@@ -57,8 +58,7 @@ pub trait JsonValueHandler {
 
 /// Streaming JSON rewriter.
 pub struct JsonRewriter<H> {
-    tokenizer: Tokenizer,
-    sink: RewriteSink<H>,
+    inner: JsonTransformer<RewriteTransform<H>>,
 }
 
 impl<H: JsonValueHandler> JsonRewriter<H> {
@@ -76,67 +76,53 @@ impl<H: JsonValueHandler> JsonRewriter<H> {
         max_buffered_bytes: usize,
     ) -> Self {
         Self {
-            tokenizer: Tokenizer::with_max_buffered_bytes(max_buffered_bytes),
-            sink: RewriteSink {
-                selectors: selectors.into_iter().collect(),
-                handler,
-                output: Vec::new(),
-                stack: Vec::new(),
-                path: ValuePath::root(),
-                suppressed: None,
-            },
+            inner: JsonTransformer::with_max_buffered_bytes(
+                RewriteTransform::new(selectors, handler),
+                max_buffered_bytes,
+            ),
         }
     }
 
     /// Returns the tokenizer buffered-input limit.
     #[must_use]
     pub const fn max_buffered_bytes(&self) -> usize {
-        self.tokenizer.max_buffered_bytes()
+        self.inner.max_buffered_bytes()
     }
 
     /// Sets the tokenizer buffered-input limit.
     pub fn set_max_buffered_bytes(&mut self, max_buffered_bytes: usize) {
-        self.tokenizer.set_max_buffered_bytes(max_buffered_bytes);
+        self.inner.set_max_buffered_bytes(max_buffered_bytes);
     }
 
     /// Feeds a JSON chunk.
     pub fn write(&mut self, chunk: &[u8]) -> Result<(), JsonError> {
-        self.tokenizer.write(chunk, &mut self.sink)
+        Ok(self.inner.write(chunk)?)
     }
 
     /// Finalizes the JSON stream.
     pub fn end(&mut self) -> Result<(), JsonError> {
-        self.tokenizer.end(&mut self.sink)
+        Ok(self.inner.end()?)
     }
 
     /// Drains rewritten output accumulated so far.
     #[must_use]
     pub fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.sink.output)
+        self.inner.take_output()
     }
 
     /// Consumes the rewriter and returns the handler.
     #[must_use]
     pub fn into_handler(self) -> H {
-        self.sink.handler
+        self.inner.into_transform().into_handler()
     }
 }
 
 impl<'h> JsonRewriter<JsonHandlers<'h>> {
     /// Creates a rewriter from closure-based handlers.
     #[must_use]
-    pub fn from_handlers(mut handlers: JsonHandlers<'h>) -> Self {
-        let selectors = std::mem::take(&mut handlers.selectors);
+    pub fn from_handlers(handlers: JsonHandlers<'h>) -> Self {
         Self {
-            tokenizer: Tokenizer::new(),
-            sink: RewriteSink {
-                selectors: selectors.into_boxed_slice(),
-                handler: handlers,
-                output: Vec::new(),
-                stack: Vec::new(),
-                path: ValuePath::root(),
-                suppressed: None,
-            },
+            inner: JsonTransformer::new(RewriteTransform::from_handlers(handlers)),
         }
     }
 }
@@ -430,17 +416,58 @@ pub enum JsonKind {
     NonValue,
 }
 
-struct RewriteSink<H> {
+/// The [`JsonTransform`] behind [`JsonRewriter`].
+///
+/// Drive it with [`JsonTransformer::write_bytes`] to forward unchanged input as
+/// slices of the written chunks.
+pub struct RewriteTransform<H> {
     selectors: Box<[JsonPath]>,
     handler: H,
-    output: Vec<u8>,
     stack: Vec<Frame>,
     path: ValuePath,
     suppressed: Option<SuppressedSubtree>,
 }
 
-impl<H: JsonValueHandler> TokenSink for RewriteSink<H> {
-    fn token(&mut self, token: Token<'_>) -> Result<(), JsonError> {
+impl<H: JsonValueHandler> RewriteTransform<H> {
+    /// Creates a rewrite transform.
+    #[must_use]
+    pub fn new(selectors: impl IntoIterator<Item = JsonPath>, handler: H) -> Self {
+        Self {
+            selectors: selectors.into_iter().collect(),
+            handler,
+            stack: Vec::new(),
+            path: ValuePath::root(),
+            suppressed: None,
+        }
+    }
+}
+
+impl<'h> RewriteTransform<JsonHandlers<'h>> {
+    /// Creates a rewrite transform from closure-based handlers.
+    #[must_use]
+    pub fn from_handlers(mut handlers: JsonHandlers<'h>) -> Self {
+        let selectors = std::mem::take(&mut handlers.selectors);
+        Self::new(selectors, handlers)
+    }
+}
+
+impl<H> RewriteTransform<H> {
+    /// Consumes the transform and returns the handler.
+    #[must_use]
+    pub fn into_handler(self) -> H {
+        self.handler
+    }
+}
+
+impl<H: JsonValueHandler> JsonTransform for RewriteTransform<H> {
+    type Error = JsonError;
+
+    fn token(
+        &mut self,
+        token: Token<'_>,
+        origin: TokenOrigin<'_>,
+        out: &mut JsonOutput,
+    ) -> Result<(), JsonError> {
         if self.suppressed.is_some() {
             return self.suppress_token(token);
         }
@@ -452,33 +479,31 @@ impl<H: JsonValueHandler> TokenSink for RewriteSink<H> {
                     return Err(JsonError::new(JsonErrorKind::UnexpectedToken("object key")));
                 };
                 *pending_key = Some(decoded.into_boxed_str());
-                self.push_prefix(token.raw());
+                self.push_prefix(token, origin, out);
             }
             Token::StartObject(_) | Token::StartArray(_) => {
                 let parent_path_len = self.push_value_path()?;
                 match self.apply_handlers(token)? {
                     ValueAction::Keep => {
-                        self.emit_prefix_for_visible_value();
-                        self.output.extend_from_slice(token.raw());
+                        out.commit();
+                        out.forward(token, origin);
                         match token {
                             Token::StartObject(_) => self.stack.push(Frame::Object {
                                 parent_path_len,
                                 pending_key: None,
-                                prefix: Vec::new(),
                                 visible_children: 0,
                             }),
                             Token::StartArray(_) => self.stack.push(Frame::Array {
                                 parent_path_len,
                                 next_index: 0,
-                                prefix: Vec::new(),
                                 visible_children: 0,
                             }),
                             _ => {}
                         }
                     }
                     ValueAction::Replace(replacement) => {
-                        self.emit_prefix_for_visible_value();
-                        self.output.extend_from_slice(&replacement);
+                        out.commit();
+                        out.write(&replacement);
                         self.suppressed = Some(SuppressedSubtree {
                             depth: 1,
                             parent_path_len,
@@ -486,12 +511,7 @@ impl<H: JsonValueHandler> TokenSink for RewriteSink<H> {
                         });
                     }
                     ValueAction::Remove => {
-                        if self.stack.is_empty() {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedToken(
-                                "remove root value",
-                            )));
-                        }
-                        self.clear_prefix()?;
+                        self.remove_value(out)?;
                         self.suppressed = Some(SuppressedSubtree {
                             depth: 1,
                             parent_path_len,
@@ -506,9 +526,9 @@ impl<H: JsonValueHandler> TokenSink for RewriteSink<H> {
                         "container end",
                     )));
                 };
-                self.output.extend_from_slice(frame.prefix());
-                self.output.extend_from_slice(token.raw());
-                self.finish_value_after_path(frame.parent_path_len(), true)?;
+                out.commit();
+                out.forward(token, origin);
+                self.finish_value_after_path(frame.parent_path_len(), true);
             }
             Token::String(_)
             | Token::Number(_)
@@ -518,35 +538,40 @@ impl<H: JsonValueHandler> TokenSink for RewriteSink<H> {
                 let parent_path_len = self.push_value_path()?;
                 match self.apply_handlers(token)? {
                     ValueAction::Keep => {
-                        self.emit_prefix_for_visible_value();
-                        self.output.extend_from_slice(token.raw());
-                        self.finish_value_after_path(parent_path_len, true)?;
+                        out.commit();
+                        out.forward(token, origin);
+                        self.finish_value_after_path(parent_path_len, true);
                     }
                     ValueAction::Replace(replacement) => {
-                        self.emit_prefix_for_visible_value();
-                        self.output.extend_from_slice(&replacement);
-                        self.finish_value_after_path(parent_path_len, true)?;
+                        out.commit();
+                        out.write(&replacement);
+                        self.finish_value_after_path(parent_path_len, true);
                     }
                     ValueAction::Remove => {
-                        if self.stack.is_empty() {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedToken(
-                                "remove root value",
-                            )));
-                        }
-                        self.clear_prefix()?;
-                        self.finish_value_after_path(parent_path_len, false)?;
+                        self.remove_value(out)?;
+                        self.finish_value_after_path(parent_path_len, false);
                     }
                 }
             }
-            Token::Whitespace(_) | Token::Colon(_) | Token::Comma(_) => {
-                self.push_prefix(token.raw());
+            Token::Comma(_) => {
+                // Before the first visible child the comma only separated removed siblings.
+                if self
+                    .stack
+                    .last()
+                    .is_some_and(|frame| frame.visible_children() > 0)
+                {
+                    self.push_prefix(token, origin, out);
+                }
+            }
+            Token::Whitespace(_) | Token::Colon(_) => {
+                self.push_prefix(token, origin, out);
             }
         }
         Ok(())
     }
 }
 
-impl<H: JsonValueHandler> RewriteSink<H> {
+impl<H: JsonValueHandler> RewriteTransform<H> {
     fn apply_handlers(&mut self, token: Token<'_>) -> Result<ValueAction, JsonError> {
         let mut value = None;
         for index in 0..self.selectors.len() {
@@ -573,7 +598,7 @@ impl<H: JsonValueHandler> RewriteSink<H> {
                     let parent_path_len = suppressed.parent_path_len;
                     let visible = suppressed.visible;
                     self.suppressed = None;
-                    self.finish_value_after_path(parent_path_len, visible)?;
+                    self.finish_value_after_path(parent_path_len, visible);
                 }
             }
             Token::ObjectKey(_)
@@ -590,41 +615,23 @@ impl<H: JsonValueHandler> RewriteSink<H> {
     }
 }
 
-impl<H> RewriteSink<H> {
-    fn push_prefix(&mut self, raw: &[u8]) {
-        match self.stack.last_mut() {
-            Some(frame) => {
-                frame.prefix_mut().extend_from_slice(raw);
-            }
-            None => {
-                self.output.extend_from_slice(raw);
-            }
+impl<H> RewriteTransform<H> {
+    /// Separators and member names wait in held output until their value is kept or removed.
+    fn push_prefix(&self, token: Token<'_>, origin: TokenOrigin<'_>, out: &mut JsonOutput) {
+        if !self.stack.is_empty() {
+            out.hold();
         }
+        out.forward(token, origin);
     }
 
-    fn emit_prefix_for_visible_value(&mut self) {
-        let Some(frame) = self.stack.last_mut() else {
-            return;
-        };
-        let first_visible = frame.visible_children() == 0;
-        let prefix = std::mem::take(frame.prefix_mut());
-        if first_visible {
-            emit_without_first_comma(&mut self.output, &prefix);
-        } else {
-            self.output.extend_from_slice(&prefix);
+    fn remove_value(&self, out: &mut JsonOutput) -> Result<(), JsonError> {
+        if self.stack.is_empty() {
+            return Err(JsonError::new(JsonErrorKind::UnexpectedToken(
+                "remove root value",
+            )));
         }
-    }
-
-    fn clear_prefix(&mut self) -> Result<(), JsonError> {
-        match self.stack.last_mut() {
-            Some(frame) => {
-                frame.prefix_mut().clear();
-                Ok(())
-            }
-            None => Err(JsonError::new(JsonErrorKind::UnexpectedToken(
-                "missing parent container",
-            ))),
-        }
+        out.discard();
+        Ok(())
     }
 
     fn push_value_path(&mut self) -> Result<usize, JsonError> {
@@ -648,11 +655,7 @@ impl<H> RewriteSink<H> {
         Ok(parent_path_len)
     }
 
-    fn finish_value_after_path(
-        &mut self,
-        parent_path_len: usize,
-        visible: bool,
-    ) -> Result<(), JsonError> {
+    fn finish_value_after_path(&mut self, parent_path_len: usize, visible: bool) {
         self.path.segments_mut().truncate(parent_path_len);
         match self.stack.last_mut() {
             Some(Frame::Object {
@@ -674,7 +677,6 @@ impl<H> RewriteSink<H> {
             }
             None => {}
         }
-        Ok(())
     }
 }
 
@@ -683,13 +685,11 @@ enum Frame {
     Object {
         parent_path_len: usize,
         pending_key: Option<Box<str>>,
-        prefix: Vec<u8>,
         visible_children: usize,
     },
     Array {
         parent_path_len: usize,
         next_index: usize,
-        prefix: Vec<u8>,
         visible_children: usize,
     },
 }
@@ -713,18 +713,6 @@ impl Frame {
         }
     }
 
-    fn prefix(&self) -> &[u8] {
-        match self {
-            Self::Object { prefix, .. } | Self::Array { prefix, .. } => prefix,
-        }
-    }
-
-    fn prefix_mut(&mut self) -> &mut Vec<u8> {
-        match self {
-            Self::Object { prefix, .. } | Self::Array { prefix, .. } => prefix,
-        }
-    }
-
     fn visible_children(&self) -> usize {
         match self {
             Self::Object {
@@ -737,22 +725,14 @@ impl Frame {
     }
 }
 
-fn emit_without_first_comma(output: &mut Vec<u8>, prefix: &[u8]) {
-    match prefix.iter().position(|b| !b.is_ascii_whitespace()) {
-        Some(index) if prefix[index] == b',' => {
-            output.extend_from_slice(&prefix[..index]);
-            output.extend_from_slice(&prefix[index + 1..]);
-        }
-        _ => output.extend_from_slice(prefix),
-    }
-}
-
 struct ValidateSink {
     values: usize,
 }
 
 impl TokenSink for ValidateSink {
-    fn token(&mut self, token: Token<'_>) -> Result<(), JsonError> {
+    type Error = JsonError;
+
+    fn token(&mut self, token: Token<'_>, _origin: TokenOrigin<'_>) -> Result<(), JsonError> {
         match token {
             Token::StartObject(_)
             | Token::StartArray(_)

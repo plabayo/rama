@@ -30,12 +30,14 @@ std = ["rama-utils/std", "serde/std"]
 
 [dependencies]
 itoa = { workspace = true }
+rama-core = { workspace = true }
 rama-utils = { workspace = true, features = ["std"] }
 ryu = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+quickcheck = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 

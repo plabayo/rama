@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use crate::path::{JsonPath, PathElement};
 use crate::select::ValuePath;
-use crate::tokenizer::{DEFAULT_MAX_BUFFERED_BYTES, Token, TokenSink, Tokenizer};
+use crate::tokenizer::{DEFAULT_MAX_BUFFERED_BYTES, Token, TokenOrigin, TokenSink, Tokenizer};
 use crate::{JsonError, JsonErrorKind};
 
 /// Result returned by JSON capture handlers.
@@ -412,12 +412,12 @@ impl<H: CaptureHandler> JsonCapturer<H> {
 
     /// Feeds a JSON chunk.
     pub fn write(&mut self, chunk: &[u8]) -> Result<(), JsonError> {
-        self.tokenizer.write(chunk, &mut self.sink)
+        Ok(self.tokenizer.write(chunk, &mut self.sink)?)
     }
 
     /// Finalizes the JSON stream.
     pub fn end(&mut self) -> Result<(), JsonError> {
-        self.tokenizer.end(&mut self.sink)
+        Ok(self.tokenizer.end(&mut self.sink)?)
     }
 
     /// Consumes the capturer and returns the handler.
@@ -535,7 +535,9 @@ struct CaptureSink<H> {
 }
 
 impl<H: CaptureHandler> TokenSink for CaptureSink<H> {
-    fn token(&mut self, token: Token<'_>) -> Result<(), JsonError> {
+    type Error = JsonError;
+
+    fn token(&mut self, token: Token<'_>, _origin: TokenOrigin<'_>) -> Result<(), JsonError> {
         match token {
             Token::ObjectKey(key) => {
                 self.append_active(token.raw())?;

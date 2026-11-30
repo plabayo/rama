@@ -28,6 +28,7 @@ pub mod path;
 pub mod rewrite;
 pub mod select;
 pub mod tokenizer;
+pub mod transform;
 
 mod error;
 

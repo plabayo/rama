@@ -2,6 +2,9 @@
 //!
 //! Invariants:
 //! - rewrites are stable across arbitrary chunk boundaries;
+//! - the zero-copy transform path on `Bytes` chunks rewrites like the rewriter;
+//! - tokens, errors and error offsets do not depend on chunk boundaries or
+//!   token origins;
 //! - successful rewrites produce valid JSON;
 //! - an empty handler set is an exact passthrough.
 //!
@@ -10,9 +13,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rama::bytes::Bytes;
 use rama::json::{
+    JsonError,
     path::JsonPath,
-    rewrite::{JsonHandlers, JsonRewriter, raw_json, rewrite_bytes},
+    rewrite::{JsonHandlers, JsonRewriter, RewriteTransform, raw_json, rewrite_bytes},
+    tokenizer::{Token, TokenOrigin, TokenSink, Tokenizer},
+    transform::JsonTransformer,
 };
 
 const HEADER_LEN: usize = 4;
@@ -46,6 +53,17 @@ fuzz_target!(|data: &[u8]| {
     let one_shot = rewrite(json, &selector, operation, replacement, None);
     let chunked = rewrite(json, &selector, operation, replacement, Some(split));
     assert_eq!(one_shot, chunked);
+    let transformed = transform(json, &selector, operation, replacement, split);
+    assert_eq!(one_shot, transformed);
+
+    let max = match data[3] % 4 {
+        0 => usize::MAX,
+        limit => usize::from(limit) * 3,
+    };
+    let second = split + usize::from(data[0]) % (json.len() - split + 1);
+    let whole = tokens(json, &[], max);
+    assert_eq!(whole, tokens(json, &[split], max));
+    assert_eq!(whole, tokens(json, &[split, second], max));
 
     if let Some(output) = one_shot {
         assert!(
@@ -55,6 +73,118 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
+fn handlers(selector: &JsonPath, operation: u8, replacement: &[u8]) -> JsonHandlers<'static> {
+    let replacement = replacement.to_vec();
+    JsonHandlers::new().on(selector.clone(), move |value| match operation {
+        0 => Ok(()),
+        1 => value.replace(raw_json(replacement.as_slice())),
+        _ => {
+            if value.path().segments().is_empty() {
+                value.replace(raw_json(replacement.as_slice()))
+            } else {
+                value.remove();
+                Ok(())
+            }
+        }
+    })
+}
+
+fn transform(
+    json: &[u8],
+    selector: &JsonPath,
+    operation: u8,
+    replacement: &[u8],
+    split: usize,
+) -> Option<Vec<u8>> {
+    let transform = RewriteTransform::from_handlers(handlers(selector, operation, replacement));
+    let mut transformer = JsonTransformer::new(transform);
+    let mut output = Vec::new();
+    for chunk in [&json[..split], &json[split..]] {
+        transformer
+            .write_bytes(&Bytes::copy_from_slice(chunk))
+            .ok()?;
+        while let Some(chunk) = transformer.pop_chunk() {
+            output.extend_from_slice(&chunk);
+        }
+    }
+    transformer.end().ok()?;
+    while let Some(chunk) = transformer.pop_chunk() {
+        output.extend_from_slice(&chunk);
+    }
+    Some(output)
+}
+
+/// Records tokens (with whitespace runs merged) and checks each origin.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Recorder {
+    tokens: Vec<(&'static str, Vec<u8>)>,
+    chunk: Bytes,
+}
+
+impl TokenSink for Recorder {
+    type Error = JsonError;
+
+    fn token(&mut self, token: Token<'_>, origin: TokenOrigin<'_>) -> Result<(), JsonError> {
+        let raw = token.raw();
+        match origin {
+            TokenOrigin::Chunk { offset } => {
+                assert_eq!(self.chunk[offset..].as_ptr(), raw.as_ptr());
+            }
+            TokenOrigin::Buffered(bytes) => assert_eq!(&bytes[..], raw),
+        }
+        let kind = match token {
+            Token::Whitespace(_) => "ws",
+            Token::StartObject(_) => "{",
+            Token::EndObject(_) => "}",
+            Token::StartArray(_) => "[",
+            Token::EndArray(_) => "]",
+            Token::Colon(_) => ":",
+            Token::Comma(_) => ",",
+            Token::ObjectKey(_) => "key",
+            Token::String(_) => "string",
+            Token::Number(_) => "number",
+            Token::True(_) => "true",
+            Token::False(_) => "false",
+            Token::Null(_) => "null",
+        };
+        match (token, self.tokens.last_mut()) {
+            (Token::Whitespace(_), Some(("ws", last))) => last.extend_from_slice(raw),
+            _ => self.tokens.push((kind, raw.to_vec())),
+        }
+        Ok(())
+    }
+}
+
+type TokenOutcome = (
+    Vec<(&'static str, Vec<u8>)>,
+    Option<(String, Option<usize>)>,
+);
+
+fn tokens(json: &[u8], cuts: &[usize], max: usize) -> TokenOutcome {
+    let mut tokenizer = Tokenizer::with_max_buffered_bytes(max);
+    let mut recorder = Recorder::default();
+    let mut start = 0;
+    let mut result = Ok(());
+    for &cut in cuts.iter().chain([&json.len()]) {
+        recorder.chunk = Bytes::copy_from_slice(&json[start..cut]);
+        let chunk = recorder.chunk.clone();
+        result = tokenizer
+            .write(&chunk, &mut recorder)
+            .map_err(JsonError::from);
+        start = cut;
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() {
+        result = tokenizer.end(&mut recorder).map_err(JsonError::from);
+    }
+    let error = result
+        .err()
+        .map(|err| (format!("{:?}", err.kind()), err.offset()));
+    (recorder.tokens, error)
+}
+
 fn rewrite(
     json: &[u8],
     selector: &JsonPath,
@@ -62,18 +192,7 @@ fn rewrite(
     replacement: &[u8],
     split: Option<usize>,
 ) -> Option<Vec<u8>> {
-    let handlers = JsonHandlers::new().on(selector.clone(), move |value| match operation {
-        0 => Ok(()),
-        1 => value.replace(raw_json(replacement)),
-        _ => {
-            if value.path().segments().is_empty() {
-                value.replace(raw_json(replacement))
-            } else {
-                value.remove();
-                Ok(())
-            }
-        }
-    });
+    let handlers = handlers(selector, operation, replacement);
 
     let mut rewriter = JsonRewriter::from_handlers(handlers);
     match split {

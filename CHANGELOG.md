@@ -531,6 +531,14 @@ stays at 1.96 and the edition at 2024.
   boundary as bytes. `HeaderFromStrConfigLayer` selects its repeat mode with a
   type parameter (`Single` or `Repeated<C>`) instead of `with_repeat` (#1314,
   #1321, #1328).
+* **JSON tokenizer sinks**: `rama::json::tokenizer::TokenSink` has an
+  associated `Error` type, and `token` also receives a `TokenOrigin` that tells
+  where the token's bytes live: an offset in the written chunk, or the buffered
+  `Bytes` of a token that straddled a chunk boundary. `Tokenizer::write` and
+  `Tokenizer::end` return a `TokenizeError<E>`, which keeps a sink's own error
+  apart from malformed input. A malformed number such as `1.x` fails on the
+  write that delivers the offending byte instead of when the input ends
+  (#1384).
 * **HTTP service details**: a tuple response such as `(StatusCode, X)` now keeps
   the error status when `X` fails to convert (use `ForceStatusCode` to force the
   outer status); body extractors answer `413` when a body limit is hit and `408`
@@ -1025,6 +1033,14 @@ as a compiled, compressed binary, so loading it only decodes.
     `Response::into_json_array_stream` or the `JsonArrayItems<T>` extractor.
     A `JsonContentTypePolicy` extension sets which `Content-Type` the JSON
     extractors accept.
+  * Added `rama::json::transform` (`JsonTransform`, `JsonTransformer`,
+    `JsonOutput`) for streaming JSON rewrites that value handlers cannot
+    express, such as dropping a member based on what follows it, and
+    `JsonTransformBody` to run one over a request or response body with the
+    trailer handling and completion hook of `JsonRewriteBody`. Input that a
+    transform forwards leaves as slices of the body's frames. Also added
+    `RewriteTransform`, `tokenize_with_max_buffered_bytes`, and
+    `DoubleEndedIterator` for URI `PathSegments` (#1384).
   * Added a sans-IO `multipart/form-data` codec
     (`rama::http::protocols::multipart`) that replaces `multer` and lets a proxy
     rewrite a form in flight without buffering it (#1328, #1336).
@@ -1184,6 +1200,10 @@ as a compiled, compressed binary, so loading it only decodes.
 * `try_into_json_streaming` parses bodies up to 16 KiB in the calling task.
   Larger bodies are parsed on a blocking thread fed through a bounded channel,
   which stops once the future is dropped.
+* The JSON tokenizer scans each written chunk in place and copies only a token
+  that straddles a chunk boundary, and `JsonRewriteBody` forwards unchanged
+  input as slices of the frames it receives instead of copying it twice
+  (#1384).
 * Endpoint diagnostics explain the `From<Rejection>` requirement, and
   streaming-body plumbing is shared across the rewrite and capture layers
   (#1189, #1244, by Abdelkader Boudih).
@@ -1215,6 +1235,11 @@ as a compiled, compressed binary, so loading it only decodes.
   including malformed `If-Match`/`If-None-Match` values reachable through
   `ServeDir` and permessage-deflate parameters that made the WebSocket MITM
   relay panic (#1217).
+* Fixed quadratic JSON tokenization of large strings and numbers that arrive
+  in many chunks: an incomplete token was scanned again from its start on every
+  write, so an 8 MiB string streamed in 16 KiB chunks cost about a second of
+  CPU. Every byte is scanned once, and that string takes about a millisecond
+  (#1384).
 * Hardened HTTP servers against slow or abusive clients with adaptive
   header-read and idle deadlines, and fixed `Content-Length`/`Transfer-Encoding`
   and CONNECT framing per RFC 9112 (#1241).

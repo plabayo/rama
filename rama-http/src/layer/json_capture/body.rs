@@ -13,7 +13,9 @@ use rama_json::path::JsonPath;
 use rama_json::tokenizer::DEFAULT_MAX_BUFFERED_BYTES;
 
 use crate::body::{Frame, SizeHint, StreamingBody};
-use crate::layer::util::stream_body::{IntoHandler, OnEnd, fire_on_end, poll_passthrough_frame};
+use crate::layer::util::stream_body::{
+    FnHook, IntoHandler, OnEnd, fire_on_end, poll_passthrough_frame,
+};
 
 impl<H: CaptureHandler> IntoHandler<H> for JsonCapturer<H> {
     fn finish_handler(self) -> H {
@@ -105,7 +107,7 @@ impl<B, H> JsonCaptureBody<B, H> {
     where
         F: FnOnce(H) + Send + Sync + 'static,
     {
-        self.on_end = Some(Box::new(on_end));
+        self.on_end = Some(Box::new(FnHook(on_end)));
         self
     }
 }

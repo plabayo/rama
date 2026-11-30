@@ -5295,6 +5295,8 @@ name = "rama-json"
 version = "0.5.0"
 dependencies = [
  "itoa",
+ "quickcheck",
+ "rama-core",
  "rama-utils",
  "ryu",
  "serde",
