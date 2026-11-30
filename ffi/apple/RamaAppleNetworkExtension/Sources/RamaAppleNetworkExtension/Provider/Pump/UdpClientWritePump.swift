@@ -48,6 +48,7 @@ private struct UdpWriterSharedState {
     var droppedFull: UInt64 = 0
     var droppedAggregate: UInt64 = 0
     var droppedBytes: UInt64 = 0
+    var droppedEmpty: UInt64 = 0
     #if DEBUG || RAMA_TESTING
         var acceptedDispatches: UInt64 = 0
         var fullLogCount: UInt64 = 0
@@ -68,6 +69,13 @@ private struct UdpWriterSharedState {
         return UdpWriterDropSample(
             aggregate: aggregate, droppedItems: droppedFull, droppedBytes: droppedBytes,
             aggregateDroppedItems: droppedAggregate)
+    }
+
+    /// Returns the new count when it is a power of two, so a
+    /// keep-alive stream logs O(log n) lines.
+    mutating func recordEmptyDrop() -> UInt64? {
+        droppedEmpty = droppedEmpty == .max ? .max : droppedEmpty + 1
+        return droppedEmpty.nonzeroBitCount == 1 ? droppedEmpty : nil
     }
 }
 
@@ -304,16 +312,17 @@ final class UdpClientWritePump: @unchecked Sendable {
         activityRecordedAtEntry: Bool = false,
         materialize: () -> (Data, NWEndpoint?)
     ) {
-        // RFC 768 admits zero-length UDP datagrams. Forward them
-        // unchanged — filtering belongs in the service layer, not in
-        // the transport plumbing.
         enum Admission {
             case accepted
             case full(UdpWriterDropSample?)
+            case empty(UInt64?)
             case closed
         }
         let admission = shared.withLock { state -> Admission in
             guard !state.closed, state.accepting else { return .closed }
+            // writeDatagrams rejects a zero-length datagram as an
+            // invalid argument and fails the whole batch.
+            guard byteCount != 0 else { return .empty(state.recordEmptyDrop()) }
             guard state.waiting < udpWritePumpMaxPending,
                 byteCount >= 0,
                 byteCount <= udpWritePumpMaxDatagramBytes,
@@ -392,6 +401,13 @@ final class UdpClientWritePump: @unchecked Sendable {
                     + "cumulative_dropped_items=\(sample.droppedItems) "
                     + "cumulative_dropped_bytes=\(sample.droppedBytes) "
                     + "aggregate_dropped_items=\(sample.aggregateDroppedItems)"
+                logger(FlowLogMessage(level: .info, text: text, publicText: text))
+            }
+        case .empty(let sample):
+            if !activityRecordedAtEntry { onActivity() }
+            if let sample {
+                let text = "UDP client writer dropped datagrams "
+                    + "reason=empty_datagram cumulative_dropped_items=\(sample)"
                 logger(FlowLogMessage(level: .info, text: text, publicText: text))
             }
         case .closed:
@@ -673,7 +689,8 @@ final class UdpClientWritePump: @unchecked Sendable {
             droppedFull: UInt64,
             droppedAggregate: UInt64,
             fullLogCount: UInt64,
-            borrowedMaterializations: UInt64
+            borrowedMaterializations: UInt64,
+            droppedEmpty: UInt64
         ) {
             shared.withLock { state in
                 (
@@ -685,7 +702,8 @@ final class UdpClientWritePump: @unchecked Sendable {
                     state.droppedFull,
                     state.droppedAggregate,
                     state.fullLogCount,
-                    state.borrowedMaterializations
+                    state.borrowedMaterializations,
+                    state.droppedEmpty
                 )
             }
         }

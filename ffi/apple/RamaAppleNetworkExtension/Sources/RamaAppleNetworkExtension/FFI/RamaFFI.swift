@@ -496,9 +496,8 @@ private let ramaUdpOnServerDatagramCallback:
     ) -> Void = { context, view, peerView in
         guard let context else { return }
         let box = Unmanaged<UdpSessionCallbackBox>.fromOpaque(context).takeUnretainedValue()
-        // RFC 768: zero-length UDP datagrams are valid; forward
-        // unchanged. The matching filter on TCP (`onServerBytes`)
-        // is correct because an empty TCP read is a non-event.
+        // Zero-length datagrams go to the pump, which drops them:
+        // Apple's write API cannot deliver one to the app.
         box.onServerDatagram(view, peerView)
     }
 

@@ -84,6 +84,78 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
         queue.sync {}
     }
 
+    func testEmptyDatagramIsDroppedBetweenWritesAndPumpStaysOpen() {
+        let flow = MockUdpFlow()
+        let queue = makeQueue()
+        let logs = Locked<[FlowLogMessage]>([])
+        let terminal = Locked(0)
+        let pump = UdpClientWritePump(
+            flow: flow, queue: queue,
+            logger: { message in logs.withLock { $0.append(message) } },
+            onTerminalError: { _ in terminal.withLock { $0 += 1 } })
+        pump.enqueue(tag(1), sentBy: ep())
+        pump.enqueue(Data(), sentBy: ep())
+        pump.enqueue(tag(2), sentBy: ep())
+        pump.markOpened()
+        queue.sync {}
+
+        XCTAssertEqual(flow.writtenBatches.count, 1)
+        XCTAssertEqual(flow.writtenBatches.first?.datagrams, [tag(1), tag(2)])
+        XCTAssertTrue(flow.completePendingWrite())
+        queue.sync {}
+        XCTAssertEqual(pump.testAdmissionSnapshot.droppedEmpty, 1)
+        XCTAssertEqual(pump.testAdmissionSnapshot.droppedFull, 0)
+        XCTAssertFalse(pump.testAdmissionSnapshot.closed)
+        XCTAssertEqual(terminal.withLock { $0 }, 0)
+        let texts = logs.withLock { $0.map(\.text) }
+        XCTAssertEqual(texts.filter { $0.contains("reason=empty_datagram") }.count, 1)
+
+        pump.enqueue(tag(3), sentBy: ep())
+        queue.sync {}
+        XCTAssertEqual(flow.writtenBatches.first?.datagrams, [tag(3)])
+        pump.close()
+        queue.sync {}
+    }
+
+    func testLoneEmptyDatagramWritesNothingAndPumpStaysOpen() {
+        let flow = MockUdpFlow()
+        let queue = makeQueue()
+        let logs = Locked<[FlowLogMessage]>([])
+        let terminal = Locked(0)
+        let pump = UdpClientWritePump(
+            flow: flow, queue: queue,
+            logger: { message in logs.withLock { $0.append(message) } },
+            onTerminalError: { _ in terminal.withLock { $0 += 1 } })
+        pump.markOpened()
+        pump.enqueue(Data(), sentBy: ep())
+        // Borrowed Rust replies take the same admission path and
+        // must be dropped before materializing.
+        pump.enqueueBorrowed(
+            RamaBytesView(ptr: nil, len: 0),
+            peerView: RamaUdpPeerView(
+                present: false, host_utf8: nil, host_utf8_len: 0, port: 0, scope_id: 0))
+        for _ in 0..<6 { pump.enqueue(Data(), sentBy: ep()) }
+        queue.sync {}
+
+        XCTAssertTrue(flow.writtenBatches.isEmpty)
+        let snapshot = pump.testAdmissionSnapshot
+        XCTAssertEqual(snapshot.droppedEmpty, 8)
+        XCTAssertEqual(snapshot.acceptedDispatches, 0)
+        XCTAssertEqual(snapshot.borrowedMaterializations, 0)
+        XCTAssertEqual(snapshot.retainedItems, 0)
+        XCTAssertFalse(snapshot.closed)
+        XCTAssertEqual(terminal.withLock { $0 }, 0)
+        // Sampled at 1, 2, 4 and 8 drops.
+        let texts = logs.withLock { $0.map(\.text) }
+        XCTAssertEqual(texts.filter { $0.contains("reason=empty_datagram") }.count, 4)
+
+        pump.enqueue(tag(1), sentBy: ep())
+        queue.sync {}
+        XCTAssertEqual(flow.writtenBatches.first?.datagrams, [tag(1)])
+        pump.close()
+        queue.sync {}
+    }
+
     private func makeQueue() -> DispatchQueue {
         DispatchQueue(label: "rama.tproxy.udp.write.drain.test", qos: .utility)
     }
