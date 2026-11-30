@@ -22,6 +22,9 @@ use crate::{
     test_utils::{MemoryDatagramSender, MemoryDatagramSocket},
 };
 
+#[cfg(target_os = "linux")]
+mod linux_segments;
+
 fn config(bytes: usize) -> DatagramForwardService {
     DatagramForwardService::new(NonZeroUsize::new(bytes).unwrap(), EcnPolicy::Preserve)
 }
