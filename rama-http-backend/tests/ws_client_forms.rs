@@ -49,6 +49,7 @@ const URI: &str = "wss://localhost/socket";
 struct Seen {
     method: Method,
     version: Version,
+    target: String,
     protocol: Option<Protocol>,
     key: Option<HeaderValue>,
     upgrades: usize,
@@ -106,6 +107,7 @@ fn client(
                 seen.lock().push(Seen {
                     method: request.method().clone(),
                     version: request.version(),
+                    target: request.uri().to_string(),
                     protocol: request.extensions().get_ref::<Protocol>().cloned(),
                     key: request.headers().get(header::SEC_WEBSOCKET_KEY).cloned(),
                     upgrades: request.headers().get_all(header::UPGRADE).iter().count(),
@@ -252,6 +254,39 @@ async fn h1_and_h2_forms_complete_on_their_version() {
             assert_extended_connect(&seen, &context);
         }
         assert_established(socket, &context).await;
+    }
+}
+
+#[tokio::test]
+async fn h1_websocket_targets_root_a_query_without_changing_its_encoding() {
+    for scheme in ["ws", "wss"] {
+        for (suffix, expected) in [
+            ("", "/"),
+            ("?", "/?"),
+            ("?token=a%2Fb+c", "/?token=a%2Fb+c"),
+            ("/?token=a%2Fb+c", "/?token=a%2Fb+c"),
+            (
+                "/socket%2Fname?token=a%2Fb+c",
+                "/socket%2Fname?token=a%2Fb+c",
+            ),
+        ] {
+            let uri = format!("{scheme}://localhost{suffix}");
+            let seen = Seens::default();
+            let client = client(H1, seen.clone());
+            let mut websocket = timeout(
+                LIMIT,
+                client.websocket(uri.as_str()).handshake(Extensions::new()),
+            )
+            .await
+            .expect("handshake time")
+            .expect("WebSocket handshake");
+            {
+                let seen = seen.lock();
+                assert_upgrade(&seen, &uri);
+                assert_eq!(seen[0].target, expected, "{uri}");
+            }
+            websocket.close(None).await.expect("close");
+        }
     }
 }
 

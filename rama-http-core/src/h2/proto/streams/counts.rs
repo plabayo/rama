@@ -189,6 +189,19 @@ impl Counts {
         }
     }
 
+    /// Accounts for DATA that was discarded without buffering.
+    pub(super) fn record_discarded_data_frame(
+        &mut self,
+        payload_len: usize,
+    ) -> Result<(), BudgetExhausted> {
+        // Empty frames still count toward their own limit and large frames
+        // replenish the budget. Only buffered small frames take up memory.
+        if payload_len == 0 || payload_len >= DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
+            self.record_data_frame(payload_len)?;
+        }
+        Ok(())
+    }
+
     /// Releases the framing overhead of a DATA frame that is no longer
     /// buffered internally.
     pub fn release_data_frame(&mut self, payload_len: usize) {
@@ -331,19 +344,16 @@ impl Counts {
     where
         F: FnOnce(&mut Self, &mut store::Ptr) -> U,
     {
-        // TODO: Does this need to be computed before performing the action?
-        let is_pending_reset = stream.is_pending_reset_expiration();
-
         // Run the action
         let ret = f(self, &mut stream);
 
-        self.transition_after(stream, is_pending_reset);
+        self.transition_after(stream);
 
         ret
     }
 
     // TODO: move this to macro?
-    pub(super) fn transition_after(&mut self, mut stream: store::Ptr, is_reset_counted: bool) {
+    pub(super) fn transition_after(&mut self, mut stream: store::Ptr) {
         tracing::trace!(
             "transition_after; stream={:?}; state={:?}; is_closed={:?}; \
              pending_send_empty={:?}; buffered_send_data={}; \
@@ -360,9 +370,6 @@ impl Counts {
         if stream.is_closed() {
             if !stream.is_pending_reset_expiration() {
                 stream.unlink();
-                if is_reset_counted {
-                    self.dec_num_reset_streams();
-                }
             }
 
             if !stream.state.is_scheduled_reset() {
@@ -410,7 +417,7 @@ impl Counts {
         }
     }
 
-    fn dec_num_reset_streams(&mut self) {
+    pub(super) fn dec_num_reset_streams(&mut self) {
         debug_assert!(self.num_local_reset_streams > 0);
         self.num_local_reset_streams -= 1;
     }
@@ -544,6 +551,19 @@ mod tests {
 
         counts.record_data_frame(0).unwrap();
         counts.release_data_frame(0);
+        assert!(counts.record_data_frame(1).is_err());
+    }
+
+    #[test]
+    fn discarded_small_frames_leave_buffer_budget_available() {
+        let config = Config {
+            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD),
+            ..counts_config()
+        };
+        let mut counts = Counts::new(peer::Dyn::Server, &config);
+
+        counts.record_discarded_data_frame(1).unwrap();
+        counts.record_data_frame(1).unwrap();
         assert!(counts.record_data_frame(1).is_err());
     }
 

@@ -744,6 +744,55 @@ async fn test_assumed_default_group_id_support() {
     }
 }
 
+#[tokio::test]
+async fn default_acceptor_prefers_legacy_hybrid_to_classical_fallback() {
+    let groups = [
+        SupportedGroup::X25519KYBER768DRAFT00,
+        SupportedGroup::X25519,
+    ];
+    let server = TlsAcceptorLayer::new(
+        TlsServerConfig::new()
+            .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
+            .unwrap(),
+    )
+    .with_store_client_hello(true)
+    .into_layer(service_fn(
+        move |stream: crate::TlsStream<ServiceInput<tokio::io::DuplexStream>>| async move {
+            let tls = stream.ssl_ref();
+            let hello = stream
+                .extensions()
+                .get_ref::<SecureTransport>()
+                .and_then(SecureTransport::client_hello)
+                .unwrap();
+            assert_eq!(hello.ext_key_share_groups().unwrap(), groups);
+            assert_eq!(
+                tls.curve(),
+                Some(rama_boring::ssl::SslCurve::X25519_KYBER768_DRAFT00)
+            );
+            assert!(!tls.used_hello_retry_request());
+            Ok::<_, BoxError>(())
+        },
+    ));
+    let config = TlsConnectorData::try_from(
+        &TlsClientConfig::new()
+            .with_supported_groups(groups.to_vec())
+            .with_key_shares(groups.to_vec())
+            .with_server_verify(ServerVerifyMode::Disable),
+    )
+    .unwrap();
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            tls_connect(ServiceInput::new(client), Some(config)),
+            server.serve(ServiceInput::new(server_io)),
+        )
+    })
+    .await
+    .unwrap();
+    client.unwrap();
+    server.unwrap();
+}
+
 async fn connect_with_config<F>(
     generated_auth: GeneratedServerAuthConfig,
     server_name: Host,

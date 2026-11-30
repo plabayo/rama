@@ -677,23 +677,34 @@ fn websocket_captured(
         })
 }
 
-/// An embedded profile whose components and WebSocket captures match.
-fn embedded_profile(
-    h1: bool,
-    h2: bool,
-    h2_websocket: bool,
+/// An embedded profile with both TCP HTTP components, optionally matching HTTP/2 WebSocket coverage.
+fn embedded_dual_http_profile(
+    h2_websocket: Option<bool>,
 ) -> crate::profile::model::ua::UserAgentProfile {
     embedded_database()
         .iter()
         .find(|profile| {
             let components = &profile.captured.as_ref().unwrap().components;
-            components.h1.is_some() == h1
-                && components.h2.is_some() == h2
+            components.h1.is_some()
+                && components.h2.is_some()
                 && components.tls_tcp.is_some()
-                && websocket_captured(profile, Version::HTTP_2) == h2_websocket
+                && h2_websocket.is_none_or(|expected| websocket_captured(profile, Version::HTTP_2) == expected)
         })
         .cloned()
-        .expect("an embedded profile of this shape")
+        .expect("an embedded profile with HTTP/1.1 and HTTP/2 components and matching WebSocket coverage")
+}
+
+/// Narrow a captured TCP profile to exercise a capability set independent of the archive's mix.
+fn profile_with_http_versions(h1: bool, h2: bool) -> crate::profile::model::ua::UserAgentProfile {
+    let mut profile = embedded_dual_http_profile(None);
+    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
+    if !h1 {
+        analysis.components.h1 = None;
+    }
+    if !h2 {
+        analysis.components.h2 = None;
+    }
+    profile
 }
 
 fn database_of(profile: crate::profile::model::ua::UserAgentProfile) -> Arc<UserAgentDatabase> {
@@ -707,17 +718,7 @@ async fn an_untargeted_request_follows_the_versions_its_profile_holds() {
         (true, true, None),
         (false, true, Some(Version::HTTP_2)),
     ] {
-        let mut profile = embedded_profile(true, true, false);
-        if !h1 || !h2 {
-            profile = if h1 {
-                embedded_profile(true, false, false)
-            } else {
-                // No embedded profile lacks HTTP/1.1 data: drop it from one that has both.
-                let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
-                analysis.components.h1 = None;
-                profile
-            };
-        }
+        let profile = profile_with_http_versions(h1, h2);
         let user_agent = profile.ua_str().unwrap().to_owned();
         let (target, selected) = selected_target(
             database_of(profile),
@@ -732,7 +733,7 @@ async fn an_untargeted_request_follows_the_versions_its_profile_holds() {
 
 #[tokio::test]
 async fn a_caller_target_or_alpn_keeps_selection_strict() {
-    let profile = embedded_profile(true, false, false);
+    let profile = profile_with_http_versions(true, false);
     let user_agent = profile.ua_str().unwrap().to_owned();
     let database = database_of(profile);
     let request = untargeted(&user_agent, RequestInitiator::Navigate);
@@ -751,7 +752,7 @@ async fn a_caller_target_or_alpn_keeps_selection_strict() {
 #[tokio::test]
 async fn an_untargeted_websocket_offers_only_versions_holding_a_websocket_flow() {
     for h2_websocket in [true, false] {
-        let profile = embedded_profile(true, true, h2_websocket);
+        let profile = embedded_dual_http_profile(Some(h2_websocket));
         let user_agent = profile.ua_str().unwrap().to_owned();
         let (target, selected) = selected_target(
             database_of(profile),

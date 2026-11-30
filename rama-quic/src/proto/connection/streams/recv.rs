@@ -15,6 +15,7 @@ pub(super) struct Recv {
     state: RecvState,
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
+    receive_window_override: Option<VarInt>,
     pub(super) end: u64,
     pub(super) stopped: bool,
     pub(super) received_early: bool,
@@ -26,6 +27,7 @@ impl Recv {
             state: RecvState::default(),
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
+            receive_window_override: None,
             end: 0,
             stopped: false,
             received_early: false,
@@ -37,6 +39,7 @@ impl Recv {
         self.state = RecvState::default();
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
+        self.receive_window_override = None;
         self.end = 0;
         self.stopped = false;
         self.received_early = false;
@@ -131,8 +134,11 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+    pub(super) fn max_stream_data(&self, default_window: u64) -> (u64, ShouldTransmit) {
+        let window = self
+            .receive_window_override
+            .map_or(default_window, VarInt::into_inner);
+        let max_stream_data = self.receive_limit(window);
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -142,8 +148,24 @@ impl Recv {
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let transmit = self.can_send_flow_control()
+            && (diff >= (window / 8).max(1)
+                || (diff > 0 && max_stream_data == VarInt::MAX.into_inner()));
         (max_stream_data, ShouldTransmit(transmit))
+    }
+
+    fn receive_limit(&self, window: u64) -> u64 {
+        self.assembler
+            .bytes_read()
+            .saturating_add(window)
+            .min(VarInt::MAX.into_inner())
+            .max(self.sent_max_stream_data)
+    }
+
+    pub(super) fn set_receive_window(&mut self, window: VarInt) -> ShouldTransmit {
+        self.receive_window_override = Some(window);
+        // Explicit adjustments should take effect even below the normal read batching threshold.
+        ShouldTransmit(self.receive_limit(window.into_inner()) > self.sent_max_stream_data)
     }
 
     /// Records that a `MAX_STREAM_DATA` announcing a certain window was sent
@@ -205,11 +227,13 @@ impl Recv {
                 "lower than high water mark",
             ));
         }
-        self.credit_consumed_by(final_offset.into(), received, max_data)?;
-
+        // A retransmission must agree on final size, but the first reset already
+        // accounted for that size at the connection level.
         if matches!(self.state, RecvState::ResetRecvd { .. }) {
             return Ok(false);
         }
+        self.credit_consumed_by(final_offset.into(), received, max_data)?;
+
         self.state = RecvState::ResetRecvd {
             size: final_offset.into(),
             error_code,
@@ -605,18 +629,44 @@ mod tests {
     }
 
     #[test]
+    fn receive_window_is_monotonic_and_capped() {
+        let mut recv = Recv::new(100);
+        assert!(recv.set_receive_window(101u32.into()).should_transmit());
+        let (raised, _) = recv.max_stream_data(100);
+        assert_eq!(raised, 101);
+        recv.record_sent_max_stream_data(raised);
+
+        assert!(!recv.set_receive_window(0u32.into()).should_transmit());
+        assert_eq!(recv.max_stream_data(100), (101, ShouldTransmit(false)));
+        recv.assembler
+            .insert(0, Bytes::from_static(b"a"), 1)
+            .unwrap();
+        assert!(recv.assembler.read(1, true).is_some());
+        assert_eq!(recv.max_stream_data(100), (101, ShouldTransmit(false)));
+
+        assert!(recv.set_receive_window(VarInt::MAX).should_transmit());
+        let max = VarInt::MAX.into_inner();
+        assert_eq!(recv.max_stream_data(100), (max, ShouldTransmit(true)));
+        recv.record_sent_max_stream_data(max);
+        assert_eq!(recv.max_stream_data(100), (max, ShouldTransmit(false)));
+    }
+
+    #[test]
     fn pooled_receiver_takes_the_new_streams_window() {
         // A receiver freed from a small-window stream, then reused for one with a larger window,
         // must advertise the larger window; otherwise a compliant peer using the connection's
         // announced limit would trip a spurious FLOW_CONTROL_ERROR.
         const SMALL: u64 = 8;
         const LARGE: u64 = 1024;
-        let pooled = StreamRecv::Open(Recv::new(SMALL)).free(SMALL);
+        let mut old = Recv::new(SMALL);
+        assert!(!old.set_receive_window(0u32.into()).should_transmit());
+        let pooled = StreamRecv::Open(old).free(SMALL);
         assert_matches!(pooled, StreamRecv::Free(_));
         let mut slot = Some(pooled);
         let recv = get_or_insert_recv(LARGE)(&mut slot);
         assert_eq!(recv.sent_max_stream_data, LARGE);
         assert_eq!(recv.max_stream_data(LARGE).0, LARGE);
+        assert!(recv.receive_window_override.is_none());
     }
 
     #[test]

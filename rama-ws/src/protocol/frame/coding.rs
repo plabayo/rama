@@ -257,7 +257,8 @@ impl From<u16> for CloseCode {
             1013 => Self::Again,
             1015 => Self::Tls,
             1016..=2999 => Self::Reserved(code),
-            3000..=3999 => Self::Iana(code),
+            // IANA registered 1014 (Bad Gateway) after RFC 6455.
+            1014 | 3000..=3999 => Self::Iana(code),
             4000..=4999 => Self::Library(code),
             _ => Self::Bad(code),
         }
@@ -300,6 +301,13 @@ mod tests {
     fn closecode_from_u16() {
         let byte = 1008u16;
         assert_eq!(CloseCode::from(byte), CloseCode::Policy);
+    }
+
+    #[test]
+    fn forbidden_close_codes_stay_disallowed() {
+        for code in [1004, 1005, 1006, 1015, 1016, 2999, 5000] {
+            assert!(!CloseCode::from(code).is_allowed(), "close code {code}");
+        }
     }
 
     #[test]

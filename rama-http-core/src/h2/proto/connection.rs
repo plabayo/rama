@@ -106,7 +106,7 @@ pub(crate) struct Config {
     pub refuse_push_promises: bool,
     pub max_send_buffer_size: u32,
     pub reset_stream_duration: Duration,
-    pub reset_stream_max: usize,
+    pub reset_stream_max: Option<usize>,
     pub remote_reset_stream_max: usize,
     pub max_informational_responses: usize,
     pub refused_stream_budget: Option<RateBudget>,
@@ -117,6 +117,15 @@ pub(crate) struct Config {
     pub data_frame_budget: DataFrameBudget,
     /// When the initial SETTINGS left, so their ACK measures a round trip.
     pub settings_sent_at: Option<Instant>,
+}
+
+fn resolve_reset_stream_max(configured: Option<usize>, concurrent_streams: Option<usize>) -> usize {
+    configured.unwrap_or_else(|| {
+        concurrent_streams.map_or(MAX_DEFAULT_RESET_STREAM_MAX, |max| {
+            max.saturating_mul(RESET_STREAM_LIMIT_MULTIPLIER)
+                .clamp(MIN_DEFAULT_RESET_STREAM_MAX, MAX_DEFAULT_RESET_STREAM_MAX)
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,6 +175,11 @@ where
         config: Config,
     ) -> Result<Self, crate::h2::proto::Error> {
         fn streams_config(config: &Config) -> streams::Config {
+            let remote_max_initiated = config
+                .settings
+                .config
+                .max_concurrent_streams
+                .map(|max| max as usize);
             streams::Config {
                 initial_max_send_streams: config.initial_max_send_streams,
                 local_max_buffer_size: config.max_send_buffer_size,
@@ -184,14 +198,13 @@ where
                     .map(|v| v != 0)
                     .unwrap_or_default(),
                 local_reset_duration: config.reset_stream_duration,
-                local_reset_max: config.reset_stream_max,
+                local_reset_max: resolve_reset_stream_max(
+                    config.reset_stream_max,
+                    remote_max_initiated,
+                ),
                 remote_reset_max: config.remote_reset_stream_max,
                 remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
-                remote_max_initiated: config
-                    .settings
-                    .config
-                    .max_concurrent_streams
-                    .map(|max| max as usize),
+                remote_max_initiated,
                 local_max_informational_responses: config.max_informational_responses,
                 local_refused_stream_budget: config.refused_stream_budget,
                 headers_pseudo_order: config.headers_pseudo_order.clone(),
@@ -923,6 +936,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_retention_defaults_are_bounded() {
+        assert_eq!(resolve_reset_stream_max(None, None), 8192);
+        assert_eq!(resolve_reset_stream_max(None, Some(0)), 50);
+        assert_eq!(resolve_reset_stream_max(None, Some(200)), 400);
+        assert_eq!(
+            resolve_reset_stream_max(None, Some(u32::MAX as usize)),
+            8192
+        );
+    }
+
+    #[test]
+    fn explicit_reset_retention_cap_is_used_as_configured() {
+        assert_eq!(resolve_reset_stream_max(Some(0), Some(200)), 0);
+        assert_eq!(resolve_reset_stream_max(Some(10_000), Some(200)), 10_000);
+    }
 
     #[test]
     fn auto_data_frame_budget_scales_with_connection_window() {

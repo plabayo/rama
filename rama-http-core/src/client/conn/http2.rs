@@ -674,7 +674,9 @@ impl Builder {
         /// See the documentation of [`crate::h2::client::Builder::with_max_concurrent_reset_streams`] for more
         /// details.
         ///
-        /// The default value is determined by the `h2` code.
+        /// By default, this limit is twice the effective local concurrent stream
+        /// limit, bounded between 50 and 8192. With no concurrent stream limit,
+        /// the default is 8192. An explicit override can be zero or exceed 8192.
         pub fn max_concurrent_reset_streams(mut self, max: usize) -> Self {
             self.h2_builder.max_concurrent_reset_streams = Some(max);
             self
@@ -808,12 +810,10 @@ impl Builder {
         /// this state will be maintained in memory. Once the duration elapses, the
         /// stream state is purged from memory.
         ///
-        /// Once the stream has been fully purged from memory, any additional frames
-        /// received for that stream will result in a connection level protocol
-        /// error, forcing the connection to terminate.
+        /// Once the stream has been purged, subsequent frames follow the normal
+        /// rules for closed streams.
         ///
-        /// The default value is determined by the `h2` crate, and is currently
-        /// 1 second.
+        /// The default value is 5 seconds.
         ///
         /// See the documentation of [`h2::client::Builder::reset_stream_duration`] for more
         /// details.

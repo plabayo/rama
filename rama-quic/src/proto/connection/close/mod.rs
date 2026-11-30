@@ -69,6 +69,14 @@ impl Connection {
         self.state.is_drained()
     }
 
+    /// Shut down normal timers after an incoming packet closes the connection.
+    pub(super) fn finish_close_transition(&mut self, now: Instant) {
+        self.close_common();
+        if !self.state.is_drained() {
+            self.set_close_timer(now);
+        }
+    }
+
     pub(super) fn close_common(&mut self) {
         trace!("connection closed");
         self.early_packets.clear();

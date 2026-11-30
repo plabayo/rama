@@ -2492,30 +2492,44 @@ mod tests {
 
     #[test]
     fn duplicate_reset_flow_control() {
-        let mut client = make(Side::Client);
-        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut client = StreamsState::new(
+            Side::Client,
+            2u32.into(),
+            2u32.into(),
+            64,
+            64u32.into(),
+            64u32.into(),
+        );
+        let data = Bytes::from_static(&[0; 64]);
+        let reset = frame::ResetStream {
+            id: StreamId::new(Side::Server, Dir::Uni, 0),
+            error_code: 0u32.into(),
+            final_offset: 16u32.into(),
+        };
+        assert_eq!(client.received_reset(reset).unwrap(), ShouldTransmit(true));
+        assert_eq!(client.data_recvd, 16);
+        assert_eq!(client.local_max_data, 80);
+
+        // A different stream can consume the available connection credit
+        // before loss recovery delivers another copy of the reset.
         assert_eq!(
             client
-                .received_reset(frame::ResetStream {
-                    id,
-                    error_code: 0u32.into(),
-                    final_offset: 4096u32.into(),
-                })
+                .received(
+                    frame::Stream {
+                        id: StreamId::new(Side::Server, Dir::Uni, 1),
+                        offset: 0,
+                        fin: false,
+                        data,
+                    },
+                    64,
+                )
                 .unwrap(),
             ShouldTransmit(false)
         );
-        assert_eq!(client.data_recvd, 4096);
-        assert_eq!(
-            client
-                .received_reset(frame::ResetStream {
-                    id,
-                    error_code: 0u32.into(),
-                    final_offset: 4096u32.into(),
-                })
-                .unwrap(),
-            ShouldTransmit(false)
-        );
-        assert_eq!(client.data_recvd, 4096);
+        assert_eq!(client.data_recvd, client.local_max_data);
+        assert_eq!(client.received_reset(reset).unwrap(), ShouldTransmit(false));
+        assert_eq!(client.data_recvd, 80);
+        assert_eq!(client.local_max_data, 80);
     }
 
     #[test]
@@ -3789,6 +3803,89 @@ mod tests {
         assert!(client.recv.is_empty() && client.send.is_empty());
         assert_eq!(client.max_remote[Dir::Uni as usize], initial + 5_000);
         assert_eq!(client.allocated_remote_count[Dir::Uni as usize], initial);
+    }
+
+    #[test]
+    fn stream_receive_window_retransmits_the_last_advertised_credit_after_shrink() {
+        let mut state = make(Side::Server);
+        let mut pending = Retransmits::default();
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        receive_data(&mut state, id, b"x", false);
+
+        let mut stream = RecvStream {
+            id,
+            state: &mut state,
+            pending: &mut pending,
+        };
+        assert!(
+            stream
+                .set_receive_window(VarInt::MAX)
+                .unwrap()
+                .should_transmit()
+        );
+
+        let mut retransmit = ThinRetransmits::default();
+        for window in [None, Some(VarInt::from_u32(0))] {
+            if let Some(window) = window {
+                let mut stream = RecvStream {
+                    id,
+                    state: &mut state,
+                    pending: &mut pending,
+                };
+                assert!(!stream.set_receive_window(window).unwrap().should_transmit());
+                assert!(pending.max_stream_data.is_empty());
+                // Simulate a lost MAX_STREAM_DATA using the retransmission state from writing it.
+                pending.max_stream_data = retransmit.get_or_create().max_stream_data.clone();
+            }
+            let mut output = Vec::new();
+            state.write_control_frames(
+                &mut output,
+                &mut pending,
+                &mut retransmit,
+                &mut FrameStats::default(),
+                128,
+            );
+            let mut frames = frame::Iter::new(output.into()).unwrap();
+            assert_matches!(
+                frames.next(),
+                Some(Ok(frame::Frame::MaxStreamData { id: sent, offset }))
+                    if id == sent && offset == VarInt::MAX.into_inner()
+            );
+            assert!(frames.next().is_none());
+        }
+    }
+
+    #[test]
+    fn stream_receive_window_rejects_idle_and_closed_receivers() {
+        let mut state = make(Side::Server);
+        let mut pending = Retransmits::default();
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+
+        for reserve in [false, true] {
+            if reserve {
+                state.reserve_remote_slot(id);
+            }
+            let mut stream = RecvStream {
+                id,
+                state: &mut state,
+                pending: &mut pending,
+            };
+            stream.set_receive_window(100u32.into()).unwrap_err();
+            assert_eq!(state.recv.contains_key(&id), reserve);
+            assert!(state.recv.get(&id).is_none_or(Option::is_none));
+            assert!(pending.max_stream_data.is_empty());
+        }
+
+        receive_data(&mut state, id, b"x", true);
+        let mut stream = RecvStream {
+            id,
+            state: &mut state,
+            pending: &mut pending,
+        };
+        stream.set_receive_window(100u32.into()).unwrap_err();
+        assert!(pending.max_stream_data.is_empty());
+        assert_eq!(read_all(&mut state, id).unwrap(), b"x");
+        assert!(!state.recv.contains_key(&id));
     }
 
     #[test]

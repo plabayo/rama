@@ -123,6 +123,10 @@ pub(super) struct Stream {
     /// When the RecvStream drop occurs, no data should be received.
     pub is_recv: bool,
 
+    /// Whether the stream has an allowance for empty DATA without END_STREAM.
+    /// Nonempty DATA accepted for delivery restores the allowance.
+    pub(super) allow_empty_data: bool,
+
     /// Task tracking receiving frames
     pub recv_task: Option<Waker>,
 
@@ -290,6 +294,7 @@ impl Stream {
             next_reset_expire: None,
             pending_recv: buffer::Deque::new(),
             is_recv: true,
+            allow_empty_data: true,
             recv_task: None,
             push_task: None,
             pending_push_promises: store::Queue::new(),

@@ -104,6 +104,12 @@ pub(crate) enum Open {
     Headers,
 }
 
+pub(super) enum DataFrameAccounting {
+    Charge,
+    Discarded,
+    UseEmptyDataAllowance,
+}
+
 impl Recv {
     pub(super) fn try_new(
         peer: peer::Dyn,
@@ -858,7 +864,7 @@ impl Recv {
         &mut self,
         frame: frame::Data,
         stream: &mut store::Ptr,
-    ) -> Result<(), Error> {
+    ) -> Result<DataFrameAccounting, Error> {
         // could include padding
         let sz = frame.flow_controlled_len();
 
@@ -892,7 +898,9 @@ impl Recv {
                 "recv_data; frame ignored on locally reset {:?} for some time",
                 stream.id,
             );
-            return self.ignore_data(sz);
+            return self
+                .ignore_data(sz)
+                .map(|()| DataFrameAccounting::Discarded);
         }
 
         // Ensure that there is enough capacity on the connection before acting
@@ -944,7 +952,7 @@ impl Recv {
                 stream.id,
             );
             self.release_connection_capacity(sz, &mut None);
-            return Ok(());
+            return Ok(DataFrameAccounting::Discarded);
         }
 
         // Update stream level flow control
@@ -975,7 +983,15 @@ impl Recv {
         // message. Padding has already been accounted for and released above,
         // so there is no event to pass to the user.
         if frame.payload().is_empty() && !frame.is_end_stream() {
-            return Ok(());
+            return Ok(if std::mem::take(&mut stream.allow_empty_data) {
+                DataFrameAccounting::UseEmptyDataAllowance
+            } else {
+                DataFrameAccounting::Charge
+            });
+        }
+
+        if !frame.payload().is_empty() {
+            stream.allow_empty_data = true;
         }
 
         let is_budgeted = !frame.is_end_stream();
@@ -988,7 +1004,7 @@ impl Recv {
         stream.pending_recv.push_back(&mut self.buffer, event);
         stream.notify_recv();
 
-        Ok(())
+        Ok(DataFrameAccounting::Charge)
     }
 
     pub(super) fn ignore_data(&mut self, sz: WindowSize) -> Result<(), Error> {
@@ -1272,16 +1288,20 @@ impl Recv {
             return;
         }
 
-        if counts.can_inc_num_reset_streams() {
-            counts.inc_num_reset_streams();
-            tracing::trace!("enqueue_reset_expiration; {:?}", stream.id);
-            self.pending_reset_expired.push(stream);
-        } else {
-            tracing::trace!(
-                "enqueue_reset_expiration; dropped {:?}, over max_concurrent_reset_streams",
-                stream.id
-            );
+        if !counts.can_inc_num_reset_streams() {
+            let Some(oldest) = self.pending_reset_expired.pop(stream) else {
+                // Retention is disabled.
+                return;
+            };
+            tracing::trace!("enqueue_reset_expiration; evicted {:?}", oldest.id);
+            // Free the queue slot even if the stream still has frames to send.
+            counts.dec_num_reset_streams();
+            counts.transition_after(oldest);
         }
+
+        counts.inc_num_reset_streams();
+        tracing::trace!("enqueue_reset_expiration; added {:?}", stream.id);
+        self.pending_reset_expired.push(stream);
     }
 
     pub(super) fn clear_expired_reset_streams(&mut self, store: &mut Store, counts: &mut Counts) {
@@ -1298,7 +1318,8 @@ impl Recv {
                 // monotonic). We use a saturating operation to avoid this panic here.
                 now.saturating_duration_since(reset_at) > reset_duration
             }) {
-                counts.transition_after(stream, true);
+                counts.dec_num_reset_streams();
+                counts.transition_after(stream);
             }
         }
     }
@@ -1328,13 +1349,14 @@ impl Recv {
     /// Called on EOF
     fn clear_all_reset_streams(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(stream) = self.pending_reset_expired.pop(store) {
-            counts.transition_after(stream, true);
+            counts.dec_num_reset_streams();
+            counts.transition_after(stream);
         }
     }
 
     fn clear_all_pending_accept(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(stream) = self.pending_accept.pop(store) {
-            counts.transition_after(stream, false);
+            counts.transition_after(stream);
         }
     }
 
@@ -1572,6 +1594,94 @@ mod tests {
             early_frame_ctx: frame::EarlyFrameStreamContext::new_nop(),
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
         }
+    }
+
+    #[test]
+    fn reset_retention_eviction_frees_slot_before_pending_send_finishes() {
+        let config = Config {
+            local_reset_max: 1,
+            ..config()
+        };
+        let mut recv = Recv::try_new(peer::Dyn::Server, &config).unwrap();
+        let mut counts = Counts::new(peer::Dyn::Server, &config);
+        let mut store = Store::new();
+        let oldest = StreamId::from(1);
+        let newest = StreamId::from(3);
+
+        for id in [oldest, newest] {
+            let mut stream = store.insert(
+                id,
+                Stream::try_new(id, 0, DEFAULT_INITIAL_WINDOW_SIZE, &Extensions::default())
+                    .unwrap(),
+            );
+            stream
+                .state
+                .set_reset(id, Reason::CANCEL, Initiator::Library);
+            if id == oldest {
+                stream.buffered_send_data = 1;
+            }
+            recv.enqueue_reset_expiration(&mut stream, &mut counts);
+        }
+
+        let mut stream = store.find_mut(oldest).unwrap();
+        assert!(!stream.is_pending_reset_expiration());
+        stream.buffered_send_data = 0;
+        counts.transition_after(stream);
+        assert!(store.find_mut(oldest).is_none());
+        assert!(
+            store
+                .find_mut(newest)
+                .unwrap()
+                .is_pending_reset_expiration()
+        );
+
+        recv.clear_all_reset_streams(&mut store, &mut counts);
+        assert!(store.find_mut(newest).is_none());
+        assert!(counts.can_inc_num_reset_streams());
+    }
+
+    #[test]
+    fn nonempty_data_restores_empty_frame_allowance() {
+        let mut recv = Recv::try_new(peer::Dyn::Server, &config()).unwrap();
+        let mut store = Store::new();
+        let id = StreamId::from(1);
+        let mut stream = store.insert(
+            id,
+            Stream::try_new(id, 0, DEFAULT_INITIAL_WINDOW_SIZE, &Extensions::default()).unwrap(),
+        );
+        let headers = frame::Headers::new(
+            id,
+            frame::Pseudo::response(rama_http_types::StatusCode::OK),
+            HeaderMap::new(),
+            None,
+        );
+        stream.state.recv_open(&headers).unwrap();
+
+        let mut receive = |payload| {
+            recv.recv_data(frame::Data::new(id, payload).unwrap(), &mut stream)
+                .unwrap()
+        };
+
+        assert!(matches!(
+            receive(Bytes::new()),
+            DataFrameAccounting::UseEmptyDataAllowance
+        ));
+        assert!(matches!(receive(Bytes::new()), DataFrameAccounting::Charge));
+        assert!(matches!(
+            receive(Bytes::from_static(b"body")),
+            DataFrameAccounting::Charge
+        ));
+        assert!(matches!(
+            receive(Bytes::new()),
+            DataFrameAccounting::UseEmptyDataAllowance
+        ));
+
+        let mut counts = Counts::new(peer::Dyn::Server, &config());
+        recv.clear_recv_buffer(&mut stream, &mut None, &mut counts);
+        stream
+            .state
+            .set_reset(id, Reason::CANCEL, Initiator::Library);
+        counts.transition_after(stream);
     }
 
     #[test]

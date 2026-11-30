@@ -452,10 +452,7 @@ impl Connection {
         }
 
         if !was_closed && self.state.is_closed() {
-            self.close_common();
-            if !self.state.is_drained() {
-                self.set_close_timer(now);
-            }
+            self.finish_close_transition(now);
         }
         if !was_drained && self.state.is_drained() {
             self.endpoint_events.push_back(EndpointEventInner::Drained);

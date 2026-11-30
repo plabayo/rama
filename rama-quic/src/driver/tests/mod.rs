@@ -1348,6 +1348,45 @@ async fn stream_drop_removes_blocked_reader() {
     }
 }
 
+#[tokio::test]
+async fn receive_window_override_unblocks_only_its_stream() {
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint_with_config(
+        TransportConfig::default()
+            .with_receive_window(16u32)
+            .with_stream_receive_window(2u32)
+            .with_stream_receive_window_uni(1u32.into()),
+    );
+    let addr = server.local_addr().unwrap();
+    let client = factory.endpoint();
+
+    timeout(Duration::from_secs(5), async {
+        let (incoming, outgoing) = join!(
+            async { server.accept().await.unwrap().await.unwrap() },
+            async { client.connect(addr, "localhost").unwrap().await.unwrap() },
+        );
+
+        let mut first = outgoing.open_uni().await.unwrap();
+        assert_eq!(first.write(b"ab").await.unwrap(), 1);
+        let mut received_first = incoming.accept_uni().await.unwrap();
+        incoming.set_receive_window(64u32);
+        received_first.set_receive_window(3u32).unwrap();
+        first.write_all(b"bc").await.unwrap();
+        first.finish().unwrap();
+        assert_eq!(received_first.read_to_end(3).await.unwrap(), b"abc");
+        assert!(received_first.set_receive_window(10u32).is_err());
+
+        let mut second = outgoing.open_uni().await.unwrap();
+        // The second stream still starts with the configured uni window.
+        assert_eq!(second.write(b"de").await.unwrap(), 1);
+        second.finish().unwrap();
+        let mut received_second = incoming.accept_uni().await.unwrap();
+        assert_eq!(received_second.read_to_end(1).await.unwrap(), b"d");
+    })
+    .await
+    .unwrap();
+}
+
 /// Test that dropping a `RecvStream` after cancelling a read and then
 /// explicitly `stop`ing it doesn't panic.
 #[tokio::test]

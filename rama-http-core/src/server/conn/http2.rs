@@ -122,6 +122,37 @@ impl Builder {
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// Sets the maximum number of locally reset HTTP/2 streams to retain.
+        ///
+        /// By default, this is twice the effective local concurrent stream
+        /// limit, bounded between 50 and 8192. The default is 400 with this
+        /// builder's default of 200 concurrent streams. With no concurrent
+        /// stream limit, the default is 8192. An explicit override can be
+        /// zero or exceed 8192.
+        ///
+        /// See [the low-level builder method][retention] for details.
+        ///
+        /// [retention]: crate::h2::server::Builder::with_max_concurrent_reset_streams
+        pub fn max_concurrent_reset_streams(mut self, max: usize) -> Self {
+            self.h2_builder.max_concurrent_reset_streams = Some(max);
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Sets how long to remember locally reset HTTP/2 streams.
+        ///
+        /// The default is five seconds. See [the low-level builder method][duration]
+        /// for details.
+        ///
+        /// [duration]: crate::h2::server::Builder::with_reset_stream_duration
+        pub fn reset_stream_duration(mut self, duration: Duration) -> Self {
+            self.h2_builder.reset_stream_duration = Some(duration);
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Configures the maximum number of pending reset streams allowed before a GOAWAY will be sent.
         ///
         /// This will default to the default value set by the [`h2` crate](https://crates.io/crates/h2).
@@ -229,7 +260,11 @@ impl Builder {
         /// Default is 200, but not part of the stability of rama_http_core. It could change
         /// in a future release. You are encouraged to set your own limit.
         ///
-        /// Passing `None` will remove any limit.
+        /// Passing `None` removes the builder's concurrent stream limit.
+        ///
+        /// This also affects the [default reset retention cap][retention].
+        ///
+        /// [retention]: Self::with_max_concurrent_reset_streams
         ///
         /// [spec]: https://httpwg.org/specs/rfc9113.html#SETTINGS_MAX_CONCURRENT_STREAMS
         pub fn max_concurrent_streams(mut self, max: Option<u32>) -> Self {
@@ -471,6 +506,33 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+
+    #[test]
+    fn local_reset_retention_is_forwarded_to_h2() {
+        let builder = Builder::new(WeakScope::detached());
+        assert_eq!(
+            builder.h2_builder.new_h2_builder().reset_retention(),
+            (None, Duration::from_secs(5))
+        );
+
+        let mut auto = crate::server::conn::auto::Builder::new(WeakScope::detached());
+        auto.h2_mut()
+            .set_max_concurrent_reset_streams(0)
+            .set_reset_stream_duration(Duration::ZERO);
+        assert_eq!(
+            auto.h2().h2_builder.new_h2_builder().reset_retention(),
+            (Some(0), Duration::ZERO)
+        );
+
+        let duration = Duration::from_secs(11);
+        let builder = builder
+            .with_max_concurrent_reset_streams(10_000)
+            .with_reset_stream_duration(duration);
+        assert_eq!(
+            builder.h2_builder.new_h2_builder().reset_retention(),
+            (Some(10_000), duration)
+        );
+    }
 
     #[test]
     fn test_assert_send_static() {
