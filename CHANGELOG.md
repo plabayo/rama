@@ -942,7 +942,10 @@ as a compiled, compressed binary, so loading it only decodes.
     transport parameters, ECH, HTTP/1.1, HTTP/2 and HTTP/3. Requests of a kind a
     profile never captured replay the nearest captured flow, and a
     `ProfilePreservationReport` lists what could not be reproduced (#1258,
-    #1313, #1320, #1354).
+    #1313, #1320, #1354). A captured request records its `Transport` (cleartext
+    TCP, TLS over TCP, QUIC with TLS, or QUIC) and replays only on that
+    transport; a capture without one gets it from its HTTP version where that
+    settles it (#1383).
   * Added a compiled embedded profile set and the `rama ua` command (`parse`,
     `export`, `compact`, `view`, `compare`) (#1258, #1282, #1329).
   * Added `rama send --emulate[=FILE]` with initiator, seed and variant
@@ -1134,7 +1137,7 @@ as a compiled, compressed binary, so loading it only decodes.
 * The embedded user-agent profiles are a compiled, compressed set that is
   analysed at export time, so loading only decodes it. The set was refreshed
   throughout the cycle (#1258, #1282, #1286, #1310, #1329, #1355, #1364,
-  #1382).
+  #1382, #1383).
   `rama ua export --embed` reads every profile and reports what it leaves out
   and why (`-v` lists them).
 * Profile emulation offers a secure TCP request without a target version or

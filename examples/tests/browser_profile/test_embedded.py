@@ -259,6 +259,32 @@ class VerdictTests(unittest.TestCase):
                                        {"user_agent": PLANNED}, flow, 443, Path(root))
         self.assertFalse(verdict["passed"])
 
+    def attempts(self, *outcomes):
+        """The verdict of a run whose attempts end as `outcomes`, and how many ran."""
+        results = [SimpleNamespace(stdout=stdout, stderr=b"reset", returncode=returncode)
+                   for stdout, returncode in outcomes]
+        with tempfile.TemporaryDirectory() as root, patch.object(
+                embedded.subprocess, "run", side_effect=results) as run:
+            verdict = embedded.emulate(SimpleNamespace(rama=Path("rama")),
+                                       {"user_agent": PLANNED}, planned_flow(), 443, Path(root))
+        return verdict, run.call_count
+
+    def test_a_run_without_an_echo_report_is_rerun_and_judged_by_the_first_report(self):
+        verdict, runs = self.attempts((b"", 1), (echoed(), 0))
+        self.assertEqual(runs, 2)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["attempts"], 2)
+
+    def test_reruns_are_bounded_and_never_follow_a_judged_report(self):
+        verdict, runs = self.attempts(*[(b"", 1)] * (embedded.REPORTLESS_RERUNS + 1))
+        self.assertEqual(runs, embedded.REPORTLESS_RERUNS + 1)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["reason"], "no echo response")
+        verdict, runs = self.attempts((echoed(ja4h=False), 0), (echoed(), 0))
+        self.assertEqual(runs, 1)
+        self.assertFalse(verdict["passed"])
+        self.assertNotIn("attempts", verdict)
+
     def test_a_subresource_flow_has_no_initiator(self):
         fetch = {"site": "cross-site", "mode": "no-cors", "destination": "image",
                  "user_activation": None}
