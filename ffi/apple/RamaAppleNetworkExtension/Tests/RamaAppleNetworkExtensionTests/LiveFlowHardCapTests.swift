@@ -6,6 +6,7 @@ import XCTest
 final class LiveFlowHardCapTests: XCTestCase {
     private var savedHardCap: UInt32 = 0
     private var savedRefusalPassthrough = true
+    private var savedUdpRefusalPassthrough: Bool?
     private var savedTcpStartHardCap: UInt32 = 0
 
     override class func setUp() {
@@ -17,6 +18,7 @@ final class LiveFlowHardCapTests: XCTestCase {
         super.setUp()
         savedHardCap = defaultLiveFlowHardCap
         savedRefusalPassthrough = defaultFlowRefusalPassthrough
+        savedUdpRefusalPassthrough = defaultUdpFlowRefusalPassthrough
         savedTcpStartHardCap = defaultTcpStartInFlightHardCap
         defaultTcpStartInFlightHardCap = 0
     }
@@ -24,6 +26,7 @@ final class LiveFlowHardCapTests: XCTestCase {
     override func tearDown() {
         defaultLiveFlowHardCap = savedHardCap
         defaultFlowRefusalPassthrough = savedRefusalPassthrough
+        defaultUdpFlowRefusalPassthrough = savedUdpRefusalPassthrough
         defaultTcpStartInFlightHardCap = savedTcpStartHardCap
         super.tearDown()
     }
@@ -220,6 +223,72 @@ final class LiveFlowHardCapTests: XCTestCase {
         XCTAssertFalse(blockUdp.openWasInvoked)
         XCTAssertEqual(blockUdp.closeReadCallCount, 1)
         XCTAssertEqual(blockUdp.closeWriteCallCount, 1)
+    }
+
+    func testUdpRefusalOverrideBlocksUdpWhileTcpStillPassesThrough() {
+        defaultLiveFlowHardCap = 1
+        let core = TransparentProxyCore()
+        let generation = core.attachEngine(makeEngine())
+        defer { core.testDetachAndDrainFlowQueues() }
+        let held = MockUdpFlow()
+        XCTAssertNotNil(
+            core.registerUdpFlow(
+                ObjectIdentifier(held),
+                anchor: _TestUdpFlowSessionAnchor(ctx: UdpFlowContext()),
+                engineGeneration: generation))
+
+        defaultFlowRefusalPassthrough = true
+        defaultUdpFlowRefusalPassthrough = false
+        let tcp = MockTcpFlow()
+        XCTAssertFalse(core.handleTcpFlow(tcp, meta: meta(protocolRaw: 1, port: 443)))
+        XCTAssertEqual(tcp.closeReadCallCount, 0)
+        let udp = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(udp, meta: meta(protocolRaw: 2, port: 5000)),
+            .blocked)
+        XCTAssertFalse(udp.openWasInvoked)
+        XCTAssertEqual(udp.closeReadCallCount, 1)
+        XCTAssertEqual(udp.closeWriteCallCount, 1)
+
+        // Unset: UDP follows the shared action as before.
+        defaultUdpFlowRefusalPassthrough = nil
+        let inherited = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(inherited, meta: meta(protocolRaw: 2, port: 5000)),
+            .passthrough)
+        XCTAssertEqual(inherited.closeReadCallCount, 0)
+    }
+
+    func testUdpFlowWithoutEngineAppliesUdpRefusalAction() {
+        defaultFlowRefusalPassthrough = true
+        let core = TransparentProxyCore()
+
+        let declined = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(declined, meta: meta(protocolRaw: 2, port: 5000)),
+            .passthrough)
+        XCTAssertEqual(declined.closeReadCallCount, 0)
+
+        defaultUdpFlowRefusalPassthrough = false
+        let blocked = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(blocked, meta: meta(protocolRaw: 2, port: 5000)),
+            .blocked)
+        XCTAssertEqual(blocked.closeReadCallCount, 1)
+        XCTAssertEqual(blocked.closeWriteCallCount, 1)
+        XCTAssertFalse(core.handleTcpFlow(MockTcpFlow(), meta: meta(protocolRaw: 1, port: 443)))
+
+        // The attached policy outlives its engine: a flow that
+        // races provider stop still gets the configured action.
+        let policy = TransparentProxyRuntimePolicy.testDefaultsSnapshot
+        defaultUdpFlowRefusalPassthrough = nil
+        _ = core.attachEngine(makeEngine(), runtimePolicy: policy)
+        core.testDetachAndDrainFlowQueues()
+        let afterStop = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(afterStop, meta: meta(protocolRaw: 2, port: 5000)),
+            .blocked)
+        XCTAssertEqual(afterStop.closeReadCallCount, 1)
     }
 
     func testUdpDominantPopulationStaysBoundedAtProductionHardCap() {

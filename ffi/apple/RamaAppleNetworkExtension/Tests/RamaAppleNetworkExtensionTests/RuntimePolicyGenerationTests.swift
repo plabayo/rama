@@ -28,6 +28,23 @@ final class RuntimePolicyGenerationTests: XCTestCase {
         }
     }
 
+    func testUdpRefusalActionCrossesFFIResolved() throws {
+        let startup = try XCTUnwrap(makeEngine().config())
+        XCTAssertEqual(startup.udpFlowRefusalPassthrough, true)
+        XCTAssertEqual(TransparentProxyRuntimePolicy(startup: startup).udpFlowRefusal, .passthrough)
+
+        var split = startup
+        split.flowRefusalPassthrough = true
+        split.udpFlowRefusalPassthrough = false
+        let policy = TransparentProxyRuntimePolicy(startup: split)
+        XCTAssertEqual(policy.flowRefusal, .passthrough)
+        XCTAssertEqual(policy.udpFlowRefusal, .block)
+
+        split.udpFlowRefusalPassthrough = nil
+        split.flowRefusalPassthrough = false
+        XCTAssertEqual(TransparentProxyRuntimePolicy(startup: split).udpFlowRefusal, .block)
+    }
+
     private func makeEngine() -> RamaTransparentProxyEngineHandle {
         guard
             let engine = RamaTransparentProxyEngineHandle(

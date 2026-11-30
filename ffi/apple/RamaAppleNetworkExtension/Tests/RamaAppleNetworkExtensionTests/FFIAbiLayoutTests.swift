@@ -23,6 +23,10 @@ final class FFIAbiLayoutTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RamaTransparentProxyNetworkRule>.alignment, 8)
         XCTAssertEqual(MemoryLayout<RamaTransparentProxyConfig>.size, 88)
         XCTAssertEqual(MemoryLayout<RamaTransparentProxyConfig>.alignment, 8)
+        XCTAssertEqual(
+            MemoryLayout<RamaTransparentProxyConfig>.offset(of: \.live_flow_hard_cap), 80)
+        XCTAssertEqual(
+            MemoryLayout<RamaTransparentProxyConfig>.offset(of: \.udp_flow_refusal_action), 84)
         XCTAssertEqual(MemoryLayout<RamaTransparentProxyInitConfig>.size, 48)
         XCTAssertEqual(MemoryLayout<RamaTransparentProxyInitConfig>.alignment, 8)
     }

@@ -775,6 +775,9 @@ pub struct TransparentProxyConfig {
     /// breaker, or a missing session).
     /// Default [`FlowRefusalAction::Passthrough`].
     flow_refusal_action: FlowRefusalAction,
+    /// UDP-only override of [`Self::flow_refusal_action`]; `None`
+    /// inherits it.
+    udp_flow_refusal_action: Option<FlowRefusalAction>,
 }
 
 impl TransparentProxyConfig {
@@ -803,6 +806,7 @@ impl TransparentProxyConfig {
             tcp_pressure_connect_timeout_ms: DEFAULT_TCP_PRESSURE_CONNECT_TIMEOUT_MS,
             tcp_breaker_connect_timeout_ms: DEFAULT_TCP_BREAKER_CONNECT_TIMEOUT_MS,
             flow_refusal_action: FlowRefusalAction::Passthrough,
+            udp_flow_refusal_action: None,
         }
     }
 
@@ -949,6 +953,36 @@ impl TransparentProxyConfig {
         /// before choosing [`FlowRefusalAction::Block`].
         pub fn flow_refusal_action(mut self, action: FlowRefusalAction) -> Self {
             self.flow_refusal_action = action;
+            self
+        }
+    }
+
+    /// How the provider treats a UDP flow it declines for its own reasons.
+    /// Falls back to [`Self::flow_refusal_action`] unless overridden.
+    #[must_use]
+    pub fn udp_flow_refusal_action(&self) -> FlowRefusalAction {
+        self.udp_flow_refusal_action
+            .unwrap_or(self.flow_refusal_action)
+    }
+
+    generate_set_and_with! {
+        /// Override [`Self::flow_refusal_action`] for UDP flows only.
+        /// `None` (the default) inherits it.
+        ///
+        /// Besides the refusals listed on [`FlowRefusalAction`], this
+        /// also decides the UDP declines that otherwise always pass
+        /// through: the engine being stopped or unavailable, a
+        /// decision deadline or handler panic resolved to passthrough,
+        /// and an unreadable flow description. A passthrough returned
+        /// by your handler is left alone.
+        ///
+        /// Set [`FlowRefusalAction::Block`] here to never decline a
+        /// UDP flow while TCP keeps failing open: declining a diverted
+        /// UDP flow makes the kernel replay its buffered datagrams,
+        /// which can panic the kernel on some macOS versions. Blocking
+        /// claims the flow and closes it with an error instead.
+        pub fn udp_flow_refusal_action(mut self, action: Option<FlowRefusalAction>) -> Self {
+            self.udp_flow_refusal_action = action;
             self
         }
     }

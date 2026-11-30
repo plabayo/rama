@@ -51,6 +51,11 @@ impl DecisionProbe {
         self
     }
 
+    fn with_udp_flow_refusal_action(mut self, action: FlowRefusalAction) -> Self {
+        self.config = self.config.with_udp_flow_refusal_action(action);
+        self
+    }
+
     async fn enter(&self) {
         let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak.fetch_max(active, Ordering::Relaxed);
@@ -681,6 +686,102 @@ fn saturated_decision_gate_honors_block_refusal_independently_of_deadline() {
     if let Ok(engine) = Arc::try_unwrap(engine) {
         engine.stop(0);
     }
+}
+
+#[test]
+fn saturated_decision_gate_blocks_udp_only_with_udp_override() {
+    let (probe, latch) = latched_decision_probe();
+    let probe = probe.with_udp_flow_refusal_action(FlowRefusalAction::Block);
+    let _release_on_drop = ReleaseDecisionLatchOnDrop(latch.clone());
+    let engine = Arc::new(
+        TransparentProxyEngineBuilder::new(DecisionProbeFactory(probe))
+            .with_runtime_factory(TestRuntimeFactory)
+            .with_decision_deadline(Duration::from_secs(30))
+            .with_decision_concurrency_limit(1)
+            .build()
+            .expect("build engine"),
+    );
+    let worker_engine = engine.clone();
+    let worker = std::thread::spawn(move || {
+        worker_engine.new_tcp_session(
+            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp),
+            |_| TcpDeliverStatus::Accepted,
+            || {},
+            || {},
+        )
+    });
+    latch.wait_for_arrivals(1);
+
+    let tcp_overload = engine.new_tcp_session(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp),
+        |_| TcpDeliverStatus::Accepted,
+        || {},
+        || {},
+    );
+    let udp_overload = engine.new_udp_session(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
+        |_| {},
+        |_| {},
+        || {},
+    );
+    assert!(matches!(tcp_overload, SessionFlowAction::Passthrough));
+    assert!(matches!(udp_overload, SessionFlowAction::Blocked));
+    latch.release();
+    assert!(matches!(
+        worker.join().expect("decision worker panicked"),
+        SessionFlowAction::Passthrough
+    ));
+    if let Ok(engine) = Arc::try_unwrap(engine) {
+        engine.stop(0);
+    }
+}
+
+#[test]
+fn udp_override_blocks_deadline_passthrough_but_not_handler_passthrough() {
+    let build = |probe: DecisionProbe| {
+        TransparentProxyEngineBuilder::new(DecisionProbeFactory(probe))
+            .with_runtime_factory(TestRuntimeFactory)
+            .with_decision_deadline(Duration::from_millis(100))
+            .with_decision_deadline_action(DecisionDeadlineAction::Passthrough)
+            .build()
+            .expect("build engine")
+    };
+    let udp = |engine: &TransparentProxyEngine<DecisionProbe>| {
+        engine.new_udp_session(
+            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
+            |_| {},
+            |_| {},
+            || {},
+        )
+    };
+    let tcp = |engine: &TransparentProxyEngine<DecisionProbe>| {
+        engine.new_tcp_session(
+            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp),
+            |_| TcpDeliverStatus::Accepted,
+            || {},
+            || {},
+        )
+    };
+
+    let slow = build(
+        decision_probe(Duration::from_secs(5))
+            .with_udp_flow_refusal_action(FlowRefusalAction::Block),
+    );
+    assert!(matches!(udp(&slow), SessionFlowAction::Blocked));
+    assert!(matches!(tcp(&slow), SessionFlowAction::Passthrough));
+    slow.stop(0);
+
+    // Unset: the deadline passthrough is unchanged for UDP.
+    let slow = build(decision_probe(Duration::from_secs(5)));
+    assert!(matches!(udp(&slow), SessionFlowAction::Passthrough));
+    slow.stop(0);
+
+    // The handler's own passthrough verdict is left alone.
+    let fast = build(
+        decision_probe(Duration::ZERO).with_udp_flow_refusal_action(FlowRefusalAction::Block),
+    );
+    assert!(matches!(udp(&fast), SessionFlowAction::Passthrough));
+    fast.stop(0);
 }
 
 #[test]

@@ -966,12 +966,24 @@ macro_rules! __transparent_proxy_ffi_emit {
                 match unsafe { meta.as_owned_rust_type() } {
                     Ok(meta) => meta,
                     Err(invalid) => {
+                        // SAFETY: as in `rama_transparent_proxy_get_config`.
+                        let action = unsafe { &*engine }
+                            .transparent_proxy_config()
+                            .udp_flow_refusal_action();
                         $crate::__private::tracing::warn!(
                             invalid_protocol = invalid,
-                            "rama_transparent_proxy_engine_new_udp_session: unknown protocol code; passing flow through"
+                            %action,
+                            "rama_transparent_proxy_engine_new_udp_session: unknown protocol code; applying udp refusal action"
                         );
                         return RamaTransparentProxyUdpSessionResult {
-                            action: RamaTransparentProxyFlowAction::Passthrough,
+                            action: match action {
+                                $crate::tproxy::FlowRefusalAction::Block => {
+                                    RamaTransparentProxyFlowAction::Blocked
+                                }
+                                $crate::tproxy::FlowRefusalAction::Passthrough => {
+                                    RamaTransparentProxyFlowAction::Passthrough
+                                }
+                            },
                             session: ::std::ptr::null_mut(),
                         };
                     }

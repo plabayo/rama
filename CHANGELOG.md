@@ -621,8 +621,9 @@ stays at 1.96 and the edition at 2024.
   possible needs the opt-in SwiftPM trait `PrivateNetworkProxyControl`, which
   uses private Apple API and is not suitable for App Store builds. Provider-side
   refusals now default to `FlowRefusalAction::Passthrough` (configure `Block` to
-  fail closed), a 500 live-flow cap and writer and UDP memory budgets are on by
-  default, the `transparent_proxy_ffi!` `init` callback receives an owned
+  fail closed; `udp_flow_refusal_action` overrides it for UDP only, since
+  declining a UDP flow replays its datagrams in the kernel), a 500 live-flow cap
+  and writer and UDP memory budgets are on by default, the `transparent_proxy_ffi!` `init` callback receives an owned
   `TransparentProxyInitConfig`, handler hooks, `TransparentProxyServiceContext`
   and `TcpFlow` expose a `WeakScope` instead of an `Executor`, the C UDP
   read-demand callback takes a `probe_id`, `BytesOwnedView` fields are private,
