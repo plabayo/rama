@@ -180,7 +180,7 @@ impl<'a> PathRef<'a> {
     /// yields a final empty segment, so `/foo/`'s last segment is `""`.
     #[must_use]
     pub fn last_segment(self) -> Option<PathSegment<'a>> {
-        self.segments().last()
+        self.segments().next_back()
     }
 
     /// Number of path segments. `O(n)` in the path length.
@@ -538,7 +538,7 @@ impl<'a> PathSegment<'a> {
     }
 }
 
-/// Iterator over the segments of a URI path. Created by
+/// Double-ended iterator over the segments of a URI path. Created by
 /// [`PathRef::segments`].
 #[derive(Debug, Clone)]
 pub struct PathSegments<'a> {
@@ -588,6 +588,25 @@ impl<'a> Iterator for PathSegments<'a> {
             self.remaining.iter().filter(|&&b| b == b'/').count() + 1
         };
         (n, Some(n))
+    }
+}
+
+impl DoubleEndedIterator for PathSegments<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.exhausted {
+            return None;
+        }
+        if let Some(i) = memchr::memrchr(b'/', self.remaining) {
+            let seg = &self.remaining[i + 1..];
+            self.remaining = &self.remaining[..i];
+            Some(PathSegment::new(seg))
+        } else {
+            // Last unyielded segment, shared with the front end.
+            let seg = self.remaining;
+            self.remaining = &[];
+            self.exhausted = true;
+            Some(PathSegment::new(seg))
+        }
     }
 }
 
@@ -904,5 +923,89 @@ mod partial_ignore_case_boundary_tests {
         assert_eq!(match_suffix_in_body(b"abc", b"xy", OPTS), None);
         // Body shorter than the pattern must not match (and must not panic).
         assert_eq!(match_suffix_in_body(b"a", b"DE", OPTS), None);
+    }
+}
+
+#[cfg(test)]
+mod segments_double_ended_tests {
+    use super::*;
+
+    fn raw(seg: Option<PathSegment<'_>>) -> Option<&[u8]> {
+        seg.map(|seg| seg.raw)
+    }
+
+    #[test]
+    fn next_back_yields_segments_in_reverse() {
+        let mut segments = PathRef::new(b"/a/bb/ccc").segments();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(raw(segments.next_back()), Some(&b"ccc"[..]));
+        assert_eq!(segments.len(), 2);
+        assert_eq!(raw(segments.next_back()), Some(&b"bb"[..]));
+        assert_eq!(raw(segments.next_back()), Some(&b"a"[..]));
+        assert_eq!(segments.len(), 0);
+        assert!(segments.next_back().is_none());
+        assert!(segments.next().is_none());
+    }
+
+    #[test]
+    fn interleaved_front_and_back_meet_once() {
+        let mut segments = PathRef::new(b"/a/b/c/d").segments();
+        assert_eq!(raw(segments.next()), Some(&b"a"[..]));
+        assert_eq!(raw(segments.next_back()), Some(&b"d"[..]));
+        assert_eq!(segments.len(), 2);
+        assert_eq!(raw(segments.next_back()), Some(&b"c"[..]));
+        assert_eq!(segments.len(), 1);
+        assert_eq!(raw(segments.next()), Some(&b"b"[..]));
+        assert_eq!(segments.len(), 0);
+        assert!(segments.next().is_none());
+        assert!(segments.next_back().is_none());
+    }
+
+    #[test]
+    fn reversed_matches_forward_for_edge_paths() {
+        for path in [
+            &b""[..],
+            b"/",
+            b"/foo/",
+            b"/a//b",
+            b"//",
+            b"opaque:x/y",
+            b"/@scope/pkg",
+        ] {
+            let forward: Vec<_> = PathRef::new(path).segments().map(|s| s.raw).collect();
+            let mut backward: Vec<_> = PathRef::new(path).segments().rev().map(|s| s.raw).collect();
+            backward.reverse();
+            assert_eq!(forward, backward, "path {path:?}");
+            assert_eq!(
+                PathRef::new(path).segments().len(),
+                forward.len(),
+                "path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_slash_and_empty_path_from_the_back() {
+        let mut segments = PathRef::new(b"/foo/").segments();
+        assert_eq!(raw(segments.next_back()), Some(&b""[..]));
+        assert_eq!(raw(segments.next_back()), Some(&b"foo"[..]));
+        assert!(segments.next_back().is_none());
+
+        let mut segments = PathRef::new(b"").segments();
+        assert_eq!(segments.len(), 0);
+        assert!(segments.next_back().is_none());
+    }
+
+    #[test]
+    fn last_two_segments_of_scoped_name() {
+        let mut segments = PathRef::new(b"/registry/base/@scope/pkg").segments();
+        assert_eq!(raw(segments.next_back()), Some(&b"pkg"[..]));
+        assert_eq!(raw(segments.next_back()), Some(&b"@scope"[..]));
+        assert_eq!(
+            PathRef::new(b"/registry/base/@scope/pkg")
+                .last_segment()
+                .map(|s| s.raw),
+            Some(&b"pkg"[..])
+        );
     }
 }

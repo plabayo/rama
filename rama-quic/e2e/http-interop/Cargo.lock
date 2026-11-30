@@ -2230,6 +2230,7 @@ name = "rama-json"
 version = "0.5.0"
 dependencies = [
  "itoa",
+ "rama-core",
  "rama-utils",
  "ryu",
  "serde",

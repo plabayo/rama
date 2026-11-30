@@ -11,7 +11,21 @@ use crate::body::{Frame, StreamingBody};
 
 /// Completion hook, handed the finalized handler once the body ends.
 /// `Send + Sync` so the body keeps satisfying [`Body::new`](crate::Body::new).
-pub(crate) type OnEnd<H> = Box<dyn FnOnce(H) + Send + Sync>;
+pub(crate) type OnEnd<H> = Box<dyn EndHook<H> + Send + Sync>;
+
+/// A boxed one-shot completion callback.
+pub(crate) trait EndHook<H> {
+    fn call(self: Box<Self>, handler: H);
+}
+
+/// [`EndHook`] calling a closure with the handler as is.
+pub(crate) struct FnHook<F>(pub(crate) F);
+
+impl<H, F: FnOnce(H)> EndHook<H> for FnHook<F> {
+    fn call(self: Box<Self>, handler: H) {
+        (self.0)(handler);
+    }
+}
 
 pub(crate) trait IntoHandler<H> {
     fn finish_handler(self) -> H;
@@ -23,7 +37,7 @@ where
     P: IntoHandler<H>,
 {
     if let (Some(processor), Some(on_end)) = (processor.take(), on_end.take()) {
-        on_end(processor.finish_handler());
+        on_end.call(processor.finish_handler());
     }
 }
 

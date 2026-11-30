@@ -19,6 +19,12 @@
 //! [`MapRequestBodyLayer`](crate::layer::map_request_body) -
 //! when you already handle the header concerns yourself.
 //!
+//! A rewrite that cannot be expressed as value handlers, e.g. one that drops or
+//! reorders members based on what follows, implements
+//! [`JsonTransform`](rama_json::transform::JsonTransform) and runs in a
+//! [`JsonTransformBody`]. Input the transform forwards unchanged leaves as
+//! slices of the inner body's frames.
+//!
 //! ## Handlers
 //!
 //! The handler is any type implementing
@@ -40,7 +46,7 @@
 mod body;
 mod service;
 
-pub use body::JsonRewriteBody;
+pub use body::{JsonRewriteBody, JsonTransformBody};
 pub use service::{JsonRequestRewrite, JsonRequestRewriteLayer, JsonRewrite, JsonRewriteLayer};
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Streaming JSONPath token selection.
 
 use crate::path::{JsonPath, PathElement};
-use crate::tokenizer::{Token, TokenSink};
+use crate::tokenizer::{Token, TokenOrigin, TokenSink};
 use crate::{JsonError, JsonErrorKind};
 
 /// Concrete path to a JSON value encountered in a stream.
@@ -79,7 +79,9 @@ impl<H> SelectingSink<H> {
 }
 
 impl<H: SelectionHandler> TokenSink for SelectingSink<H> {
-    fn token(&mut self, token: Token<'_>) -> Result<(), JsonError> {
+    type Error = JsonError;
+
+    fn token(&mut self, token: Token<'_>, _origin: TokenOrigin<'_>) -> Result<(), JsonError> {
         match token {
             Token::ObjectKey(key) => {
                 let decoded = key.decode()?;

@@ -18,7 +18,11 @@ below need the `http` feature.
 - **Tokenizer** (`rama::json::tokenizer`): a strict, incremental JSON tokenizer.
   Feed it byte chunks with `write` and call `end` once the input is done. It emits
   borrowed tokens, including whitespace and punctuation, so an identity sink
-  reproduces the input byte for byte.
+  reproduces the input byte for byte. Tokens are scanned in place in the written
+  chunk and every byte is scanned once, however the input is split. Only a token
+  that straddles a chunk boundary is copied, and each token comes with its origin
+  (an offset in the chunk, or the buffered bytes). A sink can stop the stream with
+  its own error type.
 - **JSONPath** (`rama::json::path`): `JsonPath` can be parsed from a string such as
   `$.items[*].id` or built in code with `JsonPath::builder()`. The syntax follows
   RFC 9535, limited to the selectors a forward streaming parser can match: member
@@ -31,6 +35,11 @@ below need the `http` feature.
   as well as whole objects and arrays. Removed or replaced subtrees are skipped as
   they stream through, so they are not buffered. Replacements can be raw JSON,
   Rust scalars or any `serde::Serialize` value.
+- **Transform** (`rama::json::transform`): for rewrites that value handlers cannot
+  express, such as dropping members based on what follows. A `JsonTransform` sees
+  every token and writes to a `JsonOutput`: forwarded tokens of a `Bytes` input
+  leave as slices of that input, and output can be held until the transform decides
+  to commit or discard it. The built-in rewriter is such a transform.
 - **Capture** (`rama::json::capture`): copy out small matched values, as raw bytes,
   typed scalars or deserialized through `serde`, while the rest of the input
   streams past.
@@ -40,9 +49,9 @@ below need the `http` feature.
 Each stage has an explicit bound, and exceeding it is an error rather than
 unbounded growth:
 
-- The tokenizer limits how many bytes it buffers while a single token is still
-  incomplete (8 MiB by default, see `DEFAULT_MAX_BUFFERED_BYTES`). Raise it when
-  you expect very large strings or numbers.
+- The tokenizer limits the length of a single token (8 MiB by default, see
+  `DEFAULT_MAX_BUFFERED_BYTES`), whatever the chunking. Raise it when you expect
+  very large strings or numbers.
 - Capture takes a `max_capture_bytes` limit for each selected value.
 
 ## HTTP integration
@@ -53,6 +62,11 @@ and `JsonRequestRewriteLayer` for request bodies. They only touch bodies with a 
 because the length changes. Place them after a decompression layer if you need to
 rewrite compressed bodies. A custom rewrite policy can narrow which messages are
 rewritten.
+
+`JsonTransformBody` in the same module runs any `JsonTransform` over a request or
+response body, with the same trailer handling and completion hook as the rewrite
+body; `JsonRewriteBody` is that body with the built-in rewriter. Data frames are
+fed as `Bytes`, so unchanged input is forwarded without copying.
 
 `rama::http::layer::json_capture::JsonCaptureBody` captures selected values while
 forwarding the body unchanged. For a one-off read, `BodyExtractExt::try_capture_json`

@@ -12,7 +12,9 @@ use rama_utils::macros::generate_set_and_with;
 
 use crate::HeaderMap;
 use crate::body::{Frame, SizeHint, StreamingBody};
-use crate::layer::util::stream_body::{IntoHandler, OnEnd, fire_on_end, poll_passthrough_frame};
+use crate::layer::util::stream_body::{
+    FnHook, IntoHandler, OnEnd, fire_on_end, poll_passthrough_frame,
+};
 use crate::protocols::html::rewrite::{
     ElementContentHandler, HtmlRewriter, MemoryLimitPolicy, ScopeMode,
 };
@@ -132,7 +134,7 @@ impl<B, H> HtmlRewriteBody<B, H> {
     where
         F: FnOnce(H) + Send + Sync + 'static,
     {
-        self.on_end = Some(Box::new(on_end));
+        self.on_end = Some(Box::new(FnHook(on_end)));
         self
     }
 }

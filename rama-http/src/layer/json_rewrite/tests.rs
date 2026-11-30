@@ -1,4 +1,4 @@
-use super::{JsonRequestRewriteLayer, JsonRewriteBody, JsonRewriteLayer};
+use super::{JsonRequestRewriteLayer, JsonRewriteBody, JsonRewriteLayer, JsonTransformBody};
 use crate::{Body, Request, Response, StreamingBody, body::Frame, body::util::BodyExt, header};
 use parking_lot::Mutex;
 use rama_core::bytes::Bytes;
@@ -9,8 +9,12 @@ use rama_core::service::service_fn;
 use rama_core::{Layer, Service};
 use rama_json::path::JsonPath;
 use rama_json::rewrite::{HandlerResult, JsonValue, JsonValueHandler};
+use rama_json::tokenizer::{Token, TokenOrigin};
+use rama_json::transform::{JsonOutput, JsonTransform};
+use rama_json::{JsonError, JsonErrorKind};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -576,4 +580,221 @@ async fn on_end_does_not_fire_in_passthrough() {
     let out = body.collect().await.expect("collect").to_bytes();
     assert_eq!(&out[..], br#"{"name":"Ada"}"#);
     assert_eq!(fired.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Debug)]
+struct PolicyAbort;
+
+impl fmt::Display for PolicyAbort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("policy abort")
+    }
+}
+
+impl std::error::Error for PolicyAbort {}
+
+/// Forwards everything, replaces numbers with an owned chunk and aborts on a
+/// `"forbidden"` string.
+#[derive(Default)]
+struct ZeroNumbers {
+    tokens: usize,
+}
+
+impl JsonTransform for ZeroNumbers {
+    type Error = PolicyAbort;
+
+    fn token(
+        &mut self,
+        token: Token<'_>,
+        origin: TokenOrigin<'_>,
+        out: &mut JsonOutput,
+    ) -> Result<(), PolicyAbort> {
+        self.tokens += 1;
+        match token {
+            Token::Number(_) => out.push(Bytes::from_static(b"0")),
+            Token::String(value) if value.body() == b"forbidden" => return Err(PolicyAbort),
+            _ => out.forward(token, origin),
+        }
+        Ok(())
+    }
+}
+
+fn padded(prefix: &str, len: usize) -> String {
+    format!("{prefix}{}", "x".repeat(len))
+}
+
+fn data_frames<B: StreamingBody<Data = Bytes> + Unpin>(body: &mut B) -> Vec<Bytes>
+where
+    B::Error: fmt::Debug,
+{
+    let mut out = Vec::new();
+    while let Some(frame) = poll_body(body) {
+        out.push(frame.expect("frame ok").into_data().expect("data"));
+    }
+    out
+}
+
+fn first_error<B: StreamingBody<Error = BoxError> + Unpin>(mut body: B) -> BoxError {
+    loop {
+        match poll_body(&mut body).expect("error before the end") {
+            Ok(_) => {}
+            Err(err) => return err,
+        }
+    }
+}
+
+fn within(chunk: &Bytes, input: &Bytes) -> bool {
+    let start = input.as_ptr() as usize;
+    let ptr = chunk.as_ptr() as usize;
+    ptr >= start && ptr + chunk.len() <= start + input.len()
+}
+
+#[test]
+fn transform_body_forwards_frames_as_slices() {
+    let first = Bytes::from(format!(r#"["{}","#, padded("a", 3000)));
+    let second = Bytes::from(format!(r#""{}"]"#, padded("b", 3000)));
+    let inner = TestBody::new(vec![
+        Frame::data(first.clone()),
+        Frame::data(second.clone()),
+    ]);
+    let mut body = JsonTransformBody::new(inner, ZeroNumbers::default());
+
+    let frames = data_frames(&mut body);
+    assert_eq!(frames.len(), 2);
+    assert!(within(&frames[0], &first));
+    assert_eq!(frames[0].len(), first.len());
+    assert!(within(&frames[1], &second));
+    assert_eq!(frames[1].len(), second.len());
+}
+
+#[test]
+fn transform_body_emits_several_frames_per_input_frame() {
+    let input = format!(r#"[1,"{}",2,"{}"]"#, padded("a", 3000), padded("b", 3000));
+    let input_bytes = Bytes::from(input.clone());
+    let inner = TestBody::new(vec![Frame::data(input_bytes.clone())]);
+    let mut body = JsonTransformBody::new(inner, ZeroNumbers::default());
+
+    let frames = data_frames(&mut body);
+    assert!(frames.len() >= 4, "{} frames", frames.len());
+    assert!(frames.iter().any(|frame| within(frame, &input_bytes)));
+    let out: Vec<u8> = frames.iter().flat_map(|frame| frame.to_vec()).collect();
+    assert_eq!(
+        out,
+        input.replace("[1,", "[0,").replace(",2,", ",0,").as_bytes()
+    );
+}
+
+#[test]
+fn transform_body_delivers_trailers_last() {
+    let mut trailers = crate::HeaderMap::new();
+    trailers.insert("x-checksum", "abc123".parse().expect("header"));
+    let inner = TestBody::new(vec![
+        Frame::data(Bytes::from_static(b"[1, ")),
+        Frame::data(Bytes::from_static(b"23]")),
+        Frame::trailers(trailers),
+    ]);
+    let mut body = JsonTransformBody::new(inner, ZeroNumbers::default());
+
+    let mut data = Vec::new();
+    let received = loop {
+        let frame = poll_body(&mut body).expect("frame").expect("frame ok");
+        match frame.into_data() {
+            Ok(chunk) => data.extend_from_slice(&chunk),
+            Err(frame) => break frame.into_trailers().expect("trailers"),
+        }
+    };
+    assert_eq!(data, b"[0, 0]");
+    assert_eq!(received.get("x-checksum").expect("trailer"), "abc123");
+    assert!(poll_body(&mut body).is_none());
+}
+
+#[test]
+fn transform_body_size_hint() {
+    let body = JsonTransformBody::new(Body::from("[1]"), ZeroNumbers::default());
+    assert_eq!(body.size_hint().exact(), None);
+    let body: JsonTransformBody<Body, ZeroNumbers> =
+        JsonTransformBody::passthrough(Body::from("[1]"));
+    assert_eq!(body.size_hint().exact(), Some(3));
+}
+
+#[tokio::test]
+async fn transform_body_on_end_recovers_the_transform() {
+    let recovered = Arc::new(AtomicUsize::new(0));
+    let sink = recovered.clone();
+    let body = JsonTransformBody::new(Body::from("[1, true]"), ZeroNumbers::default()).on_end(
+        move |transform: ZeroNumbers| {
+            sink.store(transform.tokens, Ordering::SeqCst);
+        },
+    );
+    let out = body.collect().await.expect("collect").to_bytes();
+    assert_eq!(&out[..], b"[0, true]");
+    assert_eq!(recovered.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn transform_body_passthrough_skips_transform_and_hook() {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let flag = fired.clone();
+    let body: JsonTransformBody<Body, ZeroNumbers> =
+        JsonTransformBody::passthrough(Body::from("[1, 2]")).on_end(move |_| {
+            flag.fetch_add(1, Ordering::SeqCst);
+        });
+    let out = body.collect().await.expect("collect").to_bytes();
+    assert_eq!(&out[..], b"[1, 2]");
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn transform_body_sink_error_can_be_downcast() {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let flag = fired.clone();
+    let body = JsonTransformBody::new(Body::from(r#"["ok","forbidden"]"#), ZeroNumbers::default())
+        .on_end(move |_| {
+            flag.fetch_add(1, Ordering::SeqCst);
+        });
+    let err = first_error(body);
+    assert!(err.downcast_ref::<PolicyAbort>().is_some(), "{err}");
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn transform_body_json_error_can_be_downcast() {
+    let body = JsonTransformBody::new(Body::from("[1,]"), ZeroNumbers::default());
+    let err = first_error(body);
+    let err = err.downcast_ref::<JsonError>().expect("JSON error");
+    assert_eq!(err.kind(), &JsonErrorKind::UnexpectedToken("]"));
+    assert_eq!(err.offset(), Some(3));
+}
+
+#[tokio::test]
+async fn transform_body_surfaces_inner_body_error() {
+    let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+        Ok(Bytes::from_static(b"[1,")),
+        Err(std::io::Error::other("inner body failed")),
+    ];
+    let body = JsonTransformBody::new(
+        Body::from_stream(stream::iter(chunks)),
+        ZeroNumbers::default(),
+    );
+    let err = body.collect().await.expect_err("inner body error");
+    assert!(err.to_string().contains("inner body failed"), "{err}");
+}
+
+#[test]
+fn rewrite_body_forwards_unchanged_input_as_slices() {
+    let input = Bytes::from(format!(r#"{{"name":"Ada","bio":"{}"}}"#, padded("b", 3000)));
+    let inner = TestBody::new(vec![Frame::data(input.clone())]);
+    let mut body = JsonRewriteBody::new(inner, [name_path()], ReplaceWith("Grace"));
+
+    let frames = data_frames(&mut body);
+    let out: Vec<u8> = frames.iter().flat_map(|frame| frame.to_vec()).collect();
+    assert_eq!(
+        out,
+        format!(r#"{{"name":"Grace","bio":"{}"}}"#, padded("b", 3000)).as_bytes()
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| within(frame, &input) && frame.len() > 3000)
+    );
 }
