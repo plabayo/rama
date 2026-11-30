@@ -426,7 +426,7 @@ class PlanTests(unittest.TestCase):
                          [["user-agent"]])
         self.assertEqual(plan["unsupported"], [])
 
-    def test_a_capture_without_fetch_metadata_beside_ones_with_it_is_plaintext(self):
+    def test_an_http1_capture_without_transport_or_fetch_metadata_beside_others_is_plaintext(self):
         image = {"site": "same-origin", "mode": "no-cors", "destination": "image",
                  "user_activation": None}
         scopes = [scope(), scope("HTTP/1.1", "GET", None, image, 2),
@@ -435,12 +435,68 @@ class PlanTests(unittest.TestCase):
                   scope("HTTP/2.0", "GET", None, image, 4)]
         plan = self.plan("h1", "h2", "tls_tcp", scopes=scopes)
         flows = {flow["label"]: flow["plaintext"] for flow in plan["flows"]}
+        # Without a recorded transport only HTTP/1.1 is judged by its Fetch metadata.
         self.assertEqual(flows, {"h1-plain GET navigate no-fetch-metadata": True,
                                  "h1 GET - same-origin/no-cors/image": False,
                                  "h1 GET ws no-fetch-metadata": False,
+                                 "h2 GET navigate no-fetch-metadata": False,
                                  "h2 GET - same-origin/no-cors/image": False})
+        self.assertEqual(plan["unsupported"], [])
+
+    def test_an_http2_websocket_without_fetch_metadata_beside_ones_with_it_replays(self):
+        ws = {"site": "same-origin", "mode": "websocket", "destination": "websocket",
+              "user_activation": None}
+        scopes = [scope("HTTP/2.0", "CONNECT", "ws", None, 1),
+                  scope("HTTP/2.0", "CONNECT", "ws", ws, 2)]
+        plan = self.plan("h2", "tls_tcp", scopes=scopes)
+        self.assertEqual(sorted(flow["label"] for flow in plan["flows"]),
+                         ["h2 CONNECT ws no-fetch-metadata",
+                          "h2 CONNECT ws same-origin/websocket/websocket"])
+        self.assertFalse(any(flow["plaintext"] for flow in plan["flows"]))
+        self.assertEqual(plan["unsupported"], [])
+
+    def test_a_recorded_transport_decides_plaintext_regardless_of_fetch_metadata(self):
+        image = {"site": "same-origin", "mode": "no-cors", "destination": "image",
+                 "user_activation": None}
+        tcp, tls = {"transport": "Tcp"}, {"transport": "TlsTcp"}
+        scopes = [scope(connection=tls), scope(variant=2, connection=tcp),
+                  scope("HTTP/1.1", "GET", None, image, 3, connection=tcp),
+                  scope("HTTP/2.0", "GET", "navigate", None, 4, connection=tcp)]
+        plan = self.plan("h1", "h2", "tls_tcp", scopes=scopes)
+        flows = sorted((flow["label"], flow["plaintext"]) for flow in plan["flows"])
+        self.assertEqual(flows, [("h1 GET navigate no-fetch-metadata", False),
+                                 ("h1-plain GET - same-origin/no-cors/image", True),
+                                 ("h1-plain GET navigate no-fetch-metadata", True)])
         (unsupported,) = plan["unsupported"]
         self.assertEqual(unsupported["flow"], "h2-plain GET navigate no-fetch-metadata")
+
+    def test_recorded_and_unrecorded_transports_of_a_flow_plan_as_one_flow(self):
+        image = {"site": "same-origin", "mode": "no-cors", "destination": "image",
+                 "user_activation": None}
+        tcp, tls = {"transport": "Tcp"}, {"transport": "TlsTcp"}
+        scopes = [scope("HTTP/1.1", "GET", None, image, 1, names=("accept",)),
+                  scope("HTTP/1.1", "GET", None, image, 2, connection=tls,
+                        names=("accept", "dnt")),
+                  scope(variant=3, names=("host",)),
+                  scope(variant=4, connection=tcp, names=("host", "dnt"))]
+        plan = self.plan("h1", "h2", "tls_tcp", scopes=scopes)
+        flows = {flow["label"]: flow for flow in plan["flows"]}
+        self.assertEqual(len(flows), len(plan["flows"]))
+        self.assertEqual(sorted(flows), ["h1 GET - same-origin/no-cors/image",
+                                         "h1-plain GET navigate no-fetch-metadata"])
+        self.assertEqual(sorted(flows["h1 GET - same-origin/no-cors/image"]["variant_headers"]),
+                         [["accept"], ["accept", "dnt"]])
+        self.assertEqual(
+            sorted(flows["h1-plain GET navigate no-fetch-metadata"]["variant_headers"]),
+            [["host"], ["host", "dnt"]])
+        self.assertEqual(plan["unsupported"], [])
+
+    def test_flows_sharing_a_label_fail_the_plan(self):
+        typed = {"site": "none", "mode": "navigate", "destination": "document",
+                 "user_activation": "?1"}
+        scopes = [scope(fetch=typed), scope(fetch={**typed, "user_activation": "?0"}, variant=2)]
+        with self.assertRaisesRegex(ValueError, "share the label"):
+            self.plan("h1", "tls_tcp", scopes=scopes)
 
     def test_a_fresh_connection_scope_is_preferred(self):
         stale = scope(variant=1, connection={"token_present": True})

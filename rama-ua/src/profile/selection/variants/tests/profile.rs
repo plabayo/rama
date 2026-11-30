@@ -2,8 +2,7 @@ use super::*;
 
 #[test]
 fn advertised_alpn_requires_every_possible_http_outcome() {
-    let required =
-        CapabilitySet::for_alpn(&TlsAlpn::http_auto(), SelectionTransport::TcpTls).unwrap();
+    let required = CapabilitySet::for_alpn(&TlsAlpn::http_auto(), Transport::TlsTcp).unwrap();
     assert_eq!(
         required,
         CapabilitySet {
@@ -16,10 +15,35 @@ fn advertised_alpn_requires_every_possible_http_outcome() {
     assert!(matches!(
         CapabilitySet::for_alpn(
             &TlsAlpn(vec![ApplicationProtocol::HTTP_3].into()),
-            SelectionTransport::TcpTls,
+            Transport::TlsTcp,
         ),
         Err(SelectionError::IncompatibleTransport)
     ));
+}
+
+#[test]
+fn transport_capabilities_round_trip_and_keep_alpn_on_its_transport() {
+    let tcp = TlsAlpn(vec![ApplicationProtocol::HTTP_11, ApplicationProtocol::HTTP_2].into());
+    let quic = TlsAlpn(vec![ApplicationProtocol::HTTP_3].into());
+    for (transport, alpn, other) in [
+        (Transport::Tcp, &tcp, &quic),
+        (Transport::TlsTcp, &tcp, &quic),
+        (Transport::QuicTls, &quic, &tcp),
+        (Transport::Quic, &quic, &tcp),
+    ] {
+        let required = CapabilitySet::for_alpn(alpn, transport).unwrap();
+        assert_eq!(required.transport(), transport);
+        assert_eq!(required.tls_tcp, transport == Transport::TlsTcp);
+        assert_eq!(required.tls_quic, transport == Transport::QuicTls);
+        assert_eq!(
+            required.quic,
+            matches!(transport, Transport::QuicTls | Transport::Quic)
+        );
+        assert!(matches!(
+            CapabilitySet::for_alpn(other, transport),
+            Err(SelectionError::IncompatibleTransport)
+        ));
+    }
 }
 
 #[test]

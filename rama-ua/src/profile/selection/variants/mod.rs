@@ -41,7 +41,7 @@ use crate::{
         evidence::counts::ObservationWeight,
         format::canonical::{CanonicalDomain, CanonicalValue, ProfileDataError, ValueId},
         model::{
-            identity::{ConnectionContext, FetchContext, FlowKey, ResumptionContext},
+            identity::{ConnectionContext, FetchContext, FlowKey, ResumptionContext, Transport},
             runtime_hints::RequestInitiator,
             scope::ProfileObservationScope,
             ua::UserAgentProfile,
@@ -679,8 +679,7 @@ impl SelectedProfile {
     /// This selection widened to a TLS connection that reached `version` outside the
     /// pre-connect requirement, when the profile holds that version's data.
     pub(crate) fn for_negotiated(&self, version: Version) -> Option<Self> {
-        let secure = self.required.tls_tcp || self.required.tls_quic;
-        if !secure || protocol_supported(self.required, version) {
+        if !self.required.is_secure() || protocol_supported(self.required, version) {
             return None;
         }
         let required = match version {
@@ -704,7 +703,7 @@ impl SelectedProfile {
         };
         (CapabilitySet::from(self.profile.capabilities()).supports(required)
             && self
-                .flow_versions()
+                .flow_versions(required.transport())
                 .is_none_or(|versions| protocol_supported(versions, version)))
         .then(|| Self {
             required,
@@ -718,7 +717,7 @@ impl SelectedProfile {
         if !(self.required.tls_tcp && self.required.h1 && self.required.h2) {
             return None;
         }
-        let versions = self.flow_versions()?;
+        let versions = self.flow_versions(self.required.transport())?;
         let (version, required) = match (versions.h1, versions.h2) {
             (true, false) => (
                 Version::HTTP_11,
@@ -754,12 +753,13 @@ impl SelectedProfile {
         ))
     }
 
-    /// The HTTP versions under which the profile holds a flow of this request's kind.
-    fn flow_versions(&self) -> Option<CapabilitySet> {
+    /// The HTTP versions under which the profile holds a flow of this request's kind on
+    /// `transport`.
+    fn flow_versions(&self, transport: Transport) -> Option<CapabilitySet> {
         let analysis = self.profile.captured.as_ref()?;
         self.request_shapes
             .flow_versions(analysis)
-            .of_flow(&self.flow)
+            .of_flow(&self.flow, transport)
     }
 
     /// Check that the profile supports the negotiated protocol.
@@ -1449,6 +1449,7 @@ fn connection_candidates<'a>(
                 scope.context.flow.is_none()
                     && offered(*index)
                     && connection_context_matches(&scope.context.connection, context)
+                    && transport_matches(&scope.context.connection, required)
                     && scope.observations.domain == CanonicalDomain::Joint
                     && connection_scope_supports(analysis, *index, required)
             })
@@ -1479,7 +1480,7 @@ fn connection_scope_supports(
     required: CapabilitySet,
 ) -> bool {
     // A recorded TLS offer cannot be replayed on a cleartext connection.
-    let cleartext = !required.tls_tcp && !required.tls_quic;
+    let cleartext = !required.is_secure();
     (!cleartext
         || !(contains(analysis.components.tls_tcp.as_deref(), index)
             || contains(analysis.components.tls_quic.as_deref(), index)))
@@ -1536,17 +1537,35 @@ fn eligible_request_scopes<'a>(
             .filter(move |(_index, scope)| {
                 scope.observations.domain == CanonicalDomain::Joint
                     && connection_context_matches(&scope.context.connection, connection)
+                    && transport_matches(&scope.context.connection, required)
             })
             .filter_map(move |(index, scope)| {
                 scope_flow_distance(scope, flow, canonical).map(|distance| (index, scope, distance))
             })
     };
-    // Browsers send fetch metadata only in secure contexts. Over TLS, a request shape
+    // Backward compatibility: only HTTP/1.1 scopes stored without a transport need this
+    // guess; revisit once every capture records its transport.
+    let guessed = move |scope: &AnalyzedProfileScope| {
+        scope.context.connection.transport.is_none()
+            && matches!(
+                protocol,
+                Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
+            )
+    };
+    // Browsers send fetch metadata only in secure contexts. Over TLS, such a shape
     // captured without it (a plaintext page) is not one this browser would send there.
-    let metadata_only = (required.tls_tcp || required.tls_quic)
+    let metadata_only = required.is_secure()
         && candidates().any(|(_index, scope, _distance)| has_fetch_metadata(scope));
-    candidates()
-        .filter(move |(_index, scope, _distance)| !metadata_only || has_fetch_metadata(scope))
+    candidates().filter(move |(_index, scope, _distance)| {
+        !metadata_only || has_fetch_metadata(scope) || !guessed(scope)
+    })
+}
+
+/// A scope recorded on a known transport serves only connections on that transport.
+fn transport_matches(context: &ConnectionContext, required: CapabilitySet) -> bool {
+    context
+        .transport
+        .is_none_or(|transport| transport == required.transport())
 }
 
 fn connection_context_matches(left: &ConnectionContext, right: &ConnectionContext) -> bool {
@@ -1563,8 +1582,13 @@ fn connection_context_matches(left: &ConnectionContext, right: &ConnectionContex
     let token = right
         .token_present
         .is_none_or(|requested| left.token_present == Some(requested));
+    // An unknown transport on either side matches; known ones must agree.
+    let transport = left
+        .transport
+        .zip(right.transport)
+        .is_none_or(|(left, right)| left == right);
 
-    resumption && early_data && token
+    resumption && early_data && token && transport
 }
 
 /// How far a captured flow is from the requested one. Fields compare in the order
@@ -1702,29 +1726,52 @@ impl FlowKind {
     }
 }
 
-/// Per [`FlowKind`], the HTTP versions under which a profile holds a flow that a request
-/// on a fresh connection can replay.
+/// Per transport and [`FlowKind`], the HTTP versions under which a profile holds a flow
+/// that a request on a fresh connection can replay.
 #[derive(Debug, Default)]
-pub(super) struct FlowVersions([CapabilitySet; 3]);
+pub(super) struct FlowVersions([[CapabilitySet; 3]; 4]);
+
+const TRANSPORTS: [Transport; 4] = [
+    Transport::Tcp,
+    Transport::TlsTcp,
+    Transport::QuicTls,
+    Transport::Quic,
+];
+
+fn transport_slot(transport: Transport) -> usize {
+    match transport {
+        Transport::Tcp => 0,
+        Transport::TlsTcp => 1,
+        Transport::QuicTls => 2,
+        Transport::Quic => 3,
+    }
+}
 
 impl FlowVersions {
     pub(super) fn of(analysis: &AnalyzedProfile) -> Self {
         let mut versions = Self::default();
         let fresh = ConnectionContext::default();
         for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
-            let mut mark = |kind: FlowKind| {
-                let set = &mut versions.0[kind as usize];
-                match version {
-                    Version::HTTP_11 => set.h1 = true,
-                    Version::HTTP_2 => set.h2 = true,
-                    _ => set.h3 = true,
-                }
-            };
             for scope in protocol_scopes(analysis, version)
                 .iter()
                 .filter_map(|&index| analysis.scopes.get(index))
                 .filter(|scope| scope.observations.domain == CanonicalDomain::Joint)
             {
+                // A scope without a known transport counts for every transport.
+                let recorded = scope.context.connection.transport;
+                let mut mark = |kind: FlowKind| {
+                    for transport in TRANSPORTS {
+                        if recorded.is_some_and(|recorded| recorded != transport) {
+                            continue;
+                        }
+                        let set = &mut versions.0[transport_slot(transport)][kind as usize];
+                        match version {
+                            Version::HTTP_11 => set.h1 = true,
+                            Version::HTTP_2 => set.h2 = true,
+                            _ => set.h3 = true,
+                        }
+                    }
+                };
                 match &scope.flow {
                     Some(FlowKey::Http {
                         method,
@@ -1746,9 +1793,9 @@ impl FlowVersions {
         versions
     }
 
-    /// The versions holding a flow that `flow` can replay; `None` for a flow that is not on
-    /// a fresh connection, which these versions do not describe.
-    fn of_flow(&self, flow: &FlowKey) -> Option<CapabilitySet> {
+    /// The versions holding a flow that `flow` can replay on `transport`; `None` for a flow
+    /// that is not on a fresh connection, which these versions do not describe.
+    fn of_flow(&self, flow: &FlowKey, transport: Transport) -> Option<CapabilitySet> {
         let FlowKey::Http {
             method,
             initiator,
@@ -1762,7 +1809,10 @@ impl FlowVersions {
         let fresh = connection.resumption != ResumptionContext::Resumed
             && connection.early_data.is_none()
             && connection.token_present.is_none();
-        fresh.then(|| self.0[FlowKind::of(method, *initiator, fetch.as_ref()) as usize])
+        fresh.then(|| {
+            self.0[transport_slot(transport)]
+                [FlowKind::of(method, *initiator, fetch.as_ref()) as usize]
+        })
     }
 }
 

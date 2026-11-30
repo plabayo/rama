@@ -41,10 +41,13 @@ use crate::profile::selection::{
     variants::{ConnectionSelection, PreparedConnectionProfile},
 };
 use crate::{
-    inspect::{ProfileExport, tests::store},
+    inspect::{
+        ProfileExport,
+        tests::{recorded_transports, store},
+    },
     profile::{
         analysis::profile::ProfileAnalysisLimits, format::canonical::CanonicalDomain,
-        selection::database::UserAgentDatabase,
+        model::identity::Transport, selection::database::UserAgentDatabase,
     },
 };
 
@@ -353,6 +356,10 @@ async fn h3_selected_export_counts_one_connection_and_each_request() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        recorded_transports(&entry),
+        (vec![None], vec![Some(Transport::QuicTls)])
+    );
     let analysis = entry
         .analyze(false, current_day, 14, ProfileAnalysisLimits::default())
         .unwrap()

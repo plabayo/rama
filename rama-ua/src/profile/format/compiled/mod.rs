@@ -26,7 +26,7 @@ use rama_utils::octets::mib;
 use self::{
     compile::{compile_set, retained},
     load::load_set,
-    wire::WireSet,
+    wire::{LegacyWireSet, WireSet},
 };
 use crate::profile::{
     analysis::profile::{AnalyzedProfile, PROFILE_CLASSIFIER_REVISION},
@@ -36,10 +36,16 @@ use crate::profile::{
 };
 
 const MAGIC: &[u8; 7] = b"RAMAUAC";
-/// Baseline encoding, retained byte-for-byte for existing embedded sets.
+// Backward compatibility: versions 4 and 5 store connection contexts without a transport;
+// revisit their reading once no such sets remain in use.
+/// Baseline encoding without connection transports, still read.
 const FORMAT_VERSION: u8 = 4;
-/// Same encoding with paired ECH slots, requiring a reader that understands tag 13.
+/// Version 4 with paired ECH slots, requiring a reader that understands tag 13.
 const ECH_FORMAT_VERSION: u8 = 5;
+/// Baseline encoding with connection transports, the only one written.
+const TRANSPORT_FORMAT_VERSION: u8 = 6;
+/// Version 6 with paired ECH slots, requiring a reader that understands tag 13.
+const ECH_TRANSPORT_FORMAT_VERSION: u8 = 7;
 // Fixed single-threaded parameters keep the output reproducible. The long window
 // lets identical captures shared by several profiles compress to back-references.
 const LEVEL: i32 = 19;
@@ -71,7 +77,7 @@ pub fn encode_compiled_profiles(profiles: &[AnalyzedProfile]) -> Result<Vec<u8>,
     let profiles: Vec<_> = profiles.iter().map(retained).collect();
     let mut output = frame(&compile_set(&profiles)?)?;
     if has_paired_ech(&profiles)? {
-        output[MAGIC.len()] = ECH_FORMAT_VERSION;
+        output[MAGIC.len()] = ECH_TRANSPORT_FORMAT_VERSION;
     }
     // Ids not stored are recomputed at load, so export proves they come back exactly.
     let loaded = decode_compiled_profiles(&output)?;
@@ -95,7 +101,7 @@ fn frame(set: &WireSet) -> Result<Vec<u8>, BoxError> {
         return Err(ProfileDataError::LimitExceeded("compiled profile set bytes").into());
     }
     let mut output = MAGIC.to_vec();
-    output.push(FORMAT_VERSION);
+    output.push(TRANSPORT_FORMAT_VERSION);
     let mut encoder = zstd::Encoder::new(&mut output, LEVEL)?;
     encoder.window_log(WINDOW_LOG)?;
     encoder.long_distance_matching(true)?;
@@ -113,14 +119,20 @@ pub fn decode_compiled_profiles(bytes: &[u8]) -> Result<Vec<AnalyzedProfile>, Bo
         .strip_prefix(MAGIC)
         .and_then(<[u8]>::split_first)
         .ok_or(ProfileDataError::Invalid("compiled profile set magic"))?;
-    if !matches!(version, FORMAT_VERSION | ECH_FORMAT_VERSION) {
-        return Err(
-            BoxError::from_static_str("unsupported compiled profile set format version")
-                .context_field("version", version)
-                .context_field("supported", FORMAT_VERSION)
-                .context_field("supported", ECH_FORMAT_VERSION),
-        );
-    }
+    let legacy = match version {
+        FORMAT_VERSION | ECH_FORMAT_VERSION => true,
+        TRANSPORT_FORMAT_VERSION | ECH_TRANSPORT_FORMAT_VERSION => false,
+        _ => {
+            return Err(BoxError::from_static_str(
+                "unsupported compiled profile set format version",
+            )
+            .context_field("version", version)
+            .context_field("supported", FORMAT_VERSION)
+            .context_field("supported", ECH_FORMAT_VERSION)
+            .context_field("supported", TRANSPORT_FORMAT_VERSION)
+            .context_field("supported", ECH_TRANSPORT_FORMAT_VERSION));
+        }
+    };
     // One pass into an exactly sized buffer: a streaming decoder would also keep
     // the long window, roughly doubling peak memory on small machines.
     let size = zstd::zstd_safe::get_frame_content_size(frame)
@@ -140,7 +152,13 @@ pub fn decode_compiled_profiles(bytes: &[u8]) -> Result<Vec<AnalyzedProfile>, Bo
     if encoded.len() as u64 != size {
         return Err(ProfileDataError::Invalid("compiled profile set content size").into());
     }
-    let set: WireSet = postcard::from_bytes(&encoded).context("decode compiled profile set")?;
+    let set: WireSet = if legacy {
+        postcard::from_bytes::<LegacyWireSet>(&encoded)
+            .context("decode compiled profile set")?
+            .into()
+    } else {
+        postcard::from_bytes(&encoded).context("decode compiled profile set")?
+    };
     drop(encoded);
     // Another classifier revision draws differently; stale data must be regenerated.
     if set.classifier_revision != PROFILE_CLASSIFIER_REVISION {
@@ -154,7 +172,7 @@ pub fn decode_compiled_profiles(bytes: &[u8]) -> Result<Vec<AnalyzedProfile>, Bo
     }
     let profiles = load_set(set)?;
     // Readers of the baseline version do not know paired ECH slots.
-    if version == FORMAT_VERSION && has_paired_ech(&profiles)? {
+    if matches!(version, FORMAT_VERSION | TRANSPORT_FORMAT_VERSION) && has_paired_ech(&profiles)? {
         return Err(ProfileDataError::Invalid("paired ECH slots in a baseline profile set").into());
     }
     Ok(profiles)

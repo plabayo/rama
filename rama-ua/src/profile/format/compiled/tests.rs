@@ -1,6 +1,9 @@
 use super::{
     compact::{CompiledCapture, CompiledHeaders},
-    wire::{ValueRole, WireCapture, WireValue, for_each_value},
+    wire::{
+        LegacyConnectionContext, LegacyFlowKey, LegacyWireSet, ValueRole, WireCapture, WireProfile,
+        WireScope, WireValue, for_each_value,
+    },
     *,
 };
 #[cfg(feature = "tls")]
@@ -12,6 +15,7 @@ use crate::profile::{
     },
     capture::completeness::ProfileCaptureCompleteness,
     format::canonical::{CanonicalDomain, ValueId},
+    model::identity::{ConnectionContext, FlowKey, Transport},
     replay::{connection::H3SettingsReplayEvidence, request::CompactCapture},
 };
 
@@ -22,14 +26,175 @@ fn compiled(profiles: &[AnalyzedProfile]) -> WireSet {
     compile_set(&profiles).unwrap()
 }
 
+fn legacy_context(context: &ConnectionContext) -> LegacyConnectionContext {
+    assert_eq!(context.transport, None);
+    LegacyConnectionContext {
+        resumption: context.resumption,
+        early_data: context.early_data,
+        token_present: context.token_present,
+        ip_family: context.ip_family,
+    }
+}
+
+/// `set` framed in the layout of format versions 4 and 5, which store no transports.
+fn legacy_frame(version: u8, set: &WireSet) -> Vec<u8> {
+    let set: WireSet = postcard::from_bytes(&postcard::to_allocvec(set).unwrap()).unwrap();
+    let legacy = LegacyWireSet {
+        classifier_revision: set.classifier_revision,
+        fields: set.fields,
+        headers: set.headers,
+        profiles: set
+            .profiles
+            .into_iter()
+            .map(|profile| WireProfile {
+                format_version: profile.format_version,
+                classifier_revision: profile.classifier_revision,
+                key: profile.key,
+                current_day: profile.current_day,
+                horizon: profile.horizon,
+                components: profile.components,
+                scopes: profile
+                    .scopes
+                    .into_iter()
+                    .map(|scope| WireScope {
+                        authorized: scope.authorized,
+                        connection: legacy_context(&scope.connection),
+                        revision: scope.revision,
+                        flow: scope.flow.map(|flow| match flow {
+                            FlowKey::Http {
+                                version,
+                                method,
+                                initiator,
+                                fetch,
+                                connection,
+                            } => LegacyFlowKey::Http {
+                                version,
+                                method,
+                                initiator,
+                                fetch,
+                                connection: legacy_context(&connection),
+                            },
+                            FlowKey::Other {
+                                protocol,
+                                operation,
+                            } => LegacyFlowKey::Other {
+                                protocol,
+                                operation,
+                            },
+                        }),
+                        structure: scope.structure,
+                        observations: scope.observations,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let encoded = postcard::to_allocvec(&legacy).unwrap();
+    let mut output = MAGIC.to_vec();
+    output.push(version);
+    output.extend(zstd::bulk::compress(&encoded, 1).unwrap());
+    output
+}
+
+/// The profiles with every request scope's transport recorded as `transport`.
+fn with_transport(
+    profiles: &[AnalyzedProfile],
+    transport: Option<Transport>,
+) -> Vec<AnalyzedProfile> {
+    let limit = ProfileAnalysisLimits::default().metadata_bytes;
+    let mut profiles = profiles.to_vec();
+    for profile in &mut profiles {
+        let mut scopes = profile.scopes.to_vec();
+        for scope in &mut scopes {
+            let Some(FlowKey::Http { connection, .. }) = &mut scope.flow else {
+                continue;
+            };
+            connection.transport = transport;
+            scope.context.connection.transport = transport;
+            scope.context.flow = Some(scope.flow.as_ref().unwrap().canonical(limit).unwrap().id);
+            scope.id = scope.context.canonical(limit).unwrap().id;
+            scope.observations.scope = scope.id;
+        }
+        scopes.sort_unstable_by_key(|scope| scope.id);
+        profile.scopes = scopes.into();
+    }
+    profiles
+}
+
+#[test]
+fn legacy_layouts_load_with_unknown_transports_and_recorded_ones_round_trip() {
+    let profiles = with_transport(&decode_compiled_profiles(EMBEDDED).unwrap()[..2], None);
+    let profiles = &profiles[..];
+    let current = encode_compiled_profiles(profiles).unwrap();
+    let expected = postcard::to_allocvec(&decode_compiled_profiles(&current).unwrap()).unwrap();
+    let ech = has_paired_ech(profiles).unwrap();
+    let legacy = legacy_frame(
+        if ech {
+            ECH_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        },
+        &compiled(profiles),
+    );
+    let loaded = decode_compiled_profiles(&legacy).unwrap();
+    assert_eq!(postcard::to_allocvec(&loaded).unwrap(), expected);
+    assert!(
+        loaded
+            .iter()
+            .flat_map(|profile| profile.scopes.iter())
+            .all(|scope| {
+                scope.context.connection.transport.is_none()
+                    && !matches!(
+                        &scope.flow,
+                        Some(FlowKey::Http { connection, .. }) if connection.transport.is_some()
+                    )
+            })
+    );
+    // Re-encoding a legacy set writes the current layout.
+    assert_eq!(encode_compiled_profiles(&loaded).unwrap(), current);
+
+    let recorded = with_transport(profiles, Some(Transport::TlsTcp));
+    let encoded = encode_compiled_profiles(&recorded).unwrap();
+    assert_eq!(
+        encoded[MAGIC.len()],
+        if ech {
+            ECH_TRANSPORT_FORMAT_VERSION
+        } else {
+            TRANSPORT_FORMAT_VERSION
+        }
+    );
+    let loaded = decode_compiled_profiles(&encoded).unwrap();
+    let transports: Vec<_> = loaded
+        .iter()
+        .flat_map(|profile| profile.scopes.iter())
+        .filter(|scope| scope.flow.is_some())
+        .map(|scope| scope.context.connection.transport)
+        .collect();
+    assert!(!transports.is_empty());
+    assert!(
+        transports
+            .iter()
+            .all(|transport| *transport == Some(Transport::TlsTcp))
+    );
+}
+
 #[test]
 fn embedded_set_round_trips_exactly() {
     let profiles = decode_compiled_profiles(EMBEDDED).unwrap();
     assert!(!profiles.is_empty());
     let encoded = encode_compiled_profiles(&profiles).unwrap();
     assert!(is_compiled_profile_set(&encoded));
-    // Deterministic output: re-encoding the embedded analysis reproduces the file.
-    assert_eq!(encoded, EMBEDDED);
+    // Deterministic output: a set in the written layout re-encodes to the same bytes.
+    if matches!(
+        EMBEDDED[MAGIC.len()],
+        TRANSPORT_FORMAT_VERSION | ECH_TRANSPORT_FORMAT_VERSION
+    ) {
+        assert_eq!(encoded, EMBEDDED);
+    }
+    assert_eq!(
+        encode_compiled_profiles(&decode_compiled_profiles(&encoded).unwrap()).unwrap(),
+        encoded
+    );
     assert_eq!(
         try_load_compiled_profiles(EMBEDDED).unwrap().len(),
         profiles.len()
@@ -140,18 +305,33 @@ fn foreign_stale_empty_and_corrupt_sets_are_refused() {
 
 #[test]
 fn baseline_sets_refuse_paired_ech_slots() {
-    assert_eq!(EMBEDDED[MAGIC.len()], ECH_FORMAT_VERSION);
     let profiles = decode_compiled_profiles(EMBEDDED).unwrap();
     assert!(has_paired_ech(&profiles).unwrap());
-    let mut baseline = EMBEDDED.to_vec();
+    let encoded = encode_compiled_profiles(&profiles).unwrap();
+    assert_eq!(encoded[MAGIC.len()], ECH_TRANSPORT_FORMAT_VERSION);
+    let mut baseline = encoded.clone();
+    baseline[MAGIC.len()] = TRANSPORT_FORMAT_VERSION;
+    let error = decode_compiled_profiles(&baseline).unwrap_err();
+    assert!(error.to_string().contains("paired ECH"), "{error}");
+    let legacy = legacy_frame(
+        ECH_FORMAT_VERSION,
+        &compiled(&with_transport(&profiles, None)),
+    );
+    decode_compiled_profiles(&legacy).unwrap();
+    let mut baseline = legacy;
     baseline[MAGIC.len()] = FORMAT_VERSION;
     let error = decode_compiled_profiles(&baseline).unwrap_err();
     assert!(error.to_string().contains("paired ECH"), "{error}");
 
-    let mut unknown = EMBEDDED.to_vec();
-    unknown[MAGIC.len()] = ECH_FORMAT_VERSION + 1;
+    let mut unknown = encoded;
+    unknown[MAGIC.len()] = ECH_TRANSPORT_FORMAT_VERSION + 1;
     let error = format!("{:?}", decode_compiled_profiles(&unknown).unwrap_err());
-    for supported in [FORMAT_VERSION, ECH_FORMAT_VERSION] {
+    for supported in [
+        FORMAT_VERSION,
+        ECH_FORMAT_VERSION,
+        TRANSPORT_FORMAT_VERSION,
+        ECH_TRANSPORT_FORMAT_VERSION,
+    ] {
         assert!(
             error.contains(&format!("\"supported\": {supported}")),
             "{error}"
@@ -163,7 +343,7 @@ fn baseline_sets_refuse_paired_ech_slots() {
 fn sets_without_a_content_size_are_refused() {
     let profiles = decode_compiled_profiles(EMBEDDED).unwrap();
     let mut unsized_frame = MAGIC.to_vec();
-    unsized_frame.push(FORMAT_VERSION);
+    unsized_frame.push(TRANSPORT_FORMAT_VERSION);
     let mut encoder = zstd::Encoder::new(&mut unsized_frame, 1).unwrap();
     encoder
         .write_all(&postcard::to_allocvec(&compiled(&profiles[..1])).unwrap())

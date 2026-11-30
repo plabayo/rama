@@ -363,11 +363,23 @@ pub(in super::super) async fn load_profile(
             }
             let domain = CanonicalDomain::try_from(u16::try_from(row.try_get::<_, i32>(2)?)?)?;
             let structure = canonical(row.try_get(3)?, row.try_get(4)?)?;
+            let flow = match row.try_get::<_, Option<Vec<u8>>>(5)? {
+                Some(id) => Some(canonical(id, row.try_get(6)?)?),
+                None => None,
+            };
             work = work
-                .checked_sub(scope.bytes.len() + structure.bytes.len())
+                .checked_sub(
+                    scope.bytes.len()
+                        + structure.bytes.len()
+                        + flow.as_ref().map_or(0, |flow| flow.bytes.len()),
+                )
                 .ok_or_else(|| bounded("export normalization work"))?;
-            let normalized =
-                normalized_scope_id(&scope, &structure, analysis_limits.metadata_bytes)?;
+            let normalized = normalized_scope_id(
+                &scope,
+                flow.as_ref(),
+                &structure,
+                analysis_limits.metadata_bytes,
+            )?;
             if !kept.contains(&normalized) {
                 if kept.len() >= analysis_limits.scopes {
                     truncation.dropped_stored_scopes += 1;
@@ -376,10 +388,6 @@ pub(in super::super) async fn load_profile(
                 }
                 kept.insert(normalized);
             }
-            let flow = match row.try_get::<_, Option<Vec<u8>>>(5)? {
-                Some(id) => Some(canonical(id, row.try_get(6)?)?),
-                None => None,
-            };
             for size in [
                 scope.bytes.len(),
                 structure.bytes.len(),

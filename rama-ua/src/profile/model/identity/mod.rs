@@ -142,14 +142,41 @@ pub enum ConnectionIpFamily {
     V6,
 }
 
+/// The transport a request travelled on; TLS and QUIC are recorded independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transport {
+    /// Cleartext TCP.
+    Tcp,
+    /// TLS over TCP.
+    TlsTcp,
+    /// QUIC secured by TLS.
+    QuicTls,
+    /// QUIC without TLS.
+    Quic,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Extension)]
 #[extension(tags(ua))]
 pub struct ConnectionContext {
+    /// Whether the connection was observed as fresh or resumed; unknown when not observed.
     pub resumption: ResumptionContext,
+
+    /// Whether the connection was observed carrying early data; `None` when not observed.
     pub early_data: Option<bool>,
+
+    /// Whether the client's first QUIC flight carried an address validation token.
     pub token_present: Option<bool>,
+
+    /// IP family of the client's peer address.
     pub ip_family: Option<ConnectionIpFamily>,
+
+    /// Recorded by request captures; a connection capture's slots name its transport.
+    pub transport: Option<Transport>,
 }
+
+// The transport shares the IP-family byte so identities without it keep their bytes.
+const TRANSPORT_SHIFT: u8 = 4;
+const IP_FAMILY_MASK: u8 = 0x0f;
 
 impl ConnectionContext {
     pub(in crate::profile) fn encode(
@@ -163,11 +190,19 @@ impl ConnectionContext {
         })?;
         optional_bool(writer, self.early_data)?;
         optional_bool(writer, self.token_present)?;
-        writer.u8(match self.ip_family {
+        let ip_family = match self.ip_family {
             None => 0,
             Some(ConnectionIpFamily::V4) => 1,
             Some(ConnectionIpFamily::V6) => 2,
-        })?;
+        };
+        let transport = match self.transport {
+            None => 0,
+            Some(Transport::Tcp) => 1,
+            Some(Transport::TlsTcp) => 2,
+            Some(Transport::QuicTls) => 3,
+            Some(Transport::Quic) => 4,
+        };
+        writer.u8(ip_family | (transport << TRANSPORT_SHIFT))?;
         Ok(())
     }
 
@@ -182,17 +217,27 @@ impl ConnectionContext {
         };
         let early_data = read_optional_bool(reader)?;
         let token_present = read_optional_bool(reader)?;
-        let ip_family = match reader.u8()? {
+        let packed = reader.u8()?;
+        let ip_family = match packed & IP_FAMILY_MASK {
             0 => None,
             1 => Some(ConnectionIpFamily::V4),
             2 => Some(ConnectionIpFamily::V6),
             _ => return Err(ProfileDataError::Invalid("IP family tag")),
+        };
+        let transport = match packed >> TRANSPORT_SHIFT {
+            0 => None,
+            1 => Some(Transport::Tcp),
+            2 => Some(Transport::TlsTcp),
+            3 => Some(Transport::QuicTls),
+            4 => Some(Transport::Quic),
+            _ => return Err(ProfileDataError::Invalid("transport tag")),
         };
         Ok(Self {
             resumption,
             early_data,
             token_present,
             ip_family,
+            transport,
         })
     }
 }

@@ -9,6 +9,7 @@ fn default_request_selects_fresh_navigation_across_quic_token_states() {
             early_data: Some(false),
             token_present: Some(token_present),
             ip_family: Some(ConnectionIpFamily::V6),
+            transport: None,
         };
         let mut captured = profile("browser", h3_capabilities(), observed_context.clone());
         set_request_flow(

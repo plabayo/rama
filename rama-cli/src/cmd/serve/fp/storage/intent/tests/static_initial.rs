@@ -188,13 +188,15 @@ async fn static_initial_navigation_survives_capture_export_and_bootstrap_binding
             for (_, capture) in records.iter() {
                 evidence.observe(day, capture).unwrap();
             }
-            let analysis = ProfileArchiveEntry {
+            let mut analysis = ProfileArchiveEntry {
                 evidence: evidence.finish(),
                 sampler_seed: [7; 32],
             }
             .analyze(false, day, 14, limits)
             .unwrap()
             .analysis;
+            // The QUIC requests were recorded on QUIC with TLS; this fixture captures no ClientHello.
+            analysis.components.tls_quic = analysis.components.quic.clone();
             let database: UserAgentDatabase = [UserAgentProfile::from_captured(analysis)]
                 .into_iter()
                 .collect();
@@ -214,6 +216,8 @@ async fn static_initial_navigation_survives_capture_export_and_bootstrap_binding
                         client: ProfileSelector::default(),
                         required: CapabilitySet {
                             h3: true,
+                            tls_quic: true,
+                            quic: true,
                             ..CapabilitySet::default()
                         },
                         flow: flow.clone(),
@@ -273,6 +277,8 @@ async fn static_initial_navigation_survives_capture_export_and_bootstrap_binding
                 client: ProfileSelector::default(),
                 required: CapabilitySet {
                     h3: true,
+                    tls_quic: true,
+                    quic: true,
                     ..CapabilitySet::default()
                 },
                 flow: flow.clone(),

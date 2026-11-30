@@ -24,10 +24,13 @@ use super::*;
 use crate::profile::{
     analysis::profile::ProfileAnalysisLimits,
     format::{
-        archive::{ProfileArchiveLimits, ProfileArchiveWriter, load_profile_archive_snapshot},
+        archive::{
+            ProfileArchiveEntry, ProfileArchiveLimits, ProfileArchiveWriter,
+            load_profile_archive_snapshot,
+        },
         canonical::CanonicalDomain,
     },
-    model::time::profile_utc_day,
+    model::{identity::Transport, scope::ProfileObservationScope, time::profile_utc_day},
 };
 
 #[derive(Debug)]
@@ -46,6 +49,30 @@ impl CaptureObserver for Observer {
         #[cfg(not(feature = "tls"))]
         let _ = (parts, metadata);
     }
+}
+
+/// Distinct transports recorded at capture time, before analysis: (connection scopes,
+/// request scopes).
+pub(super) fn recorded_transports(
+    entry: &ProfileArchiveEntry,
+) -> (Vec<Option<Transport>>, Vec<Option<Transport>>) {
+    let mut recorded = (Vec::new(), Vec::new());
+    for evidence in &entry.evidence.scopes {
+        let scope = ProfileObservationScope::from_canonical(
+            &evidence.scope,
+            ProfileAnalysisLimits::default().metadata_bytes,
+        )
+        .unwrap();
+        let side = if scope.flow.is_some() {
+            &mut recorded.1
+        } else {
+            &mut recorded.0
+        };
+        if !side.contains(&scope.connection.transport) {
+            side.push(scope.connection.transport);
+        }
+    }
+    recorded
 }
 
 pub(super) fn store(database: UserAgentDatabase) -> CaptureStore {
@@ -311,11 +338,16 @@ async fn captured_tls_and_native_fingerprints_are_shared_per_connection() {
     )
     .unwrap();
     let mut export = ProfileExport::new(&store, &[1, 2].into(), &BTreeSet::new());
-    let compiled = export
+    let entry = export
         .next_evidence(day, 14, [3; 32], ProfileAnalysisLimits::default())
         .await
         .unwrap()
-        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recorded_transports(&entry),
+        (vec![None], vec![Some(Transport::TlsTcp)])
+    );
+    let compiled = entry
         .analyze(false, day, 14, ProfileAnalysisLimits::default())
         .unwrap();
     let connections: u64 = compiled
@@ -503,6 +535,8 @@ async fn selected_evidence_counts_each_request_and_keeps_retry_atomic() {
         .await
         .unwrap()
         .unwrap();
+    // A plain HTTP ingress carrying a cleartext request is recorded as cleartext.
+    assert_eq!(recorded_transports(&entry).1, [Some(Transport::Tcp)]);
     let analysis = entry
         .clone()
         .analyze(false, day, 14, limits)

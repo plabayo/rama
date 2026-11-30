@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rama_http::Version;
 use serde::Serialize;
 
 use crate::profile::{
@@ -12,7 +13,10 @@ use crate::profile::{
     capture::joint::normalize_stored_structure,
     evidence::{ProfileEvidence, ProfileScopeEvidence, window::RetainedBucketWindow},
     format::canonical::{CanonicalValue, ProfileDataError, ValueId},
-    model::scope::ProfileObservationScope,
+    model::{
+        identity::{FlowKey, Transport},
+        scope::ProfileObservationScope,
+    },
 };
 
 /// Evidence with one scope per normalized structure, plus what was left out.
@@ -75,9 +79,13 @@ pub fn normalize_profile_evidence(
             return Err(ProfileDataError::Invalid("duplicate profile scope"));
         }
         charge(evidence.scope.bytes.len() + evidence.structure.bytes.len())?;
-        let context = owned_context(input, evidence, authorized, limits.metadata_bytes)?;
+        let mut normalized = owned_context(input, evidence, authorized, limits.metadata_bytes)?;
+        let flow = fill_transport(
+            &mut normalized,
+            evidence.flow.as_ref(),
+            limits.metadata_bytes,
+        )?;
         let structure = normalize_stored_structure(&evidence.structure, limits.metadata_bytes)?;
-        let mut normalized = context;
         normalized.structure = structure.id;
         let scope = normalized.canonical(limits.metadata_bytes)?;
         if let Some(count) = dropped.get_mut(&scope.id) {
@@ -112,7 +120,7 @@ pub fn normalize_profile_evidence(
             index.insert(scope.id, merged.len());
             merged.push(MergedScope {
                 scope,
-                flow: evidence.flow.clone(),
+                flow,
                 structure,
                 window,
             });
@@ -144,15 +152,53 @@ pub fn normalize_profile_evidence(
 /// Normalized identity of one stored scope.
 pub fn normalized_scope_id(
     scope: &CanonicalValue,
+    flow: Option<&CanonicalValue>,
     structure: &CanonicalValue,
     maximum_bytes: usize,
 ) -> Result<ValueId, ProfileDataError> {
     let mut context = ProfileObservationScope::from_canonical(scope, maximum_bytes)?;
-    if context.structure != structure.id {
+    if context.structure != structure.id || context.flow != flow.map(|flow| flow.id) {
         return Err(ProfileDataError::Invalid("profile evidence ownership"));
     }
+    fill_transport(&mut context, flow, maximum_bytes)?;
     context.structure = normalize_stored_structure(structure, maximum_bytes)?.id;
     Ok(context.canonical(maximum_bytes)?.id)
+}
+
+/// The scope's flow; a capture without a recorded transport gets it from its HTTP version.
+fn fill_transport(
+    context: &mut ProfileObservationScope,
+    flow: Option<&CanonicalValue>,
+    maximum_bytes: usize,
+) -> Result<Option<CanonicalValue>, ProfileDataError> {
+    let Some(flow) = flow else {
+        return Ok(None);
+    };
+    if context.connection.transport.is_some() {
+        return Ok(Some(flow.clone()));
+    }
+    let mut key = FlowKey::from_canonical(flow, maximum_bytes)?;
+    let FlowKey::Http {
+        version,
+        connection,
+        ..
+    } = &mut key
+    else {
+        return Ok(Some(flow.clone()));
+    };
+    let transport = match *version {
+        Version::HTTP_2 => Transport::TlsTcp,
+        Version::HTTP_3 => Transport::QuicTls,
+        _ => return Ok(Some(flow.clone())),
+    };
+    if connection.transport.is_some() {
+        return Err(ProfileDataError::Invalid("flow connection context"));
+    }
+    connection.transport = Some(transport);
+    context.connection.transport = Some(transport);
+    let filled = key.canonical(maximum_bytes)?;
+    context.flow = Some(filled.id);
+    Ok(Some(filled))
 }
 
 fn owned_context(

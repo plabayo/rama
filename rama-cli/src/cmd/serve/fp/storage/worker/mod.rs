@@ -15,6 +15,7 @@ use rama::{
         },
         evidence::transaction::IngestionAttempt,
         format::canonical::ProfileDataError,
+        model::identity::ConnectionContext,
     },
     utils::octets::{kib, mib},
 };
@@ -452,9 +453,14 @@ impl CollectionReservation {
                 );
             }
         }
+        // A connection capture leaves its transport to its slots.
+        let request_connection = ConnectionContext {
+            transport: None,
+            ..request.connection.clone()
+        };
         if connection.is_some_and(|(capture, _permit)| {
             capture.joint.level != CaptureLevel::Connection
-                || capture.connection != request.connection
+                || capture.connection != request_connection
         }) {
             return Err(ProfileDataError::Invalid("connection collection context").into());
         }
