@@ -1,4 +1,5 @@
 use rama_http_types::HeaderValue;
+use rama_http_types::proto::ext::Protocol;
 
 /// `Upgrade` header, defined in [RFC7230](https://datatracker.ietf.org/doc/html/rfc7230#section-6.7)
 ///
@@ -84,12 +85,20 @@ impl Upgrade {
         Self(HeaderValue::from_static("websocket"))
     }
 
+    /// Constructs an `Upgrade` header offering only `protocol`.
+    #[must_use]
+    pub fn from_protocol(protocol: Protocol) -> Self {
+        Self(protocol.into())
+    }
+
+    /// Returns true if this header offers only `protocol`, compared case-insensitively.
+    pub fn is_protocol(&self, protocol: &Protocol) -> bool {
+        protocol.matches(self.0.as_bytes().trim_ascii())
+    }
+
     /// Returns true if this is an `Upgrade: websocket` header.
     pub fn is_websocket(&self) -> bool {
-        self.0
-            .as_bytes()
-            .trim_ascii()
-            .eq_ignore_ascii_case(b"websocket")
+        self.is_protocol(&Protocol::WEBSOCKET)
     }
 
     /// Return whether the offered protocol list includes WebSocket.
@@ -99,7 +108,7 @@ impl Upgrade {
         self.0
             .as_bytes()
             .split(|byte| *byte == b',')
-            .any(|protocol| protocol.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+            .any(|protocol| Protocol::WEBSOCKET.matches(protocol.trim_ascii()))
     }
 }
 
