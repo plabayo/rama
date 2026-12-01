@@ -286,14 +286,13 @@ nonisolated(unsafe) var writePumpMaxPendingBytes: Int = 256 * 1024
 /// writes from manufacturing hundreds of thousands of retained objects.
 let tcpWritePumpMaxPendingItems: Int = 256
 
-/// Drop-on-full bound for `UdpClientWritePump.pending`. UDP is lossy by
-/// definition, so the pump prefers dropping the newest datagram on
-/// overflow over indefinite buffering. Picked to absorb a brief stall
-/// (e.g. waiting for the first client read so `sentByEndpoint` is
-/// known) without blowing up under a misbehaving producer.
+/// Default drop-on-full item bound of one UDP kernel-write pump, matching
+/// Rust's `DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS`. UDP is lossy by
+/// definition, so the pump drops the newest datagram on overflow rather than
+/// buffer without bound. The engine builder can change it per generation.
 let udpWritePumpMaxPending: Int = 256
-/// Total payload bytes retained by one UDP kernel-write pump, including the
-/// in-flight datagram. Count and byte bounds are both enforced.
+/// Default payload bytes retained by one UDP kernel-write pump, including the
+/// in-flight datagram; matches Rust's `DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES`.
 let udpWritePumpMaxRetainedBytes: Int = 256 * 1024
 
 // ── High-water telemetry thresholds ──────────────────────────────────────────
@@ -305,9 +304,6 @@ let udpWritePumpMaxRetainedBytes: Int = 256 * 1024
 /// inferring it from a vmmap snapshot after the fact.
 nonisolated(unsafe) var writePumpHwmLogThresholdBytes: Int = writePumpMaxPendingBytes / 2
 
-/// Queue-depth at which the UDP write pump emits a high-water trace
-/// log — same 50 % heuristic as the TCP byte threshold.
-let udpWritePumpHwmLogThreshold: Int = udpWritePumpMaxPending / 2
 
 /// Base grace after a flow reaches terminal before
 /// Swift force-cancels its egress NWConnection. Applied when
@@ -1202,6 +1198,10 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
         }
         logLifecycle(
             "tcp write pump cap set to \(policy.tcpWritePump.maxPendingBytes) bytes from engine config")
+        logLifecycle(
+            "udp queue caps from engine config channel=\(policy.udpIngressStaging.maxItemsPerFlow) "
+                + "writePumpItems=\(policy.udpWritePump.maxPendingItems) "
+                + "writePumpBytes=\(policy.udpWritePump.maxPendingBytes)")
         logLifecycle(
             "flow refusal action=\(policy.flowRefusal == .passthrough ? "passthrough (fail open)" : "block (fail closed)")"
                 + " udp=\(policy.udpFlowRefusal == .passthrough ? "passthrough (fail open)" : "block (fail closed)")"

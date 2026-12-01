@@ -56,6 +56,23 @@ PRESSURE_UDP_COUNTER_RE = re.compile(
     r"(?<!\S)pressureUdp\[selected=(\d+) evicted=(\d+)\](?=\s|$)"
 )
 
+UDP_DROPS_MARKER = "udpDrops["
+
+UDP_DROP_KEYS = (
+    "writerItems", "writerBytes", "writerOversized", "writerAggregate",
+    "writerEmpty", "writerOrphan", "writerClosed",
+    "stagingFlowItems", "stagingFlowBytes", "stagingGenerationItems",
+    "stagingGenerationBytes", "stagingOversized", "stagingClosed",
+    "rustChannelFull", "rustFlowBytes", "rustGlobalBytes", "rustGlobalItems",
+    "rustIngressClosed", "rustEgressClosed",
+)
+
+UDP_DROPS_RE = re.compile(
+    r"(?<!\S)udpDrops\["
+    + " ".join(rf"{key}=(\d+)" for key in UDP_DROP_KEYS)
+    + r"\](?=\s|$)"
+)
+
 SHED_LIVE_CAP_RE = re.compile(
     r"(?<!\S)shedLiveCapTcp=(\d+) shedLiveCapUdp=(\d+)(?=\s|$)"
 )
@@ -71,7 +88,7 @@ UDP_PRESSURE_DROP_MARKER = "UDP ingress pressure dropped datagram"
 
 UDP_PRESSURE_RESUME_MARKER = "UDP ingress pressure resumed flow"
 
-UDP_PRESSURE_REASONS = ("channel_count", "flow_bytes", "global_bytes")
+UDP_PRESSURE_REASONS = ("channel_count", "flow_bytes", "global_bytes", "global_items")
 
 SWIFT_UDP_STAGING_DROP_MARKER = "UDP Swift ingress staging dropped datagrams"
 
@@ -323,6 +340,7 @@ def pressure_telemetry_issue(message):
         ("live-flow counts", flow_gauge, "flow-gauge"),
         ("pressure[", pressure_counters, "pressure-counter"),
         (PRESSURE_UDP_MARKER, pressure_udp_counters, "UDP-pressure-counter"),
+        (UDP_DROPS_MARKER, udp_drop_counters, "UDP-drop-counter"),
         ("shedLiveCapTcp=", shed_live_cap_counters, "live-cap-shed-counter"),
         ("shedLiveCapUdp=", shed_live_cap_counters, "live-cap-shed-counter"),
         ("flow pressure episode", pressure_episode, "pressure-episode"),
@@ -899,6 +917,7 @@ def lifecycle_category_issue(message, category):
         or any_selection_event(message) is not None
         or any_no_headroom_event(message) is not None
         or pressure_udp_counters(message) is not None
+        or udp_drop_counters(message) is not None
         or udp_pressure_event(message) is not None
         or writer_memory_pressure_event(message) is not None
         or provider_allocation_failure(message)
@@ -911,6 +930,7 @@ def lifecycle_category_issue(message, category):
                 "flow pressure: occupancy",
                 HARD_CAP_MARKER,
                 PRESSURE_UDP_MARKER,
+                UDP_DROPS_MARKER,
                 UDP_PRESSURE_DROP_MARKER,
                 UDP_PRESSURE_RESUME_MARKER,
                 SWIFT_UDP_STAGING_DROP_MARKER,
@@ -954,6 +974,18 @@ def pressure_udp_counters(message):
     if selected is None or evicted is None:
         return None
     return {"selected": selected, "evicted": evicted}
+
+def udp_drop_counters(message):
+    """Return the per-cause UDP drops of one periodic tick, or None."""
+    if message.count(UDP_DROPS_MARKER) != 1:
+        return None
+    match = UDP_DROPS_RE.search(message)
+    if not match:
+        return None
+    values = [parse_artifact_uint(value) for value in match.groups()]
+    if any(value is None for value in values):
+        return None
+    return dict(zip(UDP_DROP_KEYS, values))
 
 def shed_live_cap_counters(message):
     """Return per-protocol live hard-cap refusals of one periodic tick, or None."""
@@ -1053,6 +1085,7 @@ def summarize_pressure_rows(
         "periodic": {key: 0 for key in PRESSURE_COUNTER_KEYS[:-1]},
         "periodic_udp": {"selected": 0, "evicted": 0},
         "periodic_shed_live_cap": {"tcp": 0, "udp": 0},
+        "periodic_udp_drops": {key: 0 for key in UDP_DROP_KEYS},
         "episodes": 0,
         "validated_eviction_episodes": 0,
         "validated_eviction_episode_caps": {},
@@ -1122,8 +1155,18 @@ def summarize_pressure_rows(
                 if shed:
                     for key in result["periodic_shed_live_cap"]:
                         result["periodic_shed_live_cap"][key] += shed[key]
+                drops = udp_drop_counters(message)
+                if drops:
+                    for key in result["periodic_udp_drops"]:
+                        result["periodic_udp_drops"][key] += drops[key]
             if epoch is not None:
                 last_periodic_epoch = epoch
+        elif in_run:
+            # The final drop report of a detaching engine stands alone.
+            drops = udp_drop_counters(message)
+            if drops:
+                for key in result["periodic_udp_drops"]:
+                    result["periodic_udp_drops"][key] += drops[key]
         if not in_run:
             continue
 

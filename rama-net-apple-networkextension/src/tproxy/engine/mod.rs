@@ -34,7 +34,7 @@ use rama_core::{
     service::Service,
 };
 use rama_net::{client::ConnectorTarget, proxy::BridgeCloseReason};
-use rama_utils::octets::kib;
+use rama_utils::octets::{kib, mib};
 
 use atomic_waker::AtomicWaker;
 use tokio::sync::{
@@ -84,8 +84,9 @@ mod udp_ingress;
 pub use self::udp_ingress::{
     DEFAULT_UDP_INGRESS_GLOBAL_MAX_BYTES, DEFAULT_UDP_INGRESS_PER_FLOW_MAX_BYTES,
     DEFAULT_UDP_INGRESS_PROBE_LEASE, MAX_UDP_DATAGRAM_PAYLOAD_SIZE, MAX_UDP_INGRESS_PROBE_LEASE,
+    MAX_UDP_INGRESS_QUEUED_DATAGRAMS,
 };
-use self::udp_ingress::{UdpIngressBudget, UdpIngressFlowControl};
+use self::udp_ingress::{UdpIngressBudget, UdpIngressDropCounts, UdpIngressFlowControl};
 
 mod promote;
 pub use self::promote::{Promote, PromoteError, PromoteHandle, PromoteLayer};
@@ -167,10 +168,39 @@ const DEFAULT_TCP_FLOW_BUFFER_SIZE: usize = kib(64);
 /// Handlers terminating HTTP/2 (or other heavy fan-in) should raise it via
 /// [`TransparentProxyEngineBuilder::tcp_channel_capacity`].
 const DEFAULT_TCP_CHANNEL_CAPACITY: usize = 8;
-/// Bound on the UDP ingress and egress channels. UDP datagrams are inherently
-/// lossy, so on a full channel we drop the datagram rather than block; the
-/// bound is just a memory cap.
-const DEFAULT_UDP_CHANNEL_CAPACITY: usize = 32;
+/// Default for [`TransparentProxyEngineBuilder::with_udp_channel_capacity`]: the
+/// per-flow client-to-service UDP channel, which drops the datagram when full.
+pub const DEFAULT_UDP_CHANNEL_CAPACITY: usize = 32;
+/// Largest accepted [`TransparentProxyEngineBuilder::with_udp_channel_capacity`].
+pub const MAX_UDP_CHANNEL_CAPACITY: usize = 65_536;
+/// Default for [`TransparentProxyEngineBuilder::with_udp_write_pump_max_pending_items`].
+pub const DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS: usize = 256;
+/// Largest accepted [`TransparentProxyEngineBuilder::with_udp_write_pump_max_pending_items`].
+pub const MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS: usize = 65_536;
+/// Default for [`TransparentProxyEngineBuilder::with_udp_write_pump_max_pending_bytes`].
+pub const DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES: usize = kib(256);
+/// Largest accepted [`TransparentProxyEngineBuilder::with_udp_write_pump_max_pending_bytes`].
+pub const MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES: usize = mib(64);
+
+/// UDP datagrams an engine dropped, counted per cause since it was built.
+///
+/// Swift-side drops (staging and the client write pump) are counted by the
+/// Apple provider; these cover the Rust side of the bridge.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UdpDropCounts {
+    /// Client datagrams dropped because the flow's UDP channel was full.
+    pub ingress_channel_full: u64,
+    /// Client datagrams dropped at the per-flow retained-byte cap.
+    pub ingress_flow_bytes: u64,
+    /// Client datagrams dropped at the engine-wide retained-byte cap.
+    pub ingress_global_bytes: u64,
+    /// Client datagrams dropped at [`MAX_UDP_INGRESS_QUEUED_DATAGRAMS`].
+    pub ingress_global_items: u64,
+    /// Client datagrams delivered after their flow closed ingress.
+    pub ingress_closed: u64,
+    /// Service datagrams sent after their flow's callbacks were closed.
+    pub egress_closed: u64,
+}
 
 /// Default for [`TransparentProxyEngineBuilder::with_tcp_paused_drain_max_wait`].
 /// Backstops a stuck downstream writer (a Swift `flow.write`
@@ -278,8 +308,11 @@ pub struct TransparentProxyEngine<H> {
     tcp_flow_buffer_size: usize,
     tcp_channel_capacity: usize,
     udp_channel_capacity: usize,
+    udp_write_pump_max_pending_items: usize,
+    udp_write_pump_max_pending_bytes: usize,
     udp_ingress_per_flow_max_bytes: usize,
     udp_ingress_budget: Arc<UdpIngressBudget>,
+    udp_egress_dropped_closed: Arc<AtomicU64>,
     tcp_idle_timeout: Option<Duration>,
     tcp_paused_drain_max_wait: Option<Duration>,
     udp_max_flow_lifetime: Option<Duration>,
@@ -326,6 +359,29 @@ where
     /// Effective bounded UDP channel item capacity for this engine generation.
     pub fn udp_channel_capacity(&self) -> usize {
         self.udp_channel_capacity
+    }
+
+    /// Effective per-flow Swift UDP write-pump datagram cap.
+    pub fn udp_write_pump_max_pending_items(&self) -> usize {
+        self.udp_write_pump_max_pending_items
+    }
+
+    /// Effective per-flow Swift UDP write-pump payload byte cap.
+    pub fn udp_write_pump_max_pending_bytes(&self) -> usize {
+        self.udp_write_pump_max_pending_bytes
+    }
+
+    /// UDP datagrams this engine dropped so far, per cause.
+    pub fn udp_drop_counts(&self) -> UdpDropCounts {
+        let (ingress, ingress_closed) = self.udp_ingress_budget.drop_counts();
+        UdpDropCounts {
+            ingress_channel_full: ingress.channel_full,
+            ingress_flow_bytes: ingress.flow_bytes,
+            ingress_global_bytes: ingress.global_bytes,
+            ingress_global_items: ingress.global_items,
+            ingress_closed,
+            egress_closed: self.udp_egress_dropped_closed.load(Ordering::Relaxed),
+        }
     }
 
     /// Effective retained client-payload byte cap for one UDP flow.
@@ -584,6 +640,7 @@ where
         let udp_channel_capacity = self.udp_channel_capacity;
         let udp_ingress_per_flow_max_bytes = self.udp_ingress_per_flow_max_bytes;
         let udp_ingress_budget = self.udp_ingress_budget.clone();
+        let udp_egress_dropped_closed = self.udp_egress_dropped_closed.clone();
         let udp_max_flow_lifetime = self.udp_max_flow_lifetime;
         let udp_idle_timeout = self.udp_idle_timeout;
         let decision_deadline = self.decision_deadline;
@@ -611,6 +668,7 @@ where
             udp_channel_capacity,
             udp_ingress_per_flow_max_bytes,
             udp_ingress_budget,
+            udp_egress_dropped_closed,
             udp_max_flow_lifetime,
             udp_idle_timeout,
             decision_deadline,
@@ -1851,9 +1909,11 @@ impl TransparentProxyUdpSession {
         // them. Forward them through the bridge unchanged — the
         // service decides whether to filter, not the framework.
         let Some(tx) = self.client_tx.as_ref() else {
+            self.ingress_control.record_closed_drop();
             return;
         };
         let Some(submission) = self.ingress_control.begin_submission() else {
+            self.ingress_control.record_closed_drop();
             return;
         };
         if self.ingress_control.drop_while_paused() {
@@ -1873,6 +1933,7 @@ impl TransparentProxyUdpSession {
             }
             Err(TrySendError::Closed(())) => {
                 drop(submission);
+                self.ingress_control.record_closed_drop();
                 self.ingress_control.close();
                 return;
             }
@@ -2007,6 +2068,7 @@ async fn new_udp_session_flow_action<OnDatagram, OnClosed, OnDemand, H>(
     udp_channel_capacity: usize,
     udp_ingress_per_flow_max_bytes: usize,
     udp_ingress_budget: Arc<UdpIngressBudget>,
+    udp_egress_dropped_closed: Arc<AtomicU64>,
     udp_max_flow_lifetime: Option<Duration>,
     udp_idle_timeout: Option<Duration>,
     decision_deadline: Duration,
@@ -2123,8 +2185,11 @@ where
     } else {
         Arc::new(on_server_datagram)
     };
-    let datagram_sink: DatagramSink =
-        guarded_datagram_sink(callback_active.clone(), on_server_datagram_with_idle);
+    let datagram_sink: DatagramSink = guarded_datagram_sink(
+        callback_active.clone(),
+        on_server_datagram_with_idle,
+        udp_egress_dropped_closed,
+    );
     let closed_sink: ClosedSink =
         guarded_closed_sink(callback_active.clone(), Arc::new(on_server_closed));
     let user_demand_sink: UdpDemandSink = Arc::new(on_client_read_demand);
@@ -2152,6 +2217,7 @@ where
     let demand_control = ingress_control.clone();
     let received_control = ingress_control.clone();
     let closed_control = ingress_control.clone();
+    let drops_control = ingress_control.clone();
     let flow = UdpFlow::new_with_io_demand(
         client_rx,
         datagram_sink,
@@ -2229,6 +2295,7 @@ where
                     emit_udp_session_close_event(
                         close_reason,
                         &meta_for_close,
+                        drops_control.drop_counts(),
                         bytes_in,
                         bytes_out,
                     );
@@ -2245,7 +2312,11 @@ where
                     );
                 }
                 #[cfg(not(feature = "dial9"))]
-                emit_udp_session_close_event(close_reason, &meta_for_close);
+                emit_udp_session_close_event(
+                    close_reason,
+                    &meta_for_close,
+                    drops_control.drop_counts(),
+                );
                 closed_sink();
                 return;
             }
@@ -2358,7 +2429,13 @@ where
         #[cfg(feature = "dial9")]
         {
             let (bytes_in, bytes_out) = byte_counters_for_close.snapshot();
-            emit_udp_session_close_event(close_reason, &meta_for_close, bytes_in, bytes_out);
+            emit_udp_session_close_event(
+                close_reason,
+                &meta_for_close,
+                drops_control.drop_counts(),
+                bytes_in,
+                bytes_out,
+            );
             let age_ms = u64::try_from(meta_for_close.age().as_millis()).unwrap_or(u64::MAX);
             crate::tproxy::dial9::record_flow_closed(
                 _provider_pid,
@@ -2371,7 +2448,7 @@ where
             );
         }
         #[cfg(not(feature = "dial9"))]
-        emit_udp_session_close_event(close_reason, &meta_for_close);
+        emit_udp_session_close_event(close_reason, &meta_for_close, drops_control.drop_counts());
         closed_sink();
     }));
 
@@ -2734,10 +2811,12 @@ fn guarded_udp_demand_sink(
 fn guarded_datagram_sink(
     callback_active: Arc<parking_lot::Mutex<bool>>,
     user_datagram_sink: DatagramSink,
+    dropped_closed: Arc<AtomicU64>,
 ) -> DatagramSink {
     Arc::new(move |datagram: Datagram| {
         let active = callback_active.lock();
         if !*active {
+            dropped_closed.fetch_add(1, Ordering::Relaxed);
             return;
         }
         user_datagram_sink(datagram);
@@ -2887,6 +2966,7 @@ impl TcpPerFlowSignals {
 fn emit_udp_session_close_event(
     reason: BridgeCloseReason,
     meta: &TransparentProxyFlowMeta,
+    drops: UdpIngressDropCounts,
     bytes_in: u64,
     bytes_out: u64,
 ) {
@@ -2905,6 +2985,11 @@ fn emit_udp_session_close_event(
         age_ms,
         bytes_in,
         bytes_out,
+        ingress_drops = drops.total(),
+        ingress_drops_channel_full = drops.channel_full,
+        ingress_drops_flow_bytes = drops.flow_bytes,
+        ingress_drops_global_bytes = drops.global_bytes,
+        ingress_drops_global_items = drops.global_items,
         pid = meta.source_app_pid,
         bundle_id = meta.source_app_bundle_identifier.as_deref(),
         signing_id = meta.source_app_signing_identifier.as_deref(),
@@ -2921,7 +3006,11 @@ fn emit_udp_session_close_event(
 }
 
 #[cfg(not(feature = "dial9"))]
-fn emit_udp_session_close_event(reason: BridgeCloseReason, meta: &TransparentProxyFlowMeta) {
+fn emit_udp_session_close_event(
+    reason: BridgeCloseReason,
+    meta: &TransparentProxyFlowMeta,
+    drops: UdpIngressDropCounts,
+) {
     let age_ms = u64::try_from(meta.age().as_millis()).unwrap_or(u64::MAX);
     let local = meta.local_endpoint.as_ref().map(tracing::field::display);
     let remote = meta.remote_endpoint.as_ref().map(tracing::field::display);
@@ -2935,6 +3024,11 @@ fn emit_udp_session_close_event(reason: BridgeCloseReason, meta: &TransparentPro
         protocol = %meta.protocol,
         reason = %reason,
         age_ms,
+        ingress_drops = drops.total(),
+        ingress_drops_channel_full = drops.channel_full,
+        ingress_drops_flow_bytes = drops.flow_bytes,
+        ingress_drops_global_bytes = drops.global_bytes,
+        ingress_drops_global_items = drops.global_items,
         pid = meta.source_app_pid,
         bundle_id = meta.source_app_bundle_identifier.as_deref(),
         signing_id = meta.source_app_signing_identifier.as_deref(),

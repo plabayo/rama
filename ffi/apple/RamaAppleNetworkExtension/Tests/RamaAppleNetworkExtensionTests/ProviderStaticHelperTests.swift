@@ -379,7 +379,8 @@ final class ProviderStaticHelperTests: XCTestCase {
         XCTAssertEqual(defaultTcpPressureConnectTimeoutMs, 18)
         XCTAssertEqual(defaultTcpBreakerConnectTimeoutMs, 19)
         XCTAssertFalse(defaultFlowRefusalPassthrough)
-        XCTAssertEqual(logs.count, 6)
+        XCTAssertEqual(logs.count, 7)
+        XCTAssertTrue(logs.contains { $0.hasPrefix("udp queue caps from engine config channel=") })
         XCTAssertTrue(logs.contains { $0.contains("lowWater=12 outside 0..<11; using 10") })
         XCTAssertTrue(logs.contains { $0.contains("tcp start softCap=15 exceeds enabled hardCap=14; using 14") })
     }

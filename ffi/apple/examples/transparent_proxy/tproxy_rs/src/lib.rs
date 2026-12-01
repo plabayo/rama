@@ -352,11 +352,21 @@ impl DemoConfiguredEngineBuilder {
         // This best-effort parse only extracts fields needed before that point.
         if let Ok(config) =
             self::config::DemoProxyConfig::from_opaque_config(opaque_config.as_deref())
-            && let Some(milliseconds) = config.udp_ingress_probe_lease_ms
         {
+            if let Some(milliseconds) = config.udp_ingress_probe_lease_ms {
+                self.inner = self
+                    .inner
+                    .with_udp_ingress_probe_lease(Duration::from_millis(milliseconds));
+            }
             self.inner = self
                 .inner
-                .with_udp_ingress_probe_lease(Duration::from_millis(milliseconds));
+                .maybe_with_udp_channel_capacity(config.udp_channel_capacity)
+                .maybe_with_udp_write_pump_max_pending_items(
+                    config.udp_write_pump_max_pending_items,
+                )
+                .maybe_with_udp_write_pump_max_pending_bytes(
+                    config.udp_write_pump_max_pending_bytes,
+                );
         }
         self.inner = self.inner.maybe_with_opaque_config(opaque_config);
         self

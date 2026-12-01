@@ -190,10 +190,10 @@ final class RuntimePolicyGenerationTests: XCTestCase {
             refusalPassthrough: false)
 
         XCTAssertEqual(policy.udpIngressStaging.maxItemsPerFlow, 32)
+        XCTAssertGreaterThan(
+            32 * udpIngressStagingUnboundedLiveFlowPopulation, udpIngressStagingMaxItems)
         XCTAssertEqual(
-            policy.udpIngressStaging.maxItemsPerGeneration,
-            32 * udpIngressStagingUnboundedLiveFlowPopulation)
-        XCTAssertEqual(policy.udpIngressStaging.maxItemsPerGeneration, 262_144)
+            policy.udpIngressStaging.maxItemsPerGeneration, udpIngressStagingMaxItems)
     }
 
     func testUdpStagingItemBudgetUsesFiniteHardCapAndSaturatesOverflow() {
@@ -230,7 +230,8 @@ final class RuntimePolicyGenerationTests: XCTestCase {
             flowRefusalPassthrough: false,
             udpChannelCapacity: Int.max)
         XCTAssertEqual(overflow.udpIngressStaging.maxItemsPerFlow, Int.max)
-        XCTAssertEqual(overflow.udpIngressStaging.maxItemsPerGeneration, Int.max)
+        XCTAssertEqual(
+            overflow.udpIngressStaging.maxItemsPerGeneration, udpIngressStagingMaxItems)
     }
 
     func testReplacementPublishesOneCoherentPolicyAndOldLeaseKeepsSnapshot() {

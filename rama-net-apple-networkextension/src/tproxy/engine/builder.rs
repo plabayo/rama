@@ -18,6 +18,8 @@ pub struct TransparentProxyEngineBuilder<F, R = DefaultTransparentProxyAsyncRunt
     tcp_flow_buffer_size: Option<usize>,
     tcp_channel_capacity: Option<usize>,
     udp_channel_capacity: Option<usize>,
+    udp_write_pump_max_pending_items: Option<usize>,
+    udp_write_pump_max_pending_bytes: Option<usize>,
     udp_ingress_per_flow_max_bytes: Option<usize>,
     udp_ingress_global_max_bytes: Option<usize>,
     udp_ingress_probe_lease: Option<Duration>,
@@ -45,6 +47,8 @@ where
             tcp_flow_buffer_size: None,
             tcp_channel_capacity: None,
             udp_channel_capacity: None,
+            udp_write_pump_max_pending_items: None,
+            udp_write_pump_max_pending_bytes: None,
             udp_ingress_per_flow_max_bytes: None,
             udp_ingress_global_max_bytes: None,
             udp_ingress_probe_lease: None,
@@ -73,6 +77,8 @@ where
             tcp_flow_buffer_size: self.tcp_flow_buffer_size,
             tcp_channel_capacity: self.tcp_channel_capacity,
             udp_channel_capacity: self.udp_channel_capacity,
+            udp_write_pump_max_pending_items: self.udp_write_pump_max_pending_items,
+            udp_write_pump_max_pending_bytes: self.udp_write_pump_max_pending_bytes,
             udp_ingress_per_flow_max_bytes: self.udp_ingress_per_flow_max_bytes,
             udp_ingress_global_max_bytes: self.udp_ingress_global_max_bytes,
             udp_ingress_probe_lease: self.udp_ingress_probe_lease,
@@ -122,11 +128,53 @@ where
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Capacity (in datagrams) of each per-flow UDP channel. Datagrams
-        /// are dropped on overflow (UDP semantics). `None` uses the default.
+        /// Capacity (in datagrams) of each per-flow client-to-service UDP
+        /// channel. `None` uses [`DEFAULT_UDP_CHANNEL_CAPACITY`] (32). The
+        /// Apple provider stages at most this many datagrams of one kernel
+        /// read for the flow. A datagram that finds the channel full is
+        /// dropped and counted; the flow stays up. Zero and values above
+        /// [`MAX_UDP_CHANNEL_CAPACITY`] are rejected at build time.
+        ///
+        /// [`DEFAULT_UDP_CHANNEL_CAPACITY`]: super::DEFAULT_UDP_CHANNEL_CAPACITY
+        /// [`MAX_UDP_CHANNEL_CAPACITY`]: super::MAX_UDP_CHANNEL_CAPACITY
         pub fn udp_channel_capacity(mut self, capacity: Option<usize>) -> Self
         {
             self.udp_channel_capacity = capacity;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Datagrams one UDP flow's Swift write pump holds on the way back to
+        /// the app, queued or in flight. `None` uses
+        /// [`DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS`] (256). A datagram
+        /// beyond it is dropped and counted; the flow stays up. Zero and
+        /// values above [`MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS`] are rejected
+        /// at build time.
+        ///
+        /// [`DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS`]: super::DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS
+        /// [`MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS`]: super::MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS
+        pub fn udp_write_pump_max_pending_items(mut self, items: Option<usize>) -> Self
+        {
+            self.udp_write_pump_max_pending_items = items;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Payload bytes one UDP flow's Swift write pump holds on the way back
+        /// to the app, queued or in flight. `None` uses
+        /// [`DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES`] (256 KiB). A datagram
+        /// beyond it is dropped and counted; the flow stays up. The
+        /// process-wide writer budget still applies. Values below the maximum
+        /// UDP payload size (65,535 bytes) or above
+        /// [`MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES`] are rejected at build time.
+        ///
+        /// [`DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES`]: super::DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES
+        /// [`MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES`]: super::MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES
+        pub fn udp_write_pump_max_pending_bytes(mut self, max_bytes: Option<usize>) -> Self
+        {
+            self.udp_write_pump_max_pending_bytes = max_bytes;
             self
         }
     }
@@ -340,6 +388,8 @@ where
             tcp_flow_buffer_size,
             tcp_channel_capacity,
             udp_channel_capacity,
+            udp_write_pump_max_pending_items,
+            udp_write_pump_max_pending_bytes,
             udp_ingress_per_flow_max_bytes,
             udp_ingress_global_max_bytes,
             udp_ingress_probe_lease,
@@ -372,9 +422,40 @@ where
                 "tcp_channel_capacity must be > 0",
             ));
         }
-        if matches!(udp_channel_capacity, Some(0)) {
+        let udp_channel_capacity =
+            udp_channel_capacity.unwrap_or(super::DEFAULT_UDP_CHANNEL_CAPACITY);
+        if udp_channel_capacity == 0 {
             return Err(BoxError::from_static_str(
                 "udp_channel_capacity must be > 0",
+            ));
+        }
+        if udp_channel_capacity > super::MAX_UDP_CHANNEL_CAPACITY {
+            return Err(BoxError::from_static_str(
+                "udp_channel_capacity must be <= 65536",
+            ));
+        }
+        let udp_write_pump_max_pending_items = udp_write_pump_max_pending_items
+            .unwrap_or(super::DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS);
+        if udp_write_pump_max_pending_items == 0 {
+            return Err(BoxError::from_static_str(
+                "udp_write_pump_max_pending_items must be > 0",
+            ));
+        }
+        if udp_write_pump_max_pending_items > super::MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS {
+            return Err(BoxError::from_static_str(
+                "udp_write_pump_max_pending_items must be <= 65536",
+            ));
+        }
+        let udp_write_pump_max_pending_bytes = udp_write_pump_max_pending_bytes
+            .unwrap_or(super::DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES);
+        if udp_write_pump_max_pending_bytes < super::MAX_UDP_DATAGRAM_PAYLOAD_SIZE {
+            return Err(BoxError::from_static_str(
+                "udp_write_pump_max_pending_bytes must be >= 65535",
+            ));
+        }
+        if udp_write_pump_max_pending_bytes > super::MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES {
+            return Err(BoxError::from_static_str(
+                "udp_write_pump_max_pending_bytes must be <= 64 MiB",
             ));
         }
         if matches!(decision_concurrency_limit, Some(0)) {
@@ -460,10 +541,12 @@ where
                 .unwrap_or(super::DEFAULT_TCP_FLOW_BUFFER_SIZE),
             tcp_channel_capacity: tcp_channel_capacity
                 .unwrap_or(super::DEFAULT_TCP_CHANNEL_CAPACITY),
-            udp_channel_capacity: udp_channel_capacity
-                .unwrap_or(super::DEFAULT_UDP_CHANNEL_CAPACITY),
+            udp_channel_capacity,
+            udp_write_pump_max_pending_items,
+            udp_write_pump_max_pending_bytes,
             udp_ingress_per_flow_max_bytes,
             udp_ingress_budget,
+            udp_egress_dropped_closed: Arc::default(),
             tcp_idle_timeout,
             tcp_paused_drain_max_wait,
             udp_max_flow_lifetime,

@@ -72,6 +72,11 @@ bool rama_writer_budget_atomic_compare_exchange_seq_cst(
     uint64_t desired
 );
 bool rama_writer_budget_atomic_is_lock_free(const RamaWriterBudgetAtomic* atomic);
+/// Relaxed wrapping add for telemetry counters; returns the previous value.
+uint64_t rama_writer_budget_atomic_fetch_add_relaxed(
+    RamaWriterBudgetAtomic* atomic,
+    uint64_t value
+);
 
 /// Borrowed byte view.
 ///
@@ -784,6 +789,44 @@ uint64_t rama_transparent_proxy_engine_udp_idle_timeout_ms(
 size_t rama_transparent_proxy_engine_udp_channel_capacity(
     RamaTransparentProxyEngine* engine
 );
+/// Per-flow Swift UDP write-pump caps: datagrams and payload bytes queued or
+/// in flight to the app. A datagram beyond either cap is dropped and counted;
+/// the flow stays up. Both return zero for a NULL engine.
+size_t rama_transparent_proxy_engine_udp_write_pump_max_pending_items(
+    RamaTransparentProxyEngine* engine
+);
+size_t rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(
+    RamaTransparentProxyEngine* engine
+);
+
+/// UDP datagrams one engine dropped on the Rust side of the bridge, per
+/// cause, since the engine was built. Monotonic; all zero for a NULL engine.
+typedef struct {
+    /// Client datagrams dropped because the flow's UDP channel was full.
+    uint64_t ingress_channel_full;
+    /// Client datagrams dropped at the per-flow retained-byte cap.
+    uint64_t ingress_flow_bytes;
+    /// Client datagrams dropped at the engine-wide retained-byte cap.
+    uint64_t ingress_global_bytes;
+    /// Client datagrams dropped at the engine-wide queued-datagram ceiling.
+    uint64_t ingress_global_items;
+    /// Client datagrams delivered after their flow closed ingress.
+    uint64_t ingress_closed;
+    /// Service datagrams sent after their flow's callbacks were closed.
+    uint64_t egress_closed;
+} RamaTransparentProxyUdpDropCounts;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(RamaTransparentProxyUdpDropCounts) == 48, "RamaTransparentProxyUdpDropCounts ABI drift");
+_Static_assert(offsetof(RamaTransparentProxyUdpDropCounts, ingress_global_items) == 24, "RamaTransparentProxyUdpDropCounts.ingress_global_items offset drift");
+_Static_assert(offsetof(RamaTransparentProxyUdpDropCounts, ingress_closed) == 32, "RamaTransparentProxyUdpDropCounts.ingress_closed offset drift");
+_Static_assert(offsetof(RamaTransparentProxyUdpDropCounts, egress_closed) == 40, "RamaTransparentProxyUdpDropCounts.egress_closed offset drift");
+#endif
+
+RamaTransparentProxyUdpDropCounts rama_transparent_proxy_engine_udp_drop_counts(
+    RamaTransparentProxyEngine* engine
+);
+
 size_t rama_transparent_proxy_engine_udp_ingress_per_flow_max_bytes(
     RamaTransparentProxyEngine* engine
 );

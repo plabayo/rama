@@ -57,6 +57,9 @@ struct RamaTransparentProxyConfigBridge {
     /// Effective Rust UDP ingress limits. Swift mirrors these exactly for the
     /// pre-queue Apple callback staging bound of the same engine generation.
     var udpChannelCapacity: Int = 32
+    /// Effective per-flow Swift UDP write-pump caps from the engine builder.
+    var udpWritePumpMaxPendingItems: Int = udpWritePumpMaxPending
+    var udpWritePumpMaxPendingBytes: Int = udpWritePumpMaxRetainedBytes
     var udpIngressPerFlowMaxBytes: Int = 256 * 1024
     var udpIngressGlobalMaxBytes: Int = 16 * 1024 * 1024
     /// Exact process/core-lifetime payload and item envelope shared by every Swift
@@ -736,6 +739,10 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
                 udpIdleTimeoutMs: rama_transparent_proxy_engine_udp_idle_timeout_ms(p),
                 udpChannelCapacity: clampedFFISizeToInt(
                     rama_transparent_proxy_engine_udp_channel_capacity(p)),
+                udpWritePumpMaxPendingItems: clampedFFISizeToInt(
+                    rama_transparent_proxy_engine_udp_write_pump_max_pending_items(p)),
+                udpWritePumpMaxPendingBytes: clampedFFISizeToInt(
+                    rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(p)),
                 udpIngressPerFlowMaxBytes: clampedFFISizeToInt(
                     rama_transparent_proxy_engine_udp_ingress_per_flow_max_bytes(p)),
                 udpIngressGlobalMaxBytes: clampedFFISizeToInt(
@@ -756,6 +763,13 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
                 flowRefusalPassthrough: out.flow_refusal_action == 1,
                 udpFlowRefusalPassthrough: out.udp_flow_refusal_action == 1
             )
+        }
+    }
+
+    /// Rust-side UDP drops of this engine so far; zero once it stopped.
+    func udpDropCounts() -> RamaUdpDropCountsBridge {
+        lifetime.withEngine(default: RamaUdpDropCountsBridge()) { p in
+            RamaUdpDropCountsBridge(rama_transparent_proxy_engine_udp_drop_counts(p))
         }
     }
 

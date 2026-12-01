@@ -62,6 +62,13 @@ bool rama_writer_budget_atomic_is_lock_free(const RamaWriterBudgetAtomic* atomic
     return atomic_is_lock_free(&atomic->value);
 }
 
+uint64_t rama_writer_budget_atomic_fetch_add_relaxed(
+    RamaWriterBudgetAtomic* atomic,
+    uint64_t value
+) {
+    return atomic_fetch_add_explicit(&atomic->value, value, memory_order_relaxed);
+}
+
 int32_t rama_apple_audit_token_to_pid(const uint8_t* bytes, size_t len) {
     if (bytes == NULL || len != sizeof(audit_token_t)) {
         return -1;

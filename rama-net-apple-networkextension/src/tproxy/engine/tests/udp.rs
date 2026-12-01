@@ -1997,6 +1997,188 @@ fn udp_max_payload_charge_survives_bytes_clones_and_resumes_after_final_drop() {
 }
 
 #[test]
+fn udp_drop_counts_attribute_each_rejected_datagram_to_its_cause() {
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(recv_forever_handler()))
+        .with_runtime_factory(TestRuntimeFactory)
+        .with_udp_channel_capacity(2)
+        .build()
+        .expect("build engine");
+    let SessionFlowAction::Intercept(mut session) = engine.new_udp_session(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
+        |_| {},
+        |_| {},
+        || {},
+    ) else {
+        panic!("expected intercept session");
+    };
+
+    // Not activated: the service never drains the two-slot channel.
+    for _ in 0..5 {
+        session.on_client_datagram(b"burst", None);
+    }
+    let flow = session.ingress_control.drop_counts();
+    assert_eq!(flow.channel_full, 3);
+    assert_eq!(flow.flow_bytes + flow.global_bytes, 0);
+    let counts = engine.udp_drop_counts();
+    assert_eq!(counts.ingress_channel_full, 3);
+    assert_eq!(counts.ingress_flow_bytes, 0);
+    assert_eq!(counts.ingress_global_bytes, 0);
+    assert_eq!(counts.ingress_closed, 0);
+    assert_eq!(counts.egress_closed, 0);
+
+    session.on_client_close();
+    session.on_client_datagram(b"late", None);
+    session.on_client_datagram(b"later", None);
+    let counts = engine.udp_drop_counts();
+    assert_eq!(counts.ingress_channel_full, 3);
+    assert_eq!(counts.ingress_closed, 2);
+
+    let ffi = crate::ffi::tproxy::UdpDropCounts::from(counts);
+    assert_eq!(ffi.ingress_channel_full, 3);
+    assert_eq!(ffi.ingress_closed, 2);
+    drop(session);
+    engine.stop(0);
+}
+
+fn recv_forever_handler() -> TestHandler {
+    TestHandler {
+        app_message_handler: Arc::new(|_| None),
+        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|meta| FlowAction::Intercept {
+            meta,
+            service: service_fn(|mut flow: crate::UdpFlow| async move {
+                while flow.recv().await.is_some() {}
+                Ok::<_, Infallible>(())
+            })
+            .boxed(),
+        }),
+        tcp_egress_options: None,
+        on_sleep: None,
+        on_wake: None,
+    }
+}
+
+#[test]
+fn udp_zero_length_datagrams_stop_at_the_engine_item_ceiling() {
+    const PER_FLOW: usize = 8_192;
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(recv_forever_handler()))
+        .with_runtime_factory(TestRuntimeFactory)
+        .with_udp_channel_capacity(PER_FLOW)
+        .build()
+        .expect("build engine");
+    let budget = engine.udp_ingress_budget_for_test();
+    let flows = MAX_UDP_INGRESS_QUEUED_DATAGRAMS / PER_FLOW + 1;
+    let demands = Arc::new(AtomicUsize::new(0));
+    // Not activated: no service drains these channels.
+    let mut sessions = (0..flows)
+        .map(|_| {
+            let demands = demands.clone();
+            let SessionFlowAction::Intercept(session) = engine.new_udp_session(
+                TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
+                |_| {},
+                move |_| {
+                    demands.fetch_add(1, Ordering::Relaxed);
+                },
+                || {},
+            ) else {
+                panic!("expected intercept session");
+            };
+            session
+        })
+        .collect::<Vec<_>>();
+    for session in &mut sessions {
+        for _ in 0..PER_FLOW {
+            session.on_client_datagram(b"", None);
+        }
+    }
+
+    assert_eq!(budget.queued_datagrams(), MAX_UDP_INGRESS_QUEUED_DATAGRAMS);
+    let counts = engine.udp_drop_counts();
+    assert_eq!(
+        counts.ingress_global_items,
+        (flows * PER_FLOW - MAX_UDP_INGRESS_QUEUED_DATAGRAMS) as u64
+    );
+    assert_eq!(counts.ingress_channel_full, 0);
+    assert_eq!(counts.ingress_flow_bytes + counts.ingress_global_bytes, 0);
+    let last = sessions.last().expect("one session");
+    assert_eq!(
+        last.ingress_control.drop_counts().global_items,
+        counts.ingress_global_items
+    );
+    // Each rejection keeps a read outstanding instead of parking the flow.
+    assert!(demands.load(Ordering::Relaxed) > 0);
+
+    for session in &mut sessions {
+        session.on_client_close();
+    }
+    drop(sessions);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while budget.queued_datagrams() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "closed flows must release every queued datagram"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    engine.stop(0);
+}
+
+#[test]
+fn udp_default_non_empty_traffic_does_not_touch_the_item_ceiling() {
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(recv_forever_handler()))
+        .with_runtime_factory(TestRuntimeFactory)
+        .build()
+        .expect("build engine");
+    let budget = engine.udp_ingress_budget_for_test();
+    let SessionFlowAction::Intercept(mut session) = engine.new_udp_session(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
+        |_| {},
+        |_| {},
+        || {},
+    ) else {
+        panic!("expected intercept session");
+    };
+    let payload = [0xA5_u8; 1_252];
+    for _ in 0..DEFAULT_UDP_CHANNEL_CAPACITY {
+        session.on_client_datagram(&payload, None);
+    }
+    assert_eq!(budget.queued_datagrams(), DEFAULT_UDP_CHANNEL_CAPACITY);
+    let counts = engine.udp_drop_counts();
+    assert_eq!(counts.ingress_global_items, 0);
+    assert_eq!(counts.ingress_channel_full, 0);
+    session.on_client_close();
+    drop(session);
+    engine.stop(0);
+}
+
+#[test]
+fn udp_server_datagram_after_callback_close_is_dropped_and_counted() {
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_for_sink = delivered.clone();
+    let active = Arc::new(Mutex::new(true));
+    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sink = guarded_datagram_sink(
+        active.clone(),
+        Arc::new(move |_| {
+            delivered_for_sink.fetch_add(1, Ordering::Relaxed);
+        }),
+        dropped.clone(),
+    );
+
+    sink(crate::Datagram::without_peer(
+        rama_core::bytes::Bytes::from_static(b"open"),
+    ));
+    *active.lock() = false;
+    sink(crate::Datagram::without_peer(
+        rama_core::bytes::Bytes::from_static(b"closed"),
+    ));
+    sink(crate::Datagram::without_peer(rama_core::bytes::Bytes::new()));
+
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn udp_count_full_resumes_only_after_recv_releases_a_slot() {
     let (start_tx, start_rx) = tokio::sync::watch::channel(false);
     let (received_tx, received_rx) = std::sync::mpsc::sync_channel(1);

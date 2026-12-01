@@ -13,7 +13,7 @@ use crate::shared::{
     bindings,
     clients::{UdpFfiSession, udp_roundtrip},
     env::{AbortOnDrop, setup_env},
-    ffi::{EngineHandle, engine_with_udp_ingress_probe_lease_ms},
+    ffi::{EngineHandle, engine_with_settings, engine_with_udp_ingress_probe_lease_ms},
     servers::spawn_udp_echo,
     types::localhost,
 };
@@ -78,6 +78,55 @@ async fn probe_test_engine() -> Arc<EngineHandle> {
     })
     .await
     .expect("join probe test engine setup")
+}
+
+#[tokio::test]
+#[serial]
+async fn ffi_contract_udp_queue_caps_and_drop_counts_cross_the_abi() {
+    let env = setup_env().await;
+    let remote = localhost(env.ports.udp);
+    let engine = tokio::task::spawn_blocking(|| {
+        engine_with_settings(serde_json::json!({
+            "udp_channel_capacity": 4,
+            "udp_write_pump_max_pending_items": 9,
+            "udp_write_pump_max_pending_bytes": 70_000,
+        }))
+    })
+    .await
+    .expect("join engine setup");
+
+    // SAFETY: the getters only read a live engine, and `engine.raw()` is live
+    // while `engine` holds its `EngineHandle`.
+    let (channel, items, bytes, before) = unsafe {
+        (
+            bindings::rama_transparent_proxy_engine_udp_channel_capacity(engine.raw()),
+            bindings::rama_transparent_proxy_engine_udp_write_pump_max_pending_items(engine.raw()),
+            bindings::rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(engine.raw()),
+            bindings::rama_transparent_proxy_engine_udp_drop_counts(engine.raw()),
+        )
+    };
+    assert_eq!((channel, items, bytes), (4, 9, 70_000));
+    assert_eq!(before.ingress_channel_full, 0);
+
+    // Inactive: the four-slot channel is never drained, so six are dropped.
+    let session = UdpFfiSession::new(engine.clone(), remote);
+    for _ in 0..10 {
+        session.stage_client_datagram_before_activation(b"burst", Some(remote));
+    }
+    // SAFETY: see above.
+    let after = unsafe { bindings::rama_transparent_proxy_engine_udp_drop_counts(engine.raw()) };
+    assert_eq!(after.ingress_channel_full, 6);
+    assert_eq!(after.ingress_flow_bytes, 0);
+    assert_eq!(after.ingress_global_bytes, 0);
+    assert_eq!(after.ingress_global_items, 0);
+    assert_eq!(after.ingress_closed, 0);
+    assert_eq!(after.egress_closed, 0);
+    session.close_from_client_and_assert(1);
+
+    // SAFETY: a null engine is documented to read as all zero.
+    let null =
+        unsafe { bindings::rama_transparent_proxy_engine_udp_drop_counts(std::ptr::null_mut()) };
+    assert_eq!(null.ingress_channel_full, 0);
 }
 
 #[tokio::test]

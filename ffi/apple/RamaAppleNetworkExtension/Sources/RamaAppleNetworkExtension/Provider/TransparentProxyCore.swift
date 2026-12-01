@@ -350,6 +350,14 @@ final class TransparentProxyCore: @unchecked Sendable {
             retired.session.terminateForEngineDetach(
                 engineDetachedError(), onResourceReleased: retired.release)
         }
+        if let engine = detached.engine {
+            // Rust counters vanish with the engine: report what accrued since
+            // the last tick exactly once, before it stops.
+            let summary = stateQueue.sync {
+                udpDropSummaryLocked(engine: engine, retiring: true)
+            }
+            logLifecycle("tproxy udp drops at engine detach \(summary)")
+        }
         detached.engine?.stop(reason: reason)
     }
 
@@ -808,6 +816,14 @@ final class TransparentProxyCore: @unchecked Sendable {
     private var pressureUdpSelectionsTotal = 0
     private var pressureUdpEvictedTotal = 0
     private var pressureUdpStatsAtLastTick = (selections: 0, evicted: 0)
+    /// Swift and Rust UDP drop totals at the previous report; each report
+    /// carries deltas. Rust counters belong to one engine instance.
+    private var udpDropsAtLastTick = UdpDropCounts()
+    private var rustUdpDropsAtLastTick: (engine: ObjectIdentifier, counts: RamaUdpDropCountsBridge)?
+    /// Per-flow UDP drop lines persisted in the current tick window; the
+    /// `udpDrops` totals stay exact whatever this budget suppresses.
+    private let udpFlowDropLinesSinceTick = Locked(0)
+    static let persistedUdpFlowDropLinesPerTick = TcpOverloadState.persistedShedLinesPerTick
 
     enum PressureVictimPhase: Equatable {
         case selected
@@ -2560,6 +2576,32 @@ final class TransparentProxyCore: @unchecked Sendable {
             self.pressureUdpSelectionsTotal, self.pressureUdpEvictedTotal)
     }
 
+    /// `udpDrops[...]` field: UDP datagrams dropped since the previous report,
+    /// per cause, on both sides of the bridge. A detach passes its outgoing
+    /// engine so drops after the last tick are reported once before it stops.
+    /// MUST run on `stateQueue`.
+    private func udpDropSummaryLocked(
+        engine: RamaTransparentProxyEngineHandle?, retiring: Bool = false
+    ) -> String {
+        let swiftTotals = udpIngressStagingBudgetStorage.dropCounters.snapshot()
+        let swiftDelta = swiftTotals.since(udpDropsAtLastTick)
+        udpDropsAtLastTick = swiftTotals
+        var rustDelta = RamaUdpDropCountsBridge()
+        if let engine {
+            let identity = ObjectIdentifier(engine)
+            let rustTotals = engine.udpDropCounts()
+            if let last = rustUdpDropsAtLastTick, last.engine == identity {
+                rustDelta = rustTotals.since(last.counts)
+            } else {
+                rustDelta = rustTotals
+            }
+            rustUdpDropsAtLastTick = retiring ? nil : (identity, rustTotals)
+        } else {
+            rustUdpDropsAtLastTick = nil
+        }
+        return "udpDrops[\(swiftDelta.logFields()) \(rustDelta.logFields)]"
+    }
+
     /// One maintenance tick, on-`stateQueue` half: emit flow-count
     /// telemetry, run the stale-pre-ready bookkeeping, and return the
     /// list of contexts that crossed the "stuck for ≥ one tick"
@@ -2640,12 +2682,15 @@ final class TransparentProxyCore: @unchecked Sendable {
             pressureExpiredTotal
         )
         pressureUdpStatsAtLastTick = (pressureUdpSelectionsTotal, pressureUdpEvictedTotal)
+        let udpDropSummary = udpDropSummaryLocked(engine: engineStorage)
+        udpFlowDropLinesSinceTick.withLock { $0 = 0 }
         // Bundle ids are in the clear: Apple's own `com.apple.networkextension`
         // subsystem logs the source app of every flow publicly on the same
         // machine, so redacting them here only hides them from our own
         // post-incident reads.
         self.logLifecycle(
-            "\(countSummary) \(overloadSummary) \(pressureSummary) topApps=\(appSummary)")
+            "\(countSummary) \(overloadSummary) \(pressureSummary) \(udpDropSummary) "
+                + "topApps=\(appSummary)")
 
         // Track two cross-tick "stuck" sets. An ID present in both the
         // previous AND the current set has been stuck for ≥ one tick
@@ -4065,6 +4110,20 @@ final class TransparentProxyCore: @unchecked Sendable {
 
     func logError(_ message: String) {
         RamaLog.error(message)
+    }
+
+    /// One closed flow's drop line: persisted for the first lines of each
+    /// tick window, debug-level beyond, so flow churn cannot amplify logs.
+    func logUdpFlowDrops(_ message: String) {
+        let persist = udpFlowDropLinesSinceTick.withLock { count -> Bool in
+            count = count == Int.max ? count : count + 1
+            return count <= Self.persistedUdpFlowDropLinesPerTick
+        }
+        if persist {
+            logLifecycle(message)
+        } else {
+            logDebug(message)
+        }
     }
 
     /// Emit a lifecycle / critical event.

@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from pressure_log import (
+    UDP_DROP_KEYS,
     filter_provider_ndjson_records,
     flow_gauge,
     flow_gauge_issue,
@@ -459,6 +460,50 @@ class PressureLogTests(unittest.TestCase):
         orphan = "pressureUdp[selected=1 evicted=0]"
         self.assertIsNotNone(pressure_telemetry_issue(orphan))
 
+
+    def test_periodic_udp_drops_are_summed_per_cause(self):
+        drops = " ".join(
+            f"{key}={index}" for index, key in enumerate(UDP_DROP_KEYS, start=1))
+        tick = (
+            "tproxy live-flow counts tcp=1 udp=2 total=3 peak=3 "
+            "softCap=450 hardCap=500 retiring=0 retirementOverlap=0 "
+            "pressure[triggers=0 scans=0 skipped=0 selected=0 "
+            "evicted=0 spared=0 canceled=0 expired=0 pending=0] "
+            "pressureUdp[selected=0 evicted=0] "
+            f"udpDrops[{drops}] topApps=-"
+        )
+        self.assertIsNone(pressure_telemetry_issue(tick))
+        self.assertIsNone(lifecycle_category_issue(tick, "lifecycle"))
+        self.assertIsNotNone(lifecycle_category_issue(tick, "default"))
+        summary = summarize_pressure_rows([(101, tick), (161, tick)])
+        self.assertEqual(
+            summary["periodic_udp_drops"],
+            {key: 2 * index for index, key in enumerate(UDP_DROP_KEYS, start=1)})
+
+        baseline = summarize_pressure_rows([(101, tick)], baseline_end_epoch=100)
+        self.assertEqual(set(baseline["periodic_udp_drops"].values()), {0})
+
+        for malformed in (
+            tick.replace("writerItems=1", "writerItems=x"),
+            tick.replace("rustEgressClosed=19", "rustEgressClosed=-1"),
+            tick.replace("writerBytes=2 ", ""),
+            tick + f" udpDrops[{drops}]",
+        ):
+            with self.subTest(message=malformed):
+                self.assertIsNotNone(pressure_telemetry_issue(malformed))
+
+        detach = f"tproxy udp drops at engine detach udpDrops[{drops}]"
+        self.assertIsNone(pressure_telemetry_issue(detach))
+        with_detach = summarize_pressure_rows([(101, tick), (130, detach)])
+        self.assertEqual(
+            with_detach["periodic_udp_drops"],
+            {key: 2 * index for index, key in enumerate(UDP_DROP_KEYS, start=1)})
+
+        without_drops = tick.replace(f" udpDrops[{drops}]", "")
+        self.assertIsNone(pressure_telemetry_issue(without_drops))
+        self.assertEqual(
+            set(summarize_pressure_rows([(101, without_drops)])["periodic_udp_drops"].values()),
+            {0})
 
     def test_baseline_occupancy_is_not_run_peak_evidence(self):
         rows = [

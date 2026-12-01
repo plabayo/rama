@@ -21,6 +21,10 @@ pub const DEFAULT_UDP_INGRESS_PER_FLOW_MAX_BYTES: usize = kib(256);
 pub const DEFAULT_UDP_INGRESS_GLOBAL_MAX_BYTES: usize = mib(16);
 pub const DEFAULT_UDP_INGRESS_PROBE_LEASE: Duration = Duration::from_millis(10);
 pub const MAX_UDP_INGRESS_PROBE_LEASE: Duration = Duration::from_mins(1);
+/// Client datagrams one engine holds between Swift and its services, queued or
+/// retained. About 112 bytes of channel slot and payload owner each, so the
+/// ceiling bounds that metadata near 14 MiB even for zero-length datagrams.
+pub const MAX_UDP_INGRESS_QUEUED_DATAGRAMS: usize = 131_072;
 
 const INGRESS_OPEN: u8 = 0;
 const INGRESS_PAUSED_COUNT: u8 = 1;
@@ -331,12 +335,34 @@ enum UdpIngressDropReason {
     Count,
     FlowBytes,
     GlobalBytes,
+    GlobalItems,
+}
+
+const UDP_INGRESS_DROP_REASONS: usize = UdpIngressDropReason::GlobalItems as usize + 1;
+
+/// Client datagrams one UDP flow dropped under ingress pressure, per cause.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct UdpIngressDropCounts {
+    pub(super) channel_full: u64,
+    pub(super) flow_bytes: u64,
+    pub(super) global_bytes: u64,
+    pub(super) global_items: u64,
+}
+
+impl UdpIngressDropCounts {
+    pub(super) fn total(&self) -> u64 {
+        self.channel_full
+            .saturating_add(self.flow_bytes)
+            .saturating_add(self.global_bytes)
+            .saturating_add(self.global_items)
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum UdpIngressBytePressure {
     Flow,
     Global,
+    GlobalItems,
 }
 
 #[cfg(test)]
@@ -392,6 +418,11 @@ pub(super) struct UdpIngressBudget {
     dropped_count_full: AtomicU64,
     dropped_flow_bytes_full: AtomicU64,
     dropped_global_bytes_full: AtomicU64,
+    dropped_global_items_full: AtomicU64,
+    /// Admitted datagrams whose payload owner is still alive.
+    queued_datagrams: AtomicUsize,
+    /// Datagrams delivered after their flow closed ingress.
+    dropped_closed: AtomicU64,
     resumed_count_full: AtomicU64,
     resumed_flow_bytes_full: AtomicU64,
     resumed_global_bytes_full: AtomicU64,
@@ -440,6 +471,9 @@ impl UdpIngressBudget {
             dropped_count_full: AtomicU64::new(0),
             dropped_flow_bytes_full: AtomicU64::new(0),
             dropped_global_bytes_full: AtomicU64::new(0),
+            dropped_global_items_full: AtomicU64::new(0),
+            queued_datagrams: AtomicUsize::new(0),
+            dropped_closed: AtomicU64::new(0),
             resumed_count_full: AtomicU64::new(0),
             resumed_flow_bytes_full: AtomicU64::new(0),
             resumed_global_bytes_full: AtomicU64::new(0),
@@ -1359,6 +1393,7 @@ impl UdpIngressBudget {
             UdpIngressDropReason::Count => (&self.dropped_count_full, "channel_count"),
             UdpIngressDropReason::FlowBytes => (&self.dropped_flow_bytes_full, "flow_bytes"),
             UdpIngressDropReason::GlobalBytes => (&self.dropped_global_bytes_full, "global_bytes"),
+            UdpIngressDropReason::GlobalItems => (&self.dropped_global_items_full, "global_items"),
         };
         let total = saturating_increment(counter);
         if telemetry_sample(total) {
@@ -1377,6 +1412,42 @@ impl UdpIngressBudget {
                 self.max_retained_bytes,
             );
         }
+    }
+
+    fn record_closed_drop(&self) {
+        saturating_increment(&self.dropped_closed);
+    }
+
+    fn try_reserve_datagram(&self) -> bool {
+        self.queued_datagrams
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued < MAX_UDP_INGRESS_QUEUED_DATAGRAMS).then_some(queued + 1)
+            })
+            .is_ok()
+    }
+
+    fn release_datagram(&self) {
+        let previous = self.queued_datagrams.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous >= 1, "UDP queued datagram underflow");
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_datagrams(&self) -> usize {
+        self.queued_datagrams.load(Ordering::Acquire)
+    }
+
+    /// Engine-wide pressure drops, and the datagrams that arrived after
+    /// their flow closed ingress.
+    pub(super) fn drop_counts(&self) -> (UdpIngressDropCounts, u64) {
+        (
+            UdpIngressDropCounts {
+                channel_full: self.dropped_count_full.load(Ordering::Relaxed),
+                flow_bytes: self.dropped_flow_bytes_full.load(Ordering::Relaxed),
+                global_bytes: self.dropped_global_bytes_full.load(Ordering::Relaxed),
+                global_items: self.dropped_global_items_full.load(Ordering::Relaxed),
+            },
+            self.dropped_closed.load(Ordering::Relaxed),
+        )
     }
 
     fn record_recovery(&self, flow_id: u64, previous_state: u8) {
@@ -1515,6 +1586,8 @@ pub(super) struct UdpIngressFlowControl {
     demand_gate: parking_lot::Mutex<()>,
     demand: UdpDemandSink,
     global: Arc<UdpIngressBudget>,
+    /// Per-cause pressure drops of this flow, reported when it closes.
+    dropped: [AtomicU64; UDP_INGRESS_DROP_REASONS],
 }
 
 impl UdpIngressFlowControl {
@@ -1550,7 +1623,29 @@ impl UdpIngressFlowControl {
             demand_gate: parking_lot::Mutex::new(()),
             demand,
             global,
+            dropped: [const { AtomicU64::new(0) }; UDP_INGRESS_DROP_REASONS],
         })
+    }
+
+    fn record_drop(&self, reason: UdpIngressDropReason) {
+        self.dropped[reason as usize].fetch_add(1, Ordering::Relaxed);
+        self.global.record_drop(self.flow_id, reason);
+    }
+
+    /// Count a datagram that arrived after this flow closed ingress.
+    pub(super) fn record_closed_drop(&self) {
+        self.global.record_closed_drop();
+    }
+
+    pub(super) fn drop_counts(&self) -> UdpIngressDropCounts {
+        let count =
+            |reason: UdpIngressDropReason| self.dropped[reason as usize].load(Ordering::Relaxed);
+        UdpIngressDropCounts {
+            channel_full: count(UdpIngressDropReason::Count),
+            flow_bytes: count(UdpIngressDropReason::FlowBytes),
+            global_bytes: count(UdpIngressDropReason::GlobalBytes),
+            global_items: count(UdpIngressDropReason::GlobalItems),
+        }
     }
 
     pub(super) fn request_read(&self) {
@@ -1603,6 +1698,7 @@ impl UdpIngressFlowControl {
     pub(super) fn drop_while_paused(&self) -> bool {
         let state = self.state.load(Ordering::Acquire);
         if state == INGRESS_CLOSED {
+            self.record_closed_drop();
             return true;
         }
         if let Some(reason) = match state {
@@ -1611,7 +1707,7 @@ impl UdpIngressFlowControl {
             INGRESS_PAUSED_GLOBAL_BYTES => Some(UdpIngressDropReason::GlobalBytes),
             _ => None,
         } {
-            self.global.record_drop(self.flow_id, reason);
+            self.record_drop(reason);
         }
         matches!(
             state,
@@ -1623,8 +1719,7 @@ impl UdpIngressFlowControl {
         self: &Arc<Self>,
         channel_capacity_probe: impl FnOnce() -> bool,
     ) {
-        self.global
-            .record_drop(self.flow_id, UdpIngressDropReason::Count);
+        self.record_drop(UdpIngressDropReason::Count);
         if self.pause(INGRESS_PAUSED_COUNT, 0) && channel_capacity_probe() {
             // The receiver won the race between `try_reserve(Full)` and pause
             // publication. The production probe performs a real semaphore
@@ -1643,8 +1738,13 @@ impl UdpIngressFlowControl {
         bytes: &[u8],
     ) -> Result<Bytes, UdpIngressBytePressure> {
         let len = bytes.len();
+        // Every datagram, including zero-length ones, holds one engine-wide
+        // item until its payload owner drops.
+        if !self.global.try_reserve_datagram() {
+            return Err(UdpIngressBytePressure::GlobalItems);
+        }
         if len == 0 && self.global_probe_id.load(Ordering::Acquire) == 0 {
-            return Ok(Bytes::new());
+            return Ok(self.retained_payload(Box::default()));
         }
         let Ok(_) =
             self.retained_bytes
@@ -1654,6 +1754,7 @@ impl UdpIngressFlowControl {
                         .filter(|next| *next <= self.max_retained_bytes)
                 })
         else {
+            self.global.release_datagram();
             return Err(UdpIngressBytePressure::Flow);
         };
 
@@ -1670,17 +1771,18 @@ impl UdpIngressFlowControl {
         if !global_reserved {
             let flow_previous = self.retained_bytes.fetch_sub(len, Ordering::AcqRel);
             debug_assert!(flow_previous >= len, "UDP flow byte reservation underflow");
+            self.global.release_datagram();
             return Err(UdpIngressBytePressure::Global);
         }
 
-        if len == 0 {
-            return Ok(Bytes::new());
-        }
+        Ok(self.retained_payload(Box::<[u8]>::from(bytes)))
+    }
 
-        Ok(Bytes::from_owner(RetainedUdpPayload {
-            bytes: Box::<[u8]>::from(bytes),
+    fn retained_payload(self: &Arc<Self>, bytes: Box<[u8]>) -> Bytes {
+        Bytes::from_owner(RetainedUdpPayload {
+            bytes,
             flow: self.clone(),
-        }))
+        })
     }
 
     pub(super) fn reject_byte_pressure(
@@ -1690,18 +1792,22 @@ impl UdpIngressFlowControl {
     ) {
         match reason {
             UdpIngressBytePressure::Flow => {
-                self.global
-                    .record_drop(self.flow_id, UdpIngressDropReason::FlowBytes);
+                self.record_drop(UdpIngressDropReason::FlowBytes);
                 if self.pause(INGRESS_PAUSED_FLOW_BYTES, len) {
                     self.resume_flow_bytes_if_capacity();
                 }
             }
             UdpIngressBytePressure::Global => {
-                self.global
-                    .record_drop(self.flow_id, UdpIngressDropReason::GlobalBytes);
+                self.record_drop(UdpIngressDropReason::GlobalBytes);
                 if self.pause(INGRESS_PAUSED_GLOBAL_BYTES, len) {
                     self.global.register_waiter(self);
                 }
+            }
+            UdpIngressBytePressure::GlobalItems => {
+                // Not paused: keep one read outstanding so arrivals drop at
+                // their own rate until other flows release items.
+                self.record_drop(UdpIngressDropReason::GlobalItems);
+                self.request_read();
             }
         }
     }
@@ -1853,6 +1959,7 @@ impl Drop for RetainedUdpPayload {
         // Destroy the allocation before publishing either budget's refund.
         drop(bytes);
         self.flow.release_retained_bytes(len);
+        self.flow.global.release_datagram();
     }
 }
 

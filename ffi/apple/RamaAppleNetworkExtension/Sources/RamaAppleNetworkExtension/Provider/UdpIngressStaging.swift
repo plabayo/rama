@@ -386,8 +386,15 @@ final class UdpIngressGenerationStagingBudget: @unchecked Sendable {
         label: "rama.tproxy.udp.ingress-staging.coordinator", qos: .utility)
     private let leaseTimer: DispatchSourceTimer
     private let automaticScheduling: Bool
+    /// Datagrams each staging decision dropped, per cause.
+    let dropCounters: UdpDropCounters
 
-    init(policy: UdpIngressStagingPolicy, automaticScheduling: Bool = true) {
+    init(
+        policy: UdpIngressStagingPolicy,
+        automaticScheduling: Bool = true,
+        dropCounters: UdpDropCounters = UdpDropCounters()
+    ) {
+        self.dropCounters = dropCounters
         self.latestPolicy = Locked(policy)
         self.globalMaxItems = UdpIngressAtomicCounter(policy.maxItemsPerGeneration)
         self.globalMaxBytes = UdpIngressAtomicCounter(policy.maxBytesPerGeneration)
@@ -1492,6 +1499,44 @@ final class UdpIngressGenerationStagingBudget: @unchecked Sendable {
     #endif
 }
 
+/// Per-flow staging drops, by cause.
+struct UdpIngressStagingDropCounts: Sendable, Equatable {
+    var flowItems: UInt64 = 0
+    var flowBytes: UInt64 = 0
+    var generationItems: UInt64 = 0
+    var generationBytes: UInt64 = 0
+    var oversized: UInt64 = 0
+
+    var total: UInt64 {
+        [flowItems, flowBytes, generationItems, generationBytes, oversized].reduce(0) {
+            let (sum, overflow) = $0.addingReportingOverflow($1)
+            return overflow ? .max : sum
+        }
+    }
+
+    fileprivate mutating func record(_ reason: UdpIngressStagingDropReason, items: Int) {
+        let amount = UInt64(max(0, items))
+        func add(_ value: inout UInt64) {
+            let (sum, overflow) = value.addingReportingOverflow(amount)
+            value = overflow ? .max : sum
+        }
+        switch reason {
+        case .flowItems: add(&flowItems)
+        case .flowBytes: add(&flowBytes)
+        case .generationItems: add(&generationItems)
+        case .generationBytes: add(&generationBytes)
+        case .oversizedBytes: add(&oversized)
+        case .closed: break
+        }
+    }
+
+    var logFields: String {
+        "stagingFlowItems=\(flowItems) stagingFlowBytes=\(flowBytes) "
+            + "stagingGenerationItems=\(generationItems) "
+            + "stagingGenerationBytes=\(generationBytes) stagingOversized=\(oversized)"
+    }
+}
+
 final class UdpIngressFlowStaging: @unchecked Sendable {
     private struct State {
         var closed = false
@@ -1499,6 +1544,7 @@ final class UdpIngressFlowStaging: @unchecked Sendable {
         var retainedBytes = 0
         var waiter: UdpIngressStagingWaiter?
         var activeGrantTicket: UInt64 = 0
+        var drops = UdpIngressStagingDropCounts()
     }
 
     private let generation: UdpIngressGenerationStagingBudget
@@ -1586,6 +1632,7 @@ final class UdpIngressFlowStaging: @unchecked Sendable {
                     reason = byteHeadroom <= reserved.generationByteHeadroom
                         ? .flowBytes : .generationBytes
                 }
+                if let reason { state.drops.record(reason, items: datagrams.count) }
                 return nil
             }
             state.retainedItems += reserved.count
@@ -1601,6 +1648,9 @@ final class UdpIngressFlowStaging: @unchecked Sendable {
                     reason = byteHeadroom <= reserved.generationByteHeadroom
                         ? .flowBytes : .generationBytes
                 }
+                if let reason {
+                    state.drops.record(reason, items: datagrams.count - reserved.count)
+                }
             }
             return (reserved.count, reserved.bytes)
         }
@@ -1615,6 +1665,9 @@ final class UdpIngressFlowStaging: @unchecked Sendable {
         // turn an adversarial callback array into unbounded synchronous work;
         // the public field is deliberately named as a lower bound.
         let droppedBytesLowerBound = droppedItems > 0 ? datagrams[count].count : 0
+        if let reason, droppedItems > 0 {
+            generation.dropCounters.record(UdpDropCause(staging: reason), datagrams: droppedItems)
+        }
         // A late callback after normal teardown is not pressure and must not
         // poison the signed soak gate. Terminal reasons likewise have their
         // own lifecycle path and must not enter the four-reason pressure schema.
@@ -1743,6 +1796,11 @@ final class UdpIngressFlowStaging: @unchecked Sendable {
             generationDeliveries = generation.release(items: items, bytes: bytes)
         }
         generation.deliver(generationDeliveries)
+    }
+
+    /// Datagrams this flow's staging dropped so far, by cause.
+    var dropCounts: UdpIngressStagingDropCounts {
+        state.withLock { $0.drops }
     }
 
     #if DEBUG || RAMA_TESTING

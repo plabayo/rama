@@ -28,6 +28,52 @@ private struct UdpWriterDropSample {
     let aggregateDroppedItems: UInt64
 }
 
+/// Per-flow drops of one UDP client write pump, by cause.
+struct UdpWriterDropCounts: Sendable, Equatable {
+    var items: UInt64 = 0
+    var bytes: UInt64 = 0
+    var oversized: UInt64 = 0
+    var aggregate: UInt64 = 0
+    var empty: UInt64 = 0
+    var orphan: UInt64 = 0
+    var closed: UInt64 = 0
+
+    var total: UInt64 {
+        [items, bytes, oversized, aggregate, empty, orphan, closed].reduce(0) {
+            let (sum, overflow) = $0.addingReportingOverflow($1)
+            return overflow ? .max : sum
+        }
+    }
+
+    var logFields: String {
+        "writerItems=\(items) writerBytes=\(bytes) writerOversized=\(oversized) "
+            + "writerAggregate=\(aggregate) writerEmpty=\(empty) writerOrphan=\(orphan) "
+            + "writerClosed=\(closed)"
+    }
+}
+
+/// Which bound rejected a non-empty reply at admission.
+private enum UdpWriterFullCause {
+    case items
+    case bytes
+    case oversized
+    case aggregate
+
+    var dropCause: UdpDropCause {
+        switch self {
+        case .items: return .writerItems
+        case .bytes: return .writerBytes
+        case .oversized: return .writerOversized
+        case .aggregate: return .writerAggregate
+        }
+    }
+}
+
+private func saturatingIncrement(_ value: inout UInt64, by amount: UInt64 = 1) {
+    let (next, overflow) = value.addingReportingOverflow(amount)
+    value = overflow ? .max : next
+}
+
 private struct UdpWriterSharedState {
     var closed = false
     /// False once natural server completion has stopped admission. Existing
@@ -49,13 +95,21 @@ private struct UdpWriterSharedState {
     var droppedAggregate: UInt64 = 0
     var droppedBytes: UInt64 = 0
     var droppedEmpty: UInt64 = 0
+    var drops = UdpWriterDropCounts()
     #if DEBUG || RAMA_TESTING
         var acceptedDispatches: UInt64 = 0
         var fullLogCount: UInt64 = 0
         var borrowedMaterializations: UInt64 = 0
     #endif
 
-    mutating func recordDrop(bytes: Int, aggregate: Bool) -> UdpWriterDropSample? {
+    mutating func recordDrop(bytes: Int, cause: UdpWriterFullCause) -> UdpWriterDropSample? {
+        let aggregate = cause == .aggregate
+        switch cause {
+        case .items: saturatingIncrement(&drops.items)
+        case .bytes: saturatingIncrement(&drops.bytes)
+        case .oversized: saturatingIncrement(&drops.oversized)
+        case .aggregate: saturatingIncrement(&drops.aggregate)
+        }
         droppedFull = droppedFull == .max ? .max : droppedFull + 1
         if aggregate {
             droppedAggregate = droppedAggregate == .max ? .max : droppedAggregate + 1
@@ -74,6 +128,7 @@ private struct UdpWriterSharedState {
     /// Returns the new count when it is a power of two, so a
     /// keep-alive stream logs O(log n) lines.
     mutating func recordEmptyDrop() -> UInt64? {
+        saturatingIncrement(&drops.empty)
         droppedEmpty = droppedEmpty == .max ? .max : droppedEmpty + 1
         return droppedEmpty.nonzeroBitCount == 1 ? droppedEmpty : nil
     }
@@ -136,6 +191,9 @@ final class UdpClientWritePump: @unchecked Sendable {
     private let queue: DispatchQueue
     private let writerMemoryBudget: WriterMemoryBudget
     var aggregateBudget: WriterMemoryBudget { writerMemoryBudget }
+    /// Immutable per-flow caps captured from the flow's engine generation.
+    let policy: UdpWritePumpPolicy
+    private let dropCounters: UdpDropCounters
     private let queueKey = DispatchSpecificKey<UInt8>()
     /// Admission is synchronized before dispatch so the queue backlog itself
     /// cannot retain more datagrams than the documented lossy bound.
@@ -156,7 +214,7 @@ final class UdpClientWritePump: @unchecked Sendable {
     /// "current" peer.
     // `ChunkQueue` replaces `[(Data, NWEndpoint?)]` so dequeue is
     // amortised O(1) instead of O(n) on every drain step (UDP pumps
-    // can queue up to `udpWritePumpMaxPending` entries under burst).
+    // can queue up to `policy.maxPendingItems` entries under burst).
     private var pending: ChunkQueue<PendingDatagram> = ChunkQueue()
     /// Lifecycle phase — replaces the former `writing`, `closed`, and
     /// `opened` boolean triple.
@@ -210,7 +268,9 @@ final class UdpClientWritePump: @unchecked Sendable {
         logger: @escaping (FlowLogMessage) -> Void,
         onTerminalError: @escaping (Error) -> Void,
         onActivity: @escaping () -> Void = {},
-        writerMemoryBudget: WriterMemoryBudget = WriterMemoryBudget()
+        writerMemoryBudget: WriterMemoryBudget = WriterMemoryBudget(),
+        policy: UdpWritePumpPolicy = .default,
+        dropCounters: UdpDropCounters = UdpDropCounters()
     ) {
         self.flow = flow
         self.queue = queue
@@ -218,6 +278,8 @@ final class UdpClientWritePump: @unchecked Sendable {
         self.onTerminalError = onTerminalError
         self.onActivity = onActivity
         self.writerMemoryBudget = writerMemoryBudget
+        self.policy = policy
+        self.dropCounters = dropCounters
         queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -314,26 +376,37 @@ final class UdpClientWritePump: @unchecked Sendable {
     ) {
         enum Admission {
             case accepted
-            case full(UdpWriterDropSample?)
+            case full(UdpWriterFullCause, UdpWriterDropSample?)
             case empty(UInt64?)
             case closed
         }
+        let maxPendingItems = policy.maxPendingItems
+        let maxPendingBytes = policy.maxPendingBytes
+        // Each rejected reply is counted under the first bound it fails, in
+        // this order: closed, empty, oversized, items, bytes, aggregate.
         let admission = shared.withLock { state -> Admission in
-            guard !state.closed, state.accepting else { return .closed }
+            guard !state.closed, state.accepting else {
+                saturatingIncrement(&state.drops.closed)
+                return .closed
+            }
             // writeDatagrams rejects a zero-length datagram as an
             // invalid argument and fails the whole batch.
             guard byteCount != 0 else { return .empty(state.recordEmptyDrop()) }
-            guard state.waiting < udpWritePumpMaxPending,
-                byteCount >= 0,
-                byteCount <= udpWritePumpMaxDatagramBytes,
-                byteCount <= udpWritePumpMaxRetainedBytes,
-                state.retainedBytes <= udpWritePumpMaxRetainedBytes - byteCount
+            guard byteCount > 0, byteCount <= udpWritePumpMaxDatagramBytes else {
+                return .full(.oversized, state.recordDrop(bytes: byteCount, cause: .oversized))
+            }
+            guard state.waiting < maxPendingItems else {
+                return .full(.items, state.recordDrop(bytes: byteCount, cause: .items))
+            }
+            guard byteCount <= maxPendingBytes,
+                state.retainedBytes <= maxPendingBytes - byteCount
             else {
-                return .full(state.recordDrop(bytes: byteCount, aggregate: false))
+                return .full(.bytes, state.recordDrop(bytes: byteCount, cause: .bytes))
             }
 
             guard let budgetAdmission = writerMemoryBudget.tryReserveUdp(bytes: byteCount) else {
-                return .full(state.recordDrop(bytes: byteCount, aggregate: true))
+                return .full(
+                    .aggregate, state.recordDrop(bytes: byteCount, cause: .aggregate))
             }
 
             let (data, explicitEndpoint) = materialize()
@@ -391,7 +464,8 @@ final class UdpClientWritePump: @unchecked Sendable {
         switch admission {
         case .accepted:
             if !activityRecordedAtEntry { onActivity() }
-        case .full(let sample):
+        case .full(let cause, let sample):
+            dropCounters.record(cause.dropCause)
             // Receiving a datagram remains activity even when the bounded,
             // lossy writer must drop it. The activity clock is thread-safe.
             if !activityRecordedAtEntry { onActivity() }
@@ -404,6 +478,7 @@ final class UdpClientWritePump: @unchecked Sendable {
                 logger(FlowLogMessage(level: .info, text: text, publicText: text))
             }
         case .empty(let sample):
+            dropCounters.record(.writerEmpty)
             if !activityRecordedAtEntry { onActivity() }
             if let sample {
                 let text = "UDP client writer dropped datagrams "
@@ -411,7 +486,7 @@ final class UdpClientWritePump: @unchecked Sendable {
                 logger(FlowLogMessage(level: .info, text: text, publicText: text))
             }
         case .closed:
-            break
+            dropCounters.record(.writerClosed)
         }
     }
 
@@ -419,7 +494,7 @@ final class UdpClientWritePump: @unchecked Sendable {
         guard phase != .closed,
             !shared.withLock({ $0.closed })
         else {
-            releaseWaiting(1)
+            releaseWaiting(1, discarded: true)
             return
         }
         pending.pushBack(datagram)
@@ -427,11 +502,11 @@ final class UdpClientWritePump: @unchecked Sendable {
         if depth > pendingCountHwm {
             pendingCountHwm = depth
             let bucket: Int
-            if depth >= udpWritePumpMaxPending {
+            if depth >= policy.maxPendingItems {
                 bucket = 3
-            } else if depth >= (udpWritePumpMaxPending * 3) / 4 {
+            } else if depth >= (policy.maxPendingItems * 3) / 4 {
                 bucket = 2
-            } else if depth > udpWritePumpHwmLogThreshold {
+            } else if depth > policy.hwmLogThreshold {
                 bucket = 1
             } else {
                 bucket = 0
@@ -442,7 +517,7 @@ final class UdpClientWritePump: @unchecked Sendable {
                     testPendingHwmLogCount += 1
                 #endif
                 RamaLog.trace(
-                    "udp client write pump queue depth hwm=\(depth) cap=\(udpWritePumpMaxPending) bucket=\(bucket)/3"
+                    "udp client write pump queue depth hwm=\(depth) cap=\(policy.maxPendingItems) bucket=\(bucket)/3"
                 )
             }
         }
@@ -554,15 +629,18 @@ final class UdpClientWritePump: @unchecked Sendable {
             state.accepting = false
             state.fallbackEndpoint = nil
         }
-        releaseWaiting(queuedItems)
+        releaseWaiting(queuedItems, discarded: true)
     }
 
-    private func releaseWaiting(_ count: Int) {
+    /// `discarded` counts accepted replies a closing pump never wrote.
+    private func releaseWaiting(_ count: Int, discarded: Bool = false) {
         guard count > 0 else { return }
         shared.withLock { state in
             precondition(state.waiting >= count)
             state.waiting -= count
+            if discarded { saturatingIncrement(&state.drops.closed, by: UInt64(count)) }
         }
+        if discarded { dropCounters.record(.writerClosed, datagrams: count) }
     }
 
     private func flushLocked() {
@@ -587,6 +665,12 @@ final class UdpClientWritePump: @unchecked Sendable {
             droppedOrphans += 1
         }
         releaseWaiting(droppedOrphans)
+        if droppedOrphans > 0 {
+            shared.withLock { state in
+                saturatingIncrement(&state.drops.orphan, by: UInt64(droppedOrphans))
+            }
+            dropCounters.record(.writerOrphan, datagrams: droppedOrphans)
+        }
         if droppedOrphans > 0 && !orphanDropLogged {
             orphanDropLogged = true
             logger(
@@ -677,6 +761,11 @@ final class UdpClientWritePump: @unchecked Sendable {
             return true
         }
         if !started { closeLocked() }
+    }
+
+    /// Replies this pump dropped so far, by cause.
+    var dropCounts: UdpWriterDropCounts {
+        shared.withLock { $0.drops }
     }
 
     #if DEBUG || RAMA_TESTING

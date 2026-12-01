@@ -111,6 +111,8 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
     /// Production installs the generation budget before first access. The lazy
     /// fallback exists only for phase-level tests constructed without a lease.
     private lazy var writerMemoryBudget = WriterMemoryBudget()
+    /// Production installs the core's counters from the lease.
+    private lazy var udpDropCounters = UdpDropCounters()
     private var effectiveRuntimePolicy: TransparentProxyRuntimePolicy {
         runtimePolicy ?? .testDefaultsSnapshot
     }
@@ -378,6 +380,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
         ctx.readState = .closed
         closeActivityGates()
         ctx.writer?.close()
+        logFlowDrops()
         if readWasOpen { flow.closeReadWithError(error) }
         flow.closeWriteWithError(error)
         ctx.session?.onClientClose()
@@ -436,6 +439,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 "udp graceful server-close drain exceeded \(gracefulDrainTimeoutMs) ms; forcing write-side close"
             )
         }
+        logFlowDrops()
         flow.closeWriteWithError(nil)
         core?.removeUdpFlow(flowId, context: ctx, engineGeneration: ctx.engineGeneration)
     }
@@ -574,8 +578,19 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
             onActivity: { [weak self] in
                 self?.recordIdleActivity()
             },
-            writerMemoryBudget: writerMemoryBudget
+            writerMemoryBudget: writerMemoryBudget,
+            policy: effectiveRuntimePolicy.udpWritePump,
+            dropCounters: udpDropCounters
         )
+    }
+
+    /// One line per closed flow that dropped datagrams on the Swift side.
+    private func logFlowDrops() {
+        let writer = ctx.writer?.dropCounts ?? UdpWriterDropCounts()
+        let staging = ingressStaging.dropCounts
+        guard writer.total > 0 || staging.total > 0 else { return }
+        core?.logUdpFlowDrops(
+            "udp flow closed with drops \(writer.logFields) \(staging.logFields)")
     }
 
     func installRequestRead() {
@@ -872,6 +887,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
     private func installEngineLease(_ lease: TransparentProxyCore.EngineFlowLease) {
         runtimePolicy = lease.runtimePolicy
         writerMemoryBudget = lease.writerMemoryBudget
+        udpDropCounters = lease.udpIngressStagingBudget.dropCounters
         ingressStaging = UdpIngressFlowStaging(
             generation: lease.udpIngressStagingBudget,
             policy: lease.runtimePolicy.udpIngressStaging)

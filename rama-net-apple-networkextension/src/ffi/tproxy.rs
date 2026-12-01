@@ -15,6 +15,31 @@ use crate::tproxy::{
     TransparentProxyFlowAction as RustTransparentProxyFlowAction, TransparentProxyFlowProtocol,
 };
 
+/// UDP datagrams one engine dropped, per cause; see [`tproxy::UdpDropCounts`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UdpDropCounts {
+    pub ingress_channel_full: u64,
+    pub ingress_flow_bytes: u64,
+    pub ingress_global_bytes: u64,
+    pub ingress_global_items: u64,
+    pub ingress_closed: u64,
+    pub egress_closed: u64,
+}
+
+impl From<tproxy::UdpDropCounts> for UdpDropCounts {
+    fn from(counts: tproxy::UdpDropCounts) -> Self {
+        Self {
+            ingress_channel_full: counts.ingress_channel_full,
+            ingress_flow_bytes: counts.ingress_flow_bytes,
+            ingress_global_bytes: counts.ingress_global_bytes,
+            ingress_global_items: counts.ingress_global_items,
+            ingress_closed: counts.ingress_closed,
+            egress_closed: counts.egress_closed,
+        }
+    }
+}
+
 /// Borrowed Swift establishment diagnostics; see the C header for ownership.
 ///
 /// Every `*_utf8` pointer + length pair follows the
@@ -1135,6 +1160,13 @@ const _: () = {
         proxy_endpoint_utf8_len = 32,
         error_utf8 = 40,
         error_utf8_len = 48);
+    pin!(UdpDropCounts, 48, 8;
+        ingress_channel_full = 0,
+        ingress_flow_bytes = 8,
+        ingress_global_bytes = 16,
+        ingress_global_items = 24,
+        ingress_closed = 32,
+        egress_closed = 40);
     assert!(size_of::<TransparentProxyFlowAction>() == 4);
     assert!(size_of::<PromoteConfirmStatus>() == 1);
 };
