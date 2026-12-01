@@ -206,9 +206,8 @@ where
         /// creation and never reset by traffic, so it also ends active flows.
         /// Off by default.
         ///
-        /// Expiry closes the app's UDP socket for good: a connected socket gets
-        /// `EPIPE`, an unconnected one `EINVAL` for every destination, and the
-        /// system opens no new flow for it.
+        /// Expiry closes the app's UDP socket for good; see
+        /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
         pub fn udp_max_flow_lifetime(mut self, lifetime: Option<Duration>) -> Self
         {
             self.udp_max_flow_lifetime = lifetime;
@@ -223,11 +222,10 @@ where
         /// (the `on_server_datagram` sink). Off by default; the Swift side
         /// mirrors a configured value with its own watchdog.
         ///
-        /// Expiry closes the app's UDP socket for good: a connected socket gets
-        /// `EPIPE`, an unconnected one `EINVAL` for every destination, and the
-        /// system opens no new flow for it. Without a timer, idle UDP flows are
-        /// reaped only under flow pressure, longest idle first and after idle
-        /// TCP flows.
+        /// Expiry closes the app's UDP socket for good; see
+        /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
+        /// Without a timer, idle UDP flows are reaped only under flow pressure,
+        /// longest idle first and after idle TCP flows.
         pub fn udp_idle_timeout(mut self, timeout: Option<Duration>) -> Self
         {
             self.udp_idle_timeout = timeout;
@@ -264,8 +262,9 @@ where
         /// Maximum number of TCP and UDP flow-policy decisions polled
         /// concurrently by one engine generation. Saturated flows use the
         /// handler's configured
-        /// [`crate::tproxy::TransparentProxyConfig::flow_refusal_action`]
-        /// without invoking policy. `None` uses
+        /// [`crate::tproxy::TransparentProxyConfig::flow_refusal_action`] (TCP)
+        /// or [`crate::tproxy::TransparentProxyConfig::udp_flow_refusal_action`]
+        /// (UDP) without invoking policy. `None` uses
         /// [`DEFAULT_DECISION_CONCURRENCY_LIMIT`] (64).
         ///
         /// This is independent of admitted-flow limits and exists to bound

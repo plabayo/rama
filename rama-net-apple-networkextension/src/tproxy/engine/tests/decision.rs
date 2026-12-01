@@ -25,6 +25,7 @@ use parking_lot::{Condvar, Mutex};
 enum DecisionProbeHold {
     Delay(Duration),
     Latch(DecisionLatch),
+    Panic,
 }
 
 #[derive(Clone)]
@@ -66,6 +67,7 @@ impl DecisionProbe {
                 latch.arrive();
                 latch.wait_for_release().await;
             }
+            DecisionProbeHold::Panic => panic!("synthetic decision panic"),
         }
     }
 
@@ -198,6 +200,13 @@ fn decision_probe(delay: Duration) -> DecisionProbe {
         udp_calls: Arc::new(AtomicUsize::new(0)),
         active: Arc::new(AtomicUsize::new(0)),
         peak: Arc::new(AtomicUsize::new(0)),
+    }
+}
+
+fn panicking_decision_probe() -> DecisionProbe {
+    DecisionProbe {
+        hold: DecisionProbeHold::Panic,
+        ..decision_probe(Duration::ZERO)
     }
 }
 
@@ -609,7 +618,7 @@ fn assert_shared_tcp_udp_decision_gate(configured_limit: Option<usize>) {
         || {},
     );
     assert!(matches!(tcp_overload, SessionFlowAction::Passthrough));
-    assert!(matches!(udp_overload, SessionFlowAction::Passthrough));
+    assert!(matches!(udp_overload, SessionFlowAction::Blocked));
     assert_eq!(
         probe.calls(),
         expected_limit,
@@ -688,10 +697,12 @@ fn saturated_decision_gate_honors_block_refusal_independently_of_deadline() {
     }
 }
 
-#[test]
-fn saturated_decision_gate_blocks_udp_only_with_udp_override() {
-    let (probe, latch) = latched_decision_probe();
-    let probe = probe.with_udp_flow_refusal_action(FlowRefusalAction::Block);
+fn assert_saturated_gate_refusals(probe: DecisionProbe, tcp_blocked: bool, udp_blocked: bool) {
+    let latch = DecisionLatch::new();
+    let probe = DecisionProbe {
+        hold: DecisionProbeHold::Latch(latch.clone()),
+        ..probe
+    };
     let _release_on_drop = ReleaseDecisionLatchOnDrop(latch.clone());
     let engine = Arc::new(
         TransparentProxyEngineBuilder::new(DecisionProbeFactory(probe))
@@ -724,8 +735,16 @@ fn saturated_decision_gate_blocks_udp_only_with_udp_override() {
         |_| {},
         || {},
     );
-    assert!(matches!(tcp_overload, SessionFlowAction::Passthrough));
-    assert!(matches!(udp_overload, SessionFlowAction::Blocked));
+    assert_eq!(
+        matches!(tcp_overload, SessionFlowAction::Blocked),
+        tcp_blocked
+    );
+    assert_eq!(
+        matches!(udp_overload, SessionFlowAction::Blocked),
+        udp_blocked
+    );
+    assert!(!matches!(tcp_overload, SessionFlowAction::Intercept(_)));
+    assert!(!matches!(udp_overload, SessionFlowAction::Intercept(_)));
     latch.release();
     assert!(matches!(
         worker.join().expect("decision worker panicked"),
@@ -737,7 +756,86 @@ fn saturated_decision_gate_blocks_udp_only_with_udp_override() {
 }
 
 #[test]
-fn udp_override_blocks_deadline_passthrough_but_not_handler_passthrough() {
+fn saturated_decision_gate_blocks_udp_by_default() {
+    assert_saturated_gate_refusals(decision_probe(Duration::ZERO), false, true);
+}
+
+#[test]
+fn saturated_decision_gate_honours_explicit_udp_refusal_action() {
+    assert_saturated_gate_refusals(
+        decision_probe(Duration::ZERO).with_udp_flow_refusal_action(FlowRefusalAction::Passthrough),
+        false,
+        false,
+    );
+    assert_saturated_gate_refusals(
+        decision_probe(Duration::ZERO)
+            .with_flow_refusal_action(FlowRefusalAction::Block)
+            .with_udp_flow_refusal_action(FlowRefusalAction::Passthrough),
+        true,
+        false,
+    );
+}
+
+#[test]
+fn saturated_decision_gate_tcp_refusal_action_does_not_change_udp() {
+    assert_saturated_gate_refusals(
+        decision_probe(Duration::ZERO).with_flow_refusal_action(FlowRefusalAction::Passthrough),
+        false,
+        true,
+    );
+    assert_saturated_gate_refusals(
+        decision_probe(Duration::ZERO).with_flow_refusal_action(FlowRefusalAction::Block),
+        true,
+        true,
+    );
+}
+
+#[test]
+fn stopped_engine_blocks_udp_by_default_and_passes_tcp_through() {
+    let stopped = |probe: DecisionProbe| {
+        let mut engine = TransparentProxyEngineBuilder::new(DecisionProbeFactory(probe))
+            .with_runtime_factory(TestRuntimeFactory)
+            .build()
+            .expect("build engine");
+        engine.shutdown_blocking(0);
+        engine
+    };
+    let udp = |engine: &TransparentProxyEngine<DecisionProbe>| {
+        engine.new_udp_session(
+            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
+            |_| {},
+            |_| {},
+            || {},
+        )
+    };
+    let tcp = |engine: &TransparentProxyEngine<DecisionProbe>| {
+        engine.new_tcp_session(
+            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp),
+            |_| TcpDeliverStatus::Accepted,
+            || {},
+            || {},
+        )
+    };
+
+    let probe = decision_probe(Duration::ZERO);
+    let engine = stopped(probe.clone());
+    assert!(matches!(udp(&engine), SessionFlowAction::Blocked));
+    assert!(matches!(tcp(&engine), SessionFlowAction::Passthrough));
+    assert_eq!(probe.calls(), 0, "a stopped engine must not invoke policy");
+
+    let engine = stopped(
+        decision_probe(Duration::ZERO).with_flow_refusal_action(FlowRefusalAction::Passthrough),
+    );
+    assert!(matches!(udp(&engine), SessionFlowAction::Blocked));
+
+    let engine = stopped(
+        decision_probe(Duration::ZERO).with_udp_flow_refusal_action(FlowRefusalAction::Passthrough),
+    );
+    assert!(matches!(udp(&engine), SessionFlowAction::Passthrough));
+}
+
+#[test]
+fn udp_deadline_and_panic_passthrough_block_udp_by_default() {
     let build = |probe: DecisionProbe| {
         TransparentProxyEngineBuilder::new(DecisionProbeFactory(probe))
             .with_runtime_factory(TestRuntimeFactory)
@@ -763,23 +861,34 @@ fn udp_override_blocks_deadline_passthrough_but_not_handler_passthrough() {
         )
     };
 
-    let slow = build(
-        decision_probe(Duration::from_secs(5))
-            .with_udp_flow_refusal_action(FlowRefusalAction::Block),
-    );
-    assert!(matches!(udp(&slow), SessionFlowAction::Blocked));
-    assert!(matches!(tcp(&slow), SessionFlowAction::Passthrough));
-    slow.stop(0);
+    for slow_or_panicking in [
+        decision_probe(Duration::from_secs(5)),
+        panicking_decision_probe(),
+    ] {
+        let engine = build(slow_or_panicking.clone());
+        assert!(matches!(udp(&engine), SessionFlowAction::Blocked));
+        assert!(matches!(tcp(&engine), SessionFlowAction::Passthrough));
+        engine.stop(0);
 
-    // Unset: the deadline passthrough is unchanged for UDP.
-    let slow = build(decision_probe(Duration::from_secs(5)));
-    assert!(matches!(udp(&slow), SessionFlowAction::Passthrough));
-    slow.stop(0);
+        // The TCP refusal action does not reach UDP.
+        let engine = build(
+            slow_or_panicking
+                .clone()
+                .with_flow_refusal_action(FlowRefusalAction::Passthrough),
+        );
+        assert!(matches!(udp(&engine), SessionFlowAction::Blocked));
+        engine.stop(0);
+
+        // An explicit UDP passthrough lets the deadline action through.
+        let engine =
+            build(slow_or_panicking.with_udp_flow_refusal_action(FlowRefusalAction::Passthrough));
+        assert!(matches!(udp(&engine), SessionFlowAction::Passthrough));
+        assert!(matches!(tcp(&engine), SessionFlowAction::Passthrough));
+        engine.stop(0);
+    }
 
     // The handler's own passthrough verdict is left alone.
-    let fast = build(
-        decision_probe(Duration::ZERO).with_udp_flow_refusal_action(FlowRefusalAction::Block),
-    );
+    let fast = build(decision_probe(Duration::ZERO));
     assert!(matches!(udp(&fast), SessionFlowAction::Passthrough));
     fast.stop(0);
 }

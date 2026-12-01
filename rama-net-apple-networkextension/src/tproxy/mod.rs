@@ -104,6 +104,10 @@
 //! flow should be closed" text belongs to `NEAppProxyProvider`, the base
 //! class, whose semantics the transparent subclass overrides.
 //!
+//! This holds for TCP. Declining a UDP flow can panic the kernel, so pass UDP
+//! through by intercepting it and relaying the datagrams untouched; see
+//! [UDP flows: what refusing or closing does to the app](#udp-flows-what-refusing-or-closing-does-to-the-app).
+//!
 //! Do not claim-and-splice passthrough flows instead: every claimed flow
 //! costs an in-provider egress `NWConnection`, and NECP makes each
 //! connection start pay a path-update walk over all registered handlers in
@@ -119,7 +123,35 @@
 //! - **decline in the handler (`return false`)** — per-flow / per-app
 //!   decisions that can't be expressed as a static rule. The flow proceeds
 //!   directly per the transparent-provider contract above, at zero further
-//!   cost to the provider.
+//!   cost to the provider. TCP only; UDP has the hazard described below.
+//!
+//! ## UDP flows: what refusing or closing does to the app
+//!
+//! A diverted UDP flow is the app's socket. Its remote endpoint is the first
+//! `sendto` (or the `connect`), and the socket's later datagrams, to any
+//! destination, travel on the same flow. `NEAppProxyUDPFlow` has no
+//! per-datagram error, so the only signal the provider can give the app is
+//! closing the whole flow. Any provider-side close is terminal: the system
+//! opens no new flow for later sends on that socket.
+//!
+//! The error codes below were observed on macOS 26; the terminal effect on
+//! the socket is the contract, the exact codes may differ per version.
+//!
+//! | provider action | connected socket | unconnected socket |
+//! |---|---|---|
+//! | close with an error: [`FlowAction::Blocked`], [`FlowRefusalAction::Block`], eviction under flow pressure | `recv` fails with `ENETDOWN`, then `send` with `EPIPE` | `ENETDOWN`, then `EINVAL` for every destination |
+//! | clean close: the service ends the flow, [idle timeout](TransparentProxyEngineBuilder::with_udp_idle_timeout), [max lifetime](TransparentProxyEngineBuilder::with_udp_max_flow_lifetime) | `EPIPE` at once | `EINVAL` at once |
+//! | decline: [`FlowAction::Passthrough`], [`FlowRefusalAction::Passthrough`] | the kernel takes the flow back and replays its buffered datagrams | same |
+//!
+//! - An unconnected socket is lost for all destinations, not only the blocked
+//!   one. To drop traffic to one destination while the others keep working,
+//!   intercept the flow and drop those datagrams in the service.
+//! - Declining a UDP flow can panic the kernel on some hardware and macOS
+//!   versions, in the kernel's replay of the flow's buffered datagrams.
+//!   [`TransparentProxyConfig::udp_flow_refusal_action`] therefore defaults to
+//!   [`FlowRefusalAction::Block`], independent of the TCP setting. To pass UDP
+//!   through, intercept it and relay the datagrams untouched instead of
+//!   returning [`FlowAction::Passthrough`].
 //!
 //! [`HostWithPort`]: rama_net::address::HostWithPort
 //! [`NwEgressParameters::preserve_original_meta_data`]: types::NwEgressParameters::preserve_original_meta_data

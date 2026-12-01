@@ -948,9 +948,10 @@ macro_rules! __transparent_proxy_ffi_emit {
             meta: *const RamaTransparentProxyFlowMeta,
             callbacks: RamaTransparentProxyUdpSessionCallbacks,
         ) -> RamaTransparentProxyUdpSessionResult {
+            // No config to consult: block, as declining a UDP flow can panic the kernel.
             if engine.is_null() {
                 return RamaTransparentProxyUdpSessionResult {
-                    action: RamaTransparentProxyFlowAction::Passthrough,
+                    action: RamaTransparentProxyFlowAction::Blocked,
                     session: ::std::ptr::null_mut(),
                 };
             }

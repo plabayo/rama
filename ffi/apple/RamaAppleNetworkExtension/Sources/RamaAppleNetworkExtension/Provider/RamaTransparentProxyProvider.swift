@@ -502,7 +502,7 @@ func normalizedFlowPressureLowWater(softCap: UInt32, lowWater: UInt32) -> UInt32
 /// stalled start. `0` disables hard admission refusal.
 nonisolated(unsafe) var defaultTcpStartInFlightHardCap: UInt32 = 128
 
-/// When the provider declines a flow for its OWN reasons — the start hard cap /
+/// When the provider declines a TCP flow for its OWN reasons — the start hard cap /
 /// latency breaker tripping, or the engine handing back an intercept decision
 /// without a session — hand the flow to the kernel untouched (fail open) instead
 /// of blocking it (fail closed). `true` (Passthrough) is the default, mirroring
@@ -515,9 +515,11 @@ nonisolated(unsafe) var defaultTcpStartInFlightHardCap: UInt32 = 128
 /// is logged at each decision site regardless.
 nonisolated(unsafe) var defaultFlowRefusalPassthrough: Bool = true
 
-/// UDP override of `defaultFlowRefusalPassthrough` for engine-less
-/// tests; `nil` inherits it. Production reads the Rust config.
-nonisolated(unsafe) var defaultUdpFlowRefusalPassthrough: Bool? = nil
+/// UDP refusal action for engine-less paths and tests, independent of
+/// `defaultFlowRefusalPassthrough`. `false` (Block) is the default, mirroring
+/// Rust's `TransparentProxyConfig::udp_flow_refusal_action`: declining a UDP
+/// flow can panic the kernel. Production reads the Rust config.
+nonisolated(unsafe) var defaultUdpFlowRefusalPassthrough: Bool = false
 
 /// Softer pre-ready pressure level used by the latency breaker. A slow
 /// start-to-ready window opens the breaker, but admission refusal only begins
@@ -581,6 +583,9 @@ enum WritePumpLifecycle {
     case draining
 }
 
+/// Error a blocked or refused flow is closed with. For UDP this ends the app's
+/// socket; see "UDP flows: what refusing or closing does to the app" in the
+/// Rust `tproxy` module docs.
 func blockedFlowError() -> NSError {
     NSError(
         domain: "NEAppProxyFlowErrorDomain",
@@ -1239,6 +1244,7 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
         defaultTcpBreakerConnectTimeoutMs =
             policy.tcpStartAdmission.breakerConnectTimeoutMs
         defaultFlowRefusalPassthrough = policy.flowRefusal.isPassthrough
+        defaultUdpFlowRefusalPassthrough = policy.udpFlowRefusal.isPassthrough
         return policy
     }
     #endif

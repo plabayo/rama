@@ -302,10 +302,11 @@ final class UdpFlowSessionIdleWatchdogTests: XCTestCase {
         autoreleasepool {
             let session = UdpFlowSession(core: core, flow: flow, meta: meta)
             weakSession = session
-            // No engine attached → `requestEngineSession()` returns
-            // nil → `start()` falls through the bypass branch.
-            XCTAssertFalse(session.start())
+            // No engine attached → `start()` applies the UDP refusal
+            // action, which blocks by default.
+            XCTAssertTrue(session.start())
         }
+        XCTAssertEqual(flow.closeReadCallCount, 1)
         XCTAssertNil(weakSession,
                      "engine-unavailable path must not retain the session")
         XCTAssertEqual(core.udpFlowCount, 0)

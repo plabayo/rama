@@ -287,8 +287,10 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
         }
     }
 
-    /// A provider-originated decline. UDP has its own action:
-    /// declining makes the kernel replay buffered datagrams.
+    /// A provider-originated refusal, using the UDP refusal action (default
+    /// block). Declining makes the kernel replay buffered datagrams, which can
+    /// panic the kernel; blocking ends the app's socket. See "UDP flows: what
+    /// refusing or closing does to the app" in the Rust `tproxy` module docs.
     private func refuse(
         _ reason: String, policy: FlowRefusalPolicy? = nil
     ) -> UdpFlowHandlingDecision {

@@ -315,14 +315,14 @@ pub struct TransparentProxyConfig {
     pub tcp_pressure_connect_timeout_ms: u32,
     /// See [`tproxy::TransparentProxyConfig::tcp_breaker_connect_timeout_ms`].
     pub tcp_breaker_connect_timeout_ms: u32,
-    /// Action when the provider declines a flow for its own reasons (start cap /
-    /// breaker, or missing session): `0` = Block, `1` = Passthrough (default).
-    /// See [`tproxy::FlowRefusalAction`].
+    /// Action when the provider declines a TCP flow for its own reasons (start
+    /// cap / breaker, or missing session): `0` = Block, `1` = Passthrough
+    /// (default). See [`tproxy::FlowRefusalAction`].
     pub flow_refusal_action: u32,
     /// See [`tproxy::TransparentProxyConfig::live_flow_hard_cap`].
     pub live_flow_hard_cap: u32,
-    /// UDP refusal action, inheritance already resolved; same
-    /// encoding as `flow_refusal_action`. See
+    /// UDP refusal action, independent of `flow_refusal_action`; same
+    /// encoding, default `0` = Block. See
     /// [`tproxy::TransparentProxyConfig::udp_flow_refusal_action`].
     pub udp_flow_refusal_action: u32,
 }
@@ -1250,7 +1250,6 @@ mod tests {
             tproxy::TransparentProxyConfig::new().flow_refusal_action(),
             FlowRefusalAction::Passthrough
         );
-        assert_eq!(FlowRefusalAction::default(), FlowRefusalAction::Passthrough);
         let pass = TransparentProxyConfig::from_rust_type(&tproxy::TransparentProxyConfig::new());
         assert_eq!(pass.flow_refusal_action, 1);
         // SAFETY: freshly built, not yet freed.
@@ -1268,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn udp_flow_refusal_action_inherits_unless_overridden() {
+    fn udp_flow_refusal_action_defaults_block_independently_of_tcp() {
         use crate::tproxy::FlowRefusalAction::{Block, Passthrough};
         let encode = |cfg: &tproxy::TransparentProxyConfig| {
             let ffi = TransparentProxyConfig::from_rust_type(cfg);
@@ -1278,27 +1277,27 @@ mod tests {
             pair
         };
 
+        // Nothing set: TCP fails open, UDP is never declined.
         let cfg = tproxy::TransparentProxyConfig::new();
-        assert_eq!(cfg.udp_flow_refusal_action(), Passthrough);
-        assert_eq!(encode(&cfg), (1, 1));
-
-        let cfg = cfg.with_flow_refusal_action(Block);
-        assert_eq!(cfg.udp_flow_refusal_action(), Block);
-        assert_eq!(encode(&cfg), (0, 0));
-
-        // TCP fails open while UDP is never declined.
-        let cfg = tproxy::TransparentProxyConfig::new().with_udp_flow_refusal_action(Block);
         assert_eq!(cfg.flow_refusal_action(), Passthrough);
         assert_eq!(cfg.udp_flow_refusal_action(), Block);
         assert_eq!(encode(&cfg), (1, 0));
 
+        // The TCP setting does not carry over to UDP, in either direction.
+        let cfg = cfg.with_flow_refusal_action(Block);
+        assert_eq!(cfg.udp_flow_refusal_action(), Block);
+        assert_eq!(encode(&cfg), (0, 0));
+        let cfg = cfg.with_flow_refusal_action(Passthrough);
+        assert_eq!(cfg.udp_flow_refusal_action(), Block);
+        assert_eq!(encode(&cfg), (1, 0));
+
+        // An explicit UDP choice is honoured and leaves TCP alone.
         let cfg = tproxy::TransparentProxyConfig::new()
             .with_flow_refusal_action(Block)
             .with_udp_flow_refusal_action(Passthrough);
+        assert_eq!(cfg.flow_refusal_action(), Block);
+        assert_eq!(cfg.udp_flow_refusal_action(), Passthrough);
         assert_eq!(encode(&cfg), (0, 1));
-
-        let cfg = cfg.without_udp_flow_refusal_action();
-        assert_eq!(encode(&cfg), (0, 0));
     }
 
     #[test]

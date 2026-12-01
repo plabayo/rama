@@ -178,10 +178,13 @@ final class UdpFlowSessionTests: XCTestCase {
         XCTAssertNil(fx.session.requestEngineSession())
     }
 
-    /// `start()` without an engine returns false (= flow not claimed).
-    func testStartWithoutEngineReturnsFalse() {
+    /// Without an engine the UDP refusal action applies: blocked by default,
+    /// so the flow is claimed and closed with an error.
+    func testStartWithoutEngineBlocksFlowByDefault() {
         let fx = Fixture()
-        XCTAssertFalse(fx.session.start())
+        XCTAssertEqual(fx.session.startWithDecision(), .blocked)
+        XCTAssertEqual(fx.flow.closeReadCallCount, 1)
+        XCTAssertEqual(fx.flow.closeWriteCallCount, 1)
     }
 
     /// `installRequestRead()` wires the request-read closure; firing

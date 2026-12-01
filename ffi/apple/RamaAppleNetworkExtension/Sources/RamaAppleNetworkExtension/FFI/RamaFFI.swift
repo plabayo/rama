@@ -70,14 +70,14 @@ struct RamaTransparentProxyConfigBridge {
     var tcpStartLatencyBreakerCloseP95Ms: UInt32
     var tcpPressureConnectTimeoutMs: UInt32
     var tcpBreakerConnectTimeoutMs: UInt32
-    /// When the provider declines a flow for its own reasons (start cap /
+    /// When the provider declines a TCP flow for its own reasons (start cap /
     /// breaker, or a missing session), hand it to the kernel untouched instead
     /// of blocking it. `true` (Passthrough, fail open) is the default; see
     /// `FlowRefusalAction` on the Rust side.
     var flowRefusalPassthrough: Bool
-    /// Same for UDP flows; `nil` inherits `flowRefusalPassthrough`.
-    /// Rust always sends a resolved value.
-    var udpFlowRefusalPassthrough: Bool? = nil
+    /// Same for UDP flows, independent of `flowRefusalPassthrough`. `false`
+    /// (Block) is the default: declining a UDP flow can panic the kernel.
+    var udpFlowRefusalPassthrough: Bool = false
 }
 
 /// Log and decide fail-open (passthrough) vs fail-closed (blocked) for a flow the
@@ -869,7 +869,7 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
         onClientReadDemand: @escaping (UInt64) -> Void,
         onServerClosed: @escaping () -> Void,
         flowRefusalPolicy: FlowRefusalPolicy = FlowRefusalPolicy(
-            passthrough: defaultUdpFlowRefusalPassthrough ?? defaultFlowRefusalPassthrough)
+            passthrough: defaultUdpFlowRefusalPassthrough)
     ) -> RamaTransparentProxyUdpSessionDecision {
         let decision: RamaTransparentProxyUdpSessionDecision? = lifetime.withEngine(
             default: nil

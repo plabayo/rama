@@ -38,6 +38,10 @@ where
     }
 }
 
+/// A flow handler's verdict for one TCP or UDP flow.
+///
+/// What each verdict does to an app's UDP socket is described in
+/// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
 // `Intercept` is much larger than the unit variants (it carries the full
 // `TransparentProxyFlowMeta`), but this value is short-lived: it is produced per
 // flow by the matcher and consumed immediately. Boxing it would add a per-flow
@@ -47,10 +51,29 @@ where
     reason = "short-lived per-flow value; boxing would add a hot-path allocation"
 )]
 pub enum FlowAction<S> {
+    /// Decline the flow so the system sends it directly to its destination.
+    ///
+    /// For a UDP flow this declines the flow to the kernel, which replays its
+    /// buffered datagrams and can panic the kernel on some hardware and macOS
+    /// versions. To pass UDP through safely, return [`Self::Intercept`] with a
+    /// service that relays the datagrams untouched. See
+    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
     Passthrough,
+    /// Claim the flow and close it with an error.
+    ///
+    /// For a UDP flow this ends the app's socket for every destination, not
+    /// only this one; see
+    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
     Blocked,
+    /// Claim the flow and serve it with `service`.
+    ///
+    /// For a UDP flow the app's socket lives as long as the flow stays open,
+    /// and how the flow ends decides what the app sees; see
+    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
     Intercept {
+        /// Service that serves the claimed flow.
         service: S,
+        /// Metadata carried by the flow handed to `service`.
         meta: TransparentProxyFlowMeta,
     },
 }
@@ -153,6 +176,13 @@ pub trait TransparentProxyHandler: Clone + Send + Sync + 'static {
     ///
     /// The same async-correctness contract as
     /// [`Self::match_tcp_flow`] applies — see that method for details.
+    ///
+    /// [`FlowAction::Passthrough`] (the default) declines the UDP flow to the
+    /// kernel, which replays its buffered datagrams and can panic the kernel on
+    /// some hardware and macOS versions. To pass UDP through safely, intercept it with a
+    /// service that relays the datagrams untouched. Blocking or closing a UDP
+    /// flow ends the app's socket; see
+    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
     fn match_udp_flow(
         &self,
         _scope: WeakScope,

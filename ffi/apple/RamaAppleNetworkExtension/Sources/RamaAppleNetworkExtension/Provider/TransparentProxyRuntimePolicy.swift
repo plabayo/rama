@@ -106,7 +106,7 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
         tcpPressureConnectTimeoutMs: UInt32,
         tcpBreakerConnectTimeoutMs: UInt32,
         flowRefusalPassthrough: Bool,
-        udpFlowRefusalPassthrough: Bool? = nil,
+        udpFlowRefusalPassthrough: Bool = false,
         udpChannelCapacity: Int = 32,
         udpIngressPerFlowMaxBytes: Int = 256 * 1024,
         udpIngressGlobalMaxBytes: Int = 16 * 1024 * 1024,
@@ -167,8 +167,7 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             pressureConnectTimeoutMs: tcpPressureConnectTimeoutMs,
             breakerConnectTimeoutMs: tcpBreakerConnectTimeoutMs)
         self.flowRefusal = FlowRefusalPolicy(passthrough: flowRefusalPassthrough)
-        self.udpFlowRefusal = FlowRefusalPolicy(
-            passthrough: udpFlowRefusalPassthrough ?? flowRefusalPassthrough)
+        self.udpFlowRefusal = FlowRefusalPolicy(passthrough: udpFlowRefusalPassthrough)
     }
 
     init(startup: RamaTransparentProxyConfigBridge) {

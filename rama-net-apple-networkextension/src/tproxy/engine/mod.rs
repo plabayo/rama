@@ -129,14 +129,16 @@ pub const DEFAULT_STOP_DRAIN_MAX_WAIT: Duration = Duration::from_secs(5);
 /// instead of waiting for the handler to return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionDeadlineAction {
-    /// Reject the flow back to the kernel (treats it like
+    /// Close the flow with an error (treats it like
     /// [`FlowAction::Blocked`]). This is the default — a handler that cannot
     /// produce a decision in time is treated as untrusted rather than letting
     /// the flow through.
     Block,
     /// Let the flow pass through unintercepted (treats it like
     /// [`FlowAction::Passthrough`]). Use when failing-open is preferable to
-    /// failing-closed for your deployment.
+    /// failing-closed for your deployment. A UDP flow is declined only when
+    /// [`crate::tproxy::TransparentProxyConfig::udp_flow_refusal_action`] is also
+    /// passthrough, and is blocked otherwise.
     Passthrough,
 }
 
@@ -585,7 +587,8 @@ where
         let udp_max_flow_lifetime = self.udp_max_flow_lifetime;
         let udp_idle_timeout = self.udp_idle_timeout;
         let decision_deadline = self.decision_deadline;
-        // A deadline/panic passthrough is a provider decline too.
+        // A deadline/panic passthrough is a provider decline too, so it
+        // follows the UDP refusal action.
         let decision_deadline_action = match self.decision_deadline_action {
             DecisionDeadlineAction::Passthrough if refusal_action == FlowRefusalAction::Block => {
                 DecisionDeadlineAction::Block

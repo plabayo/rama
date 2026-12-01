@@ -6,7 +6,7 @@ import XCTest
 final class LiveFlowHardCapTests: XCTestCase {
     private var savedHardCap: UInt32 = 0
     private var savedRefusalPassthrough = true
-    private var savedUdpRefusalPassthrough: Bool?
+    private var savedUdpRefusalPassthrough = false
     private var savedTcpStartHardCap: UInt32 = 0
 
     override class func setUp() {
@@ -188,7 +188,7 @@ final class LiveFlowHardCapTests: XCTestCase {
         XCTAssertEqual(core.udpFlowCount, 4)
     }
 
-    func testTcpAndUdpCapacityRefusalHonorConfiguredAction() {
+    func testCapacityRefusalBlocksUdpByDefaultWhileTcpFollowsItsAction() {
         defaultLiveFlowHardCap = 1
         let core = TransparentProxyCore()
         let generation = core.attachEngine(makeEngine())
@@ -204,11 +204,14 @@ final class LiveFlowHardCapTests: XCTestCase {
         let passTcp = MockTcpFlow()
         XCTAssertFalse(core.handleTcpFlow(passTcp, meta: meta(protocolRaw: 1, port: 443)))
         XCTAssertFalse(passTcp.openWasInvoked)
-        let passUdp = MockUdpFlow()
+        XCTAssertEqual(passTcp.closeReadCallCount, 0)
+        let blockedUdp = MockUdpFlow()
         XCTAssertEqual(
-            core.handleUdpFlowDecision(passUdp, meta: meta(protocolRaw: 2, port: 5000)),
-            .passthrough)
-        XCTAssertFalse(passUdp.openWasInvoked)
+            core.handleUdpFlowDecision(blockedUdp, meta: meta(protocolRaw: 2, port: 5000)),
+            .blocked)
+        XCTAssertFalse(blockedUdp.openWasInvoked)
+        XCTAssertEqual(blockedUdp.closeReadCallCount, 1)
+        XCTAssertEqual(blockedUdp.closeWriteCallCount, 1)
 
         defaultFlowRefusalPassthrough = false
         let blockTcp = MockTcpFlow()
@@ -225,7 +228,7 @@ final class LiveFlowHardCapTests: XCTestCase {
         XCTAssertEqual(blockUdp.closeWriteCallCount, 1)
     }
 
-    func testUdpRefusalOverrideBlocksUdpWhileTcpStillPassesThrough() {
+    func testExplicitUdpRefusalPassthroughIsHonouredIndependentlyOfTcp() {
         defaultLiveFlowHardCap = 1
         let core = TransparentProxyCore()
         let generation = core.attachEngine(makeEngine())
@@ -237,39 +240,24 @@ final class LiveFlowHardCapTests: XCTestCase {
                 anchor: _TestUdpFlowSessionAnchor(ctx: UdpFlowContext()),
                 engineGeneration: generation))
 
-        defaultFlowRefusalPassthrough = true
-        defaultUdpFlowRefusalPassthrough = false
+        defaultFlowRefusalPassthrough = false
+        defaultUdpFlowRefusalPassthrough = true
         let tcp = MockTcpFlow()
-        XCTAssertFalse(core.handleTcpFlow(tcp, meta: meta(protocolRaw: 1, port: 443)))
-        XCTAssertEqual(tcp.closeReadCallCount, 0)
+        XCTAssertTrue(core.handleTcpFlow(tcp, meta: meta(protocolRaw: 1, port: 443)))
+        XCTAssertEqual(tcp.closeReadCallCount, 1)
         let udp = MockUdpFlow()
         XCTAssertEqual(
             core.handleUdpFlowDecision(udp, meta: meta(protocolRaw: 2, port: 5000)),
-            .blocked)
-        XCTAssertFalse(udp.openWasInvoked)
-        XCTAssertEqual(udp.closeReadCallCount, 1)
-        XCTAssertEqual(udp.closeWriteCallCount, 1)
-
-        // Unset: UDP follows the shared action as before.
-        defaultUdpFlowRefusalPassthrough = nil
-        let inherited = MockUdpFlow()
-        XCTAssertEqual(
-            core.handleUdpFlowDecision(inherited, meta: meta(protocolRaw: 2, port: 5000)),
             .passthrough)
-        XCTAssertEqual(inherited.closeReadCallCount, 0)
+        XCTAssertFalse(udp.openWasInvoked)
+        XCTAssertEqual(udp.closeReadCallCount, 0)
+        XCTAssertEqual(udp.closeWriteCallCount, 0)
     }
 
-    func testUdpFlowWithoutEngineAppliesUdpRefusalAction() {
+    func testUdpFlowWithoutEngineBlocksByDefault() {
         defaultFlowRefusalPassthrough = true
         let core = TransparentProxyCore()
 
-        let declined = MockUdpFlow()
-        XCTAssertEqual(
-            core.handleUdpFlowDecision(declined, meta: meta(protocolRaw: 2, port: 5000)),
-            .passthrough)
-        XCTAssertEqual(declined.closeReadCallCount, 0)
-
-        defaultUdpFlowRefusalPassthrough = false
         let blocked = MockUdpFlow()
         XCTAssertEqual(
             core.handleUdpFlowDecision(blocked, meta: meta(protocolRaw: 2, port: 5000)),
@@ -278,10 +266,18 @@ final class LiveFlowHardCapTests: XCTestCase {
         XCTAssertEqual(blocked.closeWriteCallCount, 1)
         XCTAssertFalse(core.handleTcpFlow(MockTcpFlow(), meta: meta(protocolRaw: 1, port: 443)))
 
+        defaultUdpFlowRefusalPassthrough = true
+        let declined = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(declined, meta: meta(protocolRaw: 2, port: 5000)),
+            .passthrough)
+        XCTAssertEqual(declined.closeReadCallCount, 0)
+
         // The attached policy outlives its engine: a flow that
         // races provider stop still gets the configured action.
+        defaultUdpFlowRefusalPassthrough = false
         let policy = TransparentProxyRuntimePolicy.testDefaultsSnapshot
-        defaultUdpFlowRefusalPassthrough = nil
+        defaultUdpFlowRefusalPassthrough = true
         _ = core.attachEngine(makeEngine(), runtimePolicy: policy)
         core.testDetachAndDrainFlowQueues()
         let afterStop = MockUdpFlow()
@@ -313,12 +309,12 @@ final class LiveFlowHardCapTests: XCTestCase {
             let udp = MockUdpFlow()
             XCTAssertEqual(
                 core.handleUdpFlowDecision(udp, meta: meta(protocolRaw: 2, port: 443)),
-                passthrough ? .passthrough : .blocked)
+                .blocked)
             let tcp = MockTcpFlow()
             XCTAssertEqual(
                 core.handleTcpFlow(tcp, meta: meta(protocolRaw: 1, port: 443)),
                 !passthrough)
-            XCTAssertEqual(udp.closeReadCallCount, passthrough ? 0 : 1)
+            XCTAssertEqual(udp.closeReadCallCount, 1)
             XCTAssertEqual(tcp.closeReadCallCount, passthrough ? 0 : 1)
         }
         XCTAssertEqual(core.testLiveResourceOccupancy, 500)

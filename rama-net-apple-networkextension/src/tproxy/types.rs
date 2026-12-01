@@ -680,25 +680,37 @@ impl TransparentProxyNetworkRule {
 /// a [`crate::tproxy::FlowAction::Blocked`] your handler returns. The chosen
 /// action is always logged at the decision site.
 ///
-/// Default [`Passthrough`](Self::Passthrough) (fail open). These refusals are
-/// capacity decisions, not policy: at decision-concurrency saturation the
-/// handler verdict is not yet known; at later admission sites the handler has
-/// already chosen interception. In both cases the direct route still exists.
-/// Declining hands the flow to that route per the transparent-provider
-/// contract (see the crate-level `tproxy` docs) — the same path every
-/// policy-passthrough flow already takes. Blocking instead turns a transient
-/// overload into hard connect errors for every app on the machine, and a
-/// client retry storm (the usual reaction to those errors) then feeds the very
-/// overload that caused them.
+/// TCP and UDP each have their own setting with an opposite default, because
+/// the two protocols carry opposite hazards:
 ///
-/// Set [`Block`](Self::Block) only where an uninspected flow is worse than no
-/// flow AND you accept a machine-wide outage under load as the cost.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// - TCP ([`TransparentProxyConfig::flow_refusal_action`]) defaults to
+///   [`Passthrough`](Self::Passthrough) (fail open).
+/// - UDP ([`TransparentProxyConfig::udp_flow_refusal_action`]) defaults to
+///   [`Block`](Self::Block), because declining a UDP flow can panic the kernel.
+///
+/// For TCP these refusals are capacity decisions, not policy: at
+/// decision-concurrency saturation the handler verdict is not yet known; at
+/// later admission sites the handler has already chosen interception. In both
+/// cases the direct route still exists. Declining hands the flow to that route
+/// per the transparent-provider contract (see the crate-level `tproxy` docs) —
+/// the same path every policy-passthrough flow already takes. Blocking instead
+/// turns a transient overload into hard connect errors for every app on the
+/// machine, and a client retry storm (the usual reaction to those errors) then
+/// feeds the very overload that caused them. Set TCP to [`Block`](Self::Block)
+/// only where an uninspected flow is worse than no flow AND you accept a
+/// machine-wide outage under load as the cost.
+///
+/// What either action does to the app's UDP socket is described in
+/// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowRefusalAction {
-    /// Refuse the flow (fail closed).
+    /// Refuse the flow (fail closed): the provider claims the flow and closes
+    /// it with an error. For UDP see
+    /// [what refusing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
     Block,
-    /// Hand the flow to the kernel untouched (fail open).
-    #[default]
+    /// Hand the flow to the kernel untouched (fail open). For UDP this declines
+    /// the flow, which can panic the kernel; see
+    /// [what refusing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
     Passthrough,
 }
 
@@ -770,14 +782,14 @@ pub struct TransparentProxyConfig {
     tcp_pressure_connect_timeout_ms: u32,
     /// Connect-timeout clamp while the start-latency breaker is open.
     tcp_breaker_connect_timeout_ms: u32,
-    /// How to treat a flow the provider declines to intercept for its own
+    /// How to treat a TCP flow the provider declines to intercept for its own
     /// reasons (decision-concurrency saturation, start hard cap / latency
     /// breaker, or a missing session).
     /// Default [`FlowRefusalAction::Passthrough`].
     flow_refusal_action: FlowRefusalAction,
-    /// UDP-only override of [`Self::flow_refusal_action`]; `None`
-    /// inherits it.
-    udp_flow_refusal_action: Option<FlowRefusalAction>,
+    /// How to treat a UDP flow the provider declines for its own reasons.
+    /// Default [`FlowRefusalAction::Block`].
+    udp_flow_refusal_action: FlowRefusalAction,
 }
 
 impl TransparentProxyConfig {
@@ -806,7 +818,7 @@ impl TransparentProxyConfig {
             tcp_pressure_connect_timeout_ms: DEFAULT_TCP_PRESSURE_CONNECT_TIMEOUT_MS,
             tcp_breaker_connect_timeout_ms: DEFAULT_TCP_BREAKER_CONNECT_TIMEOUT_MS,
             flow_refusal_action: FlowRefusalAction::Passthrough,
-            udp_flow_refusal_action: None,
+            udp_flow_refusal_action: FlowRefusalAction::Block,
         }
     }
 
@@ -938,7 +950,7 @@ impl TransparentProxyConfig {
         self.tcp_breaker_connect_timeout_ms
     }
 
-    /// How the provider treats a flow it declines for its own reasons; see
+    /// How the provider treats a TCP flow it declines for its own reasons; see
     /// [`FlowRefusalAction`].
     #[must_use]
     pub fn flow_refusal_action(&self) -> FlowRefusalAction {
@@ -946,11 +958,12 @@ impl TransparentProxyConfig {
     }
 
     generate_set_and_with! {
-        /// Set how the provider treats a flow it declines to intercept for its
-        /// own reasons — decision-concurrency saturation, start hard cap /
+        /// Set how the provider treats a TCP flow it declines to intercept for
+        /// its own reasons — decision-concurrency saturation, start hard cap /
         /// latency breaker, or a missing session. Default
         /// [`FlowRefusalAction::Passthrough`] (fail open); see the type docs
-        /// before choosing [`FlowRefusalAction::Block`].
+        /// before choosing [`FlowRefusalAction::Block`]. UDP flows use
+        /// [`Self::udp_flow_refusal_action`] instead.
         pub fn flow_refusal_action(mut self, action: FlowRefusalAction) -> Self {
             self.flow_refusal_action = action;
             self
@@ -958,30 +971,30 @@ impl TransparentProxyConfig {
     }
 
     /// How the provider treats a UDP flow it declines for its own reasons.
-    /// Falls back to [`Self::flow_refusal_action`] unless overridden.
+    /// Default [`FlowRefusalAction::Block`], independent of
+    /// [`Self::flow_refusal_action`].
     #[must_use]
     pub fn udp_flow_refusal_action(&self) -> FlowRefusalAction {
         self.udp_flow_refusal_action
-            .unwrap_or(self.flow_refusal_action)
     }
 
     generate_set_and_with! {
-        /// Override [`Self::flow_refusal_action`] for UDP flows only.
-        /// `None` (the default) inherits it.
+        /// Set how the provider treats a UDP flow it declines for its own
+        /// reasons. Default [`FlowRefusalAction::Block`], independent of
+        /// [`Self::flow_refusal_action`].
         ///
         /// Besides the refusals listed on [`FlowRefusalAction`], this
-        /// also decides the UDP declines that otherwise always pass
-        /// through: the engine being stopped or unavailable, a
-        /// decision deadline or handler panic resolved to passthrough,
-        /// and an unreadable flow description. A passthrough returned
-        /// by your handler is left alone.
+        /// also decides the engine being stopped, a decision deadline or
+        /// handler panic resolved to passthrough, and an unreadable flow
+        /// description. A passthrough returned by your handler is left
+        /// alone.
         ///
-        /// Set [`FlowRefusalAction::Block`] here to never decline a
-        /// UDP flow while TCP keeps failing open: declining a diverted
-        /// UDP flow makes the kernel replay its buffered datagrams,
-        /// which can panic the kernel on some macOS versions. Blocking
-        /// claims the flow and closes it with an error instead.
-        pub fn udp_flow_refusal_action(mut self, action: Option<FlowRefusalAction>) -> Self {
+        /// [`FlowRefusalAction::Passthrough`] declines the flow: the kernel
+        /// replays its buffered datagrams, which can panic the kernel on some
+        /// hardware and macOS versions. [`FlowRefusalAction::Block`] claims the flow and
+        /// closes it with an error, which ends the app's socket; see
+        /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
+        pub fn udp_flow_refusal_action(mut self, action: FlowRefusalAction) -> Self {
             self.udp_flow_refusal_action = action;
             self
         }

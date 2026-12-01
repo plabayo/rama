@@ -130,8 +130,13 @@ typedef enum {
     /// Intercept the flow and route it through the Rust engine.
     RAMA_FLOW_ACTION_INTERCEPT = 1,
     /// Leave the flow untouched and let the system handle it normally.
+    /// For UDP this declines the flow, which can panic the kernel; see
+    /// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+    /// module docs.
     RAMA_FLOW_ACTION_PASSTHROUGH = 2,
-    /// Explicitly reject the flow.
+    /// Explicitly reject the flow. For UDP this ends the app's socket; see
+    /// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+    /// module docs.
     RAMA_FLOW_ACTION_BLOCKED = 3,
 } RamaTransparentProxyFlowAction;
 
@@ -310,15 +315,18 @@ typedef struct {
     uint32_t tcp_pressure_connect_timeout_ms;
     /// Connect-timeout clamp while the start-latency breaker is open.
     uint32_t tcp_breaker_connect_timeout_ms;
-    /// How the provider treats a flow it declines for its own reasons (start
-    /// hard cap / latency breaker, or a missing session): `0` = Block (fail
-    /// closed), `1` = Passthrough (default, fail open). Always logged either way.
+    /// How the provider treats a TCP flow it declines for its own reasons
+    /// (start hard cap / latency breaker, or a missing session): `0` = Block
+    /// (fail closed), `1` = Passthrough (default, fail open). Always logged
+    /// either way.
     uint32_t flow_refusal_action;
     /// Combined TCP+UDP live-flow admission ceiling. 0 disables the ceiling.
     uint32_t live_flow_hard_cap;
-    /// `flow_refusal_action` for UDP flows, inheritance already resolved
-    /// (same encoding). Also covers UDP declines that otherwise always
-    /// pass through. Always logged either way.
+    /// How the provider treats a UDP flow it declines for its own reasons,
+    /// independent of `flow_refusal_action` (same encoding, default `0` =
+    /// Block). Always logged either way. See
+    /// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+    /// module docs.
     uint32_t udp_flow_refusal_action;
 } RamaTransparentProxyConfig;
 
@@ -766,7 +774,9 @@ RamaTransparentProxyConfig* _Nullable rama_transparent_proxy_get_config(RamaTran
 
 /// Effective UDP idle timeout used by this engine, in milliseconds.
 /// Zero (the default) means no UDP idle expiration. Swift mirrors a non-zero
-/// value for its independent kernel-flow watchdog.
+/// value for its independent kernel-flow watchdog. Expiry ends the app's
+/// socket; see "UDP flows: what refusing or closing does to the app" in the
+/// Rust `tproxy` module docs.
 uint64_t rama_transparent_proxy_engine_udp_idle_timeout_ms(
     RamaTransparentProxyEngine* engine
 );
@@ -1071,7 +1081,10 @@ void rama_transparent_proxy_tcp_session_confirm_promoted(
 /// Create a UDP session for one intercepted flow.
 ///
 /// `meta` may be NULL (Rust will fall back to default UDP metadata).
-/// Returns the merged Rust decision plus an optional session handle.
+/// Returns the merged Rust decision plus an optional session handle; a NULL
+/// `engine` returns `RAMA_FLOW_ACTION_BLOCKED`. See
+/// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+/// module docs for what each action does to the app's socket.
 RamaTransparentProxyUdpSessionResult rama_transparent_proxy_engine_new_udp_session(
     RamaTransparentProxyEngine* engine,
     const RamaTransparentProxyFlowMeta* _Nullable meta,
