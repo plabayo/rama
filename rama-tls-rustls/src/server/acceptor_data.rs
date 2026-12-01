@@ -9,7 +9,7 @@ use rama_core::{
 use rama_crypto::cert::{ensure_certificate_public_key_matches, generate_server_auth};
 use rama_net::tls::{AlpnPolicy, ServerName};
 use rama_tls::{
-    keylog::open_intent_sink,
+    keylog::{KeyLogLease, KeyLogSink, open_intent_sink},
     server::{ClientVerifyMode, GeneratedServerAuthConfig, ServerAuthData},
 };
 
@@ -37,6 +37,9 @@ pub struct TlsAcceptorData {
     pub(super) server_config: ServerConfig,
     pub(super) client_verifier: Option<Arc<dyn ClientCertVerifier>>,
     pub(super) resumption_safe: bool,
+    /// Keeps the configuration's keylog sink in use for as long as this data can serve;
+    /// a connection takes its copy into its stream.
+    pub(super) keylog: Option<KeyLogLease>,
 }
 
 #[derive(Clone)]
@@ -84,13 +87,15 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for TlsAcceptorData {
                 server_config: ServerConfig::Async(dynamic.0.clone()),
                 client_verifier: None,
                 resumption_safe: false,
+                keylog: None,
             })
         } else {
-            let (config, client_verifier) = build_server_config_inner(&value, None)?;
+            let (config, client_verifier, keylog) = build_server_config_inner(&value, None)?;
             Ok(Self {
                 server_config: ServerConfig::Stored(Arc::new(config)),
                 client_verifier,
                 resumption_safe: value.modify.is_none(),
+                keylog: keylog.map(KeyLogLease::new),
             })
         }
     }
@@ -133,7 +138,7 @@ pub(super) fn build_server_config(
     value: &super::config::RustlsTlsAcceptorConfig<'_>,
     provider: Option<Arc<rustls::crypto::CryptoProvider>>,
 ) -> Result<rustls::ServerConfig, BoxError> {
-    build_server_config_inner(value, provider).map(|(config, _)| config)
+    build_server_config_inner(value, provider).map(|(config, _, _)| config)
 }
 
 type ClientVerifier = Arc<dyn ClientCertVerifier>;
@@ -141,7 +146,14 @@ type ClientVerifier = Arc<dyn ClientCertVerifier>;
 fn build_server_config_inner(
     value: &RustlsTlsAcceptorConfig<'_>,
     provider: Option<Arc<CryptoProvider>>,
-) -> Result<(rustls::ServerConfig, Option<ClientVerifier>), BoxError> {
+) -> Result<
+    (
+        rustls::ServerConfig,
+        Option<ClientVerifier>,
+        Option<Arc<dyn KeyLogSink>>,
+    ),
+    BoxError,
+> {
     if value.dynamic.is_some() {
         tracing::debug!(
             "ignoring dynamic field when converting RustlsTlsAcceptorConfig into rustls::ServerConfig directly",
@@ -236,10 +248,13 @@ fn build_server_config_inner(
         server_config.alpn_protocols = alpn.0.iter().map(|p| p.as_bytes().to_vec()).collect();
     }
 
-    if let Some(keylog) = value.keylog
-        && let Some(sink) = open_intent_sink(&keylog.0)?
-    {
-        server_config.key_log = Arc::new(RamaKeyLog::new(sink));
+    let keylog = value
+        .keylog
+        .map(|keylog| open_intent_sink(&keylog.0))
+        .transpose()?
+        .flatten();
+    if let Some(sink) = &keylog {
+        server_config.key_log = Arc::new(RamaKeyLog::new(sink.clone()));
     }
 
     if let Some(modify) = value.modify {
@@ -255,7 +270,7 @@ fn build_server_config_inner(
         server_config.cert_resolver = Arc::new(RequireAlpn(server_config.cert_resolver));
     }
 
-    Ok((server_config, client_verifier))
+    Ok((server_config, client_verifier, keylog))
 }
 
 /// Certificate selection runs for every ClientHello, including a resumed session.
@@ -294,6 +309,7 @@ impl From<Arc<rustls::ServerConfig>> for TlsAcceptorData {
             server_config: ServerConfig::Stored(value),
             client_verifier: None,
             resumption_safe: false,
+            keylog: None,
         }
     }
 }
@@ -310,6 +326,7 @@ impl<D: DynamicConfigProvider> From<Arc<D>> for TlsAcceptorData {
             server_config: ServerConfig::Async(value),
             client_verifier: None,
             resumption_safe: false,
+            keylog: None,
         }
     }
 }

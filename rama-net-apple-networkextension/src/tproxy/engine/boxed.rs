@@ -9,7 +9,7 @@ use rama_core::bytes::Bytes;
 
 use super::{
     TransparentProxyEngine, TransparentProxyHandler, TransparentProxyTcpSession,
-    TransparentProxyUdpSession,
+    TransparentProxyUdpSession, UdpDropCounts,
 };
 
 pub type BoxedServerBytesSink = Arc<dyn Fn(&[u8]) + Send + Sync + 'static>;
@@ -32,6 +32,9 @@ trait BoxedTransparentProxyEngineInner: Send + Sync + 'static {
     fn transparent_proxy_config(&self) -> TransparentProxyConfig;
     fn udp_idle_timeout_ms(&self) -> u64;
     fn udp_channel_capacity(&self) -> usize;
+    fn udp_write_pump_max_pending_items(&self) -> usize;
+    fn udp_write_pump_max_pending_bytes(&self) -> usize;
+    fn udp_drop_counts(&self) -> UdpDropCounts;
     fn udp_ingress_per_flow_max_bytes(&self) -> usize;
     fn udp_ingress_global_max_bytes(&self) -> usize;
     fn tcp_payload_view_max_bytes(&self) -> usize;
@@ -73,6 +76,18 @@ where
 
     fn udp_channel_capacity(&self) -> usize {
         self.udp_channel_capacity()
+    }
+
+    fn udp_write_pump_max_pending_items(&self) -> usize {
+        self.udp_write_pump_max_pending_items()
+    }
+
+    fn udp_write_pump_max_pending_bytes(&self) -> usize {
+        self.udp_write_pump_max_pending_bytes()
+    }
+
+    fn udp_drop_counts(&self) -> UdpDropCounts {
+        self.udp_drop_counts()
     }
 
     fn udp_ingress_per_flow_max_bytes(&self) -> usize {
@@ -165,6 +180,18 @@ impl BoxedTransparentProxyEngine {
 
     pub fn udp_channel_capacity(&self) -> usize {
         self.0.udp_channel_capacity()
+    }
+
+    pub fn udp_write_pump_max_pending_items(&self) -> usize {
+        self.0.udp_write_pump_max_pending_items()
+    }
+
+    pub fn udp_write_pump_max_pending_bytes(&self) -> usize {
+        self.0.udp_write_pump_max_pending_bytes()
+    }
+
+    pub fn udp_drop_counts(&self) -> UdpDropCounts {
+        self.0.udp_drop_counts()
     }
 
     pub fn udp_ingress_per_flow_max_bytes(&self) -> usize {

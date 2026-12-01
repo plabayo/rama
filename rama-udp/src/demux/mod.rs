@@ -32,7 +32,10 @@ use rama_net::{
     socket::local_addresses,
     stream::Socket,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::mpsc::{self, error::TrySendError},
+    time::Instant,
+};
 
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
@@ -41,7 +44,11 @@ use crate::{
 
 mod budget;
 use budget::Charge;
-pub use budget::SharedQueueBudget;
+pub use budget::{DemuxBytes, InvalidDemuxBytes, SharedQueueBudget};
+
+mod drops;
+use drops::DropCause;
+pub use drops::{DemuxDropCounts, DemuxDrops};
 
 mod reply;
 use reply::{Reader, ReplyLease, ReplySockets};
@@ -55,19 +62,22 @@ pub struct DemuxConfig {
     pub queue: NonZeroUsize,
     /// An association that receives nothing for this long is closed.
     pub idle_timeout: Duration,
-    /// Receive buffer of the listening socket, including a coalesced group.
-    pub receive_bytes: NonZeroUsize,
-    /// Payload bytes queued across all associations; a datagram beyond it is dropped as if its
-    /// queue were full. Each association holds at most an equal share of it, or one datagram,
-    /// so a stalled one cannot keep the others from queueing.
-    pub queued_bytes: NonZeroUsize,
+    /// The receive buffer, and the payload bytes queued per association and in total.
+    pub bytes: DemuxBytes,
 }
 
-/// A queued datagram, charged against [`DemuxConfig::queued_bytes`] until it is read or dropped.
+/// A queued datagram, charged against [`DemuxBytes`] until it is read or dropped.
 #[derive(Debug)]
 struct Queued {
     datagram: RetainedDatagram,
     charge: Charge,
+}
+
+impl Queued {
+    /// The UDP datagrams this entry holds, each segment of a coalesced receive counted.
+    fn datagrams(&self) -> usize {
+        self.datagram.metadata.segment_count()
+    }
 }
 
 /// How long the host's own addresses are trusted before they are enumerated again.
@@ -185,15 +195,16 @@ struct Registry {
 /// address pair, each served by its own service as a [`DemuxedSocket`]: the datagram
 /// counterpart of accepting connections.
 ///
-/// Every association is bounded: by [`DemuxConfig::associations`], by its queue, and by its
-/// idle timeout, and all end when the demux stops serving. A reply leaves the listening socket
-/// for the association's peer only, from the address the client sent to. A transparently
-/// redirected datagram, whose original destination is not the listening address, cannot be
-/// answered from there; it is dropped rather than answered from the wrong address, unless the
-/// socket selects a reply's whole source ([`DatagramCapabilities::send_source_port`] with
-/// `send_source_ip`), as a transparent proxy flow does, or the demux can bind a socket at that
-/// destination ([`DatagramDemux::with_reply_sockets`]): then every original destination is an
-/// association of its own, answered from that destination. A redirected association carries
+/// Every association is bounded: by [`DemuxConfig::associations`], by its queue and its
+/// [`DemuxBytes::association`], and by its idle timeout, and all end when the demux stops
+/// serving; every datagram dropped is counted in its [`DemuxDrops`]. A reply leaves the
+/// listening socket for the association's peer only, from the address the client sent to. A
+/// transparently redirected datagram, whose original destination is not the listening address,
+/// cannot be answered from there; it is dropped rather than answered from the wrong address,
+/// unless the socket selects a reply's whole source ([`DatagramCapabilities::send_source_port`]
+/// with `send_source_ip`), as a transparent proxy flow does, or the demux can bind a socket at
+/// that destination ([`DatagramDemux::with_reply_sockets`]): then every original destination is
+/// an association of its own, answered from that destination. A redirected association carries
 /// its original destination as its [`ConnectorTarget`], which one addressed to this listener
 /// itself never has (its port and its IP, or for a wildcard listener also loopback or any of
 /// the host's addresses), so a bridge cannot loop it back. Admission and inspection limits
@@ -207,6 +218,7 @@ pub struct DatagramDemux<S> {
     host: HostAddresses,
     reply_sockets: Option<BoxService<SocketAddress, S, BoxError>>,
     shared_budget: Option<SharedQueueBudget>,
+    drops: DemuxDrops,
 }
 
 impl<S: fmt::Debug> fmt::Debug for DatagramDemux<S> {
@@ -214,6 +226,7 @@ impl<S: fmt::Debug> fmt::Debug for DatagramDemux<S> {
         f.debug_struct("DatagramDemux")
             .field("socket", &self.socket)
             .field("config", &self.config)
+            .field("drops", &self.drops)
             .finish_non_exhaustive()
     }
 }
@@ -235,7 +248,21 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             host: HostAddresses::new(),
             reply_sockets: None,
             shared_budget: None,
+            drops: DemuxDrops::new(),
         }
+    }
+
+    /// Count the datagrams this demux drops in `drops`, which other demuxes may share.
+    #[must_use]
+    pub fn with_drops(mut self, drops: DemuxDrops) -> Self {
+        self.drops = drops;
+        self
+    }
+
+    /// The counts of the datagrams this demux drops, readable while it serves.
+    #[must_use]
+    pub fn drops(&self) -> DemuxDrops {
+        self.drops.clone()
     }
 
     /// Hold what this demux queues within `budget` too, which other demuxes may share.
@@ -277,16 +304,18 @@ impl<S: DatagramSocket> DatagramDemux<S> {
     {
         let listening = self.socket.local_addr().map_err(DatagramError::Io)?;
         let capabilities = self.socket.capabilities();
-        let mut buffer = vec![0; self.config.receive_bytes.get()];
-        let share = self.config.queued_bytes.get() / self.config.associations;
+        let bytes = self.config.bytes;
+        let mut buffer = vec![0; bytes.receive().get()];
+        let association_bytes = bytes.association().get();
         let (incoming, mut from_reply_sockets) = mpsc::channel(self.config.queue.get());
         let reply = self.reply_sockets.take().map(|bind| {
             let reader = Reader {
                 incoming,
                 queued: self.queued.clone(),
                 shared: self.shared_budget.clone(),
-                queued_bytes: self.config.queued_bytes.get(),
-                receive_bytes: self.config.receive_bytes.get(),
+                drops: self.drops.clone(),
+                queued_bytes: bytes.queued().get(),
+                receive_bytes: bytes.receive().get(),
             };
             ReplySockets::new(bind, reader)
         });
@@ -316,6 +345,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                             peer = %metadata.peer,
                             "dropped invalid datagram"
                         );
+                        self.drops.record(DropCause::Invalid, 1);
                         continue;
                     }
                     // A reply must leave from where the client sent to: the listening port, and
@@ -342,6 +372,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                                 %local,
                                 "dropped redirected datagram: cannot reply from its destination"
                             );
+                            self.drops.record(DropCause::Unanswerable, metadata.segment_count());
                             continue;
                         };
                         // The proxy's own forward to this host would reach a reply socket there.
@@ -351,21 +382,30 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                                 %destination,
                                 "dropped datagram redirected from this host"
                             );
+                            self.drops.record(
+                                DropCause::RedirectedFromHost,
+                                metadata.segment_count(),
+                            );
                             continue;
                         }
                     }
-                    let Some(charge) = Charge::try_new(
+                    let charge = match Charge::try_new(
                         &self.queued,
                         self.shared_budget.as_ref(),
                         metadata.len,
-                        self.config.queued_bytes.get(),
-                    ) else {
-                        tracing::trace!(
-                            peer = %metadata.peer,
-                            len = metadata.len,
-                            "dropped datagram: queued bytes budget full"
-                        );
-                        continue;
+                        bytes.queued().get(),
+                    ) {
+                        Ok(charge) => charge,
+                        Err(full) => {
+                            tracing::trace!(
+                                peer = %metadata.peer,
+                                len = metadata.len,
+                                ?full,
+                                "dropped datagram: queued bytes budget full"
+                            );
+                            self.drops.record(full.cause(), metadata.segment_count());
+                            continue;
+                        }
                     };
                     let datagram = Queued {
                         datagram: RetainedDatagram {
@@ -388,32 +428,47 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                 datagram.datagram.metadata.interface_index,
             );
             let original_destination = datagram.datagram.metadata.original_destination;
-            {
+            let datagrams = datagram.datagrams();
+            let routed = {
                 let registry = self.registry.lock();
-                if let Some(entry) = registry.associations.get(&addresses) {
-                    if !datagram.charge.try_assign(&entry.queued, share)
-                        || entry.queue.try_send(datagram).is_err()
-                    {
-                        tracing::trace!(
-                            peer = %addresses.peer,
-                            "dropped datagram: association queue full"
-                        );
+                match registry.associations.get(&addresses) {
+                    Some(entry) => {
+                        if !datagram.charge.try_assign(&entry.queued, association_bytes) {
+                            Routed::Dropped(DropCause::AssociationBytes)
+                        } else {
+                            match entry.queue.try_send(datagram) {
+                                Ok(()) => Routed::Queued,
+                                Err(TrySendError::Full(_)) => {
+                                    Routed::Dropped(DropCause::AssociationQueue)
+                                }
+                                Err(TrySendError::Closed(_)) => {
+                                    Routed::Dropped(DropCause::AssociationClosed)
+                                }
+                            }
+                        }
                     }
+                    None if registry.associations.len() >= self.config.associations.get() => {
+                        Routed::Dropped(DropCause::AssociationLimit)
+                    }
+                    None => Routed::Opens(datagram),
+                }
+            };
+            let mut datagram = match routed {
+                Routed::Opens(opening) => opening,
+                Routed::Queued => continue,
+                Routed::Dropped(cause) => {
+                    tracing::trace!(peer = %addresses.peer, ?cause, datagrams, "dropped datagram");
+                    self.drops.record(cause, datagrams);
                     continue;
                 }
-                if registry.associations.len() >= self.config.associations.get() {
-                    tracing::trace!(
-                        peer = %addresses.peer,
-                        "dropped datagram: association limit reached"
-                    );
-                    continue;
-                }
-            }
+            };
             let (sender, reply_lease) = match &reply {
                 Some(reply) if via_reply_socket => match reply.lease(local, &scope).await {
                     Ok((sender, lease)) => (sender, Some(lease)),
                     Err(error) => {
                         tracing::debug!(%error, %local, "no datagram reply socket at destination");
+                        self.drops
+                            .record(DropCause::NoReplySocket, datagram.datagrams());
                         continue;
                     }
                 },
@@ -421,8 +476,8 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             };
             let (queue, receiver) = mpsc::channel(self.config.queue.get());
             let queued = Arc::new(AtomicUsize::new(0));
-            // An association's first datagram always fits its share.
-            let _assigned = datagram.charge.try_assign(&queued, share);
+            // A datagram fits the receive buffer, which fits an association's bytes.
+            let _assigned = datagram.charge.try_assign(&queued, association_bytes);
             let _first = queue.try_send(datagram);
             let mut registry = self.registry.lock();
             let generation = registry.next_generation;
@@ -475,6 +530,15 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             });
         }
     }
+}
+
+/// Where the registry routes a received datagram.
+enum Routed {
+    /// To a new association, which it opens.
+    Opens(Queued),
+    /// Into an open association's queue.
+    Queued,
+    Dropped(DropCause),
 }
 
 /// Removes an association from its demux once its socket is gone or idle, so the next

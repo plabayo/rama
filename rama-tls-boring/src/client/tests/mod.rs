@@ -662,7 +662,10 @@ fn wire_variants_of_one_policy_share_a_context_and_keep_their_own_hellos() {
     let contexts = Cache::new(8);
     let context = |config: &TlsClientConfig| {
         let view = BoringTlsConnectorConfig::from_extensions(config.as_extensions());
-        shared_security_context_in(&contexts, &view, None, None).unwrap()
+        shared_security_context_in(&contexts, &view, None, None)
+            .unwrap()
+            .connector()
+            .clone()
     };
     let same = |a: &SslConnector, b: &SslConnector| {
         std::ptr::eq(

@@ -33,7 +33,7 @@ use rama::{
         client::TlsClientConfig,
     },
     udp::{
-        DatagramDemux, DemuxConfig, UdpPacketSocket,
+        DatagramDemux, DemuxBytes, DemuxConfig, UdpPacketSocket,
         proxy::{
             DatagramForwardService, DatagramRecovery, DatagramRecoveryConfig,
             DatagramRecoveryFailureAction, DatagramToProxyBridge, EcnPolicy,
@@ -119,8 +119,7 @@ async fn independent_client_keeps_streams_across_mitm_path_eviction() {
                 associations: n(16),
                 queue: n(64),
                 idle_timeout: Duration::from_secs(10),
-                receive_bytes: n(65536),
-                queued_bytes: n(1024 * 1024),
+                bytes: DemuxBytes::new(n(65536), n(65536), n(1024 * 1024)).unwrap(),
             },
         );
         let proxy = common::Peer::spawn(async move {
@@ -217,8 +216,7 @@ async fn forwarded_quinn_connection_survives_repeated_egress_recovery() {
                 associations: n(16),
                 queue: n(64),
                 idle_timeout: Duration::from_secs(10),
-                receive_bytes: n(65536),
-                queued_bytes: n(1024 * 1024),
+                bytes: DemuxBytes::new(n(65536), n(65536), n(1024 * 1024)).unwrap(),
             },
         );
         let proxy = common::Peer::spawn(async move {

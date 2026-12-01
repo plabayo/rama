@@ -36,6 +36,26 @@ struct TcpWritePumpPolicy: Sendable, Equatable {
     var hwmLogThresholdBytes: Int { maxPendingBytes / 2 }
 }
 
+/// Per-flow bounds of the lossy UDP kernel-write pump, from the engine
+/// builder. A reply beyond either bound is dropped and counted; the flow stays
+/// open. The process-wide writer budget applies on top of both.
+struct UdpWritePumpPolicy: Sendable, Equatable {
+    let maxPendingItems: Int
+    let maxPendingBytes: Int
+
+    init(maxPendingItems: Int, maxPendingBytes: Int) {
+        self.maxPendingItems = max(1, maxPendingItems)
+        self.maxPendingBytes = max(1, maxPendingBytes)
+    }
+
+    static let `default` = Self(
+        maxPendingItems: udpWritePumpMaxPending,
+        maxPendingBytes: udpWritePumpMaxRetainedBytes)
+
+    /// Queue depth of the first high-water trace log.
+    var hwmLogThreshold: Int { maxPendingItems / 2 }
+}
+
 struct FlowPressurePolicy: Sendable, Equatable {
     let softCap: UInt32
     let lowWater: UInt32
@@ -84,6 +104,7 @@ struct TcpStartAdmissionPolicy: Sendable, Equatable {
 /// attached. No callback consults a mutable process-global runtime policy.
 struct TransparentProxyRuntimePolicy: Sendable, Equatable {
     let tcpWritePump: TcpWritePumpPolicy
+    let udpWritePump: UdpWritePumpPolicy
     let flowPressure: FlowPressurePolicy
     let udpIdleTimeoutMs: UInt64
     let udpIngressStaging: UdpIngressStagingPolicy
@@ -106,8 +127,10 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
         tcpPressureConnectTimeoutMs: UInt32,
         tcpBreakerConnectTimeoutMs: UInt32,
         flowRefusalPassthrough: Bool,
-        udpFlowRefusalPassthrough: Bool? = nil,
+        udpFlowRefusalPassthrough: Bool = false,
         udpChannelCapacity: Int = 32,
+        udpWritePumpMaxPendingItems: Int = udpWritePumpMaxPending,
+        udpWritePumpMaxPendingBytes: Int = udpWritePumpMaxRetainedBytes,
         udpIngressPerFlowMaxBytes: Int = 256 * 1024,
         udpIngressGlobalMaxBytes: Int = 16 * 1024 * 1024,
         writerMemoryMaxBytes: Int = WriterMemoryPolicy.default.maxBytes,
@@ -134,6 +157,9 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
                 1))
         self.tcpWritePump = TcpWritePumpPolicy(
             maxPendingBytes: effectiveTcpWritePumpMaxPendingBytes)
+        self.udpWritePump = UdpWritePumpPolicy(
+            maxPendingItems: udpWritePumpMaxPendingItems,
+            maxPendingBytes: udpWritePumpMaxPendingBytes)
         self.flowPressure = FlowPressurePolicy(
             softCap: pressureSoftCap,
             lowWater: pressureLowWater,
@@ -151,7 +177,9 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             .multipliedReportingOverflow(by: stagingFlowPopulation)
         self.udpIngressStaging = UdpIngressStagingPolicy(
             maxItemsPerFlow: udpChannelCapacity,
-            maxItemsPerGeneration: generationItemsOverflow ? Int.max : generationItems,
+            maxItemsPerGeneration: generationItemsOverflow
+                ? udpIngressStagingMaxItems
+                : min(generationItems, udpIngressStagingMaxItems),
             maxBytesPerFlow: udpIngressPerFlowMaxBytes,
             maxBytesPerGeneration: udpIngressGlobalMaxBytes)
         self.writerMemory = WriterMemoryPolicy(
@@ -167,8 +195,7 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             pressureConnectTimeoutMs: tcpPressureConnectTimeoutMs,
             breakerConnectTimeoutMs: tcpBreakerConnectTimeoutMs)
         self.flowRefusal = FlowRefusalPolicy(passthrough: flowRefusalPassthrough)
-        self.udpFlowRefusal = FlowRefusalPolicy(
-            passthrough: udpFlowRefusalPassthrough ?? flowRefusalPassthrough)
+        self.udpFlowRefusal = FlowRefusalPolicy(passthrough: udpFlowRefusalPassthrough)
     }
 
     init(startup: RamaTransparentProxyConfigBridge) {
@@ -188,6 +215,8 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             flowRefusalPassthrough: startup.flowRefusalPassthrough,
             udpFlowRefusalPassthrough: startup.udpFlowRefusalPassthrough,
             udpChannelCapacity: startup.udpChannelCapacity,
+            udpWritePumpMaxPendingItems: startup.udpWritePumpMaxPendingItems,
+            udpWritePumpMaxPendingBytes: startup.udpWritePumpMaxPendingBytes,
             udpIngressPerFlowMaxBytes: startup.udpIngressPerFlowMaxBytes,
             udpIngressGlobalMaxBytes: startup.udpIngressGlobalMaxBytes,
             writerMemoryMaxBytes: startup.writerMemoryMaxBytes,
@@ -217,7 +246,10 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
 }
 
 /// Conservative item-budget population when the live-flow admission hard cap
-/// is explicitly disabled. This remains an independent memory-safety bound:
-/// at the default 32-item Rust channel capacity, one generation may stage at
-/// most 262,144 datagrams, including zero-length datagrams.
+/// is explicitly disabled; `udpIngressStagingMaxItems` still caps the product.
 let udpIngressStagingUnboundedLiveFlowPopulation = 8_192
+
+/// Process-wide ceiling on staged datagrams whatever the per-flow capacity and
+/// flow population. A staged zero-length datagram with its own endpoint retains
+/// about 400 bytes, so this bounds that metadata near 13 MiB.
+let udpIngressStagingMaxItems = 32_768

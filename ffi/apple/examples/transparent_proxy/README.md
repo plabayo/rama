@@ -372,9 +372,14 @@ rejected while other flows wait. ACKs identify the exact probe owner and do not
 reserve a whole read batch. These bounds protect memory and fair recovery;
 heavy QUIC throughput still needs signed, on-device qualification.
 
-UDP contributes to the shared 500-flow hard cap but is not a TCP reaper victim.
-A UDP-dominant population therefore relies on natural close, the UDP idle
-watchdog, and configured refusal of new flows for relief.
+UDP has no idle timer by default: closing a UDP flow ends the app's socket for
+good. UDP counts toward the shared 450-flow soft cap and 500-flow hard cap, and
+the pressure reaper evicts idle UDP flows (longest idle first) once no idle TCP
+flow is left to evict. Both reaps use the same idle floor.
+
+UDP the example passes through (DNS on port 53, `udp_passthrough_ports`) is
+relayed untouched by the engine rather than declined, since declining a UDP
+flow can panic the kernel. Those flows count toward the same caps.
 
 ## Troubleshooting
 

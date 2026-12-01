@@ -18,6 +18,8 @@ use super::sink::KeyLogSink;
 /// One background writer thread per unique normalized path; opening
 /// the same path twice returns a clone of the existing handle, so
 /// concurrent users share the writer (no interleaved writes).
+/// That writer serves every sink on its path for the rest of the process,
+/// so use tracking is a no-op: no single sink can park it.
 #[derive(Debug, Clone)]
 pub struct FileKeyLogSink {
     path: PathBuf,
@@ -108,6 +110,10 @@ impl KeyLogSink for FileKeyLogSink {
             );
         }
     }
+
+    fn acquire(&self) {}
+
+    fn release(&self) {}
 }
 
 static GLOBAL_SINKS: OnceLock<RwLock<HashMap<PathBuf, FileKeyLogSink>>> = OnceLock::new();
@@ -188,6 +194,27 @@ mod tests {
         let s2 = FileKeyLogSink::try_open(path.to_str().unwrap()).expect("second open");
         // Same tx channel = same writer thread = no interleave.
         assert!(s1.tx.same_channel(&s2.tx));
+    }
+
+    #[test]
+    fn use_tracking_never_parks_a_writer_shared_by_path() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let path = dir.path().join("idle.txt");
+        let s1 = FileKeyLogSink::try_open(path.to_str().unwrap()).expect("first open");
+        let s2 = FileKeyLogSink::try_open(path.to_str().unwrap()).expect("second open");
+        s1.acquire();
+        s1.release();
+        // s1 is idle; s2 never acquired: both still reach the shared writer.
+        s1.write_line("A\n");
+        s2.write_line("B\n");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(&path).is_ok_and(|content| content == "A\nB\n") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "writer never drained");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

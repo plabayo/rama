@@ -636,13 +636,7 @@ final class TcpFlowContext: @unchecked Sendable {
     /// caller re-checks idleness on `flowQueue` first, so a flow that just
     /// became active is never evicted. See `TransparentProxyCore.reapIdleUnderPressure`.
     func applyPressureEvicted() {
-        let err = NSError(
-            domain: "rama.tproxy.pressure-evicted", code: Int(ECONNABORTED),
-            userInfo: [
-                NSLocalizedDescriptionKey:
-                    "idle flow evicted under nexus-flow pressure; flow force-dropped"
-            ])
-        applyFullTeardown(error: err, driveForwarder: true)
+        applyFullTeardown(error: pressureEvictedFlowError(), driveForwarder: true)
     }
 
     /// The path-recovery allowance ran out while the established egress

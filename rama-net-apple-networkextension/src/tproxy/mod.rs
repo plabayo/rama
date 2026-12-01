@@ -104,22 +104,66 @@
 //! flow should be closed" text belongs to `NEAppProxyProvider`, the base
 //! class, whose semantics the transparent subclass overrides.
 //!
-//! Do not claim-and-splice passthrough flows instead: every claimed flow
+//! This holds for TCP. Declining a UDP flow can panic the kernel, so a UDP
+//! [`FlowAction::Passthrough`] is carried out by intercepting the flow and
+//! relaying its datagrams untouched; see [`UdpPassthrough`] and
+//! [UDP flows: what refusing or closing does to the app](#udp-flows-what-refusing-or-closing-does-to-the-app).
+//!
+//! Do not claim-and-splice TCP passthrough flows instead: every claimed flow
 //! costs an in-provider egress `NWConnection`, and NECP makes each
 //! connection start pay a path-update walk over all registered handlers in
 //! the process, serialized on one workloop. A process that re-originates
 //! all machine traffic (SASE clients) then drives the provider to a
-//! CPU-bound collapse.
+//! CPU-bound collapse. The UDP relay egresses through plain sockets instead.
 //!
 //! The two passthrough tiers, by decision shape:
 //!
 //! - **`excludedNetworkRules`** — the flow is never diverted to the provider,
 //!   so it takes the default path with zero involvement. Correct for static,
 //!   remote-endpoint/CIDR-shaped exclusions (private ranges, known VPN infra).
-//! - **decline in the handler (`return false`)** — per-flow / per-app
-//!   decisions that can't be expressed as a static rule. The flow proceeds
-//!   directly per the transparent-provider contract above, at zero further
-//!   cost to the provider.
+//! - **[`FlowAction::Passthrough`] in the handler** — per-flow / per-app
+//!   decisions that can't be expressed as a static rule. A TCP flow is
+//!   declined (`return false`) and proceeds directly per the
+//!   transparent-provider contract above, at zero further cost to the
+//!   provider. A UDP flow is relayed untouched by the engine
+//!   ([`UdpPassthrough::Relay`], the default): it counts toward the live-flow
+//!   caps, holds one unconnected egress socket standing in for the app's
+//!   socket (one source port for every destination; datagrams are accepted
+//!   only from addresses the app has sent to on that flow, from any port),
+//!   and its datagrams cross the provider, so DNS and other
+//!   passed-through UDP depend on the provider staying healthy. The relay does
+//!   not carry the app's socket options (TOS, TTL, don't-fragment), ICMP
+//!   errors or ECN, and the network sees the provider process as the sender.
+//!   Prefer the rule tier for UDP that needs no decision.
+//!
+//! ## UDP flows: what refusing or closing does to the app
+//!
+//! A diverted UDP flow is the app's socket. Its remote endpoint is the first
+//! `sendto` (or the `connect`), and the socket's later datagrams, to any
+//! destination, travel on the same flow. `NEAppProxyUDPFlow` has no
+//! per-datagram error, so the only signal the provider can give the app is
+//! closing the whole flow. Any provider-side close is terminal: the system
+//! opens no new flow for later sends on that socket.
+//!
+//! The error codes below were observed on macOS 26; the terminal effect on
+//! the socket is the contract, the exact codes may differ per version.
+//!
+//! | provider action | connected socket | unconnected socket |
+//! |---|---|---|
+//! | close with an error: [`FlowAction::Blocked`], [`FlowRefusalAction::Block`], eviction under flow pressure | `recv` fails with `ENETDOWN`, then `send` with `EPIPE` | `ENETDOWN`, then `EINVAL` for every destination |
+//! | clean close: the service ends the flow, [idle timeout](TransparentProxyEngineBuilder::with_udp_idle_timeout), [max lifetime](TransparentProxyEngineBuilder::with_udp_max_flow_lifetime) | `EPIPE` at once | `EINVAL` at once |
+//! | decline: [`FlowRefusalAction::Passthrough`], [`FlowAction::Passthrough`] with [`UdpPassthrough::Decline`] | the kernel takes the flow back and replays its buffered datagrams | same |
+//!
+//! - An unconnected socket is lost for all destinations, not only the blocked
+//!   one. To drop traffic to one destination while the others keep working,
+//!   intercept the flow and drop those datagrams in the service.
+//! - Declining a UDP flow can panic the kernel on some hardware and macOS
+//!   versions, in the kernel's replay of the flow's buffered datagrams.
+//!   [`TransparentProxyConfig::udp_flow_refusal_action`] therefore defaults to
+//!   [`FlowRefusalAction::Block`], independent of the TCP setting, and a
+//!   handler's [`FlowAction::Passthrough`] relays the flow instead of
+//!   declining it ([`UdpPassthrough::Relay`]). A decision deadline or handler
+//!   panic is a refusal and follows the refusal action, not the relay.
 //!
 //! [`HostWithPort`]: rama_net::address::HostWithPort
 //! [`NwEgressParameters::preserve_original_meta_data`]: types::NwEgressParameters::preserve_original_meta_data
@@ -138,17 +182,20 @@ pub use self::{
         BoxedClosedSink, BoxedDemandSink, BoxedServerBytesSink, BoxedServerDatagramSink,
         BoxedTransparentProxyEngine, DEFAULT_DECISION_CONCURRENCY_LIMIT, DEFAULT_DECISION_DEADLINE,
         DEFAULT_STOP_DRAIN_MAX_WAIT, DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT,
-        DEFAULT_UDP_IDLE_TIMEOUT, DEFAULT_UDP_INGRESS_GLOBAL_MAX_BYTES,
+        DEFAULT_UDP_CHANNEL_CAPACITY, DEFAULT_UDP_INGRESS_GLOBAL_MAX_BYTES,
         DEFAULT_UDP_INGRESS_PER_FLOW_MAX_BYTES, DEFAULT_UDP_INGRESS_PROBE_LEASE,
-        DEFAULT_UDP_MAX_FLOW_LIFETIME, DecisionDeadlineAction,
-        DefaultTransparentProxyAsyncRuntimeFactory, FlowAction, MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
-        MAX_UDP_INGRESS_PROBE_LEASE, Promote, PromoteError, PromoteHandle, PromoteLayer,
+        DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES, DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS,
+        DecisionDeadlineAction, DefaultTransparentProxyAsyncRuntimeFactory, FlowAction,
+        MAX_UDP_CHANNEL_CAPACITY, MAX_UDP_DATAGRAM_PAYLOAD_SIZE, MAX_UDP_INGRESS_PROBE_LEASE,
+        MAX_UDP_INGRESS_QUEUED_DATAGRAMS, MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES,
+        MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS, Promote, PromoteError, PromoteHandle, PromoteLayer,
         SessionFlowAction, TcpDeliverStatus, TcpEgressReport, TcpProxyPolicy,
         TransparentProxyAsyncRuntime, TransparentProxyAsyncRuntimeFactory, TransparentProxyEngine,
         TransparentProxyEngineBuilder, TransparentProxyHandler, TransparentProxyHandlerFactory,
         TransparentProxyNetworkPath, TransparentProxyNetworkStatus, TransparentProxyServiceContext,
-        TransparentProxyTcpSession, TransparentProxyUdpSession, log_engine_build_error,
-        log_engine_build_panic, tcp_egress_reporting_enabled,
+        TransparentProxyTcpSession, TransparentProxyUdpSession, UdpDropCounts, UdpPassthrough,
+        UdpPassthroughDropCounts, log_engine_build_error, log_engine_build_panic,
+        tcp_egress_reporting_enabled,
     },
     types::{
         DEFAULT_FLOW_PRESSURE_IDLE_FLOOR_MS, DEFAULT_FLOW_PRESSURE_LOW_WATER,

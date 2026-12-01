@@ -40,12 +40,25 @@ macro_rules! rama_rustls_tls_stream {
             pub struct TlsStream<IO> {
                 #[pin]
                 pub(super) stream: $rustls<IO>,
+                // The connection is a user of its configuration's keylog sink while it lives.
+                _keylog: Option<::rama_tls::keylog::KeyLogLease>,
             }
         }
 
         impl<IO: ::rama_core::extensions::ExtensionsRef> TlsStream<IO> {
             pub fn new(stream: $rustls<IO>) -> Self {
-                Self { stream }
+                Self {
+                    stream,
+                    _keylog: None,
+                }
+            }
+
+            pub(crate) fn with_keylog_lease(
+                mut self,
+                keylog: Option<::rama_tls::keylog::KeyLogLease>,
+            ) -> Self {
+                self._keylog = keylog;
+                self
             }
         }
 

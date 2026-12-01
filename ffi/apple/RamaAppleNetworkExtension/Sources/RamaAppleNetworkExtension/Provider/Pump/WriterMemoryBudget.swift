@@ -561,30 +561,34 @@ final class WriterMemoryBudget: @unchecked Sendable {
     /// callback. A published TCP waiter closes the gate so UDP remains lossy
     /// and later TCP producers cannot barge in front of FIFO grants.
     func tryReserve(bytes: Int, items: Int = 1) -> Bool {
+        tryReserve(bytes: bytes, items: items, recordingPressure: true)
+    }
+
+    private func tryReserve(bytes: Int, items: Int, recordingPressure: Bool) -> Bool {
         guard validRequest(bytes: bytes, items: items) else { return false }
         let epoch = rama_writer_budget_atomic_load_seq_cst(configurationEpochAtomic)
         guard epoch & 1 == 0 else {
-            recordPressure(protocol: .tcp, reason: .reconfiguring)
+            if recordingPressure { recordPressure(protocol: .tcp, reason: .reconfiguring) }
             return false
         }
         let limits = Self.unpack(rama_writer_budget_atomic_load(limitsAtomic))
         guard !limits.tcpWaiterGate else {
-            recordPressure(protocol: .tcp, reason: .reconfiguring)
+            if recordingPressure { recordPressure(protocol: .tcp, reason: .reconfiguring) }
             return false
         }
         var current = rama_writer_budget_atomic_load(atomic)
         while true {
             let snapshot = Self.unpack(current)
             guard !snapshot.tcpWaiterGate else {
-                recordPressure(protocol: .tcp, reason: .tcpWaiterGate)
+                if recordingPressure { recordPressure(protocol: .tcp, reason: .tcpWaiterGate) }
                 return false
             }
             guard bytes <= limits.retainedBytes - snapshot.retainedBytes else {
-                recordPressure(protocol: .tcp, reason: .aggregateBytes)
+                if recordingPressure { recordPressure(protocol: .tcp, reason: .aggregateBytes) }
                 return false
             }
             guard items <= limits.retainedItems - snapshot.retainedItems else {
-                recordPressure(protocol: .tcp, reason: .aggregateItems)
+                if recordingPressure { recordPressure(protocol: .tcp, reason: .aggregateItems) }
                 return false
             }
             var expected = current
@@ -609,6 +613,20 @@ final class WriterMemoryBudget: @unchecked Sendable {
     func tryReserveGrant(bytes: Int, items: Int = 1) -> WriterMemoryGrant? {
         guard tryReserve(bytes: bytes, items: items) else { return nil }
         return WriterMemoryGrant(budget: self, bytes: bytes, items: items)
+    }
+
+    /// Charged copy of `bytes` bytes written by `fill`, for a copy its caller
+    /// can do without. The charge lives until the last view of the copy is
+    /// released. Denial is not producer pressure, so it records no event.
+    func tryMakeOptionalCopy(
+        bytes: Int,
+        fill: (inout Data) -> Void
+    ) -> TcpPayloadSlice? {
+        guard tryReserve(bytes: bytes, items: 1, recordingPressure: false) else { return nil }
+        var data = Data(capacity: bytes)
+        fill(&data)
+        precondition(data.count == bytes)
+        return makePregrantedWriterPayload(data)
     }
 
     var tcpPayloadViewMaxBytes: Int {

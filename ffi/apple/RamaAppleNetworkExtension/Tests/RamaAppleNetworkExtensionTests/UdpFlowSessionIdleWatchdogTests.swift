@@ -7,11 +7,10 @@ import XCTest
 /// Watchdog phase tests for `UdpFlowSession.armIdleTimer`.
 ///
 /// `TransparentProxyCore` retains the per-flow session strongly
-/// (via `UdpFlowSessionAnchor`); the watchdog is what tells the
-/// core when to drop it for flows where Apple never delivers a
-/// terminal datagram-read signal (DNS request/response, NAT
-/// keepalives, mDNS jitter, …). These tests pin the contract
-/// end-to-end.
+/// (via `UdpFlowSessionAnchor`). The watchdog is off by default because
+/// closing a UDP flow ends the app's socket for good; an opted-in timeout
+/// still tells the core when to drop a quiet flow. Activity is tracked either
+/// way for the flow-pressure reaper.
 final class UdpFlowSessionIdleWatchdogTests: XCTestCase {
 
     private final class Fixture {
@@ -55,17 +54,74 @@ final class UdpFlowSessionIdleWatchdogTests: XCTestCase {
     }
 
     /// With `idleTimeoutMs == 0` the watchdog is disabled: `armIdleTimer`
-    /// schedules nothing. This is the explicit opt-out for tests that
-    /// exercise other phase code.
+    /// schedules nothing, but still marks the flow opened with its activity
+    /// time so the pressure reaper can rank it.
     func testZeroTimeoutDisablesWatchdog() {
         let fx = Fixture(idleTimeoutMs: 0)
         fx.session.installTerminate()
-        fx.session.flowQueue.async { fx.session.armIdleTimer() }
+        let base = DispatchTime.now().uptimeNanoseconds
+        fx.session.flowQueue.async { fx.session.armIdleTimer(nowUptimeNs: base) }
         fx.drainFlowQueue()
         XCTAssertNil(fx.session.idleWork, "zero timeout must leave idleWork nil")
         #if DEBUG || RAMA_TESTING
             XCTAssertEqual(fx.session.idleTimerScheduleCount, 0)
         #endif
+        XCTAssertEqual(fx.session.pressureLastActivityNs(), base)
+    }
+
+    func testDefaultSessionHasNoIdleTimeout() {
+        let session = UdpFlowSession(
+            core: TransparentProxyCore(), flow: MockUdpFlow(),
+            meta: RamaTransparentProxyFlowMetaBridge(
+                protocolRaw: 2, remoteHost: "example.com", remotePort: 53,
+                localHost: nil, localPort: 0,
+                sourceAppSigningIdentifier: nil,
+                sourceAppBundleIdentifier: nil,
+                sourceAppAuditToken: nil, sourceAppPid: 4242))
+        XCTAssertEqual(session.idleTimeoutMs, 0)
+        XCTAssertEqual(defaultUdpIdleTimeoutMs, 0)
+    }
+
+    /// Without a watchdog a quiet flow stays registered and open for as long
+    /// as it stays quiet: closing it would end the app's socket for good.
+    func testQuietFlowWithoutWatchdogSurvivesTenMinutes() {
+        let fx = Fixture(idleTimeoutMs: 0)
+        fx.session.installTerminate()
+        fx.core.registerUdpFlow(fx.session.flowId, anchor: fx.session)
+        let base = DispatchTime.now().uptimeNanoseconds
+        let tenMinutesNs: UInt64 = 10 * 60 * 1_000_000_000
+
+        let checked = expectation(description: "late timer fire observed")
+        fx.session.flowQueue.async {
+            fx.session.armIdleTimer(nowUptimeNs: base)
+            fx.session.handleIdleTimerFire(nowUptimeNs: base + tenMinutesNs)
+            checked.fulfill()
+        }
+        wait(for: [checked], timeout: 2.0)
+
+        XCTAssertNotEqual(fx.session.ctx.readState, .closed)
+        XCTAssertEqual(fx.flow.closeReadCallCount, 0)
+        XCTAssertEqual(fx.flow.closeWriteCallCount, 0)
+        XCTAssertEqual(fx.core.udpFlowCount, 1)
+        XCTAssertEqual(fx.session.pressureLastActivityNs(), base)
+
+        let terminated = expectation(description: "fixture terminated")
+        fx.session.flowQueue.async {
+            fx.session.ctx.terminate?(nil)
+            fx.session.flowQueue.async { terminated.fulfill() }
+        }
+        wait(for: [terminated], timeout: 2.0)
+    }
+
+    func testActivityIsRecordedWithWatchdogDisabled() {
+        let fx = Fixture(idleTimeoutMs: 0)
+        let base = DispatchTime.now().uptimeNanoseconds
+        XCTAssertNil(fx.session.pressureLastActivityNs(), "an unopened flow is not a candidate")
+        fx.session.flowQueue.async { fx.session.armIdleTimer(nowUptimeNs: base) }
+        fx.drainFlowQueue()
+        fx.session.recordIdleActivity(nowUptimeNs: base + 5_000)
+        XCTAssertEqual(fx.session.testIdleActivitySnapshot.lastUptimeNs, base + 5_000)
+        XCTAssertEqual(fx.session.pressureLastActivityNs(), base + 5_000)
     }
 
     /// A high-rate datagram burst changes only the activity timestamp.
@@ -246,10 +302,11 @@ final class UdpFlowSessionIdleWatchdogTests: XCTestCase {
         autoreleasepool {
             let session = UdpFlowSession(core: core, flow: flow, meta: meta)
             weakSession = session
-            // No engine attached → `requestEngineSession()` returns
-            // nil → `start()` falls through the bypass branch.
-            XCTAssertFalse(session.start())
+            // No engine attached → `start()` applies the UDP refusal
+            // action, which blocks by default.
+            XCTAssertTrue(session.start())
         }
+        XCTAssertEqual(flow.closeReadCallCount, 1)
         XCTAssertNil(weakSession,
                      "engine-unavailable path must not retain the session")
         XCTAssertEqual(core.udpFlowCount, 0)

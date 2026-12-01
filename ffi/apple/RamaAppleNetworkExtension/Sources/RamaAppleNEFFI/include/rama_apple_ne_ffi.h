@@ -72,6 +72,11 @@ bool rama_writer_budget_atomic_compare_exchange_seq_cst(
     uint64_t desired
 );
 bool rama_writer_budget_atomic_is_lock_free(const RamaWriterBudgetAtomic* atomic);
+/// Relaxed wrapping add for telemetry counters; returns the previous value.
+uint64_t rama_writer_budget_atomic_fetch_add_relaxed(
+    RamaWriterBudgetAtomic* atomic,
+    uint64_t value
+);
 
 /// Borrowed byte view.
 ///
@@ -130,8 +135,13 @@ typedef enum {
     /// Intercept the flow and route it through the Rust engine.
     RAMA_FLOW_ACTION_INTERCEPT = 1,
     /// Leave the flow untouched and let the system handle it normally.
+    /// For UDP this declines the flow, which can panic the kernel; see
+    /// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+    /// module docs.
     RAMA_FLOW_ACTION_PASSTHROUGH = 2,
-    /// Explicitly reject the flow.
+    /// Explicitly reject the flow. For UDP this ends the app's socket; see
+    /// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+    /// module docs.
     RAMA_FLOW_ACTION_BLOCKED = 3,
 } RamaTransparentProxyFlowAction;
 
@@ -291,12 +301,12 @@ typedef struct {
     /// value the pump uses. Default is 256 KiB; there is no
     /// "0 means unset" path.
     size_t tcp_write_pump_max_pending_bytes;
-    /// Combined TCP+UDP live-flow soft cap that triggers the idle TCP
-    /// pressure reaper. 0 disables this established-flow reaper.
+    /// Combined TCP+UDP live-flow soft cap that triggers the idle flow
+    /// pressure reaper (idle TCP first, then idle UDP). 0 disables this established-flow reaper.
     uint32_t flow_pressure_soft_cap;
     /// Requested target; Swift validates it against the soft cap.
     uint32_t flow_pressure_low_water;
-    /// Minimum idle age before a TCP flow is eligible for pressure reaping.
+    /// Minimum idle age before a TCP or UDP flow is eligible for pressure reaping.
     uint32_t flow_pressure_idle_floor_ms;
     /// Hard cap on pre-ready TCP egress starts. 0 disables hard refusal.
     uint32_t tcp_start_in_flight_hard_cap;
@@ -310,15 +320,18 @@ typedef struct {
     uint32_t tcp_pressure_connect_timeout_ms;
     /// Connect-timeout clamp while the start-latency breaker is open.
     uint32_t tcp_breaker_connect_timeout_ms;
-    /// How the provider treats a flow it declines for its own reasons (start
-    /// hard cap / latency breaker, or a missing session): `0` = Block (fail
-    /// closed), `1` = Passthrough (default, fail open). Always logged either way.
+    /// How the provider treats a TCP flow it declines for its own reasons
+    /// (start hard cap / latency breaker, or a missing session): `0` = Block
+    /// (fail closed), `1` = Passthrough (default, fail open). Always logged
+    /// either way.
     uint32_t flow_refusal_action;
     /// Combined TCP+UDP live-flow admission ceiling. 0 disables the ceiling.
     uint32_t live_flow_hard_cap;
-    /// `flow_refusal_action` for UDP flows, inheritance already resolved
-    /// (same encoding). Also covers UDP declines that otherwise always
-    /// pass through. Always logged either way.
+    /// How the provider treats a UDP flow it declines for its own reasons,
+    /// independent of `flow_refusal_action` (same encoding, default `0` =
+    /// Block). Always logged either way. See
+    /// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+    /// module docs.
     uint32_t udp_flow_refusal_action;
 } RamaTransparentProxyConfig;
 
@@ -765,8 +778,10 @@ bool rama_transparent_proxy_initialize(const RamaTransparentProxyInitConfig* _Nu
 RamaTransparentProxyConfig* _Nullable rama_transparent_proxy_get_config(RamaTransparentProxyEngine* engine);
 
 /// Effective UDP idle timeout used by this engine, in milliseconds.
-/// Zero means the builder disabled UDP idle expiration. Swift mirrors this
-/// value for its independent kernel-flow watchdog.
+/// Zero (the default) means no UDP idle expiration. Swift mirrors a non-zero
+/// value for its independent kernel-flow watchdog. Expiry ends the app's
+/// socket; see "UDP flows: what refusing or closing does to the app" in the
+/// Rust `tproxy` module docs.
 uint64_t rama_transparent_proxy_engine_udp_idle_timeout_ms(
     RamaTransparentProxyEngine* engine
 );
@@ -774,6 +789,44 @@ uint64_t rama_transparent_proxy_engine_udp_idle_timeout_ms(
 size_t rama_transparent_proxy_engine_udp_channel_capacity(
     RamaTransparentProxyEngine* engine
 );
+/// Per-flow Swift UDP write-pump caps: datagrams and payload bytes queued or
+/// in flight to the app. A datagram beyond either cap is dropped and counted;
+/// the flow stays up. Both return zero for a NULL engine.
+size_t rama_transparent_proxy_engine_udp_write_pump_max_pending_items(
+    RamaTransparentProxyEngine* engine
+);
+size_t rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(
+    RamaTransparentProxyEngine* engine
+);
+
+/// UDP datagrams one engine dropped on the Rust side of the bridge, per
+/// cause, since the engine was built. Monotonic; all zero for a NULL engine.
+typedef struct {
+    /// Client datagrams dropped because the flow's UDP channel was full.
+    uint64_t ingress_channel_full;
+    /// Client datagrams dropped at the per-flow retained-byte cap.
+    uint64_t ingress_flow_bytes;
+    /// Client datagrams dropped at the engine-wide retained-byte cap.
+    uint64_t ingress_global_bytes;
+    /// Client datagrams dropped at the engine-wide queued-datagram ceiling.
+    uint64_t ingress_global_items;
+    /// Client datagrams delivered after their flow closed ingress.
+    uint64_t ingress_closed;
+    /// Service datagrams sent after their flow's callbacks were closed.
+    uint64_t egress_closed;
+} RamaTransparentProxyUdpDropCounts;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(RamaTransparentProxyUdpDropCounts) == 48, "RamaTransparentProxyUdpDropCounts ABI drift");
+_Static_assert(offsetof(RamaTransparentProxyUdpDropCounts, ingress_global_items) == 24, "RamaTransparentProxyUdpDropCounts.ingress_global_items offset drift");
+_Static_assert(offsetof(RamaTransparentProxyUdpDropCounts, ingress_closed) == 32, "RamaTransparentProxyUdpDropCounts.ingress_closed offset drift");
+_Static_assert(offsetof(RamaTransparentProxyUdpDropCounts, egress_closed) == 40, "RamaTransparentProxyUdpDropCounts.egress_closed offset drift");
+#endif
+
+RamaTransparentProxyUdpDropCounts rama_transparent_proxy_engine_udp_drop_counts(
+    RamaTransparentProxyEngine* engine
+);
+
 size_t rama_transparent_proxy_engine_udp_ingress_per_flow_max_bytes(
     RamaTransparentProxyEngine* engine
 );
@@ -1071,7 +1124,10 @@ void rama_transparent_proxy_tcp_session_confirm_promoted(
 /// Create a UDP session for one intercepted flow.
 ///
 /// `meta` may be NULL (Rust will fall back to default UDP metadata).
-/// Returns the merged Rust decision plus an optional session handle.
+/// Returns the merged Rust decision plus an optional session handle; a NULL
+/// `engine` returns `RAMA_FLOW_ACTION_BLOCKED`. See
+/// "UDP flows: what refusing or closing does to the app" in the Rust `tproxy`
+/// module docs for what each action does to the app's socket.
 RamaTransparentProxyUdpSessionResult rama_transparent_proxy_engine_new_udp_session(
     RamaTransparentProxyEngine* engine,
     const RamaTransparentProxyFlowMeta* _Nullable meta,

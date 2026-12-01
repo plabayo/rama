@@ -6,6 +6,7 @@ use rama_core::{
     extensions::{Extensions, ExtensionsRef},
     io::Io,
 };
+use rama_tls::keylog::KeyLogLease;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pin_project! {
@@ -13,6 +14,8 @@ pin_project! {
     pub struct AutoTlsStream<S> {
         #[pin]
         pub(super) inner: AutoTlsStreamData<S>,
+        // A secure connection is a user of its configuration's keylog sink while it lives.
+        _keylog: Option<KeyLogLease>,
     }
 }
 
@@ -20,13 +23,20 @@ impl<S: ExtensionsRef> AutoTlsStream<S> {
     pub fn secure(inner: RustlsTlsStream<S>) -> Self {
         Self {
             inner: AutoTlsStreamData::Secure { inner },
+            _keylog: None,
         }
     }
 
     pub fn plain(inner: S) -> Self {
         Self {
             inner: AutoTlsStreamData::Plain { inner },
+            _keylog: None,
         }
+    }
+
+    pub(super) fn with_keylog_lease(mut self, keylog: Option<KeyLogLease>) -> Self {
+        self._keylog = keylog;
+        self
     }
 }
 

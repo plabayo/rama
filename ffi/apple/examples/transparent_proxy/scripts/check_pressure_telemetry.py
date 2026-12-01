@@ -8,6 +8,7 @@ MARKER = "RAMA_PRESSURE_TELEMETRY "
 REQUIRED = (
     "tproxy live-flow counts",
     "flow pressure: occupancy",
+    "flow pressure: live hard cap",
     "flow pressure episode",
     "writer memory pressure",
     "UDP ingress pressure dropped datagram",

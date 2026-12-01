@@ -30,12 +30,29 @@ final class TcpWritePumpCore: @unchecked Sendable {
         init(payload: TcpPayloadSlice) { self.payload = payload }
     }
 
+    /// Queued chunks carried by one transport write, in FIFO order. Every
+    /// chunk keeps its own charge until completion; a merged copy carries its
+    /// own aggregate charge until its last view, here or in the transport, goes.
+    private final class WriteBatch: @unchecked Sendable {
+        let chunks: [ChargedChunk]
+        let data: Data
+        let bytes: Int
+
+        init(chunks: [ChargedChunk], data: Data, bytes: Int) {
+            self.chunks = chunks
+            self.data = data
+            self.bytes = bytes
+        }
+    }
+
     let state = Locked(TcpWriterState())
     let queue: DispatchQueue
     /// Immutable for the pump lifetime. In production this comes from the
     /// engine lease, so a replacement generation cannot change admission or
     /// wake thresholds underneath a retiring write.
     let writePolicy: TcpWritePumpPolicy
+    /// Largest transport write built by merging queued chunks.
+    let mergedWriteMaxBytes: Int
     private let writerMemoryBudget: WriterMemoryBudget
     var aggregateBudget: WriterMemoryBudget { writerMemoryBudget }
     private let queueKey = DispatchSpecificKey<UInt8>()
@@ -99,6 +116,8 @@ final class TcpWritePumpCore: @unchecked Sendable {
         self.queue = queue
         self.writePolicy = writePolicy
         self.writerMemoryBudget = writerMemoryBudget
+        self.mergedWriteMaxBytes = min(
+            writePolicy.maxPendingBytes, writerMemoryBudget.tcpPayloadViewMaxBytes)
         self.lifecycle = initialLifecycle
         self.onDrained = onDrained
         self.doWrite = doWrite
@@ -465,30 +484,19 @@ final class TcpWritePumpCore: @unchecked Sendable {
 
         armStallLocked()
         writing = true
-        guard let chunk = pending.popFront() else { return }
+        guard let batch = takeWriteBatchLocked() else { return }
 
-        doWrite(chunk.data) { [weak self, chunk] error in
+        doWrite(batch.data) { [weak self, batch] error in
             guard let self else { return }
-            let finish: @Sendable () -> Void = { [weak self, chunk] in
+            let finish: @Sendable () -> Void = { [weak self, batch] in
                 guard let self else { return }
-                // If `cancel()` ran while this write was in flight and
-                // its queue cleanup (`pending.removeAll`, `retrying = nil`,
-                // `pendingBytes = 0`, `pendingItems = 0`) landed *before* this
-                // completion,
-                // the transient-retry branch below would silently revive
-                // those fields — pushing `chunk` back onto `pending`,
-                // retaining stale admission accounting and re-arming
-                // `retrying`. No further write fires (the asyncAfter's
-                // `flush()` would bail on `isClosed()`), but the
-                // post-cancel invariant
+                // A completion landing after `cancel()` cleanup must not revive
+                // queue state: retire this batch's charges and stop, keeping
                 // `closed ⇒ pending empty ∧ retrying nil ∧ pendingBytes 0
-                //            ∧ pendingItems 0`
-                // would quietly break — a Heisenbug for any future code
-                // that reads those fields as a "pump is idle" signal.
-                // Drop the completion's result on the floor; we're done.
+                //          ∧ pendingItems 0`.
                 if self.isClosed() {
                     self.writing = false
-                    self.releasePayloadAccounting(bytes: chunk.count)
+                    self.releasePayloadAccounting(bytes: batch.bytes, items: batch.chunks.count)
                     return
                 }
                 self.writing = false
@@ -496,12 +504,12 @@ final class TcpWritePumpCore: @unchecked Sendable {
                     if self.retriesTransientWriteErrors && isTransientWriteBackpressure(error) {
                         self.lastBackpressureError = error
                         let currentDelayMs = self.retrying ?? writeRetryInitialDelayMs
-                        self.pending.pushFront(chunk)
+                        for chunk in batch.chunks.reversed() { self.pending.pushFront(chunk) }
                         self.retrying = min(currentDelayMs * 2, writeRetryMaxDelayMs)
                         self.scheduleRetryLocked(after: currentDelayMs)
                         return
                     }
-                    self.releasePayloadAccounting(bytes: chunk.count)
+                    self.releasePayloadAccounting(bytes: batch.bytes, items: batch.chunks.count)
                     self.terminateLocked(with: error)
                     return
                 }
@@ -509,9 +517,10 @@ final class TcpWritePumpCore: @unchecked Sendable {
                 // exposing released admission capacity to maintenance.
                 _ = self.onActivity()
                 let shouldWake = self.state.withLock { s -> Bool in
-                    precondition(s.pendingBytes >= chunk.count && s.pendingItems >= 1)
-                    s.pendingBytes -= chunk.count
-                    s.pendingItems -= 1
+                    precondition(
+                        s.pendingBytes >= batch.bytes && s.pendingItems >= batch.chunks.count)
+                    s.pendingBytes -= batch.bytes
+                    s.pendingItems -= batch.chunks.count
                     if s.pausedSignaled
                         && s.pendingBytes < self.writePolicy.maxPendingBytes
                         && s.pendingItems < tcpWritePumpMaxPendingItems
@@ -547,6 +556,35 @@ final class TcpWritePumpCore: @unchecked Sendable {
                 self.queue.async(execute: finish)
             }
         }
+    }
+
+    /// Pops the head chunk plus every following chunk that fits within
+    /// `mergedWriteMaxBytes`, so a backlog of small chunks costs one
+    /// transport round trip. A lone chunk, or a copy the aggregate budget
+    /// cannot cover, is written as the head view alone without copying.
+    private func takeWriteBatchLocked() -> WriteBatch? {
+        guard let head = pending.popFront() else { return nil }
+        var chunks = [head]
+        var bytes = head.count
+        while let next = pending.first(), next.count <= mergedWriteMaxBytes - bytes {
+            _ = pending.popFront()
+            chunks.append(next)
+            bytes += next.count
+        }
+        guard chunks.count > 1 else {
+            return WriteBatch(chunks: chunks, data: head.data, bytes: bytes)
+        }
+        guard
+            let merged = writerMemoryBudget.tryMakeOptionalCopy(
+                bytes: bytes,
+                fill: { data in
+                    for chunk in chunks { data.append(chunk.payload.bytes, count: chunk.count) }
+                })
+        else {
+            for chunk in chunks.dropFirst().reversed() { pending.pushFront(chunk) }
+            return WriteBatch(chunks: [head], data: head.data, bytes: head.count)
+        }
+        return WriteBatch(chunks: chunks, data: merged.data, bytes: bytes)
     }
 
     /// Lock-protected admission snapshot, including callback and budget waits.

@@ -298,6 +298,48 @@ macro_rules! __transparent_proxy_ffi_emit {
         /// The caller must uphold *Engine handles* (see `transparent_proxy_ffi!`).
         // SAFETY: unique symbol; see *Linking* on `transparent_proxy_ffi!`.
         #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_engine_udp_write_pump_max_pending_items(
+            engine: *mut RamaTransparentProxyEngine,
+        ) -> usize {
+            if engine.is_null() { return 0; }
+            // SAFETY: as in `rama_transparent_proxy_get_config`.
+            unsafe { &*engine }.udp_write_pump_max_pending_items()
+        }
+
+        /// # Safety
+        ///
+        /// The caller must uphold *Engine handles* (see `transparent_proxy_ffi!`).
+        // SAFETY: unique symbol; see *Linking* on `transparent_proxy_ffi!`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(
+            engine: *mut RamaTransparentProxyEngine,
+        ) -> usize {
+            if engine.is_null() { return 0; }
+            // SAFETY: as in `rama_transparent_proxy_get_config`.
+            unsafe { &*engine }.udp_write_pump_max_pending_bytes()
+        }
+
+        /// UDP datagrams the engine dropped so far, per cause; all zero for
+        /// a null engine.
+        ///
+        /// # Safety
+        ///
+        /// The caller must uphold *Engine handles* (see `transparent_proxy_ffi!`).
+        // SAFETY: unique symbol; see *Linking* on `transparent_proxy_ffi!`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_engine_udp_drop_counts(
+            engine: *mut RamaTransparentProxyEngine,
+        ) -> $crate::ffi::tproxy::UdpDropCounts {
+            if engine.is_null() { return ::std::default::Default::default(); }
+            // SAFETY: as in `rama_transparent_proxy_get_config`.
+            unsafe { &*engine }.udp_drop_counts().into()
+        }
+
+        /// # Safety
+        ///
+        /// The caller must uphold *Engine handles* (see `transparent_proxy_ffi!`).
+        // SAFETY: unique symbol; see *Linking* on `transparent_proxy_ffi!`.
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn rama_transparent_proxy_engine_udp_ingress_per_flow_max_bytes(
             engine: *mut RamaTransparentProxyEngine,
         ) -> usize {
@@ -948,9 +990,10 @@ macro_rules! __transparent_proxy_ffi_emit {
             meta: *const RamaTransparentProxyFlowMeta,
             callbacks: RamaTransparentProxyUdpSessionCallbacks,
         ) -> RamaTransparentProxyUdpSessionResult {
+            // No config to consult: block, as declining a UDP flow can panic the kernel.
             if engine.is_null() {
                 return RamaTransparentProxyUdpSessionResult {
-                    action: RamaTransparentProxyFlowAction::Passthrough,
+                    action: RamaTransparentProxyFlowAction::Blocked,
                     session: ::std::ptr::null_mut(),
                 };
             }

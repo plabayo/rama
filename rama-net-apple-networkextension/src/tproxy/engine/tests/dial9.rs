@@ -206,7 +206,7 @@ fn blocked_and_passthrough_decisions_are_recorded_without_a_bridge() {
     let _slot = recorder_slot();
     let dir = rama_utils::fs::tempdir().unwrap();
     let handler = TestHandler {
-        tcp_matcher: Arc::new(|_| FlowAction::Blocked),
+        udp_matcher: Arc::new(|_| FlowAction::Blocked),
         ..TestHandler::passthrough()
     };
     let engine = build_dial9_engine(handler, dir.path());
@@ -214,13 +214,13 @@ fn blocked_and_passthrough_decisions_are_recorded_without_a_bridge() {
     tcp.flow_id = 41;
     assert!(matches!(
         engine.new_tcp_session(tcp, |_| TcpDeliverStatus::Accepted, || {}, || {}),
-        SessionFlowAction::Blocked
+        SessionFlowAction::Passthrough
     ));
     let mut udp = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp);
     udp.flow_id = 42;
     assert!(matches!(
         engine.new_udp_session(udp, |_| {}, |_| {}, || {}),
-        SessionFlowAction::Passthrough
+        SessionFlowAction::Blocked
     ));
     engine.stop(0);
     let bytes = std::fs::read(dir.path().join("trace.0.bin")).unwrap();
@@ -252,7 +252,7 @@ fn blocked_and_passthrough_decisions_are_recorded_without_a_bridge() {
         })
         .unwrap();
     decisions.sort();
-    assert_eq!(decisions, [(41, 1), (42, 2)]);
+    assert_eq!(decisions, [(41, 2), (42, 1)]);
     assert_eq!(count_dial9_events(dir.path(), "TproxyFlowOpened"), 0);
 }
 

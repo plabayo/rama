@@ -16,7 +16,7 @@ use rama_core::{
 use rama_net::address::SocketAddress;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Charge, Queued, SharedQueueBudget};
+use super::{Charge, DemuxDrops, DropCause, Queued, SharedQueueBudget};
 use crate::{DatagramSocket, DatagramSocketExt as _, RetainedDatagram};
 
 struct Bound<T> {
@@ -41,6 +41,7 @@ pub(super) struct Reader {
     /// The demux's queued bytes, within `queued_bytes`.
     pub(super) queued: Arc<AtomicUsize>,
     pub(super) shared: Option<SharedQueueBudget>,
+    pub(super) drops: DemuxDrops,
     pub(super) queued_bytes: usize,
     pub(super) receive_bytes: usize,
 }
@@ -134,21 +135,27 @@ async fn read<S: DatagramSocket>(
         };
         if let Err(error) = metadata.validate(buffer.len()) {
             tracing::trace!(%error, %local, peer = %metadata.peer, "dropped invalid datagram");
+            reader.drops.record(DropCause::Invalid, 1);
             continue;
         }
-        let Some(charge) = Charge::try_new(
+        let charge = match Charge::try_new(
             &reader.queued,
             reader.shared.as_ref(),
             metadata.len,
             reader.queued_bytes,
-        ) else {
-            tracing::trace!(
-                %local,
-                peer = %metadata.peer,
-                len = metadata.len,
-                "dropped datagram: queued bytes budget full"
-            );
-            continue;
+        ) {
+            Ok(charge) => charge,
+            Err(full) => {
+                tracing::trace!(
+                    %local,
+                    peer = %metadata.peer,
+                    len = metadata.len,
+                    ?full,
+                    "dropped datagram: queued bytes budget full"
+                );
+                reader.drops.record(full.cause(), metadata.segment_count());
+                continue;
+            }
         };
         metadata.local = local;
         metadata.original_destination = Some(local);

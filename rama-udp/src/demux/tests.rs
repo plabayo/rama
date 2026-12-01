@@ -9,6 +9,13 @@ use rama_core::{
     error::BoxErrorExt as _,
     graceful::{Cause, Scope},
     service::service_fn,
+    telemetry::tracing::{
+        self,
+        field::{Field, Visit},
+        span,
+        subscriber::Interest,
+        test_utils::prepare_for_captures,
+    },
 };
 use rama_net::{address::HostWithPort, client::ConnectorTarget, stream::Socket};
 use rama_utils::octets::kib;
@@ -22,7 +29,10 @@ use {
     rama_net::socket::SocketOptions,
 };
 
-use super::*;
+use super::{
+    drops::{SUMMARY_INTERVAL, SummaryGate},
+    *,
+};
 use crate::{
     DatagramSenderExt as _, UdpPacketSender, UdpPacketSocket,
     proxy::{DatagramForwardService, DatagramToProxyBridge, EcnPolicy},
@@ -31,13 +41,17 @@ use crate::{
 
 const LIMIT: Duration = Duration::from_secs(20);
 
+fn bytes(receive: usize, association: usize, queued: usize) -> DemuxBytes {
+    let n = |bytes| NonZeroUsize::new(bytes).unwrap();
+    DemuxBytes::new(n(receive), n(association), n(queued)).unwrap()
+}
+
 fn config() -> DemuxConfig {
     DemuxConfig {
         associations: NonZeroUsize::new(4).unwrap(),
         queue: NonZeroUsize::new(4).unwrap(),
         idle_timeout: Duration::from_secs(30),
-        receive_bytes: NonZeroUsize::new(2048).unwrap(),
-        queued_bytes: NonZeroUsize::new(kib(64)).unwrap(),
+        bytes: bytes(2048, kib(16), kib(64)),
     }
 }
 
@@ -883,7 +897,7 @@ async fn queued_bytes_stay_within_the_budget() {
                 DemuxConfig {
                     associations: NonZeroUsize::new(8).unwrap(),
                     queue: NonZeroUsize::new(64).unwrap(),
-                    queued_bytes: NonZeroUsize::new(4096).unwrap(),
+                    bytes: bytes(1000, 1000, 4096),
                     ..config()
                 },
             )
@@ -905,7 +919,7 @@ async fn queued_bytes_stay_within_the_budget() {
             .unwrap();
         let mut last = sockets.recv().await.unwrap();
         assert_eq!(next(&mut last).await, [1; 96]);
-        // Each association holds its first datagram only, beyond its share.
+        // Each association holds one datagram: its byte limit.
         assert_eq!(held.queued(), 4000);
         assert_eq!(next(&mut associations[0]).await, [7; 1000]);
         assert_eq!(queued(&mut associations[0]), None);
@@ -1109,13 +1123,15 @@ async fn a_destination_without_a_reply_socket_is_dropped() {
             refuse: true,
             ..MemoryBinder::new(client_address)
         };
-        let mut sockets =
-            serve_demux(DatagramDemux::new(listener, config()).with_reply_sockets(binder));
+        let (mut sockets, drops) =
+            serve_counted(DatagramDemux::new(listener, config()).with_reply_sockets(binder));
         // The redirected datagram, queued first, opened no association.
         let mut direct = sockets.recv().await.unwrap();
         assert_eq!(direct.local_addr().unwrap(), SocketAddress::local_ipv4(443));
         assert_eq!(next(&mut direct).await, b"direct");
         sockets.try_recv().unwrap_err();
+        let counts = drops.counts();
+        assert_eq!((counts.no_reply_socket, counts.total()), (1, 1));
     })
     .await
     .unwrap();
@@ -1207,7 +1223,7 @@ async fn a_redirect_from_this_host_gets_no_reply_socket() {
             source: host_addresses,
             cached: None,
         };
-        let mut sockets = serve_demux(demux);
+        let (mut sockets, drops) = serve_counted(demux);
         // Those from this host, queued first, opened no association.
         let mut association = sockets.recv().await.unwrap();
         assert_eq!(association.local_addr().unwrap(), elsewhere);
@@ -1215,6 +1231,8 @@ async fn a_redirect_from_this_host_gets_no_reply_socket() {
         let bound_at: Vec<_> = binder.take().into_iter().map(|(local, _)| local).collect();
         assert_eq!(bound_at, [elsewhere]);
         sockets.try_recv().unwrap_err();
+        let counts = drops.counts();
+        assert_eq!((counts.redirected_from_host, counts.total()), (3, 3));
     })
     .await
     .unwrap();
@@ -1234,10 +1252,9 @@ async fn datagrams_through_a_reply_socket_stay_within_the_budget() {
             DatagramDemux::new(
                 listener,
                 DemuxConfig {
-                    // One association: its share is the whole budget.
                     associations: NonZeroUsize::new(1).unwrap(),
                     queue: NonZeroUsize::new(64).unwrap(),
-                    queued_bytes: NonZeroUsize::new(1000).unwrap(),
+                    bytes: bytes(1000, 1000, 1000),
                     ..config()
                 },
             )
@@ -1383,8 +1400,8 @@ async fn a_tproxy_redirect_to_this_host_is_not_bridged_back_into_it() {
     );
 }
 
-/// A stalled association holds at most its share of the budget, or one datagram, so another
-/// destination still gets its association and its datagrams.
+/// A stalled association holds at most its byte limit, so another destination still gets its
+/// association and its datagrams, up to the largest the demux receives.
 #[tokio::test]
 async fn a_held_association_leaves_room_for_the_others() {
     timeout(LIMIT, async {
@@ -1393,7 +1410,6 @@ async fn a_held_association_leaves_room_for_the_others() {
             inject(&listener, peer(1), &[1; 900]);
         }
         inject(&listener, peer(2), &[2; 900]);
-        // Larger than a share: as the first of its association it still fits.
         inject(&listener, peer(3), &[3; 1500]);
         let queued_bytes = gauge();
         let mut sockets = serve_demux(
@@ -1402,7 +1418,7 @@ async fn a_held_association_leaves_room_for_the_others() {
                 DemuxConfig {
                     associations: NonZeroUsize::new(4).unwrap(),
                     queue: NonZeroUsize::new(64).unwrap(),
-                    queued_bytes: NonZeroUsize::new(4000).unwrap(),
+                    bytes: bytes(1500, 1500, 4000),
                     ..config()
                 },
             )
@@ -1414,7 +1430,7 @@ async fn a_held_association_leaves_room_for_the_others() {
         assert_eq!(next(&mut other).await, [2; 900]);
         let mut large = sockets.recv().await.unwrap();
         assert_eq!(next(&mut large).await, [3; 1500]);
-        assert_eq!(queued_bytes.queued(), 900, "beyond its share, one datagram");
+        assert_eq!(queued_bytes.queued(), 900, "within its limit, one datagram");
         assert_eq!(next(&mut held).await, [1; 900]);
         assert_eq!(queued(&mut held), None);
     })
@@ -1438,7 +1454,7 @@ async fn demuxes_sharing_a_budget_stay_within_it_together() {
                 listener,
                 DemuxConfig {
                     associations: NonZeroUsize::new(4).unwrap(),
-                    queued_bytes: NonZeroUsize::new(4000).unwrap(),
+                    bytes: bytes(1000, 1000, 4000),
                     ..config()
                 },
             )
@@ -1476,33 +1492,439 @@ async fn demuxes_sharing_a_budget_stay_within_it_together() {
     .unwrap();
 }
 
-/// An association holding nothing takes a datagram larger than its share: otherwise a share
-/// smaller than one datagram would starve it for good.
+/// Byte bounds that leave an association less than one datagram of the receive size, or the
+/// demux less than one association's bytes, are rejected.
+#[test]
+fn byte_bounds_below_one_datagram_per_association_are_rejected() {
+    let n = |bytes| NonZeroUsize::new(bytes).unwrap();
+    assert_eq!(
+        DemuxBytes::new(n(2048), n(2047), n(kib(64))).unwrap_err(),
+        InvalidDemuxBytes::AssociationBelowReceive
+    );
+    assert_eq!(
+        DemuxBytes::new(n(2048), n(4096), n(4095)).unwrap_err(),
+        InvalidDemuxBytes::QueuedBelowAssociation
+    );
+    let tight = DemuxBytes::new(n(2048), n(2048), n(2048)).unwrap();
+    assert_eq!(
+        (tight.receive(), tight.association(), tight.queued()),
+        (n(2048), n(2048), n(2048))
+    );
+}
+
+/// With every association open and each bounded to one datagram of the receive size, each
+/// still queues one such datagram, and a second one beyond that is dropped.
 #[tokio::test]
-async fn an_idle_association_takes_a_datagram_larger_than_its_share() {
+async fn every_association_at_the_limit_queues_a_largest_datagram() {
     timeout(LIMIT, async {
-        let (client, listener) = listener();
-        let listening = listener.local_addr().unwrap();
-        let mut sockets = serve(
+        let (_client, listener) = listener();
+        for last in 1..=4 {
+            inject(&listener, peer(last), &[last; 2048]);
+            inject(&listener, peer(last), &[0; 2048]);
+        }
+        let held = gauge();
+        let demux = DatagramDemux::new(
             listener,
             DemuxConfig {
                 associations: NonZeroUsize::new(4).unwrap(),
-                queued_bytes: NonZeroUsize::new(4000).unwrap(),
+                queue: NonZeroUsize::new(64).unwrap(),
+                // Room for one more datagram, so only the association bounds drop one.
+                bytes: bytes(2048, 2048, 5 * 2048),
                 ..config()
             },
+        )
+        .with_shared_budget(held.clone());
+        let drops = demux.drops();
+        let mut sockets = serve_demux(demux);
+        let mut associations = Vec::new();
+        for _ in 0..4 {
+            associations.push(sockets.recv().await.unwrap());
+        }
+        settle(&drops, 4).await;
+        assert_eq!(held.queued(), 4 * 2048);
+        for association in &mut associations {
+            let from = association.peer_addr().unwrap();
+            let last = (1..=4).find(|last| peer(*last) == from).unwrap();
+            assert_eq!(next(association).await, [last; 2048]);
+            assert_eq!(queued(association), None);
+        }
+        let counts = drops.counts();
+        assert_eq!((counts.association_bytes, counts.total()), (4, 4));
+        assert_eq!(held.queued(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// Wait until `drops` counted `total` datagrams.
+async fn settle(drops: &DemuxDrops, total: u64) {
+    while drops.counts().total() < total {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Serve `demux` and hand back its drop counts too.
+fn serve_counted(demux: DatagramDemux<MemoryDatagramSocket>) -> (Sockets, DemuxDrops) {
+    let drops = demux.drops();
+    (serve_demux(demux), drops)
+}
+
+/// The first association opened by `sockets`, with `payload` as its next datagram.
+async fn expect_association(sockets: &mut Sockets, from: SocketAddress, payload: &[u8]) {
+    let mut association = sockets.recv().await.unwrap();
+    assert_eq!(association.peer_addr().unwrap(), from);
+    assert_eq!(next(&mut association).await, payload);
+}
+
+#[tokio::test]
+async fn a_peer_beyond_the_association_limit_counts_as_such() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        inject(&listener, peer(1), b"open");
+        inject(&listener, peer(2), b"beyond");
+        inject(&listener, peer(1), b"more");
+        let (mut sockets, drops) = serve_counted(DatagramDemux::new(
+            listener,
+            DemuxConfig {
+                associations: NonZeroUsize::MIN,
+                ..config()
+            },
+        ));
+        let mut open = sockets.recv().await.unwrap();
+        assert_eq!(next(&mut open).await, b"open");
+        assert_eq!(next(&mut open).await, b"more");
+        let counts = drops.counts();
+        assert_eq!((counts.association_limit, counts.total()), (1, 1));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_datagram_beyond_an_associations_bytes_counts_as_such() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        inject(&listener, peer(1), &[1; 2048]);
+        inject(&listener, peer(1), &[1; 1]);
+        inject(&listener, peer(2), &[2; 2048]);
+        let (mut sockets, drops) = serve_counted(DatagramDemux::new(
+            listener,
+            DemuxConfig {
+                bytes: bytes(2048, 2048, kib(64)),
+                ..config()
+            },
+        ));
+        let mut full = sockets.recv().await.unwrap();
+        expect_association(&mut sockets, peer(2), &[2; 2048]).await;
+        assert_eq!(next(&mut full).await, [1; 2048]);
+        assert_eq!(queued(&mut full), None);
+        let counts = drops.counts();
+        assert_eq!((counts.association_bytes, counts.total()), (1, 1));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_datagram_beyond_an_associations_queue_counts_as_such() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        for payload in [b"1", b"2", b"3"] {
+            inject(&listener, peer(1), payload);
+        }
+        inject(&listener, peer(2), b"other");
+        let (mut sockets, drops) = serve_counted(DatagramDemux::new(
+            listener,
+            DemuxConfig {
+                queue: NonZeroUsize::new(2).unwrap(),
+                ..config()
+            },
+        ));
+        let mut full = sockets.recv().await.unwrap();
+        expect_association(&mut sockets, peer(2), b"other").await;
+        assert_eq!(next(&mut full).await, b"1");
+        assert_eq!(next(&mut full).await, b"2");
+        assert_eq!(queued(&mut full), None);
+        let counts = drops.counts();
+        assert_eq!((counts.association_queue, counts.total()), (1, 1));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_datagram_beyond_the_demux_bytes_counts_as_such() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        inject(&listener, peer(1), &[1; 1000]);
+        inject(&listener, peer(2), &[2; 1000]);
+        inject(&listener, peer(3), &[3; 1]);
+        let (mut sockets, drops) = serve_counted(DatagramDemux::new(
+            listener,
+            DemuxConfig {
+                bytes: bytes(1000, 1000, 2000),
+                ..config()
+            },
+        ));
+        let mut first = sockets.recv().await.unwrap();
+        expect_association(&mut sockets, peer(2), &[2; 1000]).await;
+        settle(&drops, 1).await;
+        assert_eq!(next(&mut first).await, [1; 1000]);
+        let counts = drops.counts();
+        assert_eq!((counts.queued_bytes, counts.total()), (1, 1));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_datagram_beyond_the_shared_budget_counts_as_such() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        inject(&listener, peer(1), &[1; 999]);
+        inject(&listener, peer(2), &[2; 2]);
+        inject(&listener, peer(3), &[3; 1]);
+        let (mut sockets, drops) = serve_counted(
+            DatagramDemux::new(listener, config())
+                .with_shared_budget(SharedQueueBudget::new(NonZeroUsize::new(1000).unwrap())),
         );
-        let mut sender = client.create_sender();
-        sender
-            .send(SendDatagram::new(listening, &[1; 1500]))
-            .await
-            .unwrap();
-        let mut association = sockets.recv().await.unwrap();
-        assert_eq!(next(&mut association).await, [1; 1500]);
-        sender
-            .send(SendDatagram::new(listening, &[2; 1500]))
-            .await
-            .unwrap();
-        assert_eq!(next(&mut association).await, [2; 1500]);
+        let mut first = sockets.recv().await.unwrap();
+        expect_association(&mut sockets, peer(3), &[3; 1]).await;
+        assert_eq!(next(&mut first).await, [1; 999]);
+        let counts = drops.counts();
+        assert_eq!((counts.shared_budget, counts.total()), (1, 1));
+    })
+    .await
+    .unwrap();
+}
+
+/// Datagrams that are invalid, or redirected where no socket answers, count per cause, and
+/// demuxes that share their counts count together.
+#[tokio::test]
+async fn invalid_and_unanswerable_datagrams_count_as_such() {
+    timeout(LIMIT, async {
+        let drops = DemuxDrops::new();
+        let (_client, cutting) = listener();
+        let mut cut = DatagramMetadata::empty();
+        cut.peer = peer(1);
+        cut.local = SocketAddress::local_ipv4(443);
+        cut.truncated = true;
+        cut.original_len = 2;
+        cutting.inject_received(b"x".to_vec(), cut).unwrap();
+        inject(&cutting, peer(2), b"fine");
+        let mut sockets =
+            serve_demux(DatagramDemux::new(cutting, config()).with_drops(drops.clone()));
+        expect_association(&mut sockets, peer(2), b"fine").await;
+        let (_client, redirecting) = listener();
+        inject_redirected(
+            &redirecting,
+            peer(3),
+            SocketAddress::new(OTHER_IP, 8443),
+            b"x",
+        );
+        inject(&redirecting, peer(4), b"fine");
+        let mut sockets =
+            serve_demux(DatagramDemux::new(redirecting, config()).with_drops(drops.clone()));
+        expect_association(&mut sockets, peer(4), b"fine").await;
+        let counts = drops.counts();
+        assert_eq!(
+            (counts.invalid, counts.unanswerable, counts.total()),
+            (1, 1, 2)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// The fields of one drop summary that a test reads.
+#[derive(Debug, Default, Clone, Copy)]
+struct Summary {
+    invalid: u64,
+    all_demuxes_since_last_summary: u64,
+}
+
+impl Visit for Summary {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "invalid" => self.invalid = value,
+            "all_demuxes_since_last_summary" => self.all_demuxes_since_last_summary = value,
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+}
+
+/// Collects the drop summaries logged on the thread it is the default of.
+struct Summaries(Arc<Mutex<Vec<Summary>>>);
+
+impl Summaries {
+    /// A collector set as this thread's default, and the summaries it collects.
+    fn capture() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<Summary>>>) {
+        prepare_for_captures();
+        let summaries = Arc::default();
+        let guard = tracing::subscriber::set_default(Self(Arc::clone(&summaries)));
+        (guard, summaries)
+    }
+}
+
+impl tracing::Subscriber for Summaries {
+    fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "rama_udp::demux::drops"
+    }
+
+    fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut summary = Summary::default();
+            event.record(&mut summary);
+            self.0.lock().push(summary);
+        }
+    }
+
+    fn enter(&self, _span: &span::Id) {}
+
+    fn exit(&self, _span: &span::Id) {}
+}
+
+/// A gate of its own, so that drops of tests running alongside do not use up its interval.
+fn gate() -> &'static SummaryGate {
+    Box::leak(Box::new(SummaryGate::new()))
+}
+
+/// A burst of drops logs one summary per interval, however many datagrams it drops.
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_drops_logs_one_summary_per_interval() {
+    let (_capture, summaries) = Summaries::capture();
+    let (client, listener) = listener();
+    let listening = listener.local_addr().unwrap();
+    inject(&listener, peer(1), b"open");
+    let mut sender = client.create_sender();
+    let (mut sockets, drops) = serve_counted(
+        DatagramDemux::new(
+            listener,
+            DemuxConfig {
+                associations: NonZeroUsize::MIN,
+                ..config()
+            },
+        )
+        .with_drops(DemuxDrops::with_gate(gate())),
+    );
+    let _open = sockets.recv().await.unwrap();
+    let mut burst = async |total| {
+        for _ in 0..50 {
+            sender
+                .send(SendDatagram::new(listening, b"beyond"))
+                .await
+                .unwrap();
+        }
+        settle(&drops, total).await;
+        summaries.lock().len()
+    };
+    assert_eq!(burst(50).await, 1);
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(burst(100).await, 1, "within the interval");
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(burst(150).await, 2, "once the interval passed");
+    assert_eq!(drops.counts().association_limit, 150);
+}
+
+/// A truncated receive from `from`, which every demux drops as invalid.
+fn inject_invalid(listener: &MemoryDatagramSocket, from: SocketAddress) {
+    let mut metadata = DatagramMetadata::empty();
+    metadata.peer = from;
+    metadata.local = SocketAddress::local_ipv4(443);
+    metadata.truncated = true;
+    listener.inject_received(b"x".to_vec(), metadata).unwrap();
+}
+
+/// Demuxes opened one per flow, each counting on its own, log one summary per interval
+/// between them, which tells how many datagrams all of them dropped since the last.
+#[tokio::test(start_paused = true)]
+async fn demuxes_opened_per_flow_log_one_summary_per_interval_between_them() {
+    let (_capture, summaries) = Summaries::capture();
+    let gate = gate();
+    let mut flows = Vec::new();
+    let mut drop_one = async || {
+        let (client, listener) = listener();
+        inject_invalid(&listener, peer(1));
+        let demux = DatagramDemux::new(listener, config()).with_drops(DemuxDrops::with_gate(gate));
+        let (sockets, drops) = serve_counted(demux);
+        settle(&drops, 1).await;
+        assert_eq!(drops.counts().invalid, 1, "each demux counts its own");
+        flows.push((client, sockets));
+    };
+    for _ in 0..20 {
+        drop_one().await;
+    }
+    assert_eq!(summaries.lock().len(), 1, "within the interval");
+    advance(SUMMARY_INTERVAL).await;
+    drop_one().await;
+    let summaries = summaries.lock();
+    assert_eq!(summaries.len(), 2, "once the interval passed");
+    assert_eq!(summaries[0].all_demuxes_since_last_summary, 1);
+    assert_eq!(
+        (
+            summaries[1].invalid,
+            summaries[1].all_demuxes_since_last_summary
+        ),
+        (1, 20),
+        "this demux's count, and every drop since the first summary"
+    );
+}
+
+/// A coalesced receive dropped whole counts each of its datagrams; an invalid one counts once.
+#[tokio::test]
+async fn a_dropped_coalesced_receive_counts_each_datagram() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        let group = |from: SocketAddress, len: usize| {
+            let mut metadata = DatagramMetadata::empty();
+            metadata.peer = from;
+            metadata.local = SocketAddress::local_ipv4(443);
+            metadata.segment_size = NonZeroUsize::new(10);
+            listener.inject_received(vec![0; len], metadata).unwrap();
+        };
+        inject(&listener, peer(1), b"open");
+        group(peer(1), 30);
+        group(peer(2), 25);
+        let mut cut = DatagramMetadata::empty();
+        cut.peer = peer(3);
+        cut.local = SocketAddress::local_ipv4(443);
+        cut.segment_size = NonZeroUsize::new(10);
+        cut.truncated = true;
+        listener.inject_received(vec![0; 30], cut).unwrap();
+        let (mut sockets, drops) = serve_counted(DatagramDemux::new(
+            listener,
+            DemuxConfig {
+                associations: NonZeroUsize::MIN,
+                queue: NonZeroUsize::MIN,
+                ..config()
+            },
+        ));
+        let _open = sockets.recv().await.unwrap();
+        settle(&drops, 7).await;
+        let counts = drops.counts();
+        assert_eq!(
+            (
+                counts.association_queue,
+                counts.association_limit,
+                counts.invalid,
+                counts.total()
+            ),
+            (3, 3, 1, 7)
+        );
     })
     .await
     .unwrap();

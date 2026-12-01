@@ -387,6 +387,7 @@ mod tests {
             TlsMitmRelayErrorKind,
         },
         server::{TlsAcceptorData, TlsAcceptorLayer},
+        tests::keylog::RecordingKeyLog,
     };
 
     fn hello_with_sni(sni: &Domain) -> ClientHello {
@@ -778,6 +779,70 @@ mod tests {
         drop(bridged);
         drop(ingress_tls);
         drop(upstream_handle.await);
+    }
+
+    /// Both legs of a bridged flow lease the relay's sink; cached ingress acceptors are
+    /// no user once their flows are gone, and lease again when reused.
+    #[tokio::test]
+    async fn relayed_flows_lease_the_relay_keylog_sink() {
+        let (cert_chain, private_key) = generate_server_auth(GeneratedServerAuthConfig::default())
+            .expect("generate private upstream identity");
+        let trust_anchor = cert_chain.last().expect("certificate chain").clone();
+        let upstream =
+            TlsAcceptorLayer::new(TlsServerConfig::new().with_single_cert(ServerAuthData {
+                cert_chain,
+                private_key,
+                ocsp: None,
+            }))
+            .into_layer(EchoService::new());
+        let sink = Arc::new(RecordingKeyLog::default());
+        let relay = TlsMitmRelay::try_new_with_self_signed_issuer(&SelfSignedCaConfig::default())
+            .expect("build MITM relay")
+            .with_keylog_intent(KeyLogIntent::Custom(sink.clone()))
+            .with_egress_server_auth(
+                TlsMitmEgressServerAuth::new()
+                    .with_server_verify(ServerVerifyMode::Auto)
+                    .try_with_server_trust_anchors([trust_anchor])
+                    .expect("configure private upstream trust"),
+            );
+
+        for flow in 0..2 {
+            let (client_io, relay_ingress_io) = tokio::io::duplex(usize::MAX);
+            let (relay_egress_io, upstream_io) = tokio::io::duplex(usize::MAX);
+            let upstream = upstream.clone();
+            let upstream_handle =
+                tokio::spawn(async move { upstream.serve(ServiceInput::new(upstream_io)).await });
+            let relay_ingress = ServiceInput::new(relay_ingress_io);
+            relay_ingress
+                .extensions()
+                .insert(ConnectorTarget(HostWithPort::new(
+                    Domain::tld_localhost().into_host(),
+                    443,
+                )));
+            let client = TlsConnectorData::try_from(
+                &TlsClientConfig::new()
+                    .with_server_verify(ServerVerifyMode::Disable)
+                    .with_keylog(KeyLogIntent::Disabled),
+            )
+            .expect("build client TLS config");
+            let before = sink.lines();
+            let (relay_result, client_result) = tokio::join!(
+                relay.handshake(
+                    BridgeIo(relay_ingress, ServiceInput::new(relay_egress_io)),
+                    None,
+                ),
+                tls_connect(ServiceInput::new(client_io), Some(client)),
+            );
+            let bridged = relay_result.expect("relay handshake");
+            assert!(sink.lines() > before, "flow {flow}: both legs log");
+            assert_eq!(sink.users(), 2, "flow {flow}: ingress and egress sessions");
+            drop(bridged);
+            drop(client_result);
+            drop(upstream_handle.await);
+            assert_eq!(sink.users(), 0, "flow {flow}: gone with its sessions");
+        }
+        assert_eq!(sink.acquires(), sink.releases());
+        assert_eq!(sink.idle_lines(), 0, "every line arrived while in use");
     }
 
     /// Relay a client that targets `target` to an upstream whose leaf names

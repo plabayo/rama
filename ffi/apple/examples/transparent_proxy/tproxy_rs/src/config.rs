@@ -34,7 +34,7 @@ pub struct DemoProxyConfig {
     // opt back into Nagle for experiments.
     pub tcp_no_delay: bool,
     pub exclude_domains: Vec<String>,
-    /// Extra UDP destination ports declined before Rama claims the flow.
+    /// Extra UDP destination ports passed through, relayed untouched by the engine.
     /// Used by the signed macOS modern-callback E2E; production defaults empty.
     pub udp_passthrough_ports: Vec<u16>,
     /// Exact UDP destinations blocked before the normal example policy runs.
@@ -61,6 +61,14 @@ pub struct DemoProxyConfig {
     /// 10 ms; larger values are useful for observability and loaded-system
     /// integration tests without changing the coordinator's semantics.
     pub udp_ingress_probe_lease_ms: Option<u64>,
+    /// Optional per-flow UDP queue caps for the engine builder; absent keeps
+    /// the engine defaults. Out-of-range values fail engine construction.
+    pub udp_channel_capacity: Option<usize>,
+    pub udp_write_pump_max_pending_items: Option<usize>,
+    pub udp_write_pump_max_pending_bytes: Option<usize>,
+    /// Decline UDP the handler passes through instead of relaying it. Declining
+    /// UDP can panic the kernel; this exists for tests of the decline path.
+    pub udp_passthrough_decline: bool,
     // Optional inline PEM overrides — if both are set they bypass the System Keychain.
     // Intended for environments (e.g. e2e test runners) that lack keychain access.
     // The production app leaves these unset and always uses the System Keychain.
@@ -179,6 +187,10 @@ impl Default for DemoProxyConfig {
             evidence_run_uuid: None,
             udp_e2e_diagnostic_endpoints: Vec::new(),
             udp_ingress_probe_lease_ms: None,
+            udp_channel_capacity: None,
+            udp_write_pump_max_pending_items: None,
+            udp_write_pump_max_pending_bytes: None,
+            udp_passthrough_decline: false,
             ca_cert_pem: None,
             ca_key_pem: None,
             xpc_service_name: None,
@@ -304,6 +316,9 @@ mod tests {
                 "evidence_run_uuid":"12345678-1234-4234-8234-123456789abc",
                 "udp_e2e_diagnostic_endpoints":["1.1.1.1:53","8.8.8.8:53"]
                 ,"udp_ingress_probe_lease_ms":500
+                ,"udp_channel_capacity":128
+                ,"udp_write_pump_max_pending_items":1024
+                ,"udp_write_pump_max_pending_bytes":1048576
                 ,"tcp_write_pump_max_pending_bytes":16384
                 ,"tcp_payload_view_max_bytes":262144
             }"#,
@@ -323,6 +338,9 @@ mod tests {
         );
         assert_eq!(config.udp_e2e_diagnostic_endpoints.len(), 2);
         assert_eq!(config.udp_ingress_probe_lease_ms, Some(500));
+        assert_eq!(config.udp_channel_capacity, Some(128));
+        assert_eq!(config.udp_write_pump_max_pending_items, Some(1_024));
+        assert_eq!(config.udp_write_pump_max_pending_bytes, Some(1_048_576));
         assert_eq!(config.tcp_write_pump_max_pending_bytes, Some(16_384));
         assert_eq!(config.tcp_payload_view_max_bytes, Some(262_144));
     }

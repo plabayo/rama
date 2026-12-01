@@ -31,6 +31,19 @@ final class FFIAbiLayoutTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RamaTransparentProxyInitConfig>.alignment, 8)
     }
 
+    func testUdpDropCountsLayout() {
+        XCTAssertEqual(MemoryLayout<RamaTransparentProxyUdpDropCounts>.size, 48)
+        XCTAssertEqual(MemoryLayout<RamaTransparentProxyUdpDropCounts>.alignment, 8)
+        XCTAssertEqual(
+            MemoryLayout<RamaTransparentProxyUdpDropCounts>.offset(of: \.ingress_flow_bytes), 8)
+        XCTAssertEqual(
+            MemoryLayout<RamaTransparentProxyUdpDropCounts>.offset(of: \.ingress_global_items), 24)
+        XCTAssertEqual(
+            MemoryLayout<RamaTransparentProxyUdpDropCounts>.offset(of: \.ingress_closed), 32)
+        XCTAssertEqual(
+            MemoryLayout<RamaTransparentProxyUdpDropCounts>.offset(of: \.egress_closed), 40)
+    }
+
     func testFixedWidthStatusEnumLayout() {
         XCTAssertEqual(MemoryLayout<RamaTcpDeliverStatus>.size, 1)
         XCTAssertEqual(MemoryLayout<RamaPromoteConfirmStatus>.size, 1)

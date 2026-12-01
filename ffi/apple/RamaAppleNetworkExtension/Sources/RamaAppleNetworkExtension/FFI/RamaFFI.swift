@@ -51,12 +51,15 @@ struct RamaTransparentProxyConfigBridge {
     var flowPressureLowWater: UInt32
     var flowPressureIdleFloorMs: UInt32
     var liveFlowHardCap: UInt32
-    /// Effective builder-owned UDP idle timeout. Zero disables both the Rust
-    /// service timer and Swift's independent kernel-flow watchdog.
-    var udpIdleTimeoutMs: UInt64 = 60_000
+    /// Effective builder-owned UDP idle timeout. Zero (the default) disables
+    /// both the Rust service timer and Swift's independent kernel-flow watchdog.
+    var udpIdleTimeoutMs: UInt64 = 0
     /// Effective Rust UDP ingress limits. Swift mirrors these exactly for the
     /// pre-queue Apple callback staging bound of the same engine generation.
     var udpChannelCapacity: Int = 32
+    /// Effective per-flow Swift UDP write-pump caps from the engine builder.
+    var udpWritePumpMaxPendingItems: Int = udpWritePumpMaxPending
+    var udpWritePumpMaxPendingBytes: Int = udpWritePumpMaxRetainedBytes
     var udpIngressPerFlowMaxBytes: Int = 256 * 1024
     var udpIngressGlobalMaxBytes: Int = 16 * 1024 * 1024
     /// Exact process/core-lifetime payload and item envelope shared by every Swift
@@ -70,14 +73,14 @@ struct RamaTransparentProxyConfigBridge {
     var tcpStartLatencyBreakerCloseP95Ms: UInt32
     var tcpPressureConnectTimeoutMs: UInt32
     var tcpBreakerConnectTimeoutMs: UInt32
-    /// When the provider declines a flow for its own reasons (start cap /
+    /// When the provider declines a TCP flow for its own reasons (start cap /
     /// breaker, or a missing session), hand it to the kernel untouched instead
     /// of blocking it. `true` (Passthrough, fail open) is the default; see
     /// `FlowRefusalAction` on the Rust side.
     var flowRefusalPassthrough: Bool
-    /// Same for UDP flows; `nil` inherits `flowRefusalPassthrough`.
-    /// Rust always sends a resolved value.
-    var udpFlowRefusalPassthrough: Bool? = nil
+    /// Same for UDP flows, independent of `flowRefusalPassthrough`. `false`
+    /// (Block) is the default: declining a UDP flow can panic the kernel.
+    var udpFlowRefusalPassthrough: Bool = false
 }
 
 /// Log and decide fail-open (passthrough) vs fail-closed (blocked) for a flow the
@@ -736,6 +739,10 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
                 udpIdleTimeoutMs: rama_transparent_proxy_engine_udp_idle_timeout_ms(p),
                 udpChannelCapacity: clampedFFISizeToInt(
                     rama_transparent_proxy_engine_udp_channel_capacity(p)),
+                udpWritePumpMaxPendingItems: clampedFFISizeToInt(
+                    rama_transparent_proxy_engine_udp_write_pump_max_pending_items(p)),
+                udpWritePumpMaxPendingBytes: clampedFFISizeToInt(
+                    rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(p)),
                 udpIngressPerFlowMaxBytes: clampedFFISizeToInt(
                     rama_transparent_proxy_engine_udp_ingress_per_flow_max_bytes(p)),
                 udpIngressGlobalMaxBytes: clampedFFISizeToInt(
@@ -756,6 +763,13 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
                 flowRefusalPassthrough: out.flow_refusal_action == 1,
                 udpFlowRefusalPassthrough: out.udp_flow_refusal_action == 1
             )
+        }
+    }
+
+    /// Rust-side UDP drops of this engine so far; zero once it stopped.
+    func udpDropCounts() -> RamaUdpDropCountsBridge {
+        lifetime.withEngine(default: RamaUdpDropCountsBridge()) { p in
+            RamaUdpDropCountsBridge(rama_transparent_proxy_engine_udp_drop_counts(p))
         }
     }
 
@@ -869,7 +883,7 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
         onClientReadDemand: @escaping (UInt64) -> Void,
         onServerClosed: @escaping () -> Void,
         flowRefusalPolicy: FlowRefusalPolicy = FlowRefusalPolicy(
-            passthrough: defaultUdpFlowRefusalPassthrough ?? defaultFlowRefusalPassthrough)
+            passthrough: defaultUdpFlowRefusalPassthrough)
     ) -> RamaTransparentProxyUdpSessionDecision {
         let decision: RamaTransparentProxyUdpSessionDecision? = lifetime.withEngine(
             default: nil

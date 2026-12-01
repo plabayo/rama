@@ -95,11 +95,6 @@ fn builder_without_tcp_idle_timeout_sets_none() {
 }
 
 #[test]
-fn udp_max_flow_lifetime_opt_in_constant_is_fifteen_minutes() {
-    assert_eq!(DEFAULT_UDP_MAX_FLOW_LIFETIME, Duration::from_mins(15));
-}
-
-#[test]
 fn builder_default_udp_max_flow_lifetime_is_none() {
     let builder =
         TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()));
@@ -110,10 +105,10 @@ fn builder_default_udp_max_flow_lifetime_is_none() {
 fn builder_udp_max_flow_lifetime_remains_explicitly_configurable() {
     let builder =
         TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()))
-            .with_udp_max_flow_lifetime(DEFAULT_UDP_MAX_FLOW_LIFETIME);
+            .with_udp_max_flow_lifetime(Duration::from_mins(15));
     assert_eq!(
         builder.current_udp_max_flow_lifetime(),
-        Some(DEFAULT_UDP_MAX_FLOW_LIFETIME)
+        Some(Duration::from_mins(15))
     );
 }
 
@@ -126,18 +121,31 @@ fn builder_without_udp_max_flow_lifetime_sets_none() {
 }
 
 #[test]
-fn default_udp_idle_timeout_constant_is_sixty_seconds() {
-    assert_eq!(DEFAULT_UDP_IDLE_TIMEOUT, Duration::from_secs(60));
+fn builder_default_udp_idle_timeout_is_none() {
+    let builder =
+        TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()));
+    assert_eq!(builder.current_udp_idle_timeout(), None);
 }
 
 #[test]
-fn builder_default_udp_idle_timeout_is_the_constant() {
+fn builder_udp_idle_timeout_remains_explicitly_configurable() {
     let builder =
-        TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()));
+        TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()))
+            .with_udp_idle_timeout(Duration::from_secs(60));
     assert_eq!(
         builder.current_udp_idle_timeout(),
-        Some(DEFAULT_UDP_IDLE_TIMEOUT)
+        Some(Duration::from_secs(60))
     );
+}
+
+#[test]
+fn engine_exports_default_udp_idle_timeout_as_zero() {
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()))
+        .with_runtime_factory(TestRuntimeFactory)
+        .build()
+        .expect("build engine");
+    assert_eq!(engine.udp_idle_timeout_ms(), 0);
+    engine.stop(0);
 }
 
 #[test]
@@ -237,6 +245,65 @@ fn builder_rejects_zero_channel_capacity() {
     assert!(make(None, Some(0)).is_err(), "Some(0) udp must error");
     let engine = make(None, None).expect("None defaults must build");
     engine.stop(0);
+}
+
+#[test]
+fn udp_queue_caps_default_round_trip_and_reject_out_of_range_values() {
+    let build = |channel: Option<usize>, items: Option<usize>, bytes: Option<usize>| {
+        TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()))
+            .with_runtime_factory(TestRuntimeFactory)
+            .maybe_with_udp_channel_capacity(channel)
+            .maybe_with_udp_write_pump_max_pending_items(items)
+            .maybe_with_udp_write_pump_max_pending_bytes(bytes)
+            .build()
+    };
+
+    for (channel, items, bytes) in [
+        (Some(MAX_UDP_CHANNEL_CAPACITY + 1), None, None),
+        (None, Some(0), None),
+        (None, Some(MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS + 1), None),
+        (None, None, Some(0)),
+        (None, None, Some(MAX_UDP_DATAGRAM_PAYLOAD_SIZE - 1)),
+        (None, None, Some(MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES + 1)),
+        (Some(usize::MAX), Some(usize::MAX), Some(usize::MAX)),
+    ] {
+        assert!(
+            build(channel, items, bytes).is_err(),
+            "{channel:?} {items:?} {bytes:?} must be rejected"
+        );
+    }
+
+    let engine = build(None, None, None).expect("defaults must build");
+    assert_eq!(engine.udp_channel_capacity(), DEFAULT_UDP_CHANNEL_CAPACITY);
+    assert_eq!(
+        engine.udp_write_pump_max_pending_items(),
+        DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS
+    );
+    assert_eq!(
+        engine.udp_write_pump_max_pending_bytes(),
+        DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES
+    );
+    engine.stop(0);
+
+    for (channel, items, bytes) in [
+        (1, 1, MAX_UDP_DATAGRAM_PAYLOAD_SIZE),
+        (
+            MAX_UDP_CHANNEL_CAPACITY,
+            MAX_UDP_WRITE_PUMP_MAX_PENDING_ITEMS,
+            MAX_UDP_WRITE_PUMP_MAX_PENDING_BYTES,
+        ),
+        (1_000, 4_096, 3 * MAX_UDP_DATAGRAM_PAYLOAD_SIZE),
+    ] {
+        let engine = build(Some(channel), Some(items), Some(bytes)).expect("in range");
+        assert_eq!(engine.udp_channel_capacity(), channel);
+        assert_eq!(engine.udp_write_pump_max_pending_items(), items);
+        assert_eq!(engine.udp_write_pump_max_pending_bytes(), bytes);
+        let boxed = BoxedTransparentProxyEngine::from(engine);
+        assert_eq!(boxed.udp_channel_capacity(), channel);
+        assert_eq!(boxed.udp_write_pump_max_pending_items(), items);
+        assert_eq!(boxed.udp_write_pump_max_pending_bytes(), bytes);
+        boxed.stop(0);
+    }
 }
 
 #[test]

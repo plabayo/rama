@@ -42,7 +42,7 @@ use rama::{
         client::TlsClientConfig,
         server::PeekTlsClientHelloService,
     },
-    udp::{DatagramDemux, DemuxConfig, UdpPacketSocket, proxy::DatagramToProxyBridge},
+    udp::{DatagramDemux, DemuxBytes, DemuxConfig, UdpPacketSocket, proxy::DatagramToProxyBridge},
     utils::octets::{mib, mib_u32},
 };
 use serde::Deserialize;
@@ -185,8 +185,11 @@ async fn relay_fixture() -> Result<(), BoxError> {
                     associations: NonZeroUsize::new(16).expect("nonzero association budget"),
                     queue: NonZeroUsize::new(64).expect("nonzero datagram budget"),
                     idle_timeout: Duration::from_secs(15),
-                    receive_bytes: NonZeroUsize::new(65536).expect("nonzero receive budget"),
-                    queued_bytes: NonZeroUsize::new(262144).expect("nonzero queue budget"),
+                    bytes: DemuxBytes::new(
+                        NonZeroUsize::new(65536).expect("nonzero receive budget"),
+                        NonZeroUsize::new(65536).expect("nonzero association budget"),
+                        NonZeroUsize::new(262144).expect("nonzero queue budget"),
+                    )?,
                 },
             );
             let demux_scope = scope.clone();

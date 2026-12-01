@@ -26,7 +26,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicIsize, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -1865,11 +1865,26 @@ async fn http3_unknown_length_trailers_and_head_preserve_the_pooled_connection()
 #[tokio::test]
 async fn shared_custom_keylog_reuses_connections_and_replacements_are_isolated() {
     #[derive(Debug, Default)]
-    struct Capture(AtomicUsize);
+    struct Capture {
+        lines: AtomicUsize,
+        idle_lines: AtomicUsize,
+        users: AtomicIsize,
+    }
 
     impl KeyLogSink for Capture {
         fn write_line(&self, _: &str) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            if self.users.load(Ordering::SeqCst) <= 0 {
+                self.idle_lines.fetch_add(1, Ordering::SeqCst);
+            }
+            self.lines.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn acquire(&self) {
+            self.users.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn release(&self) {
+            self.users.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -1892,12 +1907,27 @@ async fn shared_custom_keylog_reuses_connections_and_replacements_are_isolated()
                 "{version:?}"
             );
         }
-        assert!(first.0.load(Ordering::SeqCst) > 0);
-        assert!(second.0.load(Ordering::SeqCst) > 0);
+        for sink in [&first, &second] {
+            assert!(sink.lines.load(Ordering::SeqCst) > 0);
+            assert_eq!(sink.idle_lines.load(Ordering::SeqCst), 0, "{version:?}");
+        }
+        assert!(
+            first.users.load(Ordering::SeqCst) > 0,
+            "{version:?}: a pooled connection is still a user"
+        );
         assert_eq!(complete(&client, origin.request()).await.1, version);
         assert_eq!(origin.accepted.load(Ordering::SeqCst), 3);
         drop(client);
         close_client_endpoint(endpoint).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first.users.load(Ordering::SeqCst) != 0
+                || second.users.load(Ordering::SeqCst) != 0
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{version:?}: connections release their sinks once closed"));
         origin.close().await;
     }
 }

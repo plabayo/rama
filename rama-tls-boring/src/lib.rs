@@ -38,6 +38,7 @@ mod tls_stream;
 pub use tls_stream::TlsStream;
 
 mod certificate_compression;
+mod keylog_lease;
 
 mod handshake_error;
 

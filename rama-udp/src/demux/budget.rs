@@ -2,6 +2,7 @@
 //! one, in total.
 
 use std::{
+    error::Error,
     fmt,
     num::NonZeroUsize,
     sync::{
@@ -9,6 +10,79 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+use super::DropCause;
+
+/// The byte bounds of a [`DatagramDemux`](super::DatagramDemux), each within the next, so that
+/// every association queues at least one datagram of the largest size the demux receives.
+#[derive(Debug, Clone, Copy)]
+pub struct DemuxBytes {
+    receive: NonZeroUsize,
+    association: NonZeroUsize,
+    queued: NonZeroUsize,
+}
+
+impl DemuxBytes {
+    /// Bounds for datagrams of up to `receive` bytes, of which an association holds up to
+    /// `association` bytes queued and all associations together up to `queued`.
+    pub fn new(
+        receive: NonZeroUsize,
+        association: NonZeroUsize,
+        queued: NonZeroUsize,
+    ) -> Result<Self, InvalidDemuxBytes> {
+        if association < receive {
+            return Err(InvalidDemuxBytes::AssociationBelowReceive);
+        }
+        if queued < association {
+            return Err(InvalidDemuxBytes::QueuedBelowAssociation);
+        }
+        Ok(Self {
+            receive,
+            association,
+            queued,
+        })
+    }
+
+    /// Receive buffer of the listening socket, including a coalesced group: the largest
+    /// datagram the demux queues.
+    #[must_use]
+    pub fn receive(&self) -> NonZeroUsize {
+        self.receive
+    }
+
+    /// Payload bytes one association holds queued; a datagram beyond it is dropped, so a
+    /// stalled association cannot keep the others from queueing.
+    #[must_use]
+    pub fn association(&self) -> NonZeroUsize {
+        self.association
+    }
+
+    /// Payload bytes queued across all associations; a datagram beyond it is dropped.
+    #[must_use]
+    pub fn queued(&self) -> NonZeroUsize {
+        self.queued
+    }
+}
+
+/// Why [`DemuxBytes`] bounds are inconsistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidDemuxBytes {
+    /// An association could not queue a datagram of the receive size.
+    AssociationBelowReceive,
+    /// The demux could not queue what one association may hold.
+    QueuedBelowAssociation,
+}
+
+impl fmt::Display for InvalidDemuxBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AssociationBelowReceive => "association bytes below the receive size",
+            Self::QueuedBelowAssociation => "queued bytes below the association bytes",
+        })
+    }
+}
+
+impl Error for InvalidDemuxBytes {}
 
 /// A byte budget several [`DatagramDemux`](super::DatagramDemux)es share, so that what they
 /// queue together stays within one bound, as a proxy serving many flows needs.
@@ -60,6 +134,22 @@ fn try_reserve(counter: &AtomicUsize, len: usize, limit: usize) -> bool {
     }
 }
 
+/// The budget a datagram did not fit.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Full {
+    Shared,
+    Demux,
+}
+
+impl Full {
+    pub(super) fn cause(self) -> DropCause {
+        match self {
+            Self::Shared => DropCause::SharedBudget,
+            Self::Demux => DropCause::QueuedBytes,
+        }
+    }
+}
+
 /// One queued datagram's bytes, held against every budget it counts in until it is read or
 /// dropped.
 #[derive(Debug)]
@@ -72,26 +162,26 @@ pub(super) struct Charge {
 }
 
 impl Charge {
-    /// Reserve `len` bytes within the demux's `budget` and the `shared` one, or `None` when
+    /// Reserve `len` bytes within the demux's `budget` and the `shared` one, or name the one
     /// they do not fit.
     pub(super) fn try_new(
         queued: &Arc<AtomicUsize>,
         shared: Option<&SharedQueueBudget>,
         len: usize,
         budget: usize,
-    ) -> Option<Self> {
+    ) -> Result<Self, Full> {
         if let Some(shared) = shared
             && !try_reserve(&shared.0.queued, len, shared.0.limit)
         {
-            return None;
+            return Err(Full::Shared);
         }
         if !try_reserve(queued, len, budget) {
             if let Some(shared) = shared {
                 shared.0.queued.fetch_sub(len, Ordering::AcqRel);
             }
-            return None;
+            return Err(Full::Demux);
         }
-        Some(Self {
+        Ok(Self {
             queued: queued.clone(),
             shared: shared.cloned(),
             association: None,
@@ -99,11 +189,10 @@ impl Charge {
         })
     }
 
-    /// Count these bytes against `association` too, unless it already holds its `share`; an
-    /// association's first queued datagram always fits.
-    pub(super) fn try_assign(&mut self, association: &Arc<AtomicUsize>, share: usize) -> bool {
-        let held = association.load(Ordering::Acquire);
-        if held != 0 && held.saturating_add(self.len) > share {
+    /// Count these bytes against `association` too, unless that would exceed its `limit`.
+    pub(super) fn try_assign(&mut self, association: &Arc<AtomicUsize>, limit: usize) -> bool {
+        // Only the demux adds to an association, so nothing grows it between check and add.
+        if association.load(Ordering::Acquire).saturating_add(self.len) > limit {
             return false;
         }
         association.fetch_add(self.len, Ordering::AcqRel);

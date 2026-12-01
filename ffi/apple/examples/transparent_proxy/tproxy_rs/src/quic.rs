@@ -43,7 +43,8 @@ use rama::{
     telemetry::tracing,
     tls::alpn::AlpnRouter,
     udp::{
-        DatagramDemux, DemuxConfig, DemuxedSocket, PrefixedDatagramSocket, SharedQueueBudget,
+        DatagramDemux, DemuxBytes, DemuxConfig, DemuxedSocket, InvalidDemuxBytes,
+        PrefixedDatagramSocket, SharedQueueBudget,
         proxy::{
             DatagramForwardService, DatagramRecovery, DatagramRecoveryConfig,
             DatagramRecoveryFailureAction, DatagramToProxyBridge, EcnPolicy, UdpConnector,
@@ -64,9 +65,9 @@ pub(super) struct QuicPath {
     pub(super) state: SharedState,
     /// The intercept admission QUIC associations share with TCP flows.
     pub(super) limiter: Arc<ConcurrencyLimiter>,
-    /// The engine's per-flow ingress bound: the demux takes every datagram off the flow at
-    /// once, so its queues hold no more than the engine would.
-    pub(super) flow_bytes: NonZeroUsize,
+    /// Within the engine's per-flow ingress bound: the demux takes every datagram off the flow
+    /// at once, so its queues hold no more than the engine would.
+    pub(super) demux_bytes: DemuxBytes,
     /// The engine's global ingress bound, shared by every flow's queues.
     pub(super) budget: SharedQueueBudget,
     /// Connections belong to the provider, so closing the original flow does not end them.
@@ -78,14 +79,20 @@ pub(super) struct QuicPath {
     pub(super) egress_preparations: Arc<tokio::sync::Semaphore>,
 }
 
+/// One flow's queues: each destination holds one datagram of the receive size, and the flow
+/// no more than the engine's per-flow bound.
+pub(super) fn demux_bytes(flow_bytes: NonZeroUsize) -> Result<DemuxBytes, InvalidDemuxBytes> {
+    let receive = NonZeroUsize::new(kib(64)).expect("nonzero");
+    DemuxBytes::new(receive, receive, flow_bytes)
+}
+
 /// One flow's associations, each a destination the app addressed.
-fn demux_config(flow_bytes: NonZeroUsize) -> DemuxConfig {
+fn demux_config(bytes: DemuxBytes) -> DemuxConfig {
     DemuxConfig {
         associations: rama::utils::macros::nonzero!(16),
         queue: rama::utils::macros::nonzero!(64),
         idle_timeout: Duration::from_secs(30),
-        receive_bytes: NonZeroUsize::new(kib(64)).expect("nonzero"),
-        queued_bytes: flow_bytes,
+        bytes,
     }
 }
 
@@ -96,7 +103,7 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
     let QuicPath {
         state,
         limiter,
-        flow_bytes,
+        demux_bytes,
         budget,
         scope: provider_scope,
         migration,
@@ -266,7 +273,7 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
             let forward = fallback_forward.clone();
             async move { forward_uninspected(&forward, input).await.map(drop) }
         }));
-    let demux = DatagramDemux::new(UdpFlowSocket::new(flow), demux_config(flow_bytes))
+    let demux = DatagramDemux::new(UdpFlowSocket::new(flow), demux_config(demux_bytes))
         .with_shared_budget(budget);
     let result = if let Some(ingress) = migration_ingress {
         demux.serve(scope, inspect.with_router(ingress)).await

@@ -463,9 +463,9 @@ final class TcpDirectForwarderTests: XCTestCase {
             return chunks.reduce(0) { $0 + $1.count } >= payload.count
         }
 
+        // Queued views may share one transport write; the head shows the split.
         let chunks = h.conn.sentChunks.compactMap(\.content)
-        XCTAssertEqual(chunks.map(\.count), [3, 3, 2])
-        XCTAssertTrue(chunks.allSatisfy { $0.count <= cap })
+        XCTAssertEqual(chunks.first?.count, cap)
         XCTAssertEqual(Data(chunks.joined()), payload)
     }
 
@@ -491,9 +491,9 @@ final class TcpDirectForwarderTests: XCTestCase {
             h.flow.writes.reduce(0) { $0 + $1.count } >= payload.count
         }
 
+        // Queued views may share one transport write; the head shows the split.
         let chunks = h.flow.writes
-        XCTAssertEqual(chunks.map(\.count), [3, 3, 2])
-        XCTAssertTrue(chunks.allSatisfy { $0.count <= cap })
+        XCTAssertEqual(chunks.first?.count, cap)
         XCTAssertEqual(Data(chunks.joined()), payload)
         XCTAssertTrue(requestedMaximums.get().allSatisfy { $0 == cap })
     }
@@ -518,12 +518,11 @@ final class TcpDirectForwarderTests: XCTestCase {
             h.c2sPhase == .finished && h.s2cPhase == .finished
         }
 
+        // Queued views may share one transport write; each head shows the split.
         let c2sChunks = h.conn.sentChunks.compactMap(\.content)
         let s2cChunks = h.flow.writes
-        XCTAssertEqual(c2sChunks.map(\.count), [2, 2, 1])
-        XCTAssertEqual(s2cChunks.map(\.count), [2, 2, 2])
-        XCTAssertTrue(c2sChunks.allSatisfy { $0.count <= cap })
-        XCTAssertTrue(s2cChunks.allSatisfy { $0.count <= cap })
+        XCTAssertEqual(c2sChunks.first?.count, cap)
+        XCTAssertEqual(s2cChunks.first?.count, cap)
         XCTAssertEqual(Data(c2sChunks.joined()), c2sPayload)
         XCTAssertEqual(Data(s2cChunks.joined()), s2cPayload)
         XCTAssertEqual(h.flow.pendingReadCount, 0)
@@ -839,14 +838,13 @@ final class TcpDirectForwarderTests: XCTestCase {
         defer { stopCompleter.store(true) }
 
         h.forwarder.markRustC2SDone()
+        let expected = Data(chunks.joined())
         waitFor("all chunks dispatched", timeout: 2.0) {
-            h.conn.sentChunks.count >= chunks.count
+            h.conn.sentChunks.compactMap(\.content).reduce(0) { $0 + $1.count } >= expected.count
         }
 
-        for (idx, expected) in chunks.enumerated() {
-            XCTAssertEqual(h.conn.sentChunks[idx].content, expected,
-                "FIFO violation at idx \(idx)")
-        }
+        XCTAssertEqual(
+            Data(h.conn.sentChunks.compactMap(\.content).joined()), expected, "FIFO violation")
     }
 
     /// Mixed carryover: data then EOF in the SAME direction. The
@@ -1598,8 +1596,8 @@ final class TcpDirectForwarderTests: XCTestCase {
             "second chunk MUST be buffered, not dropped (pre-fix bug)"
         )
 
-        let expectedWrites = (big.count + viewLimit - 1) / viewLimit + 1
-        while h.conn.sentChunks.count < expectedWrites {
+        let sentBytes = { h.conn.sentChunks.compactMap(\.content).reduce(0) { $0 + $1.count } }
+        while sentBytes() < big.count + small.count {
             let previous = h.conn.sentChunks.count
             XCTAssertTrue(h.conn.completePendingSend(error: nil))
             waitFor("next bounded cursor view reached the wire", timeout: 2.0) {
@@ -1647,8 +1645,7 @@ final class TcpDirectForwarderTests: XCTestCase {
         XCTAssertFalse(
             h.flow.writes.contains(small), "second chunk MUST be buffered, not dropped")
 
-        let expectedWrites = (big.count + viewLimit - 1) / viewLimit + 1
-        while h.flow.writes.count < expectedWrites {
+        while h.flow.writes.reduce(0, { $0 + $1.count }) < big.count + small.count {
             let previous = h.flow.writes.count
             XCTAssertTrue(h.flow.completeNextWrite())
             waitFor("next bounded cursor view reached the kernel flow", timeout: 2.0) {

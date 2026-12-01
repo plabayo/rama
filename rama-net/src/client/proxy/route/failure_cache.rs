@@ -637,11 +637,14 @@ mod tests {
 
     use super::*;
 
+    // Outlasts any runner stall; tests reach expiry by advancing a paused clock.
+    const TEST_BACKOFF: Duration = Duration::from_mins(1);
+
     fn cache(scope: ProxyRouteFailureCacheScope) -> ProxyRouteFailureCache {
         ProxyRouteFailureCache::try_new(ProxyRouteFailureCacheConfig {
-            initial_backoff: Duration::from_millis(20),
-            max_backoff: Duration::from_millis(80),
-            probe_lease: Duration::from_secs(1),
+            initial_backoff: TEST_BACKOFF,
+            max_backoff: TEST_BACKOFF.saturating_mul(2),
+            probe_lease: TEST_BACKOFF,
             max_entries: 32,
             scope,
         })
@@ -1340,7 +1343,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn success_clears_failure_backoff() {
         let attempts = Arc::new(AtomicUsize::new(0));
         let inner = service_fn({
@@ -1368,7 +1371,7 @@ mod tests {
             .serve(request("one.example:443", proxy(None)))
             .await
             .unwrap_err();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::advance(TEST_BACKOFF.saturating_mul(2)).await;
         let _first_connection = connector
             .serve(request("one.example:443", proxy(None)))
             .await
@@ -1667,17 +1670,14 @@ mod tests {
                 }
             }
         });
-        let mut failure_cache = cache(ProxyRouteFailureCacheScope::PerDestination);
-        // Moka uses wall time, independently of Tokio's paused clock. Exclude
-        // idle eviction so a descheduled runner still probes the same entry.
-        failure_cache.entries = Arc::new(Cache::new(32));
+        let failure_cache = cache(ProxyRouteFailureCacheScope::PerDestination);
         let connector = ProxyRouteFailureCacheConnector::new(inner, failure_cache);
 
         let _initial_error = connector
             .serve(request("one.example:443", proxy(None)))
             .await
             .unwrap_err();
-        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::time::advance(TEST_BACKOFF.saturating_mul(2)).await;
 
         let barrier = Arc::new(Barrier::new(TASKS + 1));
         let mut tasks = tokio::task::JoinSet::new();
@@ -1728,7 +1728,7 @@ mod tests {
         assert!(tasks.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelling_half_open_probe_releases_its_lease() {
         let attempts = Arc::new(AtomicUsize::new(0));
         let probe_started = Arc::new(Notify::new());
@@ -1761,7 +1761,7 @@ mod tests {
             .serve(request("one.example:443", proxy(None)))
             .await
             .unwrap_err();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::advance(TEST_BACKOFF.saturating_mul(2)).await;
 
         let probe_notification = probe_started.notified();
         let task = tokio::spawn({
@@ -1881,10 +1881,7 @@ mod tests {
             custom_cache.config().scope,
             ProxyRouteFailureCacheScope::PerProxy
         );
-        assert_eq!(
-            custom_cache.config().initial_backoff,
-            Duration::from_millis(20)
-        );
+        assert_eq!(custom_cache.config().initial_backoff, TEST_BACKOFF);
 
         let failure_cache = ProxyRouteFailureCache::default();
         let config = failure_cache.config();

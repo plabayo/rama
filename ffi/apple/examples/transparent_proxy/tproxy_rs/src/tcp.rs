@@ -1,9 +1,14 @@
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use rama::telemetry::tracing;
 use rama::tls::KeyLogIntent;
 use rama::tls::keylog::{
-    KeyLogSink, NoopKeyLogSink, RotatingFileKeyLogSink, RotationPeriod, ToggleableKeyLogSink,
+    KeyLogSink, KeyLogToggle, NoopKeyLogSink, RotatingFileKeyLogSink, RotationPeriod,
+    ToggleableKeyLogSink,
 };
 use rama::{
     Layer, Service,
@@ -56,6 +61,57 @@ use crate::{
 
 const HIJACK_DOMAIN: Domain = Domain::from_static("mitm.ramaproxy.org");
 
+/// Per-engine keylog intent in front of the process-wide sink. Runtime on/off
+/// is a single AtomicBool flip via XPC — see `LiveSettings::tls_keylog_toggle`.
+/// Each engine gets its own switch, starting OFF, so a handle held by another
+/// engine cannot change it; nothing is persisted across sysext restarts.
+fn engine_keylog(shared: &Arc<dyn KeyLogSink>) -> (KeyLogIntent, KeyLogToggle) {
+    let gate = Arc::new(ToggleableKeyLogSink::new(shared.clone()));
+    let toggle = gate.toggle();
+    (KeyLogIntent::Custom(gate), toggle)
+}
+
+/// The keylog sink (and its writer thread) shared by every engine in this
+/// process. Rotated files (hourly, 8 h retention) land in
+/// `<storage_dir>/keylog/` (Wireshark: Preferences → Protocols → TLS →
+/// (Pre)-Master-Secret log filename → pick the most recent file).
+///
+/// The process-wide TLS connector cache keeps keylog sinks alive past their
+/// engine, so engines share one sink rather than retaining one per restart.
+fn process_keylog_sink() -> Result<Arc<dyn KeyLogSink>, BoxError> {
+    static SINK: OnceLock<Arc<dyn KeyLogSink>> = OnceLock::new();
+    if let Some(sink) = SINK.get() {
+        return Ok(sink.clone());
+    }
+    // A concurrent first engine may win; the losing sink is dropped here.
+    let sink = new_keylog_sink()?;
+    Ok(SINK.get_or_init(|| sink).clone())
+}
+
+fn new_keylog_sink() -> Result<Arc<dyn KeyLogSink>, BoxError> {
+    if let Some(dir) = crate::utils::storage_dir() {
+        let keylog_dir = dir.join("keylog");
+        let rotating = RotatingFileKeyLogSink::try_open_with(
+            &keylog_dir,
+            "sslkeylog",
+            RotationPeriod::HOURLY,
+            Some(Duration::from_hours(8)),
+        )
+        .context("open rotating tls keylog sink")?;
+        tracing::info!(
+            dir = %keylog_dir.display(),
+            "TLS keylog pipeline ready (OFF by default; toggle via XPC)",
+        );
+        Ok(Arc::new(rotating))
+    } else {
+        tracing::warn!(
+            "TLS keylog: no storage_dir → Noop sink; toggle XPC route exists but writes \
+                go nowhere",
+        );
+        Ok(Arc::new(NoopKeyLogSink))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct DemoTcpMitmService {
     state: SharedState,
@@ -72,46 +128,7 @@ impl DemoTcpMitmService {
         )?;
         let ca_crt_pem: Bytes = Bytes::from(ca_crt.to_pem().context("encode root ca cert to pem")?);
 
-        // Build the keylog pipeline unconditionally and bake it into
-        // the relay as `KeyLogIntent::Custom`. Runtime on/off is a
-        // single AtomicBool flip via XPC — see
-        // `LiveSettings::tls_keylog_toggle`. Default is OFF; nothing
-        // is persisted across sysext restarts. Rotated files (hourly,
-        // 8 h retention) land in `<storage_dir>/keylog/` (Wireshark:
-        // Preferences → Protocols → TLS → (Pre)-Master-Secret log
-        // filename → pick the most recent file).
-        let (tls_keylog_intent, tls_keylog_toggle) = if let Some(dir) = crate::utils::storage_dir()
-        {
-            let keylog_dir = dir.join("keylog");
-            let rotating = RotatingFileKeyLogSink::try_open_with(
-                &keylog_dir,
-                "sslkeylog",
-                RotationPeriod::HOURLY,
-                Some(Duration::from_hours(8)),
-            )
-            .context("open rotating tls keylog sink")?;
-            let toggleable = Arc::new(ToggleableKeyLogSink::new(rotating));
-            let toggle = toggleable.toggle();
-            tracing::info!(
-                dir = %keylog_dir.display(),
-                "TLS keylog pipeline ready (OFF by default; toggle via XPC)",
-            );
-            (
-                KeyLogIntent::Custom(toggleable as Arc<dyn KeyLogSink>),
-                toggle,
-            )
-        } else {
-            tracing::warn!(
-                "TLS keylog: no storage_dir → Noop sink; toggle XPC route exists but writes \
-                    go nowhere",
-            );
-            let toggleable = Arc::new(ToggleableKeyLogSink::new(NoopKeyLogSink));
-            let toggle = toggleable.toggle();
-            (
-                KeyLogIntent::Custom(toggleable as Arc<dyn KeyLogSink>),
-                toggle,
-            )
-        };
+        let (tls_keylog_intent, tls_keylog_toggle) = engine_keylog(&process_keylog_sink()?);
         let mut tls_mitm_relay = TlsMitmRelay::new_cached_in_memory(ca_crt, ca_key);
         tls_mitm_relay.set_keylog_intent(tls_keylog_intent);
         let server_auth = crate::tls::server_auth::DemoServerAuth::new(&demo_config)?;
@@ -309,10 +326,74 @@ mod tests {
     use super::*;
     use rama::utils::octets::{kib, mib};
     use rama::{ServiceInput, crypto::cert::boring::generate_certificate_authority_x509};
+    use std::sync::RwLock;
     use tokio::{
         io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, duplex},
         sync::oneshot,
     };
+
+    #[derive(Debug, Default, Clone)]
+    struct CaptureSink(Arc<RwLock<Vec<String>>>);
+
+    impl KeyLogSink for CaptureSink {
+        fn write_line(&self, line: &str) {
+            self.0.write().unwrap().push(line.to_owned());
+        }
+
+        fn acquire(&self) {}
+
+        fn release(&self) {}
+    }
+
+    fn write(intent: &KeyLogIntent, line: &str) {
+        let KeyLogIntent::Custom(sink) = intent else {
+            panic!("custom keylog intent");
+        };
+        sink.write_line(line);
+    }
+
+    #[test]
+    fn process_keylog_sink_is_shared_by_every_engine() {
+        let first = process_keylog_sink().unwrap();
+        let second = process_keylog_sink().unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "one sink, one writer thread");
+    }
+
+    #[test]
+    fn engine_keylog_switches_are_independent_over_one_shared_sink() {
+        let lines = CaptureSink::default();
+        let shared: Arc<dyn KeyLogSink> = Arc::new(lines.clone());
+
+        let (old_intent, old_toggle) = engine_keylog(&shared);
+        old_toggle.enable();
+        let (new_intent, new_toggle) = engine_keylog(&shared);
+        assert!(!new_toggle.is_enabled(), "a new engine starts off");
+        assert!(
+            old_toggle.is_enabled(),
+            "starting a new engine leaves the old one on"
+        );
+
+        write(&old_intent, "old-on");
+        write(&new_intent, "new-off");
+        assert_eq!(*lines.0.read().unwrap(), ["old-on"]);
+
+        old_toggle.disable();
+        old_toggle.enable();
+        assert!(
+            !new_toggle.is_enabled(),
+            "the old handle cannot switch the new engine"
+        );
+
+        new_toggle.enable();
+        old_toggle.disable();
+        assert!(
+            new_toggle.is_enabled(),
+            "the old handle cannot switch the new engine off"
+        );
+        write(&old_intent, "old-off");
+        write(&new_intent, "new-on");
+        assert_eq!(*lines.0.read().unwrap(), ["old-on", "new-on"]);
+    }
 
     #[tokio::test]
     async fn http_response_drains_after_client_write_half_close() {

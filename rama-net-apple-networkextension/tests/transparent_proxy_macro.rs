@@ -1,6 +1,8 @@
 #![cfg(all(test, target_vendor = "apple"))]
 
+use parking_lot::Mutex;
 use rama_net_apple_networkextension::{
+    ffi::tproxy::TransparentFlowEndpoint,
     tproxy::{
         TransparentProxyConfig, TransparentProxyEngineBuilder, TransparentProxyHandler,
         TransparentProxyHandlerFactory, TransparentProxyNetworkRule, TransparentProxyRuleProtocol,
@@ -15,6 +17,8 @@ use std::{
 
 static INIT_SHOULD_PANIC: AtomicBool = AtomicBool::new(false);
 static CONFIG_SHOULD_PANIC: AtomicBool = AtomicBool::new(false);
+// Serialises engine builds so a test cannot consume `CONFIG_SHOULD_PANIC`.
+static ENGINE_BUILD: Mutex<()> = Mutex::new(());
 
 fn init(
     _config: Option<rama_net_apple_networkextension::tproxy::TransparentProxyInitConfig>,
@@ -111,6 +115,94 @@ fn macro_generates_promote_ffi_symbols() {
         );
 }
 
+fn no_udp_callbacks() -> RamaTransparentProxyUdpSessionCallbacks {
+    RamaTransparentProxyUdpSessionCallbacks {
+        context: std::ptr::null_mut(),
+        on_server_datagram: None,
+        on_client_read_demand: None,
+        on_server_closed: None,
+    }
+}
+
+fn unknown_protocol_meta() -> RamaTransparentProxyFlowMeta {
+    let endpoint = || TransparentFlowEndpoint {
+        host_utf8: std::ptr::null(),
+        host_utf8_len: 0,
+        port: 0,
+    };
+    RamaTransparentProxyFlowMeta {
+        protocol: 0xDEAD_BEEF,
+        remote_endpoint: endpoint(),
+        local_endpoint: endpoint(),
+        source_app_signing_identifier_utf8: std::ptr::null(),
+        source_app_signing_identifier_utf8_len: 0,
+        source_app_bundle_identifier_utf8: std::ptr::null(),
+        source_app_bundle_identifier_utf8_len: 0,
+        source_app_audit_token_bytes: std::ptr::null(),
+        source_app_audit_token_bytes_len: 0,
+        source_app_pid: 0,
+        source_app_pid_is_set: false,
+        remote_hostname_utf8: std::ptr::null(),
+        remote_hostname_utf8_len: 0,
+        local_interface_name_utf8: std::ptr::null(),
+        local_interface_name_utf8_len: 0,
+        local_interface_index: 0,
+        local_interface_index_is_set: false,
+        local_interface_type: 0,
+        local_interface_type_is_set: false,
+        is_bound: false,
+        is_bound_is_set: false,
+    }
+}
+
+#[test]
+fn null_engine_blocks_udp_and_passes_tcp_through() {
+    // SAFETY: a null engine and a null meta are allowed; no callback is set.
+    let udp = unsafe {
+        rama_transparent_proxy_engine_new_udp_session(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            no_udp_callbacks(),
+        )
+    };
+    assert_eq!(udp.action, RamaTransparentProxyFlowAction::Blocked);
+    assert!(udp.session.is_null());
+
+    // SAFETY: as above.
+    let tcp = unsafe {
+        rama_transparent_proxy_engine_new_tcp_session(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            RamaTransparentProxyTcpSessionCallbacks {
+                context: std::ptr::null_mut(),
+                on_server_bytes: None,
+                on_server_closed: None,
+                on_client_read_demand: None,
+            },
+        )
+    };
+    assert_eq!(tcp.action, RamaTransparentProxyFlowAction::Passthrough);
+    assert!(tcp.session.is_null());
+}
+
+#[test]
+fn unknown_protocol_udp_meta_blocks_by_default() {
+    let engine = {
+        let _build = ENGINE_BUILD.lock();
+        rama_transparent_proxy_engine_new()
+    };
+    assert!(!engine.is_null());
+    let meta = unknown_protocol_meta();
+    // SAFETY: `engine` is live, `meta` outlives the call and no callback is set.
+    let udp = unsafe {
+        rama_transparent_proxy_engine_new_udp_session(engine, &raw const meta, no_udp_callbacks())
+    };
+    assert_eq!(udp.action, RamaTransparentProxyFlowAction::Blocked);
+    assert!(udp.session.is_null());
+    // SAFETY: `engine` is live and not used afterwards.
+    unsafe { rama_transparent_proxy_engine_free(engine) };
+}
+
 #[test]
 fn initialization_panic_is_contained_at_c_boundary() {
     INIT_SHOULD_PANIC.store(true, Ordering::SeqCst);
@@ -120,6 +212,7 @@ fn initialization_panic_is_contained_at_c_boundary() {
 
 #[test]
 fn engine_build_panic_is_contained_at_c_boundary() {
+    let _build = ENGINE_BUILD.lock();
     CONFIG_SHOULD_PANIC.store(true, Ordering::SeqCst);
     let engine = rama_transparent_proxy_engine_new();
     assert!(engine.is_null());
@@ -129,7 +222,7 @@ fn engine_build_panic_is_contained_at_c_boundary() {
     assert_eq!(
         // SAFETY: `engine` is a live handle used only on this thread.
         unsafe { rama_transparent_proxy_engine_udp_idle_timeout_ms(engine) },
-        60_000
+        0
     );
     // SAFETY: `engine` is live and not used afterwards.
     unsafe { rama_transparent_proxy_engine_free(engine) };

@@ -3,7 +3,8 @@ use std::{num::NonZeroUsize, sync::atomic::AtomicUsize, time::Duration};
 use parking_lot::Mutex;
 use rama_core::{error::BoxError, graceful::WeakScope, service::service_fn};
 use rama_udp::{
-    DatagramDemux, DatagramSenderExt as _, DatagramSocketExt as _, DemuxConfig, DemuxedSocket,
+    DatagramDemux, DatagramSenderExt as _, DatagramSocketExt as _, DemuxBytes, DemuxConfig,
+    DemuxedSocket,
 };
 use rama_utils::octets::kib;
 use tokio::{
@@ -55,8 +56,12 @@ fn demux(socket: UdpFlowSocket) -> Associations {
             associations: rama_utils::macros::nonzero!(8),
             queue: rama_utils::macros::nonzero!(8),
             idle_timeout: Duration::from_secs(30),
-            receive_bytes: rama_utils::macros::nonzero!(2048),
-            queued_bytes: NonZeroUsize::new(kib(64)).unwrap(),
+            bytes: DemuxBytes::new(
+                rama_utils::macros::nonzero!(2048),
+                NonZeroUsize::new(kib(8)).unwrap(),
+                NonZeroUsize::new(kib(64)).unwrap(),
+            )
+            .unwrap(),
         },
     );
     tokio::spawn(demux.serve(

@@ -23,10 +23,12 @@ use rama_net::{
     tls::TlsAlpn,
 };
 use rama_tls::{
+    KeyLogIntent,
     client::{
         ClientAuth, ClientAuthData, NegotiatedTlsParameters, TlsClientConfig, TlsServerTrust,
         TlsServerTrustAnchors,
     },
+    keylog::KeyLogSink,
     server::{
         CertificateAuthorityData, ClientVerifyMode, GeneratedServerAuthConfig, LeafCertRequest,
         SelfSignedCaConfig, ServerAuthData, TlsClientVerify, TlsServerConfig,
@@ -42,7 +44,10 @@ use tokio::{
 use super::{
     RustlsServerConfigExt as _, TlsAcceptorLayer, TlsStream, service::ensure_currently_valid,
 };
-use crate::client::{ConnectorKindSecure, TlsConnector};
+use crate::{
+    client::{ConnectorKindSecure, TlsConnector},
+    tests::keylog::RecordingKeyLog,
+};
 
 type Accept = Arc<dyn Fn(ServiceInput<DuplexStream>) + Send + Sync>;
 
@@ -306,4 +311,88 @@ fn restored_raw_public_keys_have_no_certificate_expiry() {
     .unwrap();
     let malformed = CertificateDer::from(vec![0x30, 0]);
     ensure_currently_valid(&malformed, SystemTime::now()).unwrap_err();
+}
+
+/// Wait for spawned server tasks to settle on `done`.
+async fn eventually(done: impl Fn() -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("condition reached");
+}
+
+/// Each client connection leases its sink through the connector's cached configuration
+/// for as long as its stream lives, idle in between; each served connection does the
+/// same, and the acceptor's shared configuration is in use while it can serve.
+#[tokio::test]
+async fn keylog_sinks_are_leased_by_their_users() {
+    let auth = server_auth();
+    let server_sink = Arc::new(RecordingKeyLog::default());
+    let acceptor = TlsAcceptorLayer::new(
+        TlsServerConfig::new()
+            .with_server_auth(auth.clone())
+            .with_keylog(KeyLogIntent::Custom(server_sink.clone())),
+    )
+    .with_session_resumption(true)
+    .into_layer(EchoService::new());
+    let client_sink = Arc::new(RecordingKeyLog::default());
+    let client_dyn: Arc<dyn KeyLogSink> = client_sink.clone();
+    let connector = client(
+        echo_origin(acceptor),
+        client_config(root(&auth)).with_keylog(KeyLogIntent::Custom(client_dyn.clone())),
+    );
+    assert_eq!(
+        server_sink.users(),
+        0,
+        "the shared configuration is built on first use"
+    );
+
+    assert!(!resumed(&connector).await);
+    assert!(client_sink.lines() > 0);
+    assert_eq!(client_sink.users(), 0, "a closed connection is no user");
+    assert!(
+        Arc::strong_count(&client_dyn) > 2,
+        "the connector's cached configuration retains the idle sink"
+    );
+    eventually(|| server_sink.users() == 1).await;
+    let first = (client_sink.lines(), server_sink.lines());
+    assert!(first.1 > 0);
+
+    // Resuming proves the cached native configuration is reused, leased again.
+    assert!(resumed(&connector).await);
+    assert!(
+        client_sink.lines() > first.0,
+        "the reused configuration logs again"
+    );
+    assert_eq!(client_sink.users(), 0);
+    assert_eq!(client_sink.acquires(), 2);
+    eventually(|| server_sink.users() == 1).await;
+    assert!(server_sink.lines() > first.1);
+
+    // A live connection is a user on both sides until its stream is dropped.
+    let request = ConnectRequest::new(HostWithPort::localhost_domain_https())
+        .with_application_protocol(Protocol::HTTPS);
+    let mut conn = timeout(Duration::from_secs(5), connector.serve(request))
+        .await
+        .unwrap()
+        .unwrap()
+        .conn;
+    conn.write_all(b"x").await.unwrap();
+    assert_eq!(conn.read_u8().await.unwrap(), b'x');
+    assert_eq!(client_sink.users(), 1, "the open connection is a user");
+    eventually(|| server_sink.users() == 2).await;
+    drop(conn);
+    assert_eq!(client_sink.users(), 0);
+    eventually(|| server_sink.users() == 1).await;
+
+    // The acceptor lives in the dialer of the connector.
+    drop(connector);
+    eventually(|| server_sink.users() == 0).await;
+    for sink in [&client_sink, &server_sink] {
+        assert_eq!(sink.acquires(), sink.releases());
+        assert_eq!(sink.idle_lines(), 0, "every line arrived while in use");
+    }
 }

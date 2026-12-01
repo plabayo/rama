@@ -17,8 +17,9 @@ import XCTest
 /// proxied networking (`NECP_CLIENT_ACTION_ADD_FLOW … ENOMEM`).
 ///
 /// The backstop reaps established idle TCP flows in either `.viaRust` or
-/// `.promoted` mode, oldest-idle first, toward normalized low-water. It never
-/// refuses the new flow or selects an active flow.
+/// `.promoted` mode, then opened idle UDP flows, each oldest-idle first,
+/// toward normalized low-water. It never refuses the new flow or selects an
+/// active flow.
 ///
 /// Selection-focused tests use the synchronous test seam and synthetic
 /// activity times. Admission and composition tests use production entry points
@@ -536,6 +537,56 @@ final class FlowPressureReaperTests: XCTestCase {
         XCTAssertEqual(core.testPressureEvictedTotal, 1)
         releaseRetirement()
         retirementReleased = true
+    }
+
+    func testUdpHardCapRefusalEvictsIdleUdpWhenNoTcpIsIdle() {
+        applyFlowPressureRuntimeConfig(
+            softCap: 3, lowWater: 1, idleFloorMs: 5_000, hardCap: 3)
+        let core = makeCore()
+        let notices = Locked([String]())
+        LifecycleLog.noticeOverride = { message in notices.withLock { $0.append(message) } }
+        let generation = core.attachEngine(makeEngine())
+        let activeTcp = Fx(core: core, idleSeconds: 0)
+        insert(core, [activeTcp])
+        let idleUdp = UdpFx(core: core, idleSeconds: 30)
+        insertUdp(core, [idleUdp])
+        let releaseRetirement = core.beginResourceRetirement()
+        defer { releaseRetirement() }
+
+        let refused = MockUdpFlow()
+        let refusedDecision = core.registerUdpFlowAndScheduleStartupDecision(
+            ObjectIdentifier(refused),
+            anchor: _TestUdpFlowSessionAnchor(ctx: UdpFlowContext()),
+            appId: "com.example.pressure-cap",
+            engineGeneration: generation,
+            on: DispatchQueue(label: "rama.test.pressure.udp-only-hard-cap-refusal"),
+            body: { XCTFail("capacity-refused UDP must not start") })
+        guard case .capacityRefused(let reason, _) = refusedDecision else {
+            return XCTFail("retirement must consume the last hard-cap slot")
+        }
+        XCTAssertTrue(reason.hasSuffix("protocol=udp"), reason)
+        pollUntilPressure("hard-cap refusal replaces the idle UDP flow") {
+            idleUdp.wasEvicted && core.udpFlowCount == 0
+        }
+        settleUdp(core, [idleUdp])
+        assertEvictedWithError(idleUdp)
+        XCTAssertFalse(activeTcp.wasTornDown)
+        XCTAssertEqual(core.testPressureSelectionsTotal, 1)
+        XCTAssertEqual(core.testPressureUdpEvictedTotal, 1)
+
+        core.testRunPeriodicMaintenance()
+        let messages = notices.withLock { $0 }
+        XCTAssertTrue(
+            messages.contains {
+                $0.hasPrefix("flow pressure: live hard cap 3; selected 1 idle replacement(s)")
+                    && $0.hasSuffix("tcp=0 udp=1")
+            }, "\(messages)")
+        let tick = messages.last { $0.contains("tproxy live-flow counts") } ?? ""
+        XCTAssertTrue(tick.contains("shedLiveCapTcp=0 shedLiveCapUdp=1"), tick)
+        XCTAssertTrue(tick.contains("pressureUdp[selected=1 evicted=1]"), tick)
+        for message in messages {
+            print("RAMA_PRESSURE_TELEMETRY \(message)")
+        }
     }
 
     func testHardCapReplacementDoesNotReapTowardLowWater() {
@@ -1469,6 +1520,69 @@ final class FlowPressureReaperTests: XCTestCase {
         XCTAssertEqual(core.tcpFlowCount + core.udpFlowCount, 2)
     }
 
+    /// An intercepted UDP session, opened with a chosen idle age on the
+    /// monotonic clock and no idle watchdog, so only flow pressure can close it.
+    private final class UdpFx {
+        let flow: MockUdpFlow
+        let session: UdpFlowSession<MockUdpFlow>
+        var flowId: ObjectIdentifier { session.flowId }
+
+        init(core: TransparentProxyCore, idleSeconds: UInt64, opened: Bool = true) {
+            self.flow = MockUdpFlow()
+            self.session = UdpFlowSession(
+                core: core, flow: flow,
+                meta: RamaTransparentProxyFlowMetaBridge(
+                    protocolRaw: 2, remoteHost: "127.0.0.1", remotePort: 443,
+                    localHost: nil, localPort: 0,
+                    sourceAppSigningIdentifier: nil,
+                    sourceAppBundleIdentifier: nil,
+                    sourceAppAuditToken: nil, sourceAppPid: 4242))
+            session.idleTimeoutMs = 0
+            session.installTerminate()
+            if opened {
+                let backNs = idleSeconds &* 1_000_000_000
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                session.testMarkOpened(lastActivityNs: nowNs > backNs ? nowNs - backNs : 1)
+            }
+        }
+
+        var wasEvicted: Bool { flow.closeReadCallCount > 0 }
+
+        var evictionError: NSError? { flow.lastCloseReadError as NSError? }
+
+        func markActiveNow() {
+            session.testSetLastActivity(DispatchTime.now().uptimeNanoseconds)
+        }
+    }
+
+    private func insertUdp(_ core: TransparentProxyCore, _ fxs: [UdpFx]) {
+        for fx in fxs {
+            pressureFlowQueues.append(fx.session.flowQueue)
+            XCTAssertNotNil(core.registerUdpFlow(fx.flowId, anchor: fx.session))
+        }
+    }
+
+    /// Flow-queue then state-queue barrier: evictions and their registry
+    /// removals have both landed.
+    private func settleUdp(_ core: TransparentProxyCore, _ fxs: [UdpFx]) {
+        _ = observeFlowQueues(fxs.map { $0.session.flowQueue })
+        _ = observePressureStateQueue(core)
+    }
+
+    private func assertEvictedWithError(
+        _ fx: UdpFx, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(fx.flow.closeReadCallCount, 1, file: file, line: line)
+        XCTAssertEqual(fx.flow.closeWriteCallCount, 1, file: file, line: line)
+        XCTAssertEqual(
+            fx.evictionError?.domain, "rama.tproxy.pressure-evicted", file: file, line: line)
+        XCTAssertEqual(fx.evictionError?.code, Int(ECONNABORTED), file: file, line: line)
+        XCTAssertEqual(
+            (fx.flow.lastCloseWriteError as NSError?)?.domain, "rama.tproxy.pressure-evicted",
+            file: file, line: line)
+        XCTAssertEqual(fx.session.ctx.readState, .closed, file: file, line: line)
+    }
+
     private func insert(_ core: TransparentProxyCore, _ fxs: [Fx]) {
         for fx in fxs {
             if let queue = fx.ctx.flowQueue { pressureFlowQueues.append(queue) }
@@ -1865,34 +1979,285 @@ final class FlowPressureReaperTests: XCTestCase {
         XCTAssertEqual(core.tcpFlowCount, 1, "the cycle still reaches low-water")
     }
 
-    // MARK: - TG-6: UDP counts toward occupancy but is never a victim
+    // MARK: - TG-6: UDP counts toward occupancy and is evicted after TCP
 
-    /// Eviction selects ONLY from `tcpSessions`, but occupancy counts
-    /// `tcp + udp` (the nexus ceiling is global). A UDP-dominated population
-    /// over the cap must evict idle TCP flows (what it can) while never
-    /// selecting a UDP flow as a victim.
-    func testUdpCountsTowardOccupancyButIsNeverEvicted() {
+    /// Occupancy counts `tcp + udp` (the nexus ceiling is global). Idle TCP is
+    /// evicted first; idle UDP fills the rest of the goal, oldest idle first.
+    func testUdpCountsTowardOccupancyAndIsEvictedOnlyAfterTcp() {
         defaultFlowPressureSoftCap = 4
         defaultFlowPressureLowWater = 2
         defaultFlowPressureIdleFloorMs = 5_000
         let core = makeCore()
         let idleTcp = Fx(core: core, idleSeconds: 30)
         insert(core, [idleTcp])
-        // 5 UDP entries → combined occupancy 6 ≥ cap 4.
-        var udpHolders: [NSObject] = []
-        for _ in 0..<5 {
-            let o = NSObject()
-            udpHolders.append(o)
-            core.testInsertUdpContext(ObjectIdentifier(o), UdpFlowContext())
-        }
+        let udp = [600, 500, 400, 300, 200].map { UdpFx(core: core, idleSeconds: UInt64($0)) }
+        insertUdp(core, udp)
         XCTAssertEqual(core.udpFlowCount, 5)
 
+        // Occupancy 6, low-water 2: four victims, TCP first.
         core.testReapIdleUnderPressure()
+        settleUdp(core, udp)
 
-        XCTAssertTrue(idleTcp.wasTornDown, "the idle TCP flow IS evicted (TCP is evictable)")
-        XCTAssertEqual(
-            core.udpFlowCount, 5, "UDP flows count toward occupancy but are never evicted")
-        _ = udpHolders
+        XCTAssertTrue(idleTcp.wasTornDown, "idle TCP is evicted before any UDP flow")
+        for fx in udp.prefix(3) { assertEvictedWithError(fx) }
+        XCTAssertFalse(udp[3].wasEvicted)
+        XCTAssertFalse(udp[4].wasEvicted)
+        XCTAssertEqual(core.udpFlowCount, 2)
+        XCTAssertEqual(core.tcpFlowCount, 0)
+        XCTAssertEqual(core.testPressureEvictedTotal, 4)
+        XCTAssertEqual(core.testPressureUdpEvictedTotal, 3)
+        XCTAssertEqual(core.testPressureUdpSelectionsTotal, 3)
+    }
+
+    func testQuietUdpSurvivesBelowSoftCap() {
+        defaultFlowPressureSoftCap = 4
+        defaultFlowPressureLowWater = 2
+        defaultFlowPressureIdleFloorMs = 120_000
+        let core = makeCore()
+        let quiet = [900, 600, 601].map { UdpFx(core: core, idleSeconds: UInt64($0)) }
+        insertUdp(core, quiet)
+
+        core.testReapIdleUnderPressure()
+        settleUdp(core, quiet)
+
+        XCTAssertTrue(quiet.allSatisfy { !$0.wasEvicted })
+        XCTAssertEqual(core.udpFlowCount, 3)
+        XCTAssertEqual(core.testPressureSelectionsTotal, 0)
+    }
+
+    func testIdleUdpEvictedOldestFirstDownToLowWater() {
+        defaultFlowPressureSoftCap = 4
+        defaultFlowPressureLowWater = 2
+        defaultFlowPressureIdleFloorMs = 120_000
+        let core = makeCore()
+        let fxs = [300, 900, 30, 600].map { UdpFx(core: core, idleSeconds: UInt64($0)) }
+        insertUdp(core, fxs)
+
+        core.testReapIdleUnderPressure()
+        settleUdp(core, fxs)
+
+        assertEvictedWithError(fxs[1])
+        assertEvictedWithError(fxs[3])
+        XCTAssertFalse(fxs[0].wasEvicted, "reaping stops at low-water")
+        XCTAssertFalse(fxs[2].wasEvicted)
+        XCTAssertEqual(core.udpFlowCount, 2)
+        XCTAssertEqual(core.testPressurePendingVictimCount, 0)
+        XCTAssertEqual(core.testPressurePendingRemovalCount, 0)
+        XCTAssertEqual(core.testPressureUdpEvictedTotal, 2)
+        XCTAssertEqual(core.testPressureCanceledTotal, 0)
+
+        // The registry and counters stay consistent: a second pass at
+        // low-water selects nothing.
+        core.testReapIdleUnderPressure()
+        settleUdp(core, fxs)
+        XCTAssertEqual(core.udpFlowCount, 2)
+        XCTAssertEqual(core.testPressureSelectionsTotal, 2)
+    }
+
+    func testIdleTcpEvictedBeforeOlderIdleUdp() {
+        defaultFlowPressureSoftCap = 3
+        defaultFlowPressureLowWater = 2
+        defaultFlowPressureIdleFloorMs = 120_000
+        let core = makeCore()
+        let tcp = Fx(core: core, idleSeconds: 200)
+        insert(core, [tcp])
+        let olderUdp = UdpFx(core: core, idleSeconds: 900)
+        let activeUdp = UdpFx(core: core, idleSeconds: 0)
+        insertUdp(core, [olderUdp, activeUdp])
+
+        core.testReapIdleUnderPressure()
+        settleUdp(core, [olderUdp, activeUdp])
+
+        XCTAssertTrue(tcp.wasTornDown)
+        XCTAssertFalse(olderUdp.wasEvicted, "one victim is enough and TCP goes first")
+        XCTAssertEqual(core.testPressureUdpSelectionsTotal, 0)
+
+        // Lower the target: now idle UDP fills the goal TCP cannot.
+        defaultFlowPressureSoftCap = 2
+        defaultFlowPressureLowWater = 1
+        core.testReapIdleUnderPressure()
+        settleUdp(core, [olderUdp, activeUdp])
+        assertEvictedWithError(olderUdp)
+        XCTAssertFalse(activeUdp.wasEvicted)
+        XCTAssertEqual(core.udpFlowCount, 1)
+    }
+
+    func testActiveOrYoungUdpNeverEvictedOverCap() {
+        defaultFlowPressureSoftCap = 2
+        defaultFlowPressureLowWater = 1
+        defaultFlowPressureIdleFloorMs = 120_000
+        let core = makeCore()
+        let notices = Locked([String]())
+        LifecycleLog.noticeOverride = { message in notices.withLock { $0.append(message) } }
+        // Below the floor, exactly active, and never opened (no activity seen).
+        let fxs = [
+            UdpFx(core: core, idleSeconds: 119),
+            UdpFx(core: core, idleSeconds: 0),
+            UdpFx(core: core, idleSeconds: 900, opened: false),
+        ]
+        insertUdp(core, fxs)
+
+        core.testReapIdleUnderPressure()
+        settleUdp(core, fxs)
+
+        XCTAssertTrue(fxs.allSatisfy { !$0.wasEvicted })
+        XCTAssertEqual(core.udpFlowCount, 3)
+        XCTAssertEqual(core.testPressureSelectionsTotal, 0)
+        XCTAssertTrue(
+            notices.withLock { $0.contains { $0.contains("but no flow idle past 120000ms floor") } })
+        // The closest candidate crosses the floor in about one second.
+        XCTAssertLessThanOrEqual(core.testPressureRescanLastArmedMs, 1_001)
+    }
+
+    func testUdpVictimRevivedBeforeFireIsSpared() {
+        defaultFlowPressureSoftCap = 2
+        defaultFlowPressureLowWater = 1
+        defaultFlowPressureIdleFloorMs = 5_000
+        let core = makeCore()
+        let victim = UdpFx(core: core, idleSeconds: 30)
+        let active = UdpFx(core: core, idleSeconds: 0)
+        insertUdp(core, [victim, active])
+
+        let victims = core.testCollectPressureVictims()
+        XCTAssertEqual(victims.count, 1)
+        XCTAssertNil(victims.first?.ctx, "the selected victim is the UDP flow")
+        victim.markActiveNow()
+        core.testFirePressureEvictions(victims)
+        settleUdp(core, [victim, active])
+
+        XCTAssertFalse(victim.wasEvicted, "a datagram after selection spares the flow")
+        XCTAssertEqual(core.testPressureSparedTotal, 1)
+        XCTAssertEqual(core.testPressureEvictedTotal, 0)
+        XCTAssertEqual(core.udpFlowCount, 2)
+    }
+
+    /// A UDP victim's own registry removal must not count as independent
+    /// relief, or it would cancel the other selected victim.
+    func testUdpVictimOwnRemovalIsNotNaturalRelief() {
+        defaultFlowPressureSoftCap = 4
+        defaultFlowPressureLowWater = 2
+        defaultFlowPressureIdleFloorMs = 5_000
+        let core = makeCore()
+        let first = UdpFx(core: core, idleSeconds: 90)
+        let second = UdpFx(core: core, idleSeconds: 60)
+        let active = [UdpFx(core: core, idleSeconds: 0), UdpFx(core: core, idleSeconds: 0)]
+        insertUdp(core, [first, second] + active)
+
+        let gate = DispatchSemaphore(value: 0)
+        second.session.flowQueue.async { gate.wait() }
+        let victims = core.testCollectPressureVictims()
+        XCTAssertEqual(victims.count, 2)
+        core.testFirePressureEvictions(victims)
+        pollUntilPressure("first victim's removal lands") { core.udpFlowCount == 3 }
+        _ = observePressureStateQueue(core)
+        gate.signal()
+        settleUdp(core, [first, second] + active)
+
+        assertEvictedWithError(first)
+        assertEvictedWithError(second)
+        XCTAssertEqual(core.testPressureCanceledTotal, 0)
+        XCTAssertEqual(core.testPressureEvictedTotal, 2)
+        XCTAssertEqual(core.udpFlowCount, 2)
+    }
+
+    /// Select an idle UDP victim while the only TCP flow is active, then
+    /// expire its lease while its flow queue is blocked. Returns the gate that
+    /// releases the stale work.
+    private func expireBlockedUdpVictim(
+        _ core: TransparentProxyCore, udp: UdpFx, tcp: Fx
+    ) -> DispatchSemaphore {
+        insert(core, [tcp])
+        insertUdp(core, [udp])
+        let gate = DispatchSemaphore(value: 0)
+        udp.session.flowQueue.async { gate.wait() }
+        triggerAndDrain(core)
+        XCTAssertEqual(core.testPressureUdpSelectionsTotal, 1)
+        XCTAssertEqual(core.testPressurePendingVictimCount, 1)
+        core.testRunPressureRecheck(afterMs: 6_000)
+        XCTAssertEqual(core.testPressureExpiredTotal, 1)
+        XCTAssertEqual(core.testPressurePendingVictimCount, 0)
+        XCTAssertTrue(core.testPressureWaitingForTombstoneAck)
+        return gate
+    }
+
+    private func assertPressureAccountingSettled(
+        _ core: TransparentProxyCore, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(core.testPressurePendingVictimCount, 0, file: file, line: line)
+        XCTAssertEqual(core.testPressurePendingRemovalCount, 0, file: file, line: line)
+        XCTAssertEqual(core.testPressureReservationCount, 0, file: file, line: line)
+        XCTAssertFalse(core.testPressureWaitingForTombstoneAck, file: file, line: line)
+    }
+
+    func testExpiredUdpVictimYieldsToNewlyIdleTcp() {
+        defaultFlowPressureSoftCap = 2
+        defaultFlowPressureLowWater = 1
+        defaultFlowPressureIdleFloorMs = 60_000
+        let core = makeCore()
+        let udp = UdpFx(core: core, idleSeconds: 300)
+        let tcp = Fx(core: core, idleSeconds: 0)
+        let gate = expireBlockedUdpVictim(core, udp: udp, tcp: tcp)
+        defer { gate.signal() }
+
+        // The TCP flow crosses the floor before the stale UDP work is acknowledged.
+        tcp.ctx.lastActivityAt = DispatchTime(
+            uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds - 120_000_000_000)
+        gate.signal()
+        settleUdp(core, [udp])
+        pollUntilPressure("one flow leaves after the acknowledgment") {
+            core.tcpFlowCount + core.udpFlowCount == 1
+        }
+        settleUdp(core, [udp])
+
+        XCTAssertTrue(tcp.wasTornDown, "an idle TCP flow covers the goal before UDP")
+        XCTAssertFalse(udp.wasEvicted)
+        XCTAssertEqual(core.tcpFlowCount, 0)
+        XCTAssertEqual(core.udpFlowCount, 1)
+        XCTAssertEqual(core.testPressureSelectionsTotal, 2)
+        XCTAssertEqual(core.testPressureUdpSelectionsTotal, 1)
+        XCTAssertEqual(core.testPressureEvictedTotal, 1)
+        XCTAssertEqual(core.testPressureUdpEvictedTotal, 0)
+        XCTAssertEqual(core.testPressureExpiredTotal, 1)
+        assertPressureAccountingSettled(core)
+
+        // The spared UDP flow holds no reservation: with no idle TCP flow left
+        // it is the next pressure victim.
+        let active = Fx(core: core, idleSeconds: 0)
+        insert(core, [active])
+        triggerAndDrain(core)
+        settleUdp(core, [udp])
+        pollUntilPressure("UDP eviction leaves the registry") { core.udpFlowCount == 0 }
+        assertEvictedWithError(udp)
+        XCTAssertFalse(active.wasTornDown)
+        XCTAssertEqual(core.testPressureUdpSelectionsTotal, 2)
+        XCTAssertEqual(core.testPressureUdpEvictedTotal, 1)
+        assertPressureAccountingSettled(core)
+    }
+
+    func testExpiredUdpVictimIsEvictedWhenNoTcpIsIdle() {
+        defaultFlowPressureSoftCap = 2
+        defaultFlowPressureLowWater = 1
+        defaultFlowPressureIdleFloorMs = 60_000
+        let core = makeCore()
+        let udp = UdpFx(core: core, idleSeconds: 300)
+        let tcp = Fx(core: core, idleSeconds: 0)
+        let gate = expireBlockedUdpVictim(core, udp: udp, tcp: tcp)
+        defer { gate.signal() }
+
+        gate.signal()
+        settleUdp(core, [udp])
+        pollUntilPressure("UDP eviction leaves the registry") { core.udpFlowCount == 0 }
+        settleUdp(core, [udp])
+
+        assertEvictedWithError(udp)
+        XCTAssertFalse(tcp.wasTornDown)
+        XCTAssertEqual(core.tcpFlowCount, 1)
+        XCTAssertEqual(core.testPressureSelectionsTotal, 2)
+        XCTAssertEqual(core.testPressureUdpSelectionsTotal, 2)
+        XCTAssertEqual(core.testPressureEvictedTotal, 1)
+        XCTAssertEqual(core.testPressureUdpEvictedTotal, 1)
+        XCTAssertEqual(core.testPressureExpiredTotal, 1)
+        assertPressureAccountingSettled(core)
     }
 
     // MARK: - TG-7: the production async reap path (not the sync test shim)
@@ -2632,6 +2997,44 @@ final class FlowPressureReaperTests: XCTestCase {
     /// Selection and committed eviction can land in different telemetry
     /// windows. Report each event in the interval where it happened rather
     /// than deriving eviction from selection minus spare deltas.
+    func testUdpTelemetryCountsSelectionAndEvictionApartFromTcp() {
+        defaultFlowPressureSoftCap = 3
+        defaultFlowPressureLowWater = 1
+        defaultFlowPressureIdleFloorMs = 5_000
+        let core = makeCore()
+        let notices = Locked([String]())
+        LifecycleLog.noticeOverride = { message in notices.withLock { $0.append(message) } }
+        let tcp = Fx(core: core, idleSeconds: 60)
+        insert(core, [tcp])
+        let udp = UdpFx(core: core, idleSeconds: 30)
+        let gate = DispatchSemaphore(value: 0)
+        udp.session.flowQueue.async { gate.wait() }
+        insertUdp(core, [udp, UdpFx(core: core, idleSeconds: 0)])
+
+        triggerAndDrain(core)
+        core.testRunPeriodicMaintenance()
+        let selection = notices.withLock {
+            $0.last { $0.contains("over soft cap") } ?? ""
+        }
+        XCTAssertTrue(selection.hasSuffix("tcp=1 udp=1"), selection)
+        let selectionTick = notices.withLock {
+            $0.last { $0.contains("tproxy live-flow counts") } ?? ""
+        }
+        XCTAssertTrue(selectionTick.contains("pressureUdp[selected=1 evicted=0]"), selectionTick)
+
+        gate.signal()
+        pollUntilPressure("UDP eviction lands") { core.udpFlowCount == 1 }
+        settleUdp(core, [udp])
+        core.testRunPeriodicMaintenance()
+        let evictionTick = notices.withLock {
+            $0.last { $0.contains("tproxy live-flow counts") } ?? ""
+        }
+        XCTAssertTrue(evictionTick.contains("pressureUdp[selected=0 evicted=1]"), evictionTick)
+        for message in notices.withLock({ $0 }) {
+            print("RAMA_PRESSURE_TELEMETRY \(message)")
+        }
+    }
+
     func testTelemetryCountsSelectionAndCommittedEvictionInTheirOwnTicks() {
         defaultFlowPressureSoftCap = 2
         defaultFlowPressureLowWater = 1
@@ -2860,7 +3263,7 @@ final class FlowPressureReaperTests: XCTestCase {
 
         XCTAssertTrue(core.testCommitPressureVictim(victims[0]))
         XCTAssertTrue(core.testMarkPressureVictimSpared(victims[1]))
-        let selectedIds = Set(victims.map { ObjectIdentifier($0.ctx) })
+        let selectedIds = Set(victims.map { $0.reservationId })
         guard
             let natural = flows.first(where: {
                 !selectedIds.contains(ObjectIdentifier($0.ctx))
@@ -3825,9 +4228,10 @@ final class FlowPressureReaperTests: XCTestCase {
         defer { stateGate.signal() }
         victim.markActiveNow()
         flowGate.signal()
-        pollUntilPressure("victim final check marks a spare") {
-            core.testPressureEvictionBodyRuns == 1
-        }
+        // The body-run hook fires before the final check; only a drained
+        // flow queue orders the natural removal after the spare decision.
+        drain(queue)
+        XCTAssertEqual(core.testPressureEvictionBodyRuns, 1)
         core.removeTcpFlow(natural.flowId)
         stateGate.signal()
         pollUntilPressure("spare accounting finalizes episode") {

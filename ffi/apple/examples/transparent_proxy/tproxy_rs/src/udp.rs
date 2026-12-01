@@ -153,7 +153,7 @@ pub(super) async fn try_new_service(
             ctx.scope.clone(),
             migration_limits.ingress_config(),
         ),
-        flow_bytes: budget(ctx.udp_ingress_per_flow_max_bytes())?,
+        demux_bytes: crate::quic::demux_bytes(budget(ctx.udp_ingress_per_flow_max_bytes())?)?,
         budget: SharedQueueBudget::new(budget(ctx.udp_ingress_global_max_bytes())?),
     };
     Ok(service_fn(move |flow: UdpFlow| {

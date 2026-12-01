@@ -376,6 +376,7 @@ final class TcpClientWritePumpTests: XCTestCase {
     func testWriteCoreRetryDelayGatesEnqueuesAndInvalidatesStaleTimers() {
         let queue = makeQueue()
         let writes = TestValue<[UInt8]>([])
+        let attempts = TestValue(0)
         let retryDelays = TestValue<[Int]>([])
         let scheduledRetries = TestValue<[@Sendable () -> Void]>([])
 
@@ -383,9 +384,10 @@ final class TcpClientWritePumpTests: XCTestCase {
             queue: queue,
             onDrained: {},
             doWrite: { data, completion in
-                let attempt = writes.update { observed -> Int in
-                    observed.append(data[0])
-                    return observed.count
+                writes.update { $0.append(contentsOf: data) }
+                let attempt = attempts.update { count -> Int in
+                    count += 1
+                    return count
                 }
                 completion(attempt <= 2 ? transientENOBUFS() : nil)
             },
@@ -431,7 +433,9 @@ final class TcpClientWritePumpTests: XCTestCase {
         }
         firstRetry()
         queue.sync {}
-        XCTAssertEqual(writes.get(), [0xA0, 0xA0])
+        // The retry re-merges the failed head with the tail queued behind it.
+        let retried: [UInt8] = [0xA0, 0xB0, 0xB1, 0xB2, 0xB3]
+        XCTAssertEqual(writes.get(), [0xA0] + retried)
         let secondDelay = min(writeRetryInitialDelayMs * 2, writeRetryMaxDelayMs)
         XCTAssertEqual(
             retryDelays.get(),
@@ -443,7 +447,7 @@ final class TcpClientWritePumpTests: XCTestCase {
         // generation must no longer be allowed to flush or schedule work.
         firstRetry()
         queue.sync {}
-        XCTAssertEqual(writes.get(), [0xA0, 0xA0])
+        XCTAssertEqual(writes.get(), [0xA0] + retried)
         XCTAssertEqual(scheduledRetries.get().count, 1)
 
         guard let secondRetry = scheduledRetries.update({ callbacks in
@@ -457,7 +461,7 @@ final class TcpClientWritePumpTests: XCTestCase {
 
         XCTAssertEqual(
             writes.get(),
-            [0xA0, 0xA0, 0xA0, 0xB0, 0xB1, 0xB2, 0xB3],
+            [0xA0] + retried + retried,
             "the valid retry must preserve FIFO and drain every accepted item"
         )
         XCTAssertTrue(
@@ -472,7 +476,7 @@ final class TcpClientWritePumpTests: XCTestCase {
         // Success invalidates the just-consumed generation too.
         secondRetry()
         queue.sync {}
-        XCTAssertEqual(writes.get().count, 7)
+        XCTAssertEqual(writes.get().count, 1 + 2 * retried.count)
         XCTAssertTrue(scheduledRetries.get().isEmpty)
     }
 
@@ -977,7 +981,7 @@ final class TcpClientWritePumpTests: XCTestCase {
             queue: queue,
             onDrained: { drainCount.increment() },
             doWrite: { data, completion in
-                writes.update { $0.append(data[0]) }
+                writes.update { $0.append(contentsOf: data) }
                 completions.update { $0.append(completion) }
             },
             logHwm: { _ in }
@@ -1007,16 +1011,14 @@ final class TcpClientWritePumpTests: XCTestCase {
         queue.sync { core.beginDraining() }
         XCTAssertFalse(core.isClosed(), "queued items must keep a draining pump open")
 
-        for index in 0..<tcpWritePumpMaxPendingItems {
-            let completion = completions.update { callbacks -> (@Sendable (Error?) -> Void)? in
-                callbacks.isEmpty ? nil : callbacks.removeFirst()
-            }
-            guard let completion else {
-                XCTFail("missing completion for accepted item \(index)")
-                return
-            }
+        // The first write is the lone head; the backlog behind it merges.
+        var index = 0
+        while let completion = completions.update({ callbacks -> (@Sendable (Error?) -> Void)? in
+            callbacks.isEmpty ? nil : callbacks.removeFirst()
+        }) {
             completion(nil)
             queue.sync {}
+            defer { index += 1 }
             if index == 0 {
                 let afterFirst = core.state.withLock {
                     (pendingBytes: $0.pendingBytes, pendingItems: $0.pendingItems)

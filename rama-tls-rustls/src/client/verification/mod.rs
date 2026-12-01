@@ -17,10 +17,10 @@ use rama_tls::client::{
     TlsServerTrustAnchors, TlsServerVerify, shared_platform_verifier,
     shared_platform_verifier_async,
 };
-use rustls::{ClientConfig, RootCertStore};
+use rustls::RootCertStore;
 use tokio::{runtime::Handle, task::spawn_blocking};
 
-use super::{NativeConfigKey, RustlsServerCertVerifier};
+use super::{NativeConfigKey, RustlsServerCertVerifier, connector_data::NativeClientConfig};
 
 static NATIVE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
     Arc::new(builtin(
@@ -94,7 +94,7 @@ impl RustlsServerVerification {
 pub struct RustlsServerTrustCache {
     capacity: NonZeroUsize,
     derived: OnceLock<Cache<ServerTrustKey, RustlsServerVerification>>,
-    configs: OnceLock<Cache<NativeConfigKey, Arc<ClientConfig>>>,
+    configs: OnceLock<Cache<NativeConfigKey, NativeClientConfig>>,
 }
 
 impl Default for RustlsServerTrustCache {
@@ -133,7 +133,7 @@ impl RustlsServerTrustCache {
     }
 
     /// Access the cached native TLS configurations.
-    fn configs(&self) -> &Cache<NativeConfigKey, Arc<ClientConfig>> {
+    fn configs(&self) -> &Cache<NativeConfigKey, NativeClientConfig> {
         self.configs
             .get_or_init(|| Cache::new(self.capacity.get() as u64))
     }
@@ -142,10 +142,10 @@ impl RustlsServerTrustCache {
     pub(super) fn client_config(
         &self,
         key: NativeConfigKey,
-        build: impl FnOnce() -> Result<ClientConfig, BoxError>,
-    ) -> Result<Arc<ClientConfig>, BoxError> {
+        build: impl FnOnce() -> Result<NativeClientConfig, BoxError>,
+    ) -> Result<NativeClientConfig, BoxError> {
         self.configs()
-            .try_get_with(key, || build().map(Arc::new).map_err(ArcError::from))
+            .try_get_with(key, || build().map_err(ArcError::from))
             .map_err(|error| {
                 ArcError::clone(&error)
                     .context("construct rustls client configuration")

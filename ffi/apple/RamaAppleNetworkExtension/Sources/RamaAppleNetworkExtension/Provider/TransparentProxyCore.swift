@@ -350,6 +350,14 @@ final class TransparentProxyCore: @unchecked Sendable {
             retired.session.terminateForEngineDetach(
                 engineDetachedError(), onResourceReleased: retired.release)
         }
+        if let engine = detached.engine {
+            // Rust counters vanish with the engine: report what accrued since
+            // the last tick exactly once, before it stops.
+            let summary = stateQueue.sync {
+                udpDropSummaryLocked(engine: engine, retiring: true)
+            }
+            logLifecycle("tproxy udp drops at engine detach \(summary)")
+        }
         detached.engine?.stop(reason: reason)
     }
 
@@ -803,6 +811,19 @@ final class TransparentProxyCore: @unchecked Sendable {
     private var pressureStatsAtLastTick = (
         triggers: 0, scans: 0, skips: 0, selections: 0, evicted: 0, spared: 0,
         canceled: 0, expired: 0)
+    /// UDP share of `pressureSelectionsTotal` / `pressureEvictedTotal`: an
+    /// evicted UDP flow is the app's socket, so soaks must see it apart.
+    private var pressureUdpSelectionsTotal = 0
+    private var pressureUdpEvictedTotal = 0
+    private var pressureUdpStatsAtLastTick = (selections: 0, evicted: 0)
+    /// Swift and Rust UDP drop totals at the previous report; each report
+    /// carries deltas. Rust counters belong to one engine instance.
+    private var udpDropsAtLastTick = UdpDropCounts()
+    private var rustUdpDropsAtLastTick: (engine: ObjectIdentifier, counts: RamaUdpDropCountsBridge)?
+    /// Per-flow UDP drop lines persisted in the current tick window; the
+    /// `udpDrops` totals stay exact whatever this budget suppresses.
+    private let udpFlowDropLinesSinceTick = Locked(0)
+    static let persistedUdpFlowDropLinesPerTick = TcpOverloadState.persistedShedLinesPerTick
 
     enum PressureVictimPhase: Equatable {
         case selected
@@ -822,6 +843,7 @@ final class TransparentProxyCore: @unchecked Sendable {
         let selectedAtNs: UInt64
         let flowId: ObjectIdentifier
         let goal: PressureVictimGoal
+        let isUdp: Bool
         var phase: PressureVictimPhase
     }
 
@@ -830,10 +852,50 @@ final class TransparentProxyCore: @unchecked Sendable {
         let token: UInt64
     }
 
+    /// A selected flow of either protocol. Reservations are keyed by the
+    /// per-flow context identity of each protocol.
+    enum PressureVictimFlow {
+        case tcp(TcpFlowContext)
+        case udp(UdpFlowSessionAnchor, flowId: ObjectIdentifier)
+
+        var reservationId: ObjectIdentifier {
+            switch self {
+            case .tcp(let ctx): ObjectIdentifier(ctx)
+            case .udp(let anchor, _): ObjectIdentifier(anchor.ctx)
+            }
+        }
+
+        var flowId: ObjectIdentifier {
+            switch self {
+            case .tcp(let ctx): ctx.flowId ?? ObjectIdentifier(ctx)
+            case .udp(_, let flowId): flowId
+            }
+        }
+
+        var isUdp: Bool {
+            if case .udp = self { return true }
+            return false
+        }
+    }
+
     struct PressureVictim {
-        let ctx: TcpFlowContext
+        let flow: PressureVictimFlow
         let token: UInt64
         let goal: PressureVictimGoal
+
+        var reservationId: ObjectIdentifier { flow.reservationId }
+
+        var ctx: TcpFlowContext? {
+            if case .tcp(let ctx) = flow { return ctx }
+            return nil
+        }
+    }
+
+    /// Outcome of a victim's final check on its own flow queue.
+    enum PressureFireDecision {
+        case committed
+        case spare
+        case retired
     }
 
     private struct PressureExpiryCounts {
@@ -845,6 +907,7 @@ final class TransparentProxyCore: @unchecked Sendable {
 
     private struct PressureOutcomeCounts {
         var evicted = 0
+        var udpEvicted = 0
         var spared = 0
         var canceled = 0
         var episodeEvicted = 0
@@ -1138,11 +1201,13 @@ final class TransparentProxyCore: @unchecked Sendable {
 
         mutating func recordOutcome(
             _ phase: PressureVictimPhase,
-            goal: PressureVictimGoal
+            of reservation: PressureVictimReservation
         ) {
+            let goal = reservation.goal
             switch phase {
             case .committed:
                 unreportedOutcomes.evicted += 1
+                if reservation.isUdp { unreportedOutcomes.udpEvicted += 1 }
                 if goal == .lowWater { unreportedOutcomes.episodeEvicted += 1 }
             case .spareAwaitingAccounting:
                 unreportedOutcomes.spared += 1
@@ -1245,7 +1310,7 @@ final class TransparentProxyCore: @unchecked Sendable {
                     continue
                 }
                 setPhase(.canceled, for: ref.id)
-                recordOutcome(.canceled, goal: reservation.goal)
+                recordOutcome(.canceled, of: reservation)
                 compactSelectionOrderIfNeeded()
                 return true
             }
@@ -1264,7 +1329,7 @@ final class TransparentProxyCore: @unchecked Sendable {
                 return false
             }
             setPhase(.canceled, for: ref.id)
-            recordOutcome(.canceled, goal: reservation.goal)
+            recordOutcome(.canceled, of: reservation)
             return true
         }
 
@@ -1347,9 +1412,8 @@ final class TransparentProxyCore: @unchecked Sendable {
 
     /// Rate-limits the "over cap but nothing idle to reap" lifecycle log to once
     /// per pressure episode (re-armed when occupancy reaches low-water or a
-    /// reap actually fires). A sustained over-cap population — notably
-    /// UDP-dominated occupancy, where the TCP-only reap can never reach
-    /// low-water — would otherwise emit a persisted os_log on EVERY admission.
+    /// reap actually fires). A sustained over-cap population of active flows
+    /// would otherwise emit a persisted os_log on EVERY admission.
     /// Only mutated on `stateQueue`.
     private var pressureNoHeadroomLogged = false
     /// Separate rate limit for hard-cap replacement scans. Such a scan does
@@ -1439,7 +1503,7 @@ final class TransparentProxyCore: @unchecked Sendable {
 
     /// Flow-pressure backstop. Called asynchronously after an admission reaches
     /// the soft cap, and after a hard-cap refusal needs one replaceable slot.
-    /// Reaps idle TCP flows past
+    /// Reaps idle TCP flows, then idle UDP flows, past
     /// `defaultFlowPressureIdleFloorMs`, oldest-idle first (LRU), down to
     /// `defaultFlowPressureLowWater`, to free nexus slots for SUBSEQUENT flows.
     /// Coalesced via `pressureReapSlot` so a burst is a single scan, and
@@ -1624,12 +1688,11 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// low-water; a below-soft hard-cap refusal selects at most one replacement.
     /// MODE-AGNOSTIC:
     /// both `viaRust` and `.promoted` flows are evictable (nexus pressure is
-    /// global and both carry an accurate `lastActivityAt`). Eviction is
-    /// TCP-only because UDP flows
-    /// self-bound via `defaultUdpIdleTimeoutMs`; a UDP-driven burst still TRIGGERS
-    /// this (via `registerUdpFlow` occupancy), reaping idle TCP slots to relieve
-    /// the global ceiling. Empty result = nothing to do (under cap, or no idle
-    /// headroom).
+    /// global and both carry an accurate `lastActivityAt`). Idle TCP flows go
+    /// first; opened, not-closing UDP flows past the same floor follow, oldest
+    /// idle first, only when TCP cannot cover the goal: an evicted UDP flow is
+    /// the app's socket, dead for every destination. Empty result = nothing to
+    /// do (under cap, or no idle headroom).
     private func collectPressureVictimsLocked(
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
         excluding protectedFlowIds: Set<ObjectIdentifier> = [],
@@ -1750,7 +1813,31 @@ final class TransparentProxyCore: @unchecked Sendable {
         let sortedCandidates = idleCandidates.sorted { lhs, rhs in
             lhs.lastNs < rhs.lastNs
         }
-        let eligible: [TcpFlowContext] = sortedCandidates.map { $0.ctx }
+        // UDP is only scanned when idle TCP cannot cover the goal: an evicted
+        // TCP connection can be re-established, an evicted UDP socket cannot.
+        typealias UdpCandidate = (
+            anchor: UdpFlowSessionAnchor, flowId: ObjectIdentifier, lastNs: UInt64
+        )
+        let udpCandidates: [UdpCandidate] = sortedCandidates.count >= want
+            ? []
+            : self.udpSessions.compactMap { flowId, anchor in
+                guard !reservedIds.contains(ObjectIdentifier(anchor.ctx)),
+                    !pressureState.pendingRemovalFlowIds.contains(flowId),
+                    let lastNs = anchor.pressureLastActivityNs()
+                else {
+                    return nil
+                }
+                return (anchor: anchor, flowId: flowId, lastNs: lastNs)
+            }
+        let sortedUdpCandidates = udpCandidates.filter { candidate in
+            !protectedFlowIds.contains(candidate.flowId)
+                && Self.elapsedMs(nowNs: nowNs, sinceNs: candidate.lastNs) > floorMs
+        }.sorted { lhs, rhs in
+            lhs.lastNs < rhs.lastNs
+        }
+        let eligible: [PressureVictimFlow] =
+            sortedCandidates.map { .tcp($0.ctx) }
+            + sortedUdpCandidates.map { .udp($0.anchor, flowId: $0.flowId) }
         if eligible.isEmpty {
             // Nothing idle past the floor, and idle age only grows: no flow
             // can qualify before the closest established one crosses it.
@@ -1762,7 +1849,7 @@ final class TransparentProxyCore: @unchecked Sendable {
             // (`handleEgressReady` resets the clock), so it cannot beat
             // this bound; the cap covers the rest. `+ 1`: eligibility is
             // strictly past the floor.
-            let untilEligibleMs = candidates.lazy.compactMap { candidate -> UInt64? in
+            let tcpUntilEligibleMs = candidates.lazy.compactMap { candidate -> UInt64? in
                 guard candidate.state.egressReady else { return nil }
                 let idleMs = Self.elapsedMs(nowNs: nowNs, sinceNs: candidate.lastNs)
                 let idleWaitMs = floorMs >= idleMs ? floorMs - idleMs + 1 : 0
@@ -1775,7 +1862,13 @@ final class TransparentProxyCore: @unchecked Sendable {
                     lifecycleWaitMs = 0
                 }
                 return max(idleWaitMs, lifecycleWaitMs)
-            }.min() ?? Self.pressureRescanMaxSuppressMs
+            }.min()
+            let udpUntilEligibleMs = udpCandidates.lazy.map { candidate -> UInt64 in
+                let idleMs = Self.elapsedMs(nowNs: nowNs, sinceNs: candidate.lastNs)
+                return floorMs >= idleMs ? floorMs - idleMs + 1 : 0
+            }.min()
+            let untilEligibleMs = [tcpUntilEligibleMs, udpUntilEligibleMs]
+                .compactMap { $0 }.min() ?? Self.pressureRescanMaxSuppressMs
             let suppressMs = min(
                 max(untilEligibleMs, Self.pressureRescanMinSuppressMs),
                 Self.pressureRescanMaxSuppressMs)
@@ -1793,7 +1886,7 @@ final class TransparentProxyCore: @unchecked Sendable {
             } else if goal == .hardCapReplacement, !hardCapNoHeadroomLogged {
                 self.logLifecycle(
                     "flow pressure: live hard cap \(pressurePolicy.liveHardCap), but no "
-                        + "TCP flow idle past \(floorMs)ms floor; refusing without reap"
+                        + "flow idle past \(floorMs)ms floor; refusing without reap"
                 )
                 hardCapNoHeadroomLogged = true
             }
@@ -1828,41 +1921,43 @@ final class TransparentProxyCore: @unchecked Sendable {
                 currentWant = !state.hasOutstandingHardCapReplacement
                     && hardCap > 0 && currentLive >= hardCap ? 1 : 0
             }
-            let stillEligible = eligible.filter { ctx in
-                let id = ObjectIdentifier(ctx)
-                let flowId = ctx.flowId ?? id
-                return state.reservations[id] == nil
-                    && state.pendingRemovalFlowIds[flowId] == nil
+            let stillEligible = eligible.filter { flow in
+                state.reservations[flow.reservationId] == nil
+                    && state.pendingRemovalFlowIds[flow.flowId] == nil
             }
-            for ctx in stillEligible.prefix(currentWant) {
+            for flow in stillEligible.prefix(currentWant) {
                 nextPressureVictimToken &+= 1
                 let token = nextPressureVictimToken
                 state.insertReservation(
                     PressureVictimReservation(
                         token: token,
                         selectedAtNs: nowNs,
-                        flowId: ctx.flowId ?? ObjectIdentifier(ctx),
+                        flowId: flow.flowId,
                         goal: goal,
+                        isUdp: flow.isUdp,
                         phase: .selected),
-                    for: ObjectIdentifier(ctx))
-                victims.append(PressureVictim(ctx: ctx, token: token, goal: goal))
+                    for: flow.reservationId)
+                victims.append(PressureVictim(flow: flow, token: token, goal: goal))
             }
         }
         reschedulePressureRecheckLocked(nowNs: nowNs)
+        let udpSelected = victims.lazy.filter { $0.flow.isUdp }.count
+        let tcpSelected = victims.count - udpSelected
         pressureSelectionsTotal += victims.count
+        pressureUdpSelectionsTotal += udpSelected
         if goal == .lowWater { pressureEpisode?.selections += victims.count }
         let pendingCount = pressureVictimCreditCount()
         if goal == .lowWater {
             self.logLifecycle(
                 "flow pressure: occupancy \(occupancy) over soft cap \(softCap); selected "
                     + "\(victims.count) idle flow(s) toward low-water \(lowWater) "
-                    + "(\(pendingCount) pending teardown)"
+                    + "(\(pendingCount) pending teardown) tcp=\(tcpSelected) udp=\(udpSelected)"
             )
         } else {
             self.logLifecycle(
                 "flow pressure: live hard cap \(pressurePolicy.liveHardCap); selected "
-                    + "\(victims.count) idle TCP replacement(s) "
-                    + "(\(pendingCount) pending teardown)"
+                    + "\(victims.count) idle replacement(s) "
+                    + "(\(pendingCount) pending teardown) tcp=\(tcpSelected) udp=\(udpSelected)"
             )
         }
         if victims.isEmpty { clearPressureProtectionsIfIdleLocked(nowNs: nowNs) }
@@ -2016,53 +2111,83 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// have advanced. `applyPressureEvicted` has no internal gate, so this
     /// re-check is its protection; teardown is idempotent via `isDone`. A
     /// spared victim is handed back via `pressureVictimSpared`; an evicted
-    /// one resolves through `removeTcpFlow`.
+    /// one resolves through `removeTcpFlow` / `removeUdpFlow`. A UDP victim is
+    /// closed with an error so an app blocked in `recv` wakes.
     private func firePressureEvictions(_ victims: [PressureVictim]) {
         let floorMs = UInt64(flowPressurePolicyLocked().idleFloorMs)
-        enum FireDecision {
-            case committed
-            case spare
-            case retired
-        }
         for victim in victims {
-            let ctx = victim.ctx
-            runFlowTeardown(ctx) { [weak self] in
-                #if DEBUG || RAMA_TESTING
-                    self?.pressureEvictionBodyRuns.withLock { $0 += 1 }
-                #endif
-                let nowNs = DispatchTime.now().uptimeNanoseconds
-                // Every path that wins `isDone` also queues registry removal;
-                // let that removal classify this still-selected ticket as
-                // canceled rather than racing it into the spare bucket.
-                guard !ctx.isDone else { return }
-                let decision = ctx.withMaintenanceStateLocked { state -> FireDecision in
-                    guard state.egressReady,
-                        Self.flowPressureAllowsEviction(state, nowNs: nowNs),
-                        Self.flowIdleMs(state, nowNs: nowNs) > floorMs
-                    else { return .spare }
-                    guard self?.commitPressureVictim(victim) == true else {
-                        return .retired
+            switch victim.flow {
+            case .tcp(let ctx):
+                runFlowTeardown(ctx) { [weak self] in
+                    #if DEBUG || RAMA_TESTING
+                        self?.pressureEvictionBodyRuns.withLock { $0 += 1 }
+                    #endif
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    // Every path that wins `isDone` also queues registry removal;
+                    // let that removal classify this still-selected ticket as
+                    // canceled rather than racing it into the spare bucket.
+                    guard !ctx.isDone else { return }
+                    let decision = ctx.withMaintenanceStateLocked {
+                        state -> PressureFireDecision in
+                        guard state.egressReady,
+                            Self.flowPressureAllowsEviction(state, nowNs: nowNs),
+                            Self.flowIdleMs(state, nowNs: nowNs) > floorMs
+                        else { return .spare }
+                        guard self?.commitPressureVictim(victim) == true else {
+                            return .retired
+                        }
+                        state.pressureEvictionCommitted = true
+                        return .committed
                     }
-                    state.pressureEvictionCommitted = true
-                    return .committed
-                }
-                switch decision {
-                case .spare:
-                    if self?.markPressureVictimSpared(victim) == true {
-                        self?.pressureVictimSpared(victim)
+                    if decision == .committed {
+                        ctx.applyPressureEvicted()
                     } else {
-                        self?.pressureVictimAcknowledged(
-                            victim, wasEligibleAtFire: false)
+                        self?.settlePressureFireDecision(decision, for: victim)
                     }
-                    return
-                case .retired:
-                    self?.pressureVictimAcknowledged(
-                        victim, wasEligibleAtFire: true)
-                    return
-                case .committed:
-                    ctx.applyPressureEvicted()
+                }
+            case .udp(let anchor, _):
+                let body: @Sendable () -> Void = { [weak self] in
+                    #if DEBUG || RAMA_TESTING
+                        self?.pressureEvictionBodyRuns.withLock { $0 += 1 }
+                    #endif
+                    // A closing flow queues its own registry removal, which
+                    // classifies this still-selected ticket.
+                    guard
+                        let decision = anchor.decidePressureEviction(
+                            nowNs: DispatchTime.now().uptimeNanoseconds,
+                            floorMs: floorMs,
+                            commit: { self?.commitPressureVictim(victim) == true })
+                    else { return }
+                    if decision == .committed {
+                        anchor.applyPressureEvicted()
+                    } else {
+                        self?.settlePressureFireDecision(decision, for: victim)
+                    }
+                }
+                if let queue = anchor.ctx.flowQueue {
+                    queue.async(execute: body)
+                } else {
+                    body()
                 }
             }
+        }
+    }
+
+    /// Hand a spared or retired victim back for accounting.
+    private func settlePressureFireDecision(
+        _ decision: PressureFireDecision, for victim: PressureVictim
+    ) {
+        switch decision {
+        case .spare:
+            if markPressureVictimSpared(victim) {
+                pressureVictimSpared(victim)
+            } else {
+                pressureVictimAcknowledged(victim, wasEligibleAtFire: false)
+            }
+        case .retired:
+            pressureVictimAcknowledged(victim, wasEligibleAtFire: true)
+        case .committed:
+            break
         }
     }
 
@@ -2070,13 +2195,13 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// expiry before its state-queue accounting hop.
     private func markPressureVictimSpared(_ victim: PressureVictim) -> Bool {
         pressureVictimState.withLock { state in
-            let id = ObjectIdentifier(victim.ctx)
+            let id = victim.reservationId
             guard let reservation = state.reservations[id],
                 reservation.token == victim.token,
                 reservation.phase == .selected
             else { return false }
             state.setPhase(.spareAwaitingAccounting, for: id)
-            state.recordOutcome(.spareAwaitingAccounting, goal: reservation.goal)
+            state.recordOutcome(.spareAwaitingAccounting, of: reservation)
             return true
         }
     }
@@ -2086,13 +2211,13 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// token in that narrow window wins and makes this closure a no-op.
     private func commitPressureVictim(_ victim: PressureVictim) -> Bool {
         let committed = pressureVictimState.withLock { state in
-            let id = ObjectIdentifier(victim.ctx)
+            let id = victim.reservationId
             guard let reservation = state.reservations[id],
                 reservation.token == victim.token,
                 reservation.phase == .selected
             else { return false }
             state.setPhase(.committed, for: id)
-            state.recordOutcome(.committed, goal: reservation.goal)
+            state.recordOutcome(.committed, of: reservation)
             return true
         }
         return committed
@@ -2104,7 +2229,7 @@ final class TransparentProxyCore: @unchecked Sendable {
     private func pressureVictimSpared(_ victim: PressureVictim) {
         stateQueue.async {
             self.drainPressureVictimOutcomesLocked()
-            let id = ObjectIdentifier(victim.ctx)
+            let id = victim.reservationId
             guard self.resolvePressureVictimLocked(id, token: victim.token) else { return }
             if victim.goal == .hardCapReplacement {
                 if self.pressureRepairState != .idle {
@@ -2131,7 +2256,7 @@ final class TransparentProxyCore: @unchecked Sendable {
         stateQueue.async {
             self.drainPressureVictimOutcomesLocked()
             guard let phase = self.acknowledgePressureVictimLocked(
-                ObjectIdentifier(victim.ctx), token: victim.token)
+                victim.reservationId, token: victim.token)
             else { return }
 
             if victim.goal == .hardCapReplacement {
@@ -2157,8 +2282,11 @@ final class TransparentProxyCore: @unchecked Sendable {
             let terminalTombstones = self.pressureVictimState.withLock {
                 $0.reservations.count - $0.unresolvedReservationCount
             }
+            // A still-idle UDP victim goes back through the TCP-first scan: a
+            // TCP flow that became idle meanwhile must be evicted instead.
+            let rescanForUdp = needsRepair && wasEligibleAtFire && victim.flow.isUdp
             var rearmed = false
-            if needsRepair, wasEligibleAtFire {
+            if needsRepair, wasEligibleAtFire, !rescanForUdp {
                 if self.pressureRepairState == .idle {
                     self.pressureRepairState = .waitingForTombstoneAck
                 }
@@ -2168,7 +2296,7 @@ final class TransparentProxyCore: @unchecked Sendable {
                 }
             }
             if needsRepair, !rearmed {
-                if terminalTombstones > 0 {
+                if terminalTombstones > 0, !rescanForUdp {
                     if self.pressureRepairState == .idle {
                         self.pressureRepairState = .waitingForTombstoneAck
                     }
@@ -2191,17 +2319,20 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// A recovered flow queue has just performed the expensive, flow-local
     /// eligibility check. Re-arm that exact context in O(1) instead of sorting
     /// the whole registry. Its new closure still re-checks locally before
-    /// commit, preserving the activity race guarantee.
+    /// commit, preserving the activity race guarantee. TCP only: a UDP victim
+    /// must lose to any idle TCP flow, which only the full scan can see.
     private func rearmAcknowledgedPressureVictimLocked(
         _ victim: PressureVictim,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> PressureVictim? {
-        guard pressureRepairState != .idle, pressureEpisode != nil else {
+        guard pressureRepairState != .idle, pressureEpisode != nil,
+            case .tcp(let ctx) = victim.flow
+        else {
             return nil
         }
-        let id = ObjectIdentifier(victim.ctx)
-        let flowId = victim.ctx.flowId ?? id
-        guard tcpSessions[flowId]?.ctx === victim.ctx,
+        let id = victim.reservationId
+        let flowId = victim.flow.flowId
+        guard tcpSessions[flowId]?.ctx === ctx,
             !activePressureProtectedFlowIds.contains(flowId)
         else { return nil }
         let occupancy = tcpSessions.count + udpSessions.count
@@ -2222,10 +2353,11 @@ final class TransparentProxyCore: @unchecked Sendable {
                     selectedAtNs: nowNs,
                     flowId: flowId,
                     goal: .lowWater,
+                    isUdp: false,
                     phase: .selected),
                 for: id)
             replacement = PressureVictim(
-                ctx: victim.ctx,
+                flow: victim.flow,
                 token: token,
                 goal: .lowWater)
         }
@@ -2390,6 +2522,7 @@ final class TransparentProxyCore: @unchecked Sendable {
     ) {
         guard !outcomes.isEmpty else { return }
         pressureEvictedTotal += outcomes.evicted
+        pressureUdpEvictedTotal += outcomes.udpEvicted
         pressureSparedTotal += outcomes.spared
         pressureCanceledTotal += outcomes.canceled
         pressureEpisode?.evicted += outcomes.episodeEvicted
@@ -2439,6 +2572,34 @@ final class TransparentProxyCore: @unchecked Sendable {
             triggers, scans, self.pressureSkipsTotal, self.pressureSelectionsTotal,
             self.pressureEvictedTotal, self.pressureSparedTotal,
             self.pressureCanceledTotal, self.pressureExpiredTotal)
+        self.pressureUdpStatsAtLastTick = (
+            self.pressureUdpSelectionsTotal, self.pressureUdpEvictedTotal)
+    }
+
+    /// `udpDrops[...]` field: UDP datagrams dropped since the previous report,
+    /// per cause, on both sides of the bridge. A detach passes its outgoing
+    /// engine so drops after the last tick are reported once before it stops.
+    /// MUST run on `stateQueue`.
+    private func udpDropSummaryLocked(
+        engine: RamaTransparentProxyEngineHandle?, retiring: Bool = false
+    ) -> String {
+        let swiftTotals = udpIngressStagingBudgetStorage.dropCounters.snapshot()
+        let swiftDelta = swiftTotals.since(udpDropsAtLastTick)
+        udpDropsAtLastTick = swiftTotals
+        var rustDelta = RamaUdpDropCountsBridge()
+        if let engine {
+            let identity = ObjectIdentifier(engine)
+            let rustTotals = engine.udpDropCounts()
+            if let last = rustUdpDropsAtLastTick, last.engine == identity {
+                rustDelta = rustTotals.since(last.counts)
+            } else {
+                rustDelta = rustTotals
+            }
+            rustUdpDropsAtLastTick = retiring ? nil : (identity, rustTotals)
+        } else {
+            rustUdpDropsAtLastTick = nil
+        }
+        return "udpDrops[\(swiftDelta.logFields()) \(rustDelta.logFields)]"
     }
 
     /// One maintenance tick, on-`stateQueue` half: emit flow-count
@@ -2511,18 +2672,25 @@ final class TransparentProxyCore: @unchecked Sendable {
             + "spared=\(pressureSparedTotal - pressureStatsAtLastTick.spared) "
             + "canceled=\(pressureCanceledTotal - pressureStatsAtLastTick.canceled) "
             + "expired=\(pressureExpiredTotal - pressureStatsAtLastTick.expired) "
-            + "pending=\(pending)]"
+            + "pending=\(pending)] "
+            + "pressureUdp[selected="
+            + "\(pressureUdpSelectionsTotal - pressureUdpStatsAtLastTick.selections) "
+            + "evicted=\(pressureUdpEvictedTotal - pressureUdpStatsAtLastTick.evicted)]"
         pressureStatsAtLastTick = (
             triggers, scans, pressureSkipsTotal, pressureSelectionsTotal,
             pressureEvictedTotal, pressureSparedTotal, pressureCanceledTotal,
             pressureExpiredTotal
         )
+        pressureUdpStatsAtLastTick = (pressureUdpSelectionsTotal, pressureUdpEvictedTotal)
+        let udpDropSummary = udpDropSummaryLocked(engine: engineStorage)
+        udpFlowDropLinesSinceTick.withLock { $0 = 0 }
         // Bundle ids are in the clear: Apple's own `com.apple.networkextension`
         // subsystem logs the source app of every flow publicly on the same
         // machine, so redacting them here only hides them from our own
         // post-incident reads.
         self.logLifecycle(
-            "\(countSummary) \(overloadSummary) \(pressureSummary) topApps=\(appSummary)")
+            "\(countSummary) \(overloadSummary) \(pressureSummary) \(udpDropSummary) "
+                + "topApps=\(appSummary)")
 
         // Track two cross-tick "stuck" sets. An ID present in both the
         // previous AND the current set has been stuck for ≥ one tick
@@ -2788,6 +2956,16 @@ final class TransparentProxyCore: @unchecked Sendable {
             stateQueue.sync { self.pressureEvictedTotal }
         }
 
+        /// Test hook: UDP share of `testPressureSelectionsTotal`.
+        var testPressureUdpSelectionsTotal: Int {
+            stateQueue.sync { self.pressureUdpSelectionsTotal }
+        }
+
+        /// Test hook: UDP share of `testPressureEvictedTotal`.
+        var testPressureUdpEvictedTotal: Int {
+            stateQueue.sync { self.pressureUdpEvictedTotal }
+        }
+
         /// Test hook: eviction closures that ran on a victim `flowQueue`.
         var testPressureEvictionBodyRuns: Int { pressureEvictionBodyRuns.withLock { $0 } }
 
@@ -2800,6 +2978,11 @@ final class TransparentProxyCore: @unchecked Sendable {
         /// pressure accounting but whose async map erase has not landed yet.
         var testPressurePendingRemovalCount: Int {
             pressureVictimState.withLock { $0.pendingRemovalFlowIds.count }
+        }
+
+        /// Every reservation, terminal tombstones included.
+        var testPressureReservationCount: Int {
+            pressureVictimState.withLock { $0.reservations.count }
         }
 
         /// Test hook: selections the `flowQueue` re-check declined.
@@ -3079,8 +3262,8 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// Returns the COMBINED (TCP + UDP) live flow count after insertion so the
     /// caller can drive the flow-pressure backstop on UDP admission too: the
     /// kernel nexus ceiling is global across the flowswitch, so a UDP burst can
-    /// approach it just as a TCP burst can. (The reap evicts idle TCP flows;
-    /// UDP self-bounds via `defaultUdpIdleTimeoutMs`.)
+    /// approach it just as a TCP burst can. (The reap evicts idle TCP flows
+    /// first, then idle UDP flows.)
     @discardableResult
     func registerUdpFlow(
         _ flowId: ObjectIdentifier,
@@ -3099,7 +3282,8 @@ final class TransparentProxyCore: @unchecked Sendable {
                 if let terminate = anchor.ctx.terminate {
                     terminate(nil)
                 } else {
-                    removeUdpFlow(flowId, engineGeneration: engineGeneration)
+                    removeUdpFlow(
+                        flowId, context: anchor.ctx, engineGeneration: engineGeneration)
                 }
             }
             return occupancy
@@ -3232,7 +3416,8 @@ final class TransparentProxyCore: @unchecked Sendable {
                 } else if let terminate = anchor.ctx.terminate {
                     terminate(nil)
                 } else {
-                    self.removeUdpFlow(flowId, engineGeneration: engineGeneration)
+                    self.removeUdpFlow(
+                        flowId, context: anchor.ctx, engineGeneration: engineGeneration)
                 }
             } else {
                 body()
@@ -3246,7 +3431,8 @@ final class TransparentProxyCore: @unchecked Sendable {
             if anchor.ctx.readState == .closed,
                 !anchor.ctx.defersRegistryRemovalForGracefulDrain
             {
-                self.removeUdpFlow(flowId, engineGeneration: engineGeneration)
+                self.removeUdpFlow(
+                    flowId, context: anchor.ctx, engineGeneration: engineGeneration)
             }
         }
         if pressurePolicy.softCap > 0,
@@ -3575,25 +3761,38 @@ final class TransparentProxyCore: @unchecked Sendable {
 
     func removeUdpFlow(
         _ flowId: ObjectIdentifier,
+        context: UdpFlowContext? = nil,
         engineGeneration: UInt64? = nil
     ) {
         // `.async` for the same reason as `removeTcpFlow` — never block a
         // per-flow teardown on the shared serial queue.
         _ = announcePressureRemoval(
             flowId: flowId,
-            contextId: nil,
+            contextId: context.map(ObjectIdentifier.init),
             engineGeneration: engineGeneration)
         stateQueue.async {
             if let engineGeneration, engineGeneration != self.engineGeneration {
                 return
             }
             self.drainPressureVictimOutcomesLocked()
-            self.pressureVictimState.withLock {
-                $0.removePendingRemoval(for: flowId)
+            let removedAnchor = self.udpSessions.removeValue(forKey: flowId)
+            let reservation = self.pressureVictimState.withLock { state in
+                state.removePendingRemoval(for: flowId)
+                return removedAnchor.map {
+                    state.removeReservation(for: ObjectIdentifier($0.ctx))
+                } ?? nil
             }
-            self.udpSessions.removeValue(forKey: flowId)
+            if reservation?.phase == .selected {
+                self.pressureCanceledTotal += 1
+                if reservation?.goal == .lowWater {
+                    self.pressureEpisode?.canceled += 1
+                }
+            }
+            self.pendingPressureProtectedFlowIds.remove(flowId)
+            self.activePressureProtectedFlowIds.remove(flowId)
             self.reschedulePressureRecheckLocked()
-            self.settlePressureVictimBatchLocked()
+            self.settlePressureVictimBatchLocked(
+                reevaluateAboveSoftCap: reservation != nil)
         }
     }
 
@@ -3913,6 +4112,20 @@ final class TransparentProxyCore: @unchecked Sendable {
         RamaLog.error(message)
     }
 
+    /// One closed flow's drop line: persisted for the first lines of each
+    /// tick window, debug-level beyond, so flow churn cannot amplify logs.
+    func logUdpFlowDrops(_ message: String) {
+        let persist = udpFlowDropLinesSinceTick.withLock { count -> Bool in
+            count = count == Int.max ? count : count + 1
+            return count <= Self.persistedUdpFlowDropLinesPerTick
+        }
+        if persist {
+            logLifecycle(message)
+        } else {
+            logDebug(message)
+        }
+    }
+
     /// Emit a lifecycle / critical event.
     ///
     /// Routed through `LifecycleLog`, a dedicated `os.Logger` sink that
@@ -4190,6 +4403,11 @@ final class TransparentProxyCore: @unchecked Sendable {
     final class _TestUdpFlowSessionAnchor: UdpFlowSessionAnchor {
         let ctx: UdpFlowContext
         init(ctx: UdpFlowContext) { self.ctx = ctx }
+        func pressureLastActivityNs() -> UInt64? { nil }
+        func decidePressureEviction(
+            nowNs: UInt64, floorMs: UInt64, commit: () -> Bool
+        ) -> TransparentProxyCore.PressureFireDecision? { .spare }
+        func applyPressureEvicted() {}
     }
 
     /// TCP counterpart of `_TestUdpFlowSessionAnchor`: wraps a bare

@@ -19,7 +19,7 @@ use rama_tls::{
         ClientAuth, ClientHandshake, EchRequirement, ServerTrustKey, ServerVerificationScope,
         ServerVerifyMode, TlsClientSni, TlsServerTrust,
     },
-    keylog::open_intent_sink,
+    keylog::{KeyLogLease, KeyLogSink, open_intent_sink},
 };
 use rustls::crypto::CryptoProvider;
 
@@ -45,6 +45,15 @@ pub(crate) struct TlsConnectorData {
     pub verification_enabled: bool,
     pub server_name: Option<ServerName>,
     pub store_server_certificate_chain: bool,
+    /// The connection using this data is a user of the configuration's keylog sink.
+    pub keylog: Option<KeyLogLease>,
+}
+
+/// A native configuration with the keylog sink it feeds, which each connection leases.
+#[derive(Clone, Debug)]
+pub(super) struct NativeClientConfig {
+    pub(super) config: Arc<ClientConfig>,
+    pub(super) keylog: Option<Arc<dyn KeyLogSink>>,
 }
 
 impl TryFrom<RustlsTlsConnectorConfig<'_>> for TlsConnectorData {
@@ -67,12 +76,19 @@ impl TlsConnectorData {
         crate::ensure_default_crypto_provider();
         // A cached configuration must not let a later policy skip a rejection.
         reject_unsupported(&value)?;
-        let build = || build_client_config(&value, None, verification, ConfigOwner::Connector);
-        let client_config = match value.native_config_key(verification) {
-            Some(key) => cache.client_config(key, build)?,
-            None => Arc::new(build()?),
+        let build = || {
+            build_native_client_config(&value, None, verification, ConfigOwner::Connector).map(
+                |(config, keylog)| NativeClientConfig {
+                    config: Arc::new(config),
+                    keylog,
+                },
+            )
         };
-        Ok(Self::with_client_config(&value, client_config))
+        let native = match value.native_config_key(verification) {
+            Some(key) => cache.client_config(key, build)?,
+            None => build()?,
+        };
+        Ok(Self::with_client_config(&value, native))
     }
 
     /// Build connector data from the supplied TLS configuration.
@@ -81,25 +97,28 @@ impl TlsConnectorData {
         prepared: Option<&RustlsServerVerification>,
     ) -> Result<Self, BoxError> {
         crate::ensure_default_crypto_provider();
-        let client_config = Arc::new(build_client_config(
+        let (config, keylog) =
+            build_native_client_config(value, None, prepared, ConfigOwner::Caller)?;
+        Ok(Self::with_client_config(
             value,
-            None,
-            prepared,
-            ConfigOwner::Caller,
-        )?);
-        Ok(Self::with_client_config(value, client_config))
+            NativeClientConfig {
+                config: Arc::new(config),
+                keylog,
+            },
+        ))
     }
 
     /// Construct connector data around the supplied native configuration.
     fn with_client_config(
         value: &RustlsTlsConnectorConfig<'_>,
-        client_config: Arc<ClientConfig>,
+        native: NativeClientConfig,
     ) -> Self {
         Self {
             verification_enabled: value.authenticates_server(),
             server_name: value.server_name.cloned(),
             store_server_certificate_chain: value.store_chain.is_some_and(|flag| flag.0),
-            client_config,
+            client_config: native.config,
+            keylog: native.keylog.map(KeyLogLease::new),
         }
     }
 }
@@ -179,6 +198,16 @@ pub(super) fn build_client_config(
     prepared: Option<&RustlsServerVerification>,
     owner: ConfigOwner,
 ) -> Result<ClientConfig, BoxError> {
+    build_native_client_config(value, provider, prepared, owner).map(|(config, _)| config)
+}
+
+/// [`build_client_config`] with the keylog sink the configuration feeds.
+fn build_native_client_config(
+    value: &RustlsTlsConnectorConfig<'_>,
+    provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+    prepared: Option<&RustlsServerVerification>,
+    owner: ConfigOwner,
+) -> Result<(ClientConfig, Option<Arc<dyn KeyLogSink>>), BoxError> {
     reject_unsupported(value)?;
     let server_verify_mode = value.verify.map(|verify| verify.0).unwrap_or_default();
 
@@ -353,10 +382,13 @@ pub(super) fn build_client_config(
             .collect();
     }
 
-    if let Some(keylog) = value.keylog
-        && let Some(sink) = open_intent_sink(&keylog.0)?
-    {
-        client_config.key_log = Arc::new(RamaKeyLog::new(sink));
+    let keylog = value
+        .keylog
+        .map(|keylog| open_intent_sink(&keylog.0))
+        .transpose()?
+        .flatten();
+    if let Some(sink) = &keylog {
+        client_config.key_log = Arc::new(RamaKeyLog::new(sink.clone()));
     }
 
     if let Some(modify) = &value.modify {
@@ -381,7 +413,7 @@ pub(super) fn build_client_config(
         // A required offer is rejected before any configuration is built.
         ClientHandshake::Auto | ClientHandshake::Resumed => {}
     }
-    Ok(client_config)
+    Ok((client_config, keylog))
 }
 
 /// Verify chains against `roots`. An empty store, as a reloaded snapshot can be,
@@ -542,7 +574,12 @@ mod tests {
         let view = RustlsTlsConnectorConfig::from_extensions(unsupported.as_extensions());
         let cache = RustlsServerTrustCache::default();
         cache
-            .client_config(view.native_config_key(None).unwrap(), || Ok(valid))
+            .client_config(view.native_config_key(None).unwrap(), || {
+                Ok(NativeClientConfig {
+                    config: Arc::new(valid),
+                    keylog: None,
+                })
+            })
             .unwrap();
         let error = TlsConnectorData::from_extensions(unsupported.as_extensions(), None, &cache)
             .unwrap_err();

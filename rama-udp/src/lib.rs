@@ -51,7 +51,10 @@ pub mod test_utils;
 pub mod proxy;
 
 mod demux;
-pub use demux::{DatagramDemux, DemuxConfig, DemuxedSender, DemuxedSocket, SharedQueueBudget};
+pub use demux::{
+    DatagramDemux, DemuxBytes, DemuxConfig, DemuxDropCounts, DemuxDrops, DemuxedSender,
+    DemuxedSocket, InvalidDemuxBytes, SharedQueueBudget,
+};
 
 mod peek;
 pub use peek::{DatagramPeekInput, PrefixedDatagramSocket, RetainedDatagram};

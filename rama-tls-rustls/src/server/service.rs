@@ -216,7 +216,7 @@ where
     async fn serve(&self, stream: IO) -> Result<Self::Output, Self::Error> {
         let handshake = async {
             let merged = stream.extensions().with_base(self.config.as_extensions());
-            let tls_acceptor_data = self.acceptor_data(stream.extensions(), &merged)?;
+            let mut tls_acceptor_data = self.acceptor_data(stream.extensions(), &merged)?;
 
             let require_alpn = merged.get_ref::<AlpnPolicy>() == Some(&AlpnPolicy::Require);
             let acceptor = LazyConfigAcceptor::new(Acceptor::default(), ObserveHello::new(stream));
@@ -279,7 +279,7 @@ where
             }
 
             let stream = start.into_stream(server_config.clone()).await?;
-            let stream = TlsStream::new(stream);
+            let stream = TlsStream::new(stream).with_keylog_lease(tls_acceptor_data.keylog.take());
 
             let (_, conn_data_ref) = stream.stream.get_ref();
             // A resumed session restores the client chain without verifying it again.

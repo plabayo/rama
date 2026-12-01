@@ -49,6 +49,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 parking_lot = { workspace = true }
+rama-core = { workspace = true, features = ["std", "test-utils"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "test-util"] }
 
 [lints]

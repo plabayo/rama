@@ -5,7 +5,6 @@ use std::{
 };
 
 use moka::sync::Cache;
-use rama_boring::ssl::SslConnector;
 use rama_core::{
     combinators::Either,
     error::{ArcError, BoxError},
@@ -19,7 +18,7 @@ use rama_tls::client::{
 };
 use tokio::task::spawn_blocking;
 
-use super::{BoringServerVerification, BoringTlsConnectorConfig};
+use super::{BoringServerVerification, BoringTlsConnectorConfig, connector_data::SharedConnector};
 
 mod roots;
 pub(super) use roots::native as native_root_store;
@@ -50,7 +49,7 @@ pub struct BoringServerTrustCache {
 #[derive(Default)]
 struct OwnedCaches {
     stores: OnceLock<Cache<ServerTrustKey, BoringServerVerification>>,
-    contexts: OnceLock<Cache<TlsPoolId, SslConnector>>,
+    contexts: OnceLock<Cache<TlsPoolId, SharedConnector>>,
 }
 
 impl BoringServerTrustCache {
@@ -78,7 +77,7 @@ impl BoringServerTrustCache {
     }
 
     /// Access the cached contexts that do not retain sessions.
-    pub(super) fn stateless_contexts(&self) -> &Cache<TlsPoolId, SslConnector> {
+    pub(super) fn stateless_contexts(&self) -> &Cache<TlsPoolId, SharedConnector> {
         self.caches()
             .contexts
             .get_or_init(|| Cache::new(self.capacity.get() as u64))

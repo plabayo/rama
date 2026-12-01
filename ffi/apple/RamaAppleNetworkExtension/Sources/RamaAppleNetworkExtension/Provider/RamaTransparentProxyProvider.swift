@@ -286,14 +286,13 @@ nonisolated(unsafe) var writePumpMaxPendingBytes: Int = 256 * 1024
 /// writes from manufacturing hundreds of thousands of retained objects.
 let tcpWritePumpMaxPendingItems: Int = 256
 
-/// Drop-on-full bound for `UdpClientWritePump.pending`. UDP is lossy by
-/// definition, so the pump prefers dropping the newest datagram on
-/// overflow over indefinite buffering. Picked to absorb a brief stall
-/// (e.g. waiting for the first client read so `sentByEndpoint` is
-/// known) without blowing up under a misbehaving producer.
+/// Default drop-on-full item bound of one UDP kernel-write pump, matching
+/// Rust's `DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_ITEMS`. UDP is lossy by
+/// definition, so the pump drops the newest datagram on overflow rather than
+/// buffer without bound. The engine builder can change it per generation.
 let udpWritePumpMaxPending: Int = 256
-/// Total payload bytes retained by one UDP kernel-write pump, including the
-/// in-flight datagram. Count and byte bounds are both enforced.
+/// Default payload bytes retained by one UDP kernel-write pump, including the
+/// in-flight datagram; matches Rust's `DEFAULT_UDP_WRITE_PUMP_MAX_PENDING_BYTES`.
 let udpWritePumpMaxRetainedBytes: Int = 256 * 1024
 
 // ── High-water telemetry thresholds ──────────────────────────────────────────
@@ -305,9 +304,6 @@ let udpWritePumpMaxRetainedBytes: Int = 256 * 1024
 /// inferring it from a vmmap snapshot after the fact.
 nonisolated(unsafe) var writePumpHwmLogThresholdBytes: Int = writePumpMaxPendingBytes / 2
 
-/// Queue-depth at which the UDP write pump emits a high-water trace
-/// log — same 50 % heuristic as the TCP byte threshold.
-let udpWritePumpHwmLogThreshold: Int = udpWritePumpMaxPending / 2
 
 /// Base grace after a flow reaches terminal before
 /// Swift force-cancels its egress NWConnection. Applied when
@@ -343,25 +339,16 @@ nonisolated(unsafe) var defaultPathRecoveryMs: UInt32 = 15_000
 /// recovers to `.ready`. `var` for tests.
 nonisolated(unsafe) var defaultEgressPreReadyWaitingBudgetMs: UInt32 = 3_000
 
-/// Default per-UDP-flow idle watchdog. Apple's `NEAppProxyUDPFlow`
-/// gives the extension no terminal signal for an idle peer (UDP has
-/// no FIN, and the kernel's `flow.readDatagrams` callback only
-/// observes errors / EOF on explicit close). Without a watchdog, a
-/// flow that completes a few request/response datagrams and then
-/// goes quiet (DNS, mDNS probes, NAT-binding pings, …) stays
-/// registered in `TransparentProxyCore.udpSessions` indefinitely. Rust's
-/// independent `udp_max_flow_lifetime` defaults to `None` so active QUIC/H3
-/// flows are not cut off; deployments may opt into an absolute cap.
-///
-/// 60 s is the smallest window that comfortably exceeds typical
-/// real-world UDP-flow idle gaps (DNS retry cadence, NAT-keepalive
-/// intervals, mDNS jitter); active flows — QUIC long-poll, WebRTC
-/// media — push the deadline forward on every datagram so they're
-/// unaffected.
+/// Default per-UDP-flow idle watchdog in milliseconds; `0` disables it. Off by
+/// default because closing a UDP flow ends the app's socket for good: a
+/// connected socket gets `EPIPE`, an unconnected one `EINVAL` for every
+/// destination, and the system opens no new flow for it. Quiet UDP flows are
+/// instead reaped under flow pressure, after idle TCP flows. A configured engine
+/// value replaces this one.
 ///
 /// `var` for tests that need a short timeout to keep ARC-leak-check
 /// runtime bounded — same pattern as `defaultLingerCloseMs`.
-nonisolated(unsafe) var defaultUdpIdleTimeoutMs: UInt64 = 60_000
+nonisolated(unsafe) var defaultUdpIdleTimeoutMs: UInt64 = 0
 
 /// Idle (no-progress) reaper deadline for promoted-path TCP flows
 /// (`TcpDirectForwarder`), in milliseconds. `0` disables the reaper.
@@ -422,11 +409,12 @@ nonisolated(unsafe) var defaultPromotedIdleTimeoutMs: UInt32 = 900_000
 //   * Mode-agnostic eviction: BOTH `viaRust` and `.promoted` flows are evictable
 //     (both bump `lastActivityAt` from their read and write pumps, so the
 //     idle-floor check excludes an actively-transferring flow of either mode).
-//     Eviction is TCP-only: UDP flows self-bound via `defaultUdpIdleTimeoutMs`
-//     (60s, far tighter than TCP), so a UDP-driven burst TRIGGERS the reap
-//     (relieving the global ceiling by reaping idle TCP slots) but UDP flows are
-//     not themselves evicted here. (The Rust engine's `DEFAULT_TCP_IDLE_TIMEOUT`
-//     and the promoted maintenance reaper remain the slower per-mode hygiene
+//   * Idle TCP flows go first, then idle UDP flows, each oldest-idle first and
+//     with the same idle floor. An evicted TCP connection can be re-established
+//     by the app; an evicted UDP flow is the app's socket, dead for every
+//     destination. UDP has no idle timer by default, so this is what bounds a
+//     quiet UDP population. (The Rust engine's `DEFAULT_TCP_IDLE_TIMEOUT` and
+//     the promoted maintenance reaper remain the slower per-mode hygiene
 //     backstops; this is the fast, global one.)
 //
 // The kernel ceiling is undocumented (~600 live flows observed). Calibrate
@@ -510,7 +498,7 @@ func normalizedFlowPressureLowWater(softCap: UInt32, lowWater: UInt32) -> UInt32
 /// stalled start. `0` disables hard admission refusal.
 nonisolated(unsafe) var defaultTcpStartInFlightHardCap: UInt32 = 128
 
-/// When the provider declines a flow for its OWN reasons — the start hard cap /
+/// When the provider declines a TCP flow for its OWN reasons — the start hard cap /
 /// latency breaker tripping, or the engine handing back an intercept decision
 /// without a session — hand the flow to the kernel untouched (fail open) instead
 /// of blocking it (fail closed). `true` (Passthrough) is the default, mirroring
@@ -523,9 +511,11 @@ nonisolated(unsafe) var defaultTcpStartInFlightHardCap: UInt32 = 128
 /// is logged at each decision site regardless.
 nonisolated(unsafe) var defaultFlowRefusalPassthrough: Bool = true
 
-/// UDP override of `defaultFlowRefusalPassthrough` for engine-less
-/// tests; `nil` inherits it. Production reads the Rust config.
-nonisolated(unsafe) var defaultUdpFlowRefusalPassthrough: Bool? = nil
+/// UDP refusal action for engine-less paths and tests, independent of
+/// `defaultFlowRefusalPassthrough`. `false` (Block) is the default, mirroring
+/// Rust's `TransparentProxyConfig::udp_flow_refusal_action`: declining a UDP
+/// flow can panic the kernel. Production reads the Rust config.
+nonisolated(unsafe) var defaultUdpFlowRefusalPassthrough: Bool = false
 
 /// Softer pre-ready pressure level used by the latency breaker. A slow
 /// start-to-ready window opens the breaker, but admission refusal only begins
@@ -589,6 +579,9 @@ enum WritePumpLifecycle {
     case draining
 }
 
+/// Error a blocked or refused flow is closed with. For UDP this ends the app's
+/// socket; see "UDP flows: what refusing or closing does to the app" in the
+/// Rust `tproxy` module docs.
 func blockedFlowError() -> NSError {
     NSError(
         domain: "NEAppProxyFlowErrorDomain",
@@ -599,6 +592,17 @@ func blockedFlowError() -> NSError {
                 "The transparent proxy policy rejected this flow.",
         ]
     )
+}
+
+/// Pressure eviction closes with an error, not cleanly, so an app blocked in
+/// `recv` on an evicted UDP socket wakes instead of waiting forever.
+func pressureEvictedFlowError() -> NSError {
+    NSError(
+        domain: "rama.tproxy.pressure-evicted", code: Int(ECONNABORTED),
+        userInfo: [
+            NSLocalizedDescriptionKey:
+                "idle flow evicted under nexus-flow pressure; flow force-dropped"
+        ])
 }
 
 func tcpUpstreamUnavailableError() -> NSError {
@@ -1195,6 +1199,10 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
         logLifecycle(
             "tcp write pump cap set to \(policy.tcpWritePump.maxPendingBytes) bytes from engine config")
         logLifecycle(
+            "udp queue caps from engine config channel=\(policy.udpIngressStaging.maxItemsPerFlow) "
+                + "writePumpItems=\(policy.udpWritePump.maxPendingItems) "
+                + "writePumpBytes=\(policy.udpWritePump.maxPendingBytes)")
+        logLifecycle(
             "flow refusal action=\(policy.flowRefusal == .passthrough ? "passthrough (fail open)" : "block (fail closed)")"
                 + " udp=\(policy.udpFlowRefusal == .passthrough ? "passthrough (fail open)" : "block (fail closed)")"
         )
@@ -1236,6 +1244,7 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
         defaultTcpBreakerConnectTimeoutMs =
             policy.tcpStartAdmission.breakerConnectTimeoutMs
         defaultFlowRefusalPassthrough = policy.flowRefusal.isPassthrough
+        defaultUdpFlowRefusalPassthrough = policy.udpFlowRefusal.isPassthrough
         return policy
     }
     #endif

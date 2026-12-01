@@ -28,21 +28,51 @@ final class RuntimePolicyGenerationTests: XCTestCase {
         }
     }
 
-    func testUdpRefusalActionCrossesFFIResolved() throws {
+    func testUdpRefusalActionCrossesFFIIndependentlyOfTcp() throws {
+        // A default Rust engine fails TCP open and blocks UDP.
         let startup = try XCTUnwrap(makeEngine().config())
-        XCTAssertEqual(startup.udpFlowRefusalPassthrough, true)
-        XCTAssertEqual(TransparentProxyRuntimePolicy(startup: startup).udpFlowRefusal, .passthrough)
+        let defaults = TransparentProxyRuntimePolicy(startup: startup)
+        XCTAssertEqual(defaults.flowRefusal, .passthrough)
+        XCTAssertEqual(defaults.udpFlowRefusal, .block)
+        // The engine-less Swift fallback agrees with the Rust default.
+        XCTAssertEqual(
+            TransparentProxyRuntimePolicy.testDefaultsSnapshot.udpFlowRefusal,
+            defaults.udpFlowRefusal)
 
-        var split = startup
-        split.flowRefusalPassthrough = true
-        split.udpFlowRefusalPassthrough = false
-        let policy = TransparentProxyRuntimePolicy(startup: split)
-        XCTAssertEqual(policy.flowRefusal, .passthrough)
-        XCTAssertEqual(policy.udpFlowRefusal, .block)
+        // Each protocol carries its own value through policy generation.
+        for (tcp, udp) in [(true, false), (false, true), (false, false), (true, true)] {
+            var split = startup
+            split.flowRefusalPassthrough = tcp
+            split.udpFlowRefusalPassthrough = udp
+            let policy = TransparentProxyRuntimePolicy(startup: split)
+            XCTAssertEqual(policy.flowRefusal, FlowRefusalPolicy(passthrough: tcp))
+            XCTAssertEqual(policy.udpFlowRefusal, FlowRefusalPolicy(passthrough: udp))
+        }
 
-        split.udpFlowRefusalPassthrough = nil
-        split.flowRefusalPassthrough = false
-        XCTAssertEqual(TransparentProxyRuntimePolicy(startup: split).udpFlowRefusal, .block)
+        // A policy built without a UDP value blocks UDP whatever the TCP value.
+        for tcp in [true, false] {
+            let policy = TransparentProxyRuntimePolicy(
+                tcpWritePumpMaxPendingBytes: startup.tcpWritePumpMaxPendingBytes,
+                flowPressureSoftCap: startup.flowPressureSoftCap,
+                flowPressureLowWater: startup.flowPressureLowWater,
+                flowPressureIdleFloorMs: startup.flowPressureIdleFloorMs,
+                liveFlowHardCap: startup.liveFlowHardCap,
+                udpIdleTimeoutMs: startup.udpIdleTimeoutMs,
+                tcpStartInFlightHardCap: startup.tcpStartInFlightHardCap,
+                tcpStartInFlightSoftCap: startup.tcpStartInFlightSoftCap,
+                tcpStartLatencyBreakerP95Ms: startup.tcpStartLatencyBreakerP95Ms,
+                tcpStartLatencyBreakerCloseP95Ms: startup.tcpStartLatencyBreakerCloseP95Ms,
+                tcpPressureConnectTimeoutMs: startup.tcpPressureConnectTimeoutMs,
+                tcpBreakerConnectTimeoutMs: startup.tcpBreakerConnectTimeoutMs,
+                flowRefusalPassthrough: tcp)
+            XCTAssertEqual(policy.udpFlowRefusal, .block)
+        }
+    }
+
+    func testDefaultEngineExportsNoUdpIdleTimeout() throws {
+        let startup = try XCTUnwrap(makeEngine().config())
+        XCTAssertEqual(startup.udpIdleTimeoutMs, 0)
+        XCTAssertEqual(TransparentProxyRuntimePolicy(startup: startup).udpIdleTimeoutMs, 0)
     }
 
     private func makeEngine() -> RamaTransparentProxyEngineHandle {
@@ -160,10 +190,10 @@ final class RuntimePolicyGenerationTests: XCTestCase {
             refusalPassthrough: false)
 
         XCTAssertEqual(policy.udpIngressStaging.maxItemsPerFlow, 32)
+        XCTAssertGreaterThan(
+            32 * udpIngressStagingUnboundedLiveFlowPopulation, udpIngressStagingMaxItems)
         XCTAssertEqual(
-            policy.udpIngressStaging.maxItemsPerGeneration,
-            32 * udpIngressStagingUnboundedLiveFlowPopulation)
-        XCTAssertEqual(policy.udpIngressStaging.maxItemsPerGeneration, 262_144)
+            policy.udpIngressStaging.maxItemsPerGeneration, udpIngressStagingMaxItems)
     }
 
     func testUdpStagingItemBudgetUsesFiniteHardCapAndSaturatesOverflow() {
@@ -200,7 +230,8 @@ final class RuntimePolicyGenerationTests: XCTestCase {
             flowRefusalPassthrough: false,
             udpChannelCapacity: Int.max)
         XCTAssertEqual(overflow.udpIngressStaging.maxItemsPerFlow, Int.max)
-        XCTAssertEqual(overflow.udpIngressStaging.maxItemsPerGeneration, Int.max)
+        XCTAssertEqual(
+            overflow.udpIngressStaging.maxItemsPerGeneration, udpIngressStagingMaxItems)
     }
 
     func testReplacementPublishesOneCoherentPolicyAndOldLeaseKeepsSnapshot() {

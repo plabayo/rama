@@ -24,8 +24,8 @@ use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 use crate::{
     DatagramCapabilities, DatagramDemux, DatagramError, DatagramMetadata, DatagramSender,
-    DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, DemuxConfig, DemuxedSocket,
-    SendDatagram, UdpPacketSender, UdpPacketSocket, UdpSocket,
+    DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, DemuxBytes, DemuxConfig,
+    DemuxedSocket, SendDatagram, UdpPacketSender, UdpPacketSocket, UdpSocket,
     proxy::{DatagramForwardError, DatagramForwardService, EcnPolicy, PacketErrorPolicy, Peer},
 };
 
@@ -366,8 +366,12 @@ async fn interleaved_peers_on_one_listener_keep_their_own_datagrams() {
                 associations: NonZeroUsize::new(4).unwrap(),
                 queue: NonZeroUsize::new(64).unwrap(),
                 idle_timeout: Duration::from_secs(30),
-                receive_bytes: NonZeroUsize::new(kib(64)).unwrap(),
-                queued_bytes: NonZeroUsize::new(kib(1024)).unwrap(),
+                bytes: DemuxBytes::new(
+                    NonZeroUsize::new(kib(64)).unwrap(),
+                    NonZeroUsize::new(kib(256)).unwrap(),
+                    NonZeroUsize::new(kib(1024)).unwrap(),
+                )
+                .unwrap(),
             },
         );
         let forward = service(kib(64));

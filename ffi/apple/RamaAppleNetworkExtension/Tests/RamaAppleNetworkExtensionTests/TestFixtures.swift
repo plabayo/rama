@@ -69,7 +69,11 @@ enum TestFixtures {
         excludeDomains: [String] = [],
         udpIngressProbeLeaseMs: UInt64? = nil,
         tcpWritePumpMaxPendingBytes: Int? = nil,
-        tcpPayloadViewMaxBytes: Int? = nil
+        tcpPayloadViewMaxBytes: Int? = nil,
+        udpChannelCapacity: Int? = nil,
+        udpWritePumpMaxPendingItems: Int? = nil,
+        udpWritePumpMaxPendingBytes: Int? = nil,
+        udpPassthroughDecline: Bool = false
     ) -> Data {
         var payload: [String: Any] = [
             "html_badge_enabled": false,
@@ -86,6 +90,18 @@ enum TestFixtures {
         }
         if let tcpWritePumpMaxPendingBytes {
             payload["tcp_write_pump_max_pending_bytes"] = tcpWritePumpMaxPendingBytes
+        }
+        if let udpChannelCapacity {
+            payload["udp_channel_capacity"] = udpChannelCapacity
+        }
+        if let udpWritePumpMaxPendingItems {
+            payload["udp_write_pump_max_pending_items"] = udpWritePumpMaxPendingItems
+        }
+        if let udpWritePumpMaxPendingBytes {
+            payload["udp_write_pump_max_pending_bytes"] = udpWritePumpMaxPendingBytes
+        }
+        if udpPassthroughDecline {
+            payload["udp_passthrough_decline"] = true
         }
         return try! JSONSerialization.data(withJSONObject: payload)
     }
