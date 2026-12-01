@@ -3,7 +3,7 @@
 use std::vec;
 
 use rama::{
-    error::{BoxError, BoxErrorExt as _, ErrorContext as _},
+    error::{BoxError, BoxErrorExt as _, CauseExt as _, ErrorContext as _},
     futures::stream::{self, BoxStream, StreamExt as _},
     ua::profile::{
         analysis::profile::{ProfileAnalysisLimits, analyze_profile_evidence},
@@ -293,7 +293,7 @@ impl CountedProfileSource {
                 }
                 Err(error) => {
                     // Only resource limits are skippable; integrity and access errors remain fatal.
-                    if let Some(limit) = error.downcast_ref::<counted::ProfileReadLimit>() {
+                    if let Some(limit) = error.find_cause::<counted::ProfileReadLimit>() {
                         self.tally.over_profile_bound.push((limit.reason, label));
                         continue;
                     }

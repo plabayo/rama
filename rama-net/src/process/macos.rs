@@ -1,4 +1,5 @@
 use super::{ProcessSocket, TransportProtocol};
+use rama_core::error::ErrorExt as _;
 use std::{
     io,
     mem::{offset_of, size_of},
@@ -87,9 +88,8 @@ fn socket_descriptors(pid: u32) -> io::Result<Vec<i32>> {
 /// An empty buffer queries the required size; otherwise read into the buffer.
 fn read_descriptors(pid: u32, fds: &mut [libc::proc_fdinfo]) -> io::Result<usize> {
     let bytes = std::mem::size_of_val(fds);
-    let buffer_size = i32::try_from(bytes).map_err(|error| {
-        io::Error::other(format!("process descriptor table too large: {error}"))
-    })?;
+    let buffer_size = i32::try_from(bytes)
+        .map_err(|error| io::Error::other(error.context("process descriptor table too large")))?;
     let buffer = if fds.is_empty() {
         std::ptr::null_mut()
     } else {

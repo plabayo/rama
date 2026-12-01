@@ -17,7 +17,10 @@ use std::{
 use std::{mem::size_of, os::unix::ffi::OsStrExt as _};
 
 use ahash::HashMap;
-use rama_core::{Service, error::ErrorExt as _};
+use rama_core::{
+    Service,
+    error::{CauseExt as _, ErrorExt as _},
+};
 use rama_utils::str::{trim_ascii_quotes_non_empty, trim_non_empty};
 use tokio::{process::Command, time::timeout};
 
@@ -359,19 +362,12 @@ where
         })?
 }
 
-fn error_is_timeout(mut error: &(dyn core::error::Error + 'static)) -> bool {
-    loop {
-        if error
+fn error_is_timeout(error: &(dyn core::error::Error + 'static)) -> bool {
+    error.any_cause(|error| {
+        error
             .downcast_ref::<io::Error>()
             .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
-        {
-            return true;
-        }
-        let Some(source) = error.source() else {
-            return false;
-        };
-        error = source;
-    }
+    })
 }
 
 #[derive(Debug, Clone, Default)]

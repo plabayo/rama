@@ -6,7 +6,7 @@ use super::{HttpTransportConnector, h3::coalescing};
 use rama_core::error::BoxErrorExt as _;
 use rama_core::{
     Layer, Service,
-    error::{BoxError, ErrorContext, ErrorExt as _, extra::OpaqueError},
+    error::{BoxError, ErrorContext, ErrorExt as _, error_chain, extra::OpaqueError},
     extensions::{Extension, Extensions, ExtensionsRef},
     graceful::{WeakScope, attach_scope},
     io::{AbortableIo, Io},
@@ -339,8 +339,7 @@ mod proxy_metadata_tests {
 }
 
 fn is_expected_http_connection_termination(err: &(dyn StdError + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(err) = current {
+    error_chain(err).any(|err| {
         if let Some(http_err) = err.downcast_ref::<rama_http_core::Error>()
             && (http_err.is_canceled() || http_err.is_closed() || http_err.is_body_write_aborted())
         {
@@ -358,16 +357,9 @@ fn is_expected_http_connection_termination(err: &(dyn StdError + 'static)) -> bo
             }
         }
 
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
-            && is_connection_error(io_err)
-        {
-            return true;
-        }
-
-        current = err.source();
-    }
-
-    false
+        err.downcast_ref::<std::io::Error>()
+            .is_some_and(is_connection_error)
+    })
 }
 
 fn log_connection_termination(err: &rama_http_core::Error) {

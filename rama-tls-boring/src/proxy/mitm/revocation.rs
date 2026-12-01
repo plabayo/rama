@@ -26,7 +26,7 @@ use rama_boring::{
 };
 use rama_core::{
     bytes::Bytes,
-    error::{BoxError, BoxErrorExt as _, ErrorContext},
+    error::{BoxError, BoxErrorExt as _, ErrorContext, ErrorExt as _},
 };
 use rama_crypto::{
     crl::{RevokedEntry, crl_distribution_point_der},
@@ -287,7 +287,10 @@ impl ProxyHostedRevocation {
         if *ca_id == self.ca_id {
             Ok(())
         } else {
-            Err(format!("revocation: request for unknown ca id {ca_id}").into())
+            Err(
+                BoxError::from_static_str("revocation: request for unknown ca id")
+                    .context_str_field("ca_id", ca_id.as_str()),
+            )
         }
     }
 

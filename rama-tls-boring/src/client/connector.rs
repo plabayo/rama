@@ -50,6 +50,7 @@ use super::{
 };
 #[cfg(feature = "dial9")]
 use crate::dial9::tls_handshake_error_kind as kind;
+use crate::handshake_error::io_error_cause;
 use crate::{TlsStream, type_conversion::peer_certificate_chain};
 
 /// A [`Layer`] which wraps the given service with a [`TlsConnector`].
@@ -925,11 +926,10 @@ where
                     } => {
                         let maybe_ssl_code = error.code();
                         if let Some(io_err) = error.as_io_error() {
-                            BoxError::from(format!(
-                                "boring ssl connector (connect): with io error: {io_err}"
-                            ))
-                            .context_debug_field("server_identity", server_name)
-                            .context_debug_field("code", maybe_ssl_code)
+                            io_error_cause(io_err)
+                                .context("boring ssl connector (connect): with io error")
+                                .context_debug_field("server_identity", server_name)
+                                .context_debug_field("code", maybe_ssl_code)
                         } else if let Some(ssl_error) = error.as_ssl_error_stack() {
                             ssl_error
                                 .context("boring ssl connector (connect): with ssl-error info")

@@ -39,6 +39,8 @@ pub use tls_stream::TlsStream;
 
 mod certificate_compression;
 
+mod handshake_error;
+
 pub mod types {
     //! common tls types
     #[doc(inline)]

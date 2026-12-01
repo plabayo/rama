@@ -26,7 +26,10 @@ use super::{
     acceptor_data::{ConnectionState, bind_connection, prepare_server_cert_issuer},
     config::{BoringServerEchKeys, BoringTlsAcceptorConfig, BoringTlsAuth},
 };
-use crate::{TlsStream, type_conversion::peer_certificate_chain, types::SecureTransport};
+use crate::{
+    TlsStream, handshake_error::io_error_cause, type_conversion::peer_certificate_chain,
+    types::SecureTransport,
+};
 
 /// A [`Service`] which accepts TLS connections and delegates the underlying transport
 /// stream to the given service.
@@ -195,11 +198,10 @@ where
                 .map_err(|err| {
                     let maybe_ssl_code = err.code();
                     if let Some(io_err) = err.as_io_error() {
-                        BoxError::from(format!(
-                            "boring ssl acceptor (accept): with io error: {io_err}"
-                        ))
-                        .context_debug_field("certificate_identity", target_identity.clone())
-                        .context_debug_field("code", maybe_ssl_code)
+                        io_error_cause(io_err)
+                            .context("boring ssl acceptor (accept): with io error")
+                            .context_debug_field("certificate_identity", target_identity.clone())
+                            .context_debug_field("code", maybe_ssl_code)
                     } else if let Some(err) = err.as_ssl_error_stack() {
                         err.context("boring ssl acceptor (accept): with ssl-error info")
                             .context_debug_field("certificate_identity", target_identity.clone())

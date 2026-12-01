@@ -1,6 +1,9 @@
 use std::io::{Error as IoError, ErrorKind};
 
-use rama::http::headers::{RetryAfter, util::Seconds};
+use rama::{
+    error::CauseExt as _,
+    http::headers::{RetryAfter, util::Seconds},
+};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::*;
@@ -47,7 +50,7 @@ pub(super) async fn export_profiles(
     match profiles::download(&state.capture, &request_ids, &connection_ids, permit).await {
         Ok(download) => download.into_response(),
         Err(error) => {
-            let status = match error.downcast_ref::<IoError>().map(IoError::kind) {
+            let status = match error.find_cause::<IoError>().map(IoError::kind) {
                 Some(ErrorKind::InvalidInput) => StatusCode::UNPROCESSABLE_ENTITY,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
