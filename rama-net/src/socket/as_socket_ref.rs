@@ -29,6 +29,7 @@ impl_as_socket_ref!(
     std::net::UdpSocket,
     tokio::net::TcpStream,
     tokio::net::TcpListener,
+    tokio::net::TcpSocket,
     tokio::net::UdpSocket,
 );
 
@@ -40,5 +41,6 @@ impl_as_socket_ref!(
     std::net::UdpSocket,
     tokio::net::TcpStream,
     tokio::net::TcpListener,
+    tokio::net::TcpSocket,
     tokio::net::UdpSocket,
 );

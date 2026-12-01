@@ -19,6 +19,12 @@ pub struct TcpStreamOptions {
     pub send_buffer_size: Option<usize>,
     pub tcp_keep_alive: Option<TcpKeepAlive>,
     pub tcp_no_delay: Option<bool>,
+    #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple")))
+    )]
+    pub tcp_notsent_lowat: Option<u32>,
 }
 
 impl TcpStreamOptions {
@@ -40,6 +46,10 @@ impl TcpStreamOptions {
         if let Some(no_delay) = self.tcp_no_delay {
             socket.set_tcp_nodelay(no_delay)?;
         }
+        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+        if let Some(lowat) = self.tcp_notsent_lowat {
+            crate::socket::tcp::set_tcp_notsent_lowat(stream, lowat)?;
+        }
         Ok(())
     }
 }
@@ -52,6 +62,8 @@ impl From<&SocketOptions> for TcpStreamOptions {
             send_buffer_size: options.send_buffer_size,
             tcp_keep_alive: options.tcp_keep_alive.clone(),
             tcp_no_delay: options.tcp_no_delay,
+            #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+            tcp_notsent_lowat: options.tcp_notsent_lowat,
         }
     }
 }

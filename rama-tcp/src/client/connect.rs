@@ -4,6 +4,8 @@ use rama_core::telemetry::tracing;
 use rama_net::address::{HostWithPort, ip::IntoCanonicalIpAddr as _};
 use rama_net::client::{ConnectionError, ConnectionErrorKind};
 use rama_net::mode::ConnectIpMode;
+#[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+use rama_net::socket::tcp::{DEFAULT_NOTSENT_LOWAT, set_tcp_notsent_lowat};
 use rama_net::{address::SocketAddress, socket::SocketOptions};
 use rama_utils::macros::error::static_str_error;
 use std::{net::SocketAddr, sync::Arc};
@@ -36,8 +38,10 @@ impl TcpStreamConnector for () {
         } else {
             TcpSocket::new_v6()?
         };
-        // Same default as `SocketOptions::default_tcp`, set before the first segment is sent.
+        // Same defaults as `SocketOptions::default_tcp`, set before the first segment is sent.
         socket.set_nodelay(true)?;
+        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+        set_tcp_notsent_lowat(&socket, DEFAULT_NOTSENT_LOWAT)?;
         let stream = socket.connect(addr).await?;
         refuse_self_connect(&stream)?;
         Ok(stream.into())
@@ -535,6 +539,32 @@ mod unix_windows_tests {
     async fn test_default_tcp_socket_options_set_nodelay() {
         assert!(connected_nodelay(Arc::new(SocketOptions::default_tcp())).await);
         assert!(connected_nodelay(SocketAddress::local_ipv4(0)).await);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn test_default_connectors_set_the_notsent_lowat_default() {
+        async fn connected_lowat<C>(connector: C) -> u32
+        where
+            C: TcpStreamConnector<Error: std::fmt::Debug>,
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = connector
+                .connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            rama_net::socket::tcp::tcp_notsent_lowat(&stream).unwrap()
+        }
+
+        assert_eq!(connected_lowat(()).await, DEFAULT_NOTSENT_LOWAT);
+        assert_eq!(
+            connected_lowat(Arc::new(SocketOptions::default_tcp())).await,
+            DEFAULT_NOTSENT_LOWAT
+        );
+        assert_eq!(
+            connected_lowat(SocketAddress::local_ipv4(0)).await,
+            DEFAULT_NOTSENT_LOWAT
+        );
     }
 
     #[tokio::test]
