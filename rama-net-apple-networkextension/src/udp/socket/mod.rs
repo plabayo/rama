@@ -162,6 +162,21 @@ pub struct UdpFlowSender {
     app: SocketAddress,
 }
 
+impl UdpFlowSender {
+    /// A sender writing to `flow`'s app, as [`UdpFlowSocket::create_sender`] would.
+    pub(crate) fn for_flow(flow: &UdpFlow) -> Self {
+        Self {
+            outgoing: flow.outgoing.clone(),
+            app: UdpFlowSocket::app_endpoint(flow),
+        }
+    }
+
+    /// The app endpoint every reply is addressed to.
+    pub(crate) fn app(&self) -> SocketAddress {
+        self.app
+    }
+}
+
 impl fmt::Debug for UdpFlowSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UdpFlowSender")

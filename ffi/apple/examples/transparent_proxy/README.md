@@ -377,6 +377,10 @@ good. UDP counts toward the shared 450-flow soft cap and 500-flow hard cap, and
 the pressure reaper evicts idle UDP flows (longest idle first) once no idle TCP
 flow is left to evict. Both reaps use the same idle floor.
 
+UDP the example passes through (DNS on port 53, `udp_passthrough_ports`) is
+relayed untouched by the engine rather than declined, since declining a UDP
+flow can panic the kernel. Those flows count toward the same caps.
+
 ## Troubleshooting
 
 `NEVPNConnectionErrorDomainPlugin code=6` is usually a follow-up to either

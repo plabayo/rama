@@ -26,7 +26,7 @@ use rama::{
                 TransparentProxyEngine, TransparentProxyEngineBuilder, TransparentProxyFlowAction,
                 TransparentProxyFlowMeta, TransparentProxyHandler, TransparentProxyHandlerFactory,
                 TransparentProxyNetworkRule, TransparentProxyRuleProtocol,
-                TransparentProxyServiceContext,
+                TransparentProxyServiceContext, UdpPassthrough,
             },
         },
     },
@@ -130,9 +130,9 @@ fn host_matches_suffix(host: &str, suffixes: &[&str]) -> bool {
 #[inline(always)]
 fn flow_action_for_flow(meta: &TransparentProxyFlowMeta) -> TransparentProxyFlowAction {
     // Up-front passthrough by destination hostname (OS-provided, no TLS peek).
-    // `Passthrough` declines the flow (`handleNewFlow` returns false), which
-    // for `NETransparentProxyProvider` hands it to the direct route — same
-    // contract for TCP and UDP.
+    // `Passthrough` declines a TCP flow (`handleNewFlow` returns false), which
+    // for `NETransparentProxyProvider` hands it to the direct route; the engine
+    // relays a UDP flow untouched instead, as declining UDP can panic the kernel.
     if let Some(host) = meta.remote_hostname.as_deref()
         && host_matches_suffix(host, UPFRONT_PASSTHROUGH_DOMAINS)
     {
@@ -158,7 +158,7 @@ fn udp_flow_action_for_flow(
     passthrough_ports: &[u16],
     blocked_endpoints: &[HostWithPort],
 ) -> TransparentProxyFlowAction {
-    // Exact test overrides intentionally win over the normal port-53 decline,
+    // Exact test overrides intentionally win over the normal port-53 pass-through,
     // allowing one public resolver to exercise the blocked path while another
     // still proves pass-through in the same signed run.
     if meta
@@ -367,6 +367,9 @@ impl DemoConfiguredEngineBuilder {
                 .maybe_with_udp_write_pump_max_pending_bytes(
                     config.udp_write_pump_max_pending_bytes,
                 );
+            if config.udp_passthrough_decline {
+                self.inner = self.inner.with_udp_passthrough(UdpPassthrough::Decline);
+            }
         }
         self.inner = self.inner.maybe_with_opaque_config(opaque_config);
         self
@@ -477,8 +480,8 @@ impl DemoTransparentProxyHandler {
             // Exclude non-loopback private/local ranges (RFC1918, link-local,
             // CGNAT) at the kernel level: they take the default route untouched
             // and are never diverted to the provider. Prefer this zero-cost
-            // tier for whole destination ranges; per-flow decisions decline in
-            // the handler and use the transparent-provider passthrough contract.
+            // tier for whole destination ranges; per-flow decisions return
+            // `Passthrough` from the handler instead.
             // Loopback is intentionally left handled.
             .with_exclude_ip_scopes(IpScopes::LOCAL.difference(IpScopes::LOOPBACK));
         if let Some(max_view_bytes) = demo_config.tcp_payload_view_max_bytes {

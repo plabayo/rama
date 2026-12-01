@@ -26,10 +26,11 @@ final class CoreUdpLifecycleTests: XCTestCase {
         TestFixtures.ensureInitialized()
     }
 
-    private func makeEngine() -> RamaTransparentProxyEngineHandle {
+    private func makeEngine(udpPassthroughDecline: Bool = false) -> RamaTransparentProxyEngineHandle {
         guard
             let engine = RamaTransparentProxyEngineHandle(
-                engineConfigJson: TestFixtures.engineConfigJson())
+                engineConfigJson: TestFixtures.engineConfigJson(
+                    udpPassthroughDecline: udpPassthroughDecline))
         else {
             XCTFail("engine init")
             preconditionFailure()
@@ -54,8 +55,8 @@ final class CoreUdpLifecycleTests: XCTestCase {
         let core: TransparentProxyCore
     }
 
-    private func makeFixture() -> CoreFixture {
-        let engine = makeEngine()
+    private func makeFixture(udpPassthroughDecline: Bool = false) -> CoreFixture {
+        let engine = makeEngine(udpPassthroughDecline: udpPassthroughDecline)
         let core = TransparentProxyCore()
         core.attachEngine(engine)
         return CoreFixture(engine: engine, core: core)
@@ -132,10 +133,11 @@ final class CoreUdpLifecycleTests: XCTestCase {
 
     // MARK: - Happy path
 
-    /// The example policy declines UDP/53. A declined flow must map to false
-    /// and, critically, must remain completely untouched by the provider.
+    /// The example passes UDP/53 through; told to decline it, the engine hands
+    /// it back. A declined flow must map to false and, critically, must remain
+    /// completely untouched by the provider.
     func testPassthroughDecisionReturnsFalseWithoutTouchingFlow() {
-        let fx = makeFixture()
+        let fx = makeFixture(udpPassthroughDecline: true)
         defer { tearDown(fx) }
 
         let flow = MockUdpFlow()
@@ -152,6 +154,24 @@ final class CoreUdpLifecycleTests: XCTestCase {
         XCTAssertEqual(flow.closeReadCallCount, 0)
         XCTAssertEqual(flow.closeWriteCallCount, 0)
         XCTAssertEqual(fx.core.udpFlowCount, 0)
+    }
+
+    /// A UDP passthrough verdict is relayed by the engine by default, so the
+    /// provider claims the flow like any intercept.
+    func testUdpPassthroughVerdictIsRelayedByDefault() {
+        let fx = makeFixture()
+        defer { tearDown(fx) }
+
+        let flow = MockUdpFlow()
+        let decision = fx.core.handleUdpFlowDecision(
+            flow,
+            meta: makeMeta(remoteHost: "127.0.0.1", remotePort: 53)
+        )
+
+        XCTAssertEqual(decision, .intercept)
+        XCTAssertTrue(decision.callbackReturnValue)
+        waitFor("post-registration startup opens flow") { flow.openWasInvoked }
+        XCTAssertEqual(fx.core.udpFlowCount, 1)
     }
 
     /// A destination Rama accepts must map to true and transfer ownership to

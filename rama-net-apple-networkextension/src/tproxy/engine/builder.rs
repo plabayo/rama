@@ -10,7 +10,8 @@ use rama_core::{
 use super::{
     DecisionDeadlineAction, DefaultTransparentProxyAsyncRuntimeFactory,
     TransparentProxyAsyncRuntimeFactory, TransparentProxyEngine, TransparentProxyHandler,
-    TransparentProxyHandlerFactory, TransparentProxyServiceContext,
+    TransparentProxyHandlerFactory, TransparentProxyServiceContext, UdpPassthrough,
+    UdpPassthroughRelay,
 };
 
 pub struct TransparentProxyEngineBuilder<F, R = DefaultTransparentProxyAsyncRuntimeFactory> {
@@ -27,6 +28,7 @@ pub struct TransparentProxyEngineBuilder<F, R = DefaultTransparentProxyAsyncRunt
     tcp_paused_drain_max_wait: Option<Duration>,
     udp_max_flow_lifetime: Option<Duration>,
     udp_idle_timeout: Option<Duration>,
+    udp_passthrough: UdpPassthrough,
     decision_deadline: Option<Duration>,
     decision_deadline_action: Option<DecisionDeadlineAction>,
     decision_concurrency_limit: Option<usize>,
@@ -58,6 +60,7 @@ where
             tcp_paused_drain_max_wait: Some(super::DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT),
             udp_max_flow_lifetime: None,
             udp_idle_timeout: None,
+            udp_passthrough: UdpPassthrough::default(),
             decision_deadline: None,
             decision_deadline_action: None,
             decision_concurrency_limit: None,
@@ -86,6 +89,7 @@ where
             tcp_paused_drain_max_wait: self.tcp_paused_drain_max_wait,
             udp_max_flow_lifetime: self.udp_max_flow_lifetime,
             udp_idle_timeout: self.udp_idle_timeout,
+            udp_passthrough: self.udp_passthrough,
             decision_deadline: self.decision_deadline,
             decision_deadline_action: self.decision_deadline_action,
             decision_concurrency_limit: self.decision_concurrency_limit,
@@ -282,6 +286,20 @@ where
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// What a handler's [`FlowAction::Passthrough`] does to a UDP flow.
+        /// Defaults to [`UdpPassthrough::Relay`]. Refusals follow
+        /// [`TransparentProxyConfig::udp_flow_refusal_action`] instead.
+        ///
+        /// [`FlowAction::Passthrough`]: super::FlowAction::Passthrough
+        /// [`TransparentProxyConfig::udp_flow_refusal_action`]: crate::tproxy::TransparentProxyConfig::udp_flow_refusal_action
+        pub fn udp_passthrough(mut self, passthrough: UdpPassthrough) -> Self
+        {
+            self.udp_passthrough = passthrough;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Max time a flow handler may take to return an Intercept /
         /// Passthrough / Blocked decision before the configured
         /// [`DecisionDeadlineAction`] kicks in. Defaults to
@@ -397,6 +415,7 @@ where
             tcp_paused_drain_max_wait,
             udp_max_flow_lifetime,
             udp_idle_timeout,
+            udp_passthrough,
             decision_deadline,
             decision_deadline_action,
             decision_concurrency_limit,
@@ -494,6 +513,7 @@ where
                 "udp_ingress_probe_lease must be <= 60 seconds",
             ));
         }
+        let udp_passthrough_relay = UdpPassthroughRelay::default();
 
         let rt = runtime_factory
             .create_async_runtime(opaque_config.as_deref())
@@ -551,6 +571,8 @@ where
             tcp_paused_drain_max_wait,
             udp_max_flow_lifetime,
             udp_idle_timeout,
+            udp_passthrough,
+            udp_passthrough_relay,
             decision_deadline: decision_deadline.unwrap_or(super::DEFAULT_DECISION_DEADLINE),
             decision_deadline_action: decision_deadline_action
                 .unwrap_or(DecisionDeadlineAction::Block),

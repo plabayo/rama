@@ -236,7 +236,7 @@ fn tcp_session_passthrough_by_default() {
 }
 
 #[test]
-fn udp_session_passthrough_by_default() {
+fn udp_session_passthrough_is_relayed_by_default() {
     let engine = build_engine(TestHandler::passthrough());
     let decision = engine.new_udp_session(
         TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp),
@@ -244,7 +244,9 @@ fn udp_session_passthrough_by_default() {
         |_| {},
         || {},
     );
-    assert!(matches!(decision, SessionFlowAction::Passthrough));
+    assert!(matches!(decision, SessionFlowAction::Intercept(_)));
+    drop(decision);
+    engine.stop(0);
 }
 
 #[test]
@@ -591,14 +593,17 @@ fn assert_shared_tcp_udp_decision_gate(configured_limit: Option<usize>) {
                 TransparentProxyFlowProtocol::Udp
             });
             meta.flow_id = flow_id as u64 + 1;
+            // the probe's passthrough: TCP declined, UDP relayed
             if flow_id % 2 == 0 {
-                engine.new_tcp_session(meta, |_| TcpDeliverStatus::Accepted, || {}, || {})
+                matches!(
+                    engine.new_tcp_session(meta, |_| TcpDeliverStatus::Accepted, || {}, || {}),
+                    SessionFlowAction::Passthrough
+                )
             } else {
-                match engine.new_udp_session(meta, |_| {}, |_| {}, || {}) {
-                    SessionFlowAction::Blocked => SessionFlowAction::Blocked,
-                    SessionFlowAction::Passthrough => SessionFlowAction::Passthrough,
-                    SessionFlowAction::Intercept(_) => panic!("probe never intercepts"),
-                }
+                matches!(
+                    engine.new_udp_session(meta, |_| {}, |_| {}, || {}),
+                    SessionFlowAction::Intercept(_)
+                )
             }
         }));
     }
@@ -627,10 +632,7 @@ fn assert_shared_tcp_udp_decision_gate(configured_limit: Option<usize>) {
 
     latch.release();
     for worker in workers {
-        assert!(matches!(
-            worker.join().expect("decision worker panicked"),
-            SessionFlowAction::Passthrough
-        ));
+        assert!(worker.join().expect("decision worker panicked"));
     }
     let snapshot = engine.decision_concurrency_snapshot_for_test();
     assert_eq!(snapshot.limit, expected_limit);
@@ -685,9 +687,10 @@ fn saturated_decision_gate_honors_block_refusal_independently_of_deadline() {
     assert!(matches!(udp_overload, SessionFlowAction::Blocked));
     assert_eq!(probe.calls(), 1, "overload must not invoke policy");
     latch.release();
+    // the handler's own UDP passthrough is relayed, not refused
     assert!(matches!(
         worker.join().expect("decision worker panicked"),
-        SessionFlowAction::Passthrough
+        SessionFlowAction::Intercept(_)
     ));
     let snapshot = engine.decision_concurrency_snapshot_for_test();
     assert_eq!(snapshot.active, 0);
@@ -887,10 +890,15 @@ fn udp_deadline_and_panic_passthrough_block_udp_by_default() {
         engine.stop(0);
     }
 
-    // The handler's own passthrough verdict is left alone.
-    let fast = build(decision_probe(Duration::ZERO));
-    assert!(matches!(udp(&fast), SessionFlowAction::Passthrough));
-    fast.stop(0);
+    // The handler's own passthrough verdict is relayed, whatever the refusal action.
+    for probe in [
+        decision_probe(Duration::ZERO),
+        decision_probe(Duration::ZERO).with_udp_flow_refusal_action(FlowRefusalAction::Passthrough),
+    ] {
+        let fast = build(probe);
+        assert!(matches!(udp(&fast), SessionFlowAction::Intercept(_)));
+        fast.stop(0);
+    }
 }
 
 #[test]
@@ -1000,7 +1008,7 @@ fn fast_sequential_mass_decisions_are_never_shed() {
                     |_| {},
                     || {},
                 ),
-                SessionFlowAction::Passthrough
+                SessionFlowAction::Intercept(_)
             ));
         }
     }

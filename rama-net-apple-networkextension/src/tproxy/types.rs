@@ -986,8 +986,9 @@ impl TransparentProxyConfig {
         /// Besides the refusals listed on [`FlowRefusalAction`], this
         /// also decides the engine being stopped, a decision deadline or
         /// handler panic resolved to passthrough, and an unreadable flow
-        /// description. A passthrough returned by your handler is left
-        /// alone.
+        /// description. A passthrough returned by your handler follows
+        /// [`TransparentProxyEngineBuilder::with_udp_passthrough`](crate::tproxy::TransparentProxyEngineBuilder::with_udp_passthrough)
+        /// instead.
         ///
         /// [`FlowRefusalAction::Passthrough`] declines the flow: the kernel
         /// replays its buffered datagrams, which can panic the kernel on some

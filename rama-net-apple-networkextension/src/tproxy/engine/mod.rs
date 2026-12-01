@@ -26,6 +26,7 @@ fn next_provider_generation() -> u64 {
 
 use rama_core::{
     bytes::Bytes,
+    combinators::Either,
     extensions::ExtensionsRef,
     futures::{FutureExt, maybe},
     graceful::{Cause, Scope, WeakScope, attach_scope},
@@ -91,6 +92,10 @@ use self::udp_ingress::{UdpIngressBudget, UdpIngressDropCounts, UdpIngressFlowCo
 mod promote;
 pub use self::promote::{Promote, PromoteError, PromoteHandle, PromoteLayer};
 
+mod passthrough;
+use self::passthrough::UdpPassthroughRelay;
+pub use self::passthrough::{UdpPassthrough, UdpPassthroughDropCounts};
+
 /// Default deadline for flow-handler decisions. Tuned via
 /// [`TransparentProxyEngineBuilder::with_decision_deadline`].
 pub const DEFAULT_DECISION_DEADLINE: Duration = Duration::from_secs(3);
@@ -137,9 +142,10 @@ pub enum DecisionDeadlineAction {
     Block,
     /// Let the flow pass through unintercepted (treats it like
     /// [`FlowAction::Passthrough`]). Use when failing-open is preferable to
-    /// failing-closed for your deployment. A UDP flow is declined only when
+    /// failing-closed for your deployment. For a UDP flow a missed deadline is
+    /// a refusal, not a handler verdict: the flow is declined only when
     /// [`crate::tproxy::TransparentProxyConfig::udp_flow_refusal_action`] is also
-    /// passthrough, and is blocked otherwise.
+    /// passthrough, and is blocked otherwise. The same holds for a handler panic.
     Passthrough,
 }
 
@@ -200,6 +206,8 @@ pub struct UdpDropCounts {
     pub ingress_closed: u64,
     /// Service datagrams sent after their flow's callbacks were closed.
     pub egress_closed: u64,
+    /// Datagrams the [`UdpPassthrough::Relay`] relay dropped.
+    pub passthrough_relay: UdpPassthroughDropCounts,
 }
 
 /// Default for [`TransparentProxyEngineBuilder::with_tcp_paused_drain_max_wait`].
@@ -317,6 +325,8 @@ pub struct TransparentProxyEngine<H> {
     tcp_paused_drain_max_wait: Option<Duration>,
     udp_max_flow_lifetime: Option<Duration>,
     udp_idle_timeout: Option<Duration>,
+    udp_passthrough: UdpPassthrough,
+    udp_passthrough_relay: UdpPassthroughRelay,
     decision_deadline: Duration,
     decision_deadline_action: DecisionDeadlineAction,
     decision_concurrency: Arc<DecisionConcurrencyGate>,
@@ -381,6 +391,7 @@ where
             ingress_global_items: ingress.global_items,
             ingress_closed,
             egress_closed: self.udp_egress_dropped_closed.load(Ordering::Relaxed),
+            passthrough_relay: self.udp_passthrough_relay.drop_counts(),
         }
     }
 
@@ -643,9 +654,13 @@ where
         let udp_egress_dropped_closed = self.udp_egress_dropped_closed.clone();
         let udp_max_flow_lifetime = self.udp_max_flow_lifetime;
         let udp_idle_timeout = self.udp_idle_timeout;
+        let passthrough_relay = match self.udp_passthrough {
+            UdpPassthrough::Relay => Some(self.udp_passthrough_relay.clone()),
+            UdpPassthrough::Decline => None,
+        };
         let decision_deadline = self.decision_deadline;
-        // A deadline/panic passthrough is a provider decline too, so it
-        // follows the UDP refusal action.
+        // The provider could not decide: a deadline or panic is a refusal, so
+        // its passthrough follows the UDP refusal action, not `udp_passthrough`.
         let decision_deadline_action = match self.decision_deadline_action {
             DecisionDeadlineAction::Passthrough if refusal_action == FlowRefusalAction::Block => {
                 DecisionDeadlineAction::Block
@@ -671,6 +686,7 @@ where
             udp_egress_dropped_closed,
             udp_max_flow_lifetime,
             udp_idle_timeout,
+            passthrough_relay,
             decision_deadline,
             decision_deadline_action,
             decision_permit,
@@ -2071,6 +2087,7 @@ async fn new_udp_session_flow_action<OnDatagram, OnClosed, OnDemand, H>(
     udp_egress_dropped_closed: Arc<AtomicU64>,
     udp_max_flow_lifetime: Option<Duration>,
     udp_idle_timeout: Option<Duration>,
+    passthrough_relay: Option<UdpPassthroughRelay>,
     decision_deadline: Duration,
     decision_deadline_action: DecisionDeadlineAction,
     decision_permit: DecisionPermit,
@@ -2094,6 +2111,8 @@ where
         .and_then(|lifetime| tokio::time::Instant::now().checked_add(lifetime));
     #[cfg(feature = "dial9")]
     let flow_source_pid = meta.source_app_pid;
+    // A passthrough verdict carries no meta, so the relay keeps its own copy.
+    let passthrough_relay = passthrough_relay.map(|relay| (relay, meta.clone()));
     let decision =
         tokio::time::timeout(decision_deadline, handler.match_udp_flow(scope, meta)).await;
     drop(decision_permit);
@@ -2117,9 +2136,15 @@ where
         };
     };
     let (service, mut meta) = match flow_action {
-        FlowAction::Intercept { service, meta } => (service, meta),
+        FlowAction::Intercept { service, meta } => (Either::A(service), meta),
         FlowAction::Blocked => return SessionFlowAction::Blocked,
-        FlowAction::Passthrough => return SessionFlowAction::Passthrough,
+        FlowAction::Passthrough => {
+            let Some((relay, meta)) = passthrough_relay else {
+                return SessionFlowAction::Passthrough;
+            };
+            tracing::debug!(flow_id, "udp passthrough relayed by the engine");
+            (Either::B(relay), meta)
+        }
     };
     meta.intercept_decision = Some(crate::tproxy::types::TransparentProxyFlowAction::Intercept);
 

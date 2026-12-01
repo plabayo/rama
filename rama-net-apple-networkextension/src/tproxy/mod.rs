@@ -104,26 +104,37 @@
 //! flow should be closed" text belongs to `NEAppProxyProvider`, the base
 //! class, whose semantics the transparent subclass overrides.
 //!
-//! This holds for TCP. Declining a UDP flow can panic the kernel, so pass UDP
-//! through by intercepting it and relaying the datagrams untouched; see
+//! This holds for TCP. Declining a UDP flow can panic the kernel, so a UDP
+//! [`FlowAction::Passthrough`] is carried out by intercepting the flow and
+//! relaying its datagrams untouched; see [`UdpPassthrough`] and
 //! [UDP flows: what refusing or closing does to the app](#udp-flows-what-refusing-or-closing-does-to-the-app).
 //!
-//! Do not claim-and-splice passthrough flows instead: every claimed flow
+//! Do not claim-and-splice TCP passthrough flows instead: every claimed flow
 //! costs an in-provider egress `NWConnection`, and NECP makes each
 //! connection start pay a path-update walk over all registered handlers in
 //! the process, serialized on one workloop. A process that re-originates
 //! all machine traffic (SASE clients) then drives the provider to a
-//! CPU-bound collapse.
+//! CPU-bound collapse. The UDP relay egresses through plain sockets instead.
 //!
 //! The two passthrough tiers, by decision shape:
 //!
 //! - **`excludedNetworkRules`** — the flow is never diverted to the provider,
 //!   so it takes the default path with zero involvement. Correct for static,
 //!   remote-endpoint/CIDR-shaped exclusions (private ranges, known VPN infra).
-//! - **decline in the handler (`return false`)** — per-flow / per-app
-//!   decisions that can't be expressed as a static rule. The flow proceeds
-//!   directly per the transparent-provider contract above, at zero further
-//!   cost to the provider. TCP only; UDP has the hazard described below.
+//! - **[`FlowAction::Passthrough`] in the handler** — per-flow / per-app
+//!   decisions that can't be expressed as a static rule. A TCP flow is
+//!   declined (`return false`) and proceeds directly per the
+//!   transparent-provider contract above, at zero further cost to the
+//!   provider. A UDP flow is relayed untouched by the engine
+//!   ([`UdpPassthrough::Relay`], the default): it counts toward the live-flow
+//!   caps, holds one unconnected egress socket standing in for the app's
+//!   socket (one source port for every destination; datagrams are accepted
+//!   only from addresses the app has sent to on that flow, from any port),
+//!   and its datagrams cross the provider, so DNS and other
+//!   passed-through UDP depend on the provider staying healthy. The relay does
+//!   not carry the app's socket options (TOS, TTL, don't-fragment), ICMP
+//!   errors or ECN, and the network sees the provider process as the sender.
+//!   Prefer the rule tier for UDP that needs no decision.
 //!
 //! ## UDP flows: what refusing or closing does to the app
 //!
@@ -141,7 +152,7 @@
 //! |---|---|---|
 //! | close with an error: [`FlowAction::Blocked`], [`FlowRefusalAction::Block`], eviction under flow pressure | `recv` fails with `ENETDOWN`, then `send` with `EPIPE` | `ENETDOWN`, then `EINVAL` for every destination |
 //! | clean close: the service ends the flow, [idle timeout](TransparentProxyEngineBuilder::with_udp_idle_timeout), [max lifetime](TransparentProxyEngineBuilder::with_udp_max_flow_lifetime) | `EPIPE` at once | `EINVAL` at once |
-//! | decline: [`FlowAction::Passthrough`], [`FlowRefusalAction::Passthrough`] | the kernel takes the flow back and replays its buffered datagrams | same |
+//! | decline: [`FlowRefusalAction::Passthrough`], [`FlowAction::Passthrough`] with [`UdpPassthrough::Decline`] | the kernel takes the flow back and replays its buffered datagrams | same |
 //!
 //! - An unconnected socket is lost for all destinations, not only the blocked
 //!   one. To drop traffic to one destination while the others keep working,
@@ -149,9 +160,10 @@
 //! - Declining a UDP flow can panic the kernel on some hardware and macOS
 //!   versions, in the kernel's replay of the flow's buffered datagrams.
 //!   [`TransparentProxyConfig::udp_flow_refusal_action`] therefore defaults to
-//!   [`FlowRefusalAction::Block`], independent of the TCP setting. To pass UDP
-//!   through, intercept it and relay the datagrams untouched instead of
-//!   returning [`FlowAction::Passthrough`].
+//!   [`FlowRefusalAction::Block`], independent of the TCP setting, and a
+//!   handler's [`FlowAction::Passthrough`] relays the flow instead of
+//!   declining it ([`UdpPassthrough::Relay`]). A decision deadline or handler
+//!   panic is a refusal and follows the refusal action, not the relay.
 //!
 //! [`HostWithPort`]: rama_net::address::HostWithPort
 //! [`NwEgressParameters::preserve_original_meta_data`]: types::NwEgressParameters::preserve_original_meta_data
@@ -181,8 +193,9 @@ pub use self::{
         TransparentProxyAsyncRuntime, TransparentProxyAsyncRuntimeFactory, TransparentProxyEngine,
         TransparentProxyEngineBuilder, TransparentProxyHandler, TransparentProxyHandlerFactory,
         TransparentProxyNetworkPath, TransparentProxyNetworkStatus, TransparentProxyServiceContext,
-        TransparentProxyTcpSession, TransparentProxyUdpSession, UdpDropCounts,
-        log_engine_build_error, log_engine_build_panic, tcp_egress_reporting_enabled,
+        TransparentProxyTcpSession, TransparentProxyUdpSession, UdpDropCounts, UdpPassthrough,
+        UdpPassthroughDropCounts, log_engine_build_error, log_engine_build_panic,
+        tcp_egress_reporting_enabled,
     },
     types::{
         DEFAULT_FLOW_PRESSURE_IDLE_FLOOR_MS, DEFAULT_FLOW_PRESSURE_LOW_WATER,

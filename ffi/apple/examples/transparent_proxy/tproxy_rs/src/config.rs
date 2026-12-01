@@ -34,7 +34,7 @@ pub struct DemoProxyConfig {
     // opt back into Nagle for experiments.
     pub tcp_no_delay: bool,
     pub exclude_domains: Vec<String>,
-    /// Extra UDP destination ports declined before Rama claims the flow.
+    /// Extra UDP destination ports passed through, relayed untouched by the engine.
     /// Used by the signed macOS modern-callback E2E; production defaults empty.
     pub udp_passthrough_ports: Vec<u16>,
     /// Exact UDP destinations blocked before the normal example policy runs.
@@ -66,6 +66,9 @@ pub struct DemoProxyConfig {
     pub udp_channel_capacity: Option<usize>,
     pub udp_write_pump_max_pending_items: Option<usize>,
     pub udp_write_pump_max_pending_bytes: Option<usize>,
+    /// Decline UDP the handler passes through instead of relaying it. Declining
+    /// UDP can panic the kernel; this exists for tests of the decline path.
+    pub udp_passthrough_decline: bool,
     // Optional inline PEM overrides — if both are set they bypass the System Keychain.
     // Intended for environments (e.g. e2e test runners) that lack keychain access.
     // The production app leaves these unset and always uses the System Keychain.
@@ -187,6 +190,7 @@ impl Default for DemoProxyConfig {
             udp_channel_capacity: None,
             udp_write_pump_max_pending_items: None,
             udp_write_pump_max_pending_bytes: None,
+            udp_passthrough_decline: false,
             ca_cert_pem: None,
             ca_key_pem: None,
             xpc_service_name: None,

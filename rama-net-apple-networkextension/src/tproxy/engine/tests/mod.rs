@@ -15,5 +15,6 @@ mod safety;
 mod tcp;
 mod udp;
 mod udp_adversarial;
+mod udp_passthrough;
 
 mod network_path;

@@ -95,16 +95,20 @@ async fn ffi_contract_udp_queue_caps_and_drop_counts_cross_the_abi() {
     .await
     .expect("join engine setup");
 
-    // SAFETY: the getters only read a live engine, and `engine.raw()` is live
+    // SAFETY: the getter only reads the engine, which `engine.raw()` keeps live
     // while `engine` holds its `EngineHandle`.
-    let (channel, items, bytes, before) = unsafe {
-        (
-            bindings::rama_transparent_proxy_engine_udp_channel_capacity(engine.raw()),
-            bindings::rama_transparent_proxy_engine_udp_write_pump_max_pending_items(engine.raw()),
-            bindings::rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(engine.raw()),
-            bindings::rama_transparent_proxy_engine_udp_drop_counts(engine.raw()),
-        )
+    let channel =
+        unsafe { bindings::rama_transparent_proxy_engine_udp_channel_capacity(engine.raw()) };
+    // SAFETY: as above; the write-pump cap getter only reads a live engine.
+    let items = unsafe {
+        bindings::rama_transparent_proxy_engine_udp_write_pump_max_pending_items(engine.raw())
     };
+    // SAFETY: as above; the write-pump cap getter only reads a live engine.
+    let bytes = unsafe {
+        bindings::rama_transparent_proxy_engine_udp_write_pump_max_pending_bytes(engine.raw())
+    };
+    // SAFETY: the drop-count getter only reads a live engine and returns the counts by value.
+    let before = unsafe { bindings::rama_transparent_proxy_engine_udp_drop_counts(engine.raw()) };
     assert_eq!((channel, items, bytes), (4, 9, 70_000));
     assert_eq!(before.ingress_channel_full, 0);
 
@@ -633,4 +637,21 @@ async fn ffi_contract_udp_client_double_close_is_idempotent() {
     // second must remain a harmless no-op, and freeing immediately afterwards
     // proves no callback can touch the released context.
     session.close_from_client_and_assert(2);
+}
+
+#[tokio::test]
+#[serial]
+async fn ffi_contract_udp_passthrough_is_relayed_untouched() {
+    let env = setup_env().await;
+    let remote = localhost(env.ports.udp);
+    let engine = tokio::task::spawn_blocking(move || {
+        engine_with_settings(serde_json::json!({
+            "udp_passthrough_ports": [remote.port()],
+        }))
+    })
+    .await
+    .expect("join engine setup");
+    // The example passes this port through; the session still intercepts, as the engine relays it.
+    let response = udp_roundtrip(engine, remote, b"passed through").await;
+    assert_eq!(response, b"PASSED THROUGH");
 }

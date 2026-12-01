@@ -51,13 +51,15 @@ where
     reason = "short-lived per-flow value; boxing would add a hot-path allocation"
 )]
 pub enum FlowAction<S> {
-    /// Decline the flow so the system sends it directly to its destination.
+    /// Let the flow reach its destination uninspected.
     ///
-    /// For a UDP flow this declines the flow to the kernel, which replays its
-    /// buffered datagrams and can panic the kernel on some hardware and macOS
-    /// versions. To pass UDP through safely, return [`Self::Intercept`] with a
-    /// service that relays the datagrams untouched. See
+    /// A TCP flow is declined, so the system sends it directly. A UDP flow is
+    /// relayed untouched by the engine, as set by
+    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`]; declining it to
+    /// the kernel instead can panic the kernel, see
     /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
+    ///
+    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`]: crate::tproxy::TransparentProxyEngineBuilder::with_udp_passthrough
     Passthrough,
     /// Claim the flow and close it with an error.
     ///
@@ -177,12 +179,15 @@ pub trait TransparentProxyHandler: Clone + Send + Sync + 'static {
     /// The same async-correctness contract as
     /// [`Self::match_tcp_flow`] applies — see that method for details.
     ///
-    /// [`FlowAction::Passthrough`] (the default) declines the UDP flow to the
-    /// kernel, which replays its buffered datagrams and can panic the kernel on
-    /// some hardware and macOS versions. To pass UDP through safely, intercept it with a
-    /// service that relays the datagrams untouched. Blocking or closing a UDP
-    /// flow ends the app's socket; see
+    /// [`FlowAction::Passthrough`] (the default) relays the flow's datagrams
+    /// untouched with the engine's built-in relay, unless
+    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`] chose
+    /// [`UdpPassthrough::Decline`]. Blocking or closing a UDP flow ends the
+    /// app's socket; see
     /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
+    ///
+    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`]: crate::tproxy::TransparentProxyEngineBuilder::with_udp_passthrough
+    /// [`UdpPassthrough::Decline`]: crate::tproxy::UdpPassthrough::Decline
     fn match_udp_flow(
         &self,
         _scope: WeakScope,
