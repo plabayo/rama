@@ -4,7 +4,7 @@
 //! the requested target for policy. The chosen proxy resolves names, validates requests and
 //! owns their error responses. The default relay forwards datagrams and control
 //! capsules opaquely. Use [`ConnectUdpMitmRelay`] to inspect ordinary UDP
-//! within this same tunnel. The carrier HTTP version is preserved.
+//! within this same tunnel.
 
 mod tunnel;
 pub use tunnel::{
