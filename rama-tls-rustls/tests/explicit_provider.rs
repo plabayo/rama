@@ -27,6 +27,10 @@ mod tests {
             assert!(line.ends_with('\n'));
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+
+        fn acquire(&self) {}
+
+        fn release(&self) {}
     }
 
     // This binary has one test so no other test can initialize the process-wide provider.

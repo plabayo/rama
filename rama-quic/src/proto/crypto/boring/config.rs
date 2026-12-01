@@ -31,6 +31,7 @@ use rama_tls::{
         EchRequirement, TargetEchResolution, TlsClientConfig, TlsEncryptedClientHello,
         TlsProfilePreparation, resolve_target_ech,
     },
+    keylog::KeyLogLease,
     server::TlsServerConfig,
 };
 use rama_tls_boring::{
@@ -558,6 +559,8 @@ pub(crate) struct QuicServerConfig {
     early_data_context: Option<[u8; 32]>,
     store_peer_chain: bool,
     initializer: Option<HandshakeInitializer>,
+    /// Keeps the contexts' keylog sink in use while this configuration can serve.
+    _keylog: Option<KeyLogLease>,
 }
 
 /// Issues a certificate per ClientHello, installed on the session of a connection that shares
@@ -568,6 +571,7 @@ pub(crate) struct QuicServerCertIssuer {
     early_data: bool,
     early_data_context: Option<[u8; 32]>,
     initializer: Option<HandshakeInitializer>,
+    keylog: Option<KeyLogLease>,
 }
 
 /// The server TLS configured by `config`: fixed, or resolved per ClientHello when it issues
@@ -595,6 +599,7 @@ pub(crate) fn server_config_from_rama(
     Ok(if data.issues_certificates() {
         ServerCrypto::Resolver(Arc::new(QuicServerCertIssuer {
             contexts: contexts(|| data.acceptor_builder_without_identity(), options)?.map(Arc::new),
+            keylog: data.keylog_lease(),
             data,
             early_data: options.early_data,
             early_data_context: options.early_data_context,
@@ -637,6 +642,7 @@ impl QuicServerConfig {
             early_data_context: options.early_data_context,
             store_peer_chain: data.stores_client_certificate_chain(),
             initializer,
+            _keylog: data.keylog_lease(),
         })
     }
 
@@ -673,6 +679,7 @@ impl QuicServerConfig {
             early_data_context: options.early_data_context,
             store_peer_chain: data.stores_client_certificate_chain(),
             initializer,
+            _keylog: data.keylog_lease(),
         })
     }
 }
@@ -814,6 +821,7 @@ impl QuicServerCertIssuer {
             early_data_context: self.early_data_context,
             store_peer_chain: self.data.stores_client_certificate_chain(),
             initializer: self.initializer.clone(),
+            _keylog: self.keylog.clone(),
         })
     }
 }

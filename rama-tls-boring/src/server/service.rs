@@ -17,6 +17,7 @@ use rama_net::{
 };
 use rama_tls::{
     client::NegotiatedTlsParameters,
+    keylog::KeyLogLease,
     server::{CertificateIdentity, TlsServerConfig, publish_server_client_hellos},
 };
 use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
@@ -44,6 +45,8 @@ pub struct TlsAcceptorService<S> {
 struct Acceptor {
     context: Arc<SslContext>,
     store_client_certificate_chain: bool,
+    /// Keeps the context's keylog sink in use for as long as this acceptor can serve.
+    _keylog: Option<KeyLogLease>,
 }
 
 impl<S> TlsAcceptorService<S> {
@@ -110,6 +113,7 @@ impl<S> TlsAcceptorService<S> {
         Ok(Acceptor {
             context,
             store_client_certificate_chain: tls_config.store_client_certificate_chain,
+            _keylog: tls_config.keylog.clone().map(KeyLogLease::new),
         })
     }
 

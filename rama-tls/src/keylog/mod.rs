@@ -8,15 +8,23 @@
 //! sink wrapper above that — [`FileKeyLogSink`], [`RotatingFileKeyLogSink`],
 //! [`ToggleableKeyLogSink`] — is statically dispatched.
 //!
+//! The TLS crates hold a [`KeyLogLease`] for each user of a context feeding
+//! a sink; a sink without users may park what it owns.
+//!
 //! Lines arrive at the sink **including their trailing newline**;
 //! implementations persist bytes verbatim.
 
 mod file;
+mod lease;
 mod rotating;
 mod sink;
 mod toggle;
 
+#[cfg(test)]
+mod test_sink;
+
 pub use self::file::{FileKeyLogSink, normalize_path};
+pub use self::lease::KeyLogLease;
 pub use self::rotating::{
     DEFAULT_PREFIX as ROTATING_DEFAULT_PREFIX, RotatingFileKeyLogSink, RotationPeriod,
 };

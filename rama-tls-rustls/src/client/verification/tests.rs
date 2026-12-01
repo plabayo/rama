@@ -1,9 +1,10 @@
 use super::*;
+use crate::client::connector_data::NativeClientConfig;
 use rama_tls::client::TlsClientConfig;
 #[cfg(any(feature = "aws-lc", feature = "ring"))]
 use {
     crate::client::RustlsTlsConnectorConfig, rama_core::error::BoxErrorExt as _,
-    rama_net::tls::ApplicationProtocol,
+    rama_net::tls::ApplicationProtocol, rustls::ClientConfig,
 };
 #[cfg(all(unix, feature = "ring"))]
 use {
@@ -80,9 +81,14 @@ fn native_config_cache_is_bounded_and_shared_by_clones() {
             .unwrap();
         let built = cache
             .client_config(key.clone(), || {
-                Ok(ClientConfig::builder()
-                    .with_root_certificates(RootCertStore::empty())
-                    .with_no_client_auth())
+                Ok(NativeClientConfig {
+                    config: Arc::new(
+                        ClientConfig::builder()
+                            .with_root_certificates(RootCertStore::empty())
+                            .with_no_client_auth(),
+                    ),
+                    keylog: None,
+                })
             })
             .unwrap();
         let shared = clone
@@ -90,7 +96,7 @@ fn native_config_cache_is_bounded_and_shared_by_clones() {
                 Err(BoxError::from_static_str("cached entry expected"))
             })
             .unwrap();
-        assert!(Arc::ptr_eq(&built, &shared));
+        assert!(Arc::ptr_eq(&built.config, &shared.config));
     }
     cache.configs().run_pending_tasks();
     assert!((1..=2).contains(&cache.configs().entry_count()));

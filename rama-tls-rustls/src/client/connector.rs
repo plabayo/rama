@@ -556,6 +556,8 @@ impl<S, K> TlsConnector<S, K> {
                     .context("server identity missing")?,
             ))?;
 
+            // This handshake is a user of the configuration's keylog sink until it ends.
+            let _keylog = connector_data.keylog;
             let connector = RustlsConnector::from(connector_data.client_config);
 
             #[cfg(feature = "dial9")]

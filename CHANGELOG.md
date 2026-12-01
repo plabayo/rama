@@ -501,6 +501,12 @@ stays at 1.96 and the edition at 2024.
   `TlsMitmRelayErrorKind` gained `ClientAuth` and `Timeout`.
   `parse_client_hello_handshake` rejects trailing bytes (#1209, #1234, #1303,
   #1313).
+* **TLS keylog sinks**: `KeyLogSink` has two new required methods, `acquire`
+  and `release`, which the TLS backends call through a `KeyLogLease` for every
+  connection or acceptor using a context that feeds the sink; custom sinks that
+  own nothing implement both as no-ops. `RotatingFileKeyLogSink` starts its
+  writer thread on first use and stops it once idle (`with_idle_grace`,
+  `writer_active`), so cached TLS contexts no longer keep it running.
 * **DNS and connector targets**: `DnsResolver` now also requires
   `DnsCnameResolver` and `DnsServiceBindingResolver`; custom resolvers
   implement both (an empty stream is fine when unsupported). TXT lookups yield

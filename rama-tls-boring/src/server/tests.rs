@@ -28,7 +28,7 @@ use rama_net::{
 #[cfg(feature = "compression")]
 use rama_tls::fingerprint::{Ja3, Ja4, PeetPrint};
 use rama_tls::{
-    CipherSuite, SignatureScheme, SupportedGroup,
+    CipherSuite, KeyLogIntent, SignatureScheme, SupportedGroup, TlsKeyLog,
     client::{
         ClientHello, NegotiatedTlsAlgorithms, NegotiatedTlsParameters, ServerVerifyMode,
         TlsClientConfig,
@@ -53,6 +53,7 @@ use crate::{
         BoringClientConfigExt as _, TlsClientSession, TlsConnectorContext,
         TlsConnectorContextBuilder,
     },
+    tests::keylog::RecordingKeyLog,
     types::SecureTransport,
 };
 
@@ -772,6 +773,10 @@ impl rama_tls::keylog::KeyLogSink for PanickingKeyLog {
     fn write_line(&self, _line: &str) {
         panic!("a keylog sink bug")
     }
+
+    fn acquire(&self) {}
+
+    fn release(&self) {}
 }
 
 /// A custom keylog sink runs inside BoringSSL's keylog callback; its panic is contained and
@@ -962,4 +967,76 @@ async fn a_context_with_identity_installed_later_still_requires_alpn() {
         );
         assert_eq!(client.is_ok() && server.is_ok(), agreed, "{offer:?}");
     }
+}
+
+/// The shared context is in use for as long as any clone of the acceptor lives; a connection
+/// overriding the configuration leases its own context only for that connection.
+#[tokio::test]
+async fn an_acceptor_leases_its_keylog_sink_while_it_lives() {
+    let sink = Arc::new(RecordingKeyLog::default());
+    let server = acceptor(
+        static_config().with_keylog(KeyLogIntent::Custom(sink.clone())),
+        true,
+    );
+    assert_eq!(sink.users(), 0, "the shared context is built on first use");
+    let client = Client::new(SslVersion::TLS1_3);
+    assert!(!client.resumes(&server, None).await);
+    assert_eq!(sink.users(), 1, "the acceptor uses its shared context");
+    let first = sink.lines();
+    assert!(first > 0);
+
+    let clone = server.clone();
+    assert!(client.resumes(&clone, Some(&client.latest())).await);
+    assert!(sink.lines() > first, "the shared context logs again");
+    assert_eq!(sink.users(), 1, "clones share one context");
+
+    let other = Arc::new(RecordingKeyLog::default());
+    let override_sink = other.clone();
+    client
+        .connect(
+            &server,
+            Domain::tld_localhost().into_host(),
+            None,
+            move |extensions| {
+                extensions.insert(TlsKeyLog(KeyLogIntent::Custom(override_sink)));
+            },
+        )
+        .await;
+    assert!(
+        other.lines() > 0,
+        "the override context logs its own handshake"
+    );
+    assert_eq!(
+        other.users(),
+        0,
+        "the override context is gone with its connection"
+    );
+    assert_eq!(other.acquires(), other.releases());
+    assert_eq!(other.idle_lines(), 0);
+
+    drop(server);
+    assert_eq!(sink.users(), 1, "a clone still serves");
+    drop(clone);
+    assert_eq!(sink.users(), 0);
+    assert_eq!(sink.acquires(), sink.releases());
+    assert_eq!(sink.idle_lines(), 0, "every line arrived while in use");
+}
+
+/// Contexts a caller builds from acceptor data are used for as long as the caller holds
+/// the data's lease.
+#[test]
+fn acceptor_data_hands_out_leases_of_its_one_sink() {
+    let sink = Arc::new(RecordingKeyLog::default());
+    let data =
+        TlsAcceptorData::try_from(&static_config().with_keylog(KeyLogIntent::Custom(sink.clone())))
+            .unwrap();
+    assert_eq!(sink.users(), 0);
+    let lease = data.keylog_lease().expect("a sink is configured");
+    let copy = data.keylog_lease().expect("every call is a new user");
+    assert_eq!(sink.users(), 2);
+    drop((lease, copy));
+    assert_eq!(sink.users(), 0);
+    let without =
+        TlsAcceptorData::try_from(&static_config().with_keylog(KeyLogIntent::Disabled)).unwrap();
+    assert!(without.keylog_lease().is_none());
 }

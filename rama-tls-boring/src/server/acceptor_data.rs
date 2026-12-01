@@ -27,9 +27,9 @@ use rama_net::{
     tls::{AlpnPolicy, ApplicationProtocol, ServerName},
 };
 use rama_tls::{
-    CertificateCompressionAlgorithm, KeyLogIntent, ProtocolVersion,
+    CertificateCompressionAlgorithm, ProtocolVersion,
     client::ClientHello as RamaClientHello,
-    keylog::{KeyLogSink, open_intent_sink},
+    keylog::{KeyLogLease, KeyLogSink, open_intent_sink},
     server::{
         CertificateAuthorityData, CertificateIdentity, CertificateIssuanceContext,
         ClientVerifyMode, LeafCertConfig, LeafCertRequest, ServerAuthData,
@@ -158,6 +158,13 @@ impl TlsAcceptorData {
         )
     }
 
+    /// A new user of the keylog sink this configuration's contexts feed, if any; hold
+    /// it as long as a context built from this data serves handshakes.
+    #[must_use]
+    pub fn keylog_lease(&self) -> Option<KeyLogLease> {
+        self.config.keylog.clone().map(KeyLogLease::new)
+    }
+
     /// Whether certificates are issued per handshake, which needs its ClientHello first.
     #[must_use]
     pub fn issues_certificates(&self) -> bool {
@@ -278,8 +285,8 @@ pub(super) struct TlsConfig {
     pub(super) alpn_protocols: Option<Vec<ApplicationProtocol>>,
     /// Whether a handshake that agrees on no application protocol fails.
     pub(super) require_alpn: bool,
-    /// Optionally write logging information to facilitate tls interception.
-    pub(super) keylog_intent: KeyLogIntent,
+    /// The sink every context built from this config feeds, resolved once.
+    pub(super) keylog: Option<Arc<dyn KeyLogSink>>,
     /// optionally define protocol versions to support
     pub(super) protocol_versions: Option<Vec<ProtocolVersion>>,
     /// optionally define client certificates in case client auth is enabled
@@ -347,7 +354,7 @@ impl TlsConfig {
                 })
             });
         }
-        if let Some(sink) = open_intent_sink(&self.keylog_intent)? {
+        if let Some(sink) = self.keylog.clone() {
             builder.set_keylog_callback(move |_, line| {
                 let mut output = String::with_capacity(line.len() + 1);
                 output.push_str(line);
@@ -805,7 +812,7 @@ impl TryFrom<super::config::BoringTlsAcceptorConfig<'_>> for TlsConfig {
             cert_compression: value.cert_compression.map(|c| c.0.clone()),
             alpn_protocols,
             require_alpn,
-            keylog_intent: value.keylog.map(|k| k.0.clone()).unwrap_or_default(),
+            keylog: open_intent_sink(&value.keylog.map(|k| k.0.clone()).unwrap_or_default())?,
             protocol_versions: value.versions.map(|v| v.0.clone()),
             client_cert_chain,
             store_client_certificate_chain: value

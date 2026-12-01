@@ -77,7 +77,7 @@ fn engine_keylog(shared: &Arc<dyn KeyLogSink>) -> (KeyLogIntent, KeyLogToggle) {
 /// (Pre)-Master-Secret log filename → pick the most recent file).
 ///
 /// The process-wide TLS connector cache keeps keylog sinks alive past their
-/// engine, so a sink per engine would leak its writer thread on every restart.
+/// engine, so engines share one sink rather than retaining one per restart.
 fn process_keylog_sink() -> Result<Arc<dyn KeyLogSink>, BoxError> {
     static SINK: OnceLock<Arc<dyn KeyLogSink>> = OnceLock::new();
     if let Some(sink) = SINK.get() {
@@ -339,6 +339,10 @@ mod tests {
         fn write_line(&self, line: &str) {
             self.0.write().unwrap().push(line.to_owned());
         }
+
+        fn acquire(&self) {}
+
+        fn release(&self) {}
     }
 
     fn write(intent: &KeyLogIntent, line: &str) {

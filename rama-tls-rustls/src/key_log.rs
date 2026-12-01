@@ -38,6 +38,10 @@ mod tests {
                 assert_eq!(line, "CLIENT_RANDOM 0001abff 00cdef\n");
                 self.0.store(true, Ordering::Relaxed);
             }
+
+            fn acquire(&self) {}
+
+            fn release(&self) {}
         }
 
         let sink = Arc::new(Sink(AtomicBool::new(false)));

@@ -43,7 +43,7 @@ use rama_tls::{
         ServerVerifyMode, TargetEchResolution, TlsClientConfig, TlsClientSni, TlsPoolId,
         TlsServerCertPins, TlsServerTrust, resolve_target_ech,
     },
-    keylog::{KeyLogSink, open_intent_sink},
+    keylog::{KeyLogLease, KeyLogSink, open_intent_sink},
 };
 use rama_utils::macros::generate_set_and_with;
 
@@ -61,6 +61,7 @@ use crate::{
             self, SessionStore, TlsClientSession, TlsClientSessionKey, TlsClientSessionStore,
         },
     },
+    keylog_lease,
     type_conversion::native_unique,
 };
 
@@ -82,6 +83,8 @@ pub struct TlsConnectorData {
     remembers_sessions: bool,
     session_store: Option<SessionStore>,
     pub(crate) offered_versions: Option<Arc<[u16]>>,
+    /// This connection is a user of the context's keylog sink until its session ends.
+    keylog: Option<KeyLogLease>,
 }
 
 /// Shared client configuration, including native context callbacks and session state.
@@ -89,6 +92,29 @@ pub struct TlsConnectorData {
 pub struct TlsConnectorContext {
     connector: SslConnector,
     options: ConnectorOptions,
+    /// The sink the native keylog callback feeds; each configured connection leases it.
+    keylog: Option<Arc<dyn KeyLogSink>>,
+}
+
+/// A native context, cached apart from any config, with the keylog sink its callback feeds.
+#[derive(Clone)]
+pub(super) struct SharedConnector {
+    connector: SslConnector,
+    keylog: Option<Arc<dyn KeyLogSink>>,
+}
+
+impl SharedConnector {
+    fn new((builder, keylog): (SslConnectorBuilder, Option<Arc<dyn KeyLogSink>>)) -> Self {
+        Self {
+            connector: builder.build(),
+            keylog,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn connector(&self) -> &SslConnector {
+        &self.connector
+    }
 }
 
 /// Configures a reusable client TLS context before it is shared.
@@ -98,6 +124,7 @@ pub struct TlsConnectorContext {
 pub struct TlsConnectorContextBuilder {
     pub config: SslConnectorBuilder,
     options: ConnectorOptions,
+    keylog: Option<Arc<dyn KeyLogSink>>,
 }
 
 impl fmt::Debug for TlsConnectorContextBuilder {
@@ -342,6 +369,7 @@ impl TlsConnectorContextBuilder {
         TlsConnectorContext {
             connector: self.config.build(),
             options: self.options,
+            keylog: self.keylog,
         }
     }
 }
@@ -375,6 +403,7 @@ impl TlsConnectorContext {
         Self {
             connector: self.connector.clone(),
             options,
+            keylog: self.keylog.clone(),
         }
         .configure()
     }
@@ -403,6 +432,7 @@ impl TlsConnectorContext {
             remembers_sessions: self.options.remembers_sessions,
             session_store: self.options.session_store.clone(),
             offered_versions: self.options.wire.versions.clone(),
+            keylog: self.keylog.clone().map(KeyLogLease::new),
         })
     }
 }
@@ -525,6 +555,9 @@ impl TlsConnectorData {
         if self.store_server_hello {
             ServerAnswerRecorder::of(&mut ssl)?;
         }
+        if let Some(lease) = self.keylog {
+            keylog_lease::bind(&mut ssl, lease)?;
+        }
         if self.remembers_sessions
             && let Some(server) = &self.server_name
             && let Some(key) =
@@ -606,9 +639,11 @@ impl TlsConnectorData {
         owner: Option<&BoringServerTrustCache>,
     ) -> Result<Self, BoxError> {
         let verification = value.acquire_verification(prepared)?;
+        let shared = shared_security_context(value, verification.as_ref(), owner)?;
         TlsConnectorContext {
-            connector: shared_security_context(value, verification.as_ref(), owner)?,
+            connector: shared.connector,
             options: ConnectorOptions::from_config(value, verification.as_ref())?,
+            keylog: shared.keylog,
         }
         .configure()
     }
@@ -620,20 +655,20 @@ fn shared_security_context(
     value: &BoringTlsConnectorConfig<'_>,
     prepared: Option<&BoringServerVerification>,
     owner: Option<&BoringServerTrustCache>,
-) -> Result<SslConnector, BoxError> {
+) -> Result<SharedConnector, BoxError> {
     const MAX_SHARED_CONTEXTS: u64 = 64;
-    static CONTEXTS: LazyLock<Cache<TlsPoolId, SslConnector>> =
+    static CONTEXTS: LazyLock<Cache<TlsPoolId, SharedConnector>> =
         LazyLock::new(|| Cache::new(MAX_SHARED_CONTEXTS));
     shared_security_context_in(&CONTEXTS, value, prepared, owner)
 }
 
 // The cache is a parameter so tests can observe sharing without the process-wide one.
 pub(super) fn shared_security_context_in(
-    shared: &Cache<TlsPoolId, SslConnector>,
+    shared: &Cache<TlsPoolId, SharedConnector>,
     value: &BoringTlsConnectorConfig<'_>,
     prepared: Option<&BoringServerVerification>,
     owner: Option<&BoringServerTrustCache>,
-) -> Result<SslConnector, BoxError> {
+) -> Result<SharedConnector, BoxError> {
     let uses_derived_store = prepared.is_some()
         && value
             .server_trust
@@ -641,7 +676,7 @@ pub(super) fn shared_security_context_in(
     // Derived stores stay within their connector's cached or active contexts.
     let contexts = if uses_derived_store {
         let Some(owner) = owner else {
-            return Ok(security_context(value, prepared)?.build());
+            return Ok(SharedConnector::new(security_context(value, prepared)?));
         };
         owner.stateless_contexts()
     } else {
@@ -651,12 +686,12 @@ pub(super) fn shared_security_context_in(
         .context_scope_with_verification(prepared)
         .filter(TlsPoolId::is_reusable)
     else {
-        return Ok(security_context(value, prepared)?.build());
+        return Ok(SharedConnector::new(security_context(value, prepared)?));
     };
     if let Some(connector) = contexts.get(&scope) {
         return Ok(connector);
     }
-    let connector = security_context(value, prepared)?.build();
+    let connector = SharedConnector::new(security_context(value, prepared)?);
     Ok(contexts.entry(scope).or_insert(connector).into_value())
 }
 
@@ -696,13 +731,17 @@ impl TlsConnectorContextBuilder {
         prepared: Option<&BoringServerVerification>,
     ) -> Result<Self, BoxError> {
         let verification = value.acquire_verification(prepared)?;
-        let mut config = security_context(value, verification.as_ref())?;
+        let (mut config, keylog) = security_context(value, verification.as_ref())?;
         let options = ConnectorOptions::from_config(value, verification.as_ref())?;
         // A caller-retained context cannot see later trust events, so a stored chain is rechecked.
         if options.platform_verifier.is_some() {
             config.set_reverify_on_resume(true);
         }
-        Ok(Self { config, options })
+        Ok(Self {
+            config,
+            options,
+            keylog,
+        })
     }
 }
 
@@ -965,11 +1004,12 @@ fn resolve_verification(
 }
 
 /// The native context for `value`'s security policy: trust, verification, client
-/// credential, keylog and session identity. Wire settings are per connection.
+/// credential, keylog and session identity, with the sink its keylog callback feeds.
+/// Wire settings are per connection.
 fn security_context(
     value: &BoringTlsConnectorConfig<'_>,
     prepared: Option<&BoringServerVerification>,
-) -> Result<SslConnectorBuilder, BoxError> {
+) -> Result<(SslConnectorBuilder, Option<Arc<dyn KeyLogSink>>), BoxError> {
     let session_policy = value.session_scope_with_verification(prepared);
     let session_domain = value.session_domain.copied();
     let server_verify_mode = value.verify.map(|v| v.0).unwrap_or_default();
@@ -1045,7 +1085,8 @@ fn security_context(
         }
     }
 
-    if let Some(sink) = open_intent_sink(&keylog_intent)? {
+    let keylog = open_intent_sink(&keylog_intent)?;
+    if let Some(sink) = keylog.clone() {
         cfg_builder.set_keylog_callback(move |_, line| {
             let mut buf = String::with_capacity(line.len() + 1);
             buf.push_str(line);
@@ -1108,7 +1149,7 @@ fn security_context(
         session_policy,
         client_credential_scope(client_auth.as_ref())?,
     )?;
-    Ok(cfg_builder)
+    Ok((cfg_builder, keylog))
 }
 
 // SelfSigned resolves to a new certificate when a native context is built. Keep
@@ -1507,7 +1548,10 @@ mod tests {
         let contexts = Cache::new(8);
         let context = |config: &TlsClientConfig| {
             let view = BoringTlsConnectorConfig::from_extensions(config.as_extensions());
-            shared_security_context_in(&contexts, &view, None, None).unwrap()
+            shared_security_context_in(&contexts, &view, None, None)
+                .unwrap()
+                .connector()
+                .clone()
         };
         // Connectors stay alive while compared, so a freed context cannot reuse an address.
         let same = |a: &SslConnector, b: &SslConnector| {

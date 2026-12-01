@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use rama_net::{client::ConnectorTarget, tls::AlpnPolicy};
 use rama_tls::{
-    ProtocolVersion, TlsSupportedVersions,
+    KeyLogIntent, ProtocolVersion, TlsKeyLog, TlsSupportedVersions,
     client::{ClientHandshake, TlsClientConfig, TlsProfilePreparation, resolve_target_ech},
+    keylog::{KeyLogLease, KeyLogSink, open_intent_sink},
     server::TlsServerConfig,
 };
 use rama_tls_rustls::{
@@ -80,7 +81,10 @@ impl QuicClientConfig {
         // Initial packets always use AES-128-GCM, independently of the TLS cipher
         // suites an application's native hook chooses to offer.
         let fallback_initial = super::initial_suite_from_provider(&provider);
+        let mut resolved_keylog = None;
         let mut pieces = RustlsTlsConnectorConfig::from_extensions(config.as_extensions());
+        // Resolved once, so the native configuration logs to the sink its sessions lease.
+        let keylog = resolve_keylog(&mut pieces.keylog, &mut resolved_keylog)?;
         let store_peer_chain = pieces.store_chain.is_some_and(|store| store.0);
         validate_versions(pieces.versions)?;
         let versions = TlsSupportedVersions(vec![ProtocolVersion::TLSv1_3]);
@@ -126,6 +130,7 @@ impl QuicClientConfig {
         config.alpn_policy = options.alpn;
         config.client_sessions = options.client_sessions;
         config.store_peer_chain = store_peer_chain;
+        config.keylog = keylog;
         Ok(config)
     }
 }
@@ -159,11 +164,13 @@ impl QuicServerConfig {
         provider: Arc<rustls::crypto::CryptoProvider>,
         options: TlsOptions,
     ) -> Result<Self, TlsConfigError> {
+        let mut resolved_keylog = None;
         let mut pieces = RustlsTlsAcceptorConfig::from_extensions(config.as_extensions());
         let store_peer_chain = pieces.store_client_chain.is_some_and(|store| store.0);
         if pieces.dynamic.is_some() {
             return Err(TlsConfigError::UnsupportedDynamicConfig);
         }
+        let keylog = resolve_keylog(&mut pieces.keylog, &mut resolved_keylog)?;
         validate_versions(pieces.versions)?;
         let versions = TlsSupportedVersions(vec![ProtocolVersion::TLSv1_3]);
         pieces.versions = Some(&versions);
@@ -173,7 +180,9 @@ impl QuicServerConfig {
         if let Some(modify) = modify {
             native = (modify.0)(native)?;
         }
-        Self::from_native(native, options, store_peer_chain)
+        let mut config = Self::from_native(native, options, store_peer_chain)?;
+        config.keylog = keylog.map(KeyLogLease::new);
+        Ok(config)
     }
 
     /// Check a native configuration against QUIC's requirements, then take it.
@@ -206,6 +215,21 @@ impl QuicServerConfig {
     }
 }
 
+/// Open the sink `keylog` asks for and point `keylog` at exactly that sink.
+fn resolve_keylog<'a>(
+    keylog: &mut Option<&'a TlsKeyLog>,
+    resolved: &'a mut Option<TlsKeyLog>,
+) -> Result<Option<Arc<dyn KeyLogSink>>, TlsConfigError> {
+    let Some(intent) = keylog else {
+        return Ok(None);
+    };
+    let sink = open_intent_sink(&intent.0)?;
+    *keylog = sink
+        .clone()
+        .map(|sink| &*resolved.insert(TlsKeyLog(KeyLogIntent::Custom(sink))));
+    Ok(sink)
+}
+
 fn validate_versions(versions: Option<&TlsSupportedVersions>) -> Result<(), TlsConfigError> {
     if versions.is_some_and(|v| !v.0.is_empty() && !v.0.contains(&ProtocolVersion::TLSv1_3)) {
         return Err(TlsConfigError::Tls13Required);
@@ -228,7 +252,7 @@ mod tests {
         assert_matches,
         error::Error as _,
         net::SocketAddr,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicIsize, AtomicUsize, Ordering},
         time::Duration,
     };
 
@@ -264,6 +288,9 @@ mod tests {
     };
     #[cfg(feature = "boring")]
     use crate::proto::crypto::ClientHelloMessage;
+    #[cfg(feature = "boring")]
+    use crate::tls::{BoringTlsProvider, QuicServerConfigProvider as _};
+    use crate::tls::{ClientConfigCache, QuicClientConfigProvider, RustlsTlsProvider};
     use crate::{
         driver::Endpoint,
         proto::{
@@ -1228,6 +1255,171 @@ mod tests {
             assert!(line.ends_with('\n'));
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+
+        fn acquire(&self) {}
+
+        fn release(&self) {}
+    }
+
+    /// Records how the TLS layers use a sink.
+    #[derive(Debug, Default)]
+    struct RecordingKeyLog {
+        lines: AtomicUsize,
+        idle_lines: AtomicUsize,
+        users: AtomicIsize,
+        acquires: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    impl KeyLogSink for RecordingKeyLog {
+        fn write_line(&self, _line: &str) {
+            if self.users.load(Ordering::SeqCst) <= 0 {
+                self.idle_lines.fetch_add(1, Ordering::SeqCst);
+            }
+            self.lines.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn acquire(&self) {
+            self.users.fetch_add(1, Ordering::SeqCst);
+            self.acquires.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn release(&self) {
+            self.users.fetch_sub(1, Ordering::SeqCst);
+            self.releases.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl RecordingKeyLog {
+        fn lines(&self) -> usize {
+            self.lines.load(Ordering::SeqCst)
+        }
+
+        fn users(&self) -> isize {
+            self.users.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn eventually(done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("condition reached");
+    }
+
+    fn quic_providers() -> Vec<Arc<dyn QuicClientConfigProvider>> {
+        vec![
+            Arc::new(RustlsTlsProvider::new(configured_provider())),
+            #[cfg(feature = "boring")]
+            Arc::new(BoringTlsProvider::new()),
+        ]
+    }
+
+    /// A cached QUIC client configuration is no user; each of its connections leases the
+    /// sink, a cache hit on the same sink included. The server configuration is a user for
+    /// as long as it lives.
+    #[tokio::test]
+    async fn cached_quic_configs_lease_their_keylog_sinks_per_connection() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for provider in quic_providers() {
+                let (client_tls, server_tls) = configs();
+                let client_sink = Arc::new(RecordingKeyLog::default());
+                let client_dyn: Arc<dyn KeyLogSink> = client_sink.clone();
+                let server_sink = Arc::new(RecordingKeyLog::default());
+                let client_tls =
+                    client_tls.with_keylog(rama_tls::KeyLogIntent::Custom(client_dyn.clone()));
+                let server_tls =
+                    server_tls.with_keylog(rama_tls::KeyLogIntent::Custom(server_sink.clone()));
+                let options = TlsOptions::default();
+                let server_crypto =
+                    QuicServerConfig::from_rama(&server_tls, configured_provider(), options)
+                        .unwrap();
+                assert_eq!(server_sink.users(), 1, "the server configuration is a user");
+                let server = Endpoint::bind_server(
+                    WeakScope::detached(),
+                    ServerConfig::with_crypto(Arc::new(server_crypto)),
+                    "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                )
+                .await
+                .unwrap();
+
+                let cache = ClientConfigCache::new(provider, options);
+                let fresh = cache
+                    .client_config(&client_tls, &Extensions::new())
+                    .unwrap();
+                let hit = cache
+                    .client_config(&client_tls, &Extensions::new())
+                    .unwrap();
+                assert!(Arc::ptr_eq(&fresh.crypto, &hit.crypto), "a cache hit");
+                assert_eq!(
+                    client_sink.users(),
+                    0,
+                    "a cached configuration alone is no user"
+                );
+
+                for (round, config) in [fresh, hit].into_iter().enumerate() {
+                    let before = client_sink.lines();
+                    let client = Endpoint::bind_client(
+                        WeakScope::detached(),
+                        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    let connecting = client
+                        .connect_with(config, server.local_addr().unwrap(), "localhost")
+                        .unwrap();
+                    let (client_conn, server_conn) =
+                        tokio::join!(connecting, async { server.accept().await.unwrap().await });
+                    let (client_conn, server_conn) = (client_conn.unwrap(), server_conn.unwrap());
+                    assert!(
+                        client_sink.lines() > before,
+                        "round {round}: real handshake lines"
+                    );
+                    assert_eq!(
+                        client_sink.users(),
+                        1,
+                        "round {round}: the connection is a user"
+                    );
+                    client_conn.close(VarInt::from_u32(0), b"done");
+                    client.wait_idle().await;
+                    drop((client_conn, server_conn, client));
+                    eventually(|| client_sink.users() == 0).await;
+                    assert!(
+                        Arc::strong_count(&client_dyn) > 1,
+                        "round {round}: the cache retains the idle sink"
+                    );
+                }
+                assert_eq!(client_sink.acquires.load(Ordering::SeqCst), 2);
+                assert_eq!(client_sink.releases.load(Ordering::SeqCst), 2);
+                assert_eq!(client_sink.idle_lines.load(Ordering::SeqCst), 0);
+                assert!(server_sink.lines() > 0);
+                assert_eq!(server_sink.idle_lines.load(Ordering::SeqCst), 0);
+
+                server.wait_idle().await;
+                drop(server);
+                eventually(|| server_sink.users() == 0).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A BoringSSL QUIC server configuration leases the sink of its contexts while it lives.
+    #[cfg(feature = "boring")]
+    #[test]
+    fn boring_server_configs_lease_their_keylog_sink() {
+        let (_, server_tls) = configs();
+        let sink = Arc::new(RecordingKeyLog::default());
+        let server_tls = server_tls.with_keylog(rama_tls::KeyLogIntent::Custom(sink.clone()));
+        let config = BoringTlsProvider::new()
+            .server_config(&server_tls, TlsOptions::default())
+            .unwrap();
+        assert_eq!(sink.users(), 1);
+        drop(config);
+        assert_eq!(sink.users(), 0);
     }
 
     #[tokio::test]

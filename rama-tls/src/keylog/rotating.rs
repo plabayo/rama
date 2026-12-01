@@ -12,8 +12,8 @@
 //! parsed bucket is older than `now - retention` on each rotation.
 //! The actively-open file is never swept.
 
-use rama_core::error::BoxErrorExt as _;
 use std::{
+    fmt,
     fs::File,
     io::Write,
     path::{Path, PathBuf},
@@ -21,11 +21,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
+use flume::{RecvTimeoutError, TrySendError};
 use jiff::{Timestamp, tz::TimeZone};
-use rama_core::error::{BoxError, ErrorContext};
+use parking_lot::{Condvar, Mutex};
+use rama_core::error::{BoxError, BoxErrorExt as _, ErrorContext};
 use rama_core::telemetry::tracing;
 use rama_utils::fs::{CreatedFilePermissions, OpenOptions};
 
@@ -39,6 +42,9 @@ pub const DEFAULT_PREFIX: &str = "sslkeylog";
 /// than let an unbounded queue grow RAM without limit. ~16k lines at
 /// ~150 B each caps the backlog around a few MB.
 const WRITE_QUEUE_CAPACITY: usize = 16 * 1024;
+
+// Long enough that per-connection use never restarts the writer.
+const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(5);
 
 /// Bucket size for [`RotatingFileKeyLogSink`].
 ///
@@ -119,15 +125,45 @@ impl RotationPeriod {
 ///
 /// Disk I/O happens on a single background writer thread, so callers
 /// never block. Rotation is performed by the writer between lines.
-#[derive(Debug, Clone)]
+/// The writer starts on first use and exits after an idle grace without
+/// users or lines; a line arriving while idle is queued and restarts it.
+/// Clones share the queue, the writer and the use count.
+#[derive(Clone)]
 pub struct RotatingFileKeyLogSink {
-    tx: flume::Sender<String>,
-    /// Cumulative count of lines dropped because the bounded queue was
-    /// full (disk too slow). Shared across clones.
-    dropped: Arc<AtomicU64>,
+    tx: flume::Sender<Msg>,
+    core: Arc<Core>,
+}
+
+enum Msg {
+    Line(Box<str>),
+    /// Runs the idle check a grace expiry runs, answering whether the writer parked.
+    #[cfg(test)]
+    IdleCheck(flume::Sender<bool>),
+}
+
+/// State shared by every clone and by the writer thread.
+struct Core {
+    rx: flume::Receiver<Msg>,
+    writer: Mutex<WriterState>,
+    parked: Condvar,
+    /// Lines dropped because the bounded queue was full (disk too slow).
+    dropped: AtomicU64,
+    idle_grace_ms: AtomicU64,
     dir: PathBuf,
-    prefix: String,
+    prefix: Box<str>,
     period: RotationPeriod,
+    retention_buckets: Option<i64>,
+}
+
+#[derive(Default)]
+struct WriterState {
+    users: usize,
+    /// Bumped by every acquire and release, so a writer parks only after a full grace without either.
+    activity: u64,
+    running: bool,
+    starts: u64,
+    exits: u64,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl RotatingFileKeyLogSink {
@@ -162,45 +198,99 @@ impl RotatingFileKeyLogSink {
             let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
             secs.div_euclid(period.bucket_size_seconds()).max(1)
         });
-
-        let (tx, rx) = flume::bounded::<String>(WRITE_QUEUE_CAPACITY);
-        let dir_thread = dir.clone();
-        let prefix_thread = prefix.to_owned();
-        std::thread::spawn(move || {
-            writer_loop(&dir_thread, &prefix_thread, period, retention_buckets, &rx);
-        });
-        Ok(Self {
-            tx,
-            dropped: Arc::new(AtomicU64::new(0)),
+        Ok(Self::with_capacity(
             dir,
-            prefix: prefix.to_owned(),
+            prefix,
             period,
-        })
+            retention_buckets,
+            WRITE_QUEUE_CAPACITY,
+        ))
+    }
+
+    fn with_capacity(
+        dir: PathBuf,
+        prefix: &str,
+        period: RotationPeriod,
+        retention_buckets: Option<i64>,
+        capacity: usize,
+    ) -> Self {
+        let (tx, rx) = flume::bounded::<Msg>(capacity);
+        Self {
+            tx,
+            core: Arc::new(Core {
+                rx,
+                writer: Mutex::new(WriterState::default()),
+                parked: Condvar::new(),
+                dropped: AtomicU64::new(0),
+                idle_grace_ms: AtomicU64::new(duration_to_millis(DEFAULT_IDLE_GRACE)),
+                dir,
+                prefix: prefix.into(),
+                period,
+                retention_buckets,
+            }),
+        }
+    }
+
+    /// How long the writer thread lingers without users or lines before
+    /// draining and exiting; an acquire or a line restarts it. Defaults to
+    /// five seconds; shared by clones.
+    #[must_use]
+    pub fn with_idle_grace(self, grace: Duration) -> Self {
+        self.set_idle_grace(grace);
+        self
+    }
+
+    /// How long the writer thread lingers without users or lines before
+    /// draining and exiting; an acquire or a line restarts it. Defaults to
+    /// five seconds; shared by clones.
+    pub fn set_idle_grace(&self, grace: Duration) -> &Self {
+        self.core
+            .idle_grace_ms
+            .store(duration_to_millis(grace), Ordering::Relaxed);
+        self
     }
 
     /// Directory the sink writes into.
     #[must_use]
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.core.dir
     }
 
     /// Filename prefix.
     #[must_use]
     pub fn prefix(&self) -> &str {
-        &self.prefix
+        &self.core.prefix
     }
 
     /// Rotation period.
     #[must_use]
     pub fn period(&self) -> RotationPeriod {
-        self.period
+        self.core.period
     }
 
     /// Cumulative number of lines dropped because the writer queue was
     /// full (disk too slow to keep up).
     #[must_use]
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.core.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Whether the background writer thread is running; it stops once the
+    /// sink has had no users or lines for the idle grace.
+    #[must_use]
+    pub fn writer_active(&self) -> bool {
+        self.core.writer.lock().running
+    }
+}
+
+impl fmt::Debug for RotatingFileKeyLogSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotatingFileKeyLogSink")
+            .field("dir", &self.core.dir)
+            .field("prefix", &self.core.prefix)
+            .field("period", &self.core.period)
+            .field("dropped", &self.dropped())
+            .finish_non_exhaustive()
     }
 }
 
@@ -211,10 +301,10 @@ impl KeyLogSink for RotatingFileKeyLogSink {
         // drop the line and count it (rate-limited warn) — a full queue
         // means the disk can't keep up, and dropping is preferable to
         // unbounded RAM growth or stalling the handshake.
-        match self.tx.try_send(line.to_owned()) {
+        match self.tx.try_send(Msg::Line(line.into())) {
             Ok(()) => {}
-            Err(flume::TrySendError::Full(_)) => {
-                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            Err(TrySendError::Full(_)) => {
+                let n = self.core.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::warn!(
                         dropped_total = n,
@@ -222,39 +312,122 @@ impl KeyLogSink for RotatingFileKeyLogSink {
                     );
                 }
             }
-            Err(flume::TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Disconnected(_)) => {
                 tracing::error!(
-                    "RotatingFileKeyLogSink[tx]: writer thread gone; dropping keylog line",
+                    "RotatingFileKeyLogSink[tx]: writer queue gone; dropping keylog line",
+                );
+                return;
+            }
+        }
+        // Checked under the lock the writer parks under, so a queued line always has a writer.
+        Core::ensure_writer(&self.core, &mut self.core.writer.lock());
+    }
+
+    fn acquire(&self) {
+        let mut state = self.core.writer.lock();
+        state.users = state.users.saturating_add(1);
+        state.activity = state.activity.wrapping_add(1);
+        Core::ensure_writer(&self.core, &mut state);
+    }
+
+    fn release(&self) {
+        let mut state = self.core.writer.lock();
+        state.users = state.users.saturating_sub(1);
+        state.activity = state.activity.wrapping_add(1);
+    }
+}
+
+impl Core {
+    fn ensure_writer(core: &Arc<Self>, state: &mut WriterState) {
+        if state.running {
+            return;
+        }
+        let writer = Arc::clone(core);
+        let seen = state.activity;
+        match thread::Builder::new()
+            .name("rama-tls-keylog".to_owned())
+            .spawn(move || writer.run(seen))
+        {
+            Ok(handle) => {
+                state.running = true;
+                state.starts += 1;
+                state.handle = Some(handle);
+            }
+            Err(err) => {
+                // Queued lines stay queued for the next acquire or line.
+                tracing::error!(
+                    error = %err,
+                    "RotatingFileKeyLogSink: spawn writer thread failed",
                 );
             }
         }
     }
-}
 
-fn writer_loop(
-    dir: &Path,
-    prefix: &str,
-    period: RotationPeriod,
-    retention_buckets: Option<i64>,
-    rx: &flume::Receiver<String>,
-) {
-    tracing::trace!(
-        ?dir,
-        %prefix,
-        ?period,
-        ?retention_buckets,
-        "RotatingFileKeyLogSink[rx]: writer thread up",
-    );
-    let mut current: Option<(i64, File, PathBuf)> = None;
+    fn idle_grace(&self) -> Duration {
+        Duration::from_millis(self.idle_grace_ms.load(Ordering::Relaxed).max(1))
+    }
 
-    while let Ok(line) = rx.recv() {
+    /// `seen` is the activity at spawn, so use racing the start counts as fresh.
+    fn run(&self, mut seen: u64) {
+        tracing::trace!(
+            dir = ?self.dir,
+            prefix = %self.prefix,
+            period = ?self.period,
+            retention_buckets = ?self.retention_buckets,
+            "RotatingFileKeyLogSink[rx]: writer thread up",
+        );
+        let mut current: Option<(i64, File, PathBuf)> = None;
+        loop {
+            match self.rx.recv_timeout(self.idle_grace()) {
+                Ok(Msg::Line(line)) => self.write_bucketed(&mut current, &line),
+                #[cfg(test)]
+                Ok(Msg::IdleCheck(reply)) => {
+                    let parked = self.park_if_idle(&mut seen);
+                    let _answered = reply.send(parked);
+                    if parked {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.park_if_idle(&mut seen) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Every sink handle is gone and the queue is drained.
+                    let mut state = self.writer.lock();
+                    state.running = false;
+                    state.exits += 1;
+                    self.parked.notify_all();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Park when nothing used or fed the sink since the previous check.
+    fn park_if_idle(&self, seen: &mut u64) -> bool {
+        let mut state = self.writer.lock();
+        if state.users == 0 && state.activity == *seen && self.rx.is_empty() {
+            state.running = false;
+            state.exits += 1;
+            self.parked.notify_all();
+            tracing::trace!(dir = ?self.dir, "RotatingFileKeyLogSink[rx]: writer parked");
+            return true;
+        }
+        *seen = state.activity;
+        false
+    }
+
+    fn write_bucketed(&self, current: &mut Option<(i64, File, PathBuf)>, line: &str) {
+        let (dir, prefix, period) = (self.dir.as_path(), &*self.prefix, self.period);
         let bucket = period.current_bucket();
         let need_rotate = current.as_ref().is_none_or(|(b, _, _)| *b != bucket);
 
         if need_rotate {
             // Drop previous file before opening the new one so any
             // OS-level buffered bytes flush via `File`'s Drop impl.
-            current = None;
+            *current = None;
             let new_path = match make_path(dir, prefix, period, bucket) {
                 Ok(path) => path,
                 Err(err) => {
@@ -264,7 +437,7 @@ fn writer_loop(
                         error = %err,
                         "RotatingFileKeyLogSink[rx]: unsafe bucket path; dropping line",
                     );
-                    continue;
+                    return;
                 }
             };
             match OpenOptions::new()
@@ -274,11 +447,11 @@ fn writer_loop(
                 .open_sync(&new_path)
             {
                 Ok(file) => {
-                    if let Some(retain) = retention_buckets {
+                    if let Some(retain) = self.retention_buckets {
                         let oldest_kept = bucket - retain + 1;
                         sweep_older_than(dir, prefix, period, oldest_kept, &new_path);
                     }
-                    current = Some((bucket, file, new_path));
+                    *current = Some((bucket, file, new_path));
                 }
                 Err(err) => {
                     tracing::error!(
@@ -286,7 +459,7 @@ fn writer_loop(
                         error = %err,
                         "RotatingFileKeyLogSink[rx]: open new bucket failed; dropping line",
                     );
-                    continue;
+                    return;
                 }
             }
         }
@@ -301,6 +474,10 @@ fn writer_loop(
             );
         }
     }
+}
+
+fn duration_to_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn make_path(
@@ -354,6 +531,300 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Instant;
+
+    // Grace expiry is driven by `idle_check` in these tests, never by the clock.
+    const NEVER: Duration = Duration::from_secs(24 * 3600);
+
+    impl RotatingFileKeyLogSink {
+        /// Run one grace-expiry idle check on the writer; true when it parked.
+        fn idle_check(&self) -> bool {
+            if !self.writer_active() {
+                return true;
+            }
+            let (reply, answer) = flume::bounded(1);
+            self.tx.send(Msg::IdleCheck(reply)).expect("queue open");
+            answer
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer answers its idle check")
+        }
+
+        fn writer_counts(&self) -> (u64, u64) {
+            let state = self.core.writer.lock();
+            (state.starts, state.exits)
+        }
+
+        fn users(&self) -> usize {
+            self.core.writer.lock().users
+        }
+
+        /// Join the most recently started writer thread.
+        fn join_writer(&self) {
+            let handle = self.core.writer.lock().handle.take();
+            handle
+                .expect("a writer was started")
+                .join()
+                .expect("writer did not panic");
+        }
+
+        /// Wait on the park signal itself, not on elapsed time.
+        fn wait_parked(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.core.writer.lock();
+            while state.running {
+                if self
+                    .core
+                    .parked
+                    .wait_until(&mut state, deadline)
+                    .timed_out()
+                {
+                    return !state.running;
+                }
+            }
+            true
+        }
+    }
+
+    fn open(dir: &Path, grace: Duration) -> RotatingFileKeyLogSink {
+        RotatingFileKeyLogSink::try_open(dir, RotationPeriod::HOURLY)
+            .expect("open")
+            .with_idle_grace(grace)
+    }
+
+    fn active_file(dir: &Path) -> PathBuf {
+        let period = RotationPeriod::HOURLY;
+        make_path(dir, DEFAULT_PREFIX, period, period.current_bucket()).expect("valid path")
+    }
+
+    fn wait_for_content(path: &Path, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let content = std::fs::read_to_string(path).unwrap_or_default();
+            if content == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?}, file holds {content:?}",
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn opening_starts_no_writer() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        assert!(!sink.writer_active());
+        assert_eq!(sink.writer_counts(), (0, 0));
+    }
+
+    #[test]
+    fn lines_written_while_in_use_reach_the_file() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        sink.acquire();
+        assert!(sink.writer_active());
+        sink.write_line("A\n");
+        sink.write_line("B\n");
+        wait_for_content(&active_file(dir.path()), "A\nB\n");
+        assert!(!sink.idle_check(), "a user keeps the writer");
+        sink.release();
+    }
+
+    #[test]
+    fn last_release_parks_the_writer_and_its_thread_exits() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        sink.acquire();
+        sink.acquire();
+        sink.write_line("A\n");
+        sink.release();
+        assert!(!sink.idle_check(), "one user remains");
+        assert!(!sink.idle_check(), "one user remains");
+        sink.release();
+        // The first check sees the release as fresh activity, the second a full idle grace.
+        assert!(!sink.idle_check());
+        assert!(sink.idle_check());
+        sink.join_writer();
+        assert!(!sink.writer_active());
+        assert_eq!(sink.writer_counts(), (1, 1));
+        wait_for_content(&active_file(dir.path()), "A\n");
+    }
+
+    #[test]
+    fn writer_exits_on_its_own_after_the_idle_grace() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), Duration::from_millis(2));
+        sink.acquire();
+        sink.write_line("A\n");
+        sink.release();
+        assert!(sink.wait_parked(Duration::from_secs(5)));
+        sink.join_writer();
+        assert_eq!(sink.writer_counts(), (1, 1));
+        wait_for_content(&active_file(dir.path()), "A\n");
+    }
+
+    #[test]
+    fn acquire_after_park_resumes_and_keeps_line_order() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        sink.acquire();
+        sink.write_line("A\n");
+        sink.write_line("B\n");
+        sink.release();
+        while !sink.idle_check() {}
+        sink.join_writer();
+
+        sink.acquire();
+        assert!(sink.writer_active());
+        sink.write_line("C\n");
+        sink.write_line("D\n");
+        wait_for_content(&active_file(dir.path()), "A\nB\nC\nD\n");
+        assert_eq!(sink.writer_counts(), (2, 1));
+        sink.release();
+    }
+
+    #[test]
+    fn line_while_idle_restarts_the_writer_and_is_written() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        sink.acquire();
+        sink.release();
+        while !sink.idle_check() {}
+        sink.join_writer();
+
+        sink.write_line("LATE\n");
+        assert!(sink.writer_active());
+        wait_for_content(&active_file(dir.path()), "LATE\n");
+        assert!(sink.idle_check(), "a line alone does not make a user");
+        assert_eq!(sink.writer_counts(), (2, 2));
+    }
+
+    #[test]
+    fn tight_per_connection_loop_within_the_grace_keeps_one_writer() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        for _ in 0..200 {
+            sink.acquire();
+            sink.write_line("L\n");
+            sink.release();
+            assert!(
+                !sink.idle_check(),
+                "use within the last grace keeps the writer"
+            );
+        }
+        assert_eq!(sink.writer_counts(), (1, 0));
+        assert!(sink.idle_check());
+        assert_eq!(sink.writer_counts(), (1, 1));
+        wait_for_content(&active_file(dir.path()), &"L\n".repeat(200));
+    }
+
+    #[test]
+    fn repeated_cycles_join_every_writer_they_start() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        for cycle in 1..=20 {
+            sink.acquire();
+            sink.write_line("L\n");
+            sink.release();
+            while !sink.idle_check() {}
+            sink.join_writer();
+            assert_eq!(sink.writer_counts(), (cycle, cycle));
+        }
+        wait_for_content(&active_file(dir.path()), &"L\n".repeat(20));
+    }
+
+    #[test]
+    fn use_count_stays_balanced_across_threads_and_clones() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let clone = sink.clone();
+                scope.spawn(move || {
+                    for _ in 0..250 {
+                        clone.acquire();
+                        clone.release();
+                    }
+                });
+            }
+        });
+        assert_eq!(sink.users(), 0);
+        assert_eq!(sink.writer_counts(), (1, 0), "no double writer");
+        assert!(!sink.idle_check());
+        assert!(sink.idle_check());
+    }
+
+    #[test]
+    fn lines_racing_the_last_release_are_never_lost() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        // A grace short enough that parks race the writes below.
+        let sink = open(dir.path(), Duration::from_millis(1));
+        const THREADS: usize = 8;
+        const LINES: usize = 200;
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let clone = sink.clone();
+                scope.spawn(move || {
+                    for i in 0..LINES {
+                        let line = format!("T{t} L{i}\n");
+                        if i % 3 == 0 {
+                            // No user at all: the line itself must find a writer.
+                            clone.write_line(&line);
+                        } else {
+                            clone.acquire();
+                            clone.release();
+                            clone.write_line(&line);
+                        }
+                        if i % 50 == 0 {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(sink.dropped(), 0);
+        let path = active_file(dir.path());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            if content.lines().count() == THREADS * LINES {
+                for t in 0..THREADS {
+                    let prefix = format!("T{t} ");
+                    let order: Vec<usize> = content
+                        .lines()
+                        .filter_map(|line| line.strip_prefix(&prefix))
+                        .map(|rest| rest[1..].parse().expect("line index"))
+                        .collect();
+                    assert_eq!(order, (0..LINES).collect::<Vec<_>>(), "thread {t} order");
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lines lost: {}",
+                content.lines().count()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(sink.wait_parked(Duration::from_secs(5)));
+        let (starts, exits) = sink.writer_counts();
+        assert_eq!(starts, exits, "every started writer exited");
+    }
+
+    #[test]
+    fn dropping_every_handle_drains_and_ends_the_writer() {
+        let dir = rama_utils::fs::tempdir().expect("tempdir");
+        let sink = open(dir.path(), NEVER);
+        sink.acquire();
+        sink.write_line("A\n");
+        let handle = sink.core.writer.lock().handle.take().expect("writer");
+        // Unbalanced on purpose: a user still exists, yet dropping the sink ends the writer.
+        drop(sink);
+        handle.join().expect("writer did not panic");
+        wait_for_content(&active_file(dir.path()), "A\n");
+    }
 
     #[test]
     fn period_zero_is_rejected() {
@@ -397,26 +868,20 @@ mod tests {
 
     #[test]
     fn bounded_queue_drops_when_full_without_blocking() {
-        // Tiny-capacity sink whose receiver is held but never drained,
-        // so the queue fills and further writes drop instead of block.
-        let (tx, _rx) = flume::bounded::<String>(2);
-        let sink = RotatingFileKeyLogSink {
-            tx,
-            dropped: Arc::new(AtomicU64::new(0)),
-            dir: PathBuf::from("/nonexistent"),
-            prefix: DEFAULT_PREFIX.to_owned(),
-            period: RotationPeriod::HOURLY,
-        };
+        // A stalled writer: marked running, so no thread drains the 2-slot queue.
+        let sink = RotatingFileKeyLogSink::with_capacity(
+            PathBuf::from("/nonexistent"),
+            DEFAULT_PREFIX,
+            RotationPeriod::HOURLY,
+            None,
+            2,
+        );
+        sink.core.writer.lock().running = true;
         for _ in 0..5 {
             sink.write_line("CLIENT_RANDOM a b\n");
         }
-        assert_eq!(
-            sink.dropped(),
-            3,
-            "3 lines dropped after the 2-slot queue filled"
-        );
-        // Keep `_rx` alive so the channel is Full (not Disconnected).
-        drop(_rx);
+        assert_eq!(sink.dropped(), 3, "3 lines dropped after the queue filled");
+        assert_eq!(sink.writer_counts(), (0, 0));
     }
 
     #[test]

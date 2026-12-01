@@ -18,9 +18,12 @@ use rama_quic_proto::{
     packet::SpaceId,
     transport_parameters::TransportParameters,
 };
-use rama_tls::client::{
-    DEFAULT_CLIENT_HELLO_MAX_SIZE, NegotiatedTlsAlgorithms, client_hello_message_size,
-    parse_client_hello,
+use rama_tls::{
+    client::{
+        DEFAULT_CLIENT_HELLO_MAX_SIZE, NegotiatedTlsAlgorithms, client_hello_message_size,
+        parse_client_hello,
+    },
+    keylog::{KeyLogLease, KeyLogSink},
 };
 #[cfg(all(test, feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
 use rama_tls_rustls::dep::rustls::{
@@ -84,6 +87,8 @@ pub(crate) struct TlsSession {
     output: std::collections::VecDeque<HandshakeEvent>,
     inner: Connection,
     suite: Suite,
+    /// A connection is a user of its configuration's keylog sink while it lives.
+    _keylog: Option<KeyLogLease>,
 }
 
 impl TlsSession {
@@ -469,6 +474,8 @@ pub(crate) struct QuicClientConfig {
     /// the configured store, so v1 keeps it and every other version gets a cache of its own.
     scoped: Mutex<HashMap<rama_quic_proto::Version, Arc<rustls::ClientConfig>>>,
     initial: Suite,
+    /// The sink `inner` logs to, leased by each session.
+    pub(crate) keylog: Option<Arc<dyn KeyLogSink>>,
 }
 
 impl QuicClientConfig {
@@ -513,6 +520,7 @@ impl QuicClientConfig {
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
             scoped: Mutex::new(HashMap::default()),
+            keylog: None,
         }
     }
 
@@ -531,6 +539,7 @@ impl QuicClientConfig {
                 store_peer_chain: false,
                 client_sessions: config::ClientSessionPolicy::Reuse,
                 scoped: Mutex::new(HashMap::default()),
+                keylog: None,
             }),
             _ => Err(NoInitialCipherSuite { specific: true }),
         }
@@ -584,6 +593,7 @@ impl crypto::ClientConfig for QuicClientConfig {
                 .map_err(|error| ConnectError::Crypto(session_error(error)))?,
             ),
             suite: self.initial,
+            _keylog: self.keylog.clone().map(KeyLogLease::new),
         }))
     }
 
@@ -617,6 +627,7 @@ impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
                 .ok_or(NoInitialCipherSuite { specific: false })?,
             inner,
             scoped: Mutex::new(HashMap::default()),
+            keylog: None,
         })
     }
 }
@@ -645,6 +656,8 @@ pub(crate) struct QuicServerConfig {
     /// version refuses early data instead of failing to open it.
     scoped: Mutex<ScopedServerConfigs>,
     initial: Suite,
+    /// Keeps the keylog sink of `inner` in use while this configuration can serve.
+    pub(crate) keylog: Option<KeyLogLease>,
 }
 
 /// The bounded configuration cache also owns the reusable context encoding buffer.
@@ -783,6 +796,7 @@ impl QuicServerConfig {
                 .expect("no initial cipher suite found"),
             scoped: Mutex::default(),
             inner: Arc::new(inner),
+            keylog: None,
         })
     }
 
@@ -802,6 +816,7 @@ impl QuicServerConfig {
                 early_data_context: Some(crypto::config::application_context(b"rama-quic-test")),
                 alpn_policy: AlpnPolicy::OutOfBandAgreement,
                 store_peer_chain: false,
+                keylog: None,
             }),
             _ => Err(NoInitialCipherSuite { specific: true }),
         }
@@ -852,6 +867,7 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
                 .ok_or(NoInitialCipherSuite { specific: false })?,
             scoped: Mutex::default(),
             inner,
+            keylog: None,
         })
     }
 }
@@ -883,6 +899,7 @@ impl QuicServerConfig {
                     .map_err(session_error)?,
             ),
             suite: self.initial,
+            _keylog: self.keylog.clone(),
         }))
     }
 }

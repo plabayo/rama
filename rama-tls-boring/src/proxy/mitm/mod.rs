@@ -117,7 +117,7 @@ pub struct TlsMitmRelay<Issuer> {
     egress_server_trust: BoringServerTrustCache,
     client_auth: Option<TlsMitmClientAuthPolicy>,
     handshake_timeout: Option<Duration>,
-    acceptors: Option<Cache<AcceptorKey, SslAcceptor>>,
+    acceptors: Option<Cache<AcceptorKey, MintedAcceptor>>,
 }
 
 impl<Issuer: fmt::Debug> fmt::Debug for TlsMitmRelay<Issuer> {
@@ -266,7 +266,14 @@ impl<Issuer> TlsMitmRelay<Issuer> {
     }
 }
 
-fn build_acceptor_cache(cfg: MitmAcceptorCacheConfig) -> Cache<AcceptorKey, SslAcceptor> {
+/// An ingress acceptor with the keylog sink its callback feeds; each ingress session leases it.
+#[derive(Clone)]
+struct MintedAcceptor {
+    acceptor: SslAcceptor,
+    keylog: Option<Arc<dyn KeyLogSink>>,
+}
+
+fn build_acceptor_cache(cfg: MitmAcceptorCacheConfig) -> Cache<AcceptorKey, MintedAcceptor> {
     Cache::builder()
         .max_capacity(cfg.max_size.get())
         .time_to_live(cfg.ttl)
@@ -688,7 +695,7 @@ where
         alpn: Option<ApplicationProtocol>,
         certificate_compression: Option<CertificateCompressionAlgorithm>,
         ingress_auth: bool,
-    ) -> Result<SslAcceptor, TlsMitmRelayError> {
+    ) -> Result<MintedAcceptor, TlsMitmRelayError> {
         let self::issuer::MitmIssuedCert {
             crt_chain: mirrored_leaf_cert_chain,
             key: mirrored_leaf_key,
@@ -787,9 +794,8 @@ where
             }
         }
 
-        if let Some(sink) =
-            open_intent_sink(&self.keylog_intent).map_err(TlsMitmRelayError::config)?
-        {
+        let keylog = open_intent_sink(&self.keylog_intent).map_err(TlsMitmRelayError::config)?;
+        if let Some(sink) = keylog.clone() {
             acceptor_builder.set_keylog_callback(move |_, line| {
                 let mut buf = String::with_capacity(line.len() + 1);
                 buf.push_str(line);
@@ -798,7 +804,10 @@ where
             });
         }
 
-        Ok(acceptor_builder.build())
+        Ok(MintedAcceptor {
+            acceptor: acceptor_builder.build(),
+            keylog,
+        })
     }
 }
 

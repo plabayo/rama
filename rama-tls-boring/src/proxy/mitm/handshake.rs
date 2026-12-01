@@ -3,7 +3,7 @@ use std::sync::Arc;
 use rama_boring::{
     ssl::{
         AsyncSelectCertError, BoxCertificateFinish, CertificateSelection, NameType,
-        SelectCertError, Ssl, SslAcceptor, SslCredential, SslRef, SslVersion,
+        SelectCertError, Ssl, SslCredential, SslRef, SslVersion,
     },
     x509::X509,
 };
@@ -25,11 +25,12 @@ use rama_net::{
 use rama_tls::{
     CertificateCompressionAlgorithm, SecureTransport,
     client::{EchRequirement, NegotiatedTlsParameters, TlsEncryptedClientHello, TlsServerVerify},
+    keylog::KeyLogLease,
 };
 use tokio::sync::oneshot;
 
 use super::{
-    AcceptorKey, HandshakeRelayClassification, TlsMitmRelay, TlsMitmRelayError,
+    AcceptorKey, HandshakeRelayClassification, MintedAcceptor, TlsMitmRelay, TlsMitmRelayError,
     TlsMitmRelayErrorDirection, TlsMitmRelayErrorKind,
     client_auth::{
         TlsMitmCertificateRequest, TlsMitmClientAuthInput, TlsMitmClientAuthPolicy,
@@ -39,6 +40,7 @@ use super::{
 use crate::{
     TlsStream,
     client::{self, ServerAnswerRecorder, TlsConnectError},
+    keylog_lease,
     type_conversion::peer_certificate_chain,
 };
 
@@ -144,7 +146,7 @@ where
         &self,
         snapshot: &Snapshot,
         ingress_auth: bool,
-    ) -> Result<SslAcceptor, TlsMitmRelayError> {
+    ) -> Result<MintedAcceptor, TlsMitmRelayError> {
         let mint = self.mint_acceptor(
             snapshot.cert.clone(),
             snapshot.version,
@@ -360,8 +362,12 @@ where
             None
         };
         let authenticates_ingress = plan.as_ref().is_some_and(|plan| plan.configure.is_some());
-        let acceptor = self.acceptor_for(&snapshot, authenticates_ingress).await?;
-        let mut ssl = Ssl::new(acceptor.context()).map_err(TlsMitmRelayError::config)?;
+        let minted = self.acceptor_for(&snapshot, authenticates_ingress).await?;
+        let mut ssl = Ssl::new(minted.acceptor.context()).map_err(TlsMitmRelayError::config)?;
+        if let Some(sink) = minted.keylog {
+            keylog_lease::bind(&mut ssl, KeyLogLease::new(sink))
+                .map_err(TlsMitmRelayError::config)?;
+        }
         ssl.set_shed_handshake_config(true);
         answer
             .mirror_for(client_ciphers.as_deref(), false)
