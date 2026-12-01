@@ -1677,6 +1677,12 @@ impl Shared {
         self.progress.notify_waiters();
     }
 
+    /// A finished stream ends its priority waiters, such as a relay following a tunnel.
+    pub(crate) fn complete_priority(&self, id: u64) {
+        self.schedule.complete(id);
+        self.progress.notify_waiters();
+    }
+
     pub(crate) async fn decode_request(&self, id: u64, bytes: Bytes) -> Decoded {
         loop {
             // Enable before trying the codec, closing the drain-before-wait race.
