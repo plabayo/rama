@@ -523,6 +523,10 @@ nonisolated(unsafe) var defaultTcpStartInFlightHardCap: UInt32 = 128
 /// is logged at each decision site regardless.
 nonisolated(unsafe) var defaultFlowRefusalPassthrough: Bool = true
 
+/// UDP override of `defaultFlowRefusalPassthrough` for engine-less
+/// tests; `nil` inherits it. Production reads the Rust config.
+nonisolated(unsafe) var defaultUdpFlowRefusalPassthrough: Bool? = nil
+
 /// Softer pre-ready pressure level used by the latency breaker. A slow
 /// start-to-ready window opens the breaker, but admission refusal only begins
 /// once there is also real pre-ready pressure at/above this cap. That avoids
@@ -1192,6 +1196,7 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
             "tcp write pump cap set to \(policy.tcpWritePump.maxPendingBytes) bytes from engine config")
         logLifecycle(
             "flow refusal action=\(policy.flowRefusal == .passthrough ? "passthrough (fail open)" : "block (fail closed)")"
+                + " udp=\(policy.udpFlowRefusal == .passthrough ? "passthrough (fail open)" : "block (fail closed)")"
         )
         logLifecycle(
             "tcp overload config hardCap=\(tcpStart.hardCap) softCap=\(tcpStart.softCap) openP95Ms=\(tcpStart.breakerOpenP95Ms) closeP95Ms=\(tcpStart.breakerCloseP95Ms) pressureTimeoutMs=\(tcpStart.pressureConnectTimeoutMs) breakerTimeoutMs=\(tcpStart.breakerConnectTimeoutMs)"

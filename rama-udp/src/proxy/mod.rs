@@ -348,16 +348,36 @@ impl DatagramForwardService {
                 EcnPolicy::Preserve => metadata.ecn,
                 EcnPolicy::Discard => None,
             };
-            // Split GRO into logical UDP datagrams. This works even when the
-            // other leg has no segmentation support, with one bounded send at a time.
+            let datagram = |bytes| {
+                SendDatagram::new(destination, bytes)
+                    .maybe_with_ecn(ecn)
+                    .maybe_with_source_ip(source_ip)
+            };
+            if let Some(stride) = metadata.segment_size {
+                let caps = to.capabilities();
+                if metadata.segment_count() <= caps.max_send_segments
+                    && stride.get() <= caps.max_payload_for(destination)
+                {
+                    match to.send(datagram(payload).with_segment_size(stride)).await {
+                        Ok(()) => continue,
+                        // A rejected segmented send accepts no prefix. Keep the original
+                        // datagram boundaries if offload is refused or the group is too large.
+                        Err(
+                            DatagramError::SegmentationRejected(_)
+                            | DatagramError::Unsupported(DatagramFeature::Segmentation)
+                            | DatagramError::TooManySegments { .. },
+                        ) => {}
+                        Err(error)
+                            if matches!(
+                                error.send_failure(),
+                                SendFailure::TooLarge | SendFailure::Datagram
+                            ) && !error.is_destination_unreachable() => {}
+                        Err(error) => return Err(CopyError::Send(error)),
+                    }
+                }
+            }
             for packet in metadata.segments(payload) {
-                let sent = to
-                    .send(
-                        SendDatagram::new(destination, packet)
-                            .maybe_with_ecn(ecn)
-                            .maybe_with_source_ip(source_ip),
-                    )
-                    .await;
+                let sent = to.send(datagram(packet)).await;
                 match sent {
                     Ok(()) => {}
                     Err(DatagramError::Closed) => {

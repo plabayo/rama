@@ -24,7 +24,8 @@ use rama_core::{
 use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
 use rama_quic_proto::VarInt;
 use rama_udp::{
-    DatagramError, DatagramMetadata, UdpPacketSocket, UdpSocketConfig, UdpSocketFactory,
+    DatagramCapabilities, DatagramError, DatagramMetadata, UdpPacketSocket, UdpSocketConfig,
+    UdpSocketFactory,
 };
 use rama_utils::octets;
 use rustc_hash::FxHashMap;
@@ -2118,10 +2119,7 @@ impl EndpointRef {
         fixed_peer: bool,
     ) -> Self {
         let packet_budget = PacketBudget::new(inner.config().endpoint_receive_queue);
-        let recv_state = RecvState::new(
-            socket.capabilities().max_receive_segments.clamp(1, 64),
-            &inner,
-        );
+        let recv_state = RecvState::new(socket.capabilities(), &inner);
         Self(Arc::new(EndpointInner {
             shared: Shared {
                 incoming: Notify::new(),
@@ -2214,8 +2212,9 @@ impl RecvState {
         self.recv_limiter.start_cycle(crate::driver::now)
     }
 
-    fn new(max_receive_segments: usize, endpoint: &crate::proto::Endpoint) -> Self {
-        let recv_buf = vec![0; Self::buffer_len(max_receive_segments, endpoint)];
+    fn new(capabilities: DatagramCapabilities, endpoint: &crate::proto::Endpoint) -> Self {
+        let (slots, slot_size) = Self::receive_layout(capabilities, endpoint);
+        let recv_buf = vec![0; slots * slot_size];
         Self {
             connections: ConnectionSet {
                 channels: FxHashMap::default(),
@@ -2236,13 +2235,21 @@ impl RecvState {
         }
     }
 
-    fn buffer_len(max_receive_segments: usize, endpoint: &crate::proto::Endpoint) -> usize {
-        endpoint
+    fn receive_layout(
+        capabilities: DatagramCapabilities,
+        endpoint: &crate::proto::Endpoint,
+    ) -> (usize, usize) {
+        let payload = endpoint
             .config()
             .get_max_udp_payload_size()
-            .min(octets::kib_u64(64)) as usize
-            * max_receive_segments.clamp(1, MAX_RECEIVE_SEGMENTS)
-            * BATCH_SIZE
+            .min(octets::kib_u64(64)) as usize;
+        (
+            capabilities.max_receive_batch.clamp(1, BATCH_SIZE),
+            payload
+                * capabilities
+                    .max_receive_segments
+                    .clamp(1, MAX_RECEIVE_SEGMENTS),
+        )
     }
 
     /// Receive from one socket until it is pending, the allowance is spent or it fails. Packets
@@ -2271,7 +2278,8 @@ impl RecvState {
         // Grow before receiving a group; a buffer sized for the first socket
         // would truncate valid groups from a later one. Keep the allocation for
         // subsequent polls and smaller-capability sockets.
-        let required = Self::buffer_len(capabilities.max_receive_segments, endpoint);
+        let (slots, slot_size) = Self::receive_layout(capabilities, endpoint);
+        let required = slots * slot_size;
         if self.recv_buf.len() < required {
             self.recv_buf = vec![0; required].into_boxed_slice();
         }
@@ -2281,30 +2289,17 @@ impl RecvState {
         // A peeked datagram can predate the peer's advertised receive limit.
         // Give it one temporary slot for this bounded receive pass, without
         // enlarging every batch slot for the lifetime of the endpoint.
-        let mut retained_buf = (capabilities.min_receive_buffer_size
-            > self.recv_buf.len() / BATCH_SIZE)
+        let mut retained_buf = (capabilities.min_receive_buffer_size > slot_size)
             .then(|| vec![0; capabilities.min_receive_buffer_size]);
         let mut retained_iov = retained_buf
             .as_deref_mut()
             .map(|buf| [IoSliceMut::new(buf)]);
-        #[expect(
-            clippy::expect_used,
-            reason = "recv_buf is allocated as BATCH_SIZE equal chunks, and from_fn consumes exactly that many"
-        )]
-        let mut iovs: [IoSliceMut; BATCH_SIZE] = {
-            let mut bufs = self
-                .recv_buf
-                .chunks_mut(self.recv_buf.len() / BATCH_SIZE)
-                .map(IoSliceMut::new);
-
-            // expect() safe as self.recv_buf is chunked into BATCH_SIZE items
-            // and iovs will be of size BATCH_SIZE, thus from_fn is called
-            // exactly BATCH_SIZE times.
-            std::array::from_fn(|_| bufs.next().expect("BATCH_SIZE elements"))
-        };
+        let mut chunks = self.recv_buf[..required].chunks_exact_mut(slot_size);
+        let mut iovs: [IoSliceMut; BATCH_SIZE] =
+            std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
         let iovs = retained_iov
             .as_mut()
-            .map_or(iovs.as_mut_slice(), |iovs| iovs.as_mut_slice());
+            .map_or(&mut iovs[..slots], |iovs| iovs.as_mut_slice());
         let metas = &mut metas[..iovs.len()];
         loop {
             match socket.poll_recv(cx, iovs, metas) {

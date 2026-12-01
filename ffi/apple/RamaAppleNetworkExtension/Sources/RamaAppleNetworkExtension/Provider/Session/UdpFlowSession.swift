@@ -188,8 +188,10 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
     func startWithDecision() -> UdpFlowHandlingDecision {
         guard let lease = core?.engineLeaseForNewFlow() else {
             ctx.registrationGate.abandon()
-            core?.logDebug("handleNewFlow udp engine unavailable; bypassing")
-            return .passthrough
+            return refuse(
+                "handleNewFlow udp engine unavailable",
+                policy: core?.udpFlowRefusalWithoutEngine()
+                    ?? effectiveRuntimePolicy.udpFlowRefusal)
         }
         installEngineLease(lease)
         installTerminate()
@@ -198,8 +200,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
 
         guard let decision = requestEngineSession(using: lease) else {
             ctx.registrationGate.abandon()
-            core?.logDebug("handleNewFlow udp engine unavailable; bypassing")
-            return .passthrough
+            return refuse("handleNewFlow udp engine unavailable")
         }
 
         switch decision {
@@ -215,7 +216,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
             guard let engineGeneration, let core else {
                 ctx.registrationGate.abandon()
                 session.onClientClose()
-                return .passthrough
+                return refuse("udp intercept lost its engine")
             }
             let appId = meta.sourceAppBundleIdentifier
                 ?? meta.sourceAppSigningIdentifier
@@ -240,11 +241,11 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 return .intercept
             case .unavailable:
                 session.onClientClose()
-                return .passthrough
+                return refuse("udp registration found no engine")
             case .capacityRefused(let reason, let persist):
                 let publicLine =
                     "udp admission rejected: \(reason); "
-                    + effectiveRuntimePolicy.flowRefusal.logDescription
+                    + effectiveRuntimePolicy.udpFlowRefusal.logDescription
                 let privateMetadata = "app=\(appId)"
                 if persist {
                     core.logLifecycle(publicLine, privateMetadata: privateMetadata)
@@ -252,7 +253,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                     core.logDebug(publicLine, privateMetadata: privateMetadata)
                 }
                 session.onClientClose()
-                if effectiveRuntimePolicy.flowRefusal.isPassthrough { return .passthrough }
+                if effectiveRuntimePolicy.udpFlowRefusal.isPassthrough { return .passthrough }
                 let error = blockedFlowError()
                 flow.closeReadWithError(error)
                 flow.closeWriteWithError(error)
@@ -270,6 +271,20 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
             flow.closeWriteWithError(error)
             return .blocked
         }
+    }
+
+    /// A provider-originated decline. UDP has its own action:
+    /// declining makes the kernel replay buffered datagrams.
+    private func refuse(
+        _ reason: String, policy: FlowRefusalPolicy? = nil
+    ) -> UdpFlowHandlingDecision {
+        let policy = policy ?? effectiveRuntimePolicy.udpFlowRefusal
+        core?.logDebug("\(reason); \(policy.logDescription)")
+        if policy.isPassthrough { return .passthrough }
+        let error = blockedFlowError()
+        flow.closeReadWithError(error)
+        flow.closeWriteWithError(error)
+        return .blocked
     }
 
     // MARK: - Phases
@@ -845,7 +860,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 ctx?.requestReadWithProbe?(probeId)
             },
             onServerClosed: { [weak self] in self?.requestGracefulServerClose() },
-            flowRefusalPolicy: effectiveRuntimePolicy.flowRefusal
+            flowRefusalPolicy: effectiveRuntimePolicy.udpFlowRefusal
         )
         return decision
     }

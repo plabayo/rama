@@ -99,6 +99,9 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// matching engine. Sessions copy this through `EngineFlowLease`, so
     /// retiring callbacks never consult a replacement generation's policy.
     private var runtimePolicyStorage: TransparentProxyRuntimePolicy?
+    /// Kept across detach: a UDP flow arriving with no engine
+    /// still needs the configured refusal action.
+    private var lastUdpFlowRefusalStorage: FlowRefusalPolicy?
     /// Process/core-lifetime Apple callback staging envelope. Retiring batches,
     /// current flows, and replacement generations all charge this one object,
     /// so a stalled retired flow cannot stack another global allowance on each
@@ -254,6 +257,7 @@ final class TransparentProxyCore: @unchecked Sendable {
             self.networkPathMonitor = monitor
             monitor.start(queue: self.stateQueue)
             self.runtimePolicyStorage = runtimePolicy
+            self.lastUdpFlowRefusalStorage = runtimePolicy?.udpFlowRefusal
             let effectivePolicy = runtimePolicy ?? .testDefaultsSnapshot
             self.udpIngressStagingBudgetStorage.reconfigure(
                 policy: effectivePolicy.udpIngressStaging)
@@ -450,6 +454,14 @@ final class TransparentProxyCore: @unchecked Sendable {
         guard isCurrent else { return false }
         detachEngine(reason: reason)
         return true
+    }
+
+    /// UDP refusal action for a flow that found no engine.
+    func udpFlowRefusalWithoutEngine() -> FlowRefusalPolicy {
+        stateQueue.sync {
+            lastUdpFlowRefusalStorage
+                ?? TransparentProxyRuntimePolicy.testDefaultsSnapshot.udpFlowRefusal
+        }
     }
 
     func engineLeaseForNewFlow() -> EngineFlowLease? {

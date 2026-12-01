@@ -22,6 +22,9 @@ use crate::{
     test_utils::{MemoryDatagramSender, MemoryDatagramSocket},
 };
 
+#[cfg(target_os = "linux")]
+mod linux_segments;
+
 fn config(bytes: usize) -> DatagramForwardService {
     DatagramForwardService::new(NonZeroUsize::new(bytes).unwrap(), EcnPolicy::Preserve)
 }
@@ -123,6 +126,80 @@ async fn forwarding_splits_buffered_gro_before_later_packets() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn forwarding_uses_one_segmented_send_or_retries_its_original_datagrams() {
+    #[derive(Debug)]
+    struct Sender {
+        inner: MemoryDatagramSender,
+        reject_group: bool,
+        sends: Vec<usize>,
+    }
+    impl DatagramSender for Sender {
+        fn capabilities(&self) -> DatagramCapabilities {
+            self.inner.capabilities()
+        }
+        fn poll_send(
+            &mut self,
+            cx: &mut Context<'_>,
+            datagram: &SendDatagram<'_>,
+        ) -> Poll<Result<(), DatagramError>> {
+            self.sends.push(datagram.segment_count());
+            if self.reject_group && datagram.segment_size().is_some() {
+                return Poll::Ready(Err(DatagramError::SegmentationRejected(
+                    io::ErrorKind::Unsupported.into(),
+                )));
+            }
+            self.inner.poll_send(cx, datagram)
+        }
+    }
+    for reject_group in [false, true] {
+        let (client, mut down) = pair(24000);
+        let (up, mut origin) = MemoryDatagramSocket::pair(
+            SocketAddress::local_ipv4(25000),
+            SocketAddress::local_ipv4(25001),
+            NonZeroUsize::new(4).unwrap(),
+        );
+        let mut sender = Sender {
+            inner: up.create_sender(),
+            reject_group,
+            sends: vec![],
+        };
+        let mut meta = DatagramMetadata::empty();
+        meta.peer = client.local_addr().unwrap();
+        meta.ecn = Some(EcnCodepoint::Ce);
+        meta.segment_size = NonZeroUsize::new(3);
+        down.inject_received(b"aaabbbc".to_vec(), meta).unwrap();
+        drop(client);
+        let result = config(7)
+            .copy_direction(
+                &mut down,
+                meta.peer,
+                &mut sender,
+                origin.local_addr().unwrap(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(super::CopyError::Receive(DatagramError::Closed))
+        ));
+        assert_eq!(
+            sender.sends,
+            if reject_group {
+                &[3, 1, 1, 1][..]
+            } else {
+                &[3][..]
+            }
+        );
+        for expected in [b"aaa".as_slice(), b"bbb", b"c"] {
+            let mut buffer = [0; 3];
+            let meta = origin.recv(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..meta.len], expected);
+            assert_eq!(meta.ecn, Some(EcnCodepoint::Ce));
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

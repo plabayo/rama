@@ -584,19 +584,20 @@ where
         OnClosed: Fn() + Send + Sync + 'static,
         OnDemand: Fn(u64) + Send + Sync + 'static,
     {
+        let refusal_action = self.transparent_proxy_config.udp_flow_refusal_action();
         let Some((scope, rt)) = self.live() else {
             tracing::error!(
                 protocol = ?meta.protocol,
-                "flow arrived after transparent proxy engine was already stopped; passing udp flow through"
+                action = %refusal_action,
+                "flow arrived after transparent proxy engine was already stopped; applying udp refusal action"
             );
-            return SessionFlowAction::Passthrough;
+            return session_action_from_flow_refusal_action(refusal_action);
         };
 
         let Some(decision_permit) = self.decision_concurrency.try_acquire() else {
-            let action = self.transparent_proxy_config.flow_refusal_action();
             self.decision_concurrency
-                .record_overload(meta.flow_id, meta.protocol, action);
-            return session_action_from_flow_refusal_action(action);
+                .record_overload(meta.flow_id, meta.protocol, refusal_action);
+            return session_action_from_flow_refusal_action(refusal_action);
         };
 
         let udp_channel_capacity = self.udp_channel_capacity;
@@ -605,7 +606,13 @@ where
         let udp_max_flow_lifetime = self.udp_max_flow_lifetime;
         let udp_idle_timeout = self.udp_idle_timeout;
         let decision_deadline = self.decision_deadline;
-        let decision_deadline_action = self.decision_deadline_action;
+        // A deadline/panic passthrough is a provider decline too.
+        let decision_deadline_action = match self.decision_deadline_action {
+            DecisionDeadlineAction::Passthrough if refusal_action == FlowRefusalAction::Block => {
+                DecisionDeadlineAction::Block
+            }
+            action => action,
+        };
         let flow_id = meta.flow_id;
         let protocol = meta.protocol;
         let weak_scope = scope.clone_weak();

@@ -197,6 +197,7 @@ impl DatagramSocket for TestSocket {
         // source selection reports that at both levels.
         caps.send_source_ip = self.send_source_ip;
         caps.send_ecn = true;
+        caps.max_receive_batch = self.batch_limit.unwrap_or(BATCH_SIZE);
         caps.max_receive_segments = 4;
         caps
     }
@@ -237,6 +238,12 @@ impl DatagramSender for TestSender {
     }
 }
 
+fn recv_state(segments: usize, endpoint: &proto::Endpoint) -> RecvState {
+    let mut capabilities = TestSocket::default().capabilities();
+    capabilities.max_receive_segments = segments;
+    RecvState::new(capabilities, endpoint)
+}
+
 fn metadata(len: usize, segment_size: Option<usize>) -> DatagramMetadata {
     let mut meta = DatagramMetadata::empty();
     meta.len = len;
@@ -262,7 +269,7 @@ fn retained_datagrams_use_temporary_space_only_within_the_udp_bound() {
             }],
         ))
         .unwrap();
-        let mut recv = RecvState::new(4, &endpoint);
+        let mut recv = recv_state(4, &endpoint);
         let initial_size = recv.recv_buf.len();
         let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
         let allocation = recv.recv_buf.as_ptr();
@@ -305,7 +312,7 @@ fn consumed_oversize_datagrams_are_counted_without_growing_or_stopping_the_endpo
         ..Default::default()
     })
     .unwrap();
-    let mut recv = RecvState::new(4, &endpoint);
+    let mut recv = recv_state(4, &endpoint);
     let initial_size = recv.recv_buf.len();
     let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
     // Even a stream of oversize errors must yield under the work budget.
@@ -361,7 +368,7 @@ fn receive_discards_truncated_groups_and_splits_complete_groups() {
         false,
         None,
     );
-    let mut recv = RecvState::new(4, &endpoint);
+    let mut recv = recv_state(4, &endpoint);
     let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
     let mut cycle = recv.recv_limiter.start_cycle(Instant::now);
     let _progress = recv
@@ -394,7 +401,7 @@ fn invalid_receive_length_returns_error_instead_of_indexing_past_buffer() {
         false,
         None,
     );
-    let mut recv = RecvState::new(1, &endpoint);
+    let mut recv = recv_state(1, &endpoint);
     let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
     let mut cycle = recv.recv_limiter.start_cycle(Instant::now);
     let error = recv
@@ -437,7 +444,7 @@ fn stateless_response_uses_actual_local_address_not_original_destination() {
         ..TestSocket::default()
     })
     .unwrap();
-    let mut recv = RecvState::new(1, &endpoint);
+    let mut recv = recv_state(1, &endpoint);
     let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
     let mut cx = Context::from_waker(Waker::noop());
     let mut cycle = recv.recv_limiter.start_cycle(Instant::now);
@@ -624,7 +631,7 @@ fn saturated_endpoint_budget_drops_packets_before_engine_work() {
     let packet = version_negotiation_probe();
     let meta = metadata(packet.len(), None);
     let budget = PacketBudget::new(ReceiveQueueLimits::new(1, 4096).unwrap());
-    let mut recv = RecvState::new(1, &endpoint);
+    let mut recv = recv_state(1, &endpoint);
     let mut cx = Context::from_waker(Waker::noop());
     let run = |recv: &mut RecvState, endpoint: &mut proto::Endpoint, cx: &mut Context<'_>| {
         let captured = Captured::default();
@@ -1534,7 +1541,7 @@ fn full_batches_are_accepted_and_a_poll_drains_every_ready_batch() {
     );
     let budget = PacketBudget::new(engine.config().endpoint_receive_queue);
     let mut cx = Context::from_waker(Waker::noop());
-    let mut recv = RecvState::new(1, &engine);
+    let mut recv = recv_state(1, &engine);
     // Two complete batches are ready; each receive reports exactly BATCH_SIZE entries.
     let entries = (0..2 * BATCH_SIZE)
         .map(|_| (vec![0x40, 1, 2, 3], metadata(4, None)))
@@ -1602,7 +1609,7 @@ fn receive_entry_count_and_truncation_guards_each_fire_alone() {
     let mut cx = Context::from_waker(Waker::noop());
     // A receive reporting zero entries is invalid.
     let mut engine = endpoint;
-    let mut recv = RecvState::new(1, &engine);
+    let mut recv = recv_state(1, &engine);
     let mut socket = Socket::new(TestSocket {
         entries: [(vec![], metadata(0, None))].into(),
         report_count: Some(0),
@@ -1681,7 +1688,7 @@ fn connection_reset_on_receive_is_ignored_but_other_errors_are_fatal() {
     );
     let budget = PacketBudget::new(engine.config().endpoint_receive_queue);
     let mut cx = Context::from_waker(Waker::noop());
-    let mut recv = RecvState::new(1, &engine);
+    let mut recv = recv_state(1, &engine);
     let mut socket = Socket::new(TestSocket {
         recv_errors: [io::ErrorKind::ConnectionReset].into(),
         ..TestSocket::default()
@@ -2003,7 +2010,7 @@ fn receive_grows_for_a_later_socket_gro_capability() {
     config.max_udp_payload_size(1200).unwrap();
     let mut endpoint = proto::Endpoint::new(Arc::new(config), None, false, None);
     // The endpoint's first socket accepted one segment; the next accepts four.
-    let mut recv = RecvState::new(1, &endpoint);
+    let mut recv = recv_state(1, &endpoint);
     let original_capacity = recv.recv_buf.len();
     let mut socket = Socket::new(TestSocket {
         entries: [(vec![0; 4 * 1200], metadata(4 * 1200, Some(1200)))].into(),
@@ -2055,7 +2062,43 @@ fn receive_gro_capacity_bounds_socket_capability_claims() {
         (65, 64),
         (usize::MAX, 64),
     ] {
-        let recv = RecvState::new(segments, &endpoint);
+        let recv = recv_state(segments, &endpoint);
         assert_eq!(recv.recv_buf.len(), 1200 * expected * BATCH_SIZE);
     }
+}
+
+#[test]
+fn a_single_receive_slot_reserves_only_one_gro_buffer() {
+    let mut config = EndpointConfig::try_with_rand_key().unwrap();
+    config.max_udp_payload_size(65527).unwrap();
+    let mut endpoint = proto::Endpoint::new(Arc::new(config), None, false, None);
+    let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
+    let mut caps = DatagramCapabilities::portable();
+    caps.max_receive_segments = 8;
+    let mut recv = RecvState::new(caps, &endpoint);
+    assert_eq!(recv.recv_buf.len(), 65527 * 8);
+
+    // The next socket has more slots and smaller groups. It can receive all
+    // three entries together; the endpoint grows to their exact layout.
+    let mut socket = Socket::new(TestSocket {
+        entries: (0..3)
+            .map(|_| (vec![0; 4800], metadata(4800, Some(1200))))
+            .collect(),
+        batch_limit: Some(3),
+        ..TestSocket::default()
+    })
+    .unwrap();
+    recv.poll_socket(
+        &mut Context::from_waker(Waker::noop()),
+        &mut endpoint,
+        &mut socket,
+        Instant::now(),
+        &budget,
+        &mut WorkCycle::with_allowance(1),
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(recv.received_datagrams, 12);
+    assert_eq!(recv.truncated_receive_entries, 0);
+    assert_eq!(recv.recv_buf.len(), 65527 * 4 * 3);
 }

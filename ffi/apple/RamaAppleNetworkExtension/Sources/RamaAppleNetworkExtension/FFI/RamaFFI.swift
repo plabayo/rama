@@ -75,6 +75,9 @@ struct RamaTransparentProxyConfigBridge {
     /// of blocking it. `true` (Passthrough, fail open) is the default; see
     /// `FlowRefusalAction` on the Rust side.
     var flowRefusalPassthrough: Bool
+    /// Same for UDP flows; `nil` inherits `flowRefusalPassthrough`.
+    /// Rust always sends a resolved value.
+    var udpFlowRefusalPassthrough: Bool? = nil
 }
 
 /// Log and decide fail-open (passthrough) vs fail-closed (blocked) for a flow the
@@ -496,9 +499,8 @@ private let ramaUdpOnServerDatagramCallback:
     ) -> Void = { context, view, peerView in
         guard let context else { return }
         let box = Unmanaged<UdpSessionCallbackBox>.fromOpaque(context).takeUnretainedValue()
-        // RFC 768: zero-length UDP datagrams are valid; forward
-        // unchanged. The matching filter on TCP (`onServerBytes`)
-        // is correct because an empty TCP read is a non-event.
+        // Zero-length datagrams go to the pump, which drops them:
+        // Apple's write API cannot deliver one to the app.
         box.onServerDatagram(view, peerView)
     }
 
@@ -751,7 +753,8 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
                 tcpPressureConnectTimeoutMs: out.tcp_pressure_connect_timeout_ms,
                 tcpBreakerConnectTimeoutMs: out.tcp_breaker_connect_timeout_ms,
                 // 0 = Block (fail closed), 1 = Passthrough (fail open).
-                flowRefusalPassthrough: out.flow_refusal_action == 1
+                flowRefusalPassthrough: out.flow_refusal_action == 1,
+                udpFlowRefusalPassthrough: out.udp_flow_refusal_action == 1
             )
         }
     }
@@ -866,9 +869,11 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
         onClientReadDemand: @escaping (UInt64) -> Void,
         onServerClosed: @escaping () -> Void,
         flowRefusalPolicy: FlowRefusalPolicy = FlowRefusalPolicy(
-            passthrough: defaultFlowRefusalPassthrough)
+            passthrough: defaultUdpFlowRefusalPassthrough ?? defaultFlowRefusalPassthrough)
     ) -> RamaTransparentProxyUdpSessionDecision {
-        lifetime.withEngine(default: .passthrough) { p in
+        let decision: RamaTransparentProxyUdpSessionDecision? = lifetime.withEngine(
+            default: nil
+        ) { p -> RamaTransparentProxyUdpSessionDecision? in
             let callbackBox = Unmanaged.passRetained(
                 UdpSessionCallbackBox(
                     onServerDatagram: onServerDatagram,
@@ -914,6 +919,11 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
 
             return .intercept(RamaUdpSessionHandle(sessionPtr: sessionPtr, callbackBox: callbackBox))
         }
+        if let decision { return decision }
+        return failOpenOnFlowRefusal(
+            "udp flow arrived while the engine was stopping",
+            policy: flowRefusalPolicy)
+            ? .passthrough : .blocked
     }
 }
 

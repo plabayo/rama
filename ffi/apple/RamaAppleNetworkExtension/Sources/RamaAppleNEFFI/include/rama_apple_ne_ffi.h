@@ -316,6 +316,10 @@ typedef struct {
     uint32_t flow_refusal_action;
     /// Combined TCP+UDP live-flow admission ceiling. 0 disables the ceiling.
     uint32_t live_flow_hard_cap;
+    /// `flow_refusal_action` for UDP flows, inheritance already resolved
+    /// (same encoding). Also covers UDP declines that otherwise always
+    /// pass through. Always logged either way.
+    uint32_t udp_flow_refusal_action;
 } RamaTransparentProxyConfig;
 
 /// Initialization config passed once before using engine APIs.
@@ -360,6 +364,7 @@ _Static_assert(offsetof(RamaTransparentProxyConfig, flow_pressure_soft_cap) == 4
 _Static_assert(offsetof(RamaTransparentProxyConfig, tcp_breaker_connect_timeout_ms) == 72, "RamaTransparentProxyConfig.tcp_breaker_connect_timeout_ms offset drift");
 _Static_assert(offsetof(RamaTransparentProxyConfig, flow_refusal_action) == 76, "RamaTransparentProxyConfig.flow_refusal_action offset drift");
 _Static_assert(offsetof(RamaTransparentProxyConfig, live_flow_hard_cap) == 80, "RamaTransparentProxyConfig.live_flow_hard_cap offset drift");
+_Static_assert(offsetof(RamaTransparentProxyConfig, udp_flow_refusal_action) == 84, "RamaTransparentProxyConfig.udp_flow_refusal_action offset drift");
 _Static_assert(sizeof(RamaTransparentProxyInitConfig) == 48, "RamaTransparentProxyInitConfig ABI drift");
 _Static_assert(offsetof(RamaTransparentProxyInitConfig, bundle_identifier_utf8) == 32, "RamaTransparentProxyInitConfig.bundle_identifier_utf8 offset drift");
 #endif

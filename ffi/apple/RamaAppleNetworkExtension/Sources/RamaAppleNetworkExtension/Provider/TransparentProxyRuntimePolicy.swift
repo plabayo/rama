@@ -90,6 +90,7 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
     let writerMemory: WriterMemoryPolicy
     let tcpStartAdmission: TcpStartAdmissionPolicy
     let flowRefusal: FlowRefusalPolicy
+    let udpFlowRefusal: FlowRefusalPolicy
 
     init(
         tcpWritePumpMaxPendingBytes: Int,
@@ -105,6 +106,7 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
         tcpPressureConnectTimeoutMs: UInt32,
         tcpBreakerConnectTimeoutMs: UInt32,
         flowRefusalPassthrough: Bool,
+        udpFlowRefusalPassthrough: Bool? = nil,
         udpChannelCapacity: Int = 32,
         udpIngressPerFlowMaxBytes: Int = 256 * 1024,
         udpIngressGlobalMaxBytes: Int = 16 * 1024 * 1024,
@@ -165,6 +167,8 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             pressureConnectTimeoutMs: tcpPressureConnectTimeoutMs,
             breakerConnectTimeoutMs: tcpBreakerConnectTimeoutMs)
         self.flowRefusal = FlowRefusalPolicy(passthrough: flowRefusalPassthrough)
+        self.udpFlowRefusal = FlowRefusalPolicy(
+            passthrough: udpFlowRefusalPassthrough ?? flowRefusalPassthrough)
     }
 
     init(startup: RamaTransparentProxyConfigBridge) {
@@ -182,6 +186,7 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             tcpPressureConnectTimeoutMs: startup.tcpPressureConnectTimeoutMs,
             tcpBreakerConnectTimeoutMs: startup.tcpBreakerConnectTimeoutMs,
             flowRefusalPassthrough: startup.flowRefusalPassthrough,
+            udpFlowRefusalPassthrough: startup.udpFlowRefusalPassthrough,
             udpChannelCapacity: startup.udpChannelCapacity,
             udpIngressPerFlowMaxBytes: startup.udpIngressPerFlowMaxBytes,
             udpIngressGlobalMaxBytes: startup.udpIngressGlobalMaxBytes,
@@ -206,7 +211,8 @@ struct TransparentProxyRuntimePolicy: Sendable, Equatable {
             tcpStartLatencyBreakerCloseP95Ms: defaultTcpStartLatencyBreakerCloseP95Ms,
             tcpPressureConnectTimeoutMs: defaultTcpPressureConnectTimeoutMs,
             tcpBreakerConnectTimeoutMs: defaultTcpBreakerConnectTimeoutMs,
-            flowRefusalPassthrough: defaultFlowRefusalPassthrough)
+            flowRefusalPassthrough: defaultFlowRefusalPassthrough,
+            udpFlowRefusalPassthrough: defaultUdpFlowRefusalPassthrough)
     }
 }
 

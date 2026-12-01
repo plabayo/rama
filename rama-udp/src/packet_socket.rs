@@ -89,7 +89,14 @@ impl UdpPacketSocket {
         PacketSocket::from_std(socket, receive_original_destination).map(Self::single)
     }
 
-    pub(crate) fn cache_bound_address(&mut self) -> Result<(), DatagramError> {
+    /// Cache the bound address used to build receive metadata. This saves a socket address
+    /// lookup per receive on sockets wrapped with [`from_socket`](Self::from_socket) or
+    /// [`UdpSocketConfig`](crate::UdpSocketConfig). Factory-created sockets already cache it.
+    ///
+    /// Call this after binding and connecting, if applicable, and only if the local address
+    /// will stay fixed. Connecting or disconnecting through a duplicated handle can change it.
+    /// The destination IP supplied by packet metadata still takes precedence on wildcard binds.
+    pub fn cache_bound_address(&mut self) -> Result<(), DatagramError> {
         self.primary.cache_bound_address()
     }
 
@@ -299,9 +306,7 @@ impl PacketSocket {
         })
     }
 
-    // Only factory-created sockets have no caller-retained aliases that could change their
-    // bound address. Externally wrapped sockets must keep querying the live address.
-    pub(crate) fn cache_bound_address(&mut self) -> Result<(), DatagramError> {
+    fn cache_bound_address(&mut self) -> Result<(), DatagramError> {
         self.cached_bound_address = Some(self.io.local_addr()?);
         Ok(())
     }
@@ -762,6 +767,26 @@ mod tests {
             })
             .await
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapped_socket_can_cache_a_stable_bind() {
+        let underlying = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let bound = underlying.local_addr().unwrap();
+        let mut wrapped = UdpPacketSocket::from_socket(underlying).unwrap();
+        wrapped.cache_bound_address().unwrap();
+        assert_eq!(wrapped.primary.cached_bound_address, Some(bound));
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = SocketAddr::from(([127, 0, 0, 1], bound.port()));
+        sender.send_to(b"cached", destination).await.unwrap();
+        let mut buffer = [0; 8];
+        let metadata = wrapped.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..metadata.len], b"cached");
+        assert_eq!(metadata.local.port, bound.port());
+        if wrapped.capabilities().receive_local_ip {
+            assert_eq!(metadata.local, SocketAddress::from(destination));
         }
     }
 

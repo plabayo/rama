@@ -321,6 +321,10 @@ pub struct TransparentProxyConfig {
     pub flow_refusal_action: u32,
     /// See [`tproxy::TransparentProxyConfig::live_flow_hard_cap`].
     pub live_flow_hard_cap: u32,
+    /// UDP refusal action, inheritance already resolved; same
+    /// encoding as `flow_refusal_action`. See
+    /// [`tproxy::TransparentProxyConfig::udp_flow_refusal_action`].
+    pub udp_flow_refusal_action: u32,
 }
 
 #[repr(C)]
@@ -427,6 +431,10 @@ impl TransparentProxyConfig {
                 tproxy::FlowRefusalAction::Passthrough => 1,
             },
             live_flow_hard_cap: config.live_flow_hard_cap(),
+            udp_flow_refusal_action: match config.udp_flow_refusal_action() {
+                tproxy::FlowRefusalAction::Block => 0,
+                tproxy::FlowRefusalAction::Passthrough => 1,
+            },
         }
     }
 
@@ -1035,7 +1043,8 @@ const _: () = {
         tcp_pressure_connect_timeout_ms = 68,
         tcp_breaker_connect_timeout_ms = 72,
         flow_refusal_action = 76,
-        live_flow_hard_cap = 80);
+        live_flow_hard_cap = 80,
+        udp_flow_refusal_action = 84);
     pin!(TransparentProxyInitConfig, 48, 8;
         storage_dir_utf8 = 0,
         storage_dir_utf8_len = 8,
@@ -1256,6 +1265,40 @@ mod tests {
         assert_eq!(block.flow_refusal_action, 0);
         // SAFETY: freshly built, not yet freed.
         unsafe { block.free() };
+    }
+
+    #[test]
+    fn udp_flow_refusal_action_inherits_unless_overridden() {
+        use crate::tproxy::FlowRefusalAction::{Block, Passthrough};
+        let encode = |cfg: &tproxy::TransparentProxyConfig| {
+            let ffi = TransparentProxyConfig::from_rust_type(cfg);
+            let pair = (ffi.flow_refusal_action, ffi.udp_flow_refusal_action);
+            // SAFETY: freshly built, not yet freed.
+            unsafe { ffi.free() };
+            pair
+        };
+
+        let cfg = tproxy::TransparentProxyConfig::new();
+        assert_eq!(cfg.udp_flow_refusal_action(), Passthrough);
+        assert_eq!(encode(&cfg), (1, 1));
+
+        let cfg = cfg.with_flow_refusal_action(Block);
+        assert_eq!(cfg.udp_flow_refusal_action(), Block);
+        assert_eq!(encode(&cfg), (0, 0));
+
+        // TCP fails open while UDP is never declined.
+        let cfg = tproxy::TransparentProxyConfig::new().with_udp_flow_refusal_action(Block);
+        assert_eq!(cfg.flow_refusal_action(), Passthrough);
+        assert_eq!(cfg.udp_flow_refusal_action(), Block);
+        assert_eq!(encode(&cfg), (1, 0));
+
+        let cfg = tproxy::TransparentProxyConfig::new()
+            .with_flow_refusal_action(Block)
+            .with_udp_flow_refusal_action(Passthrough);
+        assert_eq!(encode(&cfg), (0, 1));
+
+        let cfg = cfg.without_udp_flow_refusal_action();
+        assert_eq!(encode(&cfg), (0, 0));
     }
 
     #[test]
