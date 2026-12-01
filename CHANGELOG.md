@@ -620,14 +620,21 @@ stays at 1.96 and the edition at 2024.
   C field) is now `allow_proxy`; blocking a system or PAC proxy as strongly as
   possible needs the opt-in SwiftPM trait `PrivateNetworkProxyControl`, which
   uses private Apple API and is not suitable for App Store builds. Provider-side
-  refusals now default to `FlowRefusalAction::Passthrough` (configure `Block` to
-  fail closed; `udp_flow_refusal_action` overrides it for UDP only, since
-  declining a UDP flow replays its datagrams in the kernel), a 500 live-flow cap
-  and writer and UDP memory budgets are on by default, the `transparent_proxy_ffi!` `init` callback receives an owned
-  `TransparentProxyInitConfig`, handler hooks, `TransparentProxyServiceContext`
-  and `TcpFlow` expose a `WeakScope` instead of an `Executor`, the C UDP
-  read-demand callback takes a `probe_id`, `BytesOwnedView` fields are private,
-  and the Swift package needs Swift tools 6.1. Rebuild the Rust static library
+  TCP refusals now default to `FlowRefusalAction::Passthrough` (configure
+  `Block` to fail closed), while UDP refusals have their own
+  `udp_flow_refusal_action` that defaults to `Block`, since declining a UDP flow
+  replays its datagrams in the kernel; `FlowRefusalAction` no longer implements
+  `Default`. A handler's `FlowAction::Passthrough` for a UDP flow is relayed
+  untouched by the engine instead of declined (`UdpPassthrough::Decline` to
+  decline), UDP flows have no idle timeout or maximum lifetime by default,
+  `tcp_flow_buffer_size` defaults to 64 KiB (was 16 KiB), `udp_channel_capacity`
+  above 65,536 is rejected, a 500 live-flow cap and writer and UDP memory
+  budgets are on by default, the `transparent_proxy_ffi!` `init` callback
+  receives an owned `TransparentProxyInitConfig`, handler hooks,
+  `TransparentProxyServiceContext` and `TcpFlow` expose a `WeakScope` instead
+  of an `Executor`, the C UDP read-demand callback takes a `probe_id`,
+  `BytesOwnedView` fields are private, and the Swift package needs Swift tools
+  6.1. Rebuild the Rust static library
   and the Swift package from the same Rama revision (#1153, #1159, #1166, #1243,
   #1291, #1312, #1317, #1345).
 * **Other platform APIs**: `XpcMessage::Fd` owns its descriptor
@@ -876,10 +883,12 @@ as a compiled, compressed binary, so loading it only decodes.
     `UdpPacketSocket`) with ECN, packet info, batching and segmentation,
     adapted from quinn-udp, plus forwarding, demultiplexing, peeking and bounded
     socket-group building blocks and an in-memory test backend (#1152, #1258,
-    #1345). `UdpPacketSocket::icmp_error_receiver()` reports ICMP errors for a
-    socket's datagrams (`IcmpErrorReport`, on Linux and Android) instead of
-    failing its receives, and on Windows an ICMP time-exceeded reply no longer
-    fails a later receive with a connection reset.
+    #1345). `DatagramDemux` bounds receive, per-association and queued bytes
+    (`DemuxBytes`) and counts its drops per cause (`DemuxDrops`), logging a
+    rate-limited summary. `UdpPacketSocket::icmp_error_receiver()` reports ICMP
+    errors for a socket's datagrams (`IcmpErrorReport`, on Linux and Android)
+    instead of failing its receives, and on Windows an ICMP time-exceeded reply
+    no longer fails a later receive with a connection reset.
   * Added network availability tracking (`rama::net::availability`) and opt-in
     recovery of UDP forwarding after a network change (`DatagramRecovery`)
     (#1345, #1355).
@@ -1114,8 +1123,13 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added an `http.cancellations.total` OpenTelemetry counter and
     `RequestMetricsLayer::custom_with_meter` (#1194, by Brecht Stamper).
   * Apple Network Extension: added network path notifications for handlers,
-    the interface an app bound its flow to (`bound_interface_index()`), and a
-    configurable TCP payload view size (#1312, #1323, #1345).
+    the interface an app bound its flow to (`bound_interface_index()`), a
+    configurable TCP payload view size (#1312, #1323, #1345), a built-in relay
+    for passed-through UDP flows (`UdpPassthrough`) that accepts replies only
+    from addresses the app sent to, per-cause UDP drop counters
+    (`udp_drop_counts()`, also over FFI and in the periodic telemetry), and
+    configurable UDP write-pump caps (`udp_write_pump_max_pending_items`,
+    `udp_write_pump_max_pending_bytes`).
   * Restructured the book and added chapters on QUIC, HTTP/3, TLS, graceful
     shutdown, feature flags, JavaScript, JSON, inspection and ttRPC (#1316).
 
@@ -1173,10 +1187,17 @@ as a compiled, compressed binary, so loading it only decodes.
   is not a `GET` fails instead of becoming Extended CONNECT.
 * The BoringSSL acceptor only issues session tickets with
   `with_session_resumption(true)` (#1234).
-* Apple Network Extension: provider-side refusals fail open by default, egress
-  proxy policy is explicit and logged per flow, and the provider bounds writer
-  and UDP ingress memory, admits at most 500 live flows by default and drops
-  excess UDP datagrams instead of blocking (#1153, #1155, #1159, #1243).
+* Apple Network Extension: provider-side TCP refusals fail open by default,
+  egress proxy policy is explicit and logged per flow, and the provider bounds
+  writer and UDP ingress memory, admits at most 500 live flows by default and
+  drops excess UDP datagrams instead of blocking (#1153, #1155, #1159, #1243).
+  Idle UDP flows are closed only under flow pressure, after idle TCP flows and
+  longest idle first, since closing a UDP flow ends the app's socket. The
+  crate docs describe what refusing or closing a UDP flow does to the app.
+* Apple Network Extension: the Swift write pumps merge queued TCP chunks into
+  one transport write, and a TLS record crosses from Rust to Swift in one
+  callback. A loopback measurement of intercepted TLS flows showed about 2.5
+  times the throughput at a third of the CPU per byte.
 * Apple Network Extension: one 15 s per-flow path-recovery allowance, restarted
   by wake, replaces the separate post-wake, viability and `.waiting` timers, so
   a path that returns in time keeps its flows and a still-dead path is reset.
@@ -1355,6 +1376,9 @@ as a compiled, compressed binary, so loading it only decodes.
   the `max_total`/`max_concurrent_streams` pool fields (#1239).
 * Removed `auto_date_header` and `max_local_error_reset_streams` from the HTTP
   builders (#1340, #1355).
+* Removed the Apple Network Extension `DEFAULT_UDP_IDLE_TIMEOUT` and
+  `DEFAULT_UDP_MAX_FLOW_LIFETIME` constants, as UDP flows have no timer by
+  default.
 * Removed `IoBufMut::as_uninit` (#1291), the `rama-net` `http` and `venndb`
   features (#1146, #1348), and the `tokio-graceful`, `multer`, `httpdate` and
   `hex` dependencies (#1171, #1317, #1328, #1355).
