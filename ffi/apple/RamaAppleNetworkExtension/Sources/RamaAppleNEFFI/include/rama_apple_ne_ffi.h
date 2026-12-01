@@ -291,12 +291,12 @@ typedef struct {
     /// value the pump uses. Default is 256 KiB; there is no
     /// "0 means unset" path.
     size_t tcp_write_pump_max_pending_bytes;
-    /// Combined TCP+UDP live-flow soft cap that triggers the idle TCP
-    /// pressure reaper. 0 disables this established-flow reaper.
+    /// Combined TCP+UDP live-flow soft cap that triggers the idle flow
+    /// pressure reaper (idle TCP first, then idle UDP). 0 disables this established-flow reaper.
     uint32_t flow_pressure_soft_cap;
     /// Requested target; Swift validates it against the soft cap.
     uint32_t flow_pressure_low_water;
-    /// Minimum idle age before a TCP flow is eligible for pressure reaping.
+    /// Minimum idle age before a TCP or UDP flow is eligible for pressure reaping.
     uint32_t flow_pressure_idle_floor_ms;
     /// Hard cap on pre-ready TCP egress starts. 0 disables hard refusal.
     uint32_t tcp_start_in_flight_hard_cap;
@@ -765,7 +765,7 @@ bool rama_transparent_proxy_initialize(const RamaTransparentProxyInitConfig* _Nu
 RamaTransparentProxyConfig* _Nullable rama_transparent_proxy_get_config(RamaTransparentProxyEngine* engine);
 
 /// Effective UDP idle timeout used by this engine, in milliseconds.
-/// Zero means the builder disabled UDP idle expiration. Swift mirrors this
+/// Zero (the default) means no UDP idle expiration. Swift mirrors a non-zero
 /// value for its independent kernel-flow watchdog.
 uint64_t rama_transparent_proxy_engine_udp_idle_timeout_ms(
     RamaTransparentProxyEngine* engine

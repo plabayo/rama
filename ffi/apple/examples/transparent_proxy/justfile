@@ -157,7 +157,7 @@ run-tproxy-ffi-e2e-swift: build-tproxy-rs-debug
 
 # Exercise native emitters and check their output with the pressure parser.
 test-pressure-telemetry: build-tproxy-rs-debug
-    bash scripts/check_pressure_telemetry.sh --filter 'testTelemetryCountsSelectionAndCommittedEvictionInTheirOwnTicks|testAggregatePressureTelemetryIsOrderedSampledAndRecovers|testZeroLengthDatagramsAreBoundedByItemCount'
+    bash scripts/check_pressure_telemetry.sh --filter 'testTelemetryCountsSelectionAndCommittedEvictionInTheirOwnTicks|testUdpTelemetryCountsSelectionAndEvictionApartFromTcp|testUdpHardCapRefusalEvictsIdleUdpWhenNoTcpIsIdle|testAggregatePressureTelemetryIsOrderedSampledAndRecovers|testZeroLengthDatagramsAreBoundedByItemCount'
 
 # First compile the ordinary uninstrumented Release products. The optimized
 # test suite then explicitly enables the existing state/scheduling observation

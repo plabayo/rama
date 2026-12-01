@@ -11,10 +11,13 @@ from pressure_log import (
     filter_provider_ndjson_records,
     flow_gauge,
     flow_gauge_issue,
+    hard_cap_no_headroom_event,
+    hard_cap_selection_event,
     lifecycle_category_issue,
     main,
     parse_ndjson_lines,
     pressure_telemetry_issue,
+    selection_event,
     summarize_pressure_rows,
     summarize_udp_pressure_rows,
     summarize_writer_memory_pressure_rows,
@@ -353,6 +356,109 @@ class PressureLogTests(unittest.TestCase):
                 self.assertEqual(
                     issues, ["provider identity is missing or invalid"]
                 )
+
+    def test_selection_split_reports_udp_victims_and_must_add_up(self):
+        current = (
+            "flow pressure: occupancy 460 over soft cap 450; selected 3 idle flow(s) "
+            "toward low-water 350 (3 pending teardown) tcp=1 udp=2"
+        )
+        event = selection_event(current)
+        self.assertEqual((event["selected"], event["tcp"], event["udp"]), (3, 1, 2))
+        self.assertIsNone(pressure_telemetry_issue(current))
+
+        legacy = (
+            "flow pressure: occupancy 460 over soft cap 450; selected 3 idle flow(s) "
+            "toward low-water 350 (3 pending teardown)"
+        )
+        self.assertEqual(selection_event(legacy)["tcp"], None)
+        self.assertIsNone(pressure_telemetry_issue(legacy))
+
+        for malformed in (
+            current.replace("udp=2", "udp=1"),
+            current.replace(" udp=2", ""),
+            current.replace("tcp=1", "tcp=x"),
+        ):
+            with self.subTest(message=malformed):
+                self.assertIsNone(selection_event(malformed))
+                self.assertIsNotNone(pressure_telemetry_issue(malformed))
+
+        summary = summarize_pressure_rows([(101, current), (102, legacy)])
+        self.assertEqual(summary["selected"], 6)
+        self.assertEqual(summary["selected_tcp"], 1)
+        self.assertEqual(summary["selected_udp"], 2)
+
+    def test_hard_cap_selection_and_no_headroom_are_parsed(self):
+        selection = (
+            "flow pressure: live hard cap 500; selected 1 idle replacement(s) "
+            "(1 pending teardown) tcp=0 udp=1"
+        )
+        no_headroom = (
+            "flow pressure: live hard cap 500, but no flow idle past 120000ms floor; "
+            "refusing without reap"
+        )
+        legacy_no_headroom = no_headroom.replace("no flow", "no TCP flow")
+        self.assertEqual(hard_cap_selection_event(selection)["udp"], 1)
+        self.assertEqual(hard_cap_no_headroom_event(no_headroom)["idle_floor_ms"], 120_000)
+        for message in (selection, no_headroom, legacy_no_headroom):
+            with self.subTest(message=message):
+                self.assertIsNone(pressure_telemetry_issue(message))
+                self.assertIsNone(lifecycle_category_issue(message, "lifecycle"))
+                self.assertIsNotNone(lifecycle_category_issue(message, "tproxy"))
+
+        for malformed in (
+            selection.replace("selected 1", "selected 2").replace("udp=1", "udp=2"),
+            selection.replace("udp=1", "udp=0"),
+            "flow pressure: live hard cap 500; something else",
+        ):
+            with self.subTest(message=malformed):
+                self.assertIsNotNone(pressure_telemetry_issue(malformed))
+
+        summary = summarize_pressure_rows(
+            [(101, selection), (102, no_headroom)]
+        )
+        self.assertEqual(summary["hard_cap_selection_events"], 1)
+        self.assertEqual(summary["hard_cap_selected_udp"], 1)
+        self.assertEqual(summary["hard_cap_selected_tcp"], 0)
+        self.assertEqual(summary["hard_cap_no_headroom"], 1)
+        self.assertEqual(summary["selection_events"], 0)
+
+    def test_periodic_udp_evictions_and_live_cap_refusals_are_counted_apart(self):
+        tick = (
+            "tproxy live-flow counts tcp=10 udp=440 total=450 peak=460 "
+            "softCap=450 hardCap=500 retiring=0 retirementOverlap=0 "
+            "tcpStartsInFlight=0 shedLiveCapTcp=1 shedLiveCapUdp=4 "
+            "pressure[triggers=3 scans=2 skipped=0 selected=5 "
+            "evicted=5 spared=0 canceled=0 expired=0 pending=0] "
+            "pressureUdp[selected=3 evicted=2] topApps=-"
+        )
+        self.assertIsNone(pressure_telemetry_issue(tick))
+        self.assertIsNone(lifecycle_category_issue(tick, "lifecycle"))
+        summary = summarize_pressure_rows([(101, tick), (161, tick)])
+        self.assertEqual(summary["periodic"]["evicted"], 10)
+        self.assertEqual(summary["periodic_udp"], {"selected": 6, "evicted": 4})
+        self.assertEqual(summary["periodic_shed_live_cap"], {"tcp": 2, "udp": 8})
+        self.assertTrue(summary["udp_eviction_observed"])
+
+        baseline = summarize_pressure_rows([(101, tick)], baseline_end_epoch=100)
+        self.assertEqual(baseline["periodic_udp"], {"selected": 0, "evicted": 0})
+        self.assertFalse(baseline["udp_eviction_observed"])
+
+        for malformed in (
+            tick.replace("pressureUdp[selected=3 evicted=2]", "pressureUdp[selected=6 evicted=2]"),
+            tick.replace("pressureUdp[selected=3 evicted=2]", "pressureUdp[selected=3 evicted=6]"),
+            tick.replace("evicted=2]", "evicted=x]"),
+            tick + " pressureUdp[selected=0 evicted=0]",
+            tick.replace("shedLiveCapUdp=4", "shedLiveCapUdp=-1"),
+            tick.replace("shedLiveCapTcp=1 ", ""),
+        ):
+            with self.subTest(message=malformed):
+                self.assertIsNotNone(pressure_telemetry_issue(malformed))
+
+        without_udp = tick.replace(" pressureUdp[selected=3 evicted=2]", "")
+        self.assertIsNone(pressure_telemetry_issue(without_udp))
+        orphan = "pressureUdp[selected=1 evicted=0]"
+        self.assertIsNotNone(pressure_telemetry_issue(orphan))
+
 
     def test_baseline_occupancy_is_not_run_peak_evidence(self):
         rows = [

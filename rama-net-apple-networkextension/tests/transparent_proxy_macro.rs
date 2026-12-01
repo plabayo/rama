@@ -129,7 +129,7 @@ fn engine_build_panic_is_contained_at_c_boundary() {
     assert_eq!(
         // SAFETY: `engine` is a live handle used only on this thread.
         unsafe { rama_transparent_proxy_engine_udp_idle_timeout_ms(engine) },
-        60_000
+        0
     );
     // SAFETY: `engine` is live and not used afterwards.
     unsafe { rama_transparent_proxy_engine_free(engine) };

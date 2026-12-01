@@ -27,11 +27,23 @@ func udpIdleTimeoutNanoseconds(_ timeoutMs: UInt64) -> UInt64 {
 /// the context no longer holds the session; the core holds the
 /// session, the session holds the context. One-way ownership, no
 /// cycle to break.
-protocol UdpFlowSessionAnchor: AnyObject {
+protocol UdpFlowSessionAnchor: AnyObject, Sendable {
     var ctx: UdpFlowContext { get }
     /// Thread-safe pressure-state cancellation used by detach before queuing
     /// teardown onto a flow queue which may remain stalled indefinitely.
     func closeIngressStagingForEngineDetach()
+    /// Last datagram time of an opened flow that is not closing; `nil` keeps
+    /// the flow out of flow-pressure selection. Thread-safe.
+    func pressureLastActivityNs() -> UInt64?
+    /// Final flow-pressure check on `ctx.flowQueue`. `commit` runs under the
+    /// same lock as activity recording, so a datagram either spares the flow
+    /// or lands after it is already closing. `nil` means it is already closing.
+    func decidePressureEviction(
+        nowNs: UInt64, floorMs: UInt64, commit: () -> Bool
+    ) -> TransparentProxyCore.PressureFireDecision?
+    /// Close a committed flow-pressure victim with an error. Runs on
+    /// `ctx.flowQueue`.
+    func applyPressureEvicted()
 }
 
 extension UdpFlowSessionAnchor {
@@ -59,6 +71,8 @@ extension UdpFlowSessionAnchor {
 }
 
 private struct UdpIdleActivityState {
+    /// `flow.open` succeeded; only opened flows are pressure-eviction candidates.
+    var opened = false
     var closed = false
     var lastUptimeNs: UInt64?
 }
@@ -115,9 +129,9 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
     var gracefulDrainTimeoutMs: UInt32 = 2_000
 
     /// Wall-clock cap on per-flow idle (no datagrams in either
-    /// direction). 0 disables the watchdog. Defaults to
+    /// direction). 0 (the default) disables the watchdog. Defaults to
     /// the attached engine policy; tests may override it before `start()`.
-    private var idleTimeoutMsStorage: UInt64 = 60_000
+    private var idleTimeoutMsStorage: UInt64 = 0
     private var idleTimeoutWasExplicitlySet = false
     var idleTimeoutMs: UInt64 {
         get { idleTimeoutMsStorage }
@@ -329,7 +343,8 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 flow.closeReadWithError(error)
                 flow.closeWriteWithError(error)
                 ctx.session?.onClientClose()
-                core?.removeUdpFlow(flowId, engineGeneration: ctx.engineGeneration)
+                core?.removeUdpFlow(
+                    flowId, context: ctx, engineGeneration: ctx.engineGeneration)
             }
         }
     }
@@ -364,7 +379,8 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
         if readWasOpen { flow.closeReadWithError(error) }
         flow.closeWriteWithError(error)
         ctx.session?.onClientClose()
-        retainedCore?.removeUdpFlow(flowId, engineGeneration: ctx.engineGeneration)
+        retainedCore?.removeUdpFlow(
+            flowId, context: ctx, engineGeneration: ctx.engineGeneration)
     }
 
     /// Called directly by the Rust callback thread. Before ownership is
@@ -419,39 +435,35 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
             )
         }
         flow.closeWriteWithError(nil)
-        core?.removeUdpFlow(flowId, engineGeneration: ctx.engineGeneration)
+        core?.removeUdpFlow(flowId, context: ctx, engineGeneration: ctx.engineGeneration)
     }
 
-    /// Start the idle watchdog after `flow.open` succeeds. Repeated
-    /// calls only record activity while a timer is already pending.
-    /// When the timer fires, it either re-arms for the time remaining
-    /// since the latest datagram or terminates the flow.
+    /// Mark the flow opened after `flow.open` succeeds and start the idle
+    /// watchdog when one is configured. Repeated calls only record activity
+    /// while a timer is already pending. When the timer fires, it either
+    /// re-arms for the time remaining since the latest datagram or
+    /// terminates the flow.
     ///
-    /// Apple's `NEAppProxyUDPFlow` gives the extension no terminal
-    /// signal for an idle peer (UDP has no FIN; the kernel's
-    /// `flow.readDatagrams` callback only observes errors / EOF on
-    /// explicit close). Without this watchdog a flow that completes
-    /// a few request/response datagrams and goes quiet stays
-    /// registered indefinitely. Rust defaults the independent maximum
-    /// lifetime to `None` for long-lived QUIC/H3; deployments may still opt
-    /// into an absolute cap explicitly.
+    /// The activity time is kept without a watchdog too: the flow-pressure
+    /// reaper ranks idle UDP flows by it. Without a watchdog a quiet flow
+    /// stays open until the app closes it or flow pressure evicts it, since
+    /// closing it ends the app's socket for good.
     ///
-    /// Must run on `flowQueue`. `idleTimeoutMs == 0` disables the
-    /// watchdog (used in tests that exercise other code paths).
+    /// Must run on `flowQueue`. `idleTimeoutMs == 0` disables the watchdog.
     func armIdleTimer(
         nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
+        let active = idleActivity.withLock { state in
+            guard !state.closed else { return false }
+            state.opened = true
+            state.lastUptimeNs = max(state.lastUptimeNs ?? 0, nowUptimeNs)
+            return true
+        }
         let timeout = idleTimeoutMs
         guard timeout > 0 else {
             idleWork?.cancel()
             idleWork = nil
-            idleActivity.withLock { $0.lastUptimeNs = nil }
             return
-        }
-        let active = idleActivity.withLock { state in
-            guard !state.closed else { return false }
-            state.lastUptimeNs = max(state.lastUptimeNs ?? 0, nowUptimeNs)
-            return true
         }
         guard active else { return }
         guard idleWork == nil else { return }
@@ -465,11 +477,42 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
     func recordIdleActivity(
         nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        guard idleTimeoutMs > 0 else { return }
         idleActivity.withLock { state in
             guard !state.closed else { return }
             state.lastUptimeNs = max(state.lastUptimeNs ?? 0, nowUptimeNs)
         }
+    }
+
+    func pressureLastActivityNs() -> UInt64? {
+        idleActivity.withLock { state in
+            state.opened && !state.closed ? state.lastUptimeNs : nil
+        }
+    }
+
+    func decidePressureEviction(
+        nowNs: UInt64, floorMs: UInt64, commit: () -> Bool
+    ) -> TransparentProxyCore.PressureFireDecision? {
+        dispatchPrecondition(condition: .onQueue(flowQueue))
+        guard !teardownFinished, !gracefulServerCloseStarted else { return nil }
+        return idleActivity.withLock { state in
+            guard !state.closed else { return nil }
+            guard state.opened, let lastNs = state.lastUptimeNs,
+                nowNs >= lastNs, (nowNs - lastNs) / 1_000_000 > floorMs
+            else { return .spare }
+            guard commit() else { return .retired }
+            // Later datagrams must not look like activity on a committed victim.
+            state.closed = true
+            return .committed
+        }
+    }
+
+    func applyPressureEvicted() {
+        dispatchPrecondition(condition: .onQueue(flowQueue))
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let lastNs = idleActivity.withLock { $0.lastUptimeNs } ?? nowNs
+        let idleMs = nowNs > lastNs ? (nowNs - lastNs) / 1_000_000 : 0
+        core?.logDebug("udp flow evicted under flow pressure idle_ms=\(idleMs)")
+        terminateImmediately(pressureEvictedFlowError(), retainedCore: core)
     }
 
     private func scheduleIdleTimer(afterNs delayNs: UInt64) {
@@ -496,10 +539,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
         idleWork = nil
         guard ctx.readState != .closed else { return }
         let timeout = idleTimeoutMs
-        guard timeout > 0 else {
-            idleActivity.withLock { $0.lastUptimeNs = nil }
-            return
-        }
+        guard timeout > 0 else { return }
         let lastActivityAt = idleActivity.withLock { $0.lastUptimeNs }
         guard let lastActivityAt else {
             armIdleTimer(nowUptimeNs: nowUptimeNs)
@@ -911,10 +951,8 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                         "flow.open ok (udp; egress on Rust-owned BSD socket)")
                     self.ctx.writer?.markOpened()
                     self.ctx.session?.activate()
-                    // Arm the idle watchdog. Subsequent datagrams in either
-                    // direction push the deadline forward. Without this, the
-                    // a quiet session stays registered indefinitely (Rust's
-                    // active-flow-safe max-lifetime default is `None`).
+                    // Start activity tracking for the pressure reaper, plus the
+                    // idle watchdog when one is configured.
                     self.armIdleTimer()
                     // Rust's first `UdpFlow.recv()` supplies the first read
                     // credit. Do not prefetch here: a service that has not
@@ -980,6 +1018,20 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
 
         var testIdleActivitySnapshot: (closed: Bool, lastUptimeNs: UInt64?) {
             idleActivity.withLock { ($0.closed, $0.lastUptimeNs) }
+        }
+
+        /// Mark the flow opened with a synthetic last activity time, without
+        /// a kernel open or an idle timer.
+        func testMarkOpened(lastActivityNs: UInt64) {
+            idleActivity.withLock { state in
+                state.opened = true
+                state.lastUptimeNs = lastActivityNs
+            }
+        }
+
+        /// Replace the last activity time, for a flow that becomes active again.
+        func testSetLastActivity(_ lastActivityNs: UInt64) {
+            idleActivity.withLock { $0.lastUptimeNs = lastActivityNs }
         }
     #endif
 }

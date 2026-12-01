@@ -334,6 +334,73 @@ final class LiveFlowHardCapTests: XCTestCase {
             500)
     }
 
+    /// An idle UDP-dominated population at the production hard cap is reaped
+    /// oldest-idle first down to low-water, after which new UDP flows are
+    /// admitted again. Each reaped flow is closed with an error.
+    func testIdleUdpPopulationAtProductionHardCapIsReapedToLowWater() {
+        defaultLiveFlowHardCap = 500
+        let savedSoftCap = defaultFlowPressureSoftCap
+        let savedLowWater = defaultFlowPressureLowWater
+        let savedFloorMs = defaultFlowPressureIdleFloorMs
+        defaultFlowPressureSoftCap = 450
+        defaultFlowPressureLowWater = 350
+        defaultFlowPressureIdleFloorMs = 120_000
+        defer {
+            defaultFlowPressureSoftCap = savedSoftCap
+            defaultFlowPressureLowWater = savedLowWater
+            defaultFlowPressureIdleFloorMs = savedFloorMs
+        }
+        let core = TransparentProxyCore()
+        let generation = core.attachEngine(makeEngine())
+        defer { core.testDetachAndDrainFlowQueues() }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        // Index 0 is the longest idle; every flow is past the idle floor.
+        let sessions: [(flow: MockUdpFlow, session: UdpFlowSession<MockUdpFlow>)] =
+            (0..<500).map { index in
+                let flow = MockUdpFlow()
+                let session = UdpFlowSession(
+                    core: core, flow: flow, meta: meta(protocolRaw: 2, port: 443))
+                session.idleTimeoutMs = 0
+                session.installTerminate()
+                let idleNs = UInt64(1_100 - index) * 1_000_000_000
+                session.testMarkOpened(lastActivityNs: nowNs - idleNs)
+                return (flow, session)
+            }
+        for (index, entry) in sessions.enumerated() {
+            XCTAssertEqual(
+                core.registerUdpFlow(
+                    entry.session.flowId, anchor: entry.session, engineGeneration: generation),
+                index + 1)
+        }
+
+        let refused = MockUdpFlow()
+        defaultFlowRefusalPassthrough = false
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(refused, meta: meta(protocolRaw: 2, port: 443)),
+            .blocked)
+        let deadline = Date().addingTimeInterval(30)
+        while core.udpFlowCount > 350, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        for entry in sessions { entry.session.flowQueue.sync {} }
+        XCTAssertEqual(core.udpFlowCount, 350)
+        for (index, entry) in sessions.enumerated() {
+            if index < 150 {
+                XCTAssertEqual(
+                    (entry.flow.lastCloseReadError as NSError?)?.domain,
+                    "rama.tproxy.pressure-evicted", "flow \(index)")
+            } else {
+                XCTAssertEqual(entry.flow.closeReadCallCount, 0, "flow \(index)")
+            }
+        }
+
+        let admitted = MockUdpFlow()
+        XCTAssertEqual(
+            core.handleUdpFlowDecision(admitted, meta: meta(protocolRaw: 2, port: 443)),
+            .intercept)
+        XCTAssertEqual(core.udpFlowCount, 351)
+    }
+
     func testStaleStartupGenerationCannotDetachNewEngine() {
         let core = TransparentProxyCore()
         let first = core.attachEngine(makeEngine())

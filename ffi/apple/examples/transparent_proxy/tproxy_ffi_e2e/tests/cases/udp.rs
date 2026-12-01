@@ -90,6 +90,20 @@ async fn ffi_contract_udp_basic_echo() {
 
 #[tokio::test]
 #[serial]
+async fn ffi_contract_udp_default_engine_has_no_idle_timeout() {
+    let env = setup_env().await;
+    // SAFETY: the getter only reads a live engine, and `env.engine.raw()` is
+    // live while `env.engine` holds its `EngineHandle`.
+    let idle_timeout_ms =
+        unsafe { bindings::rama_transparent_proxy_engine_udp_idle_timeout_ms(env.engine.raw()) };
+    assert_eq!(
+        idle_timeout_ms, 0,
+        "a quiet UDP flow must not be closed by a default timer"
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn ffi_contract_udp_ingress_owns_borrowed_payload_and_peer_after_return() {
     let env = setup_env().await;
     let remote = localhost(env.ports.udp);

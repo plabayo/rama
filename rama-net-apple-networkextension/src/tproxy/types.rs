@@ -38,14 +38,14 @@ const MIN_WRITER_MEMORY_MAX_BYTES: usize =
 const MIN_WRITER_MEMORY_MAX_ITEMS: usize = 256;
 
 /// Default combined TCP+UDP live-flow soft cap that triggers the Swift-side
-/// idle TCP pressure reaper.
+/// idle flow pressure reaper.
 pub const DEFAULT_FLOW_PRESSURE_SOFT_CAP: u32 = 450;
 /// Default combined TCP+UDP live-flow hard cap. This is a final admission
 /// backstop below the observed kernel nexus exhaustion edge (~600 flows).
 pub const DEFAULT_LIVE_FLOW_HARD_CAP: u32 = 500;
 /// Default target live-flow count after a pressure reap.
 pub const DEFAULT_FLOW_PRESSURE_LOW_WATER: u32 = 350;
-/// Default minimum idle age before a TCP flow is eligible for pressure reaping.
+/// Default minimum idle age before a TCP or UDP flow is eligible for pressure reaping.
 pub const DEFAULT_FLOW_PRESSURE_IDLE_FLOOR_MS: u32 = 120_000;
 /// Default hard cap on pre-ready TCP egress `NWConnection.start` calls.
 pub const DEFAULT_TCP_START_IN_FLIGHT_HARD_CAP: u32 = 128;
@@ -744,7 +744,7 @@ pub struct TransparentProxyConfig {
     /// reconfigures the same object, so retiring generations cannot stack caps.
     writer_memory_max_bytes: usize,
     writer_memory_max_items: usize,
-    /// Combined TCP+UDP live-flow soft cap that triggers Swift's idle TCP
+    /// Combined TCP+UDP live-flow soft cap that triggers Swift's idle flow
     /// pressure reaper. `0` disables this established-flow pressure reaper.
     /// When both flow caps are enabled, the Apple provider bounds the effective
     /// soft cap by the live-flow hard cap at its logged FFI boundary.
@@ -752,7 +752,7 @@ pub struct TransparentProxyConfig {
     /// Requested combined live-flow count after a pressure reap. The Apple
     /// provider normalizes this below `soft_cap` at its logged FFI boundary.
     flow_pressure_low_water: u32,
-    /// Minimum idle age before a TCP flow is eligible for pressure reaping.
+    /// Minimum idle age before a TCP or UDP flow is eligible for pressure reaping.
     flow_pressure_idle_floor_ms: u32,
     /// Combined TCP+UDP live-flow admission ceiling. `0` disables the ceiling.
     live_flow_hard_cap: u32,
@@ -870,7 +870,7 @@ impl TransparentProxyConfig {
         self.writer_memory_max_items
     }
 
-    /// Combined TCP+UDP live-flow soft cap that triggers Swift's idle TCP
+    /// Combined TCP+UDP live-flow soft cap that triggers Swift's idle flow
     /// pressure reaper. `0` disables this established-flow pressure reaper.
     /// When both flow caps are enabled, Swift uses the smaller of this value
     /// and [`Self::live_flow_hard_cap`].
@@ -894,7 +894,7 @@ impl TransparentProxyConfig {
         self.flow_pressure_low_water
     }
 
-    /// Minimum idle age before a TCP flow is eligible for pressure reaping.
+    /// Minimum idle age before a TCP or UDP flow is eligible for pressure reaping.
     #[must_use]
     pub fn flow_pressure_idle_floor_ms(&self) -> u32 {
         self.flow_pressure_idle_floor_ms
@@ -1071,9 +1071,13 @@ impl TransparentProxyConfig {
 
     generate_set_and_with! {
         /// Set the combined TCP+UDP live-flow soft cap that triggers Swift's
-        /// idle TCP pressure reaper. `0` disables this established-flow reaper.
+        /// idle flow pressure reaper. `0` disables this established-flow reaper.
         /// If the live-flow hard cap is also enabled, Swift bounds the effective
         /// soft cap by that admission ceiling.
+        ///
+        /// The reaper evicts idle TCP flows first, then idle UDP flows, each
+        /// longest idle first. With this and the hard cap both disabled and no
+        /// UDP idle timeout, a quiet UDP flow lives until the app closes it.
         pub fn flow_pressure_soft_cap(mut self, value: u32) -> Self {
             self.flow_pressure_soft_cap = value;
             self
@@ -1099,8 +1103,8 @@ impl TransparentProxyConfig {
     }
 
     generate_set_and_with! {
-        /// Set the minimum idle age before a TCP flow is eligible for pressure
-        /// reaping, in milliseconds.
+        /// Set the minimum idle age before a TCP or UDP flow is eligible for
+        /// pressure reaping, in milliseconds.
         pub fn flow_pressure_idle_floor_ms(mut self, value: u32) -> Self {
             self.flow_pressure_idle_floor_ms = value;
             self

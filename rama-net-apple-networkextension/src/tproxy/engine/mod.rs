@@ -107,29 +107,6 @@ pub const DEFAULT_DECISION_CONCURRENCY_LIMIT: usize = 64;
 /// idle aging.
 pub const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 
-/// Conventional 15-minute value for callers that explicitly opt into a
-/// per-flow UDP max-lifetime cap. The builder does **not** install an absolute
-/// lifetime by default: active long-lived QUIC / HTTP/3 flows instead remain
-/// alive while traffic keeps resetting [`DEFAULT_UDP_IDLE_TIMEOUT`].
-///
-/// This constant is retained as a convenient, source-compatible policy value;
-/// enable it with [`TransparentProxyEngineBuilder::with_udp_max_flow_lifetime`].
-pub const DEFAULT_UDP_MAX_FLOW_LIFETIME: Duration = Duration::from_mins(15);
-
-/// Default per-UDP-flow idle timeout — close the flow when no
-/// datagrams have been observed in either direction for this long.
-/// Distinct from an explicitly configured UDP max lifetime: that is a hard
-/// wall-clock cap from flow start (whether active or idle); this resets on
-/// each datagram. Opt out via
-/// [`TransparentProxyEngineBuilder::without_udp_idle_timeout`].
-///
-/// 60 s is the smallest window that comfortably exceeds typical
-/// real-world UDP-flow idle gaps (DNS retry cadence, NAT-keepalive
-/// intervals, mDNS jitter). Active flows — QUIC long-poll, WebRTC
-/// media — push the deadline forward on every datagram so they're
-/// unaffected.
-pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Default backstop on how long `engine.stop()` waits for the engine
 /// scope to drain. Tuned via
 /// [`TransparentProxyEngineBuilder::with_stop_drain_max_wait`].
@@ -1821,7 +1798,7 @@ pub struct TransparentProxyUdpSession {
     /// Optional liveness signal for the engine-side UDP idle watcher.
     /// Fired on every observed ingress (`on_client_datagram`) and
     /// egress (the service's `Datagram` sink) datagram. `None` when
-    /// the builder opted out via `without_udp_idle_timeout`.
+    /// no UDP idle timeout is configured.
     idle_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
@@ -2283,10 +2260,8 @@ where
         //     silently drop the close record.
         //   * `udp_idle_timeout` — when configured, the per-flow idle
         //     reaper. Resets on every datagram (ingress or egress);
-        //     trips when both sides have gone quiet. This is the
-        //     fast-feedback path for short-lived bursty flows
-        //     (DNS, mDNS, NAT-keepalive probes) that would otherwise
-        //     live until `udp_max_flow_lifetime`.
+        //     trips when both sides have gone quiet. Off by default
+        //     because expiry ends the app's socket for good.
         //   * `udp_max_flow_lifetime` — when configured, the same hard cap
         //     created with the session (and already raced while waiting for
         //     activation). Survives traffic; backstops a

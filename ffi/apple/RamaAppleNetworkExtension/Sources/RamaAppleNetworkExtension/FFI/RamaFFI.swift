@@ -51,9 +51,9 @@ struct RamaTransparentProxyConfigBridge {
     var flowPressureLowWater: UInt32
     var flowPressureIdleFloorMs: UInt32
     var liveFlowHardCap: UInt32
-    /// Effective builder-owned UDP idle timeout. Zero disables both the Rust
-    /// service timer and Swift's independent kernel-flow watchdog.
-    var udpIdleTimeoutMs: UInt64 = 60_000
+    /// Effective builder-owned UDP idle timeout. Zero (the default) disables
+    /// both the Rust service timer and Swift's independent kernel-flow watchdog.
+    var udpIdleTimeoutMs: UInt64 = 0
     /// Effective Rust UDP ingress limits. Swift mirrors these exactly for the
     /// pre-queue Apple callback staging bound of the same engine generation.
     var udpChannelCapacity: Int = 32

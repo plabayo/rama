@@ -971,9 +971,9 @@ mod udp_policy_tests {
 apple_ne::transparent_proxy_ffi! {
     init = init,
     // Engine defaults include the 15 min TCP idle backstop and 3s decision
-    // deadline. UDP has no absolute max lifetime by default so active QUIC/H3
-    // flows remain viable; deployments can opt into a cap explicitly with
-    // `.with_udp_max_flow_lifetime(...)`.
+    // deadline. UDP has no idle timeout or max lifetime by default: closing a
+    // UDP flow ends the app's socket for good, so idle UDP flows are reaped
+    // only under flow pressure.
     // The adapter preserves the same dial9 runtime factory while allowing
     // example-owned opaque JSON fields to tune construction-time policy.
     engine_builder = DemoConfiguredEngineBuilder::new(),

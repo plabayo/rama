@@ -163,6 +163,11 @@ final class MockUdpFlow: UdpFlowLike, @unchecked Sendable {
         return _closeWriteErrors.last ?? nil
     }
 
+    var lastCloseReadError: Error? {
+        lock.lock(); defer { lock.unlock() }
+        return _closeReadErrors.last ?? nil
+    }
+
     var writeAfterCloseCount: Int {
         lock.lock(); defer { lock.unlock() }
         return _writeAfterCloseCount

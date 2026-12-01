@@ -343,25 +343,16 @@ nonisolated(unsafe) var defaultPathRecoveryMs: UInt32 = 15_000
 /// recovers to `.ready`. `var` for tests.
 nonisolated(unsafe) var defaultEgressPreReadyWaitingBudgetMs: UInt32 = 3_000
 
-/// Default per-UDP-flow idle watchdog. Apple's `NEAppProxyUDPFlow`
-/// gives the extension no terminal signal for an idle peer (UDP has
-/// no FIN, and the kernel's `flow.readDatagrams` callback only
-/// observes errors / EOF on explicit close). Without a watchdog, a
-/// flow that completes a few request/response datagrams and then
-/// goes quiet (DNS, mDNS probes, NAT-binding pings, …) stays
-/// registered in `TransparentProxyCore.udpSessions` indefinitely. Rust's
-/// independent `udp_max_flow_lifetime` defaults to `None` so active QUIC/H3
-/// flows are not cut off; deployments may opt into an absolute cap.
-///
-/// 60 s is the smallest window that comfortably exceeds typical
-/// real-world UDP-flow idle gaps (DNS retry cadence, NAT-keepalive
-/// intervals, mDNS jitter); active flows — QUIC long-poll, WebRTC
-/// media — push the deadline forward on every datagram so they're
-/// unaffected.
+/// Default per-UDP-flow idle watchdog in milliseconds; `0` disables it. Off by
+/// default because closing a UDP flow ends the app's socket for good: a
+/// connected socket gets `EPIPE`, an unconnected one `EINVAL` for every
+/// destination, and the system opens no new flow for it. Quiet UDP flows are
+/// instead reaped under flow pressure, after idle TCP flows. A configured engine
+/// value replaces this one.
 ///
 /// `var` for tests that need a short timeout to keep ARC-leak-check
 /// runtime bounded — same pattern as `defaultLingerCloseMs`.
-nonisolated(unsafe) var defaultUdpIdleTimeoutMs: UInt64 = 60_000
+nonisolated(unsafe) var defaultUdpIdleTimeoutMs: UInt64 = 0
 
 /// Idle (no-progress) reaper deadline for promoted-path TCP flows
 /// (`TcpDirectForwarder`), in milliseconds. `0` disables the reaper.
@@ -422,11 +413,12 @@ nonisolated(unsafe) var defaultPromotedIdleTimeoutMs: UInt32 = 900_000
 //   * Mode-agnostic eviction: BOTH `viaRust` and `.promoted` flows are evictable
 //     (both bump `lastActivityAt` from their read and write pumps, so the
 //     idle-floor check excludes an actively-transferring flow of either mode).
-//     Eviction is TCP-only: UDP flows self-bound via `defaultUdpIdleTimeoutMs`
-//     (60s, far tighter than TCP), so a UDP-driven burst TRIGGERS the reap
-//     (relieving the global ceiling by reaping idle TCP slots) but UDP flows are
-//     not themselves evicted here. (The Rust engine's `DEFAULT_TCP_IDLE_TIMEOUT`
-//     and the promoted maintenance reaper remain the slower per-mode hygiene
+//   * Idle TCP flows go first, then idle UDP flows, each oldest-idle first and
+//     with the same idle floor. An evicted TCP connection can be re-established
+//     by the app; an evicted UDP flow is the app's socket, dead for every
+//     destination. UDP has no idle timer by default, so this is what bounds a
+//     quiet UDP population. (The Rust engine's `DEFAULT_TCP_IDLE_TIMEOUT` and
+//     the promoted maintenance reaper remain the slower per-mode hygiene
 //     backstops; this is the fast, global one.)
 //
 // The kernel ceiling is undocumented (~600 live flows observed). Calibrate
@@ -599,6 +591,17 @@ func blockedFlowError() -> NSError {
                 "The transparent proxy policy rejected this flow.",
         ]
     )
+}
+
+/// Pressure eviction closes with an error, not cleanly, so an app blocked in
+/// `recv` on an evicted UDP socket wakes instead of waiting forever.
+func pressureEvictedFlowError() -> NSError {
+    NSError(
+        domain: "rama.tproxy.pressure-evicted", code: Int(ECONNABORTED),
+        userInfo: [
+            NSLocalizedDescriptionKey:
+                "idle flow evicted under nexus-flow pressure; flow force-dropped"
+        ])
 }
 
 func tcpUpstreamUnavailableError() -> NSError {

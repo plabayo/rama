@@ -15,6 +15,21 @@ NO_HEADROOM_RE = re.compile(
     r"flow pressure: occupancy (\d+), soft cap (\d+), but no flow idle"
 )
 
+# Per-protocol split appended to both selection lines.
+SELECTION_SPLIT_RE = re.compile(
+    r"\(\d+ pending teardown\) tcp=(\d+) udp=(\d+)$"
+)
+
+HARD_CAP_SELECTION_RE = re.compile(
+    r"flow pressure: live hard cap (\d+); selected (\d+) idle (?:TCP )?replacement\(s\)"
+)
+
+HARD_CAP_NO_HEADROOM_RE = re.compile(
+    r"flow pressure: live hard cap (\d+), but no (?:TCP )?flow idle past (\d+)ms floor"
+)
+
+HARD_CAP_MARKER = "flow pressure: live hard cap"
+
 PRESSURE_GAUGE_SCHEMA_LEGACY = 1
 
 PRESSURE_GAUGE_SCHEMA_CURRENT = 2
@@ -33,6 +48,16 @@ GAUGE_LEGACY_RE = re.compile(
 PRESSURE_COUNTER_RE = re.compile(
     r"pressure\[triggers=(\d+) scans=(\d+) skipped=(\d+) selected=(\d+) "
     r"evicted=(\d+) spared=(\d+) canceled=(\d+) expired=(\d+) pending=(\d+)\]"
+)
+
+PRESSURE_UDP_MARKER = "pressureUdp["
+
+PRESSURE_UDP_COUNTER_RE = re.compile(
+    r"(?<!\S)pressureUdp\[selected=(\d+) evicted=(\d+)\](?=\s|$)"
+)
+
+SHED_LIVE_CAP_RE = re.compile(
+    r"(?<!\S)shedLiveCapTcp=(\d+) shedLiveCapUdp=(\d+)(?=\s|$)"
 )
 
 PRESSURE_EPISODE_RE = re.compile(
@@ -144,6 +169,18 @@ def parse_artifact_uint(value, maximum=MAX_ARTIFACT_UINT):
         return None
     return int(value)
 
+def _selection_split(message, selected):
+    """Return the `(tcp, udp)` victim split, `(None, None)` for legacy lines."""
+    if " tcp=" not in message and " udp=" not in message:
+        return None, None
+    match = SELECTION_SPLIT_RE.search(message)
+    if match is None:
+        return None
+    tcp, udp = (parse_artifact_uint(value) for value in match.groups())
+    if tcp is None or udp is None or tcp + udp != selected:
+        return None
+    return tcp, udp
+
 def selection_event(message):
     """Return event-local occupancy, cap, and selected-victim count."""
     match = SELECTION_RE.search(message)
@@ -153,7 +190,44 @@ def selection_event(message):
     if any(value is None for value in values):
         return None
     occupancy, soft_cap, selected = values
-    return {"occupancy": occupancy, "soft_cap": soft_cap, "selected": selected}
+    split = _selection_split(message, selected)
+    if split is None:
+        return None
+    tcp, udp = split
+    return {
+        "occupancy": occupancy, "soft_cap": soft_cap, "selected": selected,
+        "tcp": tcp, "udp": udp,
+    }
+
+def hard_cap_selection_event(message):
+    """Return a hard-cap replacement selection and its protocol split."""
+    match = HARD_CAP_SELECTION_RE.search(message)
+    if not match:
+        return None
+    hard_cap, selected = (parse_artifact_uint(value) for value in match.groups())
+    if hard_cap is None or selected is None or hard_cap == 0 or selected > 1:
+        return None
+    split = _selection_split(message, selected)
+    if split is None:
+        return None
+    tcp, udp = split
+    return {"hard_cap": hard_cap, "selected": selected, "tcp": tcp, "udp": udp}
+
+def hard_cap_no_headroom_event(message):
+    """Return the cap and idle floor of a hard-cap refusal without a victim."""
+    match = HARD_CAP_NO_HEADROOM_RE.search(message)
+    if not match:
+        return None
+    hard_cap, floor_ms = (parse_artifact_uint(value) for value in match.groups())
+    if hard_cap is None or floor_ms is None or hard_cap == 0:
+        return None
+    return {"hard_cap": hard_cap, "idle_floor_ms": floor_ms}
+
+def any_selection_event(message):
+    return selection_event(message) or hard_cap_selection_event(message)
+
+def any_no_headroom_event(message):
+    return no_headroom_event(message) or hard_cap_no_headroom_event(message)
 
 def no_headroom_event(message):
     """Return event-local occupancy and cap from a no-headroom line."""
@@ -248,9 +322,12 @@ def pressure_telemetry_issue(message):
     signals = (
         ("live-flow counts", flow_gauge, "flow-gauge"),
         ("pressure[", pressure_counters, "pressure-counter"),
+        (PRESSURE_UDP_MARKER, pressure_udp_counters, "UDP-pressure-counter"),
+        ("shedLiveCapTcp=", shed_live_cap_counters, "live-cap-shed-counter"),
+        ("shedLiveCapUdp=", shed_live_cap_counters, "live-cap-shed-counter"),
         ("flow pressure episode", pressure_episode, "pressure-episode"),
-        ("; selected ", selection_event, "pressure-selection"),
-        ("but no flow idle", no_headroom_event, "pressure-no-headroom"),
+        ("; selected ", any_selection_event, "pressure-selection"),
+        ("but no flow idle", any_no_headroom_event, "pressure-no-headroom"),
         (UDP_PRESSURE_DROP_MARKER, udp_pressure_event, "UDP-pressure-drop"),
         (UDP_PRESSURE_RESUME_MARKER, udp_pressure_event, "UDP-pressure-resume"),
         (UDP_WRITER_DROP_MARKER, udp_writer_drop_event, "UDP-writer-drop"),
@@ -285,6 +362,22 @@ def pressure_telemetry_issue(message):
         and no_headroom_event(message) is None
     ):
         return "pressure lifecycle sample is malformed or unrecognized"
+    if (
+        HARD_CAP_MARKER in message
+        and hard_cap_selection_event(message) is None
+        and hard_cap_no_headroom_event(message) is None
+    ):
+        return "hard-cap pressure sample is malformed or unrecognized"
+
+    counters = pressure_counters(message)
+    udp_counters = pressure_udp_counters(message)
+    if udp_counters is not None and counters is None:
+        return "UDP pressure counters appear without the pressure counters"
+    if udp_counters is not None and (
+        udp_counters["selected"] > counters["selected"]
+        or udp_counters["evicted"] > counters["evicted"]
+    ):
+        return "UDP pressure counters exceed the combined pressure counters"
 
     selection = selection_event(message)
     if selection is not None and selection["occupancy"] < selection["soft_cap"]:
@@ -803,8 +896,9 @@ def lifecycle_category_issue(message, category):
         or pressure_episode(message) is not None
         or flow_gauge(message) is not None
         or pressure_counters(message) is not None
-        or selection_event(message) is not None
-        or no_headroom_event(message) is not None
+        or any_selection_event(message) is not None
+        or any_no_headroom_event(message) is not None
+        or pressure_udp_counters(message) is not None
         or udp_pressure_event(message) is not None
         or writer_memory_pressure_event(message) is not None
         or provider_allocation_failure(message)
@@ -815,6 +909,8 @@ def lifecycle_category_issue(message, category):
                 "pressure[",
                 "flow pressure episode",
                 "flow pressure: occupancy",
+                HARD_CAP_MARKER,
+                PRESSURE_UDP_MARKER,
                 UDP_PRESSURE_DROP_MARKER,
                 UDP_PRESSURE_RESUME_MARKER,
                 SWIFT_UDP_STAGING_DROP_MARKER,
@@ -846,6 +942,30 @@ def pressure_counters(message):
     if any(value is None for value in values):
         return None
     return dict(zip(PRESSURE_COUNTER_KEYS, values))
+
+def pressure_udp_counters(message):
+    """Return the UDP share of one periodic pressure-counter delta, or None."""
+    if message.count(PRESSURE_UDP_MARKER) != 1:
+        return None
+    match = PRESSURE_UDP_COUNTER_RE.search(message)
+    if not match:
+        return None
+    selected, evicted = (parse_artifact_uint(value) for value in match.groups())
+    if selected is None or evicted is None:
+        return None
+    return {"selected": selected, "evicted": evicted}
+
+def shed_live_cap_counters(message):
+    """Return per-protocol live hard-cap refusals of one periodic tick, or None."""
+    if message.count("shedLiveCapTcp=") != 1 or message.count("shedLiveCapUdp=") != 1:
+        return None
+    match = SHED_LIVE_CAP_RE.search(message)
+    if not match:
+        return None
+    tcp, udp = (parse_artifact_uint(value) for value in match.groups())
+    if tcp is None or udp is None:
+        return None
+    return {"tcp": tcp, "udp": udp}
 
 def pressure_episode(message):
     """Return one final or detach-interrupted pressure episode summary."""
@@ -922,9 +1042,17 @@ def summarize_pressure_rows(
         "soft_caps": set(),
         "selection_events": 0,
         "selected": 0,
+        "selected_tcp": 0,
+        "selected_udp": 0,
         "no_headroom": 0,
+        "hard_cap_selection_events": 0,
+        "hard_cap_selected_tcp": 0,
+        "hard_cap_selected_udp": 0,
+        "hard_cap_no_headroom": 0,
         "periodic_intervals": 0,
         "periodic": {key: 0 for key in PRESSURE_COUNTER_KEYS[:-1]},
+        "periodic_udp": {"selected": 0, "evicted": 0},
+        "periodic_shed_live_cap": {"tcp": 0, "udp": 0},
         "episodes": 0,
         "validated_eviction_episodes": 0,
         "validated_eviction_episode_caps": {},
@@ -986,6 +1114,14 @@ def summarize_pressure_rows(
                 result["periodic_intervals"] += 1
                 for key in result["periodic"]:
                     result["periodic"][key] += counters[key]
+                udp_counters = pressure_udp_counters(message)
+                if udp_counters:
+                    for key in result["periodic_udp"]:
+                        result["periodic_udp"][key] += udp_counters[key]
+                shed = shed_live_cap_counters(message)
+                if shed:
+                    for key in result["periodic_shed_live_cap"]:
+                        result["periodic_shed_live_cap"][key] += shed[key]
             if epoch is not None:
                 last_periodic_epoch = epoch
         if not in_run:
@@ -998,6 +1134,16 @@ def summarize_pressure_rows(
             result["observed_peak"] = max(
                 result["observed_peak"], selection["occupancy"])
             result["soft_caps"].add(selection["soft_cap"])
+            result["selected_tcp"] += selection["tcp"] or 0
+            result["selected_udp"] += selection["udp"] or 0
+
+        hard_cap_selection = hard_cap_selection_event(message)
+        if hard_cap_selection:
+            result["hard_cap_selection_events"] += 1
+            result["hard_cap_selected_tcp"] += hard_cap_selection["tcp"] or 0
+            result["hard_cap_selected_udp"] += hard_cap_selection["udp"] or 0
+        if hard_cap_no_headroom_event(message):
+            result["hard_cap_no_headroom"] += 1
 
         no_headroom = no_headroom_event(message)
         if no_headroom:
@@ -1044,6 +1190,7 @@ def summarize_pressure_rows(
     result["eviction_observed"] = (
         result["periodic"]["evicted"] > 0 or result["episode"]["evicted"] > 0
     )
+    result["udp_eviction_observed"] = result["periodic_udp"]["evicted"] > 0
     return result
 
 

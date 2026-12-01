@@ -48,13 +48,12 @@ where
             udp_ingress_per_flow_max_bytes: None,
             udp_ingress_global_max_bytes: None,
             udp_ingress_probe_lease: None,
-            // Timer defaults. The UDP idle timeout reaps quiet flows, while
-            // the absolute UDP max lifetime is intentionally opt-in so active
-            // long-lived QUIC / HTTP/3 sessions are not killed by age alone.
+            // No UDP timer by default: closing a UDP flow ends the app's socket
+            // for good, so quiet UDP flows are reaped only under flow pressure.
             tcp_idle_timeout: Some(super::DEFAULT_TCP_IDLE_TIMEOUT),
             tcp_paused_drain_max_wait: Some(super::DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT),
             udp_max_flow_lifetime: None,
-            udp_idle_timeout: Some(super::DEFAULT_UDP_IDLE_TIMEOUT),
+            udp_idle_timeout: None,
             decision_deadline: None,
             decision_deadline_action: None,
             decision_concurrency_limit: None,
@@ -203,16 +202,13 @@ where
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Optional max-lifetime cap on a per-flow UDP service task (NOT idle
-        /// detection). Disabled by default so active long-lived QUIC / HTTP/3
-        /// sessions are not terminated solely because of their age. Opt in
-        /// with `with_udp_max_flow_lifetime`; the cap is absolute from session
-        /// creation and does not reset on traffic. Pick a value longer than
-        /// every legitimate UDP flow your application supports. Callers that
-        /// want the conventional 15-minute value can pass
-        /// [`DEFAULT_UDP_MAX_FLOW_LIFETIME`].
+        /// Optional wall-clock limit on a UDP flow, counted from session
+        /// creation and never reset by traffic, so it also ends active flows.
+        /// Off by default.
         ///
-        /// [`DEFAULT_UDP_MAX_FLOW_LIFETIME`]: super::DEFAULT_UDP_MAX_FLOW_LIFETIME
+        /// Expiry closes the app's UDP socket for good: a connected socket gets
+        /// `EPIPE`, an unconnected one `EINVAL` for every destination, and the
+        /// system opens no new flow for it.
         pub fn udp_max_flow_lifetime(mut self, lifetime: Option<Duration>) -> Self
         {
             self.udp_max_flow_lifetime = lifetime;
@@ -221,23 +217,17 @@ where
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Per-UDP-flow idle timeout — close the flow when no
-        /// datagrams have flowed in EITHER direction for this long.
-        /// Resets on every observed ingress datagram (`on_client_datagram`)
-        /// or service-emitted egress datagram (the `on_server_datagram`
-        /// sink). Defaults to [`DEFAULT_UDP_IDLE_TIMEOUT`] (60 s);
-        /// opt out with `without_udp_idle_timeout`.
+        /// Optional per-UDP-flow idle timeout: close the flow when no datagram
+        /// has flowed in either direction for this long. Resets on every
+        /// ingress datagram (`on_client_datagram`) and every egress datagram
+        /// (the `on_server_datagram` sink). Off by default; the Swift side
+        /// mirrors a configured value with its own watchdog.
         ///
-        /// Distinct from [`Self::udp_max_flow_lifetime`]: that is a
-        /// hard wall-clock cap from flow start (whether active or
-        /// idle), this is reset-on-activity. Without it, a typical
-        /// burst-then-quiet flow (a satisfied DNS query, a NAT
-        /// binding probe, an mDNS announcement, …) remains registered until
-        /// the service, Swift, engine shutdown, or an explicitly configured
-        /// max-lifetime cap closes it — long enough to accumulate thousands
-        /// of stale sessions under sustained device traffic.
-        ///
-        /// [`DEFAULT_UDP_IDLE_TIMEOUT`]: super::DEFAULT_UDP_IDLE_TIMEOUT
+        /// Expiry closes the app's UDP socket for good: a connected socket gets
+        /// `EPIPE`, an unconnected one `EINVAL` for every destination, and the
+        /// system opens no new flow for it. Without a timer, idle UDP flows are
+        /// reaped only under flow pressure, longest idle first and after idle
+        /// TCP flows.
         pub fn udp_idle_timeout(mut self, timeout: Option<Duration>) -> Self
         {
             self.udp_idle_timeout = timeout;

@@ -45,6 +45,12 @@ final class RuntimePolicyGenerationTests: XCTestCase {
         XCTAssertEqual(TransparentProxyRuntimePolicy(startup: split).udpFlowRefusal, .block)
     }
 
+    func testDefaultEngineExportsNoUdpIdleTimeout() throws {
+        let startup = try XCTUnwrap(makeEngine().config())
+        XCTAssertEqual(startup.udpIdleTimeoutMs, 0)
+        XCTAssertEqual(TransparentProxyRuntimePolicy(startup: startup).udpIdleTimeoutMs, 0)
+    }
+
     private func makeEngine() -> RamaTransparentProxyEngineHandle {
         guard
             let engine = RamaTransparentProxyEngineHandle(

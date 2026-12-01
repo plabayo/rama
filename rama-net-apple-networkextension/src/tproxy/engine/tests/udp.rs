@@ -1142,6 +1142,100 @@ fn udp_default_no_max_lifetime_allows_activity_to_reset_idle_timeout() {
     stop_paused_engine(engine);
 }
 
+#[test]
+fn udp_default_quiet_flow_stays_open() {
+    const FLOW_ID: u64 = 0xE1E1_2005;
+    install_close_capture();
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(
+        udp_activity_draining_handler(received_tx),
+    ))
+    .with_runtime_factory(paused_test_runtime)
+    .build()
+    .expect("build engine");
+    let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
+    let mut meta = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp);
+    meta.flow_id = FLOW_ID;
+
+    let SessionFlowAction::Intercept(mut session) =
+        engine.new_udp_session(meta, |_| {}, |_| {}, move || _ = closed_tx.send(()))
+    else {
+        panic!("expected intercept session");
+    };
+    session.activate();
+
+    engine.rt.as_ref().unwrap().block_on_borrowed(async {
+        session.on_client_datagram(b"first", None);
+        tokio::time::timeout(Duration::from_millis(1), received_rx.recv())
+            .await
+            .expect("service must consume the first datagram")
+            .expect("activity receiver must stay open");
+        tokio::time::advance(Duration::from_mins(10)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !session.service_task.as_ref().unwrap().is_finished(),
+            "a quiet UDP flow must not be closed by a default timer"
+        );
+        session.on_client_datagram(b"later", None);
+        tokio::time::timeout(Duration::from_millis(1), received_rx.recv())
+            .await
+            .expect("service must still receive after a long quiet period")
+            .expect("activity receiver must stay open");
+    });
+    assert_eq!(
+        closed_rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+    assert!(!flow_was_closed(FLOW_ID));
+    session.on_client_close();
+    stop_paused_engine(engine);
+}
+
+#[test]
+fn udp_explicit_idle_timeout_closes_quiet_flow_at_expiry() {
+    const FLOW_ID: u64 = 0xE1E1_2006;
+    install_close_capture();
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(
+        udp_activity_draining_handler(received_tx),
+    ))
+    .with_runtime_factory(paused_test_runtime)
+    .with_udp_idle_timeout(Duration::from_secs(60))
+    .build()
+    .expect("build engine");
+    let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
+    let mut meta = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp);
+    meta.flow_id = FLOW_ID;
+
+    let SessionFlowAction::Intercept(mut session) =
+        engine.new_udp_session(meta, |_| {}, |_| {}, move || _ = closed_tx.send(()))
+    else {
+        panic!("expected intercept session");
+    };
+    session.activate();
+
+    engine.rt.as_ref().unwrap().block_on_borrowed(async {
+        session.on_client_datagram(b"first", None);
+        tokio::time::timeout(Duration::from_millis(1), received_rx.recv())
+            .await
+            .expect("service must consume the first datagram")
+            .expect("activity receiver must stay open");
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(!session.service_task.as_ref().unwrap().is_finished());
+        tokio::time::timeout(Duration::from_secs(2), session.service_task.take().unwrap())
+            .await
+            .expect("idle timeout must close the quiet flow at expiry")
+            .expect("UDP task");
+    });
+    closed_rx
+        .try_recv()
+        .expect("idle timeout must notify close");
+    assert_eq!(flow_close_reason(FLOW_ID).as_deref(), Some("idle_timeout"));
+    session.on_client_close();
+    stop_paused_engine(engine);
+}
+
 /// End-to-end UDP loopback: client sends a datagram, the service
 /// (owning egress) sends it via `send_to`, a real loopback UDP
 /// "server" replies, and the reply is delivered back through
