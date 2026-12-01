@@ -228,18 +228,15 @@ fn load_ca_certificate(
         "Loading CA certificate for server verification"
     );
 
-    let ca_pem = std::fs::read_to_string(cacert_path)
-        .map_err(|e| format!("Failed to read CA certificate file: {e}"))?;
+    let ca_pem = std::fs::read_to_string(cacert_path).context("read CA certificate file")?;
 
-    let ca_cert = X509::from_pem(ca_pem.as_bytes())
-        .map_err(|e| format!("Failed to parse CA certificate: {e}"))?;
+    let ca_cert = X509::from_pem(ca_pem.as_bytes()).context("parse CA certificate")?;
 
-    let mut store_builder =
-        X509StoreBuilder::new().map_err(|e| format!("Failed to create certificate store: {e}"))?;
+    let mut store_builder = X509StoreBuilder::new().context("create certificate store")?;
 
     store_builder
         .add_cert(ca_cert)
-        .map_err(|e| format!("Failed to add CA certificate to store: {e}"))?;
+        .context("add CA certificate to store")?;
 
     tls_config.set_server_verify_cert_store(store_builder.build().into());
     tracing::info!("CA certificate loaded and added to trust store");

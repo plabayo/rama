@@ -12,7 +12,7 @@
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use rama::{
-    error::{BoxError, ErrorContext as _},
+    error::{BoxError, CauseExt as _, ErrorContext as _},
     rt::OwnedRuntime,
 };
 
@@ -154,7 +154,7 @@ fn main() -> Result<(), BoxError> {
     if let Err(err) = result {
         eprintln!("🚩 exit with error: {}", display_text(&err.to_string()));
         let exit_code = err
-            .downcast_ref::<ErrorWithExitCode>()
+            .find_cause::<ErrorWithExitCode>()
             .map(|err| err.code)
             .unwrap_or(1);
         std::process::exit(exit_code);

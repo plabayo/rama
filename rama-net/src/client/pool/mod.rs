@@ -305,12 +305,7 @@ where
                 pool.get_conn(&conn_id, input.extensions(), None).await
             };
 
-            match pool_result.map_err(|error| match error.downcast::<ConnectionError>() {
-                // Such as the connect it waited for failing: classified already.
-                Ok(error) => *error,
-                Err(error) => ConnectionError::local(error, ConnectionErrorKind::Internal)
-                    .context("pooled connector: acquire connection"),
-            })? {
+            match pool_result.map_err(acquire_error)? {
                 ConnectionResult::Connection(conn) => {
                     #[cfg(feature = "dial9")]
                     dial9::selected(true);
@@ -406,5 +401,49 @@ impl<S, P: Clone, R: Clone> Layer<S> for PooledConnectorLayer<P, R> {
     }
 }
 
+/// A failed checkout keeps the classification it carries, such as from the
+/// connect it waited for, also when context was added on the way.
+fn acquire_error(error: BoxError) -> ConnectionError {
+    if ConnectionError::classification_in_source_chain(error.as_ref()).is_some() {
+        ConnectionError::from(error)
+    } else {
+        ConnectionError::local(error, ConnectionErrorKind::Internal)
+            .context("pooled connector: acquire connection")
+    }
+}
+
 #[cfg(test)]
 mod reuse_tests;
+
+#[cfg(test)]
+mod tests {
+    use rama_core::error::{BoxErrorExt as _, ErrorExt as _};
+
+    use super::*;
+    use crate::client::ConnectionErrorDomain;
+
+    #[test]
+    fn a_classified_failure_keeps_its_classification_through_context() {
+        let failed = || {
+            ConnectionError::transport(
+                BoxError::from_static_str("refused"),
+                ConnectionErrorKind::Rejected,
+            )
+        };
+        for error in [
+            failed().into_box_error(),
+            failed().into_box_error().context("waited"),
+        ] {
+            let error = acquire_error(error);
+            assert_eq!(error.domain(), ConnectionErrorDomain::Transport);
+            assert_eq!(error.kind(), ConnectionErrorKind::Rejected);
+        }
+    }
+
+    #[test]
+    fn an_unclassified_failure_is_internal() {
+        let error = acquire_error(BoxError::from_static_str("storage failed"));
+        assert_eq!(error.domain(), ConnectionErrorDomain::Local);
+        assert_eq!(error.kind(), ConnectionErrorKind::Internal);
+    }
+}

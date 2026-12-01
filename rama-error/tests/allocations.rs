@@ -1,12 +1,13 @@
-//! Heap allocations made by the common ways of creating an error.
+//! Heap allocations made by the common ways of creating and rendering an error.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    fmt::Write as _,
     hint::black_box,
 };
 
-use rama_error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _};
+use rama_error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _, ErrorList};
 
 struct Counting;
 
@@ -135,4 +136,19 @@ fn lazy_context_on_success_allocates_nothing() {
         }),
         1
     );
+}
+
+#[test]
+fn rendering_a_list_with_identical_failures_allocates_nothing() {
+    let refused = || BoxError::from_static_str("refused").context_field("port", 443u16);
+    let list: ErrorList = [refused(), io().into_box_error(), refused(), refused()]
+        .into_iter()
+        .collect();
+    let mut out = String::with_capacity(4096);
+    ALLOCATIONS.with(|allocations| allocations.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    write!(out, "{list} {list:#} {list:?}").unwrap();
+    COUNTING.with(|counting| counting.set(false));
+    assert_eq!(ALLOCATIONS.with(Cell::get), 0, "{out}");
+    assert!(out.contains(r#"refused | port="443" (×3)"#), "{out}");
 }

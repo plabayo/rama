@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use parking_lot::RwLock;
 use rama::{
-    error::BoxError,
+    error::{BoxError, CauseExt as _},
     telemetry::tracing,
     ua::profile::{
         capture::{
@@ -143,13 +143,13 @@ impl CollectionCounters {
     /// count attempts; the terminal counters count retired observations.
     fn admission_failed(&self, error: &BoxError) {
         increment(&self.admission_failures);
-        if error.downcast_ref::<ProfileDataError>().is_some() {
+        if error.has_cause::<ProfileDataError>() {
             self.rejected_attempt(error);
         }
     }
 
     fn rejected_attempt(&self, error: &BoxError) {
-        increment(match error.downcast_ref::<ProfileDataError>() {
+        increment(match error.find_cause::<ProfileDataError>() {
             Some(ProfileDataError::Expired) => &self.expired,
             Some(ProfileDataError::LimitExceeded(_)) => &self.storage_limits,
             Some(_) => &self.invalid_capture,

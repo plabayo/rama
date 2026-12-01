@@ -2,7 +2,11 @@ use core::{fmt, future::Future};
 use std::pin::pin;
 
 use rama_core::{
-    Service, bytes::Bytes, error::BoxError, extensions::ExtensionsRef, futures::StreamExt as _,
+    Service,
+    bytes::Bytes,
+    error::{BoxError, CauseExt as _},
+    extensions::ExtensionsRef,
+    futures::StreamExt as _,
     io::Io,
 };
 
@@ -334,16 +338,8 @@ where
     }
 }
 
-fn is_extension_method_not_implemented(mut error: &(dyn std::error::Error + 'static)) -> bool {
-    loop {
-        if error.is::<ExtensionMethodNotImplemented>() {
-            return true;
-        }
-        let Some(source) = error.source() else {
-            return false;
-        };
-        error = source;
-    }
+fn is_extension_method_not_implemented(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.has_cause::<ExtensionMethodNotImplemented>()
 }
 
 async fn write_extension_fallback<IO>(

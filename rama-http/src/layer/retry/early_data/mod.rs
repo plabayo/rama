@@ -21,7 +21,7 @@ use crate::{
     request::Parts,
 };
 use rama_core::{
-    error::error_chain,
+    error::CauseExt as _,
     extensions::{Extensions, ExtensionsRef, Ingress},
 };
 use rama_net::tls::{EarlyDataPermit, ForbidEarlyData};
@@ -32,7 +32,7 @@ use std::{error::Error, sync::Arc};
 /// Pass `error.as_ref()` for a boxed error, or `&error` for a concrete error.
 #[must_use]
 pub fn is_early_data_rejected(error: &(dyn Error + 'static)) -> bool {
-    error_chain(error).any(|error| error.is::<EarlyDataRejected>())
+    error.has_cause::<EarlyDataRejected>()
 }
 
 /// Prepare only safe, truly empty requests for automatic early-data recovery.

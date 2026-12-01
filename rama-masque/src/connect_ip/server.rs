@@ -4,8 +4,12 @@ use super::{
 };
 use crate::limits::TunnelLimits;
 use rama_core::{
-    Service, error::BoxError, extensions::ExtensionsRef as _, futures::StreamExt as _,
-    graceful::WeakScope, telemetry::tracing,
+    Service,
+    error::{BoxError, CauseExt as _},
+    extensions::ExtensionsRef as _,
+    futures::StreamExt as _,
+    graceful::WeakScope,
+    telemetry::tracing,
 };
 use rama_dns::client::{
     GlobalDnsResolver,
@@ -288,7 +292,7 @@ pub(super) async fn resolve_scope<R: DnsAddressResolver>(
                 let address = match result {
                     Ok(address) => address,
                     Err(error) => {
-                        if error.into_box_error().is::<DnsAnswerLimitReached>() {
+                        if error.has_cause::<DnsAnswerLimitReached>() {
                             return Err(ProxyErrorType::DnsError);
                         }
                         continue;

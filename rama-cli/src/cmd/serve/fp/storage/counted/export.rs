@@ -1,6 +1,7 @@
 //! Bounded, read-only profile snapshots for the common Rust analyzer.
 
 use rama::{
+    error::CauseExt as _,
     telemetry::tracing,
     ua::profile::{
         analysis::profile::{
@@ -480,7 +481,7 @@ pub(in super::super) async fn load_profile(
     .await;
     let (evidence, seed, truncation) = result.map_err(|error| {
         if let Some(ProfileDataError::LimitExceeded(reason)) =
-            error.downcast_ref::<ProfileDataError>()
+            error.find_cause::<ProfileDataError>()
         {
             BoxError::from(ProfileReadLimit { reason })
         } else {

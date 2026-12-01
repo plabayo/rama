@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use super::*;
-use rama::ua::profile::format::canonical::ProfileDataError;
+use rama::{error::error_chain, ua::profile::format::canonical::ProfileDataError};
 
 #[derive(Clone, Copy)]
 pub(super) enum Rejection {
@@ -98,8 +98,8 @@ impl RejectedRevision {
     }
 }
 
-pub(super) fn error_category(mut error: &(dyn Error + 'static)) -> &'static str {
-    loop {
+pub(super) fn error_category(error: &(dyn Error + 'static)) -> &'static str {
+    for error in error_chain(error) {
         if let Some(error) = error.downcast_ref::<ProfileDataError>() {
             return match error {
                 ProfileDataError::LimitExceeded(_) => "quota",
@@ -109,9 +109,6 @@ pub(super) fn error_category(mut error: &(dyn Error + 'static)) -> &'static str 
         if error.is::<tokio_postgres::Error>() {
             return "database";
         }
-        let Some(source) = error.source() else {
-            return "system";
-        };
-        error = source;
     }
+    "system"
 }

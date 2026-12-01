@@ -145,7 +145,7 @@ impl StagedProfiles {
 
     fn write(mut self, entry: ProfileArchiveEntry) -> Result<Self, BoxError> {
         self.file = self.file.write_profile(entry).map_err(|error| {
-            if error.downcast_ref::<ProfileDataError>().is_some() {
+            if error.has_cause::<ProfileDataError>() {
                 BoxError::from(IoError::new(ErrorKind::InvalidInput, error))
             } else {
                 error
