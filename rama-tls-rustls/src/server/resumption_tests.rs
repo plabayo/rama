@@ -324,8 +324,9 @@ async fn eventually(done: impl Fn() -> bool) {
     .expect("condition reached");
 }
 
-/// Each client handshake leases its sink through the connector's cached configuration,
-/// idle in between; the acceptor's shared configuration is in use while it can serve.
+/// Each client connection leases its sink through the connector's cached configuration
+/// for as long as its stream lives, idle in between; each served connection does the
+/// same, and the acceptor's shared configuration is in use while it can serve.
 #[tokio::test]
 async fn keylog_sinks_are_leased_by_their_users() {
     let auth = server_auth();
@@ -351,7 +352,7 @@ async fn keylog_sinks_are_leased_by_their_users() {
 
     assert!(!resumed(&connector).await);
     assert!(client_sink.lines() > 0);
-    assert_eq!(client_sink.users(), 0, "a finished handshake is no user");
+    assert_eq!(client_sink.users(), 0, "a closed connection is no user");
     assert!(
         Arc::strong_count(&client_dyn) > 2,
         "the connector's cached configuration retains the idle sink"
@@ -370,6 +371,22 @@ async fn keylog_sinks_are_leased_by_their_users() {
     assert_eq!(client_sink.acquires(), 2);
     eventually(|| server_sink.users() == 1).await;
     assert!(server_sink.lines() > first.1);
+
+    // A live connection is a user on both sides until its stream is dropped.
+    let request = ConnectRequest::new(HostWithPort::localhost_domain_https())
+        .with_application_protocol(Protocol::HTTPS);
+    let mut conn = timeout(Duration::from_secs(5), connector.serve(request))
+        .await
+        .unwrap()
+        .unwrap()
+        .conn;
+    conn.write_all(b"x").await.unwrap();
+    assert_eq!(conn.read_u8().await.unwrap(), b'x');
+    assert_eq!(client_sink.users(), 1, "the open connection is a user");
+    eventually(|| server_sink.users() == 2).await;
+    drop(conn);
+    assert_eq!(client_sink.users(), 0);
+    eventually(|| server_sink.users() == 1).await;
 
     // The acceptor lives in the dialer of the connector.
     drop(connector);

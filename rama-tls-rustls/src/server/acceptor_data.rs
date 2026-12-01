@@ -37,8 +37,9 @@ pub struct TlsAcceptorData {
     pub(super) server_config: ServerConfig,
     pub(super) client_verifier: Option<Arc<dyn ClientCertVerifier>>,
     pub(super) resumption_safe: bool,
-    /// Keeps the configuration's keylog sink in use for as long as this data can serve.
-    _keylog: Option<KeyLogLease>,
+    /// Keeps the configuration's keylog sink in use for as long as this data can serve;
+    /// a connection takes its copy into its stream.
+    pub(super) keylog: Option<KeyLogLease>,
 }
 
 #[derive(Clone)]
@@ -86,7 +87,7 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for TlsAcceptorData {
                 server_config: ServerConfig::Async(dynamic.0.clone()),
                 client_verifier: None,
                 resumption_safe: false,
-                _keylog: None,
+                keylog: None,
             })
         } else {
             let (config, client_verifier, keylog) = build_server_config_inner(&value, None)?;
@@ -94,7 +95,7 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for TlsAcceptorData {
                 server_config: ServerConfig::Stored(Arc::new(config)),
                 client_verifier,
                 resumption_safe: value.modify.is_none(),
-                _keylog: keylog.map(KeyLogLease::new),
+                keylog: keylog.map(KeyLogLease::new),
             })
         }
     }
@@ -308,7 +309,7 @@ impl From<Arc<rustls::ServerConfig>> for TlsAcceptorData {
             server_config: ServerConfig::Stored(value),
             client_verifier: None,
             resumption_safe: false,
-            _keylog: None,
+            keylog: None,
         }
     }
 }
@@ -325,7 +326,7 @@ impl<D: DynamicConfigProvider> From<Arc<D>> for TlsAcceptorData {
             server_config: ServerConfig::Async(value),
             client_verifier: None,
             resumption_safe: false,
-            _keylog: None,
+            keylog: None,
         }
     }
 }

@@ -45,11 +45,11 @@ pub(crate) struct TlsConnectorData {
     pub verification_enabled: bool,
     pub server_name: Option<ServerName>,
     pub store_server_certificate_chain: bool,
-    /// The handshake using this data is a user of the configuration's keylog sink.
+    /// The connection using this data is a user of the configuration's keylog sink.
     pub keylog: Option<KeyLogLease>,
 }
 
-/// A native configuration with the keylog sink it feeds, which each handshake leases.
+/// A native configuration with the keylog sink it feeds, which each connection leases.
 #[derive(Clone, Debug)]
 pub(super) struct NativeClientConfig {
     pub(super) config: Arc<ClientConfig>,

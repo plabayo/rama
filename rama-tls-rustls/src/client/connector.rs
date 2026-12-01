@@ -268,13 +268,15 @@ where
             app_protocol,
         );
 
-        let connector_data = self
+        let mut connector_data = self
             .connector_data(input.extensions(), app_protocol)
             .await
             .map_err(|error| {
                 ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                     .context("TlsConnector(auto): build connector configuration")
             })?;
+        // Held through the handshake, then by the stream for the connection's lifetime.
+        let keylog = connector_data.keylog.take();
 
         let fallback_server_name = transport_server_name(&connector_data, server_host)?;
         let scope =
@@ -296,7 +298,7 @@ where
             app_protocol,
         );
 
-        let conn = AutoTlsStream::secure(stream);
+        let conn = AutoTlsStream::secure(stream).with_keylog_lease(keylog);
         #[cfg(feature = "http")]
         set_target_http_version(
             app_protocol,
@@ -359,13 +361,15 @@ where
         let server_host = &authority.host;
 
         let app_protocol = input.target_protocol();
-        let connector_data = self
+        let mut connector_data = self
             .connector_data(input.extensions(), app_protocol)
             .await
             .map_err(|error| {
                 ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                     .context("TlsConnector(secure): build connector configuration")
             })?;
+        // Held through the handshake, then by the stream for the connection's lifetime.
+        let keylog = connector_data.keylog.take();
 
         let fallback_server_name = transport_server_name(&connector_data, server_host)?;
         let scope =
@@ -380,7 +384,7 @@ where
                     .context("TlsConnector(secure): TLS handshake")
             })?;
 
-        let conn = TlsStream::new(conn);
+        let conn = TlsStream::new(conn).with_keylog_lease(keylog);
         #[cfg(feature = "http")]
         set_target_http_version(
             app_protocol,
@@ -556,8 +560,6 @@ impl<S, K> TlsConnector<S, K> {
                     .context("server identity missing")?,
             ))?;
 
-            // This handshake is a user of the configuration's keylog sink until it ends.
-            let _keylog = connector_data.keylog;
             let connector = RustlsConnector::from(connector_data.client_config);
 
             #[cfg(feature = "dial9")]
