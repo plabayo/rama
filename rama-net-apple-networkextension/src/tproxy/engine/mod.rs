@@ -175,7 +175,9 @@ impl std::fmt::Display for DecisionDeadlineAction {
 /// Default for the [`TransparentProxyEngineBuilder::tcp_flow_buffer_size`]
 /// setter. This bounds each borrowed Rust→Swift TCP byte callback; the actual
 /// limit is the smaller of this value and Swift's configured write-pump cap.
-const DEFAULT_TCP_FLOW_BUFFER_SIZE: usize = kib(16);
+/// It matches the default TCP payload view, so a full TLS record (16 KiB plus
+/// record overhead) crosses in one callback.
+const DEFAULT_TCP_FLOW_BUFFER_SIZE: usize = kib(64);
 /// Number of `Bytes` chunks each TCP per-flow channel (ingress and egress)
 /// buffers before backpressuring Swift. Each chunk is whatever Swift hands
 /// us in one `flow.readData` / `connection.receive` callback (typically

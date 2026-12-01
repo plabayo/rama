@@ -101,7 +101,7 @@ where
         /// Maximum bytes handed to one borrowed Rust→Swift TCP write
         /// callback. The effective limit is the smaller of this value and
         /// [`TransparentProxyConfig::tcp_write_pump_max_pending_bytes`].
-        /// `None` uses the 16 KiB default.
+        /// `None` uses the 64 KiB default.
         ///
         /// [`TransparentProxyConfig::tcp_write_pump_max_pending_bytes`]: crate::tproxy::TransparentProxyConfig::tcp_write_pump_max_pending_bytes
         pub fn tcp_flow_buffer_size(mut self, size: Option<usize>) -> Self

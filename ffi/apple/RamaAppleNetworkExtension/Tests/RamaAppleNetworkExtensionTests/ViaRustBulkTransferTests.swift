@@ -157,13 +157,17 @@ final class ViaRustBulkTransferTests: XCTestCase {
         h.drain()
         h.session.flowQueue.sync { h.session.closeClientAfterRustDrain() }
         h.drain()
-        for _ in chunks {
+        // Chunks queued behind an in-flight write share the next one.
+        var completions = 0
+        while h.flow.pendingWriteCompletionCount > 0 {
             h.advance(300_000)
             XCTAssertFalse(h.session.ctx.isDone)
             XCTAssertEqual(h.flow.closeWriteCallCount, 0)
             h.complete()
+            completions += 1
         }
-        XCTAssertEqual(h.flow.writes, chunks)
+        XCTAssertGreaterThan(completions, 1, "progress spans several stall windows")
+        XCTAssertEqual(Data(h.flow.writes.joined()), Data(chunks.joined()))
         XCTAssertEqual(h.flow.closeWriteCallCount, 1)
         XCTAssertNil(h.flow.lastCloseWriteError)
         XCTAssertEqual(h.budget.snapshot().retainedBytes, 0)
@@ -230,12 +234,14 @@ final class ViaRustBulkTransferTests: XCTestCase {
                                "the source reset must survive the writer timeout")
                 h.complete()
             } else {
-                for index in chunks.indices {
-                    if index > 0 { h.advance(300_000) }
+                var completions = 0
+                while h.flow.pendingWriteCompletionCount > 0 {
+                    if completions > 0 { h.advance(300_000) }
                     XCTAssertEqual(h.flow.closeWriteCallCount, 0)
                     h.complete()
+                    completions += 1
                 }
-                XCTAssertEqual(h.flow.writes, chunks)
+                XCTAssertEqual(Data(h.flow.writes.joined()), Data(chunks.joined()))
                 XCTAssertEqual(h.flow.closeWriteCallCount, 1)
                 XCTAssertEqual((h.flow.lastCloseWriteError as NSError?)?.code, error.code)
             }

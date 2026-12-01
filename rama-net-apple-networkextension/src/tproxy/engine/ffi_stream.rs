@@ -402,7 +402,10 @@ impl Drop for FfiBridgeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tproxy::engine::DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT;
+    use crate::tproxy::{
+        TransparentProxyConfig,
+        engine::{DEFAULT_TCP_FLOW_BUFFER_SIZE, DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT},
+    };
     use std::assert_matches;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
     use std::task::{Context, Wake, Waker};
@@ -781,6 +784,38 @@ mod tests {
             counters.snapshot(BridgeDirection::Ingress).1,
             payload.len() as u64
         );
+    }
+
+    #[tokio::test]
+    async fn default_limit_keeps_a_full_tls_record_in_one_sink_callback() {
+        // TLS 1.3 record: 5-byte header, 16 KiB plaintext, content type, 16-byte tag.
+        const TLS_RECORD_LEN: usize = 5 + rama_utils::octets::kib(16) + 1 + 16;
+        let default_limit = DEFAULT_TCP_FLOW_BUFFER_SIZE
+            .min(TransparentProxyConfig::new().tcp_write_pump_max_pending_bytes());
+        let (_tx, rx) = mpsc::channel::<Bytes>(4);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink_observed = observed.clone();
+        let sink: BytesStatusSink = Arc::new(move |chunk: &[u8]| {
+            sink_observed.lock().push(chunk.len());
+            TcpDeliverStatus::Accepted
+        });
+        let mut s = FfiBridgeStream::new(
+            rx,
+            sink,
+            noop(),
+            noop(),
+            Arc::new(TcpPerFlowSignals::new()),
+            Arc::new(TcpFlowByteCounters::default()),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            BridgeDirection::Ingress,
+            Duration::from_secs(60),
+            default_limit,
+        );
+
+        s.write_all(&[0xA5; TLS_RECORD_LEN]).await.unwrap();
+
+        assert_eq!(&*observed.lock(), &[TLS_RECORD_LEN]);
     }
 
     #[tokio::test]
