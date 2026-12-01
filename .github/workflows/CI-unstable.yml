@@ -794,13 +794,11 @@ jobs:
       with:
         key: macos-latest-nightly-docsrs-bindings
         env-vars: RUST_TOOLCHAIN
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: just
     - name: Generate docs.rs Apple bindings
-      env:
-        RAMA_UPDATE_DOCSRS_BINDINGS: ${{ github.run_id }}
-      run: |
-        cargo check --locked \
-          -p rama-net-apple-networkextension \
-          -p rama-net-apple-xpc
+      run: just generate-docsrs-bindings
     - name: Export tracked source changes as data
       id: patch
       shell: bash
@@ -862,4 +860,139 @@ jobs:
           gh pr edit "$pr" --title "Refresh docs.rs Apple bindings" --body-file "$body"
         else
           gh pr create --base main --head "$branch" --title "Refresh docs.rs Apple bindings" --body-file "$body"
+        fi
+
+  refresh-tcp-info-bindings-linux:
+    permissions:
+      contents: read
+    name: refresh Linux TCP info bindings
+    # A manual run may name the jobs it wants; any other run takes them all.
+    if: ${{ (inputs.only == '' || contains(format(' {0} ', inputs.only), ' refresh-tcp-info-bindings-linux ') || contains(format(' {0} ', inputs.only), ' refresh-tcp-info-bindings-pr ')) && (github.ref == 'refs/heads/main') }}
+    needs: precheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: stable
+        components: rustfmt
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: just
+    - name: Install kernel headers and libclang
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends linux-libc-dev libclang-dev
+    - name: Generate TCP info bindings
+      run: just generate-tcp-info-bindings
+    - name: Export tracked source changes as data
+      id: patch
+      shell: bash
+      run: |
+        set -euo pipefail
+        git diff --binary HEAD -- rama-net/src/socket/tcp/linux_bindings.rs > "$RUNNER_TEMP/changes.patch"
+        if [[ -s "$RUNNER_TEMP/changes.patch" ]]; then
+          echo 'has_changes=true' >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.patch.outputs.has_changes == 'true'
+      with:
+        name: refresh-tcp-info-bindings-linux-patch
+        path: ${{ runner.temp }}/changes.patch
+        if-no-files-found: error
+        retention-days: 1
+    outputs:
+      has-changes: ${{ steps.patch.outputs.has_changes }}
+
+  refresh-tcp-info-bindings-apple:
+    permissions:
+      contents: read
+    name: refresh Apple TCP info bindings
+    # A manual run may name the jobs it wants; any other run takes them all.
+    if: ${{ (inputs.only == '' || contains(format(' {0} ', inputs.only), ' refresh-tcp-info-bindings-apple ') || contains(format(' {0} ', inputs.only), ' refresh-tcp-info-bindings-pr ')) && (github.ref == 'refs/heads/main') }}
+    needs: precheck
+    runs-on: macos-latest
+    concurrency:
+      group: rama-macos-slot-2
+      cancel-in-progress: false
+      queue: max
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: stable
+        components: rustfmt
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      with:
+        tool: just
+    - name: Generate TCP info bindings
+      run: just generate-tcp-info-bindings
+    - name: Export tracked source changes as data
+      id: patch
+      shell: bash
+      run: |
+        set -euo pipefail
+        git diff --binary HEAD -- rama-net/src/socket/tcp/apple_bindings.rs > "$RUNNER_TEMP/changes.patch"
+        if [[ -s "$RUNNER_TEMP/changes.patch" ]]; then
+          echo 'has_changes=true' >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.patch.outputs.has_changes == 'true'
+      with:
+        name: refresh-tcp-info-bindings-apple-patch
+        path: ${{ runner.temp }}/changes.patch
+        if-no-files-found: error
+        retention-days: 1
+    outputs:
+      has-changes: ${{ steps.patch.outputs.has_changes }}
+
+  refresh-tcp-info-bindings-pr:
+    needs: [refresh-tcp-info-bindings-linux, refresh-tcp-info-bindings-apple]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (inputs.only == '' || contains(format(' {0} ', inputs.only), ' refresh-tcp-info-bindings-pr ')) &&
+      ((needs.refresh-tcp-info-bindings-linux.result == 'success' && needs.refresh-tcp-info-bindings-linux.outputs.has-changes == 'true') ||
+      (needs.refresh-tcp-info-bindings-apple.result == 'success' && needs.refresh-tcp-info-bindings-apple.outputs.has-changes == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: refresh-tcp-info-bindings-*-patch
+        path: ${{ runner.temp }}/generated-patch
+    - name: Open a reviewable PR without running generated code
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        branch="ci/tcp-info-bindings"
+        for patch in "$RUNNER_TEMP"/generated-patch/*/changes.patch; do
+          git apply --index --include=rama-net/src/socket/tcp/linux_bindings.rs --include=rama-net/src/socket/tcp/apple_bindings.rs "$patch"
+        done
+        if git diff --cached --quiet; then exit 0; fi
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git -c core.hooksPath=/dev/null commit -m "Refresh TCP info bindings"
+        gh auth setup-git
+        if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+          git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+        fi
+        git push --force-with-lease origin "HEAD:refs/heads/$branch"
+        body="$RUNNER_TEMP/pr-body.md"
+        printf 'Generated source changes from %s/%s/actions/runs/%s. Review before merging.\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$body"
+        pr=$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number // empty')
+        if [[ -n "$pr" ]]; then
+          gh pr edit "$pr" --title "Refresh TCP info bindings" --body-file "$body"
+        else
+          gh pr create --base main --head "$branch" --title "Refresh TCP info bindings" --body-file "$body"
         fi

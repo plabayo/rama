@@ -405,16 +405,21 @@ impl From<TcpKeepAlive> for SocketTcpKeepAlive {
 }
 
 impl SocketOptions {
-    /// Create a default TCP [`SocketOptions`], with `TCP_NODELAY` on.
+    /// Create a default TCP [`SocketOptions`], with `TCP_NODELAY` on and, where
+    /// supported, `TCP_NOTSENT_LOWAT` at [`DEFAULT_NOTSENT_LOWAT`].
     ///
     /// Set [`Self::tcp_no_delay`] to `Some(false)` to keep Nagle's algorithm,
-    /// or to `None` to leave the operating system default.
+    /// or either option to `None` to leave the operating system default.
+    ///
+    /// [`DEFAULT_NOTSENT_LOWAT`]: super::tcp::DEFAULT_NOTSENT_LOWAT
     #[inline]
     #[must_use]
     pub fn default_tcp() -> Self {
         Self {
             // Request/response traffic otherwise waits on the peer's delayed ACK.
             tcp_no_delay: Some(true),
+            #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+            tcp_notsent_lowat: Some(super::tcp::DEFAULT_NOTSENT_LOWAT),
             ..Default::default()
         }
     }
@@ -1038,6 +1043,16 @@ pub struct SocketOptions {
     /// approximately 49.71 days.
     pub tcp_user_timeout: Option<Duration>,
 
+    #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple")))
+    )]
+    /// Set the value of the `TCP_NOTSENT_LOWAT` option on this [`Socket`].
+    ///
+    /// See [`super::tcp::set_tcp_notsent_lowat`].
+    pub tcp_notsent_lowat: Option<u32>,
+
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     #[cfg_attr(
         docsrs,
@@ -1402,6 +1417,11 @@ impl SocketOptions {
             {
                 socket.set_freebind_v6(freebind_ipv6)?;
             }
+        }
+
+        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+        if let Some(lowat) = self.tcp_notsent_lowat {
+            super::tcp::set_tcp_notsent_lowat(&socket, lowat)?;
         }
 
         #[cfg(target_os = "linux")]

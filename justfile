@@ -585,6 +585,17 @@ publish *ARGS:
 update-deps:
     bash scripts/update-deps.sh
 
+# Regenerate rama-net's vendored TCP info bindings from this host's headers (Linux or macOS).
+generate-tcp-info-bindings:
+    bash scripts/generate-tcp-info-bindings.sh
+
+# A fresh value makes their build scripts run again despite a warm cache.
+# Regenerate the vendored docs.rs bindings of the Apple crates (macOS only).
+generate-docsrs-bindings:
+    RAMA_UPDATE_DOCSRS_BINDINGS="$(date +%s)" cargo check --locked \
+        -p rama-net-apple-networkextension \
+        -p rama-net-apple-xpc
+
 oss-endpoint-healthcheck:
     bash rama-fp/infra/scripts/remote-healthcheck.sh
 

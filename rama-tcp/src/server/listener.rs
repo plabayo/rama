@@ -9,6 +9,8 @@ use rama_core::telemetry::tracing::{self, Instrument, trace_root_span};
 use rama_net::address::SocketAddress;
 use rama_net::conn::{AcceptBackoff, PolledAcceptBackoff};
 use rama_net::socket::core::SockRef;
+#[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+use rama_net::socket::tcp::{DEFAULT_NOTSENT_LOWAT, set_tcp_notsent_lowat};
 use rama_net::stream::Socket;
 use rama_net::stream::SocketInfo;
 use std::pin::{Pin, pin};
@@ -59,7 +61,8 @@ impl TcpListenerBuilder {
     /// to this listener. The port allocated can be queried via the `local_addr`
     /// method.
     ///
-    /// Accepted connections have `TCP_NODELAY` on. Bind a socket built with your
+    /// Accepted connections have `TCP_NODELAY` on and, where supported,
+    /// `TCP_NOTSENT_LOWAT` at its rama default. Bind a socket built with your
     /// own [`SocketOptions`](rama_net::socket::SocketOptions) via `bind_socket`, or
     /// apply `TcpStreamOptions` per accepted stream, to choose otherwise.
     pub async fn bind_address<A: TryInto<SocketAddress, Error: Into<BoxError>>>(
@@ -71,10 +74,13 @@ impl TcpListenerBuilder {
         let inner = TokioTcpListener::bind(tokio_socket_addr)
             .await
             .map_err(Into::<BoxError>::into)?;
-        // Accepted sockets inherit it, matching `SocketOptions::default_tcp`.
+        // Accepted sockets inherit these, matching `SocketOptions::default_tcp`.
         SockRef::from(&inner)
             .set_tcp_nodelay(true)
             .context("set TCP_NODELAY on tcp listener")?;
+        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+        set_tcp_notsent_lowat(&inner, DEFAULT_NOTSENT_LOWAT)
+            .context("set TCP_NOTSENT_LOWAT on tcp listener")?;
 
         if let Some(ttl) = self.ttl {
             inner.set_ttl(ttl).context("set ttl on tcp listener")?;
@@ -152,7 +158,8 @@ impl TcpListener {
     /// to this listener. The port allocated can be queried via the `local_addr`
     /// method.
     ///
-    /// Accepted connections have `TCP_NODELAY` on. Bind a socket built with your
+    /// Accepted connections have `TCP_NODELAY` on and, where supported,
+    /// `TCP_NOTSENT_LOWAT` at its rama default. Bind a socket built with your
     /// own [`SocketOptions`](rama_net::socket::SocketOptions) via `bind_socket`, or
     /// apply `TcpStreamOptions` per accepted stream, to choose otherwise.
     pub async fn bind_address<A: TryInto<SocketAddress, Error: Into<BoxError>>>(
@@ -602,6 +609,23 @@ mod tests {
             .await
             .unwrap();
         assert!(accepted_nodelay(&listener, None).await);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn bound_address_accepts_with_the_notsent_lowat_default() {
+        let scope = Scope::new();
+        let listener = TcpListener::bind_address("127.0.0.1:0", scope.clone_weak())
+            .await
+            .unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        assert_eq!(
+            rama_net::socket::tcp::tcp_notsent_lowat(&stream).unwrap(),
+            DEFAULT_NOTSENT_LOWAT
+        );
     }
 
     #[tokio::test]

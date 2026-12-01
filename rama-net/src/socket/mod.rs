@@ -30,6 +30,10 @@ mod svc;
 #[doc(inline)]
 pub use svc::SocketService;
 
+pub mod tcp;
+#[doc(inline)]
+pub use tcp::TcpInfo;
+
 #[cfg(target_os = "linux")]
 #[cfg_attr(docsrs, doc(cfg(target_os = "linux")))]
 pub mod linux;
