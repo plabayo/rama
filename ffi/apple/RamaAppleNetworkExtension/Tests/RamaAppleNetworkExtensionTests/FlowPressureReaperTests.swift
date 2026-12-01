@@ -4228,9 +4228,10 @@ final class FlowPressureReaperTests: XCTestCase {
         defer { stateGate.signal() }
         victim.markActiveNow()
         flowGate.signal()
-        pollUntilPressure("victim final check marks a spare") {
-            core.testPressureEvictionBodyRuns == 1
-        }
+        // The body-run hook fires before the final check; only a drained
+        // flow queue orders the natural removal after the spare decision.
+        drain(queue)
+        XCTAssertEqual(core.testPressureEvictionBodyRuns, 1)
         core.removeTcpFlow(natural.flowId)
         stateGate.signal()
         pollUntilPressure("spare accounting finalizes episode") {
