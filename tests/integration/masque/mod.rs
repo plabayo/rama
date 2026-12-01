@@ -80,8 +80,8 @@ use rama::{
     },
     udp::{
         DatagramCapabilities, DatagramDemux, DatagramError, DatagramMetadata,
-        DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, DemuxConfig, DemuxedSocket,
-        PrefixedDatagramSocket, SendDatagram, UdpPacketSender, UdpPacketSocket,
+        DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, DemuxBytes, DemuxConfig,
+        DemuxedSocket, PrefixedDatagramSocket, SendDatagram, UdpPacketSender, UdpPacketSocket,
         proxy::{
             DatagramForwardService, DatagramToProxyBridge, EcnPolicy, PacketErrorPolicy,
             UdpConnector,
@@ -1362,8 +1362,12 @@ fn demux_config() -> DemuxConfig {
         associations: NonZeroUsize::new(16).unwrap(),
         queue: NonZeroUsize::new(64).unwrap(),
         idle_timeout: Duration::from_secs(30),
-        receive_bytes: NonZeroUsize::new(kib(64)).unwrap(),
-        queued_bytes: NonZeroUsize::new(kib(256)).unwrap(),
+        bytes: DemuxBytes::new(
+            NonZeroUsize::new(kib(64)).unwrap(),
+            NonZeroUsize::new(kib(64)).unwrap(),
+            NonZeroUsize::new(kib(256)).unwrap(),
+        )
+        .unwrap(),
     }
 }
 

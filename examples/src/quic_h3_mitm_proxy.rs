@@ -149,8 +149,8 @@ use rama::{
         server::{CertificateSubject, SelfSignedCaConfig},
     },
     udp::{
-        DatagramDemux, DemuxConfig, DemuxedSocket, PrefixedDatagramSocket, UdpPacketSender,
-        UdpPacketSocket,
+        DatagramDemux, DemuxBytes, DemuxConfig, DemuxedSocket, PrefixedDatagramSocket,
+        UdpPacketSender, UdpPacketSocket,
         proxy::{DatagramForwardService, DatagramToProxyBridge, EcnPolicy},
     },
     utils::octets::{kib, mib},
@@ -301,8 +301,11 @@ async fn main() -> Result<(), BoxError> {
             associations: rama::utils::macros::nonzero!(1024),
             queue: rama::utils::macros::nonzero!(64),
             idle_timeout: Duration::from_secs(30),
-            receive_bytes: NonZeroUsize::new(kib(64)).expect("nonzero"),
-            queued_bytes: NonZeroUsize::new(mib(16)).expect("nonzero"),
+            bytes: DemuxBytes::new(
+                NonZeroUsize::new(kib(64)).expect("nonzero"),
+                NonZeroUsize::new(kib(64)).expect("nonzero"),
+                NonZeroUsize::new(mib(16)).expect("nonzero"),
+            )?,
         },
     );
     scope.spawn_task(async move {

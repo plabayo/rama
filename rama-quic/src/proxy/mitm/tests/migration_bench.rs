@@ -4,7 +4,9 @@
 use std::time::Instant;
 
 use rama_net::{address::SocketAddress, stream::Socket as _};
-use rama_udp::{DatagramDemux, DemuxConfig, UdpPacketSocket, proxy::DatagramToProxyBridge};
+use rama_udp::{
+    DatagramDemux, DemuxBytes, DemuxConfig, UdpPacketSocket, proxy::DatagramToProxyBridge,
+};
 use rama_utils::octets::{kib, mib};
 
 use super::*;
@@ -131,8 +133,12 @@ async fn sample(scenario: Scenario, payload_bytes: usize) -> Sample {
             associations: NonZeroUsize::new(scenario.connections * 8).unwrap(),
             queue: rama_utils::macros::nonzero!(256),
             idle_timeout: Duration::from_secs(30),
-            receive_bytes: rama_utils::macros::nonzero!(65536),
-            queued_bytes: NonZeroUsize::new(mib(16)).unwrap(),
+            bytes: DemuxBytes::new(
+                rama_utils::macros::nonzero!(65536),
+                rama_utils::macros::nonzero!(65536),
+                NonZeroUsize::new(mib(16)).unwrap(),
+            )
+            .unwrap(),
         },
     );
     let demux_scope = weak_scope.clone();
