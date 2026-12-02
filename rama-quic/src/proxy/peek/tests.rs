@@ -4,7 +4,7 @@ use rama_core::{
     Service,
     error::{BoxError, BoxErrorExt as _},
     graceful::{Cause, Scope, attach_scope},
-    io::BridgeIo,
+    io::{Bridge, DatagramIo},
     service::service_fn,
 };
 use rama_net::{
@@ -365,20 +365,23 @@ async fn a_bridge_peeks_ingress_and_keeps_the_prepared_egress() {
             keys(),
             service_fn(
                 async |InputWithQuicClientHello {
-                           input: BridgeIo(_ingress, egress),
+                           input: Bridge(_ingress, egress),
                            ..
                        }: InputWithQuicClientHello<
-                    BridgeIo<PrefixedDatagramSocket<MemoryDatagramSocket>, MemoryDatagramSocket>,
+                    Bridge<
+                        DatagramIo<PrefixedDatagramSocket<MemoryDatagramSocket>>,
+                        DatagramIo<MemoryDatagramSocket>,
+                    >,
                 >| { Ok::<_, BoxError>(egress.local_addr().unwrap()) },
             ),
         )
-        .with_fallback(service_fn(
-            async |_: BridgeIo<PrefixedDatagramSocket<_>, _>| {
-                Err::<_, BoxError>(BoxError::from_static_str("unexpected fallback"))
-            },
-        ));
+        .with_fallback(service_fn(async |_: Bridge<_, _>| {
+            Err::<_, BoxError>(BoxError::from_static_str("unexpected fallback"))
+        }));
         assert_eq!(
-            peek.serve(BridgeIo(ingress, egress)).await.unwrap(),
+            peek.serve(Bridge::datagrams(ingress, egress))
+                .await
+                .unwrap(),
             egress_local
         );
     })
@@ -518,10 +521,13 @@ async fn a_peeked_association_is_bridged_with_its_client_hello() {
             keys(),
             DatagramToProxyBridge::extension_connector_target(service_fn(
                 async |InputWithQuicClientHello {
-                           input: BridgeIo(mut ingress, egress),
+                           input: Bridge(mut ingress, egress),
                            peeked,
                        }: InputWithQuicClientHello<
-                    BridgeIo<PrefixedDatagramSocket<MemoryDatagramSocket>, UdpPacketSocket>,
+                    Bridge<
+                        DatagramIo<PrefixedDatagramSocket<MemoryDatagramSocket>>,
+                        DatagramIo<UdpPacketSocket>,
+                    >,
                 >| {
                     Ok::<_, BoxError>((
                         peeked.client_hello.ext_server_domain().is_some(),
@@ -613,7 +619,10 @@ async fn shared_status_shadows_stale_failure_on_quic_and_non_quic_bridges() {
         for packet in &flight {
             deliver(&ingress, &client, packet);
         }
-        type Input = BridgeIo<PrefixedDatagramSocket<MemoryDatagramSocket>, MemoryDatagramSocket>;
+        type Input = Bridge<
+            DatagramIo<PrefixedDatagramSocket<MemoryDatagramSocket>>,
+            DatagramIo<MemoryDatagramSocket>,
+        >;
         let service = PeekQuicClientHelloService::new(
             keys(),
             service_fn(async |input: InputWithQuicClientHello<Input>| {
@@ -640,7 +649,10 @@ async fn shared_status_shadows_stale_failure_on_quic_and_non_quic_bridges() {
             Ok::<_, BoxError>(input.1.local_addr().unwrap())
         }));
         assert_eq!(
-            service.serve(BridgeIo(ingress, egress)).await.unwrap(),
+            service
+                .serve(Bridge::datagrams(ingress, egress))
+                .await
+                .unwrap(),
             address
         );
         assert!(

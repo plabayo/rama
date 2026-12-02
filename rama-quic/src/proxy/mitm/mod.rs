@@ -11,7 +11,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     extensions::{Extensions, ExtensionsRef},
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, DatagramIo, QuicIo},
     telemetry::tracing,
 };
 use rama_crypto::{
@@ -332,11 +332,12 @@ impl<Issuer, S> QuicMitmRelayService<Issuer, S> {
     define_inner_service_accessors!();
 }
 
-impl<Issuer, S, Ingress, Egress> Service<InputWithQuicClientHello<BridgeIo<Ingress, Egress>>>
+impl<Issuer, S, Ingress, Egress>
+    Service<InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>>
     for QuicMitmRelayService<Issuer, S>
 where
     Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
-    S: Service<BridgeIo<Connection, Connection>, Error: Into<BoxError>>,
+    S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>, Error: Into<BoxError>>,
     Ingress: DatagramSocket + ExtensionsRef,
     Egress: DatagramSocket,
 {
@@ -345,7 +346,7 @@ where
 
     fn serve(
         &self,
-        input: InputWithQuicClientHello<BridgeIo<Ingress, Egress>>,
+        input: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
     ) -> impl Future<Output = Result<S::Output, BoxError>> + Send + '_ {
         // Fixed at hand-over, so a late first poll cannot renew the budget.
         let deadline = deadline_after(Instant::now(), self.relay.handshake_timeout);
@@ -376,7 +377,7 @@ where
                 std::future::pending::<Result<S::Output, S::Error>>().await
             };
             let result = tokio::select! {
-                result = self.inner.serve(BridgeIo(ingress, egress)) => result,
+                result = self.inner.serve(Bridge::quic(ingress, egress)) => result,
                 result = refuse_more => result,
             };
             // The endpoints drive both connections until the inner service is done with them.
@@ -397,9 +398,9 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
     async fn establish<Ingress, Egress>(
         &self,
         InputWithQuicClientHello {
-            input: BridgeIo(ingress, egress),
+            input: Bridge(ingress, egress),
             peeked,
-        }: InputWithQuicClientHello<BridgeIo<Ingress, Egress>>,
+        }: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
     ) -> Result<Established, BoxError>
     where
         Ingress: DatagramSocket + ExtensionsRef,

@@ -7,7 +7,7 @@ use rama_core::{
     Service,
     error::BoxError,
     extensions::ExtensionsRef,
-    io::{BridgeIo, Io},
+    io::{Bridge, BridgeIo, Io},
     telemetry::tracing,
 };
 use rama_net::{
@@ -105,7 +105,7 @@ where
             .with_extension(ConnectorTarget(authority))
             .with_handler(move |upgraded| async move {
                 relay_service
-                    .serve(BridgeIo(upgraded, egress))
+                    .serve(Bridge::io(upgraded, egress))
                     .await
                     .map(drop)
                     .map_err(|err| -> BoxError { err.into() })

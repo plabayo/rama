@@ -3,7 +3,7 @@ use rama_core::{
     error::{BoxError, ErrorContext as _},
     extensions,
     graceful::WeakScope,
-    io::{BridgeIo, Io},
+    io::{Bridge, BridgeIo, Io},
 };
 use rama_net::proxy::IoForwardService;
 
@@ -60,7 +60,7 @@ where
 
     async fn serve(
         &self,
-        BridgeIo(mut ingress_stream, mut egress_stream): BridgeIo<Ingress, Egress>,
+        Bridge(mut ingress_stream, mut egress_stream): BridgeIo<Ingress, Egress>,
     ) -> Result<Self::Output, Self::Error> {
         let outcome = super::socks5_mitm_relay_handshake(&mut ingress_stream, &mut egress_stream)
             .await
@@ -68,13 +68,13 @@ where
         match outcome {
             Socks5MitmHandshakeOutcome::ContinueInspection => self
                 .dpi_svc
-                .serve(BridgeIo(ingress_stream, egress_stream))
+                .serve(Bridge(ingress_stream, egress_stream))
                 .await
                 .map(drop)
                 .context("serve socks5 handshake-relayed bridge I/O using DPI svc"),
             Socks5MitmHandshakeOutcome::UnsupportedFlow => self
                 .fallback_svc
-                .serve(BridgeIo(ingress_stream, egress_stream))
+                .serve(Bridge(ingress_stream, egress_stream))
                 .await
                 .map(drop)
                 .context("serve socks5 handshake-relayed bridge I/O using fallback svc"),

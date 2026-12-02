@@ -30,7 +30,7 @@ use rama_core::{
     extensions::ExtensionsRef,
     futures::{FutureExt, maybe},
     graceful::{Cause, Scope, WeakScope, attach_scope},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     rt::{IdleGuard, OwnedRuntimeHandle},
     service::Service,
 };
@@ -1301,7 +1301,7 @@ impl TransparentProxyTcpSession {
 
         // deliver BridgeIo to the waiting service task
         if bridge_tx
-            .send(BridgeIo(ingress_stream, egress_stream))
+            .send(Bridge::io(ingress_stream, egress_stream))
             .is_err()
         {
             // Same situation as the UDP path: service task ended before

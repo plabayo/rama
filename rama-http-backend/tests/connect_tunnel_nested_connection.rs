@@ -14,7 +14,7 @@ use rama_core::{
     error::BoxError,
     extensions::{Extension, Extensions, ExtensionsRef, ExtensionsTransfer},
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo, Io},
     service::service_fn,
 };
 use rama_http::{
@@ -57,8 +57,11 @@ fn observe(req: &Request) -> String {
     )
 }
 
-fn inner_http_server() -> impl rama_core::Service<Upgraded, Output = (), Error = BoxError> + Clone {
-    service_fn(async |upgraded: Upgraded| {
+fn inner_http_server<I>() -> impl rama_core::Service<I, Output = (), Error = BoxError> + Clone
+where
+    I: Io + ExtensionsRef,
+{
+    service_fn(async |upgraded: I| {
         HttpServer::new_http1(WeakScope::detached())
             .serve(
                 upgraded,
@@ -189,7 +192,7 @@ async fn eager_connect_tunnel_is_nested_too() {
         })
     });
     let relay = service_fn(
-        async |BridgeIo(ingress, _egress): BridgeIo<
+        async |Bridge(ingress, _egress): BridgeIo<
             Upgraded,
             ServiceInput<tokio::io::DuplexStream>,
         >| { inner_http_server().serve(ingress).await },

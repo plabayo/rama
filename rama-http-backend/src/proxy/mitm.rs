@@ -5,7 +5,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::ExtensionsRef,
     graceful::{Cause, Scope, WeakScope, enter_scope_with},
-    io::{AbortableIo, BridgeIo, Io, rewind::Rewind},
+    io::{AbortableIo, Bridge, BridgeIo, Io, rewind::Rewind},
     layer::ArcLayer,
     matcher::Matcher,
     service::service_fn,
@@ -408,7 +408,7 @@ where
 
     async fn serve(
         &self,
-        BridgeIo(ingress_stream, egress_stream): BridgeIo<Ingress, Egress>,
+        Bridge(ingress_stream, egress_stream): BridgeIo<Ingress, Egress>,
     ) -> Result<Self::Output, Self::Error> {
         let request_scope = self.scope.clone();
         let (egress_health, egress_health_rx) = watch::channel(None);

@@ -160,7 +160,7 @@ mod tests {
         ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
         x509::{X509, X509Builder, X509Extension, X509NameBuilder},
     };
-    use rama_core::{ServiceInput, io::BridgeIo};
+    use rama_core::{ServiceInput, io::Bridge};
     use rama_net::uri::Uri;
     use rama_tls::client::{ServerVerifyMode, TlsClientConfig};
     use rama_tls::server::{CertificateKeyKind, CertificateSubject, SelfSignedCaConfig};
@@ -607,7 +607,7 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             relay
                 .handshake(
-                    BridgeIo(
+                    Bridge::io(
                         ServiceInput::new(relay_ingress),
                         ServiceInput::new(relay_egress),
                     ),
@@ -675,7 +675,7 @@ mod tests {
             )
             .expect("egress connector data");
             let relayed = relay.handshake(
-                BridgeIo(
+                Bridge::io(
                     ServiceInput::new(relay_ingress),
                     ServiceInput::new(relay_egress),
                 ),

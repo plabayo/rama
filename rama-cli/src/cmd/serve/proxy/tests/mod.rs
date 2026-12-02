@@ -39,7 +39,6 @@ use rama::{
             OutgoingResponse as IcapOutgoingResponse, Server as IcapServer,
         },
     },
-    io::BridgeIo,
     net::{
         client::{ConnectorTarget, ProxyRoute},
         stream::SocketInfo,

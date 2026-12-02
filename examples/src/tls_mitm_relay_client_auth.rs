@@ -26,7 +26,7 @@ use rama::{
     },
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     extensions::ExtensionsRef as _,
-    io::BridgeIo,
+    io::Bridge,
     net::{address::Domain, tls::ServerName},
     telemetry::tracing::{
         self,
@@ -236,8 +236,8 @@ async fn run(options: Options) -> Result<(), BoxError> {
     let bridge = async {
         let (ingress, _) = relay_listener.accept().await?;
         let egress = TcpStream::connect(origin_addr).await?;
-        let input = BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress));
-        let BridgeIo(mut ingress, mut egress) = relay.handshake(input, Some(egress_data)).await?;
+        let input = Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress));
+        let Bridge(mut ingress, mut egress) = relay.handshake(input, Some(egress_data)).await?;
         let parameters = ingress
             .extensions()
             .get_ref::<NegotiatedTlsParameters>()

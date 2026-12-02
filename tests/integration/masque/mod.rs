@@ -38,7 +38,7 @@ use rama::{
         proxy::{h3::Http3MitmRelay, mitm::DefaultErrorResponse},
         server::HttpServer,
     },
-    io::BridgeIo,
+    io::{Bridge, DatagramIo},
     layer::{AddInputExtensionLayer, ArcLayer, ConsumeErrLayer, MapInputLayer},
     net::{
         address::{HostWithPort, ProxyAddress, ProxyPathTemplate, ProxyProtocol, SocketAddress},
@@ -1443,9 +1443,9 @@ async fn an_untouched_quic_relay_egresses_through_masque_on_every_carrier() {
     .unwrap();
 }
 
-type MitmAssociation = BridgeIo<
-    PrefixedDatagramSocket<DemuxedSocket<UdpPacketSender>>,
-    MaybeProxied<UdpPacketSocket, ConnectUdpSocket>,
+type MitmAssociation = Bridge<
+    DatagramIo<PrefixedDatagramSocket<DemuxedSocket<UdpPacketSender>>>,
+    DatagramIo<MaybeProxied<UdpPacketSocket, ConnectUdpSocket>>,
 >;
 
 /// A conditional QUIC MITM proxy, as the QUIC MITM example builds it, whose every egress is
@@ -1714,17 +1714,19 @@ async fn a_custom_relay_gets_the_tunnel_with_its_target() {
         let scope = WeakScope::detached();
         let seen = Arc::new(parking_lot::Mutex::new(None));
         let recorded = seen.clone();
-        let relay = service_fn(move |bridge: BridgeIo<ConnectUdpSocket, UdpPacketSocket>| {
-            let recorded = recorded.clone();
-            async move {
-                *recorded.lock() = bridge
-                    .0
-                    .extensions()
-                    .get_ref::<ConnectorTarget>()
-                    .map(|target| target.0.clone());
-                ConnectUdpRelay::new().serve(bridge).await
-            }
-        });
+        let relay = service_fn(
+            move |bridge: Bridge<DatagramIo<ConnectUdpSocket>, DatagramIo<UdpPacketSocket>>| {
+                let recorded = recorded.clone();
+                async move {
+                    *recorded.lock() = bridge
+                        .0
+                        .extensions()
+                        .get_ref::<ConnectorTarget>()
+                        .map(|target| target.0.clone());
+                    ConnectUdpRelay::new().serve(bridge).await
+                }
+            },
+        );
         let service = ConnectUdpService::try_new(scope.clone(), None)
             .unwrap()
             .with_policy(DestinationScopePolicy::allow_private())

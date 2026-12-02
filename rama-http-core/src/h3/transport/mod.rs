@@ -21,6 +21,8 @@ pub use boxed::{BoxedBiReservation, BoxedConnection, BoxedSendStream};
 mod reversed;
 pub use reversed::Reversed;
 
+mod bridge;
+
 /// A QUIC connection carrying HTTP/3.
 ///
 /// Clones share one connection and its live extensions. h3 races opens and accepts in

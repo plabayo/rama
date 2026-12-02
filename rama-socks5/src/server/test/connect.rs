@@ -2,7 +2,7 @@ use rama_core::{
     Layer, Service, ServiceInput,
     error::BoxError,
     extensions::{Extension, Extensions, ExtensionsRef, ExtensionsTransfer},
-    io::{BridgeIo, rewind::Rewind},
+    io::{Bridge, BridgeIo, rewind::Rewind},
     layer::TimeoutLayer,
     service::service_fn,
 };
@@ -548,7 +548,7 @@ async fn eager_tunnel_facts(transfer: impl ExtensionsTransfer) -> (bool, bool) {
     let seen = Arc::new(parking_lot::Mutex::new(None));
     let service = service_fn({
         let seen = seen.clone();
-        move |BridgeIo(ingress, _egress): BridgeIo<
+        move |Bridge(ingress, _egress): BridgeIo<
             NestedConnection<ServiceInput<tokio_test::io::Mock>>,
             MockSocket,
         >| {

@@ -5,7 +5,7 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use rama_core::{
-    Service, extensions::ExtensionsRef as _, graceful::WeakScope, io::BridgeIo, service::service_fn,
+    Service, extensions::ExtensionsRef as _, graceful::WeakScope, io::Bridge, service::service_fn,
 };
 use rama_http::{
     Body, HeaderValue, Request, Response, StatusCode, Version,
@@ -141,7 +141,7 @@ async fn relay_headers(case: Case) -> Outcome {
         });
         let relay = tokio::spawn(async move {
             HttpMitmRelay::new(WeakScope::detached())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::io(ingress, egress))
                 .await
         });
         let (mut sender, connection) = ClientBuilder::new(WeakScope::detached())

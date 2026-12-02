@@ -7,7 +7,11 @@ use std::{
     task::{Context, Poll},
 };
 
-use rama_core::{bytes::Bytes, extensions::ExtensionsRef, io::BridgeIo};
+use rama_core::{
+    bytes::Bytes,
+    extensions::ExtensionsRef,
+    io::{Bridge, DatagramIo},
+};
 use rama_net::{address::SocketAddress, stream::Socket};
 
 use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSocket};
@@ -121,7 +125,7 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
 }
 
 /// An input whose ingress datagrams an inspection may read ahead: a [`DatagramSocket`] itself,
-/// or the ingress side of a [`BridgeIo`] whose egress was already prepared.
+/// or the ingress side of a [`Bridge`] whose egress was already prepared.
 pub trait DatagramPeekInput: Send + 'static {
     /// The socket an inspection reads from.
     type Socket: DatagramSocket;
@@ -163,13 +167,13 @@ impl<S: DatagramSocket> DatagramPeekInput for S {
     }
 }
 
-impl<Ingress, Egress> DatagramPeekInput for BridgeIo<Ingress, Egress>
+impl<Ingress, Egress> DatagramPeekInput for Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>
 where
     Ingress: DatagramSocket,
     Egress: Send + 'static,
 {
     type Socket = Ingress;
-    type Mapped<Peeked: DatagramSocket> = BridgeIo<Peeked, Egress>;
+    type Mapped<Peeked: DatagramSocket> = Bridge<DatagramIo<Peeked>, DatagramIo<Egress>>;
 
     fn peek_socket_mut(&mut self) -> &mut Self::Socket {
         let Self(ingress, _egress) = self;
@@ -177,7 +181,7 @@ where
     }
 
     fn into_peek_socket(self) -> Self::Socket {
-        self.0
+        self.0.into_inner()
     }
 
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
@@ -186,7 +190,7 @@ where
         F: FnOnce(Self::Socket) -> Peeked,
     {
         let Self(ingress, egress) = self;
-        BridgeIo(map(ingress), egress)
+        Bridge(ingress.map(map), egress)
     }
 }
 

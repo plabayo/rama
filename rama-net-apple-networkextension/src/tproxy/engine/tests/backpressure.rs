@@ -2,7 +2,7 @@ use super::common::*;
 use crate::tproxy::engine::*;
 use crate::tproxy::{TransparentProxyFlowMeta, TransparentProxyFlowProtocol};
 use parking_lot::Mutex;
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::service::service_fn;
 use rama_net::address::HostWithPort;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ fn tcp_byte_stream_preserved_under_ingress_backpressure() {
                         let received = received.clone();
                         let eof_tx = eof_tx.clone();
                         async move {
-                            let BridgeIo(mut ingress, _egress) = bridge;
+                            let Bridge(mut ingress, _egress) = bridge;
                             let mut buf = vec![0u8; 4096];
                             loop {
                                 match ingress.read(&mut buf).await {
@@ -113,7 +113,7 @@ fn tcp_byte_stream_preserved_under_egress_backpressure() {
                         let received = received.clone();
                         let eof_tx = eof_tx.clone();
                         async move {
-                            let BridgeIo(_ingress, mut egress) = bridge;
+                            let Bridge(_ingress, mut egress) = bridge;
                             let mut buf = vec![0u8; 4096];
                             loop {
                                 match egress.read(&mut buf).await {
@@ -208,7 +208,7 @@ fn tcp_ingress_resumes_via_read_demand_at_capacity_one() {
                         let received = received.clone();
                         let eof_tx = eof_tx.clone();
                         async move {
-                            let BridgeIo(mut ingress, _egress) = bridge;
+                            let Bridge(mut ingress, _egress) = bridge;
                             let mut buf = vec![0u8; 4096];
                             loop {
                                 match ingress.read(&mut buf).await {

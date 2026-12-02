@@ -4,7 +4,7 @@ use rama_core::{
     ServiceInput,
     error::BoxError,
     extensions::{Extension, Extensions, ExtensionsRef, ExtensionsTransfer},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::service_fn,
 };
 use rama_net::address::{HostWithPort, SocketAddress};
@@ -334,7 +334,7 @@ async fn bind_tunnel_facts(transfer: impl ExtensionsTransfer) -> (bool, bool) {
     let seen = Arc::new(parking_lot::Mutex::new(None));
     let service = service_fn({
         let seen = seen.clone();
-        move |BridgeIo(ingress, _incoming): BridgeIo<
+        move |Bridge(ingress, _incoming): BridgeIo<
             NestedConnection<ServiceInput<tokio_test::io::Mock>>,
             tokio::io::DuplexStream,
         >| {

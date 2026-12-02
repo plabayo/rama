@@ -11,7 +11,7 @@ use rama_core::{
     extensions::{Extension, ExtensionsRef},
     graceful::scope_context,
     io::{
-        BridgeIo,
+        Bridge, DatagramIo,
         peek::{
             PeekAction, PeekCutoff, PeekCutoffError, PeekPolicy, PeekProgress, PeekStopReason,
             PeekWaiter,
@@ -128,7 +128,7 @@ where
 {
     type Ingress = S;
     type Bridged<Egress>
-        = InputWithQuicClientHello<BridgeIo<S, Egress>>
+        = InputWithQuicClientHello<Bridge<DatagramIo<S>, DatagramIo<Egress>>>
     where
         Egress: Send + 'static;
 
@@ -138,7 +138,7 @@ where
 
     fn bridge<Egress: Send + 'static>(self, egress: Egress) -> Self::Bridged<Egress> {
         InputWithQuicClientHello {
-            input: BridgeIo(self.input, egress),
+            input: Bridge::datagrams(self.input, egress),
             peeked: self.peeked,
         }
     }

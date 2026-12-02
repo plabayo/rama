@@ -335,7 +335,7 @@ mod tests {
         x509::store::X509StoreBuilder,
     };
     use rama_boring_tokio::SslStreamBuilder;
-    use rama_core::{Layer, ServiceInput, service::service_fn};
+    use rama_core::{Layer, ServiceInput, io::Bridge, service::service_fn};
     use rama_crypto::{
         cert::{
             CertificateAuthorityData, CertificateIdentity, LeafCertRequest,
@@ -696,7 +696,7 @@ mod tests {
 
         let (relay_result, ingress_result) = tokio::join!(
             relay.handshake(
-                BridgeIo(
+                Bridge::io(
                     ServiceInput::new(relay_ingress_io),
                     ServiceInput::new(relay_egress_io),
                 ),
@@ -767,7 +767,7 @@ mod tests {
 
         let (relay_result, ingress_result) = tokio::join!(
             relay.handshake(
-                BridgeIo(relay_ingress, ServiceInput::new(relay_egress_io),),
+                Bridge::io(relay_ingress, ServiceInput::new(relay_egress_io),),
                 None,
             ),
             tls_connect(ServiceInput::new(client_io), Some(ingress_connector_data)),
@@ -828,7 +828,7 @@ mod tests {
             let before = sink.lines();
             let (relay_result, client_result) = tokio::join!(
                 relay.handshake(
-                    BridgeIo(relay_ingress, ServiceInput::new(relay_egress_io)),
+                    Bridge::io(relay_ingress, ServiceInput::new(relay_egress_io)),
                     None,
                 ),
                 tls_connect(ServiceInput::new(client_io), Some(client)),
@@ -889,7 +889,7 @@ mod tests {
         .unwrap();
         let (_relay, client) = tokio::join!(
             relay.handshake(
-                BridgeIo(relay_ingress, ServiceInput::new(relay_egress_io)),
+                Bridge::io(relay_ingress, ServiceInput::new(relay_egress_io)),
                 None,
             ),
             tls_connect(ServiceInput::new(client_io), Some(client)),
@@ -971,7 +971,7 @@ mod tests {
                     .insert(ConnectorTarget(HostWithPort::new(target.clone(), 443)));
                 service
                     .serve(InputWithClientHello {
-                        input: BridgeIo(ingress, ServiceInput::new(egress_io)),
+                        input: Bridge::io(ingress, ServiceInput::new(egress_io)),
                         client_hello: hello.unwrap(),
                     })
                     .await
@@ -1049,7 +1049,7 @@ mod tests {
                         .insert(ConnectorTarget(HostWithPort::new(target.clone(), 443)));
                     service
                         .serve(InputWithClientHello {
-                            input: BridgeIo(ingress, ServiceInput::new(egress_io)),
+                            input: Bridge::io(ingress, ServiceInput::new(egress_io)),
                             client_hello: hello.unwrap(),
                         })
                         .await
@@ -1130,7 +1130,7 @@ mod tests {
 
         let (relay_result, ingress_result) = tokio::join!(
             relay.handshake(
-                BridgeIo(relay_ingress, ServiceInput::new(relay_egress_io)),
+                Bridge::io(relay_ingress, ServiceInput::new(relay_egress_io)),
                 None,
             ),
             tls_connect(ServiceInput::new(client_io), Some(ingress_connector_data)),
@@ -1230,7 +1230,7 @@ mod tests {
         ingress.extensions().insert(TlsAlpn::http_1());
         let error = service
             .serve(InputWithClientHello {
-                input: BridgeIo(ingress, ServiceInput::new(relay_egress)),
+                input: Bridge::io(ingress, ServiceInput::new(relay_egress)),
                 client_hello: ClientHello::new(
                     ProtocolVersion::TLSv1_3,
                     Vec::new(),
@@ -1361,7 +1361,7 @@ mod tests {
                     .with_webpki_roots(),
             )
             .unwrap();
-            let input = BridgeIo(
+            let input = Bridge::io(
                 ServiceInput::new(relay_ingress),
                 ServiceInput::new(relay_egress),
             );
@@ -1708,7 +1708,7 @@ mod tests {
         .expect("build ingress TLS client config");
         let (service_result, ingress_result) = tokio::join!(
             service.serve(InputWithClientHello {
-                input: BridgeIo(ingress, ServiceInput::new(relay_egress)),
+                input: Bridge::io(ingress, ServiceInput::new(relay_egress)),
                 client_hello,
             }),
             tls_connect(ServiceInput::new(client_io), Some(ingress_connector_data),),
@@ -1796,7 +1796,7 @@ mod tests {
         .expect("build ingress TLS client config");
         let (service_result, ingress_result) = tokio::join!(
             service.serve(InputWithClientHello {
-                input: BridgeIo(ingress, ServiceInput::new(relay_egress)),
+                input: Bridge::io(ingress, ServiceInput::new(relay_egress)),
                 client_hello,
             }),
             tls_connect(ServiceInput::new(client_io), Some(ingress_connector_data),),
@@ -1828,7 +1828,7 @@ mod tests {
         let upstream_handle = upstream(upstream_io);
         let (service_result, client_result) = tokio::join!(
             service.serve(InputWithClientHello {
-                input: BridgeIo(
+                input: Bridge::io(
                     ServiceInput::new(relay_ingress),
                     ServiceInput::new(relay_egress)
                 ),
@@ -2041,7 +2041,7 @@ mod tests {
             );
         });
         let (service_result, client_result) = tokio::join!(
-            service.serve(BridgeIo(
+            service.serve(Bridge::io(
                 ServiceInput::new(relay_ingress),
                 ServiceInput::new(relay_egress)
             )),

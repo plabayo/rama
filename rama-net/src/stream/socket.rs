@@ -6,6 +6,7 @@ use crate::address::SocketAddress;
 
 use rama_core::ServiceInput;
 use rama_core::extensions::{Egress, Extension, Extensions, Ingress};
+use rama_core::io::{ByteIo, DatagramIo, MessageIo, QuicIo};
 
 /// Common information exposed by a Socket-like construct.
 ///
@@ -78,6 +79,27 @@ impl<T: Socket> Socket for ServiceInput<T> {
         self.input.peer_addr()
     }
 }
+
+macro_rules! bridge_side_socket {
+    ($name:ident) => {
+        impl<T: Socket> Socket for $name<T> {
+            #[inline]
+            fn local_addr(&self) -> std::io::Result<SocketAddress> {
+                (**self).local_addr()
+            }
+
+            #[inline]
+            fn peer_addr(&self) -> std::io::Result<SocketAddress> {
+                (**self).peer_addr()
+            }
+        }
+    };
+}
+
+bridge_side_socket!(ByteIo);
+bridge_side_socket!(DatagramIo);
+bridge_side_socket!(MessageIo);
+bridge_side_socket!(QuicIo);
 
 /// Connected socket information.
 ///

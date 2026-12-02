@@ -11,7 +11,7 @@ use rama_core::{
     bytes::{Bytes, BytesMut},
     extensions::ExtensionsRef as _,
     graceful::WeakScope,
-    io::BridgeIo,
+    io::Bridge,
     service::service_fn,
 };
 use rama_http::{
@@ -333,7 +333,7 @@ async fn relay_observes_mandatory_client_settings_without_waiting_for_request_he
             .insert(TargetHttpVersion(Version::HTTP_2));
         let relay = tokio::spawn(async move {
             HttpMitmRelay::new(WeakScope::detached())
-                .serve(BridgeIo(MockSocket::new(ingress), egress))
+                .serve(Bridge::io(MockSocket::new(ingress), egress))
                 .await
         });
         let expected = downstream.clone();
@@ -418,7 +418,7 @@ async fn relayed_client_start(
     }
     let relay = tokio::spawn(async move {
         HttpMitmRelay::new(WeakScope::detached())
-            .serve(BridgeIo(MockSocket::new(ingress), egress))
+            .serve(Bridge::io(MockSocket::new(ingress), egress))
             .await
     });
     client.write_all(CLIENT_PREFACE).await.unwrap();
@@ -497,7 +497,7 @@ async fn prefix_and_upstream_settings_share_one_absolute_deadline() {
     let relay = tokio::spawn(async move {
         HttpMitmRelay::new(WeakScope::detached())
             .with_eager_peer_settings_timeout(Duration::from_secs(5))
-            .serve(BridgeIo(MockSocket::new(ingress), egress))
+            .serve(Bridge::io(MockSocket::new(ingress), egress))
             .await
     });
     tokio::task::yield_now().await;

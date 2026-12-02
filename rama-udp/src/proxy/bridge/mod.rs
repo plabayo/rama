@@ -5,7 +5,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     extensions::ExtensionsRef,
-    io::BridgeIo,
+    io::{Bridge, DatagramIo},
     telemetry::tracing,
 };
 use rama_net::{
@@ -92,7 +92,7 @@ pub trait DatagramBridgeInput: Send + 'static {
 impl<S: DatagramSocket + ExtensionsRef + Send + 'static> DatagramBridgeInput for S {
     type Ingress = S;
     type Bridged<Egress>
-        = BridgeIo<S, Egress>
+        = Bridge<DatagramIo<S>, DatagramIo<Egress>>
     where
         Egress: Send + 'static;
 
@@ -101,12 +101,12 @@ impl<S: DatagramSocket + ExtensionsRef + Send + 'static> DatagramBridgeInput for
     }
 
     fn bridge<Egress: Send + 'static>(self, egress: Egress) -> Self::Bridged<Egress> {
-        BridgeIo(self, egress)
+        Bridge::datagrams(self, egress)
     }
 }
 
 /// Connects an egress socket for each ingress association, with a pluggable connector, and
-/// hands both to the inner service as a [`BridgeIo`].
+/// hands both to the inner service as a [`Bridge`] of two [`DatagramIo`] sides.
 ///
 /// The egress socket is created by the connector, so a platform that must bind or mark it
 /// before it connects supplies its own. The target is fixed, or the association's

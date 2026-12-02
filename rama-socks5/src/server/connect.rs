@@ -1,6 +1,6 @@
 use rama_core::extensions::{ExtensionsRef, ExtensionsTransfer, SharedExtensionsTransfer};
 use rama_core::graceful::WeakScope;
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::telemetry::tracing::{self, Instrument, trace_span};
 use rama_core::{
     Layer, Service,
@@ -309,7 +309,7 @@ where
 
         let ingress_stream = NestedConnection::new(ingress_stream, &self.extensions_transfer);
         self.service
-            .serve(BridgeIo(ingress_stream, egress_stream))
+            .serve(Bridge::io(ingress_stream, egress_stream))
             .instrument(trace_span!("socks5::connect::proxy::serve"))
             .await
             .map(drop)

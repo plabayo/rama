@@ -8,7 +8,7 @@ use rama_core::{
     extensions::{Extension, ExtensionsRef as _, Ingress},
     futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered},
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo, QuicIo},
     layer::ArcLayer,
     matcher::Matcher,
     service::service_fn,
@@ -249,7 +249,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
     }
 }
 
-impl<I, E, M, P, D> Service<BridgeIo<I, E>> for Http3MitmRelay<M, P, D>
+impl<I, E, M, P, D> Service<Bridge<QuicIo<I>, QuicIo<E>>> for Http3MitmRelay<M, P, D>
 where
     I: transport::Connection,
     E: transport::ReserveBiStreams,
@@ -259,7 +259,7 @@ where
         RemoveResponseHeaderLayer,
         ValidateRequestHeaderLayer<Option<BoundAuthority<P>>>,
     ): Layer<
-            Http3EgressService<E>,
+            Http3EgressService<QuicIo<E>>,
             Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
         > + Clone,
     M: Send + Sync + 'static + Clone,
@@ -271,7 +271,7 @@ where
 
     fn serve(
         &self,
-        BridgeIo(ingress, egress): BridgeIo<I, E>,
+        Bridge(ingress, egress): Bridge<QuicIo<I>, QuicIo<E>>,
     ) -> impl Future<Output = Result<(), BoxError>> + Send + '_ {
         // Guards and the deadline are taken now, so a future dropped or first polled late
         // still closes both hops and cannot renew the readiness budget.
@@ -597,14 +597,14 @@ where
                                     // Keep this work in the request future: GOAWAY drains
                                     // the tunnel, and relay cancellation drops both halves.
                                     if datagrams {
-                                        datagram_relay.serve(BridgeIo(ingress, egress))
+                                        datagram_relay.serve(Bridge::io(ingress, egress))
                                             .await.map_err(|error| {
                                                 let error: BoxError = error.into();
                                                 tracing::debug!(%error, "HTTP/3 relay datagram tunnel failed");
                                                 Error::stream(Code::H3_CONNECT_ERROR, "relay datagram tunnel failed")
                                             })?;
                                     } else {
-                                    forwarding.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
+                                    forwarding.serve(Bridge::io(ingress, egress)).await.map_err(|error| {
                                         tracing::debug!(%error, "HTTP/3 relay tunnel forwarding failed");
                                         Error::stream(Code::H3_CONNECT_ERROR, "relay tunnel failed")
                                     })?;

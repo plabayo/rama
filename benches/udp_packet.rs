@@ -9,7 +9,7 @@ use divan::{black_box, counter::ItemsCount};
 use rama::{
     Service,
     error::BoxError,
-    io::BridgeIo,
+    io::Bridge,
     net::client::ConnectRequest,
     net::{availability::NetworkChanges, socket::SocketOptions, stream::Socket as _},
     service::service_fn,
@@ -272,7 +272,7 @@ fn forwarding_recovery_idle(bencher: divan::Bencher, enabled: bool) {
             .await
             .unwrap()
             .conn;
-        let peers = BridgeIo(
+        let peers = Bridge::datagrams(
             Peer {
                 socket: ingress,
                 address: client_address,

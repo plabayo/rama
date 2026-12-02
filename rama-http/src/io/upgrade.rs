@@ -531,7 +531,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_sends_upgrade_leftover_with_ready_data() {
-        use rama_core::{Service, io::BridgeIo};
+        use rama_core::{Service, io::Bridge};
         use rama_net::proxy::IoForwardService;
         use tokio::io::AsyncWriteExt;
 
@@ -543,7 +543,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         IoForwardService::default()
-            .serve(BridgeIo(upgraded, ServiceInput::new(WriteRecorder(tx))))
+            .serve(Bridge::io(upgraded, ServiceInput::new(WriteRecorder(tx))))
             .await
             .unwrap();
 

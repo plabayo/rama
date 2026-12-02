@@ -21,7 +21,7 @@ use rama_core::{
         stream,
     },
     graceful::{Scope, WeakScope},
-    io::BridgeIo,
+    io::Bridge,
     layer::ArcLayer,
     layer::ConsumeErrLayer,
     service::service_fn,
@@ -482,7 +482,7 @@ async fn test_mitm_relay_roundtrip_inner(version: Version) {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -534,7 +534,7 @@ async fn http11_mitm_relay_default_sanitizes_both_hops() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -622,7 +622,7 @@ async fn http11_mitm_relay_sanitizes_before_transform_middleware() {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -696,7 +696,7 @@ async fn http11_mitm_relay_default_preserves_response_trailers() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -752,7 +752,7 @@ async fn h2_mitm_relay_default_preserves_response_trailers() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -821,7 +821,7 @@ async fn http11_mitm_relay_rejects_unsolicited_switching_protocols() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -878,7 +878,7 @@ async fn http11_mitm_relay_does_not_turn_upgrade_into_close() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -960,7 +960,7 @@ async fn test_mitm_relay_concurrency_inner(version: Version, n: usize) {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -1063,7 +1063,7 @@ async fn test_http11_mitm_relay_closes_downstream_after_upstream_close() {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -1163,7 +1163,7 @@ async fn test_http11_mitm_relay_propagates_originated_request_close() {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -1245,7 +1245,7 @@ async fn test_http11_mitm_relay_task_finishes_after_ingress_disconnect() {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))
@@ -1347,7 +1347,7 @@ async fn test_mitm_relay_mirrors_h2_settings_inner(
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await
             .unwrap();
     });
@@ -1446,7 +1446,7 @@ async fn test_h2_mitm_relay_eager_honors_egress_h2_client_params() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await
             .unwrap();
     });
@@ -1528,7 +1528,7 @@ async fn h2_mitm_relay_eager_handshake_sends_the_egress_io_settings_upstream() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await
             .unwrap();
     });
@@ -1597,7 +1597,7 @@ async fn h2_mitm_relay_passes_the_client_pseudo_header_order_upstream() {
         let guard = graceful.clone();
         graceful.spawn_task(async move {
             HttpMitmRelay::new(WeakScope::from(guard))
-                .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+                .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
                 .await
                 .unwrap();
         });
@@ -1727,7 +1727,7 @@ async fn test_h2_mitm_relay_preserves_complete_initial_settings() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await
             .unwrap();
     });
@@ -1802,7 +1802,7 @@ async fn test_h2_mitm_relay_late_upstream_settings_falls_back_to_native() {
     let relay = tokio::spawn(async move {
         HttpMitmRelay::new(scope)
             .with_eager_peer_settings_timeout(Duration::from_millis(50))
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await
     });
     client_stream
@@ -1841,7 +1841,7 @@ async fn test_h2_mitm_relay_unrepresentable_settings_timeout_keeps_waiting() {
     let relay = tokio::spawn(async move {
         HttpMitmRelay::new(WeakScope::detached())
             .with_eager_peer_settings_timeout(Duration::MAX)
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await
     });
     client_stream
@@ -1890,7 +1890,7 @@ async fn test_h2_mitm_relay_mirrors_zero_max_concurrent_streams() {
     let guard = graceful.clone();
     graceful.spawn_task(async move {
         _ = HttpMitmRelay::new(WeakScope::from(guard))
-            .serve(BridgeIo(MockSocket::new(relay_ingress_stream), egress))
+            .serve(Bridge::io(MockSocket::new(relay_ingress_stream), egress))
             .await;
     });
 

@@ -1,14 +1,18 @@
 use rama_utils::macros::define_inner_service_accessors;
 use std::num::NonZeroUsize;
 
-use rama_core::{Layer, Service, extensions::ExtensionsRef};
+use rama_core::{
+    Layer, Service,
+    extensions::ExtensionsRef,
+    io::{Bridge, MessageIo},
+};
 use rama_http::inspect::{
     capture::{CaptureStore, HttpExchangeId, HttpUpgradeCaptureGuard},
     control::HttpUpgradeContext,
 };
 use rama_utils::octets::kib;
 
-use crate::handshake::mitm::{WebSocketBridge, WebSocketRelayReadAhead};
+use crate::handshake::mitm::WebSocketRelayReadAhead;
 
 /// Bind an inspector exchange to the lifetime of the actual WebSocket relay.
 ///
@@ -49,9 +53,10 @@ impl<S> CaptureWebSocketService<S> {
     define_inner_service_accessors!();
 }
 
-impl<S, Ingress, Egress> Service<WebSocketBridge<Ingress, Egress>> for CaptureWebSocketService<S>
+impl<S, Ingress, Egress> Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>
+    for CaptureWebSocketService<S>
 where
-    S: Service<WebSocketBridge<Ingress, Egress>>,
+    S: Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>,
     Ingress: ExtensionsRef + Send + 'static,
     Egress: ExtensionsRef + Send + 'static,
 {
@@ -60,37 +65,30 @@ where
 
     async fn serve(
         &self,
-        bridge: WebSocketBridge<Ingress, Egress>,
+        bridge: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         if let Some(context) = bridge
-            .egress
+            .1
             .extensions()
             .get_ref::<HttpUpgradeContext>()
             .cloned()
         {
-            bridge.ingress.extensions().insert(context);
+            bridge.0.extensions().insert(context);
         }
         if self.store.is_some() {
             let limits = WebSocketRelayReadAhead {
                 max_messages: NonZeroUsize::MIN.saturating_add(15),
                 max_bytes: NonZeroUsize::MIN.saturating_add(kib(256) - 1),
             };
-            bridge.ingress.extensions().insert(limits);
-            bridge.egress.extensions().insert(limits);
+            bridge.0.extensions().insert(limits);
+            bridge.1.extensions().insert(limits);
         }
-        let exchange_id = bridge
-            .egress
-            .extensions()
-            .get_ref::<HttpExchangeId>()
-            .copied();
+        let exchange_id = bridge.1.extensions().get_ref::<HttpExchangeId>().copied();
         if let Some(exchange_id) = exchange_id {
-            bridge.ingress.extensions().insert(exchange_id);
+            bridge.0.extensions().insert(exchange_id);
         }
 
-        let _response_guard = bridge
-            .egress
-            .extensions()
-            .get_arc::<HttpUpgradeCaptureGuard>();
+        let _response_guard = bridge.1.extensions().get_arc::<HttpUpgradeCaptureGuard>();
         // Once the relay starts, its future owns completion independently of
         // incidental response-extension owners. Drop also covers cancellation;
         // the shared response guard still handles failures before relay startup.

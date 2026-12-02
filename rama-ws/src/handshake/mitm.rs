@@ -11,7 +11,7 @@ use rama_core::{
         Sink, SinkExt as _, Stream, StreamExt as _,
         channel::{mpsc, oneshot},
     },
-    io::{AbortIo, BridgeIo, Io},
+    io::{AbortIo, Bridge, BridgeIo, Io, MessageIo},
     service::MirrorService,
     telemetry::tracing,
 };
@@ -44,25 +44,11 @@ pub struct WebSocketRelayReadAhead {
     pub max_bytes: NonZeroUsize,
 }
 
-/// A pair of established WebSocket message transports joined by a relay.
+/// Adapt a raw byte-level [`BridgeIo`] into a message-level [`Bridge`] of two
+/// [`MessageIo`] sides before invoking an inner service.
 ///
 /// The ingress side faces the downstream client and uses the server protocol
-/// role. The egress side faces the upstream server and uses the client role.
-/// Keeping this boundary distinct from [`BridgeIo`] lets ordinary Rama layers
-/// decorate complete WebSocket messages without entering the protocol runtime
-/// or decoding raw bytes themselves. The bridge deliberately does not select
-/// one side as its extension source; use [`Self::ingress`] or [`Self::egress`]
-/// to access the intended transport explicitly.
-#[derive(Debug)]
-pub struct WebSocketBridge<Ingress, Egress> {
-    /// Message transport facing the downstream client.
-    pub ingress: Ingress,
-    /// Message transport facing the upstream server.
-    pub egress: Egress,
-}
-
-/// Adapt a raw byte-level [`BridgeIo`] into a [`WebSocketBridge`] before
-/// invoking an inner service.
+/// role, the egress side faces the upstream server and uses the client role.
 ///
 /// This adapter is useful when message-level layers must sit between protocol
 /// construction and a relay. Existing [`WebSocketRelayService`] and
@@ -74,7 +60,7 @@ pub struct WebSocketRelayIoService<S> {
 }
 
 /// Layer that adapts a raw byte-level [`BridgeIo`] into a message-level
-/// [`WebSocketBridge`].
+/// [`Bridge`] of two [`MessageIo`] sides.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WebSocketRelayIoLayer;
 
@@ -116,7 +102,7 @@ impl<S> WebSocketRelayIoService<S> {
 
 impl<S, Ingress, Egress> Service<BridgeIo<Ingress, Egress>> for WebSocketRelayIoService<S>
 where
-    S: Service<WebSocketBridge<AsyncWebSocket<Ingress>, AsyncWebSocket<Egress>>>,
+    S: Service<Bridge<MessageIo<AsyncWebSocket<Ingress>>, MessageIo<AsyncWebSocket<Egress>>>>,
     Ingress: Io + Unpin + ExtensionsRef,
     Egress: Io + Unpin + ExtensionsRef,
 {
@@ -136,9 +122,9 @@ where
 ///
 /// By default they get mirrored but the logic is fully up to you.
 ///
-/// This service accepts both a raw [`BridgeIo`] and an established
-/// [`WebSocketBridge`]. Direct raw-I/O use remains convenient and backwards
-/// compatible. To install message-level layers, wrap this service in those
+/// This service accepts both a raw [`BridgeIo`] and a [`Bridge`] of two
+/// established [`MessageIo`] sides. Direct raw-I/O use remains convenient and
+/// backwards compatible. To install message-level layers, wrap this service in those
 /// layers and then place [`WebSocketRelayIoService`] around the result.
 ///
 /// ## KISS
@@ -236,8 +222,9 @@ impl<S> WebSocketRelayService<S> {
 /// A WebSocket MITM relay that exposes every message observable through the
 /// high-level WebSocket protocol API to its middleware.
 ///
-/// Like [`WebSocketRelayService`], this accepts either raw [`BridgeIo`] or an
-/// established [`WebSocketBridge`]. Use [`WebSocketRelayIoService`] when
+/// Like [`WebSocketRelayService`], this accepts either a raw [`BridgeIo`] or a
+/// [`Bridge`] of two established [`MessageIo`] sides. Use
+/// [`WebSocketRelayIoService`] when
 /// message-level layers must run between protocol construction and this relay.
 ///
 /// Unlike [`WebSocketRelayService`], this service exposes ping, pong and close
@@ -622,10 +609,7 @@ where
     type Error = Infallible;
 
     async fn serve(&self, bridge: BridgeIo<Ingress, Egress>) -> Result<Self::Output, Self::Error> {
-        let WebSocketBridge {
-            ingress: ingress_socket,
-            egress: egress_socket,
-        } = upgrade_websocket_bridge(bridge).await;
+        let Bridge(ingress_socket, egress_socket) = upgrade_websocket_bridge(bridge).await;
         relay_websocket_bridge(
             MessageRelayHandler {
                 middleware: &self.middleware,
@@ -642,7 +626,8 @@ where
     }
 }
 
-impl<S, Ingress, Egress> Service<WebSocketBridge<Ingress, Egress>> for WebSocketRelayService<S>
+impl<S, Ingress, Egress> Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>
+    for WebSocketRelayService<S>
 where
     S: Service<WebSocketRelayInput, Output: Into<WebSocketRelayOutput>, Error: Into<BoxError>>,
     Ingress: WebSocketIo,
@@ -653,10 +638,7 @@ where
 
     async fn serve(
         &self,
-        WebSocketBridge {
-            ingress: ingress_socket,
-            egress: egress_socket,
-        }: WebSocketBridge<Ingress, Egress>,
+        Bridge(ingress_socket, egress_socket): Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         relay_websocket_bridge(
             MessageRelayHandler {
@@ -688,10 +670,7 @@ where
     type Error = Infallible;
 
     async fn serve(&self, bridge: BridgeIo<Ingress, Egress>) -> Result<Self::Output, Self::Error> {
-        let WebSocketBridge {
-            ingress: ingress_socket,
-            egress: egress_socket,
-        } = upgrade_websocket_bridge(bridge).await;
+        let Bridge(ingress_socket, egress_socket) = upgrade_websocket_bridge(bridge).await;
         relay_websocket_bridge(
             EventRelayHandler {
                 middleware: &self.middleware,
@@ -708,7 +687,8 @@ where
     }
 }
 
-impl<S, Ingress, Egress> Service<WebSocketBridge<Ingress, Egress>> for WebSocketRelayEventService<S>
+impl<S, Ingress, Egress> Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>
+    for WebSocketRelayEventService<S>
 where
     S: Service<
             WebSocketRelayEventInput,
@@ -723,10 +703,7 @@ where
 
     async fn serve(
         &self,
-        WebSocketBridge {
-            ingress: ingress_socket,
-            egress: egress_socket,
-        }: WebSocketBridge<Ingress, Egress>,
+        Bridge(ingress_socket, egress_socket): Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         relay_websocket_bridge(
             EventRelayHandler {
@@ -845,8 +822,8 @@ where
 }
 
 async fn upgrade_websocket_bridge<Ingress, Egress>(
-    BridgeIo(ingress_stream, egress_stream): BridgeIo<Ingress, Egress>,
-) -> WebSocketBridge<AsyncWebSocket<Ingress>, AsyncWebSocket<Egress>>
+    Bridge(ingress_stream, egress_stream): BridgeIo<Ingress, Egress>,
+) -> Bridge<MessageIo<AsyncWebSocket<Ingress>>, MessageIo<AsyncWebSocket<Egress>>>
 where
     Ingress: Io + Unpin + ExtensionsRef,
     Egress: Io + Unpin + ExtensionsRef,
@@ -857,13 +834,12 @@ where
         .map(|RelayWebSocketConfig(cfg)| *cfg);
 
     let ingress_socket =
-        AsyncWebSocket::from_raw_socket(ingress_stream, Role::Server, maybe_ws_config).await;
+        AsyncWebSocket::from_raw_socket(ingress_stream.into_inner(), Role::Server, maybe_ws_config)
+            .await;
     let egress_socket =
-        AsyncWebSocket::from_raw_socket(egress_stream, Role::Client, maybe_ws_config).await;
-    WebSocketBridge {
-        ingress: ingress_socket,
-        egress: egress_socket,
-    }
+        AsyncWebSocket::from_raw_socket(egress_stream.into_inner(), Role::Client, maybe_ws_config)
+            .await;
+    Bridge::messages(ingress_socket, egress_socket)
 }
 
 async fn relay_websocket_bridge<H, Ingress, Egress>(
@@ -1708,7 +1684,7 @@ mod tests {
             SinkExt as _,
             channel::{mpsc, oneshot},
         },
-        io::{AbortIo, BridgeIo, Io},
+        io::{AbortIo, Bridge, Io},
         service::MirrorService,
     };
     use rama_net::test_utils::client::MockSocket;
@@ -1723,12 +1699,12 @@ mod tests {
         AsyncWebSocket, Message, ProtocolError,
         handshake::mitm::{
             DEFAULT_MAX_INJECTED_MESSAGE_SIZE, DEFAULT_MESSAGE_INJECTION_QUEUE_CAPACITY,
-            RelaySignals, WebSocketBridge, WebSocketRelayClose, WebSocketRelayDirection,
-            WebSocketRelayEvent, WebSocketRelayEventInput, WebSocketRelayEventOutput,
-            WebSocketRelayEventService, WebSocketRelayInjector, WebSocketRelayInput,
-            WebSocketRelayIoLayer, WebSocketRelayIoService, WebSocketRelayMessage,
-            WebSocketRelayOutput, WebSocketRelayReadAhead, WebSocketRelayService, WriterCommand,
-            valid_close_frame, writer_loop,
+            RelaySignals, WebSocketRelayClose, WebSocketRelayDirection, WebSocketRelayEvent,
+            WebSocketRelayEventInput, WebSocketRelayEventOutput, WebSocketRelayEventService,
+            WebSocketRelayInjector, WebSocketRelayInput, WebSocketRelayIoLayer,
+            WebSocketRelayIoService, WebSocketRelayMessage, WebSocketRelayOutput,
+            WebSocketRelayReadAhead, WebSocketRelayService, WriterCommand, valid_close_frame,
+            writer_loop,
         },
         protocol::{CloseFrame, Role, frame::coding::CloseCode},
     };
@@ -1749,24 +1725,9 @@ mod tests {
     fn message_bridge_and_raw_adapter_preserve_their_inputs() {
         let ingress = Extensions::new();
         ingress.insert(IngressMarker);
-        let bridge = WebSocketBridge {
-            ingress,
-            egress: Extensions::new(),
-        };
-        assert!(
-            bridge
-                .ingress
-                .extensions()
-                .get_ref::<IngressMarker>()
-                .is_some()
-        );
-        assert!(
-            bridge
-                .egress
-                .extensions()
-                .get_ref::<IngressMarker>()
-                .is_none()
-        );
+        let bridge = Bridge::messages(ingress, Extensions::new());
+        assert!(bridge.0.extensions().get_ref::<IngressMarker>().is_some());
+        assert!(bridge.1.extensions().get_ref::<IngressMarker>().is_none());
 
         let adapter = WebSocketRelayIoService::new(42_u8);
         assert_eq!(adapter.inner(), &42);
@@ -1854,7 +1815,7 @@ mod tests {
         let svc = WebSocketRelayService::new(middleware);
 
         let relay =
-            tokio::spawn(async move { svc.serve(BridgeIo(relay_ingress, relay_egress)).await });
+            tokio::spawn(async move { svc.serve(Bridge::io(relay_ingress, relay_egress)).await });
 
         // Relay's ingress is `Role::Server`, so the peer plays `Role::Client`
         // (masked frames). Egress is the mirror.
@@ -2168,7 +2129,7 @@ mod tests {
         .with_message_injection(true);
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -2214,7 +2175,7 @@ mod tests {
         .with_message_injection(true);
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -2339,7 +2300,7 @@ mod tests {
         let service = WebSocketRelayService::new(RecordingMiddleware { log: log.clone() });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -2554,7 +2515,7 @@ mod tests {
                     let service = WebSocketRelayService::new(MirrorService::new())
                         .with_close_handshake_timeout(close_timeout);
                     let relay = tokio::spawn(async move {
-                        service.serve(WebSocketBridge { ingress, egress }).await
+                        service.serve(Bridge::messages(ingress, egress)).await
                     });
 
                     match site {
@@ -2633,7 +2594,7 @@ mod tests {
                     })
                     .with_message_injection(true);
                     let relay =
-                        async move { service.serve(WebSocketBridge { ingress, egress }).await };
+                        async move { service.serve(Bridge::messages(ingress, egress)).await };
                     let inject = async {
                         let injector = receiver.await.expect("injector captured");
                         let sent = injector
@@ -2720,9 +2681,10 @@ mod tests {
                     close: WebSocketRelayClose::WithoutFrame,
                 })
                 .with_close_handshake_timeout(close_timeout);
-                let relay = tokio::spawn(async move {
-                    service.serve(WebSocketBridge { ingress, egress }).await
-                });
+                let relay =
+                    tokio::spawn(
+                        async move { service.serve(Bridge::messages(ingress, egress)).await },
+                    );
 
                 _ = failing_peer
                     .reads
@@ -2808,9 +2770,10 @@ mod tests {
                 let service =
                     WebSocketRelayEventService::new(HoldingDataMiddleware { held: held.clone() })
                         .with_close_handshake_timeout(Duration::from_millis(50));
-                let relay = tokio::spawn(async move {
-                    service.serve(WebSocketBridge { ingress, egress }).await
-                });
+                let relay =
+                    tokio::spawn(
+                        async move { service.serve(Bridge::messages(ingress, egress)).await },
+                    );
 
                 _ = failing_peer.reads.send(Ok(Message::text("held")));
                 timeout(Duration::from_secs(1), held.notified())
@@ -2843,7 +2806,7 @@ mod tests {
         let service = WebSocketRelayService::new(MirrorService::new());
         let mut relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -2898,7 +2861,7 @@ mod tests {
             .with_close_handshake_timeout(Duration::from_millis(20));
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3019,7 +2982,7 @@ mod tests {
         let service = WebSocketRelayEventService::new(FailingCloseObserver);
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3065,7 +3028,7 @@ mod tests {
         let service = WebSocketRelayEventService::new(StallingCloseObserver);
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3112,7 +3075,7 @@ mod tests {
         let service = WebSocketRelayEventService::new(FailingDataObserver);
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3169,7 +3132,7 @@ mod tests {
         ));
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3339,7 +3302,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3417,7 +3380,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3502,7 +3465,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3558,7 +3521,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3615,7 +3578,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3680,7 +3643,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     MockSocket::new(relay_ingress_dup),
                     MockSocket::new(relay_egress_dup),
                 ))
@@ -3868,7 +3831,7 @@ mod tests {
         });
         let relay = tokio::spawn(async move {
             service
-                .serve(BridgeIo(ingress, MockSocket::new(relay_out)))
+                .serve(Bridge::io(ingress, MockSocket::new(relay_out)))
                 .await
         });
         let mut client =
@@ -3935,7 +3898,7 @@ mod tests {
             });
             let relay = tokio::spawn(async move {
                 service
-                    .serve(BridgeIo(ingress, MockSocket::new(relay_out)))
+                    .serve(Bridge::io(ingress, MockSocket::new(relay_out)))
                     .await
             });
             let mut client =

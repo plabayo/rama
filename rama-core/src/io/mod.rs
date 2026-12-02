@@ -32,7 +32,7 @@ pub mod timeout;
 mod test_util;
 
 mod bridge;
-pub use bridge::BridgeIo;
+pub use bridge::{Bridge, BridgeIo, ByteIo, DatagramIo, MessageIo, QuicIo};
 
 mod shutdown;
 pub use shutdown::shutdown_within;

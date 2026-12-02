@@ -8,7 +8,12 @@ use std::{
     time::Duration,
 };
 
-use rama_core::{Fork as _, extensions::Extension, service::service_fn};
+use rama_core::{
+    Fork as _,
+    extensions::Extension,
+    io::{Bridge, DatagramIo},
+    service::service_fn,
+};
 use rama_net::{address::SocketAddress, stream::Socket as _};
 use tokio::time::timeout;
 
@@ -43,7 +48,7 @@ async fn the_udp_connector_bridges_to_the_static_target() {
         let (_client, ingress) = association();
         let bridge = DatagramToProxyBridge::new(
             service_fn(
-                move |BridgeIo(_ingress, egress): BridgeIo<_, UdpPacketSocket>| async move {
+                move |Bridge(_ingress, egress): Bridge<_, DatagramIo<UdpPacketSocket>>| async move {
                     assert_eq!(egress.peer_addr().unwrap(), target);
                     egress
                         .create_sender()
@@ -69,7 +74,9 @@ async fn the_udp_connector_refuses_a_name_it_would_have_to_resolve() {
     let (_client, ingress) = association();
     let error = DatagramToProxyBridge::new(
         service_fn(
-            async |_: BridgeIo<MemoryDatagramSocket, UdpPacketSocket>| Ok::<_, BoxError>(()),
+            async |_: Bridge<DatagramIo<MemoryDatagramSocket>, DatagramIo<UdpPacketSocket>>| {
+                Ok::<_, BoxError>(())
+            },
         ),
         HostWithPort::try_from("example.com:443").unwrap(),
     )
@@ -132,9 +139,10 @@ async fn a_custom_connector_gets_the_extension_target_and_the_associations_exten
             },
         );
         let bridge = layer.into_layer(service_fn(
-            async |BridgeIo(_, egress): BridgeIo<MemoryDatagramSocket, MemoryDatagramSocket>| {
-                Ok::<_, BoxError>(egress.peer_addr().unwrap())
-            },
+            async |Bridge(_, egress): Bridge<
+                DatagramIo<MemoryDatagramSocket>,
+                DatagramIo<MemoryDatagramSocket>,
+            >| { Ok::<_, BoxError>(egress.peer_addr().unwrap()) },
         ));
         let (_client, ingress) = association();
         // Without a target in its extensions, the association fails.
@@ -166,7 +174,7 @@ async fn forwarding_takes_a_bridge_of_connected_sockets() {
         let forward =
             DatagramForwardService::new(NonZeroUsize::new(64).unwrap(), EcnPolicy::Discard);
         let forwarding =
-            tokio::spawn(async move { forward.serve(BridgeIo(ingress, egress)).await });
+            tokio::spawn(async move { forward.serve(Bridge::datagrams(ingress, egress)).await });
         client
             .create_sender()
             .send(SendDatagram::new(

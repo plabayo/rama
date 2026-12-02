@@ -28,7 +28,7 @@
 use super::common::*;
 use crate::tproxy::engine::*;
 use crate::tproxy::{TransparentProxyFlowMeta, TransparentProxyFlowProtocol};
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::service::service_fn;
 use rama_net::address::HostWithPort;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -100,7 +100,7 @@ fn run_one_scenario(seed: u32) -> Vec<Action> {
             // the test thread, not the service.
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(stream, egress) = bridge;
+                    let Bridge(stream, egress) = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())

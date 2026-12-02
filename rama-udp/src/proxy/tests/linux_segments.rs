@@ -16,7 +16,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rama_core::{
-    Service as _, error::BoxError, graceful::WeakScope, io::BridgeIo, service::service_fn,
+    Service as _, error::BoxError, graceful::WeakScope, io::Bridge, service::service_fn,
 };
 use rama_net::{address::SocketAddress, stream::Socket};
 use rama_utils::octets::kib;
@@ -270,7 +270,7 @@ impl Relay {
             source_ip: None,
         };
         let forwarding =
-            tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         Self {
             client,
             to_relay,
@@ -399,7 +399,7 @@ async fn interleaved_peers_on_one_listener_keep_their_own_datagrams() {
                         address: origin_address,
                         source_ip: None,
                     };
-                    forward.serve(BridgeIo(ingress, egress)).await?;
+                    forward.serve(Bridge::datagrams(ingress, egress)).await?;
                     Ok::<_, BoxError>(())
                 }
             }),

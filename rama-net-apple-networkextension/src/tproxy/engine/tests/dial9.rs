@@ -9,7 +9,7 @@ use dial9_trace_format::types::FieldValueRef;
 use parking_lot::Mutex;
 use rama_core::{
     extensions::ExtensionsRef,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::{Service, service_fn},
 };
 use std::assert_matches;
@@ -1015,7 +1015,7 @@ fn tcp_egress_read_error_records_direction_correct_dial9_reason() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(_ingress, mut egress) = bridge;
+                    let Bridge(_ingress, mut egress) = bridge;
                     let mut byte = [0_u8; 1];
                     let error = egress
                         .read(&mut byte)
@@ -1333,7 +1333,7 @@ fn external_promote_keeps_engine_dial9_session() {
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                     let handle_tx = handle_tx.clone();
                     async move {
-                        let BridgeIo(ingress, _egress) = bridge;
+                        let Bridge(ingress, _egress) = bridge;
                         let handle = ingress
                             .extensions()
                             .get_ref::<PromoteHandle>()

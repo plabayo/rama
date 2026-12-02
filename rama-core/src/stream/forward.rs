@@ -1,17 +1,19 @@
 //! Bridge two duplex [`Stream`] + [`Sink`] endpoints by pumping items between them.
 //!
-//! Where [`crate::io::BridgeIo`] copies *bytes* between two byte-oriented
-//! halves, [`StreamForwardService`] copies *frames* (or any other typed
-//! items) between two `Stream + Sink` halves.
+//! Where a [`BridgeIo`] copies *bytes* between two byte-oriented halves,
+//! [`StreamForwardService`] copies *frames* (or any other typed items) between
+//! the two [`MessageIo`] halves of a [`Bridge`].
 //!
-//! Both halves must agree on the item type `T`. If they do not — for example
+//! Both halves must agree on the item type `T`. If they do not, for example
 //! one side carries `(Bytes, SocketAddr)` while the other carries plain
-//! `Bytes` — that mismatch is the *transport's* problem to solve, by using
+//! `Bytes`, that mismatch is the *transport's* problem to solve, by using
 //! a connected variant of the underlying socket, or by mapping with
 //! [`StreamExt::map`] / [`SinkExt::with`] from [`futures`]. The forwarder
 //! itself stays dumb on purpose: it pumps, it does not translate.
 //!
 //! See [`crate::Service`] for the service abstraction this plugs into.
+//!
+//! [`BridgeIo`]: crate::io::BridgeIo
 
 use std::time::Duration;
 
@@ -23,6 +25,7 @@ use crate::{
     Service,
     futures::maybe,
     graceful::WeakScope,
+    io::{Bridge, MessageIo},
     rt::{IdleGuard, IdleProgress},
     telemetry::tracing,
 };
@@ -139,30 +142,14 @@ impl dial9_trace_format::TraceField for BridgeCloseReason {
     }
 }
 
-/// Input to [`StreamForwardService`]: the two duplex endpoints to bridge.
+/// A [`Service`] which takes a [`Bridge`] of two [`MessageIo`] sides and pumps
+/// frames between them bidirectionally.
 ///
-/// Both `a` and `b` must be [`Stream`] + [`Sink`] over the *same* item type
-/// `T`. To bridge endpoints whose native item types differ, adapt one or
-/// both with [`StreamExt::map`] / [`SinkExt::with`] (or use a duplex wrapper
-/// such as `rama_udp::ConnectedUdpFramed` that exposes the desired type
-/// natively) before constructing the bridge.
-#[derive(Debug)]
-pub struct StreamBridge<A, B> {
-    /// The "left" / `a` endpoint.
-    pub a: A,
-    /// The "right" / `b` endpoint.
-    pub b: B,
-}
-
-impl<A, B> StreamBridge<A, B> {
-    /// Create a new [`StreamBridge`] from two duplex endpoints.
-    pub fn new(a: A, b: B) -> Self {
-        Self { a, b }
-    }
-}
-
-/// A [`Service`] which takes a [`StreamBridge`] and pumps frames between
-/// the two endpoints bidirectionally.
+/// Both sides must be [`Stream`] + [`Sink`] over the *same* item type `T`. To
+/// bridge endpoints whose native item types differ, adapt one or both with
+/// [`StreamExt::map`] / [`SinkExt::with`] (or use a duplex wrapper such as
+/// `rama_udp::ConnectedUdpFramed` that exposes the desired type natively)
+/// before constructing the bridge.
 ///
 /// The service optionally observes a [`WeakScope`], whose hard phase ends the bridge, and
 /// an idle timeout that closes the bridge when no frame has been forwarded in either
@@ -208,7 +195,7 @@ impl StreamForwardService {
     }
 }
 
-impl<A, B, T, EA, EB> Service<StreamBridge<A, B>> for StreamForwardService
+impl<A, B, T, EA, EB> Service<Bridge<MessageIo<A>, MessageIo<B>>> for StreamForwardService
 where
     A: Stream<Item = Result<T, EA>> + Sink<T, Error = EA> + Send + Unpin + 'static,
     B: Stream<Item = Result<T, EB>> + Sink<T, Error = EB> + Send + Unpin + 'static,
@@ -219,9 +206,11 @@ where
     type Output = BridgeCloseReason;
     type Error = BoxError;
 
-    async fn serve(&self, bridge: StreamBridge<A, B>) -> Result<Self::Output, Self::Error> {
-        let StreamBridge { a, b } = bridge;
-        run_bridge(a, b, self.idle_timeout, self.scope.clone()).await
+    async fn serve(
+        &self,
+        Bridge(ingress, egress): Bridge<MessageIo<A>, MessageIo<B>>,
+    ) -> Result<Self::Output, Self::Error> {
+        run_bridge(ingress, egress, self.idle_timeout, self.scope.clone()).await
     }
 }
 
@@ -519,7 +508,7 @@ mod tests {
         let scope = Scope::new();
         let svc = StreamForwardService::new().with_scope(scope.clone_weak());
         let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, StalledSink(b_proxy)))
+            svc.serve(Bridge::messages(a_proxy, StalledSink(b_proxy)))
                 .await
                 .unwrap()
         });
@@ -552,11 +541,10 @@ mod tests {
         let (mut b_user, b_proxy) = duplex_pair::<u32>();
 
         let svc = StreamForwardService::new();
-        let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, b_proxy))
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(
+                async move { svc.serve(Bridge::messages(a_proxy, b_proxy)).await.unwrap() },
+            );
 
         a_user.send(1).await.unwrap();
         a_user.send(2).await.unwrap();
@@ -589,7 +577,7 @@ mod tests {
         let started = Instant::now();
         let reason = tokio::time::timeout(
             Duration::from_secs(2),
-            svc.serve(StreamBridge::new(a_proxy, b_proxy)),
+            svc.serve(Bridge::messages(a_proxy, b_proxy)),
         )
         .await
         .expect("idle bridge did not unwind within 2s")
@@ -611,11 +599,10 @@ mod tests {
         let (mut b_user, b_proxy) = duplex_pair::<u32>();
 
         let svc = StreamForwardService::new().with_idle_timeout(Duration::from_millis(150));
-        let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, b_proxy))
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(
+                async move { svc.serve(Bridge::messages(a_proxy, b_proxy)).await.unwrap() },
+            );
 
         // Push one item every 50ms for ~400ms — total elapsed > idle
         // window, but each individual gap is well below it. The bridge
@@ -647,11 +634,10 @@ mod tests {
 
         let timeout = Duration::from_millis(100);
         let svc = StreamForwardService::new().with_idle_timeout(timeout);
-        let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, b_proxy))
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(
+                async move { svc.serve(Bridge::messages(a_proxy, b_proxy)).await.unwrap() },
+            );
 
         sleep(Duration::from_millis(80)).await;
         a_user.send(1).await.unwrap();
@@ -673,11 +659,10 @@ mod tests {
         let svc = StreamForwardService::new()
             .with_idle_timeout(Duration::MAX)
             .with_scope(scope.clone_weak());
-        let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, b_proxy))
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(
+                async move { svc.serve(Bridge::messages(a_proxy, b_proxy)).await.unwrap() },
+            );
 
         a_user.send(1).await.unwrap();
         assert_eq!(b_user.next().await.unwrap().unwrap(), 1);
@@ -700,11 +685,10 @@ mod tests {
         let (_b_user, b_proxy) = duplex_pair::<u32>();
 
         let svc = StreamForwardService::new().with_scope(scope.clone_weak());
-        let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, b_proxy))
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(
+                async move { svc.serve(Bridge::messages(a_proxy, b_proxy)).await.unwrap() },
+            );
 
         // Bridge is idle but should not return on its own, nor at the graceful phase.
         scope.cancel(Cause::Owner);
@@ -734,11 +718,10 @@ mod tests {
         let (b_user, b_proxy) = duplex_pair::<u32>();
 
         let svc = StreamForwardService::new();
-        let task = tokio::spawn(async move {
-            svc.serve(StreamBridge::new(a_proxy, b_proxy))
-                .await
-                .unwrap()
-        });
+        let task =
+            tokio::spawn(
+                async move { svc.serve(Bridge::messages(a_proxy, b_proxy)).await.unwrap() },
+            );
 
         drop(a_user);
         tokio::time::sleep(Duration::from_millis(50)).await;

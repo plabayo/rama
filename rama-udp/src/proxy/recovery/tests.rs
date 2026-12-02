@@ -94,7 +94,7 @@ impl Harness {
         let task = tokio::spawn(async move {
             DatagramForwardService::new(NonZeroUsize::new(128).unwrap(), EcnPolicy::Discard)
                 .forward_with_recovery(
-                    BridgeIo(
+                    Bridge::datagrams(
                         Peer::connected(ingress).unwrap(),
                         Peer::connected(egress).unwrap(),
                     ),
@@ -509,7 +509,7 @@ async fn capability_downgrade_is_rejected_before_canceling_the_old_path() {
         let mut task = tokio::spawn(async move {
             DatagramForwardService::new(NonZeroUsize::new(128).unwrap(), EcnPolicy::Discard)
                 .forward_with_recovery(
-                    BridgeIo(
+                    Bridge::datagrams(
                         Peer::connected(ingress).unwrap(),
                         Peer::connected(WithoutTruncation(egress, true)).unwrap(),
                     ),
@@ -619,7 +619,7 @@ async fn superseding_a_factory_drops_its_prepared_transport_and_releases_permits
     let task = tokio::spawn(async move {
         DatagramForwardService::new(NonZeroUsize::new(128).unwrap(), EcnPolicy::Discard)
             .forward_with_recovery(
-                BridgeIo(
+                Bridge::datagrams(
                     Peer::connected(ingress).unwrap(),
                     Peer::connected(egress).unwrap(),
                 ),

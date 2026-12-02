@@ -2,7 +2,7 @@ use std::{io, time::Duration};
 
 use rama_core::extensions::{ExtensionsRef, ExtensionsTransfer, SharedExtensionsTransfer};
 use rama_core::graceful::WeakScope;
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::telemetry::tracing::{self, Instrument};
 use rama_core::{Service, error::BoxError, io::Io, layer::timeout::DefaultTimeout};
 use rama_net::address::HostWithPort;
@@ -394,7 +394,7 @@ where
 
         let ingress_stream = NestedConnection::new(ingress_stream, &self.extensions_transfer);
         self.service
-            .serve(BridgeIo(ingress_stream, incoming_stream))
+            .serve(Bridge::io(ingress_stream, incoming_stream))
             .instrument(tracing::trace_span!("socks5::bind::serve"))
             .await
             .map(drop)

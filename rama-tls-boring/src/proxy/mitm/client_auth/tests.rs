@@ -24,7 +24,11 @@ use rama_boring::{
         store::{X509Store, X509StoreBuilder},
     },
 };
-use rama_core::{ServiceInput, extensions::ExtensionsRef, io::BridgeIo};
+use rama_core::{
+    ServiceInput,
+    extensions::ExtensionsRef,
+    io::{Bridge, BridgeIo},
+};
 use rama_crypto::cert::generate_server_auth;
 use rama_net::address::{Domain, Host};
 use rama_tls::{
@@ -232,7 +236,7 @@ async fn run_with_options(
                 rama_net::address::HostWithPort::new(Host::from_static("localhost"), 443),
             ));
     }
-    let input = BridgeIo(ingress, ServiceInput::new(egress));
+    let input = Bridge::io(ingress, ServiceInput::new(egress));
     let mut guest_data = options.guest_data.unwrap_or_else(|| connector(version));
     if let Some(guest) = guest {
         guest_data.config.add_credential(&guest).unwrap();
@@ -265,7 +269,7 @@ async fn run_with_options(
         };
         let handshake = relay.handshake(input, data);
         let handshake = async { handshake.await.map_err(|e| e.kind()) };
-        let BridgeIo(mut ingress, mut egress) = if let Some(deadline) = options.external_timeout {
+        let Bridge(mut ingress, mut egress) = if let Some(deadline) = options.external_timeout {
             // Exercise caller-owned cancellation with the relay deadline disabled.
             tokio::time::timeout(deadline, handshake)
                 .await
@@ -1176,13 +1180,13 @@ async fn peeked_client_hello_service_preserves_policy_context_and_negotiated_alp
         let bridge = async {
             let (input, hello) = tokio::time::timeout(
                 Duration::from_secs(3),
-                peek_client_hello_from_input(BridgeIo(ingress, ServiceInput::new(egress))),
+                peek_client_hello_from_input(Bridge::io(ingress, ServiceInput::new(egress))),
             )
             .await
             .unwrap()
             .unwrap();
             let inner = service_fn(
-                |BridgeIo(mut ingress, mut egress): BridgeIo<
+                |Bridge(mut ingress, mut egress): BridgeIo<
                     TlsStream<
                         PrefixedIo<
                             rama_core::io::HeapReader,
@@ -1326,7 +1330,7 @@ async fn egress_hello_offers_session_ticket(policy: Option<TlsMitmClientAuthPoli
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 relay.handshake(
-                    BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress)),
+                    Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress)),
                     Some(data),
                 ),
                 rama_boring_tokio::accept(&server, upstream),

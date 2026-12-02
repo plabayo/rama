@@ -13,7 +13,7 @@ use std::{
 use rama_core::{
     Layer as _, Service as _, ServiceInput,
     extensions::ExtensionsRef as _,
-    io::{AbortIo, BridgeIo},
+    io::{AbortIo, Bridge},
 };
 use rama_net::{
     address::SocketAddress,
@@ -540,7 +540,9 @@ async fn forward_with_lingering_keeps_reply_while_client_sends() {
         let egress = TcpStream::new(connect_paced(origin_addr).await);
         let egress = PostedRecv::new(egress);
         let svc = IoForwardService::default().with_lingering_close(LingeringClose::default());
-        _ = svc.serve(BridgeIo(ServiceInput::new(client), egress)).await;
+        _ = svc
+            .serve(Bridge::io(ServiceInput::new(client), egress))
+            .await;
     })
     .await;
     let proxy_addr = proxy.addr;
@@ -591,13 +593,14 @@ async fn forward_reflects_origin_reset_after_the_reply() {
             let egress = PostedRecv::new(egress);
             let svc = IoForwardService::default();
             _ = match ingress {
-                Ingress::Plain => svc.serve(BridgeIo(TcpStream::new(client), egress)).await,
+                Ingress::Plain => svc.serve(Bridge::io(TcpStream::new(client), egress)).await,
                 Ingress::Posted => {
                     let client = PostedRecv::new(TcpStream::new(client));
-                    svc.serve(BridgeIo(client, egress)).await
+                    svc.serve(Bridge::io(client, egress)).await
                 }
                 Ingress::Unabortable => {
-                    svc.serve(BridgeIo(ServiceInput::new(client), egress)).await
+                    svc.serve(Bridge::io(ServiceInput::new(client), egress))
+                        .await
                 }
             };
         })
@@ -697,7 +700,7 @@ async fn spawn_proxy(
             tokio::time::sleep(FORCED_DELAY).await;
         }
         _ = IoForwardService::default()
-            .serve(BridgeIo(ServiceInput::new(client), egress))
+            .serve(Bridge::io(ServiceInput::new(client), egress))
             .await;
     }
 

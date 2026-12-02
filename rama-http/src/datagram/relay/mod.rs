@@ -4,7 +4,7 @@ use rama_core::{
     Service,
     extensions::ExtensionsRef,
     graceful::{RunCutoff, WeakScope},
-    io::{AbortIo, BridgeIo, Io},
+    io::{AbortIo, Bridge, BridgeIo, Io},
     rt::{IdleActivity, IdleGuard},
 };
 use rama_http_types::proto::capsule::CapsuleType;
@@ -140,7 +140,7 @@ where
 
     fn serve(
         &self,
-        BridgeIo(left, right): BridgeIo<L, R>,
+        Bridge(left, right): BridgeIo<L, R>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
         // Reserve only each stream's own abort handle, never its parent connection's.
         // Construct the guard before the first poll so cancellation also covers setup.

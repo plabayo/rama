@@ -11,7 +11,11 @@ use std::{
 };
 
 use rama_core::{
-    Layer, Service, ServiceInput, bytes::Bytes, error::BoxError, futures::StreamExt,
+    Layer, Service, ServiceInput,
+    bytes::Bytes,
+    error::BoxError,
+    futures::StreamExt,
+    io::{Bridge, MessageIo},
     service::service_fn,
 };
 use rama_http::{
@@ -34,7 +38,7 @@ use rama_net::Protocol;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use super::*;
-use crate::handshake::mitm::{WebSocketBridge, WebSocketRelayDirection};
+use crate::handshake::mitm::WebSocketRelayDirection;
 
 #[derive(Debug)]
 struct Observer(WebSocketLimits);
@@ -315,11 +319,11 @@ async fn relay_completion_and_cancellation_finish_the_upgrade() {
         let entered = Arc::new(tokio::sync::Notify::new());
         let notify = entered.clone();
         let service = CaptureWebSocketLayer::new(Some(store.clone())).layer(service_fn(
-            move |bridge: WebSocketBridge<ServiceInput<()>, ServiceInput<()>>| {
+            move |bridge: Bridge<MessageIo<ServiceInput<()>>, MessageIo<ServiceInput<()>>>| {
                 let entered = entered.clone();
                 async move {
                     assert_eq!(
-                        bridge.ingress.extensions.get_ref::<HttpExchangeId>(),
+                        bridge.0.extensions.get_ref::<HttpExchangeId>(),
                         Some(&HttpExchangeId(1))
                     );
                     entered.notify_one();
@@ -331,7 +335,7 @@ async fn relay_completion_and_cancellation_finish_the_upgrade() {
             },
         ));
         let task =
-            tokio::spawn(async move { service.serve(WebSocketBridge { ingress, egress }).await });
+            tokio::spawn(async move { service.serve(Bridge::messages(ingress, egress)).await });
         tokio::time::timeout(Duration::from_secs(1), notify.notified())
             .await
             .unwrap();
@@ -719,36 +723,25 @@ async fn outer_http_capture_metadata_reaches_default_websocket_relay() {
         let release = Arc::new(tokio::sync::Notify::new());
         let capture_relay = CaptureWebSocketLayer::new(Some(store.clone())).layer(service_fn({
             let release = release.clone();
-            move |bridge: WebSocketBridge<Upgraded, Upgraded>| {
+            move |bridge: Bridge<MessageIo<Upgraded>, MessageIo<Upgraded>>| {
                 let entered = entered.clone();
                 let release = release.clone();
                 async move {
                     entered
                         .send((
+                            bridge.0.extensions().get_ref::<HttpExchangeId>().copied(),
+                            bridge.1.extensions().get_ref::<HttpExchangeId>().copied(),
                             bridge
-                                .ingress
-                                .extensions()
-                                .get_ref::<HttpExchangeId>()
-                                .copied(),
-                            bridge
-                                .egress
-                                .extensions()
-                                .get_ref::<HttpExchangeId>()
-                                .copied(),
-                            bridge
-                                .ingress
+                                .0
                                 .extensions()
                                 .get_ref::<HttpUpgradeContext>()
                                 .cloned(),
                             bridge
-                                .egress
+                                .1
                                 .extensions()
                                 .get_ref::<HttpUpgradeContext>()
                                 .cloned(),
-                            bridge
-                                .egress
-                                .extensions()
-                                .get_arc::<HttpUpgradeCaptureGuard>(),
+                            bridge.1.extensions().get_arc::<HttpUpgradeCaptureGuard>(),
                         ))
                         .unwrap();
                     release.notified().await;
@@ -758,11 +751,11 @@ async fn outer_http_capture_metadata_reaches_default_websocket_relay() {
             }
         }));
         let relay = service_fn(
-            move |BridgeIo(ingress, egress): BridgeIo<Upgraded, Upgraded>| {
+            move |Bridge(ingress, egress): BridgeIo<Upgraded, Upgraded>| {
                 let capture_relay = capture_relay.clone();
                 async move {
                     capture_relay
-                        .serve(WebSocketBridge { ingress, egress })
+                        .serve(Bridge::messages(ingress.into_inner(), egress.into_inner()))
                         .await
                 }
             },

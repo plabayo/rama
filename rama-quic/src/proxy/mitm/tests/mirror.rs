@@ -154,7 +154,7 @@ async fn through_relay(
     );
     mitm.set_mirror_client(mirror);
     let terminate = mitm.into_layer(service_fn(
-        async |BridgeIo(ingress, egress): BridgeIo<Connection, Connection>| {
+        async |Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
             egress.handshake_confirmed().await?;
             ingress.close(VarInt::from_u32(0), b"checked");
             egress.close(VarInt::from_u32(0), b"checked");
@@ -168,7 +168,7 @@ async fn through_relay(
     .with_fallback(RejectService::new(NoQuicRejectError))
     .with_first_flight_retention(retain);
     let relaying = tokio::spawn(async move {
-        let input = peek.serve(BridgeIo(ingress, egress)).await?;
+        let input = peek.serve(Bridge::datagrams(ingress, egress)).await?;
         let source_flight = input.peeked.first_flight.clone();
         terminate.serve(input).await?;
         Ok::<_, BoxError>(source_flight)

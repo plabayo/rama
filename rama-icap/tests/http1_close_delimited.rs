@@ -9,7 +9,7 @@
 )]
 
 use rama_core::{
-    Service, ServiceInput, error::BoxError, graceful::WeakScope, io::BridgeIo, layer::ArcLayer,
+    Service, ServiceInput, error::BoxError, graceful::WeakScope, io::Bridge, layer::ArcLayer,
     service::service_fn,
 };
 use rama_http_backend::proxy::mitm::HttpMitmRelay;
@@ -96,7 +96,7 @@ impl Relay {
             } else {
                 HttpMitmRelay::new(WeakScope::detached())
                     .with_http_middleware((layer, ArcLayer::new()))
-                    .serve(BridgeIo(
+                    .serve(Bridge::io(
                         MockSocket::new(ingress),
                         ServiceInput::new(egress),
                     ))

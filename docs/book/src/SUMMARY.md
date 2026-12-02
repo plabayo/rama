@@ -55,6 +55,7 @@
 # Intro to Proxies
 
 - [A world of Proxies](./proxies/intro.md)
+    - [🌉 Bridges](./proxies/bridge.md)
     - [🚦 Reverse proxies](./proxies/reverse.md)
     - [🔓 TLS Termination proxies](./proxies/tls.md)
     - [🌐 HTTP(S) proxies](./proxies/http.md)

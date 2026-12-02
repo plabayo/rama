@@ -16,7 +16,7 @@ use crate::tproxy::{TransparentProxyFlowMeta, TransparentProxyFlowProtocol};
 use parking_lot::Mutex;
 use rama_core::Layer;
 use rama_core::extensions::ExtensionsRef;
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::service::service_fn;
 use rama_net::address::HostWithPort;
 use std::assert_matches;
@@ -43,7 +43,7 @@ fn intercept_flow_has_promote_handle_in_extensions() {
                         let saw_handle = saw_handle.clone();
                         let done_tx = done_tx.clone();
                         async move {
-                            let BridgeIo(ingress, _egress) = bridge;
+                            let Bridge(ingress, _egress) = bridge;
                             let present = ingress.extensions().get_ref::<PromoteHandle>().is_some();
                             *saw_handle.lock() = present;
                             _ = done_tx.send(());
@@ -111,7 +111,7 @@ fn promote_layer_wraps_inner_service_and_into_passthrough_completes() {
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                     let received = received.clone();
                     async move {
-                        let BridgeIo(mut ingress, _egress) = bridge;
+                        let Bridge(mut ingress, _egress) = bridge;
                         let mut buf = vec![0u8; 4096];
                         loop {
                             match ingress.read(&mut buf).await {
@@ -225,7 +225,7 @@ fn handler_running_into_passthrough(
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                     let result_tx = result_tx.clone();
                     async move {
-                        let BridgeIo(ingress, _egress) = bridge;
+                        let Bridge(ingress, _egress) = bridge;
                         let handle = ingress
                             .extensions()
                             .get_ref::<PromoteHandle>()
@@ -530,7 +530,7 @@ fn engine_promote_callback_fires_at_most_once_under_concurrent_into_passthrough(
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                     let result_tx = result_tx.clone();
                     async move {
-                        let BridgeIo(ingress, _egress) = bridge;
+                        let Bridge(ingress, _egress) = bridge;
                         let handle = ingress
                             .extensions()
                             .get_ref::<PromoteHandle>()
@@ -632,7 +632,7 @@ fn engine_promote_ok_drains_inflight_bytes_then_emits_eof_to_service() {
                     let received = received.clone();
                     let done_tx = done_tx.clone();
                     async move {
-                        let BridgeIo(mut ingress, _egress) = bridge;
+                        let Bridge(mut ingress, _egress) = bridge;
                         let handle = ingress
                             .extensions()
                             .get_ref::<PromoteHandle>()
@@ -829,7 +829,7 @@ fn engine_promote_ok_drains_both_ingress_and_egress_for_bidirectional_service() 
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                     let done_tx = done_tx.clone();
                     async move {
-                        let BridgeIo(mut ingress, mut egress) = bridge;
+                        let Bridge(mut ingress, mut egress) = bridge;
                         let handle = ingress
                             .extensions()
                             .get_ref::<PromoteHandle>()

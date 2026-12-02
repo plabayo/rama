@@ -1,7 +1,11 @@
 use super::{DatagramBridgeInput, DatagramToProxyBridge, connect_egress};
 use crate::DatagramSocket;
 use crate::proxy::{DatagramForwardService, DatagramRecovery, Peer};
-use rama_core::{Fork as _, Service, error::BoxError, io::BridgeIo};
+use rama_core::{
+    Fork as _, Service,
+    error::BoxError,
+    io::{Bridge, DatagramIo},
+};
 use rama_net::client::{ConnectRequest, ConnectorService};
 use std::{future::Future, pin::Pin};
 
@@ -26,7 +30,8 @@ impl<C> DatagramToProxyBridge<DatagramForwardService, C> {
 impl<Input, C> Service<Input> for DatagramForwardRecovery<C>
 where
     Input: DatagramBridgeInput,
-    Input::Bridged<C::Connection>: Into<BridgeIo<Input::Ingress, C::Connection>>,
+    Input::Bridged<C::Connection>:
+        Into<Bridge<DatagramIo<Input::Ingress>, DatagramIo<C::Connection>>>,
     C: ConnectorService<ConnectRequest, Connection: DatagramSocket> + Clone,
 {
     type Output = ();
@@ -43,15 +48,14 @@ where
                 let connected = connect_egress(&self.bridge.connector, request.fork()).await?;
                 let factory =
                     DatagramReplacementConnector::new(self.bridge.connector.clone(), request);
-                let BridgeIo(ingress, egress) = input.bridge(connected).into();
+                let Bridge(ingress, egress) = input.bridge(connected).into();
+                let peers = Bridge(
+                    ingress.try_map(Peer::connected)?,
+                    egress.try_map(Peer::connected)?,
+                );
                 self.bridge
                     .inner
-                    .forward_recovering(
-                        BridgeIo(Peer::connected(ingress)?, Peer::connected(egress)?),
-                        &self.recovery,
-                        factory,
-                        changes,
-                    )
+                    .forward_recovering(peers, &self.recovery, factory, changes)
                     .await
             });
         future

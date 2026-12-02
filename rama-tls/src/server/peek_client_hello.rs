@@ -468,7 +468,7 @@ mod test {
         extensions::ExtensionsRef,
         graceful::{Scope, WeakScope, attach_scope},
         io::{
-            BridgeIo, Io,
+            Bridge, BridgeIo, Io,
             peek::{PeekCutoff, PeekCutoffError, PeekPrefixedIo},
         },
         service::{RejectError, service_fn},
@@ -751,7 +751,7 @@ mod test {
             );
             PeekTlsClientHelloService::new(service)
                 .with_fallback(fallback)
-                .serve(BridgeIo(input, std::io::Cursor::new(Vec::new())))
+                .serve(Bridge::io(input, std::io::Cursor::new(Vec::new())))
                 .await
                 .unwrap();
             assert!(
@@ -1163,7 +1163,7 @@ mod test {
         fn bridge() -> (DuplexStream, DuplexStream, Bridge) {
             let (client, ingress) = duplex(4096);
             let (server, egress) = duplex(4096);
-            let bridge = BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress));
+            let bridge = Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress));
             (client, server, bridge)
         }
 

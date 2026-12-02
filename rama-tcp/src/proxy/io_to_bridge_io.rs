@@ -2,7 +2,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     extensions::ExtensionsRef,
-    io::{BridgeIo, Io},
+    io::{Bridge, BridgeIo, Io},
     telemetry::tracing,
 };
 use rama_net::{
@@ -217,7 +217,7 @@ where
             .context("establish tcp connection")
             .context_field("address", egress_addr)?;
 
-        let bridge_io = BridgeIo(ingress, egress);
+        let bridge_io = Bridge::io(ingress, egress);
         self.inner.serve(bridge_io).await.into_box_error()
     }
 }

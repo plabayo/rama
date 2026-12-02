@@ -1,5 +1,5 @@
 use super::*;
-use rama_core::{io::BridgeIo, service::service_fn};
+use rama_core::{io::Bridge, service::service_fn};
 use rama_http::{
     Body,
     datagram::handshake::{capsule_response, prepare_capsule_request},
@@ -315,7 +315,7 @@ async fn selected_h1_and_h2_relays_forward_capsules_and_abort_malformed_streams(
         }
         let relay = tokio::spawn(async move {
             selected
-                .serve(BridgeIo(
+                .serve(Bridge::io(
                     Upgraded::new(left, Bytes::new()),
                     Upgraded::new(right, Bytes::new()),
                 ))

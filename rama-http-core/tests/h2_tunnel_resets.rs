@@ -18,7 +18,7 @@ use rama_core::{
     bytes::Bytes,
     extensions::ExtensionsRef as _,
     graceful::WeakScope,
-    io::{AbortIo, BridgeIo},
+    io::{AbortIo, Bridge},
     service::service_fn,
 };
 use rama_http::{
@@ -148,7 +148,7 @@ async fn relays_reflect_received_resets_on_the_far_side() {
         }));
         let relay = tokio::spawn(async move {
             IoForwardService::default()
-                .serve(BridgeIo(tunnel, far))
+                .serve(Bridge::io(tunnel, far))
                 .await
         });
         let mut received = Vec::new();
