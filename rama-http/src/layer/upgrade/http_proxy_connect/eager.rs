@@ -13,8 +13,8 @@ use rama_core::{
 use rama_net::{
     ConnectorTargetInputExt, Protocol,
     client::{
-        ConnectRequest, ConnectionErrorKind, ConnectorService, ConnectorTarget,
-        EstablishedClientConnection,
+        ConnectRequest, ConnectionErrorDomain, ConnectionErrorKind, ConnectorService,
+        ConnectorTarget, EstablishedClientConnection,
     },
 };
 
@@ -124,11 +124,12 @@ fn connect_error_response(
         "HTTP proxy CONNECT egress connection failed",
     );
 
-    if err.kind() == ConnectionErrorKind::Timeout {
-        StatusCode::GATEWAY_TIMEOUT.into_response()
-    } else {
-        StatusCode::BAD_GATEWAY.into_response()
+    match (err.kind(), err.domain()) {
+        (ConnectionErrorKind::Rejected, ConnectionErrorDomain::Local) => StatusCode::FORBIDDEN,
+        (ConnectionErrorKind::Timeout, _) => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
     }
+    .into_response()
 }
 
 #[cfg(test)]
@@ -241,6 +242,49 @@ mod tests {
         let connector = service_fn(|_req: ConnectRequest| async move {
             Err::<EstablishedClientConnection<ServiceInput<tokio_test::io::Mock>, ConnectRequest>, _>(
                 ConnectionError::unknown(BoxError::from_static_str("egress unavailable")),
+            )
+        });
+        let service = EagerHttpProxyConnector::new(connector, ());
+
+        let response = Service::<Request<()>>::serve(&service, connect_request())
+            .await
+            .unwrap_err();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn local_connection_rejection_is_reported_as_forbidden() {
+        let connector = service_fn(|_req: ConnectRequest| async move {
+            Err::<EstablishedClientConnection<ServiceInput<tokio_test::io::Mock>, ConnectRequest>, _>(
+                ConnectionError::local(
+                    BoxError::from_static_str("egress forbidden by local policy"),
+                    ConnectionErrorKind::Rejected,
+                ),
+            )
+        });
+        let relay = service_fn(
+            async |_bridge: BridgeIo<Upgraded, ServiceInput<tokio_test::io::Mock>>| -> Result<(), BoxError> {
+                panic!("a rejected CONNECT must not start the relay");
+            },
+        );
+        let service = EagerHttpProxyConnector::new(connector, relay);
+
+        let response = Service::<Request<()>>::serve(&service, connect_request())
+            .await
+            .unwrap_err();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn upstream_connection_rejection_is_reported_as_bad_gateway() {
+        let connector = service_fn(|_req: ConnectRequest| async move {
+            Err::<EstablishedClientConnection<ServiceInput<tokio_test::io::Mock>, ConnectRequest>, _>(
+                ConnectionError::transport(
+                    BoxError::from_static_str("egress rejected by upstream proxy"),
+                    ConnectionErrorKind::Rejected,
+                ),
             )
         });
         let service = EagerHttpProxyConnector::new(connector, ());
