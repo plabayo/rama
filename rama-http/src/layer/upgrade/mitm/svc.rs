@@ -304,7 +304,7 @@ mod tests {
                 .serve(req)
                 .await
                 .unwrap();
-            let Bridge(ingress, egress) = bounded(rx.recv()).await.unwrap();
+            let Bridge { ingress, egress } = bounded(rx.recv()).await.unwrap();
             assert_eq!(
                 ingress.extensions().get_ref::<Selected>(),
                 Some(&Selected("ingress"))

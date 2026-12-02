@@ -95,5 +95,6 @@ Which relay you reach for follows the side kind:
 - datagram bridges: `DatagramForwardService` in `rama-udp`
 - QUIC bridges: `QuicRelay` in `rama-quic`
 
-Each one reports why it ended through a
+The byte and message relays report why they ended through a
 [`BridgeCloseReason`](https://ramaproxy.org/docs/rama/stream/enum.BridgeCloseReason.html).
+`DatagramForwardService` and `QuicRelay` return `()` on success instead.

@@ -208,7 +208,7 @@ where
 
     async fn serve(
         &self,
-        Bridge(ingress, egress): Bridge<MessageIo<A>, MessageIo<B>>,
+        Bridge { ingress, egress }: Bridge<MessageIo<A>, MessageIo<B>>,
     ) -> Result<Self::Output, Self::Error> {
         run_bridge(ingress, egress, self.idle_timeout, self.scope.clone()).await
     }

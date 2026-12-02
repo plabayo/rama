@@ -341,7 +341,7 @@ mod tests {
                 async move {
                     assert!(
                         bridge_io
-                            .0
+                            .ingress
                             .extensions()
                             .get_ref::<InheritedMarker>()
                             .is_some(),
@@ -349,7 +349,7 @@ mod tests {
                     );
                     assert!(
                         bridge_io
-                            .0
+                            .ingress
                             .extensions()
                             .get_ref::<ConnectorOnlyMarker>()
                             .is_none(),

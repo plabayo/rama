@@ -952,7 +952,7 @@ mod metrics {
         let relay = service_fn({
             let kept = kept.clone();
             move |io: Bridge<DatagramIo<ConnectUdpSocket>, DatagramIo<UdpPacketSocket>>| {
-                *kept.lock() = Some(io.0.create_sender());
+                *kept.lock() = Some(io.ingress.create_sender());
                 std::future::pending::<Result<(), BoxError>>()
             }
         });

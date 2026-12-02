@@ -672,7 +672,7 @@ where
     type Error = S::Error;
 
     async fn serve(&self, bridge: BridgeIo<T, NwIo>) -> Result<Self::Output, Self::Error> {
-        let extensions = bridge.0.extensions();
+        let extensions = bridge.ingress.extensions();
         if let Some(marker) = extensions.get_ref::<StreamTransformed>() {
             tracing::debug!(
                 target: "rama_apple_ne::tproxy::promote",

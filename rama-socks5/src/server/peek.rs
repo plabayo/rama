@@ -708,7 +708,10 @@ mod test {
 
         let router = Socks5PeekRouter::new(service_fn(async || Ok::<_, Infallible>(Vec::new())))
             .with_fallback(service_fn(
-                move |Bridge(mut ingress, mut egress): BridgeIo<
+                move |Bridge {
+                          mut ingress,
+                          mut egress,
+                      }: BridgeIo<
                     Socks5PrefixedIo<ServiceInput<DuplexStream>>,
                     PeekPrefixedIo<DuplexStream>,
                 >| {

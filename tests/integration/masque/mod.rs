@@ -1719,7 +1719,7 @@ async fn a_custom_relay_gets_the_tunnel_with_its_target() {
                 let recorded = recorded.clone();
                 async move {
                     *recorded.lock() = bridge
-                        .0
+                        .ingress
                         .extensions()
                         .get_ref::<ConnectorTarget>()
                         .map(|target| target.0.clone());

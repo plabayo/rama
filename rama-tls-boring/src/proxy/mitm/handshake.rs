@@ -266,7 +266,7 @@ where
         let answer =
             ServerAnswerRecorder::of(&mut data.config).map_err(TlsMitmRelayError::config)?;
         let client_ciphers = input
-            .0
+            .ingress
             .extensions()
             .get_ref::<SecureTransport>()
             .and_then(SecureTransport::client_hello)
@@ -311,7 +311,7 @@ where
                 .set_certificate_callback(|_| Err(SelectCertError::ERROR));
             None
         };
-        let Bridge(ingress, egress) = input;
+        let Bridge { ingress, egress } = input;
         let ingress = ingress.into_inner();
         let egress = egress.into_inner();
         let connect = async {

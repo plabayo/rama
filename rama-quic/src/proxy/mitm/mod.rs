@@ -398,7 +398,7 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
     async fn establish<Ingress, Egress>(
         &self,
         InputWithQuicClientHello {
-            input: Bridge(ingress, egress),
+            input: Bridge { ingress, egress },
             peeked,
         }: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
     ) -> Result<Established, BoxError>

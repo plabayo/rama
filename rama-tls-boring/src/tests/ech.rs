@@ -707,9 +707,14 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
                         crate::TlsStream<ServiceInput<tokio::io::DuplexStream>>,
                         crate::TlsStream<ServiceInput<tokio::io::DuplexStream>>,
                     >| async move {
-                        assert_eq!(bridge.1.ssl_ref().ech_accepted(), expected);
+                        assert_eq!(bridge.egress.ssl_ref().ech_accepted(), expected);
                         assert_eq!(
-                            bridge.1.extensions().get_ref::<TlsEchAccepted>().unwrap().0,
+                            bridge
+                                .egress
+                                .extensions()
+                                .get_ref::<TlsEchAccepted>()
+                                .unwrap()
+                                .0,
                             expected
                         );
                         Ok::<_, std::convert::Infallible>(())
@@ -723,8 +728,15 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
                     .await
             } else {
                 relay.handshake(bridge, None).await.map(|bridge| {
-                    assert!(bridge.1.ssl_ref().ech_accepted());
-                    assert!(bridge.1.extensions().get_ref::<TlsEchAccepted>().unwrap().0);
+                    assert!(bridge.egress.ssl_ref().ech_accepted());
+                    assert!(
+                        bridge
+                            .egress
+                            .extensions()
+                            .get_ref::<TlsEchAccepted>()
+                            .unwrap()
+                            .0
+                    );
                 })
             }
         };

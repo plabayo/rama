@@ -154,7 +154,7 @@ async fn through_relay(
     );
     mitm.set_mirror_client(mirror);
     let terminate = mitm.into_layer(service_fn(
-        async |Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+        async |Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
             egress.handshake_confirmed().await?;
             ingress.close(VarInt::from_u32(0), b"checked");
             egress.close(VarInt::from_u32(0), b"checked");

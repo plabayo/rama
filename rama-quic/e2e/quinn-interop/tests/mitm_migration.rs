@@ -58,7 +58,7 @@ impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for Observe {
         &self,
         input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> Result<(), BoxError> {
-        *self.0.lock() = Some(input.0.clone());
+        *self.0.lock() = Some(input.ingress.clone());
         QuicRelay::new(VarInt::from_u32(1)).serve(input).await
     }
 }

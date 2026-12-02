@@ -1503,7 +1503,10 @@ mod tests {
             std::io::Cursor::new(b"live ingress".to_vec()),
             std::io::Cursor::new(b"live egress".to_vec()),
         );
-        let Bridge(mut ingress, mut egress) = replay_peeked(
+        let Bridge {
+            mut ingress,
+            mut egress,
+        } = replay_peeked(
             input,
             ReplayReader::new(Bytes::from_static(b"peeked ")),
             Bytes::from_static(b"server "),

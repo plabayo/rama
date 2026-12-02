@@ -81,7 +81,10 @@ async fn bridge_peeks_ingress_and_keeps_egress() {
     let egress_local = egress.local_addr().unwrap();
     let mut bridge = Bridge::datagrams(ingress, egress);
     assert_eq!(bridge.peek_socket_mut().local_addr().unwrap(), address(1));
-    let Bridge(mut ingress, egress) = bridge
+    let Bridge {
+        mut ingress,
+        egress,
+    } = bridge
         .map_peek_socket(|socket| PrefixedDatagramSocket::new(socket, [retained(b"x", None)]));
     assert_eq!(egress.local_addr().unwrap(), egress_local);
     let mut buffer = [0; 4];

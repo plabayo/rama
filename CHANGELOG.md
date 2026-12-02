@@ -407,6 +407,27 @@ stays at 1.96 and the edition at 2024.
   and nested routers pass on what they have no answer for; other mounted
   services own their prefix. `match_service!` remains for strictly ordered
   matching.
+* **One `Bridge` for every relay input**: `BridgeIo(ingress, egress)`,
+  `StreamBridge { a, b }` and `WebSocketBridge { ingress, egress }` are
+  replaced by one `rama::io::Bridge { ingress, egress }` whose sides carry a
+  kind marker: `ByteIo` for byte streams, `QuicIo` for QUIC connections,
+  `MessageIo` for transports of whole messages, and `DatagramIo` for datagram
+  sockets. A service can therefore serve several side kinds, and mixes of them,
+  without its impls overlapping. Construct a bridge with the constructor of its
+  kind: `BridgeIo(a, b)` becomes `Bridge::io(a, b)`, `StreamBridge::new(a, b)`
+  and `WebSocketBridge { ingress, egress }` become `Bridge::messages(a, b)`,
+  and QUIC and datagram bridges use `Bridge::quic(a, b)` and
+  `Bridge::datagrams(a, b)`. `BridgeIo<I, E>` stays as an alias for
+  `Bridge<ByteIo<I>, ByteIo<E>>`, so byte-stream signatures are unchanged;
+  patterns and field access become `Bridge { ingress, egress }` and
+  `.ingress` / `.egress` instead of `.0` / `.1`. `StreamForwardService` now
+  takes a `Bridge` of two `MessageIo` sides, and the websocket MITM relays
+  take one instead of `WebSocketBridge`. Markers are transparent: each derefs
+  to the value it wraps and forwards that value's traits (a `ByteIo` is itself
+  an `Io`, a `MessageIo` is a `Stream` and `Sink`, a `DatagramIo` is a
+  `DatagramSocket`), so a side is used where the value was. Decorate a side
+  with `map_inner` / `try_map_inner` instead of unwrapping it, and reach for
+  `into_inner` only where a value leaves its bridge.
 * **Peeking without timeouts**: `PeekTimeoutPolicy`, `with_peek_timeout` and
   `with_peek_timeout_policy` were removed from `PeekRouter`, `TlsPeekRouter`,
   `PeekTlsClientHelloService`, `SniRouter`, `Socks5PeekRouter` and

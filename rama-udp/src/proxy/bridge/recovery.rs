@@ -48,11 +48,11 @@ where
                 let connected = connect_egress(&self.bridge.connector, request.fork()).await?;
                 let factory =
                     DatagramReplacementConnector::new(self.bridge.connector.clone(), request);
-                let Bridge(ingress, egress) = input.bridge(connected).into();
-                let peers = Bridge(
-                    ingress.try_map(Peer::connected)?,
-                    egress.try_map(Peer::connected)?,
-                );
+                let Bridge { ingress, egress } = input.bridge(connected).into();
+                let peers = Bridge {
+                    ingress: ingress.try_map_inner(Peer::connected)?,
+                    egress: egress.try_map_inner(Peer::connected)?,
+                };
                 self.bridge
                     .inner
                     .forward_recovering(peers, &self.recovery, factory, changes)

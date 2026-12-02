@@ -68,27 +68,34 @@ where
         bridge: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         if let Some(context) = bridge
-            .1
+            .egress
             .extensions()
             .get_ref::<HttpUpgradeContext>()
             .cloned()
         {
-            bridge.0.extensions().insert(context);
+            bridge.ingress.extensions().insert(context);
         }
         if self.store.is_some() {
             let limits = WebSocketRelayReadAhead {
                 max_messages: NonZeroUsize::MIN.saturating_add(15),
                 max_bytes: NonZeroUsize::MIN.saturating_add(kib(256) - 1),
             };
-            bridge.0.extensions().insert(limits);
-            bridge.1.extensions().insert(limits);
+            bridge.ingress.extensions().insert(limits);
+            bridge.egress.extensions().insert(limits);
         }
-        let exchange_id = bridge.1.extensions().get_ref::<HttpExchangeId>().copied();
+        let exchange_id = bridge
+            .egress
+            .extensions()
+            .get_ref::<HttpExchangeId>()
+            .copied();
         if let Some(exchange_id) = exchange_id {
-            bridge.0.extensions().insert(exchange_id);
+            bridge.ingress.extensions().insert(exchange_id);
         }
 
-        let _response_guard = bridge.1.extensions().get_arc::<HttpUpgradeCaptureGuard>();
+        let _response_guard = bridge
+            .egress
+            .extensions()
+            .get_arc::<HttpUpgradeCaptureGuard>();
         // Once the relay starts, its future owns completion independently of
         // incidental response-extension owners. Drop also covers cancellation;
         // the shared response guard still handles failures before relay startup.

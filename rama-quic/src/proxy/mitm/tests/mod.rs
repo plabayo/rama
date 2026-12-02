@@ -419,7 +419,7 @@ async fn the_alpn_router_dispatches_on_the_negotiated_protocol() {
             relay(issuer(&mitm_identity), &origin_identity).into_layer(AlpnRouter::new(
                 ApplicationProtocol::from(ALPN),
                 service_fn(
-                    move |Bridge(ingress, egress): Bridge<
+                    move |Bridge { ingress, egress }: Bridge<
                         QuicIo<Connection>,
                         QuicIo<Connection>,
                     >| {
@@ -530,7 +530,10 @@ async fn an_http3_origin_marks_the_egress_http_version() {
                 VarInt::from_u32(0x0101),
             )
             .into_layer(service_fn(
-                move |Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+                move |Bridge { ingress, egress }: Bridge<
+                    QuicIo<Connection>,
+                    QuicIo<Connection>,
+                >| {
                     let counted = counted.clone();
                     async move {
                         if egress.extensions().get_ref::<TargetHttpVersion>()
@@ -596,7 +599,7 @@ async fn published_on_ingress(
         VarInt::from_u32(0x0101),
     )
     .into_layer(service_fn(
-        async |Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+        async |Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
             let published = (
                 ingress
                     .extensions()
@@ -950,7 +953,7 @@ async fn the_origin_sees_the_clients_protocols_in_order_and_its_version() {
                     VarInt::from_u32(0x0101),
                 )
                 .into_layer(service_fn(
-                    async |Bridge(ingress, egress): Bridge<
+                    async |Bridge { ingress, egress }: Bridge<
                         QuicIo<Connection>,
                         QuicIo<Connection>,
                     >| {
@@ -1190,7 +1193,7 @@ async fn migration_ingress_survives_repeated_client_port_migration() {
             .with_migration_ingress(shared.clone())
             .into_layer(service_fn(
                 move |input: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
-                    *observed_ingress.lock() = Some(input.0.clone());
+                    *observed_ingress.lock() = Some(input.ingress.clone());
                     async move { QuicRelay::new(VarInt::from_u32(0x0101)).serve(input).await }
                 },
             ));

@@ -51,22 +51,24 @@ impl TransparentProxyHandler for RejectUpload {
     {
         FlowAction::Intercept {
             meta,
-            service: service_fn(|Bridge(ingress, _): BridgeIo<TcpFlow, NwTcpStream>| async {
-                let service = service_fn(|_: Request| async {
-                    let mut response = Response::new(Body::from(vec![b'r'; BODY_LEN]));
-                    *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
-                    Ok::<_, Infallible>(response)
-                });
-                // Expire before the FFI writer's backstop. As in the
-                // example, the outer service consumes HTTP errors.
-                _ = Builder::new()
-                    .with_lingering_close(
-                        LingeringClose::new().with_timeout(Duration::from_millis(100)),
-                    )
-                    .serve_connection(ingress, RamaHttpService::new(service))
-                    .await;
-                Ok::<_, Infallible>(())
-            }),
+            service: service_fn(
+                |Bridge { ingress, egress: _ }: BridgeIo<TcpFlow, NwTcpStream>| async {
+                    let service = service_fn(|_: Request| async {
+                        let mut response = Response::new(Body::from(vec![b'r'; BODY_LEN]));
+                        *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                        Ok::<_, Infallible>(response)
+                    });
+                    // Expire before the FFI writer's backstop. As in the
+                    // example, the outer service consumes HTTP errors.
+                    _ = Builder::new()
+                        .with_lingering_close(
+                            LingeringClose::new().with_timeout(Duration::from_millis(100)),
+                        )
+                        .serve_connection(ingress, RamaHttpService::new(service))
+                        .await;
+                    Ok::<_, Infallible>(())
+                },
+            ),
         }
     }
 }

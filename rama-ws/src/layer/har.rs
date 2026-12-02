@@ -210,7 +210,7 @@ where
 
     async fn serve(
         &self,
-        Bridge(ingress, egress): Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
+        Bridge { ingress, egress }: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         // HARExportLayer creates this session around the upstream HTTP
         // handshake. A successful response carries its continuation into the
@@ -222,14 +222,14 @@ where
             .and_then(WebSocketCapture::lease)
             .map(Arc::new);
 
-        let ingress = ingress.map(|socket| {
+        let ingress = ingress.map_inner(|socket| {
             HARWebSocket::relay_leg(socket, WebSocketMessageType::Receive, capture_lease.clone())
         });
-        let egress = egress.map(|socket| {
+        let egress = egress.map_inner(|socket| {
             HARWebSocket::relay_leg(socket, WebSocketMessageType::Send, capture_lease.clone())
         });
 
-        self.inner.serve(Bridge(ingress, egress)).await
+        self.inner.serve(Bridge { ingress, egress }).await
     }
 }
 
@@ -1333,8 +1333,8 @@ mod tests {
                 MessageIo<HARWebSocket<DelegatingSocket>>,
                 MessageIo<HARWebSocket<DelegatingSocket>>,
             >| async move {
-                assert!(bridge.0.capture_lease.is_some());
-                assert!(bridge.1.capture_lease.is_some());
+                assert!(bridge.ingress.capture_lease.is_some());
+                assert!(bridge.egress.capture_lease.is_some());
                 Ok::<_, std::convert::Infallible>(())
             },
         );
@@ -1392,7 +1392,7 @@ mod tests {
 
         assert_eq!(state.closes.load(Ordering::Acquire), 0);
         bridge
-            .1
+            .egress
             .send_message(Message::text("after-service-return"))
             .await
             .expect("live bridge keeps recording");

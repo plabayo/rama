@@ -146,7 +146,10 @@ impl TransparentProxyHandler for PromoteTestHandler {
             >| {
                 let shared = shared.clone();
                 async move {
-                    let Bridge(ingress, _egress) = bridge;
+                    let Bridge {
+                        ingress,
+                        egress: _egress,
+                    } = bridge;
                     let handle = ingress
                         .extensions()
                         .get_ref::<PromoteHandle>()

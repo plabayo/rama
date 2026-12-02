@@ -245,7 +245,7 @@ impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicRelay {
     /// transport errors belonging to that independent connection.
     fn serve(
         &self,
-        Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>,
+        Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> impl Future<Output = Result<(), BoxError>> + Send + '_ {
         let guard = CloseOnDrop {
             ingress,

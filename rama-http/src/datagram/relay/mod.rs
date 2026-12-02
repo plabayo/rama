@@ -140,7 +140,10 @@ where
 
     fn serve(
         &self,
-        Bridge(left, right): BridgeIo<L, R>,
+        Bridge {
+            ingress: left,
+            egress: right,
+        }: BridgeIo<L, R>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
         // Reserve only each stream's own abort handle, never its parent connection's.
         // Construct the guard before the first poll so cancellation also covers setup.

@@ -142,7 +142,7 @@ where
         &self,
         input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> Result<S::Output, S::Error> {
-        let Bridge(ingress, _) = &input;
+        let Bridge { ingress, egress: _ } = &input;
         let id = self.capture.begin_connection_if_enabled(
             Some(SocketAddresses {
                 local_address: None,

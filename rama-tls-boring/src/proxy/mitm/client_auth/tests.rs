@@ -269,7 +269,10 @@ async fn run_with_options(
         };
         let handshake = relay.handshake(input, data);
         let handshake = async { handshake.await.map_err(|e| e.kind()) };
-        let Bridge(mut ingress, mut egress) = if let Some(deadline) = options.external_timeout {
+        let Bridge {
+            mut ingress,
+            mut egress,
+        } = if let Some(deadline) = options.external_timeout {
             // Exercise caller-owned cancellation with the relay deadline disabled.
             tokio::time::timeout(deadline, handshake)
                 .await
@@ -1186,7 +1189,10 @@ async fn peeked_client_hello_service_preserves_policy_context_and_negotiated_alp
             .unwrap()
             .unwrap();
             let inner = service_fn(
-                |Bridge(mut ingress, mut egress): BridgeIo<
+                |Bridge {
+                     mut ingress,
+                     mut egress,
+                 }: BridgeIo<
                     TlsStream<
                         PrefixedIo<
                             rama_core::io::HeapReader,

@@ -609,7 +609,10 @@ where
     type Error = Infallible;
 
     async fn serve(&self, bridge: BridgeIo<Ingress, Egress>) -> Result<Self::Output, Self::Error> {
-        let Bridge(ingress_socket, egress_socket) = upgrade_websocket_bridge(bridge).await;
+        let Bridge {
+            ingress: ingress_socket,
+            egress: egress_socket,
+        } = upgrade_websocket_bridge(bridge).await;
         relay_websocket_bridge(
             MessageRelayHandler {
                 middleware: &self.middleware,
@@ -638,7 +641,10 @@ where
 
     async fn serve(
         &self,
-        Bridge(ingress_socket, egress_socket): Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
+        Bridge {
+            ingress: ingress_socket,
+            egress: egress_socket,
+        }: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         relay_websocket_bridge(
             MessageRelayHandler {
@@ -670,7 +676,10 @@ where
     type Error = Infallible;
 
     async fn serve(&self, bridge: BridgeIo<Ingress, Egress>) -> Result<Self::Output, Self::Error> {
-        let Bridge(ingress_socket, egress_socket) = upgrade_websocket_bridge(bridge).await;
+        let Bridge {
+            ingress: ingress_socket,
+            egress: egress_socket,
+        } = upgrade_websocket_bridge(bridge).await;
         relay_websocket_bridge(
             EventRelayHandler {
                 middleware: &self.middleware,
@@ -703,7 +712,10 @@ where
 
     async fn serve(
         &self,
-        Bridge(ingress_socket, egress_socket): Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
+        Bridge {
+            ingress: ingress_socket,
+            egress: egress_socket,
+        }: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         relay_websocket_bridge(
             EventRelayHandler {
@@ -822,7 +834,10 @@ where
 }
 
 async fn upgrade_websocket_bridge<Ingress, Egress>(
-    Bridge(ingress_stream, egress_stream): BridgeIo<Ingress, Egress>,
+    Bridge {
+        ingress: ingress_stream,
+        egress: egress_stream,
+    }: BridgeIo<Ingress, Egress>,
 ) -> Bridge<MessageIo<AsyncWebSocket<Ingress>>, MessageIo<AsyncWebSocket<Egress>>>
 where
     Ingress: Io + Unpin + ExtensionsRef,
@@ -1726,8 +1741,20 @@ mod tests {
         let ingress = Extensions::new();
         ingress.insert(IngressMarker);
         let bridge = Bridge::messages(ingress, Extensions::new());
-        assert!(bridge.0.extensions().get_ref::<IngressMarker>().is_some());
-        assert!(bridge.1.extensions().get_ref::<IngressMarker>().is_none());
+        assert!(
+            bridge
+                .ingress
+                .extensions()
+                .get_ref::<IngressMarker>()
+                .is_some()
+        );
+        assert!(
+            bridge
+                .egress
+                .extensions()
+                .get_ref::<IngressMarker>()
+                .is_none()
+        );
 
         let adapter = WebSocketRelayIoService::new(42_u8);
         assert_eq!(adapter.inner(), &42);

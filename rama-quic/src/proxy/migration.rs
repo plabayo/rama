@@ -350,8 +350,8 @@ where
         &self,
         input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> Result<Self::Output, BoxError> {
-        let ingress = input.0.clone();
-        let egress = input.1.clone();
+        let ingress = input.ingress.clone();
+        let egress = input.egress.clone();
         let mut close = DropGuard::new(|| {
             ingress.close(
                 self.layer.config.failure_code,

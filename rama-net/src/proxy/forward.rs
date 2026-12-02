@@ -240,7 +240,10 @@ where
 
     async fn serve(
         &self,
-        Bridge(left, right): BridgeIo<S, T>,
+        Bridge {
+            ingress: left,
+            egress: right,
+        }: BridgeIo<S, T>,
     ) -> Result<Self::Output, Self::Error> {
         #[cfg(feature = "dial9")]
         let operation = rama_core::telemetry::dial9::Operation::new("proxy.forward");
@@ -1471,7 +1474,7 @@ mod tests {
         let (_b_user, b_proxy) = duplex(64);
         let connection = Scope::new();
         let io = bridge(a_proxy, b_proxy);
-        attach_scope(io.0.extensions(), &connection);
+        attach_scope(io.ingress.extensions(), &connection);
         let weak = connection.clone_weak();
         drop(connection);
 
@@ -1498,7 +1501,7 @@ mod tests {
         let (_b_user, b_proxy) = duplex(64);
         let connection = Scope::new();
         let io = bridge(a_proxy, b_proxy);
-        attach_scope(io.0.extensions(), &connection);
+        attach_scope(io.ingress.extensions(), &connection);
 
         let task = tokio::spawn(async move { svc.serve(io).await.unwrap() });
         tokio::task::yield_now().await;

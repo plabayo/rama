@@ -318,7 +318,7 @@ mod tests {
                     "egress must be connected before the relay starts"
                 );
                 assert_eq!(
-                    bridge.0.extensions().get_ref::<ConnectorTarget>(),
+                    bridge.ingress.extensions().get_ref::<ConnectorTarget>(),
                     Some(&ConnectorTarget("example.com:443".parse().unwrap())),
                 );
                 relayed.store(true, Ordering::SeqCst);

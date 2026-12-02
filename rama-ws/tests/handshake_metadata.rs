@@ -375,7 +375,10 @@ async fn matrix_case(
             tokio::join!(client_pending, origin_pending, relay_rx.recv());
         let mut client_io = client_io.unwrap();
         let mut origin_io = origin_io.unwrap();
-        let Bridge(mut incoming, mut outgoing) = bridge.unwrap();
+        let Bridge {
+            ingress: mut incoming,
+            egress: mut outgoing,
+        } = bridge.unwrap();
         assert_eq!(
             incoming.extensions().get_ref::<Transport>().unwrap().0,
             "ingress"

@@ -140,7 +140,10 @@ impl DatagramForwardService {
 
     pub(super) async fn forward_recovering<A, B, F>(
         &self,
-        Bridge(mut ingress, mut egress): Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
+        Bridge {
+            mut ingress,
+            mut egress,
+        }: Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
         recovery: &DatagramRecovery,
         factory: F,
         mut changes: watch::Receiver<NetworkState>,

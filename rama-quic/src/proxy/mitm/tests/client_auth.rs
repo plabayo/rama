@@ -260,7 +260,7 @@ async fn run(version: QuicVersion, port: u16, case: Case) -> Outcome {
     let service = PeekQuicClientHelloService::new(
         BoringTlsProvider::new(),
         mitm.into_layer(service_fn(
-            async |Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+            async |Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
                 // The origin completes its handshake only with the client's last flight.
                 egress.handshake_confirmed().await?;
                 ingress.close(VarInt::from_u32(0), b"checked");

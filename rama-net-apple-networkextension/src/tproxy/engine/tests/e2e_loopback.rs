@@ -151,7 +151,10 @@ fn run_one(behavior: PeerBehavior) {
             meta,
             service: service_fn(
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let Bridge(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     // Connect to the loopback peer — this is real
                     // kernel-mediated I/O, unlike every other test
                     // module that uses an in-memory duplex.

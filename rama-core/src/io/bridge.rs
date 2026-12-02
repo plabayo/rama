@@ -6,12 +6,12 @@ use std::{
 };
 
 use pin_project_lite::pin_project;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{Io, PeekIoProvider};
 use crate::{
-    extensions::{Extensions, ExtensionsRef},
-    futures::{Sink, Stream},
+    extensions::{Extensions, ExtensionsMut, ExtensionsRef},
+    futures::{Sink, Stream, stream::FusedStream},
 };
 
 /// Two established sides joined by a relay.
@@ -38,7 +38,12 @@ use crate::{
 ///
 /// [`Service`]: crate::Service
 #[derive(Debug, Clone)]
-pub struct Bridge<Ingress, Egress>(pub Ingress, pub Egress);
+pub struct Bridge<Ingress, Egress> {
+    /// The side facing the client.
+    pub ingress: Ingress,
+    /// The side facing the server.
+    pub egress: Egress,
+}
 
 /// A [`Bridge`] between two byte streams.
 pub type BridgeIo<Ingress, Egress> = Bridge<ByteIo<Ingress>, ByteIo<Egress>>;
@@ -46,36 +51,47 @@ pub type BridgeIo<Ingress, Egress> = Bridge<ByteIo<Ingress>, ByteIo<Egress>>;
 impl<Ingress, Egress> Bridge<ByteIo<Ingress>, ByteIo<Egress>> {
     /// Bridge two byte streams, see [`ByteIo`].
     pub const fn io(ingress: Ingress, egress: Egress) -> Self {
-        Self(ByteIo::new(ingress), ByteIo::new(egress))
+        Self {
+            ingress: ByteIo::new(ingress),
+            egress: ByteIo::new(egress),
+        }
     }
 }
 
 impl<Ingress, Egress> Bridge<QuicIo<Ingress>, QuicIo<Egress>> {
     /// Bridge two QUIC connections, see [`QuicIo`].
     pub const fn quic(ingress: Ingress, egress: Egress) -> Self {
-        Self(QuicIo::new(ingress), QuicIo::new(egress))
+        Self {
+            ingress: QuicIo::new(ingress),
+            egress: QuicIo::new(egress),
+        }
     }
 }
 
 impl<Ingress, Egress> Bridge<MessageIo<Ingress>, MessageIo<Egress>> {
     /// Bridge two message transports, see [`MessageIo`].
     pub const fn messages(ingress: Ingress, egress: Egress) -> Self {
-        Self(MessageIo::new(ingress), MessageIo::new(egress))
+        Self {
+            ingress: MessageIo::new(ingress),
+            egress: MessageIo::new(egress),
+        }
     }
 }
 
 impl<Ingress, Egress> Bridge<DatagramIo<Ingress>, DatagramIo<Egress>> {
     /// Bridge two datagram sockets, see [`DatagramIo`].
     pub const fn datagrams(ingress: Ingress, egress: Egress) -> Self {
-        Self(DatagramIo::new(ingress), DatagramIo::new(egress))
+        Self {
+            ingress: DatagramIo::new(ingress),
+            egress: DatagramIo::new(egress),
+        }
     }
 }
 
 impl<Ingress: ExtensionsRef, Egress> ExtensionsRef for Bridge<Ingress, Egress> {
     #[inline(always)]
     fn extensions(&self) -> &Extensions {
-        let Self(ingress, _) = self;
-        ingress.extensions()
+        self.ingress.extensions()
     }
 }
 
@@ -138,14 +154,17 @@ macro_rules! transparent_side {
             }
 
             /// Replace the value this bridge side carries, keeping its kind.
-            pub fn map<U>(self, map: impl FnOnce(I) -> U) -> $name<U> {
+            pub fn map_inner<U>(self, map: impl FnOnce(I) -> U) -> $name<U> {
                 $name {
                     inner: map(self.inner),
                 }
             }
 
-            /// As [`Self::map`], for a replacement that can fail.
-            pub fn try_map<U, E>(self, map: impl FnOnce(I) -> Result<U, E>) -> Result<$name<U>, E> {
+            /// As [`Self::map_inner`], for a replacement that can fail.
+            pub fn try_map_inner<U, E>(
+                self,
+                map: impl FnOnce(I) -> Result<U, E>,
+            ) -> Result<$name<U>, E> {
                 Ok($name {
                     inner: map(self.inner)?,
                 })
@@ -153,8 +172,8 @@ macro_rules! transparent_side {
 
             /// Unwrap the value this bridge side carries.
             ///
-            /// Prefer [`Self::map`] to decorate a side in place: a marker is
-            /// transparent, so the value it carries rarely has to leave it.
+            /// Prefer [`Self::map_inner`] to decorate a side in place: a marker
+            /// is transparent, so the value it carries rarely has to leave it.
             pub fn into_inner(self) -> I {
                 self.inner
             }
@@ -180,6 +199,13 @@ macro_rules! transparent_side {
             #[inline(always)]
             fn extensions(&self) -> &Extensions {
                 self.inner.extensions()
+            }
+        }
+
+        impl<I: ExtensionsMut> ExtensionsMut for $name<I> {
+            #[inline(always)]
+            fn extensions_mut(&mut self) -> &mut Extensions {
+                self.inner.extensions_mut()
             }
         }
     };
@@ -236,6 +262,18 @@ impl<I: AsyncWrite> AsyncWrite for ByteIo<I> {
     }
 }
 
+impl<I: AsyncBufRead> AsyncBufRead for ByteIo<I> {
+    #[inline(always)]
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        self.project().inner.poll_fill_buf(cx)
+    }
+
+    #[inline(always)]
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        self.project().inner.consume(amt);
+    }
+}
+
 impl<I: Stream> Stream for MessageIo<I> {
     type Item = I::Item;
 
@@ -247,6 +285,13 @@ impl<I: Stream> Stream for MessageIo<I> {
     #[inline(always)]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
+    }
+}
+
+impl<I: FusedStream> FusedStream for MessageIo<I> {
+    #[inline(always)]
+    fn is_terminated(&self) -> bool {
+        self.inner.is_terminated()
     }
 }
 
@@ -285,8 +330,7 @@ where
 
     #[inline(always)]
     fn peek_ios_mut(&mut self) -> (&mut Self::PeekIo, Option<&mut Self::PeekEgressIo>) {
-        let Self(ingress, egress) = self;
-        (&mut ingress.inner, Some(&mut egress.inner))
+        (&mut self.ingress.inner, Some(&mut self.egress.inner))
     }
 
     #[inline(always)]
@@ -301,8 +345,7 @@ where
         F: FnOnce(Self::PeekIo) -> PeekedIngress,
         G: FnOnce(Self::PeekEgressIo) -> PeekedEgress,
     {
-        let Self(ingress, egress) = self;
-        Bridge::io(map(ingress.inner), map_egress(egress.inner))
+        Bridge::io(map(self.ingress.inner), map_egress(self.egress.inner))
     }
 }
 
@@ -376,7 +419,10 @@ mod tests {
         let (_ingress, egress) = duplex(1);
         assert_eq!(
             Relay
-                .serve(Bridge(QuicIo::new(0_u8), ByteIo::new(egress)))
+                .serve(Bridge {
+                    ingress: QuicIo::new(0_u8),
+                    egress: ByteIo::new(egress)
+                })
                 .await
                 .unwrap(),
             "quic to bytes"
@@ -385,7 +431,10 @@ mod tests {
         let (ingress, _egress) = duplex(1);
         assert_eq!(
             Relay
-                .serve(Bridge(ByteIo::new(ingress), QuicIo::new(0_u8)))
+                .serve(Bridge {
+                    ingress: ByteIo::new(ingress),
+                    egress: QuicIo::new(0_u8)
+                })
                 .await
                 .unwrap(),
             "bytes to quic"

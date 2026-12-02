@@ -84,7 +84,10 @@ async fn exchange(client_ciphers: Option<Vec<CipherSuite>>, port: u16) -> (Answe
         relay(issuer(&mitm_identity), &origin_identity)
             .with_mirror_client(false)
             .into_layer(service_fn(
-                async |Bridge(ingress, egress): Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+                async |Bridge { ingress, egress }: Bridge<
+                    QuicIo<Connection>,
+                    QuicIo<Connection>,
+                >| {
                     egress.handshake_confirmed().await?;
                     ingress.handshake_confirmed().await?;
                     ingress.close(VarInt::from_u32(0), b"checked");

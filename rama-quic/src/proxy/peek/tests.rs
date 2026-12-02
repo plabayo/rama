@@ -365,7 +365,11 @@ async fn a_bridge_peeks_ingress_and_keeps_the_prepared_egress() {
             keys(),
             service_fn(
                 async |InputWithQuicClientHello {
-                           input: Bridge(_ingress, egress),
+                           input:
+                               Bridge {
+                                   ingress: _ingress,
+                                   egress,
+                               },
                            ..
                        }: InputWithQuicClientHello<
                     Bridge<
@@ -521,7 +525,11 @@ async fn a_peeked_association_is_bridged_with_its_client_hello() {
             keys(),
             DatagramToProxyBridge::extension_connector_target(service_fn(
                 async |InputWithQuicClientHello {
-                           input: Bridge(mut ingress, egress),
+                           input:
+                               Bridge {
+                                   mut ingress,
+                                   egress,
+                               },
                            peeked,
                        }: InputWithQuicClientHello<
                     Bridge<
@@ -634,7 +642,7 @@ async fn shared_status_shadows_stale_failure_on_quic_and_non_quic_bridges() {
                         .failure
                         .is_none()
                 );
-                Ok::<_, BoxError>(input.input.1.local_addr().unwrap())
+                Ok::<_, BoxError>(input.input.egress.local_addr().unwrap())
             }),
         )
         .with_fallback(service_fn(async |input: Input| {
@@ -646,7 +654,7 @@ async fn shared_status_shadows_stale_failure_on_quic_and_non_quic_bridges() {
                     .failure
                     .is_none()
             );
-            Ok::<_, BoxError>(input.1.local_addr().unwrap())
+            Ok::<_, BoxError>(input.egress.local_addr().unwrap())
         }));
         assert_eq!(
             service

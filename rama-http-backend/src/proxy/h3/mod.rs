@@ -259,7 +259,7 @@ where
         RemoveResponseHeaderLayer,
         ValidateRequestHeaderLayer<Option<BoundAuthority<P>>>,
     ): Layer<
-            Http3EgressService<QuicIo<E>>,
+            Http3EgressService<E>,
             Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
         > + Clone,
     M: Send + Sync + 'static + Clone,
@@ -271,8 +271,10 @@ where
 
     fn serve(
         &self,
-        Bridge(ingress, egress): Bridge<QuicIo<I>, QuicIo<E>>,
+        Bridge { ingress, egress }: Bridge<QuicIo<I>, QuicIo<E>>,
     ) -> impl Future<Output = Result<(), BoxError>> + Send + '_ {
+        let ingress = ingress.into_inner();
+        let egress = egress.into_inner();
         // Guards and the deadline are taken now, so a future dropped or first polled late
         // still closes both hops and cannot renew the readiness budget.
         let settings_deadline = deadline_after(Instant::now(), self.settings_timeout);

@@ -42,7 +42,7 @@ impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for ObservedRelay {
         &self,
         input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> Result<(), BoxError> {
-        self.connections.lock().push(input.0.clone());
+        self.connections.lock().push(input.ingress.clone());
         let relay = QuicRelay::new(VarInt::from_u32(1));
         match &self.policy {
             Some(layer) => layer.layer(relay).serve(input).await,

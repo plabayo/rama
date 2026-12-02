@@ -150,7 +150,10 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<Peer<A>>, D
     /// Apply association admission, idle expiration and shutdown in the caller.
     async fn serve(
         &self,
-        Bridge(mut ingress, mut egress): Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
+        Bridge {
+            mut ingress,
+            mut egress,
+        }: Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
     ) -> Result<(), DatagramForwardError> {
         let ingress = &mut *ingress;
         let egress = &mut *egress;
@@ -205,12 +208,12 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, Datagra
 
     async fn serve(
         &self,
-        Bridge(ingress, egress): Bridge<DatagramIo<A>, DatagramIo<B>>,
+        Bridge { ingress, egress }: Bridge<DatagramIo<A>, DatagramIo<B>>,
     ) -> Result<(), Self::Error> {
-        let peers = Bridge(
-            ingress.try_map(|socket| Peer::connected(socket))?,
-            egress.try_map(|socket| Peer::connected(socket))?,
-        );
+        let peers = Bridge {
+            ingress: ingress.try_map_inner(|socket| Peer::connected(socket))?,
+            egress: egress.try_map_inner(|socket| Peer::connected(socket))?,
+        };
         self.serve(peers).await
     }
 }

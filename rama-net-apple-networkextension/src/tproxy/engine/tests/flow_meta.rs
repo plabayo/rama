@@ -31,7 +31,10 @@ fn tcp_flow_exposes_meta_extension() {
                         let seen_clone = seen_clone.clone();
                         let notify_tx = notify_tx.clone();
                         async move {
-                            let Bridge(stream, _egress) = bridge;
+                            let Bridge {
+                                ingress: stream,
+                                egress: _egress,
+                            } = bridge;
                             *seen_clone.lock() =
                                 stream.extensions().get_arc::<TransparentProxyFlowMeta>();
                             _ = notify_tx.send(());
@@ -149,7 +152,10 @@ fn flow_meta_records_intercept_decision_after_handler() {
                         let seen_clone = seen_clone.clone();
                         let notify_tx = notify_tx.clone();
                         async move {
-                            let Bridge(stream, _egress) = bridge;
+                            let Bridge {
+                                ingress: stream,
+                                egress: _egress,
+                            } = bridge;
                             *seen_clone.lock() =
                                 stream.extensions().get_arc::<TransparentProxyFlowMeta>();
                             _ = notify_tx.send(());
@@ -231,7 +237,10 @@ fn tcp_flow_runs_in_its_flow_scope() {
                     move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                         let notify_tx = notify_tx.clone();
                         async move {
-                            let Bridge(stream, _egress) = bridge;
+                            let Bridge {
+                                ingress: stream,
+                                egress: _egress,
+                            } = bridge;
                             _ = notify_tx
                                 .send(runs_in_flow_scope(stream.extensions(), stream.scope()));
                             Ok(())

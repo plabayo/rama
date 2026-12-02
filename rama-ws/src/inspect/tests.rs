@@ -323,7 +323,7 @@ async fn relay_completion_and_cancellation_finish_the_upgrade() {
                 let entered = entered.clone();
                 async move {
                     assert_eq!(
-                        bridge.0.extensions.get_ref::<HttpExchangeId>(),
+                        bridge.ingress.extensions.get_ref::<HttpExchangeId>(),
                         Some(&HttpExchangeId(1))
                     );
                     entered.notify_one();
@@ -729,19 +729,30 @@ async fn outer_http_capture_metadata_reaches_default_websocket_relay() {
                 async move {
                     entered
                         .send((
-                            bridge.0.extensions().get_ref::<HttpExchangeId>().copied(),
-                            bridge.1.extensions().get_ref::<HttpExchangeId>().copied(),
                             bridge
-                                .0
+                                .ingress
+                                .extensions()
+                                .get_ref::<HttpExchangeId>()
+                                .copied(),
+                            bridge
+                                .egress
+                                .extensions()
+                                .get_ref::<HttpExchangeId>()
+                                .copied(),
+                            bridge
+                                .ingress
                                 .extensions()
                                 .get_ref::<HttpUpgradeContext>()
                                 .cloned(),
                             bridge
-                                .1
+                                .egress
                                 .extensions()
                                 .get_ref::<HttpUpgradeContext>()
                                 .cloned(),
-                            bridge.1.extensions().get_arc::<HttpUpgradeCaptureGuard>(),
+                            bridge
+                                .egress
+                                .extensions()
+                                .get_arc::<HttpUpgradeCaptureGuard>(),
                         ))
                         .unwrap();
                     release.notified().await;
@@ -751,7 +762,7 @@ async fn outer_http_capture_metadata_reaches_default_websocket_relay() {
             }
         }));
         let relay = service_fn(
-            move |Bridge(ingress, egress): BridgeIo<Upgraded, Upgraded>| {
+            move |Bridge { ingress, egress }: BridgeIo<Upgraded, Upgraded>| {
                 let capture_relay = capture_relay.clone();
                 async move {
                     capture_relay

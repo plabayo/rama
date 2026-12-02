@@ -176,12 +176,11 @@ where
     type Mapped<Peeked: DatagramSocket> = Bridge<DatagramIo<Peeked>, DatagramIo<Egress>>;
 
     fn peek_socket_mut(&mut self) -> &mut Self::Socket {
-        let Self(ingress, _egress) = self;
-        ingress
+        &mut self.ingress
     }
 
     fn into_peek_socket(self) -> Self::Socket {
-        self.0.into_inner()
+        self.ingress.into_inner()
     }
 
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
@@ -189,8 +188,10 @@ where
         Peeked: DatagramSocket,
         F: FnOnce(Self::Socket) -> Peeked,
     {
-        let Self(ingress, egress) = self;
-        Bridge(ingress.map(map), egress)
+        Bridge {
+            ingress: self.ingress.map_inner(map),
+            egress: self.egress,
+        }
     }
 }
 

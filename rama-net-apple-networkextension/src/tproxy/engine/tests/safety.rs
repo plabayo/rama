@@ -24,7 +24,10 @@ fn tcp_cancel_serialises_against_inflight_user_callback() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let Bridge(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     // One write into ingress is enough — the bridge
                     // reads it and dispatches to `on_server_bytes`.
                     _ = ingress.write_all(b"trigger").await;
@@ -125,7 +128,10 @@ fn tcp_paused_wait_closes_within_max_wait_when_drain_never_fires() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let Bridge(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     _ = ingress.write_all(b"first").await;
                     // Hold the service open so the bridge stays alive
                     // long enough to observe the timeout.
@@ -615,7 +621,10 @@ fn tcp_engine_stop_completes_when_on_server_bytes_callbacks_block() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let Bridge(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     // Continuously produce bytes so the bridge keeps
                     // calling on_server_bytes until cancel.
                     loop {

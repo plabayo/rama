@@ -235,7 +235,7 @@ impl<Issuer, Inner> TlsMitmRelayService<Issuer, Inner> {
     {
         if let Some(client_hello) = client_hello {
             input
-                .0
+                .ingress
                 .extensions()
                 .insert(SecureTransport::with_client_hello(client_hello.clone()));
         }
@@ -1663,7 +1663,7 @@ mod tests {
             >| async move {
                 assert!(
                     input
-                        .0
+                        .ingress
                         .extensions()
                         .get_ref::<SecureTransport>()
                         .and_then(SecureTransport::client_hello)
@@ -1671,7 +1671,7 @@ mod tests {
                     "the intercepted ClientHello remains attached to ingress"
                 );
                 let negotiated = input
-                    .0
+                    .ingress
                     .extensions()
                     .get_ref::<rama_tls::client::NegotiatedTlsParameters>()
                     .expect("ingress carries its negotiated TLS parameters");
@@ -1745,12 +1745,12 @@ mod tests {
                 TlsStream<ServiceInput<tokio::io::DuplexStream>>,
             >| async move {
                 let ingress = input
-                    .0
+                    .ingress
                     .extensions()
                     .get_ref::<rama_tls::client::NegotiatedTlsParameters>()
                     .expect("ingress negotiated parameters");
                 let egress = input
-                    .1
+                    .egress
                     .extensions()
                     .get_ref::<rama_tls::client::NegotiatedTlsParameters>()
                     .expect("egress negotiated parameters");

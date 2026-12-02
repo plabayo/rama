@@ -76,7 +76,7 @@ async fn custom_datagram_relay_filters_using_request_local_policy() {
         let origin_driver = spawn(origin_driver.run());
         // A caller can supply an ordinary service, using the session API to apply
         // per-datagram policy. The relay engine need not know this application's rules.
-        let custom = service_fn(|Bridge(ingress, egress): BridgeIo<Upgraded, Upgraded>| async move {
+        let custom = service_fn(|Bridge { ingress, egress }: BridgeIo<Upgraded, Upgraded>| async move {
             let filter = ingress.extensions().get_ref::<FilterPayload>().unwrap().0;
             assert!(!egress.extensions().contains::<FilterPayload>());
             let mut ingress = HttpDatagramSession::new(ingress);

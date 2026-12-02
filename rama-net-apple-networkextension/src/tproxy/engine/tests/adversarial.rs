@@ -100,7 +100,10 @@ fn run_one_scenario(seed: u32) -> Vec<Action> {
             // the test thread, not the service.
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let Bridge(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())

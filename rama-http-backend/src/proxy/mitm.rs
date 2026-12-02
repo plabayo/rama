@@ -408,7 +408,10 @@ where
 
     async fn serve(
         &self,
-        Bridge(ingress_stream, egress_stream): BridgeIo<Ingress, Egress>,
+        Bridge {
+            ingress: ingress_stream,
+            egress: egress_stream,
+        }: BridgeIo<Ingress, Egress>,
     ) -> Result<Self::Output, Self::Error> {
         let request_scope = self.scope.clone();
         let (egress_health, egress_health_rx) = watch::channel(None);

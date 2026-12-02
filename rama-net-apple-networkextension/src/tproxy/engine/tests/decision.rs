@@ -405,7 +405,10 @@ impl TransparentProxyHandler for SlowMatchHandler {
                 meta,
                 service: service_fn(
                     |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                        let Bridge(stream, egress) = bridge;
+                        let Bridge {
+                            ingress: stream,
+                            egress,
+                        } = bridge;
                         let _hold = (stream, egress);
                         std::future::pending::<()>().await;
                         Ok(())
@@ -515,7 +518,10 @@ fn decision_deadline_does_not_fire_for_fast_handlers() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let Bridge(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())

@@ -308,7 +308,7 @@ impl Service<BridgeIo<TcpFlow, NwTcpStream>> for TcpInterceptService {
         &self,
         bridge: BridgeIo<TcpFlow, NwTcpStream>,
     ) -> Result<Self::Output, Self::Error> {
-        let Bridge(ingress, egress) = bridge;
+        let Bridge { ingress, egress } = bridge;
 
         // The egress NWConnection is already established by Swift — no TcpConnector needed.
         let permit = self.reservation.activate();
@@ -317,7 +317,7 @@ impl Service<BridgeIo<TcpFlow, NwTcpStream>> for TcpInterceptService {
         let flow_scope = ingress.scope().cloned().unwrap_or_default();
         let mitm_svc = self.mitm.new_bridge_service(flow_scope, false);
 
-        mitm_svc.serve(Bridge(ingress, egress)).await
+        mitm_svc.serve(Bridge { ingress, egress }).await
     }
 }
 
