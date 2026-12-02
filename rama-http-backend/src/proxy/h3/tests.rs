@@ -1077,20 +1077,35 @@ async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
         let (mut browser, browser_driver) =
             client::handshake::<Body, _>(browser, ordinary_config(), scope).unwrap();
         let browser_driver = spawn(browser_driver.run());
-        let request = Request::builder()
-            .method(Method::CONNECT)
-            .version(Version::HTTP_3)
-            .uri("https://localhost/chat")
-            .header("sec-websocket-version", "13")
-            .body(Body::empty())
-            .unwrap();
-        request
-            .extensions()
-            .insert(Protocol::from_static("websocket"));
+        let websocket_request = |uri| {
+            let request = Request::builder()
+                .method(Method::CONNECT)
+                .version(Version::HTTP_3)
+                .uri(uri)
+                .header("sec-websocket-version", "13")
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions()
+                .insert(Protocol::from_static("websocket"));
+            request
+        };
 
         let (goaway, draining) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let origin_task = spawn(async move {
+            let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+            assert_eq!(request.uri().path_or_root().as_ref(), "/denied");
+            response
+                .send_response(
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
             let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
             let accepted = WebSocketAcceptor::new().serve(request).await.unwrap();
             let upgraded = handle_upgrade(&accepted.request);
@@ -1111,7 +1126,17 @@ async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
             origin.drained().await.unwrap();
         });
 
-        let response = browser.send_request(request).await.unwrap();
+        let denied = browser
+            .send_request(websocket_request("https://localhost/denied"))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(messages.load(Ordering::Relaxed), 0);
+
+        let response = browser
+            .send_request(websocket_request("https://localhost/chat"))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let mut socket = AsyncWebSocket::from_raw_socket(
             handle_upgrade(&response).await.unwrap(),

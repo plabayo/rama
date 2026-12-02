@@ -21,10 +21,7 @@ use rama_http::{
     io::upgrade::{Upgraded, handle_upgrade},
     layer::{
         remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer},
-        upgrade::mitm::{
-            HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayOwner,
-            HttpUpgradeMitmRelaySelection,
-        },
+        upgrade::mitm::{HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayHandoff},
         validate_request::{BoundAuthority, ValidateRequest as _, ValidateRequestHeaderLayer},
     },
     proto::ext::HttpDatagrams,
@@ -559,7 +556,7 @@ where
                             let mut priority = response.peer_priority();
                             request.extensions().insert(priority.clone());
                             let ingress_upgrade = (request.method() == Method::CONNECT).then(|| {
-                                request.extensions().insert(HttpUpgradeMitmRelayOwner);
+                                request.extensions().insert(HttpUpgradeMitmRelayHandoff::transport_owned());
                                 handle_upgrade(&request)
                             });
                             let ingress_tunnel_extensions = ingress_upgrade.as_ref().map(|_| {
@@ -579,7 +576,7 @@ where
                                 let upgrade = ingress_upgrade.filter(|_| output.status().is_success());
                                 let egress_upgrade = upgrade.as_ref().map(|_| handle_upgrade(&output));
                                 let selected = upgrade.as_ref().and_then(|_| {
-                                    output.extensions().self_get_arc::<HttpUpgradeMitmRelaySelection>()
+                                    HttpUpgradeMitmRelayHandoff::relay_from_response(&output)
                                 });
                                 // Only explicit middleware protocol ownership selects
                                 // Capsule semantics. A CONNECT token alone is insufficient.
@@ -605,7 +602,7 @@ where
                                     // Keep this work in the request future: GOAWAY drains
                                     // the tunnel, and relay cancellation drops both halves.
                                     if let Some(selected) = selected {
-                                        selected.0.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
+                                        selected.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
                                             tracing::debug!(%error, "HTTP/3 selected tunnel relay failed");
                                             Error::stream(Code::H3_CONNECT_ERROR, "selected tunnel relay failed")
                                         })?;
@@ -617,10 +614,10 @@ where
                                                 Error::stream(Code::H3_CONNECT_ERROR, "relay datagram tunnel failed")
                                             })?;
                                     } else {
-                                    forwarding.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
-                                        tracing::debug!(%error, "HTTP/3 relay tunnel forwarding failed");
-                                        Error::stream(Code::H3_CONNECT_ERROR, "relay tunnel failed")
-                                    })?;
+                                        forwarding.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
+                                            tracing::debug!(%error, "HTTP/3 relay tunnel forwarding failed");
+                                            Error::stream(Code::H3_CONNECT_ERROR, "relay tunnel failed")
+                                        })?;
                                     }
                                 }
                                 Ok(())

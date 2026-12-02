@@ -1,6 +1,4 @@
-use super::{
-    HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayOwner, HttpUpgradeMitmRelaySelection,
-};
+use super::{HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayHandoff};
 use std::fmt;
 use std::sync::Arc;
 
@@ -127,10 +125,12 @@ where
                 .extensions()
                 .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                 .clone();
-            let on_upgrade_ingress = (!req
+            let transport_owns_upgrade = req
                 .extensions()
-                .self_contains::<HttpUpgradeMitmRelayOwner>())
-            .then(|| crate::io::upgrade::handle_upgrade(&req));
+                .self_get_ref::<HttpUpgradeMitmRelayHandoff>()
+                .is_some_and(HttpUpgradeMitmRelayHandoff::is_transport_owned);
+            let on_upgrade_ingress =
+                (!transport_owns_upgrade).then(|| crate::io::upgrade::handle_upgrade(&req));
 
             let relay_upgrade_span = tracing::trace_root_span!(
                 "upgrade::mitm_relay::serve",
@@ -171,9 +171,9 @@ where
                     .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                     .clone();
                 let Some(on_upgrade_ingress) = on_upgrade_ingress else {
-                    let relay = MapOutput::new(MapErr::into_box_error(relay_svc), drop).boxed();
+                    let relay = MapOutput::new(MapErr::into_box_error(relay_svc), drop);
                     res.extensions()
-                        .insert(HttpUpgradeMitmRelaySelection(relay));
+                        .insert(HttpUpgradeMitmRelayHandoff::selected(relay));
                     return Ok(res.map(Body::new));
                 };
 
@@ -250,6 +250,22 @@ mod tests {
     struct MessageOnly;
     #[derive(Debug, Extension)]
     struct Lifetime(#[expect(dead_code, reason = "lifetime probe")] Arc<()>);
+
+    #[test]
+    fn transport_reads_only_the_current_response_selection() {
+        let mut response = Response::new(());
+        assert!(HttpUpgradeMitmRelayHandoff::relay_from_response(&response).is_none());
+
+        let relay = service_fn(|_: BridgeIo<Upgraded, Upgraded>| async { Ok::<_, BoxError>(()) });
+        *response.status_mut() = crate::StatusCode::SWITCHING_PROTOCOLS;
+        response
+            .extensions()
+            .insert(HttpUpgradeMitmRelayHandoff::selected(relay));
+        assert!(HttpUpgradeMitmRelayHandoff::relay_from_response(&response).is_some());
+
+        let replacement = Response::new(()).with_extensions(response.extensions().fork());
+        assert!(HttpUpgradeMitmRelayHandoff::relay_from_response(&replacement).is_none());
+    }
 
     fn upgraded() -> Upgraded {
         Upgraded::new(
