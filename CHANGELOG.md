@@ -1263,6 +1263,7 @@ as a compiled, compressed binary, so loading it only decodes.
 * HTTP/3 MITM upgrades now honor the handler selected by the final response.
   A matching handler owns both streams, including for WebSockets, and
   refused or replaced responses discard obsolete selections.
+* ICAP response adaptation preserves validated origin upgrades and rejects changes to the selected protocol.
 * The first consumer to poll a pending HTTP upgrade now keeps exclusive access
   to its stream. Dropping that consumer while pending lets another handle retry.
 * Fixed undefined behaviour found by a workspace-wide audit, which also gave
