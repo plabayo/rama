@@ -1,4 +1,23 @@
-use rama_core::extensions::{Extension, Extensions};
+use rama_core::{
+    error::BoxError,
+    extensions::{Extension, Extensions},
+    io::BridgeIo,
+    service::BoxService,
+};
+
+use crate::io::upgrade::Upgraded;
+
+/// Lets the transport own the upgrade and keep it in the request lifetime.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Extension)]
+pub struct HttpUpgradeMitmRelayOwner;
+
+/// A relay selected by middleware and run by the transport's upgrade owner.
+#[doc(hidden)]
+#[derive(Debug, Clone, Extension)]
+pub struct HttpUpgradeMitmRelaySelection(
+    pub BoxService<BridgeIo<Upgraded, Upgraded>, (), BoxError>,
+);
 
 /// Message-local metadata selected for an HTTP MITM upgrade.
 ///

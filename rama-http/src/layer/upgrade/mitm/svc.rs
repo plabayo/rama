@@ -1,4 +1,6 @@
-use super::HttpUpgradeMitmRelayExtensions;
+use super::{
+    HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayOwner, HttpUpgradeMitmRelaySelection,
+};
 use std::fmt;
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use rama_core::{
     extensions::ExtensionsRef,
     graceful::WeakScope,
     io::BridgeIo,
+    layer::{MapErr, MapOutput},
     matcher::service::{ServiceMatch, ServiceMatcher},
     telemetry::tracing::{self, Instrument as _},
 };
@@ -124,7 +127,10 @@ where
                 .extensions()
                 .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                 .clone();
-            let on_upgrade_ingress = crate::io::upgrade::handle_upgrade(&req);
+            let on_upgrade_ingress = (!req
+                .extensions()
+                .self_contains::<HttpUpgradeMitmRelayOwner>())
+            .then(|| crate::io::upgrade::handle_upgrade(&req));
 
             let relay_upgrade_span = tracing::trace_root_span!(
                 "upgrade::mitm_relay::serve",
@@ -157,11 +163,6 @@ where
                 .map_err(Into::into)?;
 
             if let Some(relay_svc) = maybe_relay_svc {
-                tracing::debug!(
-                    "HttpUpgradeMitmRelay: upgrade MITM relay res match made... spawning relay task..."
-                );
-
-                let on_upgrade_egress = crate::io::upgrade::handle_upgrade(&res);
                 // Reserve the shared selection before returning the response:
                 // outer middleware can still append capture/inspection state
                 // before the server completes the ingress upgrade.
@@ -169,6 +170,14 @@ where
                     .extensions()
                     .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                     .clone();
+                let Some(on_upgrade_ingress) = on_upgrade_ingress else {
+                    let relay = MapOutput::new(MapErr::into_box_error(relay_svc), drop).boxed();
+                    res.extensions()
+                        .insert(HttpUpgradeMitmRelaySelection(relay));
+                    return Ok(res.map(Body::new));
+                };
+
+                let on_upgrade_egress = crate::io::upgrade::handle_upgrade(&res);
                 let error_sink = self.error_sink.clone();
                 tracing::trace!("HttpUpgradeMitmRelay: spawn relay svc on its own task");
 

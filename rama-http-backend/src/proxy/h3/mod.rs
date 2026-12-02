@@ -21,7 +21,10 @@ use rama_http::{
     io::upgrade::{Upgraded, handle_upgrade},
     layer::{
         remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer},
-        upgrade::mitm::HttpUpgradeMitmRelayExtensions,
+        upgrade::mitm::{
+            HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayOwner,
+            HttpUpgradeMitmRelaySelection,
+        },
         validate_request::{BoundAuthority, ValidateRequest as _, ValidateRequestHeaderLayer},
     },
     proto::ext::HttpDatagrams,
@@ -555,8 +558,10 @@ where
                             request.extensions().insert(Ingress(extensions));
                             let mut priority = response.peer_priority();
                             request.extensions().insert(priority.clone());
-                            let ingress_upgrade = (request.method() == Method::CONNECT)
-                                .then(|| handle_upgrade(&request));
+                            let ingress_upgrade = (request.method() == Method::CONNECT).then(|| {
+                                request.extensions().insert(HttpUpgradeMitmRelayOwner);
+                                handle_upgrade(&request)
+                            });
                             let ingress_tunnel_extensions = ingress_upgrade.as_ref().map(|_| {
                                 request.extensions()
                                     .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
@@ -573,6 +578,9 @@ where
                             let exchange = async move {
                                 let upgrade = ingress_upgrade.filter(|_| output.status().is_success());
                                 let egress_upgrade = upgrade.as_ref().map(|_| handle_upgrade(&output));
+                                let selected = upgrade.as_ref().and_then(|_| {
+                                    output.extensions().self_get_arc::<HttpUpgradeMitmRelaySelection>()
+                                });
                                 // Only explicit middleware protocol ownership selects
                                 // Capsule semantics. A CONNECT token alone is insufficient.
                                 let datagrams = upgrade.is_some()
@@ -596,7 +604,12 @@ where
                                     }
                                     // Keep this work in the request future: GOAWAY drains
                                     // the tunnel, and relay cancellation drops both halves.
-                                    if datagrams {
+                                    if let Some(selected) = selected {
+                                        selected.0.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
+                                            tracing::debug!(%error, "HTTP/3 selected tunnel relay failed");
+                                            Error::stream(Code::H3_CONNECT_ERROR, "selected tunnel relay failed")
+                                        })?;
+                                    } else if datagrams {
                                         datagram_relay.serve(BridgeIo(ingress, egress))
                                             .await.map_err(|error| {
                                                 let error: BoxError = error.into();

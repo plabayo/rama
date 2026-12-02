@@ -1021,6 +1021,138 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
+    use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
+    use rama_ws::handshake::{
+        matcher::HttpWebSocketRelayServiceRequestMatcher,
+        mitm::{
+            WebSocketRelayDirection, WebSocketRelayInput, WebSocketRelayIoLayer,
+            WebSocketRelayMessage, WebSocketRelayOutput, WebSocketRelayService,
+        },
+        server::WebSocketAcceptor,
+    };
+
+    timeout(LIMIT, async {
+        let (browser_endpoint, ingress_endpoint, browser, ingress) = hop().await;
+        let (egress_endpoint, origin_endpoint, egress, origin) = hop().await;
+        let scope = WeakScope::detached();
+        let config = Config {
+            extended_connect: true,
+            ..ordinary_config()
+        };
+        let (mut origin, origin_driver) = server::handshake(origin, config.clone()).unwrap();
+        let origin_driver = spawn(origin_driver.run());
+
+        let messages = Arc::new(AtomicUsize::new(0));
+        let transform = service_fn({
+            let messages = messages.clone();
+            move |input: WebSocketRelayInput| {
+                let mut message = input.message;
+                if input.direction == WebSocketRelayDirection::Ingress
+                    && let WebSocketRelayMessage::Text(text) = &message
+                {
+                    messages.fetch_add(1, Ordering::Relaxed);
+                    message = WebSocketRelayMessage::Text(text.as_str().to_uppercase().into());
+                }
+                std::future::ready(Ok::<_, Infallible>(WebSocketRelayOutput {
+                    messages: vec![message],
+                    extensions: input.extensions,
+                }))
+            }
+        });
+        let websocket =
+            WebSocketRelayIoLayer::new().into_layer(WebSocketRelayService::new(transform));
+        let middleware = HttpUpgradeMitmRelayLayer::new(
+            scope.clone(),
+            HttpWebSocketRelayServiceRequestMatcher::new(websocket),
+        );
+        let relay_scope = scope.clone();
+        let relay = spawn(async move {
+            Http3MitmRelay::new(relay_scope)
+                .with_ingress_config(config)
+                .with_http_middleware(middleware)
+                .serve(BridgeIo(ingress, egress))
+                .await
+        });
+        let (mut browser, browser_driver) =
+            client::handshake::<Body, _>(browser, ordinary_config(), scope).unwrap();
+        let browser_driver = spawn(browser_driver.run());
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_3)
+            .uri("https://localhost/chat")
+            .header("sec-websocket-version", "13")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions()
+            .insert(Protocol::from_static("websocket"));
+
+        let (goaway, draining) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let origin_task = spawn(async move {
+            let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+            let accepted = WebSocketAcceptor::new().serve(request).await.unwrap();
+            let upgraded = handle_upgrade(&accepted.request);
+            response.send_response(accepted.response).await.unwrap();
+            let mut socket =
+                AsyncWebSocket::from_raw_socket(upgraded.await.unwrap(), Role::Server, None).await;
+
+            let message = socket.recv_message().await.unwrap();
+            assert_eq!(message, Message::text("HELLO"));
+            origin.shutdown().unwrap();
+            goaway.send(()).unwrap();
+            released.await.unwrap();
+            socket.send_message(message).await.unwrap();
+
+            assert_eq!(socket.recv_message().await.unwrap(), Message::Close(None));
+            socket.flush().await.unwrap();
+            socket.into_inner().shutdown().await.unwrap();
+            origin.drained().await.unwrap();
+        });
+
+        let response = browser.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut socket = AsyncWebSocket::from_raw_socket(
+            handle_upgrade(&response).await.unwrap(),
+            Role::Client,
+            None,
+        )
+        .await;
+        socket.send_message(Message::text("hello")).await.unwrap();
+        draining.await.unwrap();
+        browser.closed_or_draining().await;
+        assert!(!relay.is_finished(), "GOAWAY must drain the selected relay");
+        release.send(()).unwrap();
+        assert_eq!(socket.recv_message().await.unwrap(), Message::text("HELLO"));
+        assert_eq!(messages.load(Ordering::Relaxed), 1);
+
+        socket.close(None).await.unwrap();
+        assert_eq!(socket.recv_message().await.unwrap(), Message::Close(None));
+        socket.into_inner().shutdown().await.unwrap();
+        origin_task.await.unwrap();
+        relay.await.unwrap().unwrap();
+        for endpoint in [
+            &browser_endpoint,
+            &ingress_endpoint,
+            &egress_endpoint,
+            &origin_endpoint,
+        ] {
+            endpoint.close(0u32, b"complete");
+        }
+        tokio::join!(
+            browser_endpoint.shutdown(),
+            ingress_endpoint.shutdown(),
+            egress_endpoint.shutdown(),
+            origin_endpoint.shutdown()
+        );
+        let _drivers = tokio::join!(browser_driver, origin_driver);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn native_h3_mitm_advertises_only_upstream_extended_connect_support() {
     timeout(LIMIT, async {
         for supported in [false, true] {
