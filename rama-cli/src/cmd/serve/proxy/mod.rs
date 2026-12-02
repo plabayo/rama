@@ -1011,10 +1011,14 @@ macro_rules! build_quic_mitm_relay {
         // As h2 early frames over TCP: the inspector exports what the client's HTTP/3 sent.
         let h3 = Http3MitmRelay::new(scope.clone())
             .with_ingress_observation(OBSERVATION_LIMITS)
-            .with_datagram_relay(rama::proxy::masque::connect_udp::mitm::relay(scope.clone()))
             .with_http_middleware((
-                rama::proxy::masque::connect_udp::mitm::ConnectUdpMitmLayer::new(),
                 ConsumeErrLayer::trace_as(error_level).with_response(DefaultErrorResponse::new()),
+                HttpUpgradeMitmRelayLayer::new(
+                    scope.clone(),
+                    rama::proxy::masque::connect_udp::mitm::ConnectUdpRelayRequestMatcher::default_with_scope(
+                        scope.clone(),
+                    ),
+                ),
                 MapResponseBodyLayer::new_boxed_streaming_body(),
                 StreamCompressionLayer::new()
                     .with_compress_predicate(MirrorDecompressed::new())

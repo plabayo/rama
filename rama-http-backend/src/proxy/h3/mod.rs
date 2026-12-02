@@ -7,7 +7,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _},
     extensions::{Extension, ExtensionsRef as _, Ingress},
     futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered},
-    graceful::WeakScope,
+    graceful::{Cause, Scope, WeakScope, attach_scope},
     io::BridgeIo,
     layer::ArcLayer,
     matcher::Matcher,
@@ -15,16 +15,16 @@ use rama_core::{
     telemetry::tracing,
 };
 use rama_http::{
-    Body, Method, Request, Response,
+    Body, Request, Response,
     datagram::HttpDatagramRelay,
     header::trailer::ForbiddenTrailers,
-    io::upgrade::{Upgraded, handle_upgrade},
+    io::upgrade::Upgraded,
     layer::{
         remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer},
-        upgrade::mitm::{HttpUpgradeMitmRelayExtensions, HttpUpgradeMitmRelayHandoff},
+        upgrade::mitm::UpgradeDispatch,
         validate_request::{BoundAuthority, ValidateRequest as _, ValidateRequestHeaderLayer},
     },
-    proto::ext::HttpDatagrams,
+    proto::ext::{HttpDatagrams, Protocol},
 };
 use rama_http_core::{
     h3::{
@@ -42,9 +42,12 @@ use rama_quic_proto::{Side, VarInt};
 use rama_utils::{guard::DropGuard, time::deadline_after};
 use tokio::time::Instant;
 
-use super::mitm::{
-    DEFAULT_EAGER_PEER_SETTINGS_TIMEOUT, DefaultErrorResponse, ErrorResponse, RelayErrorContext,
-    RelayErrorReason,
+use super::{
+    mitm::{
+        DEFAULT_EAGER_PEER_SETTINGS_TIMEOUT, DefaultErrorResponse, ErrorResponse,
+        RelayErrorContext, RelayErrorReason,
+    },
+    upgrade::UpgradeFallback,
 };
 use crate::{
     client::{ResponseLimits, SendAttempts},
@@ -94,6 +97,7 @@ pub struct Http3MitmRelay<M = DefaultMiddleware, P = bool, D = HttpDatagramRelay
     middleware: M,
     error_response: ErrorResponse,
     datagram_relay: D,
+    upgrade_fallback: UpgradeFallback,
     authority: Option<BoundAuthority<P>>,
     scope: WeakScope,
     ingress: Config,
@@ -120,6 +124,7 @@ impl Http3MitmRelay {
             middleware: ArcLayer::new(),
             error_response: ErrorResponse::default(),
             datagram_relay: HttpDatagramRelay::default(),
+            upgrade_fallback: UpgradeFallback::new(IoForwardService::new(scope.clone())),
             authority: None,
             scope,
             ingress,
@@ -131,25 +136,46 @@ impl Http3MitmRelay {
 }
 
 impl<M, P, D> Http3MitmRelay<M, P, D> {
-    /// Set the service for explicitly selected HTTP Datagram tunnels.
+    /// Set the byte relay for accepted upgrades that middleware has not claimed.
     ///
-    /// HTTP middleware selects sessions by putting [`HttpDatagrams`] on the
-    /// response itself, after accepting its protocol handshake. An inherited
-    /// request marker does not select a datagram relay. The service receives
-    /// the upgraded bridge and its explicitly transferred metadata, allowing ordinary
-    /// Rama layers to apply destination or application policy. It can use
-    /// [`rama_http::datagram::HttpDatagramSession`] to filter individual datagrams.
-    /// Unselected CONNECT tunnels retain byte forwarding. A non-selection is not an
-    /// access denial; HTTP middleware should reject forbidden requests.
-    /// The default relay has a two-minute idle timeout and five-second half-close
-    /// timeout. It drains accepted tunnels on graceful shutdown, as byte forwarding
-    /// does. Supply a relay with a scope to opt into cancellation.
+    /// The fallback runs after the handshake response is sent. By default it
+    /// forwards bytes in both directions. An explicit upgrade middleware match
+    /// takes precedence.
+    ///
+    /// Accepted, unclaimed HTTP Datagram tunnels use [`Self::with_datagram_fallback`].
     #[must_use]
-    pub fn with_datagram_relay<N>(self, datagram_relay: N) -> Http3MitmRelay<M, P, N> {
+    pub fn with_upgrade_fallback<F>(mut self, fallback: F) -> Self
+    where
+        F: Service<BridgeIo<Upgraded, Upgraded>, Error: Into<BoxError>>,
+    {
+        self.upgrade_fallback = UpgradeFallback::new(fallback);
+        self
+    }
+
+    /// Set the fallback for accepted HTTP Datagram tunnels with no upgrade handler.
+    ///
+    /// HTTP middleware opts in by marking the outgoing request and putting
+    /// [`HttpDatagrams`] on the final acceptance response itself. A response
+    /// marker inherited from the request does not select this fallback.
+    /// A handler selected by upgrade middleware takes precedence. Tunnels
+    /// without a response marker use [`Self::with_upgrade_fallback`] when unclaimed.
+    ///
+    /// The fallback owns the upgraded bridge and any explicitly transferred
+    /// metadata. It can use [`rama_http::datagram::HttpDatagramSession`] to handle
+    /// individual datagrams. One fallback can, for example, meter all marked,
+    /// unclaimed CONNECT-UDP and CONNECT-IP tunnels. Reject a tunnel with HTTP
+    /// middleware before acceptance. See the [datagram fallback policy in the Rama
+    /// book](https://ramaproxy.org/book/proxies/mitm.html#http3-datagram-fallback).
+    ///
+    /// The default relay has a two-minute idle timeout and five-second half-close
+    /// timeout. It drains accepted tunnels on graceful shutdown.
+    #[must_use]
+    pub fn with_datagram_fallback<N>(self, datagram_relay: N) -> Http3MitmRelay<M, P, N> {
         Http3MitmRelay {
             middleware: self.middleware,
             error_response: self.error_response,
             datagram_relay,
+            upgrade_fallback: self.upgrade_fallback,
             authority: self.authority,
             scope: self.scope,
             ingress: self.ingress,
@@ -157,6 +183,12 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
             settings_timeout: self.settings_timeout,
             forbidden_trailers: self.forbidden_trailers,
         }
+    }
+
+    /// Compatibility alias for [`Self::with_datagram_fallback`].
+    #[must_use]
+    pub fn with_datagram_relay<N>(self, datagram_relay: N) -> Http3MitmRelay<M, P, N> {
+        self.with_datagram_fallback(datagram_relay)
     }
 
     /// Bind the relayed connection to its trusted logical origin and policy.
@@ -167,6 +199,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
             middleware: self.middleware,
             error_response: self.error_response,
             datagram_relay: self.datagram_relay,
+            upgrade_fallback: self.upgrade_fallback,
             authority: Some(authority),
             scope: self.scope,
             ingress: self.ingress,
@@ -195,6 +228,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
             middleware,
             error_response: self.error_response,
             datagram_relay: self.datagram_relay,
+            upgrade_fallback: self.upgrade_fallback,
             authority: self.authority,
             scope: self.scope,
             ingress: self.ingress,
@@ -529,7 +563,8 @@ where
         let mut ingress_guard = DropGuard::new(move || close_ended(&close_ingress));
         let mut upstream_draining = upstream_draining;
         let mut cancelled = pin!(self.scope.cancelled());
-        let forwarding = IoForwardService::new(self.scope.clone());
+        let mut hard_shutdown = pin!(self.scope.aborted());
+        let forwarding = self.upgrade_fallback.clone();
         let mut requests = FuturesUnordered::new();
         let mut notice = pin!(server::ShutdownNotice::new());
         // The exchange borrows the HTTP/3 state, so the guards see its outcome while it lives.
@@ -537,6 +572,7 @@ where
             loop {
                 tokio::select! {
                     result = &mut driver => return drain(std::future::ready(result), &mut requests, close_timeout, &self.scope).await,
+                    _ = &mut hard_shutdown => return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "HTTP/3 relay aborted").into()),
                     _ = &mut cancelled, if !notice.is_announced() => notice.as_mut().announce(&mut connection)?,
                     _ = &mut upstream_draining, if !notice.is_announced() => notice.as_mut().announce(&mut connection)?,
                     () = notice.as_mut().elapsed() => notice.as_mut().shutdown(&mut connection)?,
@@ -555,16 +591,16 @@ where
                             request.extensions().insert(Ingress(extensions));
                             let mut priority = response.peer_priority();
                             request.extensions().insert(priority.clone());
-                            let ingress_upgrade = (request.method() == Method::CONNECT).then(|| {
-                                request.extensions().insert(HttpUpgradeMitmRelayHandoff::transport_owned());
-                                handle_upgrade(&request)
+                            let upgrade = UpgradeDispatch::begin(&request);
+                            let extended_connect = upgrade.is_some()
+                                && request.extensions().self_contains::<Protocol>();
+                            let upgrade_scope = upgrade.as_ref().map(|_| Scope::new());
+                            let _abort_upgrade = upgrade_scope.as_ref().map(|scope| {
+                                attach_scope(request.extensions(), scope);
+                                let weak = scope.clone_weak();
+                                DropGuard::new(move || weak.abort(Cause::Reason("HTTP/3 request ended")))
                             });
-                            let ingress_tunnel_extensions = ingress_upgrade.as_ref().map(|_| {
-                                request.extensions()
-                                    .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
-                                    .clone()
-                            });
-                            let output = match service.serve(request).await {
+                            let mut output = match service.serve(request).await {
                                 Ok(output) => output,
                                 Err(never) => match never {},
                             };
@@ -573,52 +609,35 @@ where
                             }
                             let upstream_priority = output.extensions().get_arc::<PriorityHandle>();
                             let exchange = async move {
-                                let upgrade = ingress_upgrade.filter(|_| output.status().is_success());
-                                let egress_upgrade = upgrade.as_ref().map(|_| handle_upgrade(&output));
-                                let selected = upgrade.as_ref().and_then(|_| {
-                                    HttpUpgradeMitmRelayHandoff::relay_from_response(&output)
-                                });
-                                // Only explicit middleware protocol ownership selects
-                                // Capsule semantics. A CONNECT token alone is insufficient.
-                                let datagrams = upgrade.is_some()
+                                let fallback = upgrade.and_then(|upgrade| upgrade.finish(&mut output));
+                                let datagrams = fallback.is_some() && extended_connect
                                     && output.extensions().self_contains::<HttpDatagrams>();
-                                let egress_extensions = output
-                                    .extensions()
-                                    .self_get_ref::<HttpUpgradeMitmRelayExtensions>()
-                                    .cloned();
                                 response.send_response(output).await?;
-                                if let (Some(ingress), Some(egress)) = (upgrade, egress_upgrade) {
-                                    let (ingress, egress) = tokio::try_join!(ingress, egress)
-                                        .map_err(|error| {
-                                            tracing::debug!(%error, "HTTP/3 relay tunnel upgrade failed");
-                                            Error::stream(Code::H3_CONNECT_ERROR, "relay upgrade failed")
-                                        })?;
-                                    if let Some(extensions) = ingress_tunnel_extensions {
-                                        ingress.extensions().extend(&extensions.0);
-                                    }
-                                    if let Some(extensions) = egress_extensions {
-                                        egress.extensions().extend(&extensions.0);
-                                    }
-                                    // Keep this work in the request future: GOAWAY drains
-                                    // the tunnel, and relay cancellation drops both halves.
-                                    if let Some(selected) = selected {
-                                        selected.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
-                                            tracing::debug!(%error, "HTTP/3 selected tunnel relay failed");
-                                            Error::stream(Code::H3_CONNECT_ERROR, "selected tunnel relay failed")
-                                        })?;
-                                    } else if datagrams {
-                                        datagram_relay.serve(BridgeIo(ingress, egress))
+                                if let Some(fallback) = fallback {
+                                    let bridge = fallback.await.map_err(|error| {
+                                        tracing::debug!(%error, "HTTP/3 relay tunnel upgrade failed");
+                                        Error::stream(Code::H3_CONNECT_ERROR, "relay upgrade failed")
+                                    })?;
+                                    if datagrams {
+                                        datagram_relay.serve(bridge)
                                             .await.map_err(|error| {
                                                 let error: BoxError = error.into();
                                                 tracing::debug!(%error, "HTTP/3 relay datagram tunnel failed");
                                                 Error::stream(Code::H3_CONNECT_ERROR, "relay datagram tunnel failed")
                                             })?;
                                     } else {
-                                        forwarding.serve(BridgeIo(ingress, egress)).await.map_err(|error| {
+                                        forwarding.0.serve(bridge).await.map_err(|error| {
                                             tracing::debug!(%error, "HTTP/3 relay tunnel forwarding failed");
                                             Error::stream(Code::H3_CONNECT_ERROR, "relay tunnel failed")
                                         })?;
                                     }
+                                }
+                                if let Some(scope) = upgrade_scope {
+                                    // Selected middleware shares this request's lifetime,
+                                    // including priority forwarding and GOAWAY draining.
+                                    let drained = scope.drained();
+                                    drop(scope);
+                                    drained.await;
                                 }
                                 Ok(())
                             };
@@ -646,6 +665,7 @@ where
                 }
                 if !notice.admits() && requests.is_empty() {
                     return tokio::select! {
+                        _ = &mut hard_shutdown => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "HTTP/3 relay aborted").into()),
                         result = &mut driver => drain(std::future::ready(result), &mut requests, close_timeout, &self.scope).await,
                         result = drained_within(connection.drained(), goaway_timeout) => match result {
                             Err(error) if clean_close(error) => drain(driver, &mut requests, close_timeout, &self.scope).await,

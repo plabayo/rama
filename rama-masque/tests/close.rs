@@ -171,6 +171,233 @@ async fn failed_reply(native: bool, filed_first: bool) {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
+    use rama_core::{Service as _, io::BridgeIo, matcher::match_fn};
+    use rama_http::{
+        StatusCode, Version,
+        datagram::{
+            DatagramTransport, SessionEvent,
+            handshake::{capsule_response, prepare_capsule_request},
+        },
+        io::upgrade::Upgraded,
+        layer::upgrade::mitm::HttpUpgradeMitmRelayLayer,
+        proto::{
+            capsule::CapsuleType,
+            h3::{SettingId, Settings},
+        },
+    };
+    use rama_http_backend::proxy::h3::Http3MitmRelay;
+    use rama_http_core::h3::server;
+    use rama_masque::connect_udp::mitm::{
+        ConnectUdpMitmLayer, ConnectUdpRelayRequestMatcher, relay,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let config = |native| Config {
+        extended_connect: true,
+        datagrams: if native {
+            Config::default().datagrams
+        } else {
+            None
+        },
+        ..Config::default()
+    };
+    for (ingress_native, egress_native, independent_settings) in [
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        timeout(LIMIT, async {
+            let (browser_endpoint, ingress_endpoint, browser, ingress) = connection_pair().await;
+            let (egress_endpoint, origin_endpoint, egress, origin) = connection_pair().await;
+            let scope = WeakScope::detached();
+            let (mut origin, origin_driver) =
+                server::handshake(origin, config(egress_native)).unwrap();
+            let origin_driver = tokio::spawn(origin_driver.run());
+            let (mut browser, browser_driver) =
+                client::handshake::<Body, _>(browser, config(ingress_native), scope.clone())
+                    .unwrap();
+            let browser_driver = tokio::spawn(browser_driver.run());
+
+            let selected_calls = Arc::new(AtomicUsize::new(0));
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let counted_relay = |calls: Arc<AtomicUsize>| {
+                let forward = relay(scope.clone());
+                service_fn(move |bridge: BridgeIo<Upgraded, Upgraded>| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let forward = forward.clone();
+                    async move { forward.serve(bridge).await }
+                })
+            };
+            let selected =
+                ConnectUdpRelayRequestMatcher::new(counted_relay(selected_calls.clone()))
+                    .with_matcher(match_fn(|request: &Request| {
+                        request.uri().path_or_root().as_ref() != "/fallback"
+                    }));
+            let mut ingress_config = config(true);
+            let mut egress_config = config(true);
+            // An explicit profile keeps the native hop's grant when the other
+            // peer only supports capsules. Default SETTINGS are mirrored.
+            if independent_settings {
+                let mut native_settings = Settings::new();
+                native_settings.set(SettingId::H3_DATAGRAM, 1).unwrap();
+                if ingress_native {
+                    native_settings
+                        .set(SettingId::ENABLE_CONNECT_PROTOCOL, 1)
+                        .unwrap();
+                    ingress_config = ingress_config
+                        .try_with_server_settings(Arc::new(native_settings))
+                        .unwrap();
+                } else {
+                    egress_config = egress_config
+                        .try_with_client_settings(Arc::new(native_settings))
+                        .unwrap();
+                }
+            }
+            let mitm = Http3MitmRelay::new(scope.clone())
+                .with_ingress_config(ingress_config)
+                .with_egress_config(egress_config)
+                .with_datagram_fallback(counted_relay(fallback_calls.clone()))
+                .with_http_middleware((
+                    ConnectUdpMitmLayer::new(),
+                    HttpUpgradeMitmRelayLayer::new(scope, selected),
+                ));
+            let mitm = tokio::spawn(async move { mitm.serve(BridgeIo(ingress, egress)).await });
+
+            let carrier = |native| {
+                if native {
+                    DatagramTransport::Native
+                } else {
+                    DatagramTransport::Capsule
+                }
+            };
+            let both_native = ingress_native && egress_native;
+            let browser_carrier =
+                carrier(ingress_native && (egress_native || independent_settings));
+            let origin_carrier = carrier(egress_native && (ingress_native || independent_settings));
+            // An unreliable DATAGRAM can fall back to a capsule. A reliable
+            // capsule never becomes a native DATAGRAM in this relay.
+            let forwarded_carrier = carrier(both_native);
+            for (path, status, selected, fallback) in [
+                ("/refused", StatusCode::FORBIDDEN, 0, 0),
+                ("/selected", StatusCode::OK, 1, 0),
+                ("/fallback", StatusCode::OK, 1, 1),
+            ] {
+                let mut request = Request::get(format!("https://localhost{path}"))
+                    .version(Version::HTTP_3)
+                    .body(Body::empty())
+                    .unwrap();
+                prepare_capsule_request(&mut request, Protocol::CONNECT_UDP).unwrap();
+                request.extensions().insert(HttpDatagrams);
+                let (response, origin_upgrade) =
+                    tokio::join!(browser.send_request(request), async {
+                        let (request, response) =
+                            origin.accept().await.unwrap().resolve().await.unwrap();
+                        assert_eq!(request.uri().path_or_root().as_ref(), path);
+                        assert_eq!(
+                            request.extensions().get_ref::<Protocol>(),
+                            Some(&Protocol::CONNECT_UDP)
+                        );
+                        if status == StatusCode::FORBIDDEN {
+                            response
+                                .send_response(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Body::empty())
+                                        .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                            return None;
+                        }
+                        let upgrade = handle_upgrade(&request);
+                        let accepted =
+                            capsule_response::<Body>(Version::HTTP_3, &Protocol::CONNECT_UDP)
+                                .unwrap();
+                        accepted.extensions().insert(HttpDatagrams);
+                        response.send_response(accepted).await.unwrap();
+                        Some(upgrade.await.unwrap())
+                    });
+                let response = response.unwrap();
+                assert_eq!(response.status(), status);
+                if let Some(origin_upgrade) = origin_upgrade {
+                    let mut browser_session =
+                        HttpDatagramSession::new(handle_upgrade(&response).await.unwrap());
+                    let mut origin_session = HttpDatagramSession::new(origin_upgrade);
+                    let payload = Bytes::from_static(b"up");
+                    assert_eq!(
+                        browser_session
+                            .send_datagram(payload.clone())
+                            .await
+                            .unwrap(),
+                        browser_carrier
+                    );
+                    assert_eq!(
+                        origin_session.recv().await.unwrap(),
+                        Some(SessionEvent::Datagram {
+                            payload,
+                            transport: forwarded_carrier
+                        })
+                    );
+                    let payload = Bytes::from_static(b"down");
+                    assert_eq!(
+                        origin_session.send_datagram(payload.clone()).await.unwrap(),
+                        origin_carrier
+                    );
+                    assert_eq!(
+                        browser_session.recv().await.unwrap(),
+                        Some(SessionEvent::Datagram {
+                            payload,
+                            transport: forwarded_carrier
+                        })
+                    );
+                    let payload = Bytes::from_static(b"reliable");
+                    browser_session
+                        .send_capsule(CapsuleType::DATAGRAM, payload.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        origin_session.recv().await.unwrap(),
+                        Some(SessionEvent::Datagram {
+                            payload,
+                            transport: DatagramTransport::Capsule,
+                        })
+                    );
+                    browser_session.close().await.unwrap();
+                    assert_eq!(origin_session.recv().await.unwrap(), None);
+                    origin_session.close().await.unwrap();
+                    assert_eq!(browser_session.recv().await.unwrap(), None);
+                } else {
+                    handle_upgrade(&response)
+                        .await
+                        .expect_err("the refused response must not upgrade");
+                }
+                assert_eq!(selected_calls.load(Ordering::SeqCst), selected, "{path}");
+                assert_eq!(fallback_calls.load(Ordering::SeqCst), fallback, "{path}");
+            }
+
+            origin.shutdown().unwrap();
+            mitm.await.unwrap().unwrap();
+            for endpoint in [
+                browser_endpoint,
+                ingress_endpoint,
+                egress_endpoint,
+                origin_endpoint,
+            ] {
+                endpoint.close(0u32, b"done");
+            }
+            _ = browser_driver.await.unwrap();
+            _ = origin_driver.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
 async fn connection_pair() -> (
     Endpoint,
     Endpoint,

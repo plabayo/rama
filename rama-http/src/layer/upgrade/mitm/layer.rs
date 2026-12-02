@@ -11,9 +11,6 @@ use super::HttpUpgradeMitmRelay;
 
 #[derive(Clone)]
 /// Layer used to create the middleware [`HttpUpgradeMitmRelay`] service.
-///
-/// Transports that own the upgrade and keep it in the request future use
-/// [`HttpUpgradeMitmRelayHandoff`](super::HttpUpgradeMitmRelayHandoff).
 pub struct HttpUpgradeMitmRelayLayer<M> {
     scope: WeakScope,
     nested_matcher_svc: M,

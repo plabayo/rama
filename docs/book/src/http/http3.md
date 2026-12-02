@@ -57,6 +57,9 @@ for discovery, caching and the contracts for custom connectors.
 - **MASQUE**: HTTP/3 supports HTTP datagrams (RFC 9297), which
   [MASQUE proxies](../proxies/masque.md) use to tunnel UDP and IP.
 
+See [Upgrades and CONNECT tunnels](../proxies/mitm.md#upgrades-and-connect-tunnels) for configuring WebSocket handlers,
+byte forwarding, and datagram relaying in an HTTP/3 MITM proxy.
+
 The `rama` CLI supports HTTP/3 too: `rama send --http3 <url>` requires it, and
 `rama serve echo --mode https` serves HTTP/3 next to HTTP/1.1 and HTTP/2.
 

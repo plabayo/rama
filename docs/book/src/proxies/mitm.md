@@ -70,6 +70,39 @@ The principles stay the same across transports, so these examples can be combine
   as captured profiles describe HTTP/3 as well. The egress client then needs an HTTP/3
   connector and the proxy a UDP ingress, both adapted to carry the selected profile.
 
+## Upgrades and CONNECT tunnels
+
+`HttpMitmRelay` (HTTP/1 and HTTP/2) and `Http3MitmRelay` (HTTP/3) both accept a caller-supplied stack through `with_http_middleware`.
+Use `HttpUpgradeMitmRelayLayer` in that stack to select a handler for a specific upgrade, such as a WebSocket.
+An explicit match takes precedence when it claims the upgrade carried by the final response.
+
+For an accepted, unclaimed byte tunnel, each relay runs its configured fallback.
+The built-in fallback forwards bytes in both directions. Use `with_upgrade_fallback(service)` to replace it.
+The custom service owns the client and origin streams as `BridgeIo<Upgraded, Upgraded>` after the handshake response is sent.
+
+The relay decides once, after response middleware has run. It requires a successful CONNECT response or a valid HTTP/1.1
+`101 Switching Protocols` response that agrees with the request. The final response must carry its own origin upgrade.
+To reject a tunnel with an HTTP response, return that response from middleware before the relay accepts the upgrade.
+
+For CONNECT-UDP on HTTP/1.1, HTTP/2, or HTTP/3, install `ConnectUdpRelayRequestMatcher` in
+`HttpUpgradeMitmRelayLayer` to select a handler. The matcher marks the outgoing request and the accepted response
+for HTTP Datagrams. Use `HttpUpgradeMitmRelayExtensions` on either message to pass selected metadata to its upgraded stream.
+
+Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.
+This keeps the stream available for that handler during fallback selection. Cloning `OnUpgrade` alone leaves it available
+for fallback. The first polling consumer has exclusive access, and dropping it while pending lets another consumer try.
+Dropping all interested handles before the final response decision makes fallback eligible again.
+
+### HTTP/3 datagram fallback
+
+For unclaimed HTTP/3 Extended CONNECT tunnels, an `HttpDatagrams` marker on the final acceptance response selects the
+datagram fallback. `ConnectUdpMitmLayer` marks CONNECT-UDP handshakes while leaving the tunnel for this fallback.
+Use `Http3MitmRelay::with_datagram_fallback(service)` to apply a common policy, such as metering both CONNECT-UDP
+and CONNECT-IP tunnels that middleware has marked. An explicit upgrade handler still takes precedence.
+
+The default datagram relay preserves reliable DATAGRAM Capsules and can forward native QUIC DATAGRAM frames
+when both hops negotiate support. See [MASQUE](./masque.md) for carrier details.
+
 ## Description
 
 <div class="book-article-image-center">
