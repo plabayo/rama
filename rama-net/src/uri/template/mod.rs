@@ -814,14 +814,13 @@ impl UriTemplateMatcher {
         if !is_ascii_with_valid_escapes(path.as_bytes()) {
             return None;
         }
-        let path_captures = self.path.captures(PathRef::from_raw_str(path))?;
+        let mut path_captures = self.path.captures(PathRef::from_raw_str(path))?;
         let mut values = SmallVec::new();
         for &variable in &self.path_variables {
             let name = self.template.variable_name(variable)?;
             // Captures are raw here: decode each exactly once, refusing invalid UTF-8.
-            let raw = path_captures.get(name)?;
-            let value = decode_cow(Cow::Borrowed(raw))?.into_owned();
-            values.push((variable, Cow::Owned(value)));
+            let raw = path_captures.take_value(name)?;
+            values.push((variable, decode_cow(raw)?));
         }
 
         let mut fixed_seen = 0u32;

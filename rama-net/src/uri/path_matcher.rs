@@ -1491,7 +1491,8 @@ impl PathPattern {
         }
         // Leading literal segments match positionally, so a miss on one settles
         // the pattern before the path is split and collected.
-        let mut leading = path.segments();
+        let mut segments = path.segments();
+        let mut all: SmallVec<[EncodedSegment<'p>; 8]> = SmallVec::new();
         for segment in &self.segments {
             let PatternSegment::Normal {
                 elems,
@@ -1500,7 +1501,7 @@ impl PathPattern {
             else {
                 break;
             };
-            let candidate = leading.next()?.as_encoded_str();
+            let candidate = segments.next()?.as_encoded_str();
             if !match_segment(
                 elems,
                 0,
@@ -1510,11 +1511,11 @@ impl PathPattern {
             ) {
                 return None;
             }
+            all.push(candidate);
         }
-        // Inline the segment list: most paths have a handful of segments, so
-        // this keeps the capturing path off the allocator in the common case.
-        let all: SmallVec<[EncodedSegment<'p>; 8]> =
-            path.segments().map(|s| s.as_encoded_str()).collect();
+        let matched = all.len();
+        all.extend(segments.map(|segment| segment.as_encoded_str()));
+
         // A prefix match ignores trailing segments + trailing-slash policy, so
         // it matches against all segments; a full match trims the trailing-`/`
         // marker and enforces the policy.
@@ -1525,15 +1526,11 @@ impl PathPattern {
         };
         let mut bindings: SmallVec<[Binding<'p>; 4]> = SmallVec::new();
         let mut sink = Sink::Record(&mut bindings);
-        let mut seq_memo = SeqMemo::new(&self.segments, segs.len());
-        if match_sequence(
-            &self.segments,
-            segs,
-            self.opts,
-            &mut sink,
-            &mut seq_memo,
-            prefix,
-        ) {
+        // A trailing slash can remove an empty segment from the content.
+        let rest = segs.get(matched..)?;
+        let pattern = &self.segments[matched..];
+        let mut seq_memo = SeqMemo::new(pattern, rest.len());
+        if match_sequence(pattern, rest, self.opts, &mut sink, &mut seq_memo, prefix) {
             Some(PathCaptures {
                 names: &self.names,
                 bindings,
@@ -1637,6 +1634,14 @@ impl<'a, 'p> PathCaptures<'a, 'p> {
             names,
             bindings: SmallVec::new(),
         }
+    }
+
+    /// Transfer a raw binding to the template matcher without copying its value.
+    pub(super) fn take_value(&mut self, name: &str) -> Option<Cow<'p, str>> {
+        let index = self.bindings.iter().position(|binding| {
+            !binding.is_glob && binding.name_len != 0 && self.name_of(binding) == name
+        })?;
+        Some(self.bindings.swap_remove(index).value)
     }
 
     fn name_of(&self, b: &Binding<'p>) -> &'a str {

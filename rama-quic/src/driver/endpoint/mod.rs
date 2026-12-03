@@ -712,6 +712,14 @@ impl Endpoint {
             drop(socket);
             return Err(io::ErrorKind::NotConnected.into());
         }
+        if inner.sockets.live().is_some_and(|sockets| {
+            sockets.active().fixed_peer() == Some(crate::proto::Peer::Connected)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an established datagram association cannot rebind to a network socket",
+            ));
+        }
         if inner.preserve_ingress_transport {
             drop(inner);
             drop(socket);

@@ -76,6 +76,24 @@ impl<S: Socket> Socket for PrefixedDatagramSocket<S> {
 impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
     type Sender = S::Sender;
 
+    fn into_transport(self) -> crate::DatagramTransport<Self> {
+        use crate::{BoxedConnectedDatagrams, DatagramTransport};
+
+        let Self { inner, prefix } = self;
+        match inner.into_transport() {
+            DatagramTransport::Network(inner) => DatagramTransport::Network(Self { inner, prefix }),
+            DatagramTransport::Connected(inner) if prefix.is_empty() => {
+                DatagramTransport::Connected(inner)
+            }
+            DatagramTransport::Connected(inner) => {
+                DatagramTransport::Connected(BoxedConnectedDatagrams::new(PrefixedDatagramSocket {
+                    inner,
+                    prefix,
+                }))
+            }
+        }
+    }
+
     fn create_sender(&self) -> Self::Sender {
         self.inner.create_sender()
     }
@@ -121,6 +139,41 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
                 .unwrap_or(0),
         );
         capabilities
+    }
+}
+
+// A connector can reveal a dedicated association after an addressed peeker
+// retained a batch. Deliver its logical datagrams individually, without copying.
+impl crate::ConnectedDatagrams for PrefixedDatagramSocket<crate::BoxedConnectedDatagrams> {
+    type Sender = <crate::BoxedConnectedDatagrams as crate::ConnectedDatagrams>::Sender;
+
+    fn payload_sender(&self) -> Self::Sender {
+        self.inner.payload_sender()
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, DatagramError>> {
+        let Some(mut item) = self.prefix.pop_front() else {
+            return self.inner.poll_recv(cx);
+        };
+        item.metadata
+            .validate(item.payload.len())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        item.payload.truncate(item.metadata.len);
+        if let Some(size) = item.metadata.segment_size {
+            let first = item.payload.split_to(size.get());
+            item.metadata.len = item.payload.len();
+            item.metadata.original_len = item.payload.len();
+            if item.payload.len() <= size.get() {
+                item.metadata.segment_size = None;
+            }
+            self.prefix.push_front(item);
+            return Poll::Ready(Ok(first));
+        }
+        Poll::Ready(Ok(item.payload))
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        self.inner.capabilities()
     }
 }
 

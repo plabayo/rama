@@ -2146,6 +2146,9 @@ impl<P> Connection<P> {
         if state.error.is_some() {
             return LocalMigrationCapability::Closed;
         }
+        if state.inner.validated_remote_address() == crate::proto::Peer::Connected {
+            return LocalMigrationCapability::Prohibited;
+        }
         if state
             .socket
             .as_ref()
@@ -2163,6 +2166,7 @@ impl<P> Connection<P> {
 
     /// Offer a replacement transport to this connection's dedicated endpoint.
     ///
+    /// Established datagram associations return [`io::ErrorKind::Unsupported`].
     /// Refuses an endpoint shared with other connections. Success means the transport was
     /// registered; native migration may still be deferred or prohibited. Inspect
     /// `local_migration_capability` first and observe `path_watch`/`local_socket_address`

@@ -37,7 +37,8 @@ pub enum ConnectUdpServiceEnd {
     #[default]
     CloseTunnel,
     /// Continue relaying private capsules and nonzero contexts until the peers close.
-    /// Further context-zero packets have no consumer.
+    /// Drain already accepted sends. Outstanding UDP sender handles close when
+    /// the service returns, and new inbound context-zero packets are discarded.
     KeepSideband,
 }
 
@@ -242,6 +243,7 @@ where
 
     fn serve(&self, bridge: BridgeIo<L, R>) -> impl Future<Output = Result<(), BoxError>> + Send {
         let (mode, state) = self.peek.then(|| watch::channel(Mode::Peek)).unzip();
+        let (lifetime, running) = watch::channel(());
         let ingress = bridge.ingress.extensions();
         let target = ingress.self_get_arc::<ConnectUdpTarget>();
         let (client, client_io) = TunnelDatagramSocket::channel(
@@ -249,12 +251,14 @@ where
             &self.extensions_transfer,
             self.buffers.queue,
             state.clone(),
+            running.clone(),
         );
         let (upstream, upstream_io) = TunnelDatagramSocket::channel(
             bridge.egress.extensions(),
             &self.extensions_transfer,
             self.buffers.queue,
             state.clone(),
+            running.clone(),
         );
         if let Some(hint) = ingress.self_get_arc::<crate::connect_udp::ConnectUdpTargetHint>() {
             client.extensions().insert_arc(hint.clone());
@@ -271,8 +275,6 @@ where
         };
         // A selected tunnel owns two HTTP sessions. Keep that state out of the
         // parent upgrade and peeker futures, which may themselves be nested.
-        let completion = (self.service_end == ConnectUdpServiceEnd::CloseTunnel)
-            .then(tokio_util::sync::CancellationToken::new);
         let mut driver = Box::pin(self.relay.serve_with_sources(
             bridge,
             Direction::new(
@@ -280,14 +282,16 @@ where
                 client_io.to_socket,
                 upstream_io.from_socket,
                 self.buffers,
-                completion.clone(),
+                self.service_end,
+                running.clone(),
             ),
             Direction::new(
                 state,
                 upstream_io.to_socket,
                 client_io.from_socket,
                 self.buffers,
-                completion.clone(),
+                self.service_end,
+                running,
             ),
         ));
         async move {
@@ -295,7 +299,7 @@ where
                 biased;
                 result = self.inner.serve(tunnel) => {
                     result.map_err(Into::into)?;
-                    if let Some(completion) = completion { completion.cancel(); }
+                    drop(lifetime);
 
                     driver.await?;
                 }

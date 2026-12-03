@@ -236,6 +236,7 @@ struct Shared {
     // Notified on close or receiver drop, so the pump rechecks what it can drain.
     stopped: Notify,
     progress: IdleActivity,
+    local: Option<SocketAddress>,
     peer: Option<SocketAddress>,
     min_payload: Option<usize>,
     /// The most the proxy can send back in one native datagram.
@@ -362,7 +363,6 @@ pub struct ConnectUdpSocket<T = Upgraded> {
     receiver: SessionReceiver<T>,
     shared: Arc<Shared>,
     tx: mpsc::Sender<Bytes>,
-    local: Option<SocketAddress>,
     extensions: Extensions,
 }
 
@@ -378,7 +378,7 @@ impl<T> Drop for ConnectUdpSocket<T> {
 impl<T> fmt::Debug for ConnectUdpSocket<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectUdpSocket")
-            .field("local", &self.local)
+            .field("local", &self.shared.local)
             .field("peer", &self.shared.peer)
             .field("close", &self.close_reason())
             .finish_non_exhaustive()
@@ -418,6 +418,8 @@ where
     /// complete payloads on this association. [`Socket::local_addr`] reports
     /// [`io::ErrorKind::AddrNotAvailable`]. [`Socket::peer_addr`] returns a
     /// canonical address for an IP literal and the same error for a hostname.
+    /// Addressed datagram sends and receives require both socket addresses.
+    /// On a client session both return `AddrNotAvailable` without consuming a payload.
     pub fn from_client_session(
         scope: &Scope,
         session: HttpDatagramSession<T>,
@@ -466,6 +468,7 @@ where
             space: Arc::new(Notify::new()),
             stopped: Notify::new(),
             progress: IdleActivity::new(),
+            local,
             peer,
             min_payload: config.min_payload,
             proxy_packet_size: config.proxy_packet_size,
@@ -483,7 +486,6 @@ where
             receiver,
             shared,
             tx,
-            local,
             extensions,
         }
     }
@@ -573,7 +575,10 @@ impl DatagramSender for ConnectUdpSender {
         if self.shared.send_closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(DatagramError::Closed));
         }
-        if Some(datagram.destination()) != self.shared.peer {
+        let Some(peer) = self.shared.peer.filter(|_| self.shared.local.is_some()) else {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::AddrNotAvailable).into()));
+        };
+        if datagram.destination() != peer {
             return Poll::Ready(Err(DatagramError::ForeignDestination(
                 datagram.destination(),
             )));
@@ -643,7 +648,8 @@ where
     T: Send + 'static,
 {
     fn local_addr(&self) -> io::Result<SocketAddress> {
-        self.local
+        self.shared
+            .local
             .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
     }
 

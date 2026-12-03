@@ -23,7 +23,9 @@ use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, SendDatagram}
 pub trait DatagramSocket: rama_net::stream::Socket + Debug {
     /// Hand this socket to a transport consumer such as QUIC. A tunnel can
     /// provide its established association directly, even when neither socket
-    /// address is available to the caller.
+    /// address is available to the caller. The default describes an addressed
+    /// socket. Wrappers must delegate to the wrapped transport and preserve any
+    /// datagrams they own, including packets read ahead by a peeker.
     fn into_transport(self) -> crate::DatagramTransport<Self>
     where
         Self: Sized,

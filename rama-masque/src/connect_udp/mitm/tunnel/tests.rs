@@ -169,8 +169,14 @@ async fn each_udp_socket_transfers_only_metadata_from_its_own_leg() {
 #[tokio::test]
 async fn configured_queue_depth_bounds_sends_and_receives_independently() {
     let ext = rama_core::extensions::Extensions::new();
-    let (mut socket, mut queues) =
-        TunnelDatagramSocket::channel(&ext, &DefaultExtensionsTransfer::new(), nonzero!(1), None);
+    let (_lifetime, running) = watch::channel(());
+    let (mut socket, mut queues) = TunnelDatagramSocket::channel(
+        &ext,
+        &DefaultExtensionsTransfer::new(),
+        nonzero!(1),
+        None,
+        running,
+    );
 
     let mut sender = socket.payload_sender();
     sender.send_payload(b"x").await.unwrap();
@@ -267,6 +273,69 @@ async fn malformed_context_before_claim_replays_in_order() {
         client.write_all(&retained).await.unwrap();
         resume.notify_one();
         read_bytes(&mut proxy, &retained).await;
+        tokio::try_join!(client.shutdown(), proxy.shutdown()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(service.serve(legs), peers)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn inspecting_a_retained_malformed_context_aborts_both_legs() {
+    let (legs, mut client, _proxy) = legs();
+    let aborted = count_aborts(&legs);
+    let service = ConnectUdpMitmRelay::routed(service_fn(async |mut tunnel: ConnectUdpTunnel| {
+        // Receiving y proves the malformed frame between x and y is retained.
+        for expected in [b"x", b"y"] {
+            assert_eq!(
+                tunnel.peek_socket_mut().recv_payload().await?.as_ref(),
+                expected
+            );
+        }
+        let _sockets = tunnel.into_datagrams();
+        std::future::pending::<Result<(), BoxError>>().await
+    }));
+    client
+        .write_all(&[0, 2, 0, b'x', 0, 1, 0x40, 0, 2, 0, b'y'])
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), service.serve(legs))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<rama_http::datagram::SessionError>(), Some(rama_http::datagram::SessionError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(aborted.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn keep_sideband_closes_retained_udp_senders_and_drains_accepted_replies() {
+    let (legs, mut client, mut proxy) = legs();
+    let (handles, mut retained) = tokio::sync::mpsc::unbounded_channel();
+    let service = ConnectUdpMitmRelay::new(service_fn(move |sockets: Sockets| {
+        let handles = handles.clone();
+        async move {
+            let mut sender = sockets.egress.payload_sender();
+            sender.send_payload(b"x").await?;
+            handles.send(sender).unwrap();
+            Ok::<_, BoxError>(())
+        }
+    }))
+    .with_service_end(ConnectUdpServiceEnd::KeepSideband);
+    let peers = async {
+        let mut sender = retained.recv().await.unwrap();
+        read_bytes(&mut proxy, &[0, 2, 0, b'x']).await;
+        assert!(matches!(
+            sender.send_payload(b"late").await,
+            Err(rama_udp::DatagramError::Closed)
+        ));
+        let private = [0x23, 1, 7];
+        client.write_all(&private).await.unwrap();
+        read_bytes(&mut proxy, &private).await;
         tokio::try_join!(client.shutdown(), proxy.shutdown()).unwrap();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {

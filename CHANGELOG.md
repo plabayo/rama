@@ -924,7 +924,9 @@ as a compiled, compressed binary, so loading it only decodes.
     inferred metadata. The Apple example inspects inner HTTP/3 on private and
     well-known templates over HTTP/1.1, HTTP/2 and HTTP/3. On success the UDP
     service drains its queued replies and closes the tunnel by default.
-    Select `ConnectUdpServiceEnd::KeepSideband` to keep private traffic flowing.
+    Select `ConnectUdpServiceEnd::KeepSideband` to keep private traffic flowing
+    after the UDP service and all its sender handles close. Use the connected
+    payload API on client sessions, which have no local UDP address.
   * QUIC client connectors can return connections over an established tunnel.
     Their `remote_address()` and `ReadyClientEndpoint::network_endpoint()`
     return `None` on that transport. Raw UDP connections retain their address.

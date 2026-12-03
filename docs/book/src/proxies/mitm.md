@@ -113,7 +113,8 @@ and an inner socket address are unnecessary for either step.
 
 For target metadata, enable [`with_target_extraction`] on the request matcher.
 A known mapping puts the requested [`ConnectUdpTarget`] in [`tunnel.target()`].
-[`InferConnectUdpTarget`] also recognizes named query parameters and
+`with_target_extraction(InferConnectUdpTarget::default())` recognizes the
+well-known template and enables inference. [`InferConnectUdpTarget`] also recognizes named query parameters and
 host/port path segments. Its [`ConnectUdpTargetHint`] records the strength of the
 evidence. Conflicting candidates produce no hint. A custom [`ConnectUdpTargetParser`]
 can recognize a proxy-specific convention. Only the chosen proxy resolves names.

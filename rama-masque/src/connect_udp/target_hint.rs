@@ -2,7 +2,7 @@
 use super::{ConnectUdpRequestMatcher, ConnectUdpTarget};
 use rama_core::extensions::Extension;
 use rama_net::uri::Uri;
-use std::fmt;
+use std::{fmt, sync::LazyLock};
 
 /// How the target was recovered, in increasing order of confidence.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -56,24 +56,33 @@ impl ConnectUdpTargetParser for ConnectUdpRequestMatcher {
     }
 }
 
+/// [`Self::default()`] recognizes the RFC 9298 well-known template. Use [`Self::new`]
+/// when the proxy publishes a different template.
 /// Try a known template first, then inspect query names and adjacent path
 /// segments. Conflicting candidates and duplicate named parameters yield no
 /// hint. A path-only hostname must contain a dot or colon. Percent decoding
 /// works on individual components, so encoded separators cannot create segments.
 #[derive(Debug, Clone, Default)]
 pub struct InferConnectUdpTarget {
-    known: ConnectUdpRequestMatcher,
+    known: Option<ConnectUdpRequestMatcher>,
 }
 
 impl InferConnectUdpTarget {
+    /// Prefer the exact mapping of this proxy before trying inferred targets.
     pub fn new(known: ConnectUdpRequestMatcher) -> Self {
-        Self { known }
+        Self { known: Some(known) }
     }
 }
 
 impl ConnectUdpTargetParser for InferConnectUdpTarget {
     fn parse_target(&self, uri: &Uri) -> Option<ConnectUdpTargetHint> {
-        if let Some(exact) = self.known.parse_target(uri) {
+        static WELL_KNOWN: LazyLock<ConnectUdpRequestMatcher> =
+            LazyLock::new(ConnectUdpRequestMatcher::default);
+        let known = self.known.as_ref().or_else(|| {
+            let first = uri.path()?.segments().next()?;
+            (first.as_encoded_str() == ".well-known").then(|| &*WELL_KNOWN)
+        });
+        if let Some(exact) = known.and_then(|matcher| matcher.parse_target(uri)) {
             return Some(exact);
         }
 
@@ -102,8 +111,6 @@ impl ConnectUdpTargetParser for InferConnectUdpTarget {
         for segment in uri.path().into_iter().flat_map(|path| path.segments()) {
             let value = segment.as_decoded_str();
             if let Some(host) = previous.take()
-                && value.len() <= 5
-                && value.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 && let Ok(target) = ConnectUdpTarget::from_template_values(&host, &value)
             {
                 if let Some(found) = &hint {
@@ -129,8 +136,27 @@ impl ConnectUdpTargetParser for InferConnectUdpTarget {
 mod tests {
     use super::*;
     #[test]
+    fn configured_template_precedes_inference() {
+        let template = rama_net::address::ProxyPathTemplate::try_new(
+            "/private/{target_port}/to/{target_host}",
+        )
+        .unwrap();
+        let parser =
+            InferConnectUdpTarget::new(ConnectUdpRequestMatcher::try_new(Some(&template)).unwrap());
+        let uri = "https://proxy.example/private/8443/to/single?h=ignore.example&p=9"
+            .parse()
+            .unwrap();
+        let exact = parser.parse_target(&uri).unwrap();
+        assert_eq!(exact.evidence, TargetEvidence::KnownTemplate);
+        assert_eq!(exact.target.to_string(), "single:8443");
+    }
+
+    #[test]
     fn confidence_and_ambiguity() {
         let parser = InferConnectUdpTarget::default();
+        // An erased parser stays identifiable in the relay's debug output.
+        let erased: &dyn ConnectUdpTargetParser = &parser;
+        assert_eq!(format!("{erased:?}"), "ConnectUdpTargetParser");
         for (path, expected) in [
             (
                 "/.well-known/masque/udp/example.org/443/",
@@ -150,6 +176,38 @@ mod tests {
             ("/a.example%2F443", None),
             ("/1/443", None),
             ("/a.example/65536", None),
+            (
+                "/a.example/443?port=443&host=a.example",
+                Some(("a.example:443", TargetEvidence::NamedQuery)),
+            ),
+            (
+                "/a.example/443/a.example/443",
+                Some(("a.example:443", TargetEvidence::PathSegments)),
+            ),
+            (
+                "/?target_host=upstream&target_port=8443&ignored=1",
+                Some(("upstream:8443", TargetEvidence::NamedQuery)),
+            ),
+            (
+                "/?h=%5B2001%3Adb8%3A%3A1%5D&p=53",
+                Some(("[2001:db8::1]:53", TargetEvidence::NamedQuery)),
+            ),
+            ("/a.example/443?host=diagnostic", None),
+            ("/?port=53", None),
+            ("/?h&port=53", None),
+            ("/?host=h.example&port=53&p=54", None),
+            ("/?host=&port=53", None),
+            ("/?host=h.example&port=0", None),
+            ("/a.example/not-a-port", None),
+            ("/a.example/tail/443", None),
+            (
+                "/private/127.0.0.1/65535/",
+                Some(("127.0.0.1:65535", TargetEvidence::PathSegments)),
+            ),
+            (
+                "/.well-known/masque/udp/real.example/443/?h=other.example&p=9",
+                Some(("real.example:443", TargetEvidence::KnownTemplate)),
+            ),
         ] {
             let uri = format!("https://proxy.example{path}").parse().unwrap();
             let found = parser

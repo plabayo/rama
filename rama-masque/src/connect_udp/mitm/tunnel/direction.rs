@@ -1,4 +1,4 @@
-use super::{ConnectUdpRelayBuffers, Mode};
+use super::{ConnectUdpRelayBuffers, ConnectUdpServiceEnd, Mode};
 use crate::{
     connect_udp::{ContextPayloadError, context::oversized_udp, decode_context_payload},
     context::ContextId,
@@ -24,7 +24,8 @@ pub(super) struct Direction {
     waiting: Option<Bytes>,
     input_ended: bool,
     output_ended: bool,
-    completion: Option<tokio_util::sync::CancellationToken>,
+    service_end: ConnectUdpServiceEnd,
+    running: Option<watch::Receiver<()>>,
 }
 
 impl Direction {
@@ -33,7 +34,8 @@ impl Direction {
         to_socket: mpsc::Sender<Bytes>,
         from_socket: mpsc::Receiver<Bytes>,
         limits: ConnectUdpRelayBuffers,
-        completion: Option<tokio_util::sync::CancellationToken>,
+        service_end: ConnectUdpServiceEnd,
+        running: watch::Receiver<()>,
     ) -> Self {
         Self {
             mode: if decision.is_some() {
@@ -50,7 +52,8 @@ impl Direction {
             waiting: None,
             input_ended: false,
             output_ended: false,
-            completion,
+            service_end,
+            running: Some(running),
         }
     }
 
@@ -106,7 +109,11 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
                     if self.prefix.is_empty() {
                         self.prefix = VecDeque::new();
                     }
-                    if mode == Mode::Forward || !delivered_as_udp {
+                    if mode == Mode::Forward {
+                        return Ok(Some(event));
+                    }
+                    if !delivered_as_udp {
+                        udp(&event).inspect_err(|_| receiver.abort_malformed())?;
                         return Ok(Some(event));
                     }
                 }
@@ -121,19 +128,20 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
                 return receiver.recv().await;
             }
 
-            if mode == Mode::Inspect
-                && !in_capsule
-                && self
-                    .completion
-                    .as_ref()
-                    .is_some_and(|done| done.is_cancelled())
+            if self
+                .running
+                .as_ref()
+                .is_some_and(|watch| watch.has_changed().is_err())
             {
-                return Ok(self.from_socket.try_recv().ok().map(|payload| {
-                    SessionEvent::Datagram {
-                        payload,
-                        transport: DatagramTransport::Native,
-                    }
-                }));
+                self.running = None;
+                self.from_socket.close();
+                self.to_socket = None;
+                self.waiting = None;
+            }
+            let closing =
+                self.running.is_none() && self.service_end == ConnectUdpServiceEnd::CloseTunnel;
+            if closing && !in_capsule && self.output_ended {
+                return Ok(None);
             }
 
             tokio::task::consume_budget().await;
@@ -147,15 +155,16 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
 
             // Do not read another payload until this one has reached the socket.
             // Writes toward the other hop can still progress under backpressure.
-            let can_read = !self.input_ended
+            let can_read = (!closing || in_capsule)
+                && !self.input_ended
                 && self.waiting.is_none()
                 && (mode == Mode::Inspect
                     || (self.prefix.len() < self.limits.peek_events.get()
                         && self.prefix_bytes < self.limits.peek_bytes.get()));
 
             tokio::select! {
-                () = async { if let Some(done) = &self.completion { done.cancelled().await } },
-                    if mode == Mode::Inspect && !in_capsule && self.completion.is_some() => {},
+                _ = async { self.running.as_mut()?.changed().await.ok() },
+                    if self.running.is_some() => {},
 
                 changed = async { self.decision.as_mut()?.changed().await.ok() }, if self.decision.is_some() => {
                     if changed.is_none() {

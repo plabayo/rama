@@ -41,6 +41,7 @@ pub struct TunnelDatagramSender {
     outgoing: PollSender<Bytes>,
     native: Option<NativeDatagrams>,
     decision: Option<watch::Receiver<Mode>>,
+    running: watch::Receiver<()>,
 }
 
 impl rama_udp::ConnectedDatagramSender for TunnelDatagramSender {
@@ -49,6 +50,9 @@ impl rama_udp::ConnectedDatagramSender for TunnelDatagramSender {
         cx: &mut Context<'_>,
         payload: &[u8],
     ) -> Poll<Result<(), DatagramError>> {
+        if self.running.has_changed().is_err() {
+            return Poll::Ready(Err(DatagramError::Closed));
+        }
         // A peeker may have kept a sender. It cannot change the original
         // traffic before selecting inspection, or after selecting forwarding.
         if let Some(decision) = &self.decision {
@@ -100,6 +104,7 @@ impl TunnelDatagramSocket {
         transfer: &dyn ExtensionsTransfer,
         queue: NonZeroU16,
         decision: Option<watch::Receiver<Mode>>,
+        running: watch::Receiver<()>,
     ) -> (Self, SocketQueues) {
         let queue = usize::from(queue.get());
         let (to_socket, incoming) = mpsc::channel(queue);
@@ -111,6 +116,7 @@ impl TunnelDatagramSocket {
             sender: TunnelDatagramSender {
                 outgoing: PollSender::new(outgoing),
                 decision,
+                running,
                 native: carrier.get_ref::<NativeDatagrams>().cloned(),
             },
         };

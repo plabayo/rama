@@ -79,6 +79,19 @@ async fn authenticated_handshake_and_streams_on_an_addressless_association() {
                     .is_none()
             );
         }
+        for conn in [&client_conn, &server_conn] {
+            let socket = TestSocket::default();
+            let addr = rama_net::stream::Socket::local_addr(&socket).unwrap();
+            assert_eq!(
+                conn.local_migration_capability(addr),
+                crate::LocalMigrationCapability::Prohibited
+            );
+            assert_eq!(
+                conn.rebind_datagram_socket(socket).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert!(conn.local_socket_address().is_none());
+        }
         let payload = vec![0x31; 64 * 1024];
         let send = async {
             let mut stream = client_conn.open_uni().await.unwrap();
