@@ -423,11 +423,15 @@ stays at 1.96 and the edition at 2024.
   `.ingress` / `.egress` instead of `.0` / `.1`. `StreamForwardService` now
   takes a `Bridge` of two `MessageIo` sides, and the websocket MITM relays
   take one instead of `WebSocketBridge`. Markers are transparent: each derefs
-  to the value it wraps and forwards that value's traits (a `ByteIo` is itself
-  an `Io`, a `MessageIo` is a `Stream` and `Sink`, a `DatagramIo` is a
-  `DatagramSocket`), so a side is used where the value was. Decorate a side
-  with `map_inner` / `try_map_inner` instead of unwrapping it, and reach for
-  `into_inner` only where a value leaves its bridge.
+  to the value it wraps and forwards selected traits of its kind, not every
+  trait the value has. A `ByteIo` is itself an `Io` and also forwards
+  `AsyncBufRead`, a `MessageIo` is a `Stream` and `Sink` and forwards
+  `FusedStream`, a `DatagramIo` is a `DatagramSocket`, and all of them forward
+  `ExtensionsRef`, `ExtensionsMut`, `Socket` and `AsSocketRef`. For a trait a
+  marker does not forward, decorate the side with `map_inner` /
+  `try_map_inner` instead of unwrapping it: throttle a QUIC side with
+  `side.map_inner(|conn| conn.throttle(&config))`. Reach for `into_inner` only
+  where a value leaves its bridge.
 * **Peeking without timeouts**: `PeekTimeoutPolicy`, `with_peek_timeout` and
   `with_peek_timeout_policy` were removed from `PeekRouter`, `TlsPeekRouter`,
   `PeekTlsClientHelloService`, `SniRouter`, `Socks5PeekRouter` and

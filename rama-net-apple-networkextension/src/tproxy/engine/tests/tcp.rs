@@ -1340,10 +1340,7 @@ fn an_egress_end_before_activate_reaches_the_service() {
     for failed in [false, true] {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let service = service_fn(
-            move |Bridge {
-                      ingress: _ingress,
-                      mut egress,
-                  }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
+            move |Bridge { mut egress, .. }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                 let done_tx = done_tx.clone();
                 async move {
                     let mut buffer = [0; 16];
@@ -1470,10 +1467,7 @@ fn give_up() -> Result<(), Infallible> {
 #[test]
 fn tcp_flows_the_engine_ends_are_not_orderly() {
     let polled = service_fn(
-        |Bridge {
-             mut ingress,
-             egress: _egress,
-         }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
+        |Bridge { mut ingress, .. }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
             _ = ingress.write_all(b"partial").await;
             give_up()
         },
@@ -1523,10 +1517,7 @@ fn tcp_relay_reflects_an_upstream_reset_and_keeps_an_orderly_end() {
         (Some(ErrorKind::UnexpectedEof), 0),
     ] {
         let service = service_fn(
-            move |Bridge {
-                      ingress,
-                      egress: _egress,
-                  }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
+            move |Bridge { ingress, .. }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
                 _ = IoForwardService::new(WeakScope::detached())
                     .serve(Bridge::io(ingress, EndingUpstream::new(end)))
                     .await;

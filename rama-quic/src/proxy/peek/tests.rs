@@ -365,11 +365,7 @@ async fn a_bridge_peeks_ingress_and_keeps_the_prepared_egress() {
             keys(),
             service_fn(
                 async |InputWithQuicClientHello {
-                           input:
-                               Bridge {
-                                   ingress: _ingress,
-                                   egress,
-                               },
+                           input: Bridge { egress, .. },
                            ..
                        }: InputWithQuicClientHello<
                     Bridge<

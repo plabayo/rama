@@ -192,12 +192,10 @@ async fn eager_connect_tunnel_is_nested_too() {
         })
     });
     let relay = service_fn(
-        async |Bridge {
-                   ingress,
-                   egress: _egress,
-               }: BridgeIo<Upgraded, ServiceInput<tokio::io::DuplexStream>>| {
-            inner_http_server().serve(ingress).await
-        },
+        async |Bridge { ingress, .. }: BridgeIo<
+            Upgraded,
+            ServiceInput<tokio::io::DuplexStream>,
+        >| { inner_http_server().serve(ingress).await },
     );
     let layer = UpgradeLayer::new(
         WeakScope::detached(),

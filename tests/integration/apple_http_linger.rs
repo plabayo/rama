@@ -52,7 +52,7 @@ impl TransparentProxyHandler for RejectUpload {
         FlowAction::Intercept {
             meta,
             service: service_fn(
-                |Bridge { ingress, egress: _ }: BridgeIo<TcpFlow, NwTcpStream>| async {
+                |Bridge { ingress, .. }: BridgeIo<TcpFlow, NwTcpStream>| async {
                     let service = service_fn(|_: Request| async {
                         let mut response = Response::new(Body::from(vec![b'r'; BODY_LEN]));
                         *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;

@@ -48,10 +48,7 @@ async fn the_udp_connector_bridges_to_the_static_target() {
         let (_client, ingress) = association();
         let bridge = DatagramToProxyBridge::new(
             service_fn(
-                move |Bridge {
-                          ingress: _ingress,
-                          egress,
-                      }: Bridge<_, DatagramIo<UdpPacketSocket>>| async move {
+                move |Bridge { egress, .. }: Bridge<_, DatagramIo<UdpPacketSocket>>| async move {
                     assert_eq!(egress.peer_addr().unwrap(), target);
                     egress
                         .create_sender()
@@ -142,7 +139,7 @@ async fn a_custom_connector_gets_the_extension_target_and_the_associations_exten
             },
         );
         let bridge = layer.into_layer(service_fn(
-            async |Bridge { ingress: _, egress }: Bridge<
+            async |Bridge { egress, .. }: Bridge<
                 DatagramIo<MemoryDatagramSocket>,
                 DatagramIo<MemoryDatagramSocket>,
             >| { Ok::<_, BoxError>(egress.peer_addr().unwrap()) },

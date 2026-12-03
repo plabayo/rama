@@ -819,10 +819,7 @@ mod test {
     async fn sni_router_routes_bridge_io_by_sni() {
         let router = SniRouter::new(service_fn(
             async |SniRequest { stream, sni }: SniRequest<PeekedCursorBridge>| {
-                let Bridge {
-                    mut ingress,
-                    egress: _egress,
-                } = stream;
+                let Bridge { mut ingress, .. } = stream;
                 let mut replay = Vec::new();
                 tokio::io::AsyncReadExt::read_to_end(&mut ingress, &mut replay)
                     .await
@@ -860,10 +857,7 @@ mod test {
     async fn sni_router_bridge_io_non_tls_takes_fallback() {
         let router = SniRouter::new(service_fn(async || Ok::<_, Infallible>(Vec::new())))
             .with_fallback(service_fn(async |input: PeekedCursorBridge| {
-                let Bridge {
-                    mut ingress,
-                    egress: _egress,
-                } = input;
+                let Bridge { mut ingress, .. } = input;
                 let mut replay = Vec::new();
                 tokio::io::AsyncReadExt::read_to_end(&mut ingress, &mut replay)
                     .await

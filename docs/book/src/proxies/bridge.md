@@ -2,11 +2,8 @@
 
 Nearly every proxy in rama ends up doing the same thing: it holds two
 established sides and moves data between them. That pair is a
-[`Bridge`](https://ramaproxy.org/docs/rama/io/struct.Bridge.html).
-
-```rust,ignore
-pub struct Bridge<Ingress, Egress>(pub Ingress, pub Egress);
-```
+[`Bridge`](https://ramaproxy.org/docs/rama/io/struct.Bridge.html), with an
+`ingress` and an `egress` field.
 
 The **ingress** side faces the client, the **egress** side faces the server. In
 a peer to peer topology both sides are equal nodes and those names are only a
@@ -82,7 +79,7 @@ moving from ingress to egress until the relay starts to move data. Read the
 egress extensions explicitly where you need them:
 
 ```rust,ignore
-let Bridge(ingress, egress) = bridge;
+let Bridge { ingress, egress } = bridge;
 let server_name = egress.extensions().get_ref::<ServerName>();
 ```
 

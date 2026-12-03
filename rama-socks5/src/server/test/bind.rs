@@ -334,10 +334,7 @@ async fn bind_tunnel_facts(transfer: impl ExtensionsTransfer) -> (bool, bool) {
     let seen = Arc::new(parking_lot::Mutex::new(None));
     let service = service_fn({
         let seen = seen.clone();
-        move |Bridge {
-                  ingress,
-                  egress: _incoming,
-              }: BridgeIo<
+        move |Bridge { ingress, .. }: BridgeIo<
             NestedConnection<ServiceInput<tokio_test::io::Mock>>,
             tokio::io::DuplexStream,
         >| {

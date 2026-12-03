@@ -86,16 +86,11 @@ fn egress_only_router<E: PeekEgressPredicate + Clone + 'static>(
 ) -> impl Service<BridgeIo<Ingress, DuplexStream>, Output = (&'static str, Vec<u8>), Error = BoxError>
 {
     let read_egress = move |side: &'static str| {
-        service_fn(
-            move |Bridge {
-                      ingress: _ingress,
-                      mut egress,
-                  }: Peeked| async move {
-                let mut bytes = vec![0; egress_len];
-                egress.read_exact(&mut bytes).await?;
-                Ok::<_, io::Error>((side, bytes))
-            },
-        )
+        service_fn(move |Bridge { mut egress, .. }: Peeked| async move {
+            let mut bytes = vec![0; egress_len];
+            egress.read_exact(&mut bytes).await?;
+            Ok::<_, io::Error>((side, bytes))
+        })
     };
     PeekRouter::new(magic, read_egress("accepted"))
         .with_egress_predicate(egress)
@@ -283,16 +278,11 @@ async fn egress_one_byte_below_its_limit_keeps_reading() {
     let (input, mut ends) = bridge();
     ends.server.write_all(b"012").await.unwrap();
     let read_egress = |side: &'static str| {
-        service_fn(
-            move |Bridge {
-                      ingress: _ingress,
-                      mut egress,
-                  }: Peeked| async move {
-                let mut bytes = [0; 4];
-                egress.read_exact(&mut bytes).await?;
-                Ok::<_, io::Error>((side, bytes))
-            },
-        )
+        service_fn(move |Bridge { mut egress, .. }: Peeked| async move {
+            let mut bytes = [0; 4];
+            egress.read_exact(&mut bytes).await?;
+            Ok::<_, io::Error>((side, bytes))
+        })
     };
     let router = PeekRouter::new(magic, read_egress("accepted"))
         .with_egress_predicate(|b: &[u8]| {
@@ -462,10 +452,7 @@ async fn chained_peekers_share_one_scope_and_replay_the_same_egress() {
     )
     .with_egress_predicate(PeekEgressPrefix::new(b"PONG"))
     .with_fallback(service_fn(
-        async |Bridge {
-                   ingress: _ingress,
-                   egress: mut e,
-               }: BridgeIo<
+        async |Bridge { egress: mut e, .. }: BridgeIo<
             PeekPrefixedIo<PeekPrefixedIo<Ingress>>,
             PeekPrefixedIo<PeekPrefixedIo<DuplexStream>>,
         >| {
@@ -586,21 +573,16 @@ async fn egress_writes_flush_and_shutdown_pass_through_while_a_prefix_is_pending
     ends.server.write_all(b"OK").await.unwrap();
     let router = PeekRouter::new(
         magic,
-        service_fn(
-            async |Bridge {
-                       ingress: _i,
-                       egress: mut e,
-                   }: Peeked| {
-                e.write_all(b"hello").await?;
-                let written = e.write_vectored(&[io::IoSlice::new(b" world")]).await?;
-                assert_eq!(6, written);
-                e.flush().await?;
-                e.shutdown().await?;
-                let mut first = [0u8; 2];
-                e.read_exact(&mut first).await?;
-                Ok::<_, io::Error>(first)
-            },
-        ),
+        service_fn(async |Bridge { egress: mut e, .. }: Peeked| {
+            e.write_all(b"hello").await?;
+            let written = e.write_vectored(&[io::IoSlice::new(b" world")]).await?;
+            assert_eq!(6, written);
+            e.flush().await?;
+            e.shutdown().await?;
+            let mut first = [0u8; 2];
+            e.read_exact(&mut first).await?;
+            Ok::<_, io::Error>(first)
+        }),
     )
     .with_egress_predicate(PeekEgressPrefix::new(b"OK"))
     .with_fallback(service_fn(async |_: Peeked| Ok::<_, io::Error>([0u8; 2])));
