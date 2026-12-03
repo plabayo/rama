@@ -185,6 +185,10 @@ impl From<std::str::Utf8Error> for InvalidProtocol {
 /// `2xx` response it sends to one. Without it, received datagrams for the request are handled
 /// as violations. A relay may declare it on each leg based on `Capsule-Protocol: ?1` alone,
 /// without understanding the token (RFC 9297 §3.4).
+///
+/// A marker attached to the final accepted Extended CONNECT response selects the
+/// HTTP/3 MITM relay's [datagram fallback](https://ramaproxy.org/book/proxies/mitm.html#http3-datagram-fallback)
+/// when no upgrade handler owns the tunnel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Extension)]
 #[extension(tags(http))]
 pub struct HttpDatagrams;

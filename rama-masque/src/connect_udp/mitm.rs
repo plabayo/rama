@@ -70,11 +70,15 @@ pub fn relay(scope: impl Into<WeakScope>) -> HttpDatagramRelay {
     HttpDatagramRelay::new(super::session_config()).with_scope(scope)
 }
 
-/// Select CONNECT-UDP upgrades for an HTTP/1.1 or HTTP/2 MITM relay.
+/// Select a CONNECT-UDP handler for an HTTP/1.1, HTTP/2 or HTTP/3 MITM relay.
 ///
-/// Install in `HttpUpgradeMitmRelayLayer`, alongside WebSocket and CONNECT
-/// matchers. Refused responses pass through; malformed successful handshakes
-/// fail before upgrading. Use [`ConnectUdpMitmLayer`] for HTTP/3.
+/// Install in [`HttpUpgradeMitmRelayLayer`](rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer)
+/// alongside WebSocket and CONNECT matchers. The matcher marks the outgoing
+/// request and the validated acceptance response with [`HttpDatagrams`]. Refused
+/// responses pass through. Malformed successful handshakes fail before upgrading.
+/// HTTP/3 can use native QUIC DATAGRAM frames when negotiated or reliable Capsules.
+/// Use [`ConnectUdpMitmLayer`] to opt into the relay's datagram fallback instead
+/// of supplying a handler.
 #[derive(Debug, Clone)]
 pub struct ConnectUdpRelayRequestMatcher<S = HttpDatagramRelay, M = bool> {
     relay_svc: S,
@@ -137,7 +141,7 @@ where
         &self,
         request: Request<B>,
     ) -> Result<ServiceMatch<Request<B>, Self::Service>, Infallible> {
-        let service = if request.version() != Version::HTTP_3 && selected(&request, &self.matcher) {
+        let service = if selected(&request, &self.matcher) {
             Some(ConnectUdpRelayResponseMatcher {
                 version: request.version(),
                 relay_svc: self.relay_svc.clone(),
@@ -189,12 +193,15 @@ where
     }
 }
 
-/// Explicitly select CONNECT-UDP datagrams in an HTTP/3 MITM relay.
+/// Mark CONNECT-UDP handshakes for an HTTP/3 MITM relay's datagram fallback.
 ///
-/// Configure forwarding with `Http3MitmRelay::with_datagram_relay`.
-/// This layer stores only protocol metadata, never services.
-/// Both QUIC transports must also enable bounded datagrams. No other upgrade
-/// token acquires Capsule semantics from this middleware.
+/// The layer marks the request and its validated acceptance response with
+/// [`HttpDatagrams`], leaving unclaimed tunnels to
+/// [`Http3MitmRelay::with_datagram_fallback`](https://ramaproxy.org/book/proxies/mitm.html#http3-datagram-fallback).
+/// Enable bounded datagrams on both QUIC transports for native forwarding.
+/// Reliable Capsules can use the upgraded byte streams.
+/// Use [`ConnectUdpRelayRequestMatcher`] when middleware should select its own
+/// handler for the upgrade.
 #[derive(Debug, Clone)]
 pub struct ConnectUdpMitmLayer<M = bool> {
     matcher: M,

@@ -866,6 +866,15 @@ as a compiled, compressed binary, so loading it only decodes.
     (#1304).
   * Added HTTP/1.1, HTTP/2 and HTTP/3 conversion in proxies, with WebSockets
     relayed across versions (#1263).
+  * The HTTP/1 and HTTP/2 MITM relay now forwards accepted, unclaimed byte
+    upgrades by default, matching the HTTP/3 relay's existing default. Both
+    relays support `with_upgrade_fallback` to replace default byte forwarding.
+    HTTP/3 supports `with_datagram_fallback` for accepted, unclaimed Extended
+    CONNECT tunnels marked for HTTP Datagrams. `with_datagram_relay` remains
+    available as an alias.
+  * `ConnectUdpRelayRequestMatcher` selects handlers for HTTP/3 CONNECT-UDP
+    through the same upgrade middleware used for HTTP/1.1 and HTTP/2.
+  * Added a regression test for recovering the QUIC ClientHello after Retry.
 * **MASQUE** (`rama-masque`, feature `masque`, `rama::proxy::masque`):
   * Added CONNECT-UDP (RFC 9298) over HTTP/1.1, HTTP/2 and HTTP/3, with native
     QUIC datagrams or capsules: `ConnectUdpService`,
@@ -1251,6 +1260,12 @@ as a compiled, compressed binary, so loading it only decodes.
 
 ### Fixed
 
+* HTTP/3 MITM upgrades now honor the handler selected by the final response.
+  A matching handler owns both streams, including for WebSockets, and
+  refused or replaced responses discard obsolete selections.
+* ICAP response adaptation preserves validated origin upgrades and rejects changes to the selected protocol.
+* The first consumer to poll a pending HTTP upgrade now keeps exclusive access
+  to its stream. Dropping that consumer while pending lets another handle retry.
 * Fixed undefined behaviour found by a workspace-wide audit, which also gave
   every `unsafe` block a documented safety proof enforced by lints: a
   use-after-free in the `Debug` output of partially consumed `HeaderMap`

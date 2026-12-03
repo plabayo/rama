@@ -393,14 +393,31 @@ impl Encapsulated {
                     if let Some(version) = response_version {
                         *response.version_mut() = version;
                     }
-                    if let OriginalHead::Connect {
-                        response: original,
-                        switched,
-                    } = original
-                    {
-                        restore_connect_response(&mut response, original, *switched)?;
-                    }
+                    let preserves_tunnel = match original {
+                        OriginalHead::Connect {
+                            response: original,
+                            switched,
+                        } => {
+                            restore_connect_response(&mut response, original, switched.as_ref())?;
+                            response.status().is_success()
+                        }
+                        OriginalHead::Response {
+                            response: original,
+                            upgrade,
+                        } if original.status() == HttpStatusCode::SWITCHING_PROTOCOLS
+                            && response.status() == HttpStatusCode::SWITCHING_PROTOCOLS =>
+                        {
+                            validate_adapted_upgrade(&response, upgrade.as_ref())?;
+                            true
+                        }
+                        _ => false,
+                    };
                     let extensions = response.extensions().with_base(response_base);
+                    if preserves_tunnel {
+                        // This remains the original accepted tunnel. Keep its
+                        // own transport metadata local without promoting ancestry.
+                        extensions.extend(response_base);
+                    }
                     Some(response.with_extensions(extensions))
                 }
                 None => None,
@@ -668,12 +685,16 @@ where
 
 enum OriginalHead {
     Request(HttpRequest<()>),
-    Response(HttpResponse<()>),
+    Response {
+        response: HttpResponse<()>,
+        /// The Upgrade field sent to the adapter, before hop metadata is restored.
+        upgrade: Option<HeaderValue>,
+    },
     /// The response to a CONNECT, classic or Extended: an acceptance opens a tunnel.
     Connect {
         response: HttpResponse<()>,
-        /// An Extended CONNECT acceptance, encapsulated as the `101` it stands for.
-        switched: bool,
+        /// The protocol named by an Extended CONNECT acceptance encapsulated as a `101`.
+        switched: Option<HeaderValue>,
     },
 }
 
@@ -681,14 +702,14 @@ impl OriginalHead {
     fn request(&self) -> Option<&HttpRequest<()>> {
         match self {
             Self::Request(request) => Some(request),
-            Self::Response(_) | Self::Connect { .. } => None,
+            Self::Response { .. } | Self::Connect { .. } => None,
         }
     }
 
     fn response(&self) -> Option<&HttpResponse<()>> {
         match self {
             Self::Request(_) => None,
-            Self::Response(response) | Self::Connect { response, .. } => Some(response),
+            Self::Response { response, .. } | Self::Connect { response, .. } => Some(response),
         }
     }
 
@@ -697,7 +718,9 @@ impl OriginalHead {
     fn is_tunnel(&self) -> bool {
         match self {
             Self::Request(request) => request.method() == HttpMethod::CONNECT,
-            Self::Response(_) => false,
+            Self::Response { response, .. } => {
+                response.status() == HttpStatusCode::SWITCHING_PROTOCOLS
+            }
             Self::Connect { response, .. } => response.status().is_success(),
         }
     }
@@ -855,7 +878,7 @@ impl ClientRequest {
         let (prepared_request, request_promoted, _request_trailer_forbidden) =
             prepare_request_head(request, upgrade.request);
         let (prepared_response, response_promoted, trailer_forbidden) =
-            prepare_response_head(&original, upgrade.response, switching);
+            prepare_response_head(&original, upgrade.response.clone(), switching);
         let encapsulated = Encapsulated::from_prepared_request_response(
             &prepared_request,
             &prepared_response,
@@ -875,10 +898,13 @@ impl ClientRequest {
             original: if request.method() == HttpMethod::CONNECT {
                 OriginalHead::Connect {
                     response: original,
-                    switched: switching,
+                    switched: upgrade.response.filter(|_| switching),
                 }
             } else {
-                OriginalHead::Response(original)
+                OriginalHead::Response {
+                    response: original,
+                    upgrade: upgrade.response,
+                }
             },
             body: Body::new(body),
             trailer_forbidden,
@@ -1789,11 +1815,13 @@ fn resolve_result_head(
             ResultHead::EncapsulatedRequest | ResultHead::Request(_) | ResultHead::Response(_),
         ) => original.is_tunnel(),
         Some(ResultHead::EncapsulatedResponse) => {
-            // A 2xx still accepts the tunnel, see `restore_connect_response`.
-            matches!(original, OriginalHead::Connect { .. })
+            original.is_tunnel()
                 && encapsulated
                     .and_then(Encapsulated::response)
-                    .is_some_and(|response| response.status().is_success())
+                    .is_some_and(|response| match original {
+                        OriginalHead::Connect { .. } => response.status().is_success(),
+                        _ => response.status() == HttpStatusCode::SWITCHING_PROTOCOLS,
+                    })
         }
         Some(ResultHead::OriginalRequest | ResultHead::OriginalResponse) | None => false,
     };
@@ -2429,14 +2457,48 @@ fn prepare_request_head<T>(
     (request, promoted, trailer_forbidden)
 }
 
+fn validate_adapted_upgrade(
+    adapted: &HttpResponse<()>,
+    original: Option<&HeaderValue>,
+) -> Result<(), Error> {
+    let Some(adapted) = upgrade_lines(adapted.headers()) else {
+        return Ok(());
+    };
+    let unchanged = original.is_some_and(|original| {
+        let mut original = original.as_bytes().split(|byte| *byte == b',');
+        let mut adapted = adapted.as_bytes().split(|byte| *byte == b',');
+        let mut matching = |offered: &[u8]| {
+            let Some(expected) = original.next() else {
+                return false;
+            };
+            let mut offered = offered.trim_ascii().splitn(2, |byte| *byte == b'/');
+            let mut expected = expected.trim_ascii().splitn(2, |byte| *byte == b'/');
+            offered
+                .next()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(expected.next().unwrap_or_default())
+                && offered.next() == expected.next()
+        };
+        adapted.all(&mut matching) && original.next().is_none()
+    });
+    if unchanged {
+        Ok(())
+    } else {
+        Err(Error::invalid_sequence(
+            "adapted response changed its upgrade protocol",
+        ))
+    }
+}
+
 /// The response to a CONNECT comes back as it was encapsulated: a `101` as its original status
 /// again, without upgrade fields; a 2xx only where the origin accepted, as it opens the tunnel.
 fn restore_connect_response(
     adapted: &mut HttpResponse<()>,
     original: &HttpResponse<()>,
-    switched: bool,
+    switched: Option<&HeaderValue>,
 ) -> Result<(), Error> {
-    if switched && adapted.status() == HttpStatusCode::SWITCHING_PROTOCOLS {
+    if switched.is_some() && adapted.status() == HttpStatusCode::SWITCHING_PROTOCOLS {
+        validate_adapted_upgrade(adapted, switched)?;
         *adapted.status_mut() = original.status();
         let headers = adapted.headers_mut();
         headers.remove(header::UPGRADE);
@@ -2449,7 +2511,7 @@ fn restore_connect_response(
         ));
     }
     if adapted.status().is_success() {
-        if switched {
+        if switched.is_some() {
             // the `101` named the protocol a 2xx no longer does
             return Err(Error::invalid_sequence(
                 "adapted Extended CONNECT acceptance is no longer a 101",
@@ -3132,13 +3194,14 @@ mod tests {
         );
         assert!(state.response().is_none());
 
-        let original = OriginalHead::Response(
-            HttpResponse::builder()
+        let original = OriginalHead::Response {
+            response: HttpResponse::builder()
                 .status(200)
                 .header("Content-Length", "100")
                 .body(())
                 .unwrap(),
-        );
+            upgrade: None,
+        };
         let encapsulated = Encapsulated {
             request: None,
             response: None,
@@ -3243,7 +3306,10 @@ mod tests {
             .header("Proxy-Authenticate", "Basic realm=original")
             .body(())
             .unwrap();
-        let original = OriginalHead::Response(original_response);
+        let original = OriginalHead::Response {
+            response: original_response,
+            upgrade: None,
+        };
         let encapsulated = Encapsulated {
             request: None,
             response: Some(HttpResponse::builder().status(407).body(()).unwrap()),
@@ -3646,6 +3712,166 @@ mod tests {
                 .extensions()
                 .contains::<ConnectionMarker>()
         );
+    }
+
+    #[test]
+    fn adapted_upgrade_retains_local_transport_and_selected_metadata() {
+        use rama_http::{
+            io::upgrade::{OnUpgrade, pending},
+            layer::upgrade::mitm::HttpUpgradeMitmRelayExtensions,
+            proto::ext::HttpDatagrams,
+        };
+        use rama_http_types::Version;
+
+        for (version, wire_head) in [
+            (Version::HTTP_11, &b"HTTP/1.1 101 Switching Protocols\r\nX-Adapted: yes\r\n\r\n"[..]),
+            (Version::HTTP_2, &b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Adapted: yes\r\n\r\n"[..]),
+            (Version::HTTP_3, &b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Adapted: yes\r\n\r\n"[..]),
+        ] {
+            let (_pending, upgrade) = pending();
+            let original_status = if version == Version::HTTP_11 {
+                HttpStatusCode::SWITCHING_PROTOCOLS
+            } else {
+                HttpStatusCode::OK
+            };
+            let original = HttpResponse::builder()
+                .version(version)
+                .status(original_status)
+                .body(())
+                .unwrap();
+            original.extensions().insert(upgrade);
+            let selected = HttpUpgradeMitmRelayExtensions::default();
+            selected.0.insert(ConnectionMarker);
+            original.extensions().insert(selected);
+            if version == Version::HTTP_3 {
+                original.extensions().insert(HttpDatagrams);
+            }
+            let upgrade = HeaderValue::from_static("websocket");
+            let original = if version == Version::HTTP_11 {
+                OriginalHead::Response {
+                    response: original,
+                    upgrade: Some(upgrade),
+                }
+            } else {
+                OriginalHead::Connect {
+                    response: original,
+                    switched: Some(upgrade),
+                }
+            };
+            let parts = EncapsulatedParts::new(
+                None,
+                Some(Bytes::from_static(wire_head)),
+                EncapsulatedKind::NullBody,
+            )
+            .unwrap();
+            let parsed = Encapsulated::parse(&parts)
+                .unwrap()
+                .inherit_original_context(&original)
+                .unwrap();
+            let adapted = parsed.response().unwrap();
+            assert_eq!(adapted.status(), original_status);
+            assert_eq!(adapted.version(), version);
+            assert_eq!(adapted.headers()["x-adapted"], "yes");
+            let local = adapted.extensions();
+            assert!(local.self_contains::<OnUpgrade>());
+            assert_eq!(
+                local.self_contains::<HttpDatagrams>(),
+                version == Version::HTTP_3
+            );
+            let selected = local
+                .self_get_ref::<HttpUpgradeMitmRelayExtensions>()
+                .expect("adaptation retains selected response metadata");
+            assert!(selected.0.self_contains::<ConnectionMarker>());
+
+            let refused = EncapsulatedParts::new(
+                None,
+                Some(Bytes::from_static(b"HTTP/1.1 403 Forbidden\r\n\r\n")),
+                EncapsulatedKind::NullBody,
+            )
+            .unwrap();
+            let refused = Encapsulated::parse(&refused)
+                .unwrap()
+                .inherit_original_context(&original)
+                .unwrap();
+            let refused = refused.response().unwrap();
+            assert_eq!(refused.status(), HttpStatusCode::FORBIDDEN);
+            assert!(!refused.extensions().self_contains::<OnUpgrade>());
+
+            let changed_protocol = EncapsulatedParts::new(
+                None,
+                Some(Bytes::from_static(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n",
+                )),
+                EncapsulatedKind::NullBody,
+            )
+            .unwrap();
+            Encapsulated::parse(&changed_protocol)
+                .unwrap()
+                .inherit_original_context(&original)
+                .expect_err("adaptation cannot change the switched protocol");
+        }
+    }
+
+    #[test]
+    fn adaptation_without_a_local_origin_upgrade_does_not_acquire_one() {
+        use rama_http::io::upgrade::{OnUpgrade, pending};
+
+        let (_pending, upgrade) = pending();
+        let inherited = Extensions::new();
+        inherited.insert(upgrade);
+        let response = HttpResponse::builder()
+            .status(HttpStatusCode::SWITCHING_PROTOCOLS)
+            .body(())
+            .unwrap()
+            .with_extensions(inherited.fork());
+        let request = HttpRequest::new(()).with_extensions(inherited);
+        for (original, response_head) in [
+            (
+                OriginalHead::Response {
+                    response,
+                    upgrade: Some(HeaderValue::from_static("websocket")),
+                },
+                Bytes::from_static(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"),
+            ),
+            (
+                OriginalHead::Request(request),
+                Bytes::from_static(b"HTTP/1.1 403 Forbidden\r\n\r\n"),
+            ),
+        ] {
+            let parts = EncapsulatedParts::new(None, Some(response_head), EncapsulatedKind::NullBody)
+                .unwrap();
+            let parsed = Encapsulated::parse(&parts)
+                .unwrap()
+                .inherit_original_context(&original)
+                .unwrap();
+            let extensions = parsed.response().unwrap().extensions();
+            assert!(extensions.contains::<OnUpgrade>());
+            assert!(!extensions.self_contains::<OnUpgrade>());
+        }
+    }
+
+    #[test]
+    fn adapted_upgrade_keeps_case_sensitive_versions_and_protocol_order() {
+        let expected = HeaderValue::from_static("example/Beta, websocket");
+        for (lines, accepted) in [
+            (["Example/Beta", "WebSocket"], true),
+            (["example/beta", "websocket"], false),
+            (["websocket", "example/Beta"], false),
+        ] {
+            let mut response = HttpResponse::new(());
+            for value in lines {
+                response.headers_mut().append(
+                    rama_http_types::header::UPGRADE,
+                    HeaderValue::from_static(value),
+                );
+            }
+            let result = validate_adapted_upgrade(&response, Some(&expected));
+            if accepted {
+                result.expect("same protocol names, versions and order");
+            } else {
+                result.expect_err("changed version or order");
+            }
+        }
     }
 
     #[test]

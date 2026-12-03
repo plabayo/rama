@@ -3,7 +3,7 @@ use super::*;
 use rama::{
     ServiceInput,
     http::{layer::upgrade::mitm::HttpUpgradeMitmRelayLayer, proxy::mitm::HttpMitmRelay},
-    proxy::masque::connect_udp::mitm::{ConnectUdpMitmLayer, ConnectUdpRelayRequestMatcher},
+    proxy::masque::connect_udp::mitm::ConnectUdpRelayRequestMatcher,
     tls::{boring::proxy::TlsMitmRelay, server::PeekTlsClientHelloService},
 };
 
@@ -26,9 +26,14 @@ pub(crate) async fn transparent(proxy: SocketAddress, intercepted: bool) -> (Soc
         ArcLayer::new(),
     ));
     let tcp = PeekTlsClientHelloService::new(tls.clone().into_layer(http));
-    let h3 = Http3MitmRelay::new(scope.clone())
-        .with_datagram_relay(rama::proxy::masque::connect_udp::mitm::relay(scope.clone()))
-        .with_http_middleware((ConnectUdpMitmLayer::new(), count, ArcLayer::new()));
+    let h3 = Http3MitmRelay::new(scope.clone()).with_http_middleware((
+        HttpUpgradeMitmRelayLayer::new(
+            scope.clone(),
+            ConnectUdpRelayRequestMatcher::default_with_scope(scope.clone()),
+        ),
+        count,
+        ArcLayer::new(),
+    ));
     let transport = Arc::new(masque_quic_transport());
     let quic = QuicMitmRelay::new(
         tls.issuer().clone(),

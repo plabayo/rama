@@ -3023,7 +3023,12 @@ async fn reqmod_refuses_an_extended_connect_it_cannot_express() {
 
 #[tokio::test]
 async fn respmod_sees_an_extended_connect_acceptance_as_switching_protocols() {
-    for encapsulation in [UpgradeEncapsulation::Keep, UpgradeEncapsulation::Omit] {
+    for (version, encapsulation) in [
+        (Version::HTTP_2, UpgradeEncapsulation::Keep),
+        (Version::HTTP_2, UpgradeEncapsulation::Omit),
+        (Version::HTTP_3, UpgradeEncapsulation::Keep),
+        (Version::HTTP_3, UpgradeEncapsulation::Omit),
+    ] {
         let connector = mock_icap_client(
             move || {
                 Server::new(
@@ -3060,23 +3065,25 @@ async fn respmod_sees_an_extended_connect_acceptance_as_switching_protocols() {
             },
             512,
         );
-        let inner = service_fn(async |_request: Request<Body>| {
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .version(Version::HTTP_2)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        let (_pending, on_upgrade) = upgrade::pending();
+        let inner = service_fn(move |_request: Request<Body>| {
+            let response = Response::builder()
+                .version(version)
+                .body(Body::empty())
+                .unwrap();
+            response.extensions().insert(on_upgrade.clone());
+            std::future::ready(Ok::<_, Infallible>(response))
         });
         let service = AdaptationLayer::new(connector)
             .with_response_service(endpoint("respmod").with_upgrade_encapsulation(encapsulation))
             .layer(inner);
 
-        let response = service
-            .serve(extended_connect("https://origin.test/chat?x=1"))
-            .await
-            .unwrap();
+        let mut request = extended_connect("https://origin.test/chat?x=1");
+        *request.version_mut() = version;
+        let response = service.serve(request).await.unwrap();
         assert_eq!(response.status(), 200, "{encapsulation:?}");
+        assert_eq!(response.version(), version);
+        assert!(response.extensions().self_contains::<upgrade::OnUpgrade>());
         assert_eq!(response.headers()["x-respmod"], "yes");
         assert!(!response.headers().contains_key(http_header::UPGRADE));
         assert!(!response.headers().contains_key(http_header::CONNECTION));

@@ -3,16 +3,20 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::{
-    Body, Request, Response, StreamingBody, conn::TargetHttpVersion, io::upgrade::Upgraded,
-    opentelemetry::version_as_protocol_version, service::web::response::IntoResponse,
+    Body, Request, Response, StreamingBody,
+    conn::TargetHttpVersion,
+    io::upgrade::{OnUpgrade, Upgraded},
+    opentelemetry::version_as_protocol_version,
+    service::web::response::IntoResponse,
     utils::request_signals_upgrade,
 };
 use rama_core::{
     Service, bytes,
+    combinators::Either,
     error::{BoxError, ErrorExt as _},
     error_sink::{ErrorSink, TracingErrorSink},
     extensions::ExtensionsRef,
-    graceful::WeakScope,
+    graceful::{WeakScope, enter_scope_with, scope_context},
     io::BridgeIo,
     matcher::service::{ServiceMatch, ServiceMatcher},
     telemetry::tracing::{self, Instrument as _},
@@ -124,7 +128,16 @@ where
                 .extensions()
                 .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                 .clone();
-            let on_upgrade_ingress = crate::io::upgrade::handle_upgrade(&req);
+            let response_delivery = req
+                .extensions()
+                .self_get_ref::<OnUpgrade>()
+                .and_then(OnUpgrade::response_delivery)
+                .cloned();
+            let on_upgrade_ingress = req.extensions().get_ref::<OnUpgrade>().cloned();
+            // A request admitted before graceful shutdown can still upgrade.
+            let request_scope = (response_delivery.is_some()
+                && scope_context(req.extensions()).is_some())
+            .then(|| enter_scope_with(req.extensions(), &self.scope).map_err(BoxError::from));
 
             let relay_upgrade_span = tracing::trace_root_span!(
                 "upgrade::mitm_relay::serve",
@@ -157,11 +170,6 @@ where
                 .map_err(Into::into)?;
 
             if let Some(relay_svc) = maybe_relay_svc {
-                tracing::debug!(
-                    "HttpUpgradeMitmRelay: upgrade MITM relay res match made... spawning relay task..."
-                );
-
-                let on_upgrade_egress = crate::io::upgrade::handle_upgrade(&res);
                 // Reserve the shared selection before returning the response:
                 // outer middleware can still append capture/inspection state
                 // before the server completes the ingress upgrade.
@@ -169,18 +177,49 @@ where
                     .extensions()
                     .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                     .clone();
+                let upgraded_pair = if let Some(delivery) = response_delivery {
+                    let Some(pair) = res
+                        .extensions()
+                        .self_get_ref::<OnUpgrade>()
+                        .and_then(|egress| delivery.reserve_relay(egress))
+                    else {
+                        return Ok(res.map(Body::new));
+                    };
+                    Either::A(pair)
+                } else {
+                    // The request match alone never claims either stream.
+                    let egress = res.extensions().get_ref::<OnUpgrade>();
+                    let upgrades = on_upgrade_ingress.as_ref().zip(egress);
+                    let pair = upgrades.and_then(|(ingress, egress)| ingress.take_pair(egress));
+                    let found_both = upgrades.is_some();
+                    Either::B(async move {
+                        if !found_both {
+                            return Err(BoxError::from("upgrade stream unavailable"));
+                        }
+                        let Some((ingress, egress)) = pair else {
+                            return Ok(None);
+                        };
+                        tokio::try_join!(
+                            crate::io::upgrade::receive_upgrade(ingress),
+                            crate::io::upgrade::receive_upgrade(egress)
+                        )
+                        .map(Some)
+                    })
+                };
                 let error_sink = self.error_sink.clone();
                 tracing::trace!("HttpUpgradeMitmRelay: spawn relay svc on its own task");
 
-                match self.scope.try_hold() {
+                match request_scope.unwrap_or_else(|| self.scope.try_hold().map_err(BoxError::from))
+                {
                     Ok(scope) => {
                         scope.into_spawn_task(async move {
                             tracing::debug!(
                                 "HttpUpgradeMitmRelay: spawned task active"
                             );
 
-                            let (ingress_stream, egress_stream) = match tokio::try_join!(on_upgrade_ingress, on_upgrade_egress) {
-                                Ok(streams) => streams,
+                            let (ingress_stream, egress_stream) = match upgraded_pair.await {
+                                Ok(Some(streams)) => streams,
+                                Ok(None) => return,
                                 Err(err) => {
                                     // routed to the sink instead of swallowed: the relay
                                     // task is detached, so this is its only error outlet.
@@ -482,6 +521,199 @@ mod tests {
             assert!(bounded(rx.recv()).await.is_none());
             assert!(ingress_weak.upgrade().is_none());
             assert!(egress_weak.upgrade().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_handler_error_reaches_the_configured_sink_once() {
+        let (ingress_pending, ingress_upgrade) = upgrade::pending();
+        let (egress_pending, egress_upgrade) = upgrade::pending();
+        let request = Request::new(Body::empty());
+        request.extensions().insert(ingress_upgrade);
+        let response_extensions = Extensions::new();
+        response_extensions.insert(egress_upgrade);
+        let upstream = service_fn(move |_: Request| {
+            let response =
+                Response::new(Body::empty()).with_extensions(response_extensions.clone());
+            async { Ok::<_, Infallible>(response) }
+        });
+        let relay = service_fn(|_: BridgeIo<Upgraded, Upgraded>| async {
+            Err::<(), BoxError>("fixture custom relay error".into())
+        });
+        let matcher = MatcherServicePair::new(true, MatcherServicePair::new(true, relay));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = HttpUpgradeMitmRelay::new(WeakScope::detached(), matcher, upstream)
+            .with_error_sink(move |error: BoxError| {
+                tx.send(format!("{error:?}")).unwrap();
+            });
+        let response = service.serve(request).await.unwrap();
+        drop((response, service));
+        ingress_pending.fulfill(upgraded());
+        egress_pending.fulfill(upgraded());
+        let error = bounded(rx.recv()).await.unwrap();
+        assert!(error.contains("mitm relay handler failed"));
+        assert!(error.contains("fixture custom relay error"));
+        assert!(bounded(rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_matched_success_pairs_ingress_with_the_final_origin() {
+        use crate::{Method, layer::upgrade::mitm::UpgradeDispatch};
+        use tokio::io::AsyncReadExt as _;
+
+        let (ingress, ingress_upgrade) = upgrade::pending();
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_3)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions().insert(ingress_upgrade);
+        let dispatch = UpgradeDispatch::begin(&request).unwrap();
+
+        let (losing_origin, losing_upgrade) = upgrade::pending();
+        let upstream = service_fn(move |_: Request| {
+            let response = Response::new(Body::empty());
+            response.extensions().insert(losing_upgrade.clone());
+            async { Ok::<_, Infallible>(response) }
+        });
+        let (activated, mut activations) = tokio::sync::mpsc::unbounded_channel();
+        let selected = service_fn(move |_: BridgeIo<Upgraded, Upgraded>| {
+            activated.send(()).unwrap();
+            async { Ok::<_, Infallible>(()) }
+        });
+        let matcher = MatcherServicePair::new(true, MatcherServicePair::new(true, selected));
+        let svc = HttpUpgradeMitmRelay::new(WeakScope::detached(), matcher, upstream);
+        let retained_response = bounded(svc.serve(request)).await.unwrap();
+        drop(svc);
+
+        let (losing_io, mut losing_peer) = tokio::io::duplex(16);
+        losing_origin.fulfill(Upgraded::new(
+            ServiceInput::new(losing_io),
+            bytes::Bytes::new(),
+        ));
+        let (final_origin, final_upgrade) = upgrade::pending();
+        let mut final_response = Response::new(Body::empty());
+        final_response.extensions().insert(final_upgrade);
+        let fallback = dispatch
+            .finish(&mut final_response)
+            .expect("the replacement must be allowed to pair with ingress");
+        let ingress_stream = upgraded();
+        ingress_stream.extensions().insert(Selected("ingress"));
+        ingress.fulfill(ingress_stream);
+        let final_stream = upgraded();
+        final_stream.extensions().insert(Selected("final origin"));
+        final_origin.fulfill(final_stream);
+
+        let BridgeIo(ingress, origin) = bounded(fallback).await.unwrap();
+        assert_eq!(
+            ingress.extensions().get_ref::<Selected>(),
+            Some(&Selected("ingress"))
+        );
+        assert_eq!(
+            origin.extensions().get_ref::<Selected>(),
+            Some(&Selected("final origin"))
+        );
+        assert!(bounded(activations.recv()).await.is_none());
+        let mut buffer = [0];
+        assert_eq!(bounded(losing_peer.read(&mut buffer)).await.unwrap(), 0);
+        drop(retained_response);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_keeps_dispatched_upgrades_admitted_during_the_handshake() {
+        use crate::{Method, layer::upgrade::mitm::UpgradeDispatch};
+        use rama_core::graceful::{Cause, Scope, attach_scope};
+
+        for dispatched in [false, true] {
+            let relay_scope = Scope::new();
+            let request_scope = Scope::new();
+            let (ingress, ingress_upgrade) = upgrade::pending();
+            let (origin, origin_upgrade) = upgrade::pending();
+            let request = Request::builder()
+                .method(Method::CONNECT)
+                .version(Version::HTTP_3)
+                .body(Body::empty())
+                .unwrap();
+            request.extensions().insert(ingress_upgrade);
+            attach_scope(request.extensions(), &request_scope);
+            let dispatch = dispatched.then(|| UpgradeDispatch::begin(&request).unwrap());
+
+            let scope = relay_scope.clone_weak();
+            let relay_scope = parking_lot::Mutex::new(Some(relay_scope));
+            let upstream = service_fn(move |_: Request| {
+                let scope = relay_scope.lock().take().unwrap();
+                scope.cancel(Cause::Reason("fixture graceful shutdown"));
+                drop(scope);
+                let response = Response::new(Body::empty());
+                response.extensions().insert(origin_upgrade.clone());
+                async { Ok::<_, Infallible>(response) }
+            });
+
+            let (outcome, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+            let completed = outcome.clone();
+            let selected = service_fn(move |_: BridgeIo<Upgraded, Upgraded>| {
+                completed.send(Ok(())).unwrap();
+                async { Ok::<_, Infallible>(()) }
+            });
+            let matcher = MatcherServicePair::new(true, MatcherServicePair::new(true, selected));
+            let svc = HttpUpgradeMitmRelay::new(scope, matcher, upstream)
+                .with_error_sink(move |error: BoxError| outcome.send(Err(error)).unwrap());
+            let mut response = bounded(svc.serve(request)).await.unwrap();
+            if let Some(dispatch) = dispatch {
+                assert!(dispatch.finish(&mut response).is_none());
+            }
+            drop(svc);
+            ingress.fulfill(upgraded());
+            origin.fulfill(upgraded());
+            let outcome = bounded(outcomes.recv()).await.unwrap();
+            if dispatched {
+                outcome.expect("an admitted upgrade can finish after graceful shutdown starts");
+            } else {
+                let error = outcome.expect_err("graceful shutdown refuses a new detached relay");
+                assert!(format!("{error:?}").contains("mitm relay not spawned"));
+            }
+            assert!(bounded(outcomes.recv()).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn declining_a_match_leaves_both_upgrade_streams_available() {
+        for (request_matches, response_matches) in [(false, true), (true, false)] {
+            let (ingress_pending, ingress_upgrade) = upgrade::pending();
+            let (egress_pending, egress_upgrade) = upgrade::pending();
+            let request = Request::new(Body::empty());
+            request.extensions().insert(ingress_upgrade.clone());
+            let response_extensions = Extensions::new();
+            response_extensions.insert(egress_upgrade);
+            let upstream = service_fn(move |_: Request| {
+                let response =
+                    Response::new(Body::empty()).with_extensions(response_extensions.clone());
+                async { Ok::<_, Infallible>(response) }
+            });
+            let relay = service_fn(|_: BridgeIo<Upgraded, Upgraded>| async {
+                Err::<(), BoxError>("an unselected relay ran".into())
+            });
+            let matcher = MatcherServicePair::new(
+                request_matches,
+                MatcherServicePair::new(response_matches, relay),
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let service = HttpUpgradeMitmRelay::new(WeakScope::detached(), matcher, upstream)
+                .with_error_sink(move |error: BoxError| {
+                    tx.send(error).unwrap();
+                });
+            let response = service.serve(request).await.unwrap();
+            drop(service);
+            assert!(bounded(rx.recv()).await.is_none());
+            let egress = upgrade::handle_upgrade(&response);
+            ingress_pending.fulfill(upgraded());
+            egress_pending.fulfill(upgraded());
+            bounded(ingress_upgrade)
+                .await
+                .expect("a declined match leaves ingress available");
+            bounded(egress)
+                .await
+                .expect("a declined match leaves egress available");
         }
     }
 }

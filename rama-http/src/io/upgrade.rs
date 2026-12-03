@@ -28,9 +28,9 @@
 //!
 //! Receiving upgrade requests in a server requires you to check the relevant
 //! headers in a `Request`, and if an upgrade should be done, you then send the
-//! corresponding headers in a response. To then wait for rama_http_core to finish the
-//! upgrade, you call `on()` with the `Request`, and then can spawn a task
-//! awaiting it.
+//! corresponding headers in a response. Call [`handle_upgrade`] with the request
+//! to obtain the future for the upgrade. A spawned task can await it while the
+//! server sends the response.
 
 use rama_core::error::BoxErrorExt as _;
 use std::any::TypeId;
@@ -112,11 +112,55 @@ impl fmt::Debug for OnMalformedMessage {
 
 /// A future for a possible HTTP upgrade.
 ///
-/// If no upgrade was available, or it doesn't succeed, yields an `Error`.
-#[derive(Clone, Extension)]
+/// Only the first consumer to poll can receive the stream. Other clones
+/// return an error while that consumer is active or after it completes.
+/// Dropping an unfinished consumer releases the stream for another clone.
+#[derive(Extension)]
 #[extension(tags(http))]
 pub struct OnUpgrade {
-    rx: Arc<Mutex<oneshot::Receiver<Result<Upgraded, BoxError>>>>,
+    rx: Arc<Mutex<UpgradeSlot>>,
+    deliveries: Option<std::sync::Weak<Mutex<ResponseDeliveries>>>,
+    claimed: Option<UpgradeReceiver>,
+    waiting: bool,
+}
+
+impl Clone for OnUpgrade {
+    fn clone(&self) -> Self {
+        Self {
+            rx: self.rx.clone(),
+            deliveries: self.deliveries.clone(),
+            claimed: None,
+            waiting: false,
+        }
+    }
+}
+
+type UpgradeReceiver = oneshot::Receiver<Result<Upgraded, BoxError>>;
+type UpgradeSender = oneshot::Sender<Result<Upgraded, BoxError>>;
+type ResponseDeliveries = rama_utils::collections::smallvec::SmallVec<[ResponseDelivery; 1]>;
+
+struct UpgradeSlot {
+    receiver: Option<UpgradeReceiver>,
+    waiters: usize,
+}
+
+impl UpgradeSlot {
+    fn available(&self) -> bool {
+        self.waiters == 0 && self.receiver.is_some()
+    }
+
+    fn take(&mut self) -> Option<UpgradeReceiver> {
+        if self.available() {
+            self.receiver.take()
+        } else {
+            None
+        }
+    }
+}
+
+struct ResponseDelivery {
+    egress: std::sync::Weak<Mutex<UpgradeSlot>>,
+    ingress: oneshot::Sender<UpgradeReceiver>,
 }
 
 /// The deconstructed parts of an [`Upgraded`] type.
@@ -149,58 +193,95 @@ pub struct Parts<T> {
     _guards: Vec<OpaqueGuard>,
 }
 
-/// Gets a pending HTTP upgrade from this message and handles it.
+/// Get the pending HTTP upgrade from a request or response.
 ///
-/// This can be called on types implementing [`ExtensionsRef`]:
-///
-/// Some notable examples are:
-/// - `http::Request<B>`
-/// - `http::Response<B>`
-/// - `&rama_http::Request<B>`
-/// - `&rama_http::Response<B>`
+/// This reserves the stream against automatic relay pairing while the future
+/// exists. Cloning an [`OnUpgrade`] does not reserve it. The first public
+/// consumer to poll receives the stream exclusively until it completes or
+/// is dropped. A relay decides ownership once on the final response.
 pub fn handle_upgrade<T: ExtensionsRef>(
     msg: T,
 ) -> impl Future<Output = Result<Upgraded, BoxError>> + 'static {
-    let msg_ext = msg.extensions().clone();
-    let on_upgrade = match msg_ext.get_ref::<OnUpgrade>().cloned() {
-        Some(on_upgrade) => {
-            trace!("upgrading this: {:?}", on_upgrade);
-            if on_upgrade.has_handled_upgrade() {
-                Err(BoxError::from_static_str(
-                    "upgraded has already been handled",
-                ))
-            } else {
-                Ok(on_upgrade)
-            }
-        }
-        None => Err(BoxError::from_static_str("no pending update found")),
-    };
-
+    let handle = msg.extensions().get_ref::<OnUpgrade>().map(|upgrade| {
+        let mut handle = upgrade.clone();
+        handle.rx.lock().waiters += 1;
+        handle.waiting = true;
+        handle
+    });
     async move {
-        let upgraded = match on_upgrade {
-            Ok(on_upgrade) => on_upgrade.await?,
-            Err(err) => return Err(err),
-        };
-        Ok(upgraded)
+        handle
+            .ok_or_else(|| BoxError::from_static_str("no pending HTTP upgrade"))?
+            .await
     }
 }
 
-/// A pending upgrade, created with [`pending`].
+/// The producer half of a pending HTTP upgrade, created with [`pending`].
 pub struct Pending {
-    tx: oneshot::Sender<Result<Upgraded, BoxError>>,
+    tx: UpgradeSender,
 }
 
 /// Initiate an upgrade.
 #[must_use]
 pub fn pending() -> (Pending, OnUpgrade) {
     let (tx, rx) = oneshot::channel();
-
     (
         Pending { tx },
         OnUpgrade {
-            rx: Arc::new(Mutex::new(rx)),
+            rx: Arc::new(Mutex::new(UpgradeSlot {
+                receiver: Some(rx),
+                waiters: 0,
+            })),
+            deliveries: None,
+            claimed: None,
+            waiting: false,
         },
     )
+}
+
+pub(crate) struct UpgradeSelection {
+    ingress: OnUpgrade,
+    deliveries: Arc<Mutex<ResponseDeliveries>>,
+}
+
+impl UpgradeSelection {
+    pub(crate) fn begin(extensions: &Extensions) -> Option<Self> {
+        let mut ingress = extensions.self_get_ref::<OnUpgrade>()?.clone();
+        let deliveries = Arc::new(Mutex::new(ResponseDeliveries::new()));
+        ingress.deliveries = Some(Arc::downgrade(&deliveries));
+        extensions.insert(ingress.clone());
+        Some(Self {
+            ingress,
+            deliveries,
+        })
+    }
+
+    pub(crate) fn finish(
+        self,
+        response: &Extensions,
+    ) -> Option<impl Future<Output = Result<(Upgraded, Upgraded), BoxError>> + Send + 'static + use<>>
+    {
+        let egress = response.self_get_ref::<OnUpgrade>()?;
+        let egress_identity = Arc::downgrade(&egress.rx);
+        let chosen = {
+            let mut candidates = self.deliveries.lock();
+            candidates
+                .iter()
+                .position(|candidate| candidate.egress.ptr_eq(&egress_identity))
+                .map(|index| candidates.swap_remove(index))
+        };
+        if let Some(chosen) = chosen {
+            let ingress = self.ingress.rx.lock().take();
+            if let Some(ingress) = ingress {
+                _ = chosen.ingress.send(ingress);
+            }
+            return None;
+        }
+        self.ingress
+            .take_pair(egress)
+            .map(|(ingress, egress)| async move {
+                tokio::try_join!(receive_upgrade(ingress), receive_upgrade(egress))
+            })
+    }
 }
 
 // ===== impl Upgraded =====
@@ -394,32 +475,127 @@ impl fmt::Debug for Pending {
 // ===== impl OnUpgrade =====
 
 impl OnUpgrade {
-    /// Returns true if there was an upgrade and the upgrade has already been handled
+    /// Whether a consumer owns or has already consumed the stream.
+    /// A pending public consumer releases its claim if dropped.
     #[must_use]
     pub fn has_handled_upgrade(&self) -> bool {
-        self.rx.lock().is_terminated()
+        self.rx.lock().receiver.is_none()
     }
+
+    pub(crate) fn take_pair(&self, egress: &Self) -> Option<(UpgradeReceiver, UpgradeReceiver)> {
+        self.with_pair(egress, |ingress, egress| {
+            if !ingress.available() || !egress.available() {
+                return None;
+            }
+            Some((ingress.take()?, egress.take()?))
+        })
+    }
+
+    fn with_pair<T>(
+        &self,
+        egress: &Self,
+        f: impl FnOnce(&mut UpgradeSlot, &mut UpgradeSlot) -> Option<T>,
+    ) -> Option<T> {
+        // Exclusive claim of both halves in a fixed lock order.
+        match Arc::as_ptr(&self.rx).cmp(&Arc::as_ptr(&egress.rx)) {
+            std::cmp::Ordering::Less => {
+                let mut ingress = self.rx.lock();
+                f(&mut ingress, &mut egress.rx.lock())
+            }
+            std::cmp::Ordering::Greater => {
+                let mut egress = egress.rx.lock();
+                f(&mut self.rx.lock(), &mut egress)
+            }
+            std::cmp::Ordering::Equal => None,
+        }
+    }
+
+    pub(crate) fn response_delivery(&self) -> Option<&Self> {
+        self.deliveries.as_ref().map(|_| self)
+    }
+
+    pub(crate) fn reserve_relay(
+        &self,
+        egress: &Self,
+    ) -> Option<
+        impl Future<Output = Result<Option<(Upgraded, Upgraded)>, BoxError>> + Send + 'static + use<>,
+    > {
+        let deliveries = self.deliveries.as_ref()?.upgrade()?;
+        let rx = self.with_pair(egress, |ingress, egress| {
+            if ingress.available() {
+                egress.take()
+            } else {
+                None
+            }
+        })?;
+        let (ingress, paired) = oneshot::channel();
+        // The request selection owns the senders. Finishing the response releases unused
+        // reservations even if middleware retained their response extensions.
+        deliveries.lock().push(ResponseDelivery {
+            egress: Arc::downgrade(&egress.rx),
+            ingress,
+        });
+        Some(async move {
+            let Ok(ingress) = paired.await else {
+                return Ok(None);
+            };
+            tokio::try_join!(receive_upgrade(ingress), receive_upgrade(rx)).map(Some)
+        })
+    }
+}
+
+pub(crate) async fn receive_upgrade(rx: UpgradeReceiver) -> Result<Upgraded, BoxError> {
+    rx.await.map_err(|_closed| {
+        BoxError::from_static_str("OnUpgrade: cancelled while expecting upgrade")
+    })?
 }
 
 impl Future for OnUpgrade {
     type Output = Result<Upgraded, BoxError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut *self.rx.lock())
-            .poll(cx)
-            .map(|res| match res {
-                Ok(Ok(upgraded)) => Ok(upgraded),
-                Ok(Err(err)) => Err(err),
-                Err(_oneshot_canceled) => Err(BoxError::from_static_str(
-                    "OnUpgrade: cancelled while expecting upgrade",
-                )),
-            })
+        let this = self.get_mut();
+        if this.claimed.is_none() {
+            this.claimed = this.rx.lock().receiver.take();
+        }
+        let Some(rx) = this.claimed.as_mut() else {
+            return Poll::Ready(Err(BoxError::from_static_str(
+                "HTTP upgrade is already claimed or consumed",
+            )));
+        };
+        let result = Pin::new(rx).poll(cx);
+        if result.is_ready() {
+            this.claimed = None;
+        }
+        result.map(|res| match res {
+            Ok(Ok(upgraded)) => Ok(upgraded),
+            Ok(Err(err)) => Err(err),
+            Err(_oneshot_canceled) => Err(BoxError::from_static_str(
+                "OnUpgrade: cancelled while expecting upgrade",
+            )),
+        })
+    }
+}
+
+impl Drop for OnUpgrade {
+    fn drop(&mut self) {
+        let restore = self.claimed.is_some();
+        if self.waiting || restore {
+            let mut slot = self.rx.lock();
+            if self.waiting {
+                slot.waiters -= 1;
+            }
+            if restore {
+                debug_assert!(slot.receiver.is_none());
+                slot.receiver = self.claimed.take();
+            }
+        }
     }
 }
 
 impl fmt::Debug for OnUpgrade {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OnUpgrade").field("rx", &self.rx).finish()
+        f.debug_struct("OnUpgrade").finish_non_exhaustive()
     }
 }
 
@@ -633,3 +809,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "upgrade_dispatch_tests.rs"]
+mod upgrade_dispatch_tests;
