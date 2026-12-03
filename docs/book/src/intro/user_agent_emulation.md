@@ -23,7 +23,8 @@ These profiles are applied to outgoing requests using middleware services:
 - [`ProfileEmulateHttpConnectModifier`](https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateHttpConnectModifier.html) - Prepares the connection (TLS, HTTP/2 and QUIC settings) from the chosen profile;
 - [`ProfileEmulateHttpRequestModifier`](https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateHttpRequestModifier.html) - Rewrites the request headers in the recorded order. Use [`ProfileEmulateRelayRequestModifier`](https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateRelayRequestModifier.html) when the connection was not opened by Rama, such as in a MITM proxy.
 
-Anything that cannot be reproduced exactly is replaced by Rama's normal behaviour and listed in the request's `ProfilePreservationReport`.
+Anything that cannot be reproduced exactly is replaced by Rama's normal
+behaviour and listed in the request's [`ProfilePreservationReport`].
 
 Rama includes a database of pre-configured profiles for common browsers and platforms, making it easy to emulate specific user-agents without manual configuration. These profiles are generated from real browser fingerprints collected through Rama's fingerprinting service.
 
@@ -43,7 +44,7 @@ significant fields, from most to least significant: `Sec-Fetch-Mode`,
 `Sec-Fetch-Dest`, the method, `Sec-Fetch-User`, `Sec-Fetch-Site`, and the initiator.
 The request keeps its own `Sec-Fetch-*` values, and also its `Accept`, `Priority` and
 `Upgrade-Insecure-Requests` when the recording was for another destination. Such
-requests list `NearestFlow` in their `ProfilePreservationReport`. A WebSocket handshake
+requests list [`NearestFlow`] in their `ProfilePreservationReport`. A WebSocket handshake
 never stands in for an ordinary request, nor the other way around. The
 [`ProfileEmulateLayer`](https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateLayer.html)
 documentation has the complete rules.
@@ -152,3 +153,6 @@ JA4 (TLS, also over QUIC) and JA4H fingerprints match the ones recorded for that
 > only when conducted responsibly — in a manner that is respectful,
 > does not impose an undue burden on servers, and avoids causing
 > disruption, harm, or degradation to third-party services.
+
+[`ProfilePreservationReport`]: https://ramaproxy.org/docs/rama/ua/profile/replay/request/struct.ProfilePreservationReport.html
+[`NearestFlow`]: https://ramaproxy.org/docs/rama/ua/profile/replay/request/enum.LoweredProfileItem.html#variant.NearestFlow

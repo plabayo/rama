@@ -167,7 +167,9 @@ This gives you generated service traits, client stubs and message types that fit
 Protobuf is the common case, not a requirement. Two pieces let you define and serve a gRPC service without a `.proto` file or a build script:
 
 - `rama::http::grpc::define_service!` generates the same client and server stubs, from a service definition written directly in Rust (without any build.rs).
-- `rama::http::grpc::serde::SerdeCodec` (de)serializes messages with [serde], so the stubs work with your own types. Note that any custom codec is possible here, so [serde] is not a requirement.
+- [`rama::http::grpc::serde::SerdeCodec`] (de)serializes messages with
+  [serde], so the stubs work with your own types. Note that any custom codec
+  is possible here, so [serde] is not a requirement.
 
 A [`define_service!`](https://ramaproxy.org/docs/rama/http/grpc/macro.define_service.html) invocation
 takes a `package` name, a `codec` such as
@@ -181,7 +183,8 @@ for a full definition.
 
 `JsonCodec` ships with rama and is what the examples use, but do not read that as a recommendation. It is used because you can read JSON on the wire, which makes the example easy to `curl` and a service easy to debug. JSON is also the slowest and most verbose option.
 
-Any format with a [serde] implementation can be used instead. Implementing `SerdeFormat` for one takes about ten lines:
+Any format with a [serde] implementation can be used instead. Implementing
+[`SerdeFormat`] for one takes about ten lines:
 
 - **JSON**: readable on the wire, easy to debug, slow and verbose
 - **MessagePack**: same types and derives, binary, much smaller and faster, and still easy to read from other languages
@@ -226,7 +229,7 @@ The health example combines:
 
 - your application service
 - the generated health service
-- a `GrpcRouter`
+- a [`GrpcRouter`]
 
 This is a good real-world pattern because production deployments often need more than a single bare service.
 
@@ -234,14 +237,16 @@ This is a good real-world pattern because production deployments often need more
 
 An internal service often needs two different interfaces: generated gRPC APIs for machine
 clients, and ordinary HTTP endpoints for operators, infrastructure probes or a small dashboard.
-Rama can serve both from the same `rama_http::service::web::Router` and the same
-`HttpServer::auto` listener.
+Rama can serve both from the same [`rama_http::service::web::Router`] and the
+same
+[`HttpServer::auto`] listener.
 
-Import `rama::http::grpc::service::web::RouterExt` to register each generated service
-directly alongside the router's ordinary HTTP routes. Its `with_grpc_service` method consumes
-and returns the router, while `set_grpc_service` is available when building a router mutably.
+Import [`rama::http::grpc::service::web::RouterExt`] to register each
+generated service directly alongside the router's ordinary HTTP routes. Its
+`with_grpc_service` method consumes and returns the router, while
+`set_grpc_service` is available when building a router mutably.
 
-`with_grpc_service` derives `/<package>.<Service>/{method}` from `NamedService::NAME`.
+`with_grpc_service` derives `/<package>.<Service>/{method}` from [`NamedService::NAME`].
 It uses a regular POST route so the generated server receives the complete canonical gRPC URI;
 there is no artificial `/grpc` prefix to configure and no nested prefix is stripped.
 
@@ -323,3 +328,11 @@ That sequence goes from a single typed RPC call to multiple services, streaming 
 ttRPC ("gRPC for low-memory environments") keeps gRPC's Protobuf service model but
 runs on a small length-prefixed framing instead of HTTP/2. Rama supports it with the
 `ttrpc` feature; see the [ttRPC chapter](./ttrpc.md).
+
+[`rama::http::grpc::serde::SerdeCodec`]: https://ramaproxy.org/docs/rama/http/grpc/serde/struct.SerdeCodec.html
+[`SerdeFormat`]: https://ramaproxy.org/docs/rama/http/grpc/serde/trait.SerdeFormat.html
+[`GrpcRouter`]: https://ramaproxy.org/docs/rama/http/grpc/service/struct.GrpcRouter.html
+[`rama_http::service::web::Router`]: https://ramaproxy.org/docs/rama/http/service/web/struct.Router.html
+[`rama::http::grpc::service::web::RouterExt`]: https://ramaproxy.org/docs/rama/http/grpc/service/web/trait.RouterExt.html
+[`HttpServer::auto`]: https://ramaproxy.org/docs/rama/http/server/struct.HttpServer.html#method.auto
+[`NamedService::NAME`]: https://ramaproxy.org/docs/rama/http/grpc/server/trait.NamedService.html#associatedconstant.NAME

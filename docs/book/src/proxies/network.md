@@ -57,9 +57,12 @@ Using Rama as a Layer 3 proxy allows you to build powerful network infrastructur
 
 For IP-over-HTTP, [`rama::proxy::masque::connect_ip`](https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/index.html)
 (feature `masque`) implements CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/doc/html/rfc9484)).
-`ConnectIpConnector` opens a tunnel over an existing HTTP client, and `ConnectIpService` accepts
-tunnels on the server side, with a `ConnectIpPolicy` that denies all prefixes unless you allow them.
-Both sides get a `ConnectIpSession` that sends and receives whole IP packets.
+[`ConnectIpConnector`] opens a tunnel over an existing HTTP client, and
+[`ConnectIpService`] accepts
+tunnels on the server side, with a [`ConnectIpPolicy`] that denies all
+prefixes unless you allow them.
+Both sides get a [`ConnectIpSession`] that sends and receives whole IP
+packets.
 
 Rama does not provide the packet side: no TUN device, NAT, routing or host address configuration.
 Your application reads packets from and writes packets to its own TUN device or user-space IP stack,
@@ -70,3 +73,8 @@ but instead are looking for what we call [transparent proxies](./transparent.md)
 much simpler in nature (as you basically get a UDP/TCP stream of data without having to deal
 with terminating those transport protocols yourself or worrying about the messy world of Layer 3),
 and they also coexist much better with other technologies such as VPNs.
+
+[`ConnectIpConnector`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpConnector.html
+[`ConnectIpService`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpService.html
+[`ConnectIpPolicy`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpPolicy.html
+[`ConnectIpSession`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpSession.html

@@ -70,9 +70,10 @@ asks for: HTTP/3 over QUIC for `h3://`, and TLS over TCP for `h2://`, `h1://` an
 Proxies can also be chained through a MASQUE upstream.
 
 Start with [`rama::proxy::masque::connect_udp`][connect-udp]:
-`HttpConnectUdpProxyConnector` opens a tunnel as a UDP socket, and `ConnectUdpService`
+[`HttpConnectUdpProxyConnector`] opens a tunnel as a UDP socket, and
+[`ConnectUdpService`]
 serves tunnels with configurable destination policy and forwarding. For web
-requests, `DefaultHttpWebClient::default_with_scope` already speaks every proxy
+requests, [`DefaultHttpWebClient::default_with_scope`] already speaks every proxy
 method rama has, CONNECT-UDP among them.
 
 ## CONNECT-IP
@@ -83,9 +84,11 @@ exchange address assignments and advertise which destinations they can reach.
 Those advertisements describe connectivity; local policy still decides what
 traffic is allowed.
 
-[`rama::proxy::masque::connect_ip`][connect-ip] provides `ConnectIpRequestBuilder` and
-`ConnectIpConnector` for clients, and `ConnectIpService` for servers. Your
-application supplies admission policy and a handler that sends and receives packets through a `ConnectIpSession`.
+[`rama::proxy::masque::connect_ip`][connect-ip] provides
+[`ConnectIpRequestBuilder`] and
+[`ConnectIpConnector`] for clients, and [`ConnectIpService`] for servers. Your
+application supplies admission policy and a handler that sends and receives
+packets through a [`ConnectIpSession`].
 Your application owns the packet engine and chooses where packets go.
 
 Connecting ordinary applications to such a tunnel also needs an OS packet
@@ -159,3 +162,11 @@ For protocol details, see [CONNECT-UDP (RFC 9298)][rfc-udp],
 [rfc-udp]: https://www.rfc-editor.org/rfc/rfc9298.html
 [rfc-ip]: https://www.rfc-editor.org/rfc/rfc9484.html
 [rfc-datagram]: https://www.rfc-editor.org/rfc/rfc9297.html
+
+[`HttpConnectUdpProxyConnector`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.HttpConnectUdpProxyConnector.html
+[`ConnectUdpService`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.ConnectUdpService.html
+[`ConnectIpRequestBuilder`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpRequestBuilder.html
+[`ConnectIpConnector`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpConnector.html
+[`ConnectIpService`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpService.html
+[`ConnectIpSession`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_ip/struct.ConnectIpSession.html
+[`DefaultHttpWebClient::default_with_scope`]: https://ramaproxy.org/docs/rama/http/client/type.DefaultHttpWebClient.html#method.default_with_scope

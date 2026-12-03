@@ -12,7 +12,8 @@ cargo add rama --features http-backend,tcp
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-A minimal HTTP client (`EasyHttpWebClient`), with Rustls on `aws-lc` for `https`:
+A minimal HTTP client ([`EasyHttpWebClient`]), with Rustls on `aws-lc` for
+`https`:
 
 ```
 cargo add rama --features http-backend,tcp,dns,rustls,aws-lc
@@ -44,3 +45,5 @@ Features pull in what they need: `pac` enables `js`, `dns` and `http`, and
 `masque` enables `http`, `udp` and `dns`. The API docs on
 [docs.rs](https://docs.rs/rama/latest/rama/) are built with all features and mark each item
 with the features it needs.
+
+[`EasyHttpWebClient`]: https://ramaproxy.org/docs/rama/http/client/struct.EasyHttpWebClient.html

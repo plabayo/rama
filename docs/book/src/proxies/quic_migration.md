@@ -25,16 +25,18 @@ digraph {
 }
 ```
 
-`QuicMitmIngress` connects the ClientHello inspector with the MITM relay. It routes a new
-platform flow back to an existing connection when the original destination and connection
-identifier match. Ordinary traffic stays on that connection's dedicated endpoint.
+[`QuicMitmIngress`] connects the ClientHello inspector with the MITM relay. It
+routes a new platform flow back to an existing connection when the original
+destination and connection identifier match. Ordinary traffic stays on that
+connection's dedicated endpoint.
 A match is only a routing hint: QUIC must still authenticate the packet and validate the path.
 Rejected known traffic is dropped, never forwarded to another origin.
 
 Keep registries within a trusted policy identity, such as one process generation or one
-authenticated tunnel tenant. `QuicMitmIngressByIdentity` manages these isolated registries;
-unknown identities must remain isolated too. Apply source admission before routing, including
-to known-CID flows, to bound path churn. The logical connection and its admission guards
+authenticated tunnel tenant. [`QuicMitmIngressByIdentity`] manages these
+isolated registries; unknown identities must remain isolated too. Apply source
+admission before routing, including to known-CID flows, to bound path churn.
+The logical connection and its admission guards
 must outlive the individual platform flows that carry it.
 
 ### Bounds and flow lifetime
@@ -53,14 +55,17 @@ is protected. Reusing that active tuple remains subject to its original flow lif
 ### Ingress and egress move independently
 
 A client's port change usually leaves the origin-facing connection alone. A network or policy
-change can require reassessing either side. `QuicMigrationLayer` makes that decision explicit:
-keep a path, refresh its transport information, or replace its transport. `QuicEgressMigration`
+change can require reassessing either side. [`QuicMigrationLayer`] makes that
+decision explicit: keep a path, refresh its transport information, or replace
+its transport.
+[`QuicEgressMigration`]
 adapts a replacement-socket factory to this policy, or replaces egress through the original
 connector and connect request with `QuicEgressMigration::from_connector`. New ingress flows join their existing
 connection through the router; egress changes remain subject to QUIC's migration constraints.
 
 Network observations are hints, not proof that a particular connection failed. Both QUIC
-migration and UDP forwarding recovery subscribe to the same `rama::net::availability::NetworkChanges`
+migration and UDP forwarding recovery subscribe to the same
+[`rama::net::availability::NetworkChanges`]
 source, which carries a routing revision and whether the network is available, unavailable or
 unknown; an unknown network never prepares a replacement. Reuse the
 original connector and its policy restrictions when preparing a replacement. Bound concurrent
@@ -97,3 +102,9 @@ show how the layers fit into a complete proxy.
 The model follows [QUIC path validation and migration](https://www.rfc-editor.org/rfc/rfc9000.html#section-9),
 [MsQuic's distinct local/peer address events](https://github.com/microsoft/msquic/blob/main/docs/api/QUIC_CONNECTION_EVENT.md),
 and [Apple's network path observations](https://developer.apple.com/documentation/network/nwpathmonitor/).
+
+[`QuicMitmIngress`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.QuicMitmIngress.html
+[`QuicMitmIngressByIdentity`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.QuicMitmIngressByIdentity.html
+[`QuicMigrationLayer`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.QuicMigrationLayer.html
+[`QuicEgressMigration`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.QuicEgressMigration.html
+[`rama::net::availability::NetworkChanges`]: https://ramaproxy.org/docs/rama/net/availability/struct.NetworkChanges.html

@@ -202,10 +202,8 @@ impl QuicServerConfig {
         if native.max_early_data_size != 0 && !options.early_data {
             return Err(TlsConfigError::EarlyDataNotEnabled);
         }
-        let native = Arc::new(native);
-        rustls::quic::ServerConnection::new(native.clone(), rustls::quic::Version::V1, Vec::new())
-            .map_err(invalid_configuration)?;
-        let mut config = Self::try_from(native)?;
+        let mut config = Self::try_from(Arc::new(native))?;
+        config.inner.check_quic().map_err(invalid_configuration)?;
         config.alpn_policy = options.alpn;
         // Disabling 0-RTT must not discard an explicitly retained ticket
         // compatibility context: ordinary resumption can still use it.

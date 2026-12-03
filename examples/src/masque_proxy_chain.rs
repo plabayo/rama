@@ -23,11 +23,11 @@
 //! # Expected output
 //!
 //! ```text
-//! hop a: CONNECT https://127.0.0.1:62051/.well-known/masque/udp/127.0.0.1/62052/ HTTP/3.0
-//! hop b: CONNECT 127.0.0.1:62053 HTTP/3.0
+//! hop a: CONNECT https://127.0.0.1:12151/.well-known/masque/udp/127.0.0.1/12152/ HTTP/3.0
+//! hop b: CONNECT 127.0.0.1:12153 HTTP/3.0
 //! origin answered over HTTP/2.0: hello through two hops
-//! hop a: CONNECT https://127.0.0.1:62051/.well-known/masque/udp/127.0.0.1/62052/ HTTP/3.0
-//! hop b: CONNECT https://127.0.0.1:62052/.well-known/masque/udp/127.0.0.1/62053/ HTTP/3.0
+//! hop a: CONNECT https://127.0.0.1:12151/.well-known/masque/udp/127.0.0.1/12152/ HTTP/3.0
+//! hop b: CONNECT https://127.0.0.1:12152/.well-known/masque/udp/127.0.0.1/12153/ HTTP/3.0
 //! origin answered over HTTP/3.0: hello through two hops
 //! ```
 
@@ -83,9 +83,9 @@ use rama::{
 };
 use std::{convert::Infallible, sync::Arc};
 
-const HOP_A: &str = "127.0.0.1:62051";
-const HOP_B: &str = "127.0.0.1:62052";
-const ORIGIN: &str = "127.0.0.1:62053";
+const HOP_A: &str = "127.0.0.1:12151";
+const HOP_B: &str = "127.0.0.1:12152";
+const ORIGIN: &str = "127.0.0.1:12153";
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {

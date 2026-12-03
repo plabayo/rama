@@ -406,12 +406,10 @@ impl From<TcpKeepAlive> for SocketTcpKeepAlive {
 
 impl SocketOptions {
     /// Create a default TCP [`SocketOptions`], with `TCP_NODELAY` on and, where
-    /// supported, `TCP_NOTSENT_LOWAT` at [`DEFAULT_NOTSENT_LOWAT`].
+    /// supported, `TCP_NOTSENT_LOWAT` at 128 KiB.
     ///
     /// Set [`Self::tcp_no_delay`] to `Some(false)` to keep Nagle's algorithm,
     /// or either option to `None` to leave the operating system default.
-    ///
-    /// [`DEFAULT_NOTSENT_LOWAT`]: super::tcp::DEFAULT_NOTSENT_LOWAT
     #[inline]
     #[must_use]
     pub fn default_tcp() -> Self {

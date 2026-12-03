@@ -52,8 +52,9 @@ The `http_mitm_*` examples above accept HTTP/1.1 and HTTP/2 over TCP. A client t
 through CONNECT cannot carry HTTP/3 to its target, so none of them speak QUIC. To intercept
 HTTP/3 see [/examples/src/quic_h3_mitm_proxy.rs](https://github.com/plabayo/rama/blob/main/examples/src/quic_h3_mitm_proxy.rs), which listens on
 UDP, peeks the QUIC ClientHello and terminates HTTP/3 for the server names you choose.
-Its `QuicMitmRelay` publishes the peeked ClientHello and QUIC first flight on the terminated
-client connection, as the TLS relay publishes the ClientHello it peeked, so HTTP/3 requests
+Its [`QuicMitmRelay`] publishes the peeked ClientHello and QUIC first flight
+on the terminated client connection, as the TLS relay publishes the
+ClientHello it peeked, so HTTP/3 requests
 carry the same TLS facts as requests over TCP. `rama serve proxy --mitm` uses them to capture,
 export and replay HTTP/3 that clients tunnel through its MASQUE (CONNECT-UDP) ingress.
 For proxying UDP through an HTTP proxy see
@@ -72,31 +73,39 @@ The principles stay the same across transports, so these examples can be combine
 
 ## Upgrades and CONNECT tunnels
 
-`HttpMitmRelay` (HTTP/1 and HTTP/2) and `Http3MitmRelay` (HTTP/3) both accept a caller-supplied stack through `with_http_middleware`.
-Use `HttpUpgradeMitmRelayLayer` in that stack to select a handler for a specific upgrade, such as a WebSocket.
+[`HttpMitmRelay`] (HTTP/1 and HTTP/2) and [`Http3MitmRelay`] (HTTP/3) both
+accept a caller-supplied stack through `with_http_middleware`.
+Use [`HttpUpgradeMitmRelayLayer`] in that stack to select a handler for a
+specific upgrade, such as a WebSocket.
 An explicit match takes precedence when it claims the upgrade carried by the final response.
 
 For an accepted, unclaimed byte tunnel, each relay runs its configured fallback.
 The built-in fallback forwards bytes in both directions. Use `with_upgrade_fallback(service)` to replace it.
-The custom service owns the client and origin streams as `BridgeIo<Upgraded, Upgraded>` after the handshake response is sent.
+The custom service owns the client and origin streams as
+[`BridgeIo<Upgraded, Upgraded>`] after the handshake response is sent.
 
 The relay decides once, after response middleware has run. It requires a successful CONNECT response or a valid HTTP/1.1
 `101 Switching Protocols` response that agrees with the request. The final response must carry its own origin upgrade.
 To reject a tunnel with an HTTP response, return that response from middleware before the relay accepts the upgrade.
 
-For CONNECT-UDP on HTTP/1.1, HTTP/2, or HTTP/3, install `ConnectUdpRelayRequestMatcher` in
+For CONNECT-UDP on HTTP/1.1, HTTP/2, or HTTP/3, install
+[`ConnectUdpRelayRequestMatcher`] in
 `HttpUpgradeMitmRelayLayer` to select a handler. The matcher marks the outgoing request and the accepted response
-for HTTP Datagrams. Use `HttpUpgradeMitmRelayExtensions` on either message to pass selected metadata to its upgraded stream.
+for HTTP Datagrams. Use [`HttpUpgradeMitmRelayExtensions`] on either message
+to pass selected metadata to its upgraded stream.
 
 Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.
-This keeps the stream available for that handler during fallback selection. Cloning `OnUpgrade` alone leaves it available
+This keeps the stream available for that handler during fallback selection.
+Cloning [`OnUpgrade`] alone leaves it available
 for fallback. The first polling consumer has exclusive access, and dropping it while pending lets another consumer try.
 Dropping all interested handles before the final response decision makes fallback eligible again.
 
 ### HTTP/3 datagram fallback
 
-For unclaimed HTTP/3 Extended CONNECT tunnels, an `HttpDatagrams` marker on the final acceptance response selects the
-datagram fallback. `ConnectUdpMitmLayer` marks CONNECT-UDP handshakes while leaving the tunnel for this fallback.
+For unclaimed HTTP/3 Extended CONNECT tunnels, an [`HttpDatagrams`] marker on
+the final acceptance response selects the
+datagram fallback. [`ConnectUdpMitmLayer`] marks CONNECT-UDP handshakes while
+leaving the tunnel for this fallback.
 Use `Http3MitmRelay::with_datagram_fallback(service)` to apply a common policy, such as metering both CONNECT-UDP
 and CONNECT-IP tunnels that middleware has marked. An explicit upgrade handler still takes precedence.
 
@@ -145,29 +154,42 @@ can continue using the GUI while an agent queries traffic or operates the contro
 ## ECH on TLS relay egress
 
 The Boring TLS relay can offer real ECH to the upstream server while mirroring
-an ingress ClientHello. Supply an endpoint-bound `TargetEchConfig` on the bridge's
-ingress extensions, or compose `TargetEchConfigLayer` (the `rama-tls/dns` feature)
-after ClientHello peeking and before `TlsMitmRelayService`:
-
-```rust,ignore
-let relay = TargetEchConfigLayer::new()
-    .with_resolver(resolver)
-    .with_ech_capable(true)
-    .layer(relay_service);
-```
+an ingress ClientHello. It needs a configuration bound to the target endpoint.
+Supply one directly or use DNS discovery after reading the ClientHello and
+before starting the relay. Discovery needs the `rama-tls/dns` feature, a
+resolver, and a backend that supports ECH. See the [endpoint configuration],
+[discovery layer], and [TLS relay].
 
 Discovery uses the visible SNI for an IP-dialed destination and binds the result
-to the existing `ConnectorTarget`. It does not change that destination or resolve
-its addresses again. Install discovery only where the dialed address serves that
-SNI name; a stale or unrelated address can reject ECH and fail the relay flow.
+to the existing [`ConnectorTarget`]. It does not change that destination or
+resolve its addresses again. Install discovery only where the dialed address
+serves that SNI name; a stale or unrelated address can reject ECH and fail the
+relay flow.
 Mirroring preserves the source's ECH intent; explicit caller policy overrides it. Without target configuration, an ECH-offering source uses
 GREASE. This does not decrypt or forward an ingress client's real ECH payload:
 when the source used real ECH, the visible SNI is its public name, not the hidden
 origin.
 
-`EchRequirement::Required` requires verified upstream authentication and real ECH
+[`EchRequirement::Required`] requires verified upstream authentication and real ECH
 acceptance. Configure upstream verification explicitly: the relay's usual
 verification-disabled setting does not satisfy that policy. A relay already owns
 one connected egress stream; ECH rejection fails that flow without redial or a
 clear-SNI retry. Ordinary reconnecting TLS connectors retain their authenticated,
 one-retry recovery path.
+
+[`QuicMitmRelay`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.QuicMitmRelay.html
+[`HttpMitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/mitm/struct.HttpMitmRelay.html
+[`Http3MitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/h3/struct.Http3MitmRelay.html
+[`HttpUpgradeMitmRelayLayer`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayLayer.html
+[`BridgeIo<Upgraded, Upgraded>`]: https://ramaproxy.org/docs/rama/io/struct.BridgeIo.html
+[`ConnectUdpRelayRequestMatcher`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html
+[`HttpUpgradeMitmRelayExtensions`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayExtensions.html
+[`OnUpgrade`]: https://ramaproxy.org/docs/rama/http/io/upgrade/struct.OnUpgrade.html
+[`HttpDatagrams`]: https://ramaproxy.org/docs/rama/http/proto/ext/struct.HttpDatagrams.html
+[`ConnectUdpMitmLayer`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmLayer.html
+[`ConnectorTarget`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectorTarget.html
+
+[endpoint configuration]: https://ramaproxy.org/docs/rama/net/tls/struct.TargetEchConfig.html
+[discovery layer]: https://ramaproxy.org/docs/rama/tls/client/ech_discovery/struct.TargetEchConfigLayer.html
+[TLS relay]: https://ramaproxy.org/docs/rama/tls/boring/proxy/struct.TlsMitmRelayService.html
+[`EchRequirement::Required`]: https://ramaproxy.org/docs/rama/tls/client/enum.EchRequirement.html#variant.Required

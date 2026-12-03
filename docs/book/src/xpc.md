@@ -38,8 +38,9 @@ manager. A service name looks like a reverse-DNS string: `com.example.myservice`
 maps names to processes; the kernel does the rest.
 
 **Listener** — A process that registers under a service name and accepts incoming peer
-connections. In Rama this is `XpcListener`. Each accepted connection is delivered as an
-`XpcConnection`.
+connections. In Rama this is [`XpcListener`]. Each accepted connection is
+delivered as an
+[`XpcConnection`].
 
 **Connection** — A bidirectional channel between two processes. Each side can send messages
 and receive events. In Rama this is `XpcConnection`, which integrates with Tokio and
@@ -52,9 +53,10 @@ bootstrapping connections without launchd registration.
 
 **Message** - A typed value sent over a connection. A top-level XPC message must be a
 dictionary; arrays and scalar values go inside it. In Rama, messages are represented by
-`XpcMessage`, an enum covering all native XPC types: booleans, integers, floats, strings,
-binary data, file descriptors, UUIDs, dates, endpoints, arrays, and dictionaries.
-`send` and `send_request` return `XpcError::InvalidMessage` for a top-level message
+[`XpcMessage`], an enum covering all native XPC types: booleans, integers,
+floats, strings, binary data, file descriptors, UUIDs, dates, endpoints,
+arrays, and dictionaries.
+`send` and `send_request` return [`XpcError::InvalidMessage`] for a top-level message
 that is not a `Dictionary`.
 
 **Event handler** — XPC connections are event-driven. In Rama, the event handler is bridged
@@ -62,7 +64,7 @@ into a Tokio channel; you receive events by calling `conn.recv().await`.
 
 **Peer requirement** — A security constraint set on a connection before it is activated.
 If the remote process does not satisfy the requirement, the connection is invalidated before
-any message is delivered. In Rama this is `PeerSecurityRequirement`.
+any message is delivered. In Rama this is [`PeerSecurityRequirement`].
 
 ## The Two Roles
 
@@ -78,8 +80,9 @@ as an `XpcConnection`.
 **Client**
 
 The client creates an `XpcConnection` via `XpcConnection::connect(XpcClientConfig::new("com.example.myservice"))`,
-or constructs an `XpcConnector` for use inside a Rama service stack. The connection is
-lazy — no handshake happens until the first message is sent or a peer requirement is applied.
+or constructs an [`XpcConnector`] for use inside a Rama service stack. The
+connection is lazy — no handshake happens until the first message is sent or a
+peer requirement is applied.
 
 ## Message Passing Patterns
 
@@ -93,7 +96,7 @@ reply. The server calls `received.reply(response)` to satisfy the pending future
 must be a `Dictionary`.
 
 The server receives all incoming messages (and connection lifecycle events) via
-`conn.recv().await`, which returns an `XpcEvent`.
+`conn.recv().await`, which returns an [`XpcEvent`].
 
 For peer connections this is usually either:
 
@@ -123,7 +126,7 @@ To restrict access, set a `PeerSecurityRequirement` on the connection before fir
   preferred over legacy code signing strings for new code
 
 Peer requirements are applied before the connection is activated. If the peer fails the
-check, you receive an `XpcConnectionError::PeerRequirementFailed` — no messages are
+check, you receive an [`XpcConnectionError::PeerRequirementFailed`] — no messages are
 exchanged.
 
 ## Typical Use Cases
@@ -159,8 +162,8 @@ main application unprivileged and sandboxed.
 **launchd registration is required for named services.** `XpcListener` binds to a Mach
 service name through launchd. The plist file must be installed and loaded before the
 process starts. There is no equivalent of `bind()` on a TCP socket for ad-hoc services
-without launchd. Use `XpcEndpoint` to pass connection references out-of-band if you need
-dynamic services.
+without launchd. Use [`XpcEndpoint`] to pass connection references out-of-band
+if you need dynamic services.
 
 **NSXPCConnection is a different protocol.** Most Swift and Objective-C XPC services use
 `NSXPCConnection`, which is a Foundation-layer abstraction over raw XPC. It uses
@@ -171,7 +174,8 @@ with `NSXPCConnection` services out of the box.
 **This crate does not yet expose the full Apple XPC surface.** It currently focuses on
 the raw-XPC pieces needed for structured message passing, endpoint handoff, request-reply,
 peer verification, typed serde codecs (`xpc_serde`), a selector-based
-`XpcMessageRouter`, and a Rama-native server adapter. It does not yet provide:
+[`XpcMessageRouter`], and a Rama-native server adapter. It does not yet
+provide:
 
 - launchd/plist-driven end-to-end examples in this book
 - compatibility with Foundation `NSXPCConnection`
@@ -194,7 +198,8 @@ in the event stream, not at construction time.
 
 `XpcConnection` implements `rama_core::Service<XpcMessage>` (fire-and-forget send) and
 `rama_core::ExtensionsRef` (typed extension storage). `XpcConnector` implements
-`Service<XpcClientConfig>` and fits into any Rama client service stack. `XpcServer<S>`
+`Service<XpcClientConfig>` and fits into any Rama client service stack.
+[`XpcServer<S>`]
 accepts peer connections and dispatches incoming `XpcMessage` values into a regular
 Rama service returning `Option<XpcMessage>`, which is enough for the first host-app /
 Network Extension style control-plane flows.
@@ -236,3 +241,23 @@ Network Extension **hosts** the XPC server and owns the MITM CA (generated and s
 System Keychain), while the container app is the **client** — it drives settings updates and
 requests the CA certificate over XPC to install/rotate admin trust. The private key never
 leaves the extension.
+
+[`XpcListener`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/struct.XpcListener.html
+
+[`XpcConnection`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/struct.XpcConnection.html
+
+[`XpcMessage`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/enum.XpcMessage.html
+
+[`PeerSecurityRequirement`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/enum.PeerSecurityRequirement.html
+
+[`XpcConnector`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/struct.XpcConnector.html
+
+[`XpcEvent`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/enum.XpcEvent.html
+
+[`XpcMessageRouter`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/struct.XpcMessageRouter.html
+
+[`XpcServer<S>`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/struct.XpcServer.html
+
+[`XpcEndpoint`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/struct.XpcEndpoint.html
+[`XpcError::InvalidMessage`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/enum.XpcError.html#variant.InvalidMessage
+[`XpcConnectionError::PeerRequirementFailed`]: https://ramaproxy.org/docs/macos/rama/net/apple/xpc/enum.XpcConnectionError.html#variant.PeerRequirementFailed

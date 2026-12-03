@@ -14,8 +14,8 @@ client needs.
 
 ## Servers
 
-`HttpServer::auto` serves HTTP/1.1 and HTTP/2 over a TCP stream.
-`HttpServer::new_http3` serves QUIC connections that negotiated the `h3` ALPN. Its
+[`HttpServer::auto`] serves HTTP/1.1 and HTTP/2 over a TCP stream.
+[`HttpServer::new_http3`] serves QUIC connections that negotiated the `h3` ALPN. Its
 `service` method turns your HTTP service into a service for QUIC connections, which a QUIC
 [`Endpoint`](https://ramaproxy.org/docs/rama/quic/struct.Endpoint.html) configured with an
 `h3` TLS config can `serve`. See
@@ -29,20 +29,22 @@ requests.
 
 Browsers first connect over TCP and learn about HTTP/3 from an `Alt-Svc` response header.
 To offer both, run an `auto` server on TCP and an HTTP/3 server on UDP, and advertise the
-UDP port with the typed `AltSvc` header from `rama::http::headers`.
+UDP port with the typed [`AltSvc`] header from [`rama::http::headers`].
 
 ## Clients
 
-With a QUIC TLS backend enabled, `DefaultHttpWebClient` supports HTTP/3 in two ways:
+With a QUIC TLS backend enabled, [`DefaultHttpWebClient`] supports HTTP/3 in
+two ways:
 
 - a request with `Version::HTTP_3` goes straight to HTTP/3;
 - otherwise the client learns `Alt-Svc` advertisements and uses HTTP/3 for later requests
   to the same origin, falling back to the origin connection when that fails.
 
-For your own stack, `EasyHttpConnectorBuilder::with_default_transport_connector` dials over
+For your own stack, [`EasyHttpConnectorBuilder::with_default_transport_connector`] dials over
 both TCP and QUIC, and `with_default_http_connector` adds HTTP/3 on the QUIC leg once TLS is
 configured. `with_custom_quic_connector` swaps in your own QUIC endpoints, and a custom HTTP
-connector can add any `Http3Connector` with `HttpConnector::with_http3_connector`. HTTP/3
+connector can add any [`Http3Connector`] with
+[`HttpConnector::with_http3_connector`]. HTTP/3
 connections share the multiplexed connection pool with HTTP/2. See
 [Alternative services and custom connectors](./http_clients.md#alternative-services-and-custom-connectors)
 for discovery, caching and the contracts for custom connectors.
@@ -84,3 +86,12 @@ The `rama` CLI supports HTTP/3 too: `rama send --http3 <url>` requires it, and
   HTTP/3 through a CONNECT-UDP proxy.
 - [/examples/src/masque_proxy_chain.rs](https://github.com/plabayo/rama/blob/main/examples/src/masque_proxy_chain.rs):
   a two-hop MASQUE proxy chain, each hop a tunnel inside the one before it.
+
+[`AltSvc`]: https://ramaproxy.org/docs/rama/http/headers/enum.AltSvc.html
+[`rama::http::headers`]: https://ramaproxy.org/docs/rama/http/headers/index.html
+[`DefaultHttpWebClient`]: https://ramaproxy.org/docs/rama/http/client/type.DefaultHttpWebClient.html
+[`Http3Connector`]: https://ramaproxy.org/docs/rama/http/client/struct.Http3Connector.html
+[`HttpServer::auto`]: https://ramaproxy.org/docs/rama/http/server/struct.HttpServer.html#method.auto
+[`HttpServer::new_http3`]: https://ramaproxy.org/docs/rama/http/server/struct.HttpServer.html#method.new_http3
+[`EasyHttpConnectorBuilder::with_default_transport_connector`]: https://ramaproxy.org/docs/rama/http/client/struct.EasyHttpConnectorBuilder.html#method.with_default_transport_connector
+[`HttpConnector::with_http3_connector`]: https://ramaproxy.org/docs/rama/http/client/struct.HttpConnector.html#method.with_http3_connector

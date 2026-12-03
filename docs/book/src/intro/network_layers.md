@@ -61,4 +61,8 @@ Here are some examples that demonstrate working with transport layer services:
   an example showing how to work with UDP using codecs for message framing;
 - [/examples/src/udp_over_tcp.rs](https://github.com/plabayo/rama/blob/main/examples/src/udp_over_tcp.rs):
   tunnels UDP datagrams over a single TCP connection — inspired by Jon Gjengset's
-  [`udp-over-tcp`](https://github.com/jonhoo/udp-over-tcp); built on `ConnectedUdpFramed` + `StreamForwardService`;
+  [`udp-over-tcp`](https://github.com/jonhoo/udp-over-tcp); built on
+  [`ConnectedUdpFramed`] + [`StreamForwardService`];
+
+[`ConnectedUdpFramed`]: https://ramaproxy.org/docs/rama/udp/struct.ConnectedUdpFramed.html
+[`StreamForwardService`]: https://ramaproxy.org/docs/rama/stream/struct.StreamForwardService.html

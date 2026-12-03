@@ -97,8 +97,9 @@ The same service and middleware abstractions apply to both **servers** and **cli
 
 Rama provides:
 
-* an `EasyHttpWebClient` for low level control over HTTP requests and responses
-* an `HttpClientExt` trait for a higher level, fluent client API
+* an [`EasyHttpWebClient`] for low level control over HTTP requests and
+  responses * an
+[`HttpClientExt`] trait for a higher level, fluent client API
 
 You can find more detail in the [**Web Services**](./web_servers.md) and
 [**HTTP Clients**](./http/http_clients.md) chapters of this book,
@@ -128,3 +129,6 @@ The latest API documentation is available at:
 
 * Stable docs: [https://docs.rs/rama](https://docs.rs/rama/latest/rama/)
 * Edge docs (main branch): [https://ramaproxy.org/docs/rama/index.html](https://ramaproxy.org/docs/rama/index.html)
+
+[`EasyHttpWebClient`]: https://ramaproxy.org/docs/rama/http/client/struct.EasyHttpWebClient.html
+[`HttpClientExt`]: https://ramaproxy.org/docs/rama/http/service/client/trait.HttpClientExt.html

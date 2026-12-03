@@ -34,7 +34,9 @@ use rama_tls_rustls::{
     dep::rustls::{
         self, CipherSuite, HandshakeKind,
         pki_types::ServerName,
-        quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+        quic::{
+            Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version,
+        },
     },
     server::RustlsDynamicConfig,
 };
@@ -249,7 +251,7 @@ impl crypto::Session for TlsSession {
 
     fn cancel_pending_callbacks(&mut self) {}
 
-    fn read_handshake(&mut self, _level: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+    fn read_handshake(&mut self, level: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
         if let Some(hello) = &mut self.client_hello {
             let remaining = DEFAULT_CLIENT_HELLO_MAX_SIZE.saturating_sub(hello.len());
             hello.extend_from_slice(&buf[..buf.len().min(remaining)]);
@@ -262,7 +264,12 @@ impl crypto::Session for TlsSession {
                 self.client_hello = None;
             }
         }
-        self.inner.read_hs(buf).map_err(|e| {
+        let space = match level {
+            SpaceId::Initial => Space::Initial,
+            SpaceId::Handshake => Space::Handshake,
+            SpaceId::Data => Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError::new(TransportErrorCode::crypto(alert.into()), e.to_string())
                     .with_cause(e)

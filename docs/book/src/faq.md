@@ -21,8 +21,8 @@ Please [open an issue](https://github.com/plabayo/rama/issues) in case you have 
 
 Yes—at a synchronous boundary. Rama is async-first and uses Tokio internally,
 but `std` builds expose `rama::rt::blocking::{Runtime, Service, Stream, Io}`
-and the `rama::BlockingService` trait. For example,
-`EasyHttpWebClient::try_blocking()` creates a cloneable blocking HTTP client
+and the [`rama::BlockingService`] trait. For example,
+[`EasyHttpWebClient::try_blocking()`] creates a cloneable blocking HTTP client
 that can also open blocking WebSocket connections.
 
 For custom code, compose the usual async Rama services, then use
@@ -103,9 +103,10 @@ The cause is usually one of these:
 
 - add a service struct or function which does not implement `Clone` (a requirement);
 - use something which is not `Send/Sync/'static`, while it is expected to be;
-- return `impl IntoResponse` while an extractor's `Rejection` cannot be converted into an `ErrorResponse`;
+- return `impl IntoResponse` while an extractor's `Rejection` cannot be
+  converted into an [`ErrorResponse`];
 - return `Result<O, E>` while `E` does not implement `From<Rejection>` for every extractor argument;
-- return `Result<O, E>` where `O` does not implement `IntoResponse` or `E` does not implement `Into<ErrorResponse>`
+- return `Result<O, E>` where `O` does not implement [`IntoResponse`] or `E` does not implement `Into<ErrorResponse>`
   (implementing `IntoResponse` for `E` is enough).
 
 The full rules are documented at [`EndpointServiceFn`](https://ramaproxy.org/docs/rama/http/service/web/trait.EndpointServiceFn.html).
@@ -193,3 +194,8 @@ There might of course be exceptions.
 
 Please [open an issue](https://github.com/plabayo/rama/issues) or talk to us on Discord to get
 the ball rolling in regards to your questions.
+
+[`rama::BlockingService`]: https://ramaproxy.org/docs/rama/service/trait.BlockingService.html
+[`ErrorResponse`]: https://ramaproxy.org/docs/rama/http/service/web/response/struct.ErrorResponse.html
+[`EasyHttpWebClient::try_blocking()`]: https://ramaproxy.org/docs/rama/http/client/struct.EasyHttpWebClient.html#method.try_blocking
+[`IntoResponse`]: https://ramaproxy.org/docs/rama/http/service/web/response/trait.IntoResponse.html

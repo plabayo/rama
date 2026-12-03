@@ -41,10 +41,11 @@ Rama's QUIC is the transport itself. HTTP/3 is not part of it.
 
 It speaks QUIC v1 ([RFC 9000][rfc-9000]) and v2 ([RFC 9369][rfc-9369]) and negotiates
 between them per [RFC 9368][rfc-9368], with downgrade protection. A connection starts in v1
-and accepts both by default; `rama::quic::proto::version::ClientVersionPolicy` and
-`ServerVersionPolicy` change what is offered and accepted. A BoringSSL client can switch
-version mid-handshake, a Rustls one cannot. Address tokens and TLS tickets are scoped to the
-version that issued them.
+and accepts both by default;
+[`rama::quic::proto::version::ClientVersionPolicy`] and
+[`ServerVersionPolicy`] change what is offered and accepted. A BoringSSL
+client can switch version mid-handshake, a Rustls one cannot. Address tokens
+and TLS tickets are scoped to the version that issued them.
 
 ## Remote vs Local
 
@@ -91,17 +92,20 @@ This transport-first model is also part of why Rama's [gRPC support](./http/grpc
     shuts down with that scope, see [Graceful scopes](./intro/graceful.md)
 
 QUIC needs the `quic` feature and a TLS provider. Built-in providers use either `boring`,
-or `rustls` together with `ring` or `aws-lc`. Inject `BoringTlsProvider` or
-`RustlsTlsProvider` through the QUIC configuration factory; automatic selection prefers
-Rustls when both are available. Custom implementations use the same
-`QuicClientConfigProvider` and `QuicServerConfigProvider` interfaces, without enabling a
-built-in TLS provider. The lower-level TLS session interfaces remain available too.
+or `rustls` together with `ring` or `aws-lc`. Inject [`BoringTlsProvider`] or
+[`RustlsTlsProvider`] through the QUIC configuration factory; automatic
+selection prefers Rustls when both are available. Custom implementations use
+the same
+[`QuicClientConfigProvider`] and [`QuicServerConfigProvider`] interfaces,
+without enabling a built-in TLS provider. The lower-level TLS session
+interfaces remain available too.
 QUIC is built on [rama-udp][rama-udp], so its socket options and packet features apply.
 Boring builds do not require Rustls, ring, or AWS-LC.
 
-You can also bring your own TLS. The traits in `rama::quic::tls::provider` describe what
-QUIC needs from a TLS 1.3 implementation and its packet protection; implement them for the
-library of your choice and pass the result to `ClientConfig::new` and `ServerConfig::new`,
+You can also bring your own TLS. The traits in [`rama::quic::tls::provider`]
+describe what QUIC needs from a TLS 1.3 implementation and its packet
+protection; implement them for the library of your choice and pass the result
+to [`ClientConfig::new`] and [`ServerConfig::new`],
 with only the `quic` feature enabled. The
 [GnuTLS interop project](https://github.com/plabayo/rama/tree/main/rama-quic/e2e/gnutls-interop)
 is a complete example: it drives QUIC with GnuTLS, in both roles, against aioquic.
@@ -148,12 +152,14 @@ and connect them to the rest of the stack.
     QUIC with your own TLS provider, here GnuTLS, through `rama::quic::tls::provider`
 - UDP:
   - [/examples/src/udp_codec.rs](https://github.com/plabayo/rama/blob/main/examples/src/udp_codec.rs):
-    an example which uses `BytesCodec` to create a UDP client and server which speak a custom protocol
+    an example which uses [`BytesCodec`] to create a UDP client and server
+    which speak a custom protocol
   - [/examples/src/udp_over_tcp.rs](https://github.com/plabayo/rama/blob/main/examples/src/udp_over_tcp.rs):
     tunnels UDP datagrams over a single TCP connection (with `u16` length-prefix framing on the TCP side),
     useful for reaching a UDP service from a TCP-only network. Inspired by Jon Gjengset's
-    [`udp-over-tcp`](https://github.com/jonhoo/udp-over-tcp); demonstrates `ConnectedUdpFramed`
-    + `StreamForwardService`
+    [`udp-over-tcp`](https://github.com/jonhoo/udp-over-tcp); demonstrates
+    [`ConnectedUdpFramed`]
+    + [`StreamForwardService`]
 - Unix:
   - [/examples/src/unix_socket.rs](https://github.com/plabayo/rama/blob/main/examples/src/unix_socket.rs):
     a minimal example of a unix socket listener
@@ -170,3 +176,16 @@ and connect them to the rest of the stack.
 [rfc-9000]: https://datatracker.ietf.org/doc/html/rfc9000
 [rfc-9368]: https://datatracker.ietf.org/doc/html/rfc9368
 [rfc-9369]: https://datatracker.ietf.org/doc/html/rfc9369
+
+[`rama::quic::proto::version::ClientVersionPolicy`]: https://ramaproxy.org/docs/rama/quic/proto/version/struct.ClientVersionPolicy.html
+[`ServerVersionPolicy`]: https://ramaproxy.org/docs/rama/quic/proto/version/struct.ServerVersionPolicy.html
+[`BoringTlsProvider`]: https://ramaproxy.org/docs/rama/quic/tls/struct.BoringTlsProvider.html
+[`RustlsTlsProvider`]: https://ramaproxy.org/docs/rama/quic/tls/struct.RustlsTlsProvider.html
+[`QuicClientConfigProvider`]: https://ramaproxy.org/docs/rama/quic/tls/trait.QuicClientConfigProvider.html
+[`QuicServerConfigProvider`]: https://ramaproxy.org/docs/rama/quic/tls/trait.QuicServerConfigProvider.html
+[`rama::quic::tls::provider`]: https://ramaproxy.org/docs/rama/quic/tls/provider/index.html
+[`BytesCodec`]: https://ramaproxy.org/docs/rama/stream/codec/struct.BytesCodec.html
+[`ConnectedUdpFramed`]: https://ramaproxy.org/docs/rama/udp/struct.ConnectedUdpFramed.html
+[`StreamForwardService`]: https://ramaproxy.org/docs/rama/stream/struct.StreamForwardService.html
+[`ClientConfig::new`]: https://ramaproxy.org/docs/rama/quic/struct.ClientConfig.html#method.new
+[`ServerConfig::new`]: https://ramaproxy.org/docs/rama/quic/struct.ServerConfig.html#method.new

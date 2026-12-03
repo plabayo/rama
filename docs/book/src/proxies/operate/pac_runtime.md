@@ -13,8 +13,8 @@ rama = { version = "0.5", default-features = false, features = ["pac", "js-inter
 
 The feature makes Wasmtime's Pulley interpreter available without changing the
 default backend, also not through Cargo feature unification. Select it per
-resolver with `PacResolverBuilder::with_backend(JsBackend::Interpreter)`, or on
-the runtime blueprint passed to `PacEnv::register`. A `rama` CLI built with its
+resolver with [`PacResolverBuilder::with_backend(JsBackend::Interpreter)`], or on
+the runtime blueprint passed to [`PacEnv::register`]. A `rama` CLI built with its
 `js-interpreter` feature takes `--js-backend interpreter` for `rama pac eval`
 and `--pac-backend interpreter` for the system PAC of `rama serve proxy`. Direct
 crate users can enable `rama-pac/js-interpreter` or `rama-js/interpreter`. iOS
@@ -68,3 +68,6 @@ The runner builds both backends before timing, alternates their order, and
 measures fresh processes with disabled, empty, and warm disk caches. OS caches
 are not flushed. The JSON records every measurement and the build environment;
 local output under `rama-pac/benches/results/` is ignored by Git.
+
+[`PacEnv::register`]: https://ramaproxy.org/docs/rama/js/pac/struct.PacEnv.html#method.register
+[`PacResolverBuilder::with_backend(JsBackend::Interpreter)`]: https://ramaproxy.org/docs/rama/js/pac/struct.PacResolverBuilder.html#method.with_backend

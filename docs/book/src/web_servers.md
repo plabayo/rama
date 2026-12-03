@@ -105,7 +105,8 @@ You can see it in action in [Examples](https://github.com/plabayo/rama/tree/main
 Rama rust docs:
 
 - SSE support: <https://ramaproxy.org/docs/rama/http/sse/datastar/index.html>
-- Extractor support (`ReadSignals`): <https://ramaproxy.org/docs/rama/http/service/web/extract/datastar/index.html>
+- Extractor support ([`ReadSignals`]):
+  <https://ramaproxy.org/docs/rama/http/service/web/extract/datastar/index.html>
 - Embedded JS Script: <https://ramaproxy.org/docs/rama/http/service/web/response/struct.DatastarScript.html>
 
 <div class="book-article-image-center">
@@ -173,3 +174,5 @@ The following examples show how you can integrate ACME into you webservices (ACM
 For a real-world example, check out the [rama cli `fp` source code](https://github.com/plabayo/rama/tree/main/rama-cli/src/cmd/serve/fp), which implements a production web service for the Rama fingerprinting service.
 
 > This example demonstrates the power of Rama's [`match_service`](https://docs.rs/rama-http/latest/rama_http/service/web/macro.match_service.html) macro for creating efficient, box-free service routers.
+
+[`ReadSignals`]: https://ramaproxy.org/docs/rama/http/service/web/extract/datastar/struct.ReadSignals.html
