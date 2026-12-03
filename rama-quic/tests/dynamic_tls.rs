@@ -23,6 +23,8 @@ use std::{
 
 use ahash::HashSet;
 use parking_lot::Mutex;
+#[cfg(feature = "boring")]
+use rama_core::bytes::BytesMut;
 use rama_core::{
     error::{BoxError, BoxErrorExt as _},
     extensions::{Extensions, ExtensionsRef as _},
@@ -35,6 +37,12 @@ use rama_quic::{
     ClientConfig, Connection, ConnectionError, Endpoint, NegotiatedTlsParameters, ServerConfig,
     TransportConfig,
     tls::{ClientConfigCache, QuicClientConfigProvider, QuicServerConfigProvider, TlsOptions},
+};
+#[cfg(feature = "boring")]
+use rama_quic_proto::{
+    ConnectionId,
+    packet::{FixedLengthConnectionIdParser, Header, PartialDecode},
+    version::Version,
 };
 use rama_quic_proto::{TransportErrorCode, VarInt};
 use rama_tls::{
@@ -165,6 +173,8 @@ enum Relaying {
     DelaySecond(Duration),
     HoldFirstRetry(Duration),
     #[cfg(feature = "boring")]
+    DropFirstValidatedInitial,
+    #[cfg(feature = "boring")]
     FirstOnly,
     #[cfg(feature = "boring")]
     NoRetries,
@@ -177,6 +187,27 @@ struct Relay {
     /// Initial before the Retry arrives is sent another for the same attempt.
     retried: Arc<Mutex<HashSet<Box<[u8]>>>>,
     retry_packets: Arc<AtomicUsize>,
+    #[cfg(feature = "boring")]
+    retry_flight: Arc<Mutex<RetryFlight>>,
+}
+
+#[cfg(feature = "boring")]
+#[derive(Default)]
+struct RetryFlight {
+    destination: Option<ConnectionId>,
+    initials: usize,
+}
+
+#[cfg(feature = "boring")]
+fn decode_packet(datagram: &[u8]) -> Option<PartialDecode> {
+    PartialDecode::new(
+        BytesMut::from(datagram),
+        &FixedLengthConnectionIdParser::new(0),
+        &[Version::V1, Version::V2],
+        true,
+    )
+    .ok()
+    .map(|(packet, _)| packet)
 }
 
 impl Relay {
@@ -217,9 +248,13 @@ async fn relay(server: SocketAddr, relaying: Relaying) -> Relay {
     let addr = front.local_addr().unwrap();
     let retried = Arc::new(Mutex::new(HashSet::default()));
     let retry_packets = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "boring")]
+    let retry_flight = Arc::new(Mutex::new(RetryFlight::default()));
     let (peer_tx, mut peer_rx) = tokio::sync::watch::channel(None::<SocketAddr>);
     tokio::spawn({
         let (front, back) = (front.clone(), back.clone());
+        #[cfg(feature = "boring")]
+        let retry_flight = retry_flight.clone();
         async move {
             let mut buf = vec![0; 65_536];
             let mut seen = 0usize;
@@ -228,6 +263,19 @@ async fn relay(server: SocketAddr, relaying: Relaying) -> Relay {
                 peer_tx.send_replace(Some(from));
                 seen += 1;
                 let datagram = buf[..len].to_vec();
+                #[cfg(feature = "boring")]
+                if matches!(relaying, Relaying::DropFirstValidatedInitial)
+                    && let Some(packet) = decode_packet(&datagram)
+                    && packet.is_initial()
+                {
+                    let mut flight = retry_flight.lock();
+                    if flight.destination.as_ref() == Some(packet.dst_cid()) {
+                        flight.initials += 1;
+                        if flight.initials == 1 {
+                            continue;
+                        }
+                    }
+                }
                 let back = back.clone();
                 match relaying {
                     Relaying::DelaySecond(delay) if seen == 2 => {
@@ -245,6 +293,8 @@ async fn relay(server: SocketAddr, relaying: Relaying) -> Relay {
     });
     tokio::spawn({
         let (retried, retry_packets) = (retried.clone(), retry_packets.clone());
+        #[cfg(feature = "boring")]
+        let retry_flight = retry_flight.clone();
         async move {
             let mut buf = vec![0; 65_536];
             loop {
@@ -256,6 +306,14 @@ async fn relay(server: SocketAddr, relaying: Relaying) -> Relay {
                 if is_retry(datagram) {
                     retried.lock().insert(destination_cid(datagram).into());
                     let first = retry_packets.fetch_add(1, Ordering::Relaxed) == 0;
+                    #[cfg(feature = "boring")]
+                    if matches!(relaying, Relaying::DropFirstValidatedInitial)
+                        && let Some(packet) = decode_packet(datagram)
+                        && let Ok(packet) = packet.finish_unprotected()
+                        && let Header::Retry { src_cid, .. } = packet.header
+                    {
+                        retry_flight.lock().destination.get_or_insert(src_cid);
+                    }
                     match relaying {
                         #[cfg(feature = "boring")]
                         Relaying::NoRetries => continue,
@@ -278,6 +336,8 @@ async fn relay(server: SocketAddr, relaying: Relaying) -> Relay {
         addr,
         retried,
         retry_packets,
+        #[cfg(feature = "boring")]
+        retry_flight,
     }
 }
 
@@ -706,6 +766,34 @@ mod boring {
         assert_eq!(server.stats().refused_handshakes, 0);
 
         connecting.abort();
+        server.close(VarInt::from(0u32), b"done");
+        timeout(DEADLINE, served).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_split_client_hello_recovers_loss_after_retry() {
+        let ca =
+            Arc::new(CertificateAuthorityData::generate(SelfSignedCaConfig::default()).unwrap());
+        let issuer = RecordingIssuer::new(&ca);
+        let provider = BoringTlsProvider::new();
+        let server = server(&tls(&issuer), &provider).await;
+        let served = serve_echo(&server);
+        let relay = relay(
+            server.local_addr().unwrap(),
+            Relaying::DropFirstValidatedInitial,
+        )
+        .await;
+        let config = client_config(&ca, padded_alpn(), &provider).with_transport_config(Arc::new(
+            TransportConfig::default().with_initial_rtt(Duration::from_millis(20)),
+        ));
+
+        exchange(&client().await, config, relay.addr, "split.test")
+            .await
+            .close(VarInt::from(0u32), b"done");
+        assert_eq!(relay.retries(), 1);
+        assert!(relay.retry_flight.lock().initials >= 3);
+        assert_eq!(issuer.seen(), [dns("split.test")]);
+
         server.close(VarInt::from(0u32), b"done");
         timeout(DEADLINE, served).await.unwrap().unwrap();
     }

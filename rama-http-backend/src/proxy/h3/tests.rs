@@ -19,7 +19,7 @@ use rama_core::{
     rt::spawn,
 };
 use rama_http::{
-    HeaderMap, HeaderValue, StatusCode, Version,
+    HeaderMap, HeaderValue, Method, StatusCode, Version,
     body::{
         Frame,
         util::{BodyExt as _, StreamBody},
@@ -30,6 +30,7 @@ use rama_http::{
     },
     headers::Priority,
     io::upgrade::{Upgraded, handle_upgrade},
+    layer::upgrade::mitm::HttpUpgradeMitmRelayExtensions,
     proto::{
         capsule::CapsuleType,
         ext::{HttpDatagrams, Protocol},
@@ -343,7 +344,16 @@ async fn native_h3_mitm_streams_bodies_trailers_and_drains_on_upstream_goaway() 
         let (egress_endpoint, origin_endpoint, egress, origin) = hop().await;
         let (mut origin, origin_driver) = server::handshake(origin, ordinary_config()).unwrap();
         let origin_driver = spawn(origin_driver.run());
-        let relay = Http3MitmRelay::new(WeakScope::detached());
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let relay = Http3MitmRelay::new(WeakScope::detached()).with_upgrade_fallback(service_fn({
+            let fallback_calls = fallback_calls.clone();
+            move |_: BridgeIo<Upgraded, Upgraded>| {
+                fallback_calls.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err::<(), _>(BoxError::from_static_str(
+                    "ordinary HTTP/3 must not run the upgrade fallback",
+                )))
+            }
+        }));
         let relay = spawn(async move {
             relay
                 .with_ingress_config(ordinary_config())
@@ -355,35 +365,52 @@ async fn native_h3_mitm_streams_bodies_trailers_and_drains_on_upstream_goaway() 
             client::handshake::<Body, _>(browser, ordinary_config(), WeakScope::detached())
                 .unwrap();
         let browser_driver = spawn(browser_driver.run());
-        let request = Request::builder()
-            .method(Method::POST)
-            .version(Version::HTTP_3)
-            .uri("https://localhost/message")
-            .body(Body::from("request bytes"))
-            .unwrap();
-        let (received, sent) = tokio::join!(browser.send_request(request), async {
-            let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
-            assert_eq!(request.method(), Method::POST);
-            assert_eq!(
-                request.into_body().collect().await.unwrap().to_bytes(),
-                "request bytes"
-            );
-            let mut trailers = HeaderMap::new();
-            trailers.insert("x-final", HeaderValue::from_static("finished"));
-            let frames = stream::iter([
-                Ok::<_, Infallible>(Frame::data("response bytes".into())),
-                Ok(Frame::trailers(trailers)),
-            ]);
-            response
-                .send_response(Response::new(Body::new(StreamBody::new(frames))))
-                .await
-        });
-        sent.unwrap();
-        let response = received.unwrap();
-        assert_eq!(response.version(), Version::HTTP_3);
-        let body = response.into_body().collect().await.unwrap();
-        assert_eq!(body.trailers().unwrap()["x-final"], "finished");
-        assert_eq!(body.to_bytes(), "response bytes");
+        for (method, bytes, status) in [
+            (Method::GET, "", StatusCode::OK),
+            (Method::POST, "request bytes", StatusCode::OK),
+            (Method::GET, "", StatusCode::NO_CONTENT),
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .version(Version::HTTP_3)
+                .uri("https://localhost/message")
+                .body(Body::from(bytes))
+                .unwrap();
+            let (received, sent) = tokio::join!(browser.send_request(request), async {
+                let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+                assert_eq!(request.method(), method);
+                assert_eq!(
+                    request.into_body().collect().await.unwrap().to_bytes(),
+                    bytes
+                );
+                let body = if status == StatusCode::OK {
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("x-final", HeaderValue::from_static("finished"));
+                    let frames = stream::iter([
+                        Ok::<_, Infallible>(Frame::data("response bytes".into())),
+                        Ok(Frame::trailers(trailers)),
+                    ]);
+                    Body::new(StreamBody::new(frames))
+                } else {
+                    Body::empty()
+                };
+                response
+                    .send_response(Response::builder().status(status).body(body).unwrap())
+                    .await
+            });
+            sent.unwrap();
+            let response = received.unwrap();
+            assert_eq!(response.version(), Version::HTTP_3);
+            assert_eq!(response.status(), status);
+            let body = response.into_body().collect().await.unwrap();
+            if status == StatusCode::OK {
+                assert_eq!(body.trailers().unwrap()["x-final"], "finished");
+                assert_eq!(body.to_bytes(), "response bytes");
+            } else {
+                assert!(body.to_bytes().is_empty());
+            }
+        }
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
         origin.shutdown().unwrap();
         browser.closed_or_draining().await;
         relay.await.unwrap().unwrap();
@@ -924,8 +951,11 @@ async fn native_h3_mitm_forwards_priority_before_headers_and_during_body() {
 
 #[tokio::test(start_paused = true)]
 async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
+    use rama_core::matcher::{match_fn, service::MatcherServicePair};
+    use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
+
     timeout(LIMIT, async {
-        for extended in [false, true] {
+        for (extended, custom) in [(false, false), (true, false), (true, true)] {
             let (browser_endpoint, ingress_endpoint, browser, ingress) = hop().await;
             let (egress_endpoint, origin_endpoint, egress, origin) = hop().await;
             let config = || Config {
@@ -934,14 +964,53 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
             };
             let (mut origin, origin_driver) = server::handshake(origin, config()).unwrap();
             let origin_driver = spawn(origin_driver.run());
-            let relay_config = config();
-            let relay = spawn(async move {
-                Http3MitmRelay::new(WeakScope::detached())
-                    .with_ingress_config(relay_config)
-                    .with_egress_config(ordinary_config())
-                    .serve(Bridge::quic(ingress, egress))
-                    .await
+            let declined = Arc::new(AtomicUsize::new(0));
+            let match_response = match_fn({
+                let declined = declined.clone();
+                move |response: &Response| {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    declined.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
             });
+            let select = MatcherServicePair::new(
+                match_fn(|request: &Request| request.extensions().contains::<Protocol>()),
+                MatcherServicePair::new(
+                    match_response,
+                    service_fn(|_: BridgeIo<Upgraded, Upgraded>| {
+                        std::future::ready(Err::<(), _>(BoxError::from_static_str(
+                            "declined relay must not run",
+                        )))
+                    }),
+                ),
+            );
+            let scope = WeakScope::detached();
+            let middleware = HttpUpgradeMitmRelayLayer::new(scope.clone(), select);
+            let relay = Http3MitmRelay::new(scope)
+                .with_http_middleware(middleware)
+                .with_ingress_config(config())
+                .with_egress_config(ordinary_config());
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let relay = if custom {
+                relay.with_upgrade_fallback(service_fn({
+                    let fallback_calls = fallback_calls.clone();
+                    move |Bridge {
+                              mut ingress,
+                              mut egress,
+                          }: BridgeIo<Upgraded, Upgraded>| {
+                        fallback_calls.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            egress.write_all(b"fallback:").await?;
+                            tokio::io::copy_bidirectional(&mut ingress, &mut egress)
+                                .await
+                                .map(drop)
+                        }
+                    }
+                }))
+            } else {
+                relay
+            };
+            let relay = spawn(async move { relay.serve(Bridge::quic(ingress, egress)).await });
             let (mut browser, browser_driver) =
                 client::handshake::<Body, _>(browser, ordinary_config(), WeakScope::detached())
                     .unwrap();
@@ -975,7 +1044,13 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
                 let mut tunnel = upgrade.await.unwrap();
                 let mut received = Vec::new();
                 tunnel.read_to_end(&mut received).await.unwrap();
-                assert_eq!(received, vec![0x5a; kib(64)]);
+                let mut expected = if custom {
+                    b"fallback:".to_vec()
+                } else {
+                    Vec::new()
+                };
+                expected.extend_from_slice(&vec![0x5a; kib(64)]);
+                assert_eq!(received, expected);
                 // The request half has ended, but GOAWAY must keep the response
                 // half alive until the remaining tunnel bytes are acknowledged.
                 origin.shutdown().unwrap();
@@ -997,6 +1072,8 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
             let mut response_bytes = Vec::new();
             tunnel.read_to_end(&mut response_bytes).await.unwrap();
             assert_eq!(response_bytes, b"after peer FIN");
+            assert_eq!(declined.load(Ordering::Relaxed), usize::from(extended));
+            assert_eq!(fallback_calls.load(Ordering::Relaxed), usize::from(custom));
             origin_task.await.unwrap();
             relay.await.unwrap().unwrap();
             for endpoint in [
@@ -1015,6 +1092,224 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
             );
             let _drivers = tokio::join!(browser_driver, origin_driver);
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
+    use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
+    use rama_ws::handshake::{
+        matcher::HttpWebSocketRelayServiceRequestMatcher,
+        mitm::{
+            WebSocketRelayDirection, WebSocketRelayInput, WebSocketRelayIoLayer,
+            WebSocketRelayMessage, WebSocketRelayOutput, WebSocketRelayService,
+        },
+        server::WebSocketAcceptor,
+    };
+
+    timeout(LIMIT, async {
+        let (browser_endpoint, ingress_endpoint, browser, ingress) = hop().await;
+        let (egress_endpoint, origin_endpoint, egress, origin) = hop().await;
+        let scope = WeakScope::detached();
+        let config = Config {
+            extended_connect: true,
+            ..ordinary_config()
+        };
+        let (mut origin, origin_driver) = server::handshake(origin, config.clone()).unwrap();
+        let origin_driver = spawn(origin_driver.run());
+
+        let messages = Arc::new(AtomicUsize::new(0));
+        let transform = service_fn({
+            let messages = messages.clone();
+            move |input: WebSocketRelayInput| {
+                let mut message = input.message;
+                if input.direction == WebSocketRelayDirection::Ingress
+                    && let WebSocketRelayMessage::Text(text) = &message
+                {
+                    messages.fetch_add(1, Ordering::Relaxed);
+                    message = WebSocketRelayMessage::Text(format!("{text}!").into());
+                }
+                std::future::ready(Ok::<_, Infallible>(WebSocketRelayOutput {
+                    messages: vec![message],
+                    extensions: input.extensions,
+                }))
+            }
+        });
+        let websocket_io =
+            WebSocketRelayIoLayer::new().into_layer(WebSocketRelayService::new(transform));
+        let activated = Arc::new(AtomicUsize::new(0));
+        let websocket = service_fn({
+            let activated = activated.clone();
+            move |bridge: BridgeIo<Upgraded, Upgraded>| {
+                activated.fetch_add(1, Ordering::Relaxed);
+                let websocket_io = websocket_io.clone();
+                async move { websocket_io.serve(bridge).await }
+            }
+        });
+        let middleware = (
+            MapOutputLayer::new(|response: Response| {
+                if response.headers().contains_key("x-test-replace") {
+                    let mut replacement = Response::new(Body::empty());
+                    *replacement.status_mut() = StatusCode::FORBIDDEN;
+                    replacement
+                } else {
+                    response
+                }
+            }),
+            HttpUpgradeMitmRelayLayer::new(
+                scope.clone(),
+                HttpWebSocketRelayServiceRequestMatcher::new(websocket),
+            ),
+        );
+        let relay_scope = scope.clone();
+        let relay = spawn(async move {
+            Http3MitmRelay::new(relay_scope)
+                .with_ingress_config(config)
+                .with_http_middleware(middleware)
+                .with_upgrade_fallback(service_fn(|_: BridgeIo<Upgraded, Upgraded>| async {
+                    Err::<(), _>(BoxError::from_static_str(
+                        "custom fallback must not replace selected WebSocket relay",
+                    ))
+                }))
+                .serve(Bridge::quic(ingress, egress))
+                .await
+        });
+        let (mut browser, browser_driver) =
+            client::handshake::<Body, _>(browser, ordinary_config(), scope).unwrap();
+        let browser_driver = spawn(browser_driver.run());
+        let websocket_request = |uri| {
+            let request = Request::builder()
+                .method(Method::CONNECT)
+                .version(Version::HTTP_3)
+                .uri(uri)
+                .header("sec-websocket-version", "13")
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions()
+                .insert(Protocol::from_static("websocket"));
+            request
+        };
+
+        let (replacement_sent, replacement_received) = oneshot::channel();
+        let (goaway, draining) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let origin_task = spawn(async move {
+            let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+            assert_eq!(request.uri().path_or_root().as_ref(), "/denied");
+            response
+                .send_response(
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+            assert_eq!(request.uri().path_or_root().as_ref(), "/replaced");
+            let mut accepted = WebSocketAcceptor::new().serve(request).await.unwrap();
+            accepted
+                .response
+                .headers_mut()
+                .insert("x-test-replace", HeaderValue::from_static("yes"));
+            let replaced_upgrade = handle_upgrade(&accepted.request);
+            response.send_response(accepted.response).await.unwrap();
+            let replaced_stream = replaced_upgrade.await.unwrap();
+            replacement_received.await.unwrap();
+            drop(replaced_stream);
+
+            let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+            assert_eq!(request.uri().path_or_root().as_ref(), "/chat");
+            let accepted = WebSocketAcceptor::new().serve(request).await.unwrap();
+            let upgraded = handle_upgrade(&accepted.request);
+            response.send_response(accepted.response).await.unwrap();
+            let mut socket =
+                AsyncWebSocket::from_raw_socket(upgraded.await.unwrap(), Role::Server, None).await;
+
+            let message = socket.recv_message().await.unwrap();
+            assert_eq!(message, Message::text("hello!"));
+            origin.shutdown().unwrap();
+            goaway.send(()).unwrap();
+            released.await.unwrap();
+            socket.send_message(message).await.unwrap();
+            let after_notice = socket.recv_message().await.unwrap();
+            assert_eq!(after_notice, Message::text("still open!"));
+            socket.send_message(after_notice).await.unwrap();
+
+            assert_eq!(socket.recv_message().await.unwrap(), Message::Close(None));
+            socket.flush().await.unwrap();
+            socket.into_inner().shutdown().await.unwrap();
+            origin.drained().await.unwrap();
+        });
+
+        let denied = browser
+            .send_request(websocket_request("https://localhost/denied"))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let replaced = browser
+            .send_request(websocket_request("https://localhost/replaced"))
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::FORBIDDEN);
+        assert_eq!(activated.load(Ordering::Relaxed), 0);
+        replacement_sent.send(()).unwrap();
+
+        let response = browser
+            .send_request(websocket_request("https://localhost/chat"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut socket = AsyncWebSocket::from_raw_socket(
+            handle_upgrade(&response).await.unwrap(),
+            Role::Client,
+            None,
+        )
+        .await;
+        socket.send_message(Message::text("hello")).await.unwrap();
+        draining.await.unwrap();
+        browser.closed_or_draining().await;
+        assert!(!relay.is_finished(), "GOAWAY must drain the selected relay");
+        release.send(()).unwrap();
+        assert_eq!(
+            socket.recv_message().await.unwrap(),
+            Message::text("hello!")
+        );
+        socket
+            .send_message(Message::text("still open"))
+            .await
+            .unwrap();
+        assert_eq!(
+            socket.recv_message().await.unwrap(),
+            Message::text("still open!")
+        );
+        assert_eq!(messages.load(Ordering::Relaxed), 2);
+        assert_eq!(activated.load(Ordering::Relaxed), 1);
+
+        socket.close(None).await.unwrap();
+        assert_eq!(socket.recv_message().await.unwrap(), Message::Close(None));
+        socket.into_inner().shutdown().await.unwrap();
+        origin_task.await.unwrap();
+        relay.await.unwrap().unwrap();
+        for endpoint in [
+            &browser_endpoint,
+            &ingress_endpoint,
+            &egress_endpoint,
+            &origin_endpoint,
+        ] {
+            endpoint.close(0u32, b"complete");
+        }
+        tokio::join!(
+            browser_endpoint.shutdown(),
+            ingress_endpoint.shutdown(),
+            egress_endpoint.shutdown(),
+            origin_endpoint.shutdown()
+        );
+        let _drivers = tokio::join!(browser_driver, origin_driver);
     })
     .await
     .unwrap();
@@ -1303,7 +1598,7 @@ async fn native_h3_mitm_datagrams_preserve_carriers_across_hops() {
             let relay = spawn(async move {
                 Http3MitmRelay::new(scope).with_http_middleware((
                     MapInputLayer::new(|request: Request| {
-                        if request.extensions().get_ref::<Protocol>() == Some(&Protocol::from_static("x-datagram-test")) {
+                        if request.extensions().get_ref::<Protocol>() == Some(&Protocol::CONNECT_UDP) {
                             request.extensions().insert(HttpDatagrams);
                         }
                         request
@@ -1322,18 +1617,29 @@ async fn native_h3_mitm_datagrams_preserve_carriers_across_hops() {
             let browser_driver = spawn(browser_driver.run());
             let request = Request::builder().method(Method::CONNECT)
                 .version(Version::HTTP_3).uri("https://localhost/datagrams")
+                .header("capsule-protocol", "?1")
                 .body(Body::empty()).unwrap();
-            request.extensions().insert(Protocol::from_static("x-datagram-test"));
+            request.extensions().insert(Protocol::CONNECT_UDP);
             request.extensions().insert(HttpDatagrams);
             let (response, origin_upgrade) = tokio::join!(browser.send_request(request), async {
                 let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
                 let upgrade = handle_upgrade(&request);
-                let accepted = Response::new(Body::empty());
+                assert_eq!(
+                    request.extensions().get_ref::<Protocol>(),
+                    Some(&Protocol::CONNECT_UDP),
+                );
+                assert_eq!(request.headers()["capsule-protocol"], "?1");
+                let accepted = Response::builder()
+                    .header("capsule-protocol", "?1")
+                    .body(Body::empty())
+                    .unwrap();
                 accepted.extensions().insert(HttpDatagrams);
                 response.send_response(accepted).await.unwrap();
                 upgrade.await.unwrap()
             });
             let response = response.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["capsule-protocol"], "?1");
             let mut session = SessionConfig::default();
             session.capsules.unknown = UnknownCapsules::Forward;
             let mut browser_session = HttpDatagramSession::with_config(handle_upgrade(&response).await.unwrap(), session.clone());
@@ -1650,11 +1956,14 @@ async fn assert_relay_ended(peers: [&Connection; 2]) {
 
 #[tokio::test(start_paused = true)]
 async fn native_h3_mitm_failure_and_cancellation_end_both_hops_as_internal_errors() {
+    use rama_core::matcher::service::MatcherServicePair;
+    use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
+
     timeout(LIMIT, async {
         for cancel in [false, true] {
             let (_browser_endpoint, _ingress_endpoint, browser, ingress) = hop().await;
             let (_egress_endpoint, _origin_endpoint, egress, origin) = hop().await;
-            let (_origin, origin_driver) =
+            let (mut origin_http, origin_driver) =
                 server::handshake(origin.clone(), ordinary_config()).unwrap();
             let _origin_driver = spawn(origin_driver.run());
             let mut ingress_config = ordinary_config();
@@ -1662,15 +1971,33 @@ async fn native_h3_mitm_failure_and_cancellation_end_both_hops_as_internal_error
                 // Fails the ingress HTTP/3 handshake after the egress one succeeded.
                 ingress_config.decoder.max_table_capacity = u64::MAX;
             }
+            let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let selected = service_fn(move |bridge: BridgeIo<Upgraded, Upgraded>| {
+                let events = events.clone();
+                async move {
+                    let _streams = bridge;
+                    let _completed = rama_utils::guard::DropGuard::new(|| {
+                        _ = events.send("dropped");
+                    });
+                    events.send("started").unwrap();
+                    std::future::pending::<Result<(), BoxError>>().await
+                }
+            });
+            let scope = WeakScope::detached();
+            let middleware = HttpUpgradeMitmRelayLayer::new(
+                scope.clone(),
+                MatcherServicePair::new(true, MatcherServicePair::new(true, selected)),
+            );
             let relay = spawn(async move {
-                Http3MitmRelay::new(WeakScope::detached())
+                Http3MitmRelay::new(scope)
+                    .with_http_middleware(middleware)
                     .with_ingress_config(ingress_config)
                     .with_egress_config(ordinary_config())
                     .serve(Bridge::quic(ingress, egress))
                     .await
             });
             // The browser's client lives until the assertion, so it cannot close its own hop.
-            let (sender, driver) = client::handshake::<Body, _>(
+            let (mut sender, driver) = client::handshake::<Body, _>(
                 browser.clone(),
                 ordinary_config(),
                 WeakScope::detached(),
@@ -1678,12 +2005,31 @@ async fn native_h3_mitm_failure_and_cancellation_end_both_hops_as_internal_error
             .unwrap();
             let _driver = spawn(driver.run());
             if cancel {
-                sender.peer_settings().await.unwrap();
+                let request = Request::builder()
+                    .method(Method::CONNECT)
+                    .uri(Uri::parse_authority_form("localhost:443").unwrap())
+                    .body(Body::empty())
+                    .unwrap();
+                let (response, _origin_stream) =
+                    tokio::join!(sender.send_request(request), async {
+                        let (request, response) =
+                            origin_http.accept().await.unwrap().resolve().await.unwrap();
+                        let upgrade = handle_upgrade(&request);
+                        response
+                            .send_response(Response::new(Body::empty()))
+                            .await
+                            .unwrap();
+                        upgrade.await.unwrap()
+                    });
+                let _browser_stream = handle_upgrade(&response.unwrap()).await.unwrap();
+                assert_eq!(observed.recv().await, Some("started"));
                 relay.abort();
+                assert_relay_ended([&browser, &origin]).await;
+                assert_eq!(observed.recv().await, Some("dropped"));
             } else {
                 relay.await.unwrap().unwrap_err();
+                assert_relay_ended([&browser, &origin]).await;
             }
-            assert_relay_ended([&browser, &origin]).await;
         }
     })
     .await
@@ -1783,6 +2129,7 @@ async fn native_h3_mitm_fits_client_settings_to_egress_budgets_and_capabilities(
             "table capacity",
             "blocked streams",
             "datagrams",
+            "asymmetric datagram policy",
             "extension",
             "egress profile",
         ] {
@@ -1829,6 +2176,13 @@ async fn native_h3_mitm_fits_client_settings_to_egress_budgets_and_capabilities(
                         .unwrap();
                 }
                 "datagrams" => literal.set(SettingId::H3_DATAGRAM, 1).unwrap(),
+                "asymmetric datagram policy" => {
+                    literal.set(SettingId::H3_DATAGRAM, 1).unwrap();
+                    egress_config.datagrams = Config::default().datagrams;
+                    assert!(
+                        egress_config.datagrams.is_some() && egress.max_datagram_size().is_some()
+                    );
+                }
                 "extension" => literal.set(SettingId::new(0xface), 1).unwrap(),
                 "egress profile" => {
                     let profile =
@@ -1863,6 +2217,12 @@ async fn native_h3_mitm_fits_client_settings_to_egress_budgets_and_capabilities(
                 expected,
                 "{case}: origin SETTINGS"
             );
+            if case == "asymmetric datagram policy" {
+                assert!(
+                    !sender.peer_settings().await.unwrap().h3_datagram(),
+                    "{case}: browser SETTINGS",
+                );
+            }
             relay.abort();
             drop(sender);
             for endpoint in [

@@ -51,35 +51,33 @@ async fn request_policy_selects_sessions_and_preserves_matcher_metadata() {
                     .contains::<HttpDatagrams>(),
                 allowed
             );
-            if version != Version::HTTP_3 {
-                let mut input = request(version);
-                if allowed {
-                    input
-                        .headers_mut()
-                        .insert("x-allow-tunnel", "yes".parse().unwrap());
-                }
-                // The selected service is caller-owned; it need not be HttpDatagramRelay.
-                let matched = ConnectUdpRelayRequestMatcher::new("custom relay")
-                    .with_matcher(policy.clone())
-                    .match_service(input)
+            let mut input = request(version);
+            if allowed {
+                input
+                    .headers_mut()
+                    .insert("x-allow-tunnel", "yes".parse().unwrap());
+            }
+            // The selected service is caller-owned; it need not be HttpDatagramRelay.
+            let matched = ConnectUdpRelayRequestMatcher::new("custom relay")
+                .with_matcher(policy.clone())
+                .match_service(input)
+                .await
+                .unwrap();
+            assert_eq!(
+                matched.input.extensions().contains::<HttpDatagrams>(),
+                allowed
+            );
+            if let Some(response_matcher) = matched.service {
+                assert!(allowed);
+                let selected = response_matcher
+                    .into_match_service(
+                        capsule_response::<Body>(version, &Protocol::CONNECT_UDP).unwrap(),
+                    )
                     .await
                     .unwrap();
-                assert_eq!(
-                    matched.input.extensions().contains::<HttpDatagrams>(),
-                    allowed
-                );
-                if let Some(response_matcher) = matched.service {
-                    assert!(allowed);
-                    let selected = response_matcher
-                        .into_match_service(
-                            capsule_response::<Body>(version, &Protocol::CONNECT_UDP).unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(selected.service, Some("custom relay"));
-                } else {
-                    assert!(!allowed);
-                }
+                assert_eq!(selected.service, Some("custom relay"));
+            } else {
+                assert!(!allowed);
             }
         }
     }
@@ -138,20 +136,18 @@ async fn custom_templates_and_each_carrier_are_selected_only_after_acceptance() 
             }));
         let response = service.serve(request(version)).await.unwrap();
         assert!(response.extensions().contains::<HttpDatagrams>());
-        if version != Version::HTTP_3 {
-            let selected = ConnectUdpRelayRequestMatcher::default_with_scope(WeakScope::detached())
-                .match_service(request(version))
-                .await
-                .unwrap();
-            assert!(selected.input.extensions().contains::<HttpDatagrams>());
-            let response = selected
-                .service
-                .unwrap()
-                .match_service(capsule_response::<Body>(version, &Protocol::CONNECT_UDP).unwrap())
-                .await
-                .unwrap();
-            assert!(response.service.is_some());
-        }
+        let selected = ConnectUdpRelayRequestMatcher::default_with_scope(WeakScope::detached())
+            .match_service(request(version))
+            .await
+            .unwrap();
+        assert!(selected.input.extensions().contains::<HttpDatagrams>());
+        let response = selected
+            .service
+            .unwrap()
+            .match_service(capsule_response::<Body>(version, &Protocol::CONNECT_UDP).unwrap())
+            .await
+            .unwrap();
+        assert!(response.service.is_some());
     }
 }
 
@@ -180,21 +176,19 @@ async fn successful_tunnel_responses_preserve_ignorable_fields() {
             let output = service.serve(request(version)).await.unwrap();
             assert!(output.extensions().self_contains::<HttpDatagrams>());
             assert_eq!(output.headers().get(&name).unwrap(), value);
-            if version != Version::HTTP_3 {
-                let matcher = ConnectUdpRelayRequestMatcher::new("relay")
-                    .match_service(request(version))
-                    .await
-                    .unwrap()
-                    .service
-                    .unwrap();
-                for output in [
-                    matcher.match_service(response()).await.unwrap(),
-                    matcher.into_match_service(response()).await.unwrap(),
-                ] {
-                    assert_eq!(output.service, Some("relay"));
-                    assert!(output.input.extensions().self_contains::<HttpDatagrams>());
-                    assert_eq!(output.input.headers().get(&name).unwrap(), value);
-                }
+            let matcher = ConnectUdpRelayRequestMatcher::new("relay")
+                .match_service(request(version))
+                .await
+                .unwrap()
+                .service
+                .unwrap();
+            for output in [
+                matcher.match_service(response()).await.unwrap(),
+                matcher.into_match_service(response()).await.unwrap(),
+            ] {
+                assert_eq!(output.service, Some("relay"));
+                assert!(output.input.extensions().self_contains::<HttpDatagrams>());
+                assert_eq!(output.input.headers().get(&name).unwrap(), value);
             }
         }
     }

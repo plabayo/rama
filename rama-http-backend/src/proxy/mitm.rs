@@ -4,7 +4,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::ExtensionsRef,
-    graceful::{Cause, Scope, WeakScope, enter_scope_with},
+    graceful::{Cause, Scope, WeakScope, attach_scope, enter_scope_with},
     io::{AbortableIo, Bridge, BridgeIo, Io, rewind::Rewind},
     layer::ArcLayer,
     matcher::Matcher,
@@ -16,9 +16,10 @@ use rama_http::{
     conn::{H2ClientContextParams, H2ServerContextParams, H2SettingsLimits, TargetHttpVersion},
     header::{self, trailer::ForbiddenTrailers},
     headers::{DateNow, HeaderMapExt as _},
-    io::upgrade::OnUpgrade,
+    io::upgrade::{OnUpgrade, Upgraded},
     layer::{
         remove_header::{RemoveRequestHeaderLayer, RemoveResponseHeaderLayer},
+        upgrade::mitm::UpgradeDispatch,
         validate_request::{BoundAuthority, ValidateRequest, ValidateRequestHeaderLayer},
     },
     service::web::response::IntoResponse,
@@ -41,9 +42,10 @@ use rama_http_types::proto::{
 use rama_net::{
     client::EstablishedClientConnection,
     conn::{ConnectionHealth, ConnectionHealthWatcher},
+    proxy::IoForwardService,
     uri::Uri,
 };
-use rama_utils::{octets::mib_u32, time::deadline_after};
+use rama_utils::{guard::DropGuard, octets::mib_u32, time::deadline_after};
 use tokio::{
     sync::{Mutex, watch},
     time::Instant,
@@ -53,6 +55,8 @@ use crate::{
     client::{HttpClientService, SendAttempts, http_connect, http2_eager_handshake},
     server::HttpServer,
 };
+
+use super::upgrade::UpgradeFallback;
 
 /// Default hard cap on how long we wait for the upstream's initial h2
 /// SETTINGS frame during eager egress handshake before giving up and
@@ -221,6 +225,7 @@ pub type DefaultMiddleware = ArcLayer;
 pub struct HttpMitmRelay<M = DefaultMiddleware, P = bool> {
     http_server: HttpServer<AutoConnBuilder>,
     middleware: M,
+    upgrade_fallback: UpgradeFallback,
     error_response: ErrorResponse,
     authority: Option<BoundAuthority<P>>,
     scope: WeakScope,
@@ -251,6 +256,7 @@ impl HttpMitmRelay {
         Self {
             http_server,
             middleware: ArcLayer::new(),
+            upgrade_fallback: UpgradeFallback::new(IoForwardService::new(scope.clone())),
             scope,
             error_response: ErrorResponse::default(),
             authority: None,
@@ -263,6 +269,20 @@ impl HttpMitmRelay {
 }
 
 impl<M, P> HttpMitmRelay<M, P> {
+    /// Set the byte relay for accepted upgrades that middleware has not claimed.
+    ///
+    /// The fallback runs after the handshake response is sent. By default it
+    /// forwards bytes in both directions. An explicit upgrade middleware match
+    /// takes precedence.
+    #[must_use]
+    pub fn with_upgrade_fallback<F>(mut self, fallback: F) -> Self
+    where
+        F: Service<BridgeIo<Upgraded, Upgraded>, Error: Into<BoxError>>,
+    {
+        self.upgrade_fallback = UpgradeFallback::new(fallback);
+        self
+    }
+
     /// Customize the status, headers and body of a relay error using the ingress request and failure reason.
     /// The default response is a dated 502 Bad Gateway. The relay retains control of
     /// connection closure and retry-safe HTTP/2 stream resets.
@@ -284,6 +304,7 @@ impl<M, P> HttpMitmRelay<M, P> {
     pub fn with_bound_authority<Q>(self, authority: BoundAuthority<Q>) -> HttpMitmRelay<M, Q> {
         HttpMitmRelay {
             http_server: self.http_server,
+            upgrade_fallback: self.upgrade_fallback,
             error_response: self.error_response,
             middleware: self.middleware,
             authority: Some(authority),
@@ -304,6 +325,7 @@ impl<M, P> HttpMitmRelay<M, P> {
     pub fn with_http_middleware<N>(self, middleware: N) -> HttpMitmRelay<N, P> {
         HttpMitmRelay {
             http_server: self.http_server,
+            upgrade_fallback: self.upgrade_fallback,
             error_response: ErrorResponse {
                 abort_on_middleware_error: true,
                 ..self.error_response
@@ -556,9 +578,9 @@ where
                 ValidateRequestHeaderLayer::custom(self.authority.clone()),
             )
                 .layer(conn);
-            Arc::new(Mutex::new(RelayState::Http2 { client, health }))
+            RelayState::Http2 { client, health }
         } else {
-            Arc::new(Mutex::new(RelayState::new(
+            RelayState::new(
                 egress_stream,
                 (
                     RemoveRequestHeaderLayer::hop_by_hop(),
@@ -566,7 +588,7 @@ where
                     RemoveResponseHeaderLayer::hop_by_hop(),
                     ValidateRequestHeaderLayer::custom(self.authority.clone()),
                 ),
-            )))
+            )
         };
 
         let forbidden_trailers = self.forbidden_trailers.clone();
@@ -584,6 +606,9 @@ where
         };
         // Aborting the relay scope cuts the ingress: its I/O, and the server's connection with it.
         let close_ingress = relay_scope.clone_weak();
+        let abort_on_drop = close_ingress.clone();
+        let mut abort_on_drop = DropGuard::new(move || abort_on_drop.abort(CLOSE_INGRESS));
+        let relay_state = Arc::new((Mutex::new(relay_state), self.upgrade_fallback.clone()));
         let result = http_server
             .serve(
                 AbortableIo::new(&relay_scope, ingress_stream),
@@ -602,8 +627,10 @@ where
                             Err(response) => return Ok(response),
                         };
                         let version = req.version();
-                        let resp = handle_relay_request(
-                            &relay_state,
+                        let upgrade = begin_upgrade(&req, &close_ingress);
+                        let (relay_state, forwarding) = &*relay_state;
+                        let mut resp = handle_relay_request(
+                            relay_state,
                             req,
                             scope,
                             close_ingress,
@@ -611,6 +638,7 @@ where
                             &error_response,
                         )
                         .await;
+                        finish_upgrade(upgrade, &mut resp, forwarding);
                         // Hop sanitation has already consumed received framing headers.
                         // Use decoder metadata, while respecting framing originated by middleware.
                         if matches!(version, Version::HTTP_10 | Version::HTTP_11)
@@ -632,11 +660,45 @@ where
             )
             .await
             .context("serve HTTP MITM relay");
-        drop(relay_scope);
+        if result.is_ok() {
+            // HTTP/1 can hand off both sockets before the relay task ends.
+            _ = relay_scope.join().await;
+            abort_on_drop.disarm();
+        }
 
         tracing::debug!("HTTP MITM Relay: Shutdown: done");
         result
     }
+}
+
+fn begin_upgrade(req: &Request, close_ingress: &WeakScope) -> Option<(UpgradeDispatch, Scope)> {
+    let upgrade = UpgradeDispatch::begin(req)?;
+    let scope = close_ingress.try_hold().ok()?;
+    attach_scope(req.extensions(), &scope);
+    Some((upgrade, scope))
+}
+
+fn finish_upgrade(
+    upgrade: Option<(UpgradeDispatch, Scope)>,
+    response: &mut Response,
+    forwarding: &UpgradeFallback,
+) {
+    let Some((upgrade, scope)) = upgrade else {
+        return;
+    };
+    let Some(fallback) = upgrade.finish(response) else {
+        return;
+    };
+    let forwarding = forwarding.0.clone();
+    scope.into_spawn_task(async move {
+        let result = match fallback.await {
+            Ok(bridge) => forwarding.serve(bridge).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error, "HTTP MITM relay upgrade failed");
+        }
+    });
 }
 
 /// Why a relay cuts its ingress on its own.
@@ -735,7 +797,7 @@ where
 }
 
 async fn handle_relay_request<Egress, Middleware>(
-    relay_state: &Arc<Mutex<RelayState<Egress, Middleware>>>,
+    relay_state: &Mutex<RelayState<Egress, Middleware>>,
     req: Request,
     scope: WeakScope,
     close_ingress: WeakScope,
@@ -1196,6 +1258,42 @@ mod tests {
                 );
                 assert_eq!(response.status(), status, "{version:?} {method} {uri}");
             }
+        }
+    }
+
+    #[test]
+    fn configured_middleware_failure_refuses_upgrade_and_only_aborts_http1() {
+        let connect = Uri::parse_authority_form("origin.example:443").unwrap();
+        let switch = "http://origin.example/switch".parse().unwrap();
+        for (version, method, uri, offered) in [
+            (Version::HTTP_11, Method::CONNECT, &connect, StatusCode::OK),
+            (
+                Version::HTTP_11,
+                Method::GET,
+                &switch,
+                StatusCode::SWITCHING_PROTOCOLS,
+            ),
+            (Version::HTTP_2, Method::CONNECT, &connect, StatusCode::OK),
+        ] {
+            let ingress = Scope::new();
+            let relay = HttpMitmRelay::new(ingress.clone_weak())
+                .with_http_middleware(ArcLayer::new())
+                .with_error_response(move |_| {
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = offered;
+                    response
+                });
+            let response = relay.error_response.build(
+                RelayErrorContext {
+                    version,
+                    method: &method,
+                    uri,
+                    reason: RelayErrorReason::RequestFailed,
+                },
+                &ingress.clone_weak(),
+            );
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(ingress.is_aborted(), version == Version::HTTP_11);
         }
     }
 

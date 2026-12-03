@@ -13,6 +13,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -21,12 +25,14 @@ use rama_core::{
     Service, ServiceInput,
     error::BoxError,
     graceful::WeakScope,
-    io::Bridge,
+    io::{Bridge, BridgeIo},
     layer::{ArcLayer, MapOutputLayer},
+    service::service_fn,
 };
 use rama_http::{
     HeaderValue, Response,
     header::{self, trailer::ForbiddenTrailers},
+    io::upgrade::Upgraded,
     layer::map_response_body::MapResponseBodyLayer,
 };
 use rama_http_backend::proxy::mitm::HttpMitmRelay;
@@ -94,6 +100,7 @@ struct Relay {
     client: BufReader<DuplexStream>,
     upstream: BufReader<DuplexStream>,
     fail_upstream: Option<oneshot::Sender<()>>,
+    fallback_calls: Arc<AtomicUsize>,
     done: JoinHandle<Result<(), BoxError>>,
 }
 
@@ -126,6 +133,8 @@ impl Relay {
         let (client, ingress) = tokio::io::duplex(4096);
         let (egress, upstream) = tokio::io::duplex(4096);
         let (fail_upstream, fail) = oneshot::channel();
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let unexpected_fallback = fallback_calls.clone();
         let done = tokio::spawn(async move {
             let io = Bridge::io(
                 MockSocket::new(ingress),
@@ -135,7 +144,12 @@ impl Relay {
                     failed: false,
                 }),
             );
-            let mut relay = HttpMitmRelay::new(WeakScope::detached());
+            let mut relay = HttpMitmRelay::new(WeakScope::detached()).with_upgrade_fallback(
+                service_fn(move |_: BridgeIo<Upgraded, Upgraded>| {
+                    unexpected_fallback.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(Err::<(), _>(io::Error::other("unexpected upgrade")))
+                }),
+            );
             if let Some(forbidden_trailers) = forbidden_trailers {
                 relay.set_forbidden_trailers(forbidden_trailers);
             }
@@ -157,6 +171,7 @@ impl Relay {
             client: BufReader::new(client),
             upstream: BufReader::new(upstream),
             fail_upstream: Some(fail_upstream),
+            fallback_calls,
             done,
         }
     }
@@ -371,7 +386,9 @@ async fn relayed_trailers_keep_forbidden_fields_but_never_framing() {
             !trailers.to_ascii_lowercase().contains("content-length"),
             "{trailers:?}"
         );
+        let fallback_calls = relay.fallback_calls.clone();
         relay.finish(false).await;
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -980,7 +997,9 @@ async fn expect_continue_allows_incremental_request_body() {
     assert_framing(&head, "1.1", false, Some(0));
     relay.request("1.1", "GET", b"").await;
     relay.response_head("1.1", "Content-Length: 0\r\n").await;
+    let fallback_calls = relay.fallback_calls.clone();
     relay.finish(false).await;
+    assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(start_paused = true)]

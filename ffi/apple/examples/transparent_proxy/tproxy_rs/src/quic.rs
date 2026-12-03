@@ -14,7 +14,7 @@ use rama::{
     graceful::WeakScope,
     http::{
         HeaderName, HeaderValue,
-        layer::set_header::SetResponseHeaderLayer,
+        layer::{set_header::SetResponseHeaderLayer, upgrade::mitm::HttpUpgradeMitmRelayLayer},
         proxy::{h3::Http3MitmRelay, mitm::DefaultErrorResponse},
     },
     layer::{ArcLayer, ConsumeErrLayer},
@@ -189,20 +189,16 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
                         rama::http::core::h3::connection::Config::default()
                             .configure_transport(&mut transport)?;
                         let transport = Arc::new(transport);
-                        let h3 = Http3MitmRelay::new(scope.clone())
-                            .with_datagram_relay(rama::proxy::masque::connect_udp::mitm::relay(
-                                scope.clone(),
-                            ))
-                            .with_http_middleware((
-                                ConsumeErrLayer::trace_as_debug()
-                                    .with_response(DefaultErrorResponse),
-                                SetResponseHeaderLayer::overriding(
-                                    HeaderName::from_static("x-rama-mitm"),
-                                    HeaderValue::from_static("h3"),
-                                ),
-                                rama::proxy::masque::connect_udp::mitm::ConnectUdpMitmLayer::new(),
-                                ArcLayer::new(),
-                            ));
+                        let connect_udp = rama::proxy::masque::connect_udp::mitm::ConnectUdpRelayRequestMatcher::default_with_scope(scope.clone());
+                        let h3 = Http3MitmRelay::new(scope.clone()).with_http_middleware((
+                            ConsumeErrLayer::trace_as_debug().with_response(DefaultErrorResponse),
+                            SetResponseHeaderLayer::overriding(
+                                HeaderName::from_static("x-rama-mitm"),
+                                HeaderValue::from_static("h3"),
+                            ),
+                            HttpUpgradeMitmRelayLayer::new(scope.clone(), connect_udp),
+                            ArcLayer::new(),
+                        ));
                         // Use the same connector and original policy extensions as the initial
                         // bridge. A global path hint must never create a direct-routing bypass.
                         let target = input
