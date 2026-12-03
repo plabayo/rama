@@ -16,7 +16,7 @@ use rama::{
         stream::Socket as _,
     },
     quic::{
-        Connection,
+        ClientPath, Connection,
         proto::VarInt,
         proxy::{
             AssociationLimits, PeekQuicClientHelloService, QuicAdmissionLayer,
@@ -50,13 +50,13 @@ fn n(value: usize) -> NonZeroUsize {
 #[derive(Clone)]
 struct Observe(Arc<Mutex<Option<QuicIo<Connection>>>>);
 
-impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for Observe {
+impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection<ClientPath>>>> for Observe {
     type Output = ();
     type Error = BoxError;
 
     async fn serve(
         &self,
-        input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
+        input: Bridge<QuicIo<Connection>, QuicIo<Connection<ClientPath>>>,
     ) -> Result<(), BoxError> {
         *self.0.lock() = Some(input.ingress.clone());
         QuicRelay::new(VarInt::from_u32(1)).serve(input).await
