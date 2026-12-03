@@ -276,7 +276,7 @@ mod test {
         extensions::ExtensionsRef,
         graceful::{Scope, attach_scope},
         io::{
-            BridgeIo,
+            Bridge, BridgeIo,
             peek::{PeekCutoff, PeekCutoffError, PeekPrefixedIo},
         },
     };
@@ -708,7 +708,10 @@ mod test {
 
         let router = Socks5PeekRouter::new(service_fn(async || Ok::<_, Infallible>(Vec::new())))
             .with_fallback(service_fn(
-                move |BridgeIo(mut ingress, mut egress): BridgeIo<
+                move |Bridge {
+                          mut ingress,
+                          mut egress,
+                      }: BridgeIo<
                     Socks5PrefixedIo<ServiceInput<DuplexStream>>,
                     PeekPrefixedIo<DuplexStream>,
                 >| {
@@ -726,7 +729,7 @@ mod test {
             ));
         let serve = tokio::spawn(async move {
             router
-                .serve(BridgeIo(ServiceInput::new(ingress), egress))
+                .serve(Bridge::io(ServiceInput::new(ingress), egress))
                 .await
                 .unwrap()
         });

@@ -12,7 +12,7 @@ use rama::{
     extensions::ExtensionsRef,
     graceful::WeakScope,
     http::{Body, client::ProxyConnector},
-    io::BridgeIo,
+    io::{Bridge, QuicIo},
     net::{
         Protocol,
         address::{Host, ProxyPathTemplate},
@@ -131,15 +131,18 @@ pub(super) struct ObserveQuicConnectionService<S> {
     pub(super) inner: S,
 }
 
-impl<S> Service<BridgeIo<Connection, Connection>> for ObserveQuicConnectionService<S>
+impl<S> Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for ObserveQuicConnectionService<S>
 where
-    S: Service<BridgeIo<Connection, Connection>>,
+    S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>>,
 {
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, input: BridgeIo<Connection, Connection>) -> Result<S::Output, S::Error> {
-        let BridgeIo(ingress, _) = &input;
+    async fn serve(
+        &self,
+        input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
+    ) -> Result<S::Output, S::Error> {
+        let Bridge { ingress, .. } = &input;
         let id = self.capture.begin_connection_if_enabled(
             Some(SocketAddresses {
                 local_address: None,

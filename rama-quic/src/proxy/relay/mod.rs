@@ -17,7 +17,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _},
     extensions::ExtensionsRef as _,
     futures::{StreamExt as _, stream::FuturesUnordered},
-    io::BridgeIo,
+    io::{Bridge, QuicIo},
 };
 use rama_net::tls::ApplicationProtocol;
 use rama_quic_proto::{Side, VarInt};
@@ -30,7 +30,7 @@ use crate::{
 
 /// Relay dedicated QUIC connections through Rama's ordinary service boundary.
 ///
-/// The input is [`BridgeIo<Connection, Connection>`]: ingress is the server
+/// The input is [`Bridge<QuicIo<Connection>, QuicIo<Connection>>`]: ingress is the server
 /// connection and egress is the client connection. This service forwards streams
 /// and optional connection datagrams after both handshakes complete; interception
 /// and certificate negotiation belong to the preceding handshake service.
@@ -226,7 +226,7 @@ impl QuicRelay {
     }
 }
 
-impl Service<BridgeIo<Connection, Connection>> for QuicRelay {
+impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicRelay {
     type Output = ();
     type Error = BoxError;
 
@@ -245,7 +245,7 @@ impl Service<BridgeIo<Connection, Connection>> for QuicRelay {
     /// transport errors belonging to that independent connection.
     fn serve(
         &self,
-        BridgeIo(ingress, egress): BridgeIo<Connection, Connection>,
+        Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> impl Future<Output = Result<(), BoxError>> + Send + '_ {
         let guard = CloseOnDrop {
             ingress,
@@ -259,8 +259,8 @@ impl Service<BridgeIo<Connection, Connection>> for QuicRelay {
 }
 
 struct CloseOnDrop {
-    ingress: Connection,
-    egress: Connection,
+    ingress: QuicIo<Connection>,
+    egress: QuicIo<Connection>,
     code: VarInt,
 }
 

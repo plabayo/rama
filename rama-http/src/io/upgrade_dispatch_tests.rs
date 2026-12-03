@@ -13,7 +13,7 @@ use rama_core::{
     ServiceInput,
     bytes::Bytes,
     extensions::{Extension, ExtensionsRef},
-    io::BridgeIo,
+    io::Bridge,
 };
 use tokio::io::AsyncReadExt as _;
 
@@ -77,7 +77,7 @@ async fn dispatch_waits_for_unpolled_ingress_helpers_until_its_decision() {
             let fallback = dispatch.finish(&mut response).unwrap();
             ingress.fulfill(tagged("ingress"));
             origin.fulfill(tagged("origin"));
-            let BridgeIo(ingress, _) = promptly(fallback).await.unwrap();
+            let Bridge { ingress, .. } = promptly(fallback).await.unwrap();
             assert_eq!(
                 ingress.extensions().get_ref::<Label>(),
                 Some(&Label("ingress"))
@@ -291,7 +291,10 @@ async fn unclaimed_final_response_produces_the_default_tunnel() {
     let pair = dispatch.finish(&mut response(upgrade)).unwrap();
     ingress.fulfill(tagged("ingress"));
     origin.fulfill(tagged("origin"));
-    let BridgeIo(ingress, origin) = promptly(pair).await.unwrap();
+    let Bridge {
+        ingress,
+        egress: origin,
+    } = promptly(pair).await.unwrap();
     assert_eq!(
         ingress.extensions().get_ref::<Label>(),
         Some(&Label("ingress"))
@@ -404,7 +407,10 @@ async fn only_polling_an_upgrade_clone_prevents_fallback_from_taking_it() {
                 Some(&Label("origin"))
             );
         } else {
-            let BridgeIo(ingress, origin) = promptly(fallback.unwrap()).await.unwrap();
+            let Bridge {
+                ingress,
+                egress: origin,
+            } = promptly(fallback.unwrap()).await.unwrap();
             assert_eq!(
                 ingress.extensions().get_ref::<Label>(),
                 Some(&Label("ingress"))
@@ -444,7 +450,7 @@ async fn fallback_respects_an_active_standalone_origin_waiter() {
             let fallback = dispatch.finish(&mut response).unwrap();
             ingress.fulfill(tagged("ingress"));
             origin.fulfill(tagged("origin"));
-            let BridgeIo(_, origin) = promptly(fallback).await.unwrap();
+            let Bridge { egress: origin, .. } = promptly(fallback).await.unwrap();
             assert_eq!(
                 origin.extensions().get_ref::<Label>(),
                 Some(&Label("origin"))
@@ -486,7 +492,7 @@ async fn cancelling_an_ingress_waiter_restores_the_stream_at_either_side_of_disp
             let fallback = dispatch.finish(&mut response).unwrap();
             ingress.fulfill(tagged("ingress"));
             origin.fulfill(tagged("origin"));
-            let BridgeIo(ingress, _) = promptly(fallback).await.unwrap();
+            let Bridge { ingress, .. } = promptly(fallback).await.unwrap();
             assert_eq!(
                 ingress.extensions().get_ref::<Label>(),
                 Some(&Label("ingress"))
@@ -527,7 +533,7 @@ async fn fallback_respects_an_unpolled_origin_helper_until_it_is_dropped() {
             let fallback = dispatch.finish(&mut response).unwrap();
             ingress.fulfill(tagged("ingress"));
             origin.fulfill(tagged("origin"));
-            let BridgeIo(_, origin) = promptly(fallback).await.unwrap();
+            let Bridge { egress: origin, .. } = promptly(fallback).await.unwrap();
             assert_eq!(
                 origin.extensions().get_ref::<Label>(),
                 Some(&Label("origin"))

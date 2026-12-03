@@ -14,7 +14,7 @@ use crate::{
     ServiceInput,
     extensions::ExtensionsRef,
     graceful::{Cause, Scope, attach_scope},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::service_fn,
 };
 
@@ -33,7 +33,7 @@ fn bridge() -> (BridgeIo<Ingress, DuplexStream>, Ends) {
     let (client, ingress) = duplex(1024);
     let (server, egress) = duplex(1024);
     (
-        BridgeIo(ServiceInput::new(ingress), egress),
+        Bridge::io(ServiceInput::new(ingress), egress),
         Ends { client, server },
     )
 }
@@ -45,7 +45,10 @@ fn magic(buffer: &[u8]) -> PeekVerdict<()> {
 /// Reads what the service sees once both peers closed: (side, ingress, egress).
 async fn drain(
     side: &'static str,
-    BridgeIo(mut ingress, mut egress): Peeked,
+    Bridge {
+        mut ingress,
+        mut egress,
+    }: Peeked,
 ) -> Result<(&'static str, Vec<u8>, Vec<u8>), io::Error> {
     let mut i = Vec::new();
     let mut e = Vec::new();
@@ -83,7 +86,7 @@ fn egress_only_router<E: PeekEgressPredicate + Clone + 'static>(
 ) -> impl Service<BridgeIo<Ingress, DuplexStream>, Output = (&'static str, Vec<u8>), Error = BoxError>
 {
     let read_egress = move |side: &'static str| {
-        service_fn(move |BridgeIo(_ingress, mut egress): Peeked| async move {
+        service_fn(move |Bridge { mut egress, .. }: Peeked| async move {
             let mut bytes = vec![0; egress_len];
             egress.read_exact(&mut bytes).await?;
             Ok::<_, io::Error>((side, bytes))
@@ -180,7 +183,7 @@ async fn egress_read_error_counts_as_closed() {
         ),
     ] {
         let (_client, ingress) = duplex(64);
-        let input = BridgeIo(ServiceInput::new(ingress), FailingEgress);
+        let input = Bridge::io(ServiceInput::new(ingress), FailingEgress);
         let result = PeekRouter::new(magic, side("accepted"))
             .with_egress_predicate(PeekEgressPrefix::new(b"OK"))
             .with_peek_policy(policy)
@@ -275,7 +278,7 @@ async fn egress_one_byte_below_its_limit_keeps_reading() {
     let (input, mut ends) = bridge();
     ends.server.write_all(b"012").await.unwrap();
     let read_egress = |side: &'static str| {
-        service_fn(move |BridgeIo(_ingress, mut egress): Peeked| async move {
+        service_fn(move |Bridge { mut egress, .. }: Peeked| async move {
             let mut bytes = [0; 4];
             egress.read_exact(&mut bytes).await?;
             Ok::<_, io::Error>((side, bytes))
@@ -386,7 +389,7 @@ async fn cancelled_peek_scope_applies_the_policy() {
     ] {
         let (input, ends) = bridge();
         attach_scope(
-            input.0.extensions(),
+            input.ingress.extensions(),
             &Scope::new().with_timeout(Duration::from_secs(30)),
         );
         let router = PeekRouter::new(
@@ -419,7 +422,7 @@ async fn cancelled_peek_scope_applies_the_policy() {
 async fn aborted_peek_scope_fails_with_its_cause() {
     let (input, _ends) = bridge();
     let scope = Scope::new();
-    attach_scope(input.0.extensions(), &scope);
+    attach_scope(input.ingress.extensions(), &scope);
     let serve = Box::pin(async move { router(PeekEgressPrefix::new(b"OK")).serve(input).await });
     tokio::task::yield_now().await;
     scope.abort(Cause::Reason("shutdown"));
@@ -433,7 +436,7 @@ async fn aborted_peek_scope_fails_with_its_cause() {
 async fn chained_peekers_share_one_scope_and_replay_the_same_egress() {
     let (input, mut ends) = bridge();
     attach_scope(
-        input.0.extensions(),
+        input.ingress.extensions(),
         &Scope::new().with_timeout(Duration::from_secs(30)),
     );
     const GREETING: &[u8] = b"220 smtp\r\n";
@@ -449,7 +452,7 @@ async fn chained_peekers_share_one_scope_and_replay_the_same_egress() {
     )
     .with_egress_predicate(PeekEgressPrefix::new(b"PONG"))
     .with_fallback(service_fn(
-        async |BridgeIo(_ingress, mut e): BridgeIo<
+        async |Bridge { egress: mut e, .. }: BridgeIo<
             PeekPrefixedIo<PeekPrefixedIo<Ingress>>,
             PeekPrefixedIo<PeekPrefixedIo<DuplexStream>>,
         >| {
@@ -479,7 +482,7 @@ async fn chained_peekers_share_one_scope_and_replay_the_same_egress() {
 async fn abort_wins_over_a_pending_egress_cutoff() {
     let (input, mut ends) = bridge();
     let scope = Scope::new();
-    attach_scope(input.0.extensions(), &scope);
+    attach_scope(input.ingress.extensions(), &scope);
     let router = PeekRouter::new(magic, service_fn(accepted))
         .with_egress_predicate(PeekEgressPrefix::new(b"OK"))
         .with_peek_policy(
@@ -526,7 +529,7 @@ async fn waived_mismatch_is_evaluated_again_once_the_client_starts() {
 async fn cancel_waived_at_partial_keeps_waiting_with_a_waived_mismatch_until_abort() {
     let (input, mut ends) = bridge();
     let scope = Scope::new();
-    attach_scope(input.0.extensions(), &scope);
+    attach_scope(input.ingress.extensions(), &scope);
     let router = PeekRouter::new(magic, service_fn(accepted))
         .with_egress_predicate(PeekEgressPrefix::new(b"OK"))
         .with_peek_policy(PeekPolicy::FAIL_OPEN.with_cancelled_partial(PeekAction::Wait))
@@ -550,7 +553,7 @@ async fn relay_after_the_verdict_is_not_cut_off_by_the_peek() {
     // the peek observes the scope the flow runs in; it never cancels it
     let (input, mut ends) = bridge();
     let scope = Scope::new();
-    attach_scope(input.0.extensions(), &scope);
+    attach_scope(input.ingress.extensions(), &scope);
     ends.client.write_all(b"MAGIC").await.unwrap();
     let router = PeekRouter::new(
         magic,
@@ -570,7 +573,7 @@ async fn egress_writes_flush_and_shutdown_pass_through_while_a_prefix_is_pending
     ends.server.write_all(b"OK").await.unwrap();
     let router = PeekRouter::new(
         magic,
-        service_fn(async |BridgeIo(_i, mut e): Peeked| {
+        service_fn(async |Bridge { egress: mut e, .. }: Peeked| {
             e.write_all(b"hello").await?;
             let written = e.write_vectored(&[io::IoSlice::new(b" world")]).await?;
             assert_eq!(6, written);
@@ -621,7 +624,10 @@ async fn replay_survives_byte_at_a_time_delivery_across_three_peekers() {
         )
         .with_egress_predicate(PeekEgressPrefix::new(b"3"))
         .with_fallback(service_fn(
-            async |BridgeIo(mut i, mut e): BridgeIo<L3, E3>| {
+            async |Bridge {
+                       ingress: mut i,
+                       egress: mut e,
+                   }: BridgeIo<L3, E3>| {
                 let mut ingress = vec![0u8; request.len()];
                 let mut egress = vec![0u8; greeting.len()];
                 e.read_exact(&mut egress).await?;

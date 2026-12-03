@@ -12,7 +12,7 @@
 
 use divan::counter::BytesCount;
 use rama::{
-    Service as _, ServiceInput, graceful::WeakScope, io::BridgeIo, net::proxy::IoForwardService,
+    Service as _, ServiceInput, graceful::WeakScope, io::Bridge, net::proxy::IoForwardService,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -34,7 +34,7 @@ fn relay(runtime: &tokio::runtime::Runtime) -> (DuplexStream, DuplexStream) {
     let (origin, origin_side) = duplex(64 * 1024);
     runtime.spawn(async move {
         _ = IoForwardService::new(WeakScope::detached())
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 ServiceInput::new(client_side),
                 ServiceInput::new(origin_side),
             ))

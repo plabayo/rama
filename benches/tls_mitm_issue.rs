@@ -105,7 +105,7 @@ fn issue_cached_hit(bencher: divan::Bencher) {
 fn relay_handshake_warm(bencher: divan::Bencher, acceptor_cache: bool) {
     use rama::{
         ServiceInput,
-        io::BridgeIo,
+        io::Bridge,
         tls::{
             boring::{
                 client::TlsConnectorData,
@@ -150,7 +150,7 @@ fn relay_handshake_warm(bencher: divan::Bencher, acceptor_cache: bool) {
         // the relay service builds this per flow as well
         let egress_cd = TlsConnectorData::try_from(&egress_config).expect("egress connector data");
         let relay_task = relay.handshake(
-            BridgeIo(
+            Bridge::io(
                 ServiceInput::new(relay_ingress),
                 ServiceInput::new(relay_egress),
             ),

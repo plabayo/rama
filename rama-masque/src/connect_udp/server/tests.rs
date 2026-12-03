@@ -906,7 +906,7 @@ mod metrics {
         ended(&collector, "upgrade_failed", 1).await;
 
         let failing = proxy(&collector, WeakScope::detached()).with_relay(service_fn(
-            |_: BridgeIo<ConnectUdpSocket, UdpPacketSocket>| async {
+            |_: Bridge<DatagramIo<ConnectUdpSocket>, DatagramIo<UdpPacketSocket>>| async {
                 Err::<(), BoxError>(BoxError::from_static_str("relay failed"))
             },
         ));
@@ -951,8 +951,8 @@ mod metrics {
         let kept = Arc::new(Mutex::new(None));
         let relay = service_fn({
             let kept = kept.clone();
-            move |io: BridgeIo<ConnectUdpSocket, UdpPacketSocket>| {
-                *kept.lock() = Some(io.0.create_sender());
+            move |io: Bridge<DatagramIo<ConnectUdpSocket>, DatagramIo<UdpPacketSocket>>| {
+                *kept.lock() = Some(io.ingress.create_sender());
                 std::future::pending::<Result<(), BoxError>>()
             }
         });

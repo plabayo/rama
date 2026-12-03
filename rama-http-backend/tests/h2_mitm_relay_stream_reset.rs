@@ -23,7 +23,7 @@ use rama_core::{
     Service,
     futures::future::join_all,
     graceful::{Scope, WeakScope},
-    io::BridgeIo,
+    io::Bridge,
     layer::ArcLayer,
 };
 use rama_http::{
@@ -119,7 +119,7 @@ async fn http2_mitm_relay_stream_reset_does_not_tear_down_ingress() {
                 ),
                 ArcLayer::new(),
             ))
-            .serve(BridgeIo(
+            .serve(Bridge::io(
                 MockSocket::new(relay_ingress_stream),
                 MockSocket::new(relay_egress_stream),
             ))

@@ -45,7 +45,7 @@ use rama::{
             },
         },
     },
-    io::BridgeIo,
+    io::Bridge,
     layer::{
         AddInputExtensionLayer, ArcLayer, HijackLayer, MapErrLayer, MapInputLayer,
         timeout::{Elapsed, Timeout},
@@ -1761,7 +1761,7 @@ async fn transparent_mitm(target: String, tls: bool) -> (String, JoinHandle<()>)
                 let Ok(egress) = tokio::net::TcpStream::connect(target.as_str()).await else {
                     return;
                 };
-                let bridge = BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress));
+                let bridge = Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress));
                 if tls {
                     _ = intercept.serve(bridge).await;
                 } else {

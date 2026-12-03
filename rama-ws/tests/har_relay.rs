@@ -15,7 +15,7 @@ use std::{
 use parking_lot::Mutex;
 use rama_core::{
     Layer, Service, ServiceInput, bytes::Bytes, error::BoxError, extensions::ExtensionsRef,
-    graceful::WeakScope, io::BridgeIo, service::service_fn,
+    graceful::WeakScope, io::Bridge, service::service_fn,
 };
 use rama_http::{
     Body, Method, Request, Response, StatusCode, Version,
@@ -122,7 +122,7 @@ async fn relay_har_records_only_final_forwarded_messages() {
     );
     let relay_task = tokio::spawn(async move {
         relay
-            .serve(BridgeIo(ingress_io, egress_io))
+            .serve(Bridge::io(ingress_io, egress_io))
             .await
             .expect("relay is infallible");
     });

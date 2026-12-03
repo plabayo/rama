@@ -1,14 +1,18 @@
 use rama_utils::macros::define_inner_service_accessors;
 use std::num::NonZeroUsize;
 
-use rama_core::{Layer, Service, extensions::ExtensionsRef};
+use rama_core::{
+    Layer, Service,
+    extensions::ExtensionsRef,
+    io::{Bridge, MessageIo},
+};
 use rama_http::inspect::{
     capture::{CaptureStore, HttpExchangeId, HttpUpgradeCaptureGuard},
     control::HttpUpgradeContext,
 };
 use rama_utils::octets::kib;
 
-use crate::handshake::mitm::{WebSocketBridge, WebSocketRelayReadAhead};
+use crate::handshake::mitm::WebSocketRelayReadAhead;
 
 /// Bind an inspector exchange to the lifetime of the actual WebSocket relay.
 ///
@@ -49,9 +53,10 @@ impl<S> CaptureWebSocketService<S> {
     define_inner_service_accessors!();
 }
 
-impl<S, Ingress, Egress> Service<WebSocketBridge<Ingress, Egress>> for CaptureWebSocketService<S>
+impl<S, Ingress, Egress> Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>
+    for CaptureWebSocketService<S>
 where
-    S: Service<WebSocketBridge<Ingress, Egress>>,
+    S: Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>,
     Ingress: ExtensionsRef + Send + 'static,
     Egress: ExtensionsRef + Send + 'static,
 {
@@ -60,7 +65,7 @@ where
 
     async fn serve(
         &self,
-        bridge: WebSocketBridge<Ingress, Egress>,
+        bridge: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         if let Some(context) = bridge
             .egress

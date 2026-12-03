@@ -98,7 +98,7 @@ fn platform_verification_and_root_denial() -> Result<(), String> {
 }
 
 fn relay_platform_verification_and_root_denial() -> Result<(), String> {
-    use rama_core::io::BridgeIo;
+    use rama_core::io::Bridge;
     use rama_tls::client::ServerVerifyMode;
     use rama_tls_boring::{
         core::{pkey::PKey, x509::X509},
@@ -144,7 +144,7 @@ fn relay_platform_verification_and_root_denial() -> Result<(), String> {
             let relay_task = tokio::spawn(async move {
                 relay
                     .handshake(
-                        BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress)),
+                        Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress)),
                         None,
                     )
                     .await

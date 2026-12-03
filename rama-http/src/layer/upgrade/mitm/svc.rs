@@ -17,7 +17,7 @@ use rama_core::{
     error_sink::{ErrorSink, TracingErrorSink},
     extensions::ExtensionsRef,
     graceful::{WeakScope, enter_scope_with, scope_context},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     matcher::service::{ServiceMatch, ServiceMatcher},
     telemetry::tracing::{self, Instrument as _},
 };
@@ -236,7 +236,7 @@ where
                             tracing::trace!(
                                 "HttpUpgradeMitmRelay: relay task: bidirectional upgrade complete: continue serving via upgrade relay svc"
                             );
-                            if let Err(err) = relay_svc.serve(BridgeIo(ingress_stream, egress_stream)).await {
+                            if let Err(err) = relay_svc.serve(Bridge::io(ingress_stream, egress_stream)).await {
                                 error_sink.sink_error(err.context("mitm relay handler failed"));
                             }
                         }.instrument(relay_upgrade_span));
@@ -343,7 +343,7 @@ mod tests {
                 .serve(req)
                 .await
                 .unwrap();
-            let BridgeIo(ingress, egress) = bounded(rx.recv()).await.unwrap();
+            let Bridge { ingress, egress } = bounded(rx.recv()).await.unwrap();
             assert_eq!(
                 ingress.extensions().get_ref::<Selected>(),
                 Some(&Selected("ingress"))
@@ -604,7 +604,10 @@ mod tests {
         final_stream.extensions().insert(Selected("final origin"));
         final_origin.fulfill(final_stream);
 
-        let BridgeIo(ingress, origin) = bounded(fallback).await.unwrap();
+        let Bridge {
+            ingress,
+            egress: origin,
+        } = bounded(fallback).await.unwrap();
         assert_eq!(
             ingress.extensions().get_ref::<Selected>(),
             Some(&Selected("ingress"))

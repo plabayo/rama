@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use rama_core::{bytes::Bytes, io::BridgeIo};
+use rama_core::{bytes::Bytes, io::Bridge};
 use rama_net::address::SocketAddress;
 
 use super::*;
@@ -79,9 +79,12 @@ async fn bridge_peeks_ingress_and_keeps_egress() {
     let (ingress, _ingress_peer) = pair();
     let (egress, _egress_peer) = pair();
     let egress_local = egress.local_addr().unwrap();
-    let mut bridge = BridgeIo(ingress, egress);
+    let mut bridge = Bridge::datagrams(ingress, egress);
     assert_eq!(bridge.peek_socket_mut().local_addr().unwrap(), address(1));
-    let BridgeIo(mut ingress, egress) = bridge
+    let Bridge {
+        mut ingress,
+        egress,
+    } = bridge
         .map_peek_socket(|socket| PrefixedDatagramSocket::new(socket, [retained(b"x", None)]));
     assert_eq!(egress.local_addr().unwrap(), egress_local);
     let mut buffer = [0; 4];

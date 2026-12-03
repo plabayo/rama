@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use rama_core::{Service, bytes::Bytes, error::BoxError, graceful::WeakScope, io::BridgeIo};
+use rama_core::{Service, bytes::Bytes, error::BoxError, graceful::WeakScope, io::Bridge};
 use rama_quic_proto::{Dir, VarInt};
 use rama_tls::{client::TlsClientConfig, server::TlsServerConfig};
 use rama_udp::test_utils::MemoryDatagramSocket;
@@ -111,7 +111,7 @@ async fn fixture(small_window: bool) -> Fixture {
     let (a, b, client, ingress) = hop(24100, false, b"rama-quic-relay-test", 128).await;
     let (c, d, egress, origin) = hop(24200, small_window, b"rama-quic-relay-test", 128).await;
     let config = config();
-    let relay = tokio::spawn(async move { config.serve(BridgeIo(ingress, egress)).await });
+    let relay = tokio::spawn(async move { config.serve(Bridge::quic(ingress, egress)).await });
     Fixture {
         endpoints: vec![a, b, c, d],
         client,
@@ -254,7 +254,10 @@ async fn relay_rejects_protocol_and_advertisement_mismatch() {
             .await;
             let mut config = config();
             config.datagrams = mismatched_protocol;
-            let error = config.serve(BridgeIo(ingress, egress)).await.unwrap_err();
+            let error = config
+                .serve(Bridge::quic(ingress, egress))
+                .await
+                .unwrap_err();
             let expected = if mismatched_protocol {
                 "application protocols differ"
             } else {
@@ -405,7 +408,7 @@ async fn relay_cancellation_before_first_poll_closes_both_hops() {
     timeout(Duration::from_secs(10), async {
         let (a, b, client, ingress) = hop(24700, false, b"relay", 128).await;
         let (c, d, egress, origin) = hop(24800, false, b"relay", 128).await;
-        drop(config().serve(BridgeIo(ingress, egress)));
+        drop(config().serve(Bridge::quic(ingress, egress)));
         for peer in [client, origin] {
             assert!(matches!(peer.closed().await, ConnectionError::ApplicationClosed(close) if close.error_code == VarInt::from_u32(500)));
         }
@@ -418,7 +421,10 @@ async fn relay_rejects_reversed_connection_roles() {
     timeout(Duration::from_secs(10), async {
         let (a, b, client, ingress) = hop(24900, false, b"relay", 128).await;
         let (c, d, egress, origin) = hop(25000, false, b"relay", 128).await;
-        let error = config().serve(BridgeIo(egress, ingress)).await.unwrap_err();
+        let error = config()
+            .serve(Bridge::quic(egress, ingress))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("server and a client"), "{error}");
         for peer in [client, origin] {
             assert!(
@@ -485,7 +491,10 @@ async fn relay_rejects_resumed_early_data_on_either_hop() {
             } else {
                 resumed_hop(25200).await
             };
-            let error = config().serve(BridgeIo(ingress, egress)).await.unwrap_err();
+            let error = config()
+                .serve(Bridge::quic(ingress, egress))
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("early data disabled"), "{error}");
             for peer in [client, origin] {
                 assert!(

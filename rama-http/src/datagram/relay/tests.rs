@@ -39,7 +39,7 @@ async fn default_deadlines_release_idle_and_half_closed_relays() {
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(121),
-            HttpDatagramRelay::default().serve(BridgeIo(left, right)),
+            HttpDatagramRelay::default().serve(Bridge::io(left, right)),
         )
         .await
         .expect("the default relay must have its own deadline");
@@ -62,7 +62,7 @@ async fn applications_can_disable_both_relay_deadlines() {
     let relay = HttpDatagramRelay::default()
         .without_idle_timeout()
         .without_close_timeout();
-    let mut forwarding = std::pin::pin!(relay.serve(BridgeIo(left, right)));
+    let mut forwarding = std::pin::pin!(relay.serve(Bridge::io(left, right)));
     assert!(rama_core::futures::poll!(forwarding.as_mut()).is_pending());
     tokio::time::advance(Duration::from_hours(1)).await;
     assert!(rama_core::futures::poll!(forwarding.as_mut()).is_pending());
@@ -80,7 +80,7 @@ async fn idle_and_half_closed_relays_release_both_streams() {
         let result = HttpDatagramRelay::default()
             .with_idle_timeout(Duration::from_secs(20))
             .with_close_timeout(Duration::from_secs(2))
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await;
         assert!(
             matches!(result, Err(SessionError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
@@ -99,7 +99,7 @@ async fn forwarding_in_either_direction_extends_the_shared_idle_deadline() {
     let relay = spawn(async move {
         HttpDatagramRelay::default()
             .with_idle_timeout(Duration::from_secs(10))
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await
     });
     let mut client = HttpDatagramSession::new(client);
@@ -130,7 +130,7 @@ async fn the_hard_phase_ends_a_live_tunnel_and_the_graceful_one_does_not() {
     let relay = spawn(async move {
         HttpDatagramRelay::default()
             .with_scope(weak_scope)
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await
     });
     scope.cancel(rama_core::graceful::Cause::Owner);
@@ -187,7 +187,7 @@ async fn held_close(
     let (left, mut client) = tokio::io::duplex(64);
     let (right, origin) = tokio::io::duplex(64);
     let relay = relay.without_idle_timeout();
-    let io = BridgeIo(ServiceInput::new(left), ServiceInput::new(HeldClose(right)));
+    let io = Bridge::io(ServiceInput::new(left), ServiceInput::new(HeldClose(right)));
     client.shutdown().await.unwrap();
     let relay = spawn(async move { relay.serve(io).await });
     (relay, [client, origin])
@@ -325,7 +325,7 @@ async fn relay_keeps_capsule_datagrams_reliable_with_native_egress() {
         let (right, origin) = socket(&egress);
         let relay = spawn(async move {
             HttpDatagramRelay::default()
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await
         });
         let mut client = HttpDatagramSession::new(client);
@@ -376,7 +376,7 @@ async fn prefer_native_moves_capsule_datagrams_to_native_in_both_directions() {
         let relay = spawn(async move {
             HttpDatagramRelay::default()
                 .with_prefer_native(true)
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await
         });
         let mut client = HttpDatagramSession::new(client);
@@ -420,7 +420,7 @@ async fn prefer_native_keeps_capsules_without_native_egress() {
         let relay = spawn(async move {
             HttpDatagramRelay::default()
                 .with_prefer_native(true)
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await
         });
         let mut client = HttpDatagramSession::new(client);
@@ -453,7 +453,7 @@ async fn relay_finishes_unknown_capsule_before_native_fallback() {
         let ingress = Native::default();
         let (left, mut client) = socket(&ingress);
         let (right, origin) = socket(&Native::default());
-        let mut relay = Box::pin(async move { HttpDatagramRelay::default().serve(BridgeIo(left, right)).await });
+        let mut relay = Box::pin(async move { HttpDatagramRelay::default().serve(Bridge::io(left, right)).await });
         let mut config = SessionConfig::default();
         config.capsules.unknown = UnknownCapsules::Forward;
         let mut origin = HttpDatagramSession::with_config(origin, config);
@@ -495,7 +495,7 @@ async fn relay_drops_oversize_native_without_reliable_fallback() {
         ingress.push(b"too large");
         let relay = spawn(async move {
             HttpDatagramRelay::default()
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await
         });
         let mut origin = HttpDatagramSession::new(origin);
@@ -521,7 +521,7 @@ async fn discarded_native_datagrams_do_not_extend_the_idle_deadline() {
     let relay = spawn(async move {
         HttpDatagramRelay::default()
             .with_idle_timeout(Duration::from_secs(10))
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await
     });
     for _ in 0..3 {
@@ -554,7 +554,7 @@ fn relay_cancellation_before_poll_aborts_both_owned_streams() {
         }));
     }
     let relay = HttpDatagramRelay::default();
-    drop(relay.serve(BridgeIo(left, right)));
+    drop(relay.serve(Bridge::io(left, right)));
     assert_eq!(aborted.load(Ordering::SeqCst), 2);
 }
 
@@ -573,7 +573,7 @@ async fn a_closed_native_destination_does_not_cancel_received_payloads() {
             left_native.push(b"last inbound");
         }
         let relay = HttpDatagramRelay::default();
-        let mut forwarding = std::pin::pin!(relay.serve(BridgeIo(left, right)));
+        let mut forwarding = std::pin::pin!(relay.serve(Bridge::io(left, right)));
         assert!(rama_core::futures::poll!(forwarding.as_mut()).is_pending());
         if !filed_first {
             left_native.push(b"last inbound");
@@ -601,7 +601,7 @@ fn idle_relay(
     let relay = spawn(async move {
         HttpDatagramRelay::default()
             .with_idle_timeout(idle_timeout)
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await
     });
     (

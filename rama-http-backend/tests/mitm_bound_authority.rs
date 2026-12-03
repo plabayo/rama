@@ -6,7 +6,7 @@ use rama_core::{
     Service,
     extensions::ExtensionsRef,
     graceful::{Scope, WeakScope},
-    io::BridgeIo,
+    io::Bridge,
     layer::{ArcLayer, MapInputLayer},
     matcher::match_fn,
     service::service_fn,
@@ -106,7 +106,7 @@ async fn check_relay(version: Version, eager: bool) {
                     }),
                     ArcLayer::new(),
                 ))
-                .serve(BridgeIo(MockSocket::new(ingress), egress))
+                .serve(Bridge::io(MockSocket::new(ingress), egress))
                 .await
                 .unwrap();
         });

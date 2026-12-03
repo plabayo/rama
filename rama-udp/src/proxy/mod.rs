@@ -17,7 +17,12 @@ pub use bridge::{
     DatagramToProxyBridge, DatagramToProxyBridgeLayer, UdpConnector,
 };
 
-use rama_core::{Service, futures::try_join_with_drain, io::BridgeIo, telemetry::tracing};
+use rama_core::{
+    Service,
+    futures::try_join_with_drain,
+    io::{Bridge, DatagramIo},
+    telemetry::tracing,
+};
 use rama_utils::macros::generate_set_and_with;
 
 use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
@@ -132,7 +137,7 @@ impl From<DatagramError> for DatagramForwardError {
     }
 }
 
-impl<A: DatagramSocket, B: DatagramSocket> Service<BridgeIo<Peer<A>, Peer<B>>>
+impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>>
     for DatagramForwardService
 {
     type Output = ();
@@ -145,8 +150,13 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<BridgeIo<Peer<A>, Peer<B>>>
     /// Apply association admission, idle expiration and shutdown in the caller.
     async fn serve(
         &self,
-        BridgeIo(mut ingress, mut egress): BridgeIo<Peer<A>, Peer<B>>,
+        Bridge {
+            mut ingress,
+            mut egress,
+        }: Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
     ) -> Result<(), DatagramForwardError> {
+        let ingress = &mut *ingress;
+        let egress = &mut *egress;
         ingress.address = ingress.address.into_canonical_ip_addr();
         egress.address = egress.address.into_canonical_ip_addr();
         let mut to_ingress = ingress.socket.create_sender();
@@ -190,12 +200,20 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<BridgeIo<Peer<A>, Peer<B>>>
 
 /// Forward between two connected sockets, as [`Peer::connected`] makes them: a
 /// [`DatagramToProxyBridge`] association, for example.
-impl<A: DatagramSocket, B: DatagramSocket> Service<BridgeIo<A, B>> for DatagramForwardService {
+impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, DatagramIo<B>>>
+    for DatagramForwardService
+{
     type Output = ();
     type Error = DatagramForwardError;
 
-    async fn serve(&self, BridgeIo(ingress, egress): BridgeIo<A, B>) -> Result<(), Self::Error> {
-        let peers = BridgeIo(Peer::connected(ingress)?, Peer::connected(egress)?);
+    async fn serve(
+        &self,
+        Bridge { ingress, egress }: Bridge<DatagramIo<A>, DatagramIo<B>>,
+    ) -> Result<(), Self::Error> {
+        let peers = Bridge {
+            ingress: ingress.try_map_inner(|socket| Peer::connected(socket))?,
+            egress: egress.try_map_inner(|socket| Peer::connected(socket))?,
+        };
         self.serve(peers).await
     }
 }

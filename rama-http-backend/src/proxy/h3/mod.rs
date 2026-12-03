@@ -8,7 +8,7 @@ use rama_core::{
     extensions::{Extension, ExtensionsRef as _, Ingress},
     futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered},
     graceful::{Cause, Scope, WeakScope, attach_scope},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo, QuicIo},
     layer::ArcLayer,
     matcher::Matcher,
     service::service_fn,
@@ -283,7 +283,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
     }
 }
 
-impl<I, E, M, P, D> Service<BridgeIo<I, E>> for Http3MitmRelay<M, P, D>
+impl<I, E, M, P, D> Service<Bridge<QuicIo<I>, QuicIo<E>>> for Http3MitmRelay<M, P, D>
 where
     I: transport::Connection,
     E: transport::ReserveBiStreams,
@@ -305,8 +305,10 @@ where
 
     fn serve(
         &self,
-        BridgeIo(ingress, egress): BridgeIo<I, E>,
+        Bridge { ingress, egress }: Bridge<QuicIo<I>, QuicIo<E>>,
     ) -> impl Future<Output = Result<(), BoxError>> + Send + '_ {
+        let ingress = ingress.into_inner();
+        let egress = egress.into_inner();
         // Guards and the deadline are taken now, so a future dropped or first polled late
         // still closes both hops and cannot renew the readiness budget.
         let settings_deadline = deadline_after(Instant::now(), self.settings_timeout);

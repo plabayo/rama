@@ -63,9 +63,10 @@ use rama::{
     Service,
     error::BoxError,
     graceful::WeakScope,
+    io::Bridge,
     net::address::SocketAddress,
     stream::{
-        BytesFreeze, StreamBridge, StreamForwardService,
+        BytesFreeze, StreamForwardService,
         codec::{BytesCodec, Framed, LengthDelimitedCodec},
     },
     tcp::{TcpStream, client::default_tcp_connect, server::TcpListener},
@@ -129,7 +130,7 @@ async fn bridge(udp: UdpSocket, tcp: TcpStream) -> Result<(), BoxError> {
             .new_codec(),
     );
     StreamForwardService::default()
-        .serve(StreamBridge::new(
+        .serve(Bridge::messages(
             BytesFreeze::new(udp),
             BytesFreeze::new(tcp),
         ))

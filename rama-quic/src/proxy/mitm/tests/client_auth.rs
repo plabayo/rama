@@ -260,7 +260,7 @@ async fn run(version: QuicVersion, port: u16, case: Case) -> Outcome {
     let service = PeekQuicClientHelloService::new(
         BoringTlsProvider::new(),
         mitm.into_layer(service_fn(
-            async |BridgeIo(ingress, egress): BridgeIo<Connection, Connection>| {
+            async |Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
                 // The origin completes its handshake only with the client's last flight.
                 egress.handshake_confirmed().await?;
                 ingress.close(VarInt::from_u32(0), b"checked");
@@ -269,7 +269,8 @@ async fn run(version: QuicVersion, port: u16, case: Case) -> Outcome {
             },
         )),
     );
-    let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+    let relaying =
+        tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
 
     let client_tls = trusting(&mitm_identity);
     if let Some(credential) = case.client {

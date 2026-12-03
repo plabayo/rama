@@ -34,7 +34,7 @@
 use super::common::*;
 use crate::tproxy::engine::*;
 use crate::tproxy::{TransparentProxyFlowMeta, TransparentProxyFlowProtocol};
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::service::service_fn;
 use rama_net::address::HostWithPort;
 use rama_utils::octets::kib;
@@ -151,7 +151,10 @@ fn run_one(behavior: PeerBehavior) {
             meta,
             service: service_fn(
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     // Connect to the loopback peer — this is real
                     // kernel-mediated I/O, unlike every other test
                     // module that uses an in-memory duplex.

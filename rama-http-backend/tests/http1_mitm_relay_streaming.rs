@@ -25,7 +25,7 @@ use rama_core::{
     Service, ServiceInput,
     error::BoxError,
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     layer::{ArcLayer, MapOutputLayer},
     service::service_fn,
 };
@@ -136,7 +136,7 @@ impl Relay {
         let fallback_calls = Arc::new(AtomicUsize::new(0));
         let unexpected_fallback = fallback_calls.clone();
         let done = tokio::spawn(async move {
-            let io = BridgeIo(
+            let io = Bridge::io(
                 MockSocket::new(ingress),
                 ServiceInput::new(ReadFailureIo {
                     inner: egress,
@@ -1076,7 +1076,10 @@ async fn custom_error_reaches_http1_client_after_upstream_disconnects() {
     });
     let task = tokio::spawn(async move {
         relay
-            .serve(BridgeIo(MockSocket::new(ingress), MockSocket::new(egress)))
+            .serve(Bridge::io(
+                MockSocket::new(ingress),
+                MockSocket::new(egress),
+            ))
             .await
     });
     write(
@@ -1128,7 +1131,7 @@ async fn egress_connect_failure_sends_a_complete_response_before_closing() {
         }
         let task = tokio::spawn(async move {
             relay
-                .serve(BridgeIo(MockSocket::new(ingress), egress))
+                .serve(Bridge::io(MockSocket::new(ingress), egress))
                 .await
         });
         write(&mut client, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;

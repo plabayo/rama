@@ -10,7 +10,7 @@ use crate::tproxy::{
 use rama_core::bytes::Bytes;
 use rama_core::error::BoxError;
 use rama_core::graceful::WeakScope;
-use rama_core::io::BridgeIo;
+use rama_core::io::{Bridge, BridgeIo};
 use rama_core::service::{Service, service_fn};
 use std::convert::Infallible;
 use std::sync::{
@@ -405,7 +405,10 @@ impl TransparentProxyHandler for SlowMatchHandler {
                 meta,
                 service: service_fn(
                     |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                        let BridgeIo(stream, egress) = bridge;
+                        let Bridge {
+                            ingress: stream,
+                            egress,
+                        } = bridge;
                         let _hold = (stream, egress);
                         std::future::pending::<()>().await;
                         Ok(())
@@ -515,7 +518,10 @@ fn decision_deadline_does_not_fire_for_fast_handlers() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())

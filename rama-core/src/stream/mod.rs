@@ -21,7 +21,7 @@ mod forward;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[doc(inline)]
-pub use forward::{BridgeCloseReason, StreamBridge, StreamForwardService};
+pub use forward::{BridgeCloseReason, StreamForwardService};
 
 #[cfg(feature = "std")]
 mod paced;

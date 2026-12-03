@@ -672,7 +672,7 @@ where
     type Error = S::Error;
 
     async fn serve(&self, bridge: BridgeIo<T, NwIo>) -> Result<Self::Output, Self::Error> {
-        let extensions = bridge.0.extensions();
+        let extensions = bridge.ingress.extensions();
         if let Some(marker) = extensions.get_ref::<StreamTransformed>() {
             tracing::debug!(
                 target: "rama_apple_ne::tproxy::promote",
@@ -713,7 +713,7 @@ mod tests {
     use super::*;
     use std::{assert_matches, sync::atomic::AtomicUsize, time::Duration};
 
-    use rama_core::{ServiceInput, extensions::Extensions};
+    use rama_core::{ServiceInput, extensions::Extensions, io::Bridge};
     use rama_net::proxy::{BridgeCloseReason, IoForwardOutcome, IoForwardService, LingeringClose};
     use rama_utils::octets::kib;
 
@@ -815,7 +815,7 @@ mod tests {
         let extensions = Extensions::new();
         extensions.insert(handle);
         extensions.insert(marker);
-        let bridge = BridgeIo(TestIo { extensions }, ());
+        let bridge = Bridge::io(TestIo { extensions }, ());
 
         let inner =
             service_fn(|_b: BridgeIo<TestIo, ()>| async { Ok::<_, std::convert::Infallible>(()) });
@@ -1065,7 +1065,7 @@ mod tests {
         };
         let relay = tokio::spawn(async move {
             let result = svc
-                .serve(BridgeIo(ingress, ServiceInput::new(egress)))
+                .serve(Bridge::io(ingress, ServiceInput::new(egress)))
                 .await;
             (result, Instant::now())
         });

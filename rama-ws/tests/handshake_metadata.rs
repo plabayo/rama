@@ -5,7 +5,7 @@ use rama_core::{
     Service, ServiceInput,
     extensions::{Extension, Extensions, ExtensionsRef},
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::service_fn,
 };
 use rama_http::{
@@ -375,7 +375,10 @@ async fn matrix_case(
             tokio::join!(client_pending, origin_pending, relay_rx.recv());
         let mut client_io = client_io.unwrap();
         let mut origin_io = origin_io.unwrap();
-        let BridgeIo(mut incoming, mut outgoing) = bridge.unwrap();
+        let Bridge {
+            ingress: mut incoming,
+            egress: mut outgoing,
+        } = bridge.unwrap();
         assert_eq!(
             incoming.extensions().get_ref::<Transport>().unwrap().0,
             "ingress"

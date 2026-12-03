@@ -353,7 +353,7 @@ mod test {
         extensions::ExtensionsRef,
         graceful::{Scope, attach_scope},
         io::{
-            BridgeIo, Io,
+            Bridge, BridgeIo, Io,
             peek::{
                 DEFAULT_EGRESS_PEEK_MAX_SIZE, PeekCutoff, PeekCutoffError, PeekPrefixedIo,
                 PeekStopReason,
@@ -809,7 +809,7 @@ mod test {
     >;
 
     fn cursor_bridge(ingress: &[u8]) -> CursorBridge {
-        BridgeIo(
+        Bridge::io(
             ServiceInput::new(std::io::Cursor::new(ingress.to_vec())),
             std::io::Cursor::new(Vec::new()),
         )
@@ -819,7 +819,7 @@ mod test {
     async fn sni_router_routes_bridge_io_by_sni() {
         let router = SniRouter::new(service_fn(
             async |SniRequest { stream, sni }: SniRequest<PeekedCursorBridge>| {
-                let BridgeIo(mut ingress, _egress) = stream;
+                let Bridge { mut ingress, .. } = stream;
                 let mut replay = Vec::new();
                 tokio::io::AsyncReadExt::read_to_end(&mut ingress, &mut replay)
                     .await
@@ -857,7 +857,7 @@ mod test {
     async fn sni_router_bridge_io_non_tls_takes_fallback() {
         let router = SniRouter::new(service_fn(async || Ok::<_, Infallible>(Vec::new())))
             .with_fallback(service_fn(async |input: PeekedCursorBridge| {
-                let BridgeIo(mut ingress, _egress) = input;
+                let Bridge { mut ingress, .. } = input;
                 let mut replay = Vec::new();
                 tokio::io::AsyncReadExt::read_to_end(&mut ingress, &mut replay)
                     .await
@@ -877,7 +877,7 @@ mod test {
             .with_fallback(service_fn(async || Ok::<_, Infallible>("fallback")));
         let route = tokio::time::timeout(
             Duration::from_hours(1),
-            router.serve(BridgeIo(ServiceInput::new(ingress), egress)),
+            router.serve(Bridge::io(ServiceInput::new(ingress), egress)),
         )
         .await
         .expect("server-first greeting must reach the fallback without waiting")

@@ -1,4 +1,4 @@
-use rama::http::Method;
+use rama::{http::Method, io::Bridge};
 use std::assert_matches;
 
 use super::*;
@@ -554,7 +554,7 @@ async fn websocket_inspector_replays_live_text_and_binary_in_original_direction(
     }))
     .with_message_injection(true);
     let relay = tokio::spawn(async move {
-        Box::pin(relay_service.serve(BridgeIo(relay_ingress, relay_egress))).await
+        Box::pin(relay_service.serve(Bridge::io(relay_ingress, relay_egress))).await
     });
     let mut peer_ingress =
         AsyncWebSocket::from_raw_socket(MockSocket::new(peer_ingress_io), Role::Client, None).await;

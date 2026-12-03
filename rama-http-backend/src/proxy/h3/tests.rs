@@ -14,7 +14,7 @@ use rama_core::{
     extensions::ExtensionsRef,
     futures::{SinkExt as _, stream},
     graceful::{Cause, Scope},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     layer::{ArcLayer, MapInputLayer, MapOutputLayer},
     rt::spawn,
 };
@@ -77,7 +77,7 @@ async fn custom_datagram_relay_filters_using_request_local_policy() {
         let origin_driver = spawn(origin_driver.run());
         // A caller can supply an ordinary service, using the session API to apply
         // per-datagram policy. The relay engine need not know this application's rules.
-        let custom = service_fn(|BridgeIo(ingress, egress): BridgeIo<Upgraded, Upgraded>| async move {
+        let custom = service_fn(|Bridge { ingress, egress }: BridgeIo<Upgraded, Upgraded>| async move {
             let filter = ingress.extensions().get_ref::<FilterPayload>().unwrap().0;
             assert!(!egress.extensions().contains::<FilterPayload>());
             let mut ingress = HttpDatagramSession::new(ingress);
@@ -112,7 +112,7 @@ async fn custom_datagram_relay_filters_using_request_local_policy() {
                     }),
                     ArcLayer::new(),
                 ))
-                .serve(BridgeIo(ingress, egress)).await
+                .serve(Bridge::quic(ingress, egress)).await
         });
         let (mut browser, browser_driver) = client::handshake::<Body, _>(browser, config, WeakScope::detached()).unwrap();
         let browser_driver = spawn(browser_driver.run());
@@ -184,7 +184,7 @@ async fn a_request_marker_alone_does_not_select_a_datagram_relay() {
                     }),
                     ArcLayer::new(),
                 ))
-                .serve(BridgeIo(ingress, egress)).await
+                .serve(Bridge::quic(ingress, egress)).await
         });
         let (mut browser, browser_driver) = client::handshake::<Body, _>(browser, config, WeakScope::detached()).unwrap();
         let browser_driver = spawn(browser_driver.run());
@@ -358,7 +358,7 @@ async fn native_h3_mitm_streams_bodies_trailers_and_drains_on_upstream_goaway() 
             relay
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -446,7 +446,7 @@ async fn native_h3_mitm_cancellation_before_first_poll_closes_both_hops() {
             relay
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress)),
+                .serve(Bridge::quic(ingress, egress)),
         );
         assert_relay_ended([&browser, &origin]).await;
         for endpoint in [
@@ -516,7 +516,7 @@ async fn native_h3_mitm_binds_authority_before_and_after_middleware() {
             relay
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -575,7 +575,7 @@ async fn native_h3_mitm_rejects_only_proven_unprocessed_post() {
                 relay
                     .with_ingress_config(ordinary_config())
                     .with_egress_config(ordinary_config())
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -647,7 +647,7 @@ async fn native_h3_mitm_answers_a_failed_request_with_the_custom_error_response(
             relay
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -718,7 +718,7 @@ async fn native_h3_mitm_never_answers_a_failed_connect_as_a_tunnel() {
             relay
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -775,7 +775,7 @@ async fn native_h3_mitm_normalizes_informational_error_hooks() {
                 relay
                     .with_ingress_config(ordinary_config())
                     .with_egress_config(ordinary_config())
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -826,7 +826,7 @@ async fn native_h3_mitm_waits_past_the_deadline_for_client_settings_without_cont
         let relay = relay
             .with_ingress_config(ordinary_config())
             .with_egress_config(ordinary_config());
-        let mut pending = Box::pin(relay.serve(BridgeIo(ingress, egress)));
+        let mut pending = Box::pin(relay.serve(Bridge::quic(ingress, egress)));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(
             tokio::time::timeout(Duration::from_secs(5), &mut pending)
@@ -856,7 +856,7 @@ async fn native_h3_mitm_with_an_unrepresentable_settings_timeout_keeps_waiting()
             .with_settings_timeout(Duration::MAX)
             .with_ingress_config(ordinary_config())
             .with_egress_config(ordinary_config());
-        let mut pending = Box::pin(relay.serve(BridgeIo(ingress, egress)));
+        let mut pending = Box::pin(relay.serve(Bridge::quic(ingress, egress)));
         assert!(
             tokio::time::timeout(Duration::from_secs(5), &mut pending)
                 .await
@@ -882,7 +882,7 @@ async fn native_h3_mitm_forwards_priority_before_headers_and_during_body() {
             relay
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -994,7 +994,10 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
             let relay = if custom {
                 relay.with_upgrade_fallback(service_fn({
                     let fallback_calls = fallback_calls.clone();
-                    move |BridgeIo(mut ingress, mut egress): BridgeIo<Upgraded, Upgraded>| {
+                    move |Bridge {
+                              mut ingress,
+                              mut egress,
+                          }: BridgeIo<Upgraded, Upgraded>| {
                         fallback_calls.fetch_add(1, Ordering::Relaxed);
                         async move {
                             egress.write_all(b"fallback:").await?;
@@ -1007,7 +1010,7 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
             } else {
                 relay
             };
-            let relay = spawn(async move { relay.serve(BridgeIo(ingress, egress)).await });
+            let relay = spawn(async move { relay.serve(Bridge::quic(ingress, egress)).await });
             let (mut browser, browser_driver) =
                 client::handshake::<Body, _>(browser, ordinary_config(), WeakScope::detached())
                     .unwrap();
@@ -1170,7 +1173,7 @@ async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
                         "custom fallback must not replace selected WebSocket relay",
                     ))
                 }))
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -1334,7 +1337,7 @@ async fn native_h3_mitm_advertises_only_upstream_extended_connect_support() {
                         ..ordinary_config()
                     })
                     .with_egress_config(ordinary_config())
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -1462,7 +1465,7 @@ async fn native_h3_mitm_websocket_deflate_crosses_both_quic_hops() {
             Http3MitmRelay::new(WeakScope::detached())
                 .with_ingress_config(relay_config)
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -1606,7 +1609,7 @@ async fn native_h3_mitm_datagrams_preserve_carriers_across_hops() {
                         response
                     }),
                     ArcLayer::new(),
-                )).with_ingress_config(relay_ingress).with_egress_config(relay_egress).serve(BridgeIo(ingress, egress)).await
+                )).with_ingress_config(relay_ingress).with_egress_config(relay_egress).serve(Bridge::quic(ingress, egress)).await
             });
             let browser_connection = browser.clone();
             let (mut browser, browser_driver) =
@@ -1721,7 +1724,7 @@ async fn native_h3_mitm_ignores_origin_settings_it_does_not_understand() {
             Http3MitmRelay::new(WeakScope::detached())
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -1822,7 +1825,7 @@ async fn native_h3_mitm_lowers_early_data_and_push_instead_of_refusing() {
                 Http3MitmRelay::new(WeakScope::detached())
                     .with_ingress_config(ingress_config)
                     .with_egress_config(egress_config)
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -1869,7 +1872,7 @@ async fn native_h3_mitm_refuses_swapped_sides_before_any_control_output() {
         let error = Http3MitmRelay::new(WeakScope::detached())
             .with_ingress_config(ordinary_config())
             .with_egress_config(ordinary_config())
-            .serve(BridgeIo(egress, ingress))
+            .serve(Bridge::quic(egress, ingress))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("server ingress"), "{error}");
@@ -1893,7 +1896,7 @@ async fn native_h3_mitm_bounds_ingress_field_sections_by_the_origin() {
             Http3MitmRelay::new(WeakScope::detached())
                 .with_ingress_config(ordinary_config())
                 .with_egress_config(ordinary_config())
-                .serve(BridgeIo(ingress, egress))
+                .serve(Bridge::quic(ingress, egress))
                 .await
         });
         let (mut browser, browser_driver) =
@@ -1990,7 +1993,7 @@ async fn native_h3_mitm_failure_and_cancellation_end_both_hops_as_internal_error
                     .with_http_middleware(middleware)
                     .with_ingress_config(ingress_config)
                     .with_egress_config(ordinary_config())
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             // The browser's client lives until the assertion, so it cannot close its own hop.
@@ -2063,7 +2066,7 @@ async fn native_h3_mitm_mirrors_initial_client_settings() {
                 Http3MitmRelay::new(WeakScope::detached())
                     .with_ingress_config(Config::default())
                     .with_egress_config(ceiling)
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -2202,7 +2205,7 @@ async fn native_h3_mitm_fits_client_settings_to_egress_budgets_and_capabilities(
                 Http3MitmRelay::new(WeakScope::detached())
                     .with_ingress_config(ordinary_config())
                     .with_egress_config(egress_config)
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (sender, driver) =
@@ -2270,7 +2273,7 @@ async fn native_h3_mitm_late_settings_leave_the_other_hop_on_its_own() {
                     .with_ingress_config(extended)
                     .with_egress_config(ordinary_config())
                     .with_settings_timeout(Duration::from_secs(1))
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -2398,7 +2401,7 @@ async fn native_h3_mitm_mirrors_known_origin_settings() {
                 Http3MitmRelay::new(WeakScope::detached())
                     .with_ingress_config(ceiling)
                     .with_egress_config(Config::default())
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =
@@ -2557,7 +2560,7 @@ async fn native_h3_mitm_fits_origin_settings_to_ingress_and_both_hop_capabilitie
                 Http3MitmRelay::new(WeakScope::detached())
                     .with_ingress_config(ingress_config)
                     .with_egress_config(egress_config)
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (sender, driver) =
@@ -2624,7 +2627,7 @@ async fn clean_carrier_close_drains_datagrams_through_the_mitm() {
                 MapOutputLayer::new(|response: Response| { response.extensions().insert(HttpDatagrams); response }),
                 ArcLayer::new(),
             ));
-        let mut forwarding = pin!(relay.serve(BridgeIo(ingress, egress)));
+        let mut forwarding = pin!(relay.serve(Bridge::quic(ingress, egress)));
         let (mut browser_http, browser_driver) = client::handshake::<Body, _>(browser, config, WeakScope::detached()).unwrap();
         let browser_driver = spawn(browser_driver.run());
         let request = Request::builder().method(Method::CONNECT).uri("https://localhost/datagrams").body(Body::empty()).unwrap();
@@ -2699,7 +2702,7 @@ async fn shutdown_after_a_clean_carrier_close(hard: bool) -> Result<(), BoxError
             }),
             ArcLayer::new(),
         ));
-    let mut forwarding = pin!(relay.serve(BridgeIo(ingress, egress)));
+    let mut forwarding = pin!(relay.serve(Bridge::quic(ingress, egress)));
     let (mut browser_http, browser_driver) =
         client::handshake::<Body, _>(browser, config, WeakScope::detached()).unwrap();
     let browser_driver = spawn(browser_driver.run());
@@ -2828,7 +2831,7 @@ async fn relayed_status_after_interim_responses(allowed: usize, interim: usize) 
         Http3MitmRelay::new(WeakScope::detached())
             .with_ingress_config(ordinary_config())
             .with_egress_config(ordinary_config())
-            .serve(BridgeIo(ingress, egress))
+            .serve(Bridge::quic(ingress, egress))
             .await
     });
     let (mut browser, browser_driver) =
@@ -2888,7 +2891,7 @@ async fn relayed_after_a_refused_response(budget: Option<RefusedStreamBudget>) -
         Http3MitmRelay::new(WeakScope::detached())
             .with_ingress_config(ordinary_config())
             .with_egress_config(ordinary_config())
-            .serve(BridgeIo(ingress, egress))
+            .serve(Bridge::quic(ingress, egress))
             .await
     });
     let (mut browser, browser_driver) =

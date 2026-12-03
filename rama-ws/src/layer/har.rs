@@ -47,13 +47,14 @@
 
 use crate::{
     Message, ProtocolError, WebSocketIo,
-    handshake::{client::ClientWebSocket, mitm::WebSocketBridge, server::ServerWebSocket},
+    handshake::{client::ClientWebSocket, server::ServerWebSocket},
     protocol::Role,
 };
 use rama_core::{
     Layer, Service,
     extensions::ExtensionsRef,
     futures::{Sink, SinkExt as _, Stream, StreamExt as _, task::AtomicWaker},
+    io::{Bridge, MessageIo},
     telemetry::tracing::debug,
 };
 use rama_http::layer::har::{
@@ -197,10 +198,10 @@ where
     }
 }
 
-impl<Inner, Ingress, Egress> Service<WebSocketBridge<Ingress, Egress>>
+impl<Inner, Ingress, Egress> Service<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>
     for HARWebSocketService<Inner>
 where
-    Inner: Service<WebSocketBridge<HARWebSocket<Ingress>, HARWebSocket<Egress>>>,
+    Inner: Service<Bridge<MessageIo<HARWebSocket<Ingress>>, MessageIo<HARWebSocket<Egress>>>>,
     Ingress: WebSocketIo,
     Egress: WebSocketIo,
 {
@@ -209,7 +210,7 @@ where
 
     async fn serve(
         &self,
-        WebSocketBridge { ingress, egress }: WebSocketBridge<Ingress, Egress>,
+        Bridge { ingress, egress }: Bridge<MessageIo<Ingress>, MessageIo<Egress>>,
     ) -> Result<Self::Output, Self::Error> {
         // HARExportLayer creates this session around the upstream HTTP
         // handshake. A successful response carries its continuation into the
@@ -221,15 +222,14 @@ where
             .and_then(WebSocketCapture::lease)
             .map(Arc::new);
 
-        let ingress = HARWebSocket::relay_leg(
-            ingress,
-            WebSocketMessageType::Receive,
-            capture_lease.clone(),
-        );
-        let egress =
-            HARWebSocket::relay_leg(egress, WebSocketMessageType::Send, capture_lease.clone());
+        let ingress = ingress.map_inner(|socket| {
+            HARWebSocket::relay_leg(socket, WebSocketMessageType::Receive, capture_lease.clone())
+        });
+        let egress = egress.map_inner(|socket| {
+            HARWebSocket::relay_leg(socket, WebSocketMessageType::Send, capture_lease.clone())
+        });
 
-        self.inner.serve(WebSocketBridge { ingress, egress }).await
+        self.inner.serve(Bridge { ingress, egress }).await
     }
 }
 
@@ -676,7 +676,6 @@ mod tests {
     };
     use crate::{
         AsyncWebSocket, Message,
-        handshake::mitm::WebSocketBridge,
         protocol::{Role, WebSocketConfig, frame::Frame},
     };
     use parking_lot::Mutex;
@@ -685,6 +684,7 @@ mod tests {
         error::BoxError,
         extensions::{Extensions, ExtensionsRef},
         futures::{Sink, SinkExt as _, Stream, StreamExt as _},
+        io::{Bridge, MessageIo},
         service::service_fn,
     };
     use rama_http::layer::har::{
@@ -1329,9 +1329,9 @@ mod tests {
         egress_extensions.insert(egress_capture.clone());
 
         let inner = service_fn(
-            |bridge: WebSocketBridge<
-                HARWebSocket<DelegatingSocket>,
-                HARWebSocket<DelegatingSocket>,
+            |bridge: Bridge<
+                MessageIo<HARWebSocket<DelegatingSocket>>,
+                MessageIo<HARWebSocket<DelegatingSocket>>,
             >| async move {
                 assert!(bridge.ingress.capture_lease.is_some());
                 assert!(bridge.egress.capture_lease.is_some());
@@ -1340,16 +1340,16 @@ mod tests {
         );
         HARWebSocketLayer::new()
             .into_layer(inner)
-            .serve(WebSocketBridge {
-                ingress: DelegatingSocket {
+            .serve(Bridge::messages(
+                DelegatingSocket {
                     extensions: ingress_extensions,
                     state: Arc::new(DelegatingSocketState::default()),
                 },
-                egress: DelegatingSocket {
+                DelegatingSocket {
                     extensions: egress_extensions,
                     state: Arc::new(DelegatingSocketState::default()),
                 },
-            })
+            ))
             .await
             .expect("HAR relay layer is infallible");
 
@@ -1377,16 +1377,16 @@ mod tests {
 
         let mut bridge = HARWebSocketLayer::new()
             .into_layer(())
-            .serve(WebSocketBridge {
-                ingress: DelegatingSocket {
+            .serve(Bridge::messages(
+                DelegatingSocket {
                     extensions: Extensions::new(),
                     state: Arc::new(DelegatingSocketState::default()),
                 },
-                egress: DelegatingSocket {
+                DelegatingSocket {
                     extensions: egress_extensions,
                     state: Arc::new(DelegatingSocketState::default()),
                 },
-            })
+            ))
             .await
             .expect("identity service returns the decorated bridge");
 

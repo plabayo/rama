@@ -1,4 +1,8 @@
-use rama_core::{error::BoxError, extensions::ExtensionsRef, io::BridgeIo};
+use rama_core::{
+    error::BoxError,
+    extensions::ExtensionsRef,
+    io::{Bridge, BridgeIo},
+};
 
 use crate::{
     Method, Request, Response, StatusCode, Version,
@@ -89,7 +93,7 @@ impl UpgradeDispatch {
             if let Some(egress) = egress {
                 egress_stream.extensions().extend(&egress.0);
             }
-            Ok(BridgeIo(ingress_stream, egress_stream))
+            Ok(Bridge::io(ingress_stream, egress_stream))
         })
     }
 }

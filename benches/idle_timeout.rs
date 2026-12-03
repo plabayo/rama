@@ -24,7 +24,7 @@ use rama::{
     bytes::Bytes,
     graceful::Scope,
     http::datagram::{HttpDatagramRelay, HttpDatagramSession, SessionEvent},
-    io::BridgeIo,
+    io::Bridge,
     net::address::SocketAddress,
     proxy::masque::connect_udp::{ConnectUdpSocket, ConnectUdpSocketConfig, session_config},
     rt::{IdleActivity, IdleGuard, IdleProgress},
@@ -210,7 +210,7 @@ fn relay_forward_on<T: Carrier>(bencher: divan::Bencher, rt: &Runtime, idle: boo
     } else {
         HttpDatagramRelay::default().without_idle_timeout()
     };
-    let relay = rt.spawn(async move { relay.serve(BridgeIo(left, right)).await });
+    let relay = rt.spawn(async move { relay.serve(Bridge::io(left, right)).await });
     let (client, _client_receive) = HttpDatagramSession::new(client).split();
     let (_origin_send, origin) = HttpDatagramSession::new(origin).split();
     let mut ends = Some((client, origin));

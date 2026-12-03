@@ -44,7 +44,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _},
     extensions::ExtensionsRef,
     graceful::{Cause, Scope, attach_scope},
-    io::BridgeIo,
+    io::Bridge,
     layer::{ArcLayer, ConsumeErrLayer},
 };
 use rama_http::layer::follow_redirect::FollowRedirectLayer;
@@ -240,7 +240,7 @@ async fn harness_in_scope(
         if let Some(scope) = ingress_scope {
             attach_scope(ingress.extensions(), &scope);
         }
-        let io = BridgeIo(ingress, egress);
+        let io = Bridge::io(ingress, egress);
         match middleware {
             Middleware::Propagate => {
                 relay

@@ -44,8 +44,10 @@ pub(crate) async fn transparent(proxy: SocketAddress, intercepted: bool) -> (Soc
     .with_ingress_transport(transport.clone())
     .with_egress_transport(transport)
     .into_layer(h3);
-    type Association =
-        BridgeIo<PrefixedDatagramSocket<DemuxedSocket<UdpPacketSender>>, UdpPacketSocket>;
+    type Association = Bridge<
+        DatagramIo<PrefixedDatagramSocket<DemuxedSocket<UdpPacketSender>>>,
+        DatagramIo<UdpPacketSocket>,
+    >;
     let forward =
         DatagramForwardService::new(NonZeroUsize::new(kib(64)).unwrap(), EcnPolicy::Discard);
     let route = service_fn(move |input: InputWithQuicClientHello<Association>| {
@@ -87,9 +89,9 @@ pub(crate) async fn transparent(proxy: SocketAddress, intercepted: bool) -> (Soc
                     connections.spawn(async move {
                         let egress = tokio::net::TcpStream::connect(std::net::SocketAddr::from(proxy)).await.unwrap();
                         if intercepted {
-                            tcp.serve(BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress))).await.unwrap();
+                            tcp.serve(Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress))).await.unwrap();
                         } else {
-                            let _outcome = IoForwardService::default().serve(BridgeIo(ServiceInput::new(ingress), ServiceInput::new(egress))).await;
+                            let _outcome = IoForwardService::default().serve(Bridge::io(ServiceInput::new(ingress), ServiceInput::new(egress))).await;
                         }
                     });
                 }

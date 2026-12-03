@@ -7,7 +7,7 @@ use rama_core::{
     Service,
     error::BoxError,
     extensions::ExtensionsRef,
-    io::{BridgeIo, Io},
+    io::{Bridge, BridgeIo, Io},
     telemetry::tracing,
 };
 use rama_net::{
@@ -105,7 +105,7 @@ where
             .with_extension(ConnectorTarget(authority))
             .with_handler(move |upgraded| async move {
                 relay_service
-                    .serve(BridgeIo(upgraded, egress))
+                    .serve(Bridge::io(upgraded, egress))
                     .await
                     .map(drop)
                     .map_err(|err| -> BoxError { err.into() })
@@ -362,7 +362,7 @@ mod tests {
                     "egress must be connected before the relay starts"
                 );
                 assert_eq!(
-                    bridge.0.extensions().get_ref::<ConnectorTarget>(),
+                    bridge.ingress.extensions().get_ref::<ConnectorTarget>(),
                     Some(&ConnectorTarget("example.com:443".parse().unwrap())),
                 );
                 relayed.store(true, Ordering::SeqCst);

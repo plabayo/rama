@@ -16,7 +16,7 @@ use rama_core::{
     Layer, Service, ServiceInput,
     bytes::Bytes,
     extensions::{Extensions, ExtensionsRef},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::service_fn,
 };
 use rama_crypto::{
@@ -673,10 +673,9 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
         }
         if required && (!matching || !authenticated) {
             let error = relay
-                .handshake(BridgeIo(ingress, ServiceInput::new(egress)), None)
+                .handshake(Bridge::io(ingress, ServiceInput::new(egress)), None)
                 .await
-                .err()
-                .expect("required relay ECH rejects before I/O");
+                .expect_err("required relay ECH rejects before I/O");
             assert!(format!("{error:?}").contains("ECH"), "{error:?}");
             let mut bytes = Vec::new();
             upstream.read_to_end(&mut bytes).await.unwrap();
@@ -696,7 +695,7 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
         .unwrap();
         let expected = mirrored.unwrap_or(true);
         let relay = async {
-            let bridge = BridgeIo(ingress, ServiceInput::new(egress));
+            let bridge = Bridge::io(ingress, ServiceInput::new(egress));
             if let Some(ech) = mirrored {
                 let capture = crate::client::tests::emitted_with(
                     &TlsClientConfig::new()
@@ -708,9 +707,14 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
                         crate::TlsStream<ServiceInput<tokio::io::DuplexStream>>,
                         crate::TlsStream<ServiceInput<tokio::io::DuplexStream>>,
                     >| async move {
-                        assert_eq!(bridge.1.ssl_ref().ech_accepted(), expected);
+                        assert_eq!(bridge.egress.ssl_ref().ech_accepted(), expected);
                         assert_eq!(
-                            bridge.1.extensions().get_ref::<TlsEchAccepted>().unwrap().0,
+                            bridge
+                                .egress
+                                .extensions()
+                                .get_ref::<TlsEchAccepted>()
+                                .unwrap()
+                                .0,
                             expected
                         );
                         Ok::<_, std::convert::Infallible>(())
@@ -724,8 +728,15 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
                     .await
             } else {
                 relay.handshake(bridge, None).await.map(|bridge| {
-                    assert!(bridge.1.ssl_ref().ech_accepted());
-                    assert!(bridge.1.extensions().get_ref::<TlsEchAccepted>().unwrap().0);
+                    assert!(bridge.egress.ssl_ref().ech_accepted());
+                    assert!(
+                        bridge
+                            .egress
+                            .extensions()
+                            .get_ref::<TlsEchAccepted>()
+                            .unwrap()
+                            .0
+                    );
                 })
             }
         };
@@ -795,7 +806,7 @@ async fn relay_rejection_ends_the_single_stream_without_retry() {
     let upstream = tokio::spawn(async move { rama_boring_tokio::accept(&server, upstream).await });
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        relay.handshake(BridgeIo(ingress, ServiceInput::new(egress)), None),
+        relay.handshake(Bridge::io(ingress, ServiceInput::new(egress)), None),
     )
     .await
     .expect("relay rejection must not wait for another ClientHello")

@@ -11,7 +11,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _},
     futures::maybe,
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, QuicIo},
     service::BoxService,
 };
 use rama_net::{
@@ -339,19 +339,19 @@ pub struct QuicMigrationService<S> {
     layer: QuicMigrationLayer,
 }
 
-impl<S> Service<BridgeIo<Connection, Connection>> for QuicMigrationService<S>
+impl<S> Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicMigrationService<S>
 where
-    S: Service<BridgeIo<Connection, Connection>, Error: Into<BoxError>>,
+    S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>, Error: Into<BoxError>>,
 {
     type Output = S::Output;
     type Error = BoxError;
 
     async fn serve(
         &self,
-        input: BridgeIo<Connection, Connection>,
+        input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
     ) -> Result<Self::Output, BoxError> {
-        let ingress = input.0.clone();
-        let egress = input.1.clone();
+        let ingress = input.ingress.clone();
+        let egress = input.egress.clone();
         let mut close = DropGuard::new(|| {
             ingress.close(
                 self.layer.config.failure_code,
@@ -716,7 +716,8 @@ mod tests {
             .with_egress_network_changes(changes.clone())
             .into_layer(super::super::QuicRelay::new(VarInt::from_u32(1)).with_datagrams(true));
             let observed_ingress = ingress.clone();
-            let relay = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+            let relay =
+                tokio::spawn(async move { service.serve(Bridge::quic(ingress, egress)).await });
             let observed_origin = origin.clone();
             let echo = tokio::spawn(async move {
                 for _ in 0..2 {
@@ -838,7 +839,9 @@ mod tests {
                         super::super::QuicRelay::new(VarInt::from_u32(1)).with_datagrams(true),
                     );
                     let relay =
-                        tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+                        tokio::spawn(
+                            async move { service.serve(Bridge::quic(ingress, egress)).await },
+                        );
                     let echo = tokio::spawn(async move {
                         let (mut send, mut recv) = origin.accept_bi().await.unwrap();
                         for _ in 0..=MOVES {
@@ -927,12 +930,14 @@ mod tests {
                 failure_code: VarInt::from_u32(42),
             },
         )
-        .into_layer(service_fn(|_: BridgeIo<Connection, Connection>| async {
-            std::future::pending::<Result<(), BoxError>>().await
-        }));
+        .into_layer(service_fn(
+            |_: Bridge<QuicIo<Connection>, QuicIo<Connection>>| async {
+                std::future::pending::<Result<(), BoxError>>().await
+            },
+        ));
         let error = timeout(
             Duration::from_secs(2),
-            service.serve(BridgeIo(ingress, egress)),
+            service.serve(Bridge::quic(ingress, egress)),
         )
         .await
         .unwrap()

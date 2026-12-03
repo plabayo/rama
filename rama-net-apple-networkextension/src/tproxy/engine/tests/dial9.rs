@@ -9,7 +9,7 @@ use dial9_trace_format::types::FieldValueRef;
 use parking_lot::Mutex;
 use rama_core::{
     extensions::ExtensionsRef,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::{Service, service_fn},
 };
 use std::assert_matches;
@@ -589,7 +589,7 @@ fn tcp_destruction_panic_on_shutdown_preserves_final_bytes_and_dial9_pair() {
         fn drop(&mut self) {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let result = tokio::io::AsyncWrite::poll_write(
-                std::pin::Pin::new(&mut self.bridge.0),
+                std::pin::Pin::new(&mut self.bridge.ingress),
                 &mut cx,
                 FINAL_RESPONSE,
             );
@@ -609,7 +609,7 @@ fn tcp_destruction_panic_on_shutdown_preserves_final_bytes_and_dial9_pair() {
                         let ready_tx = ready_tx.clone();
                         async move {
                             let mut request = [0; REQUEST.len()];
-                            bridge.0.read_exact(&mut request).await.unwrap();
+                            bridge.ingress.read_exact(&mut request).await.unwrap();
                             assert_eq!(request, REQUEST);
                             let guard = FinalWriteOnDrop { bridge };
                             _ = ready_tx.send(());
@@ -1015,7 +1015,10 @@ fn tcp_egress_read_error_records_direction_correct_dial9_reason() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(_ingress, mut egress) = bridge;
+                    let Bridge {
+                        ingress: _ingress,
+                        mut egress,
+                    } = bridge;
                     let mut byte = [0_u8; 1];
                     let error = egress
                         .read(&mut byte)
@@ -1333,7 +1336,10 @@ fn external_promote_keeps_engine_dial9_session() {
                 move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                     let handle_tx = handle_tx.clone();
                     async move {
-                        let BridgeIo(ingress, _egress) = bridge;
+                        let Bridge {
+                            ingress,
+                            egress: _egress,
+                        } = bridge;
                         let handle = ingress
                             .extensions()
                             .get_ref::<PromoteHandle>()

@@ -11,7 +11,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use rama_core::{Service as _, futures::poll, io::BridgeIo};
+use rama_core::{Service as _, futures::poll, io::Bridge};
 use rama_net::{address::SocketAddress, stream::Socket};
 use tokio::time::timeout;
 
@@ -34,7 +34,7 @@ async fn relay<A: DatagramSocket, B: DatagramSocket>(
     ingress: Peer<A>,
     egress: Peer<B>,
 ) -> Result<(), DatagramForwardError> {
-    service.serve(BridgeIo(ingress, egress)).await
+    service.serve(Bridge::datagrams(ingress, egress)).await
 }
 
 fn peer(socket: MemoryDatagramSocket) -> Peer<MemoryDatagramSocket> {
@@ -388,7 +388,7 @@ async fn forwarding_unpolled_service_drops_both_socket_owners() {
     let (mut client, ingress) = pair(24000);
     let (egress, mut origin) = pair(25000);
     let service = config(64);
-    let future = service.serve(BridgeIo(peer(ingress), peer(egress)));
+    let future = service.serve(Bridge::datagrams(peer(ingress), peer(egress)));
     drop(future);
 
     let mut bytes = [0; 64];

@@ -11,7 +11,7 @@ use rama::{
         proto::h2::{PseudoHeader, PseudoHeaderOrder},
         proxy::mitm::HttpMitmRelay,
     },
-    io::BridgeIo,
+    io::Bridge,
     layer::ArcLayer,
     net::{Protocol, stream::SocketAddresses, test_utils::client::MockSocket},
 };
@@ -513,7 +513,7 @@ async fn http2_blocking_and_connection_release_preserve_sibling_streams() {
         Box::pin(
             HttpMitmRelay::new(WeakScope::detached())
                 .with_http_middleware((middleware, ArcLayer::new()))
-                .serve(BridgeIo(ingress, MockSocket::new(egress_io))),
+                .serve(Bridge::io(ingress, MockSocket::new(egress_io))),
         )
         .await
         .unwrap();

@@ -131,7 +131,7 @@ async fn spin_policy_is_independent_across_real_udp_h3_relay_hops() {
                 Http3MitmRelay::new(WeakScope::detached())
                     .with_ingress_config(ordinary_config())
                     .with_egress_config(ordinary_config())
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await
             });
             let (mut browser, browser_driver) =

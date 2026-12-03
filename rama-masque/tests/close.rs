@@ -10,6 +10,7 @@ use rama_core::{
     bytes::Bytes,
     extensions::ExtensionsRef as _,
     graceful::{Scope, WeakScope},
+    io::Bridge,
     service::service_fn,
 };
 use rama_http::proto::{ext::HttpDatagrams, ext::Protocol, h3::Code};
@@ -266,7 +267,7 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
                     ConnectUdpMitmLayer::new(),
                     HttpUpgradeMitmRelayLayer::new(scope, selected),
                 ));
-            let mitm = tokio::spawn(async move { mitm.serve(BridgeIo(ingress, egress)).await });
+            let mitm = tokio::spawn(async move { mitm.serve(Bridge::quic(ingress, egress)).await });
 
             let carrier = |native| {
                 if native {

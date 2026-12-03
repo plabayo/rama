@@ -50,7 +50,7 @@ use parking_lot::Mutex;
 use rama_core::{
     extensions::ExtensionsRef,
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     service::{Service, service_fn},
 };
 use std::{
@@ -146,7 +146,10 @@ impl TransparentProxyHandler for PromoteTestHandler {
             >| {
                 let shared = shared.clone();
                 async move {
-                    let BridgeIo(ingress, _egress) = bridge;
+                    let Bridge {
+                        ingress,
+                        egress: _egress,
+                    } = bridge;
                     let handle = ingress
                         .extensions()
                         .get_ref::<PromoteHandle>()

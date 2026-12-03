@@ -12,7 +12,7 @@ use rama_core::{
     extensions::ExtensionsRef,
     futures::maybe,
     graceful::{Cause, Scope, WeakScope, enter_scope_with},
-    io::{AbortIo, BridgeIo, Io, shutdown_within},
+    io::{AbortIo, Bridge, BridgeIo, Io, shutdown_within},
     rt::{IdleGuard, IdleProgress},
     telemetry::tracing,
 };
@@ -240,7 +240,10 @@ where
 
     async fn serve(
         &self,
-        BridgeIo(left, right): BridgeIo<S, T>,
+        Bridge {
+            ingress: left,
+            egress: right,
+        }: BridgeIo<S, T>,
     ) -> Result<Self::Output, Self::Error> {
         #[cfg(feature = "dial9")]
         let operation = rama_core::telemetry::dial9::Operation::new("proxy.forward");
@@ -1249,7 +1252,7 @@ mod tests {
 
     /// A bridge of plain test I/O, given the extensions a bridge requires.
     fn bridge<S, T>(left: S, right: T) -> BridgeIo<ServiceInput<S>, ServiceInput<T>> {
-        BridgeIo(ServiceInput::new(left), ServiceInput::new(right))
+        Bridge::io(ServiceInput::new(left), ServiceInput::new(right))
     }
 
     async fn run_default<S, T>(left: S, right: T) -> IoForwardOutcome
@@ -1471,7 +1474,7 @@ mod tests {
         let (_b_user, b_proxy) = duplex(64);
         let connection = Scope::new();
         let io = bridge(a_proxy, b_proxy);
-        attach_scope(io.0.extensions(), &connection);
+        attach_scope(io.ingress.extensions(), &connection);
         let weak = connection.clone_weak();
         drop(connection);
 
@@ -1498,7 +1501,7 @@ mod tests {
         let (_b_user, b_proxy) = duplex(64);
         let connection = Scope::new();
         let io = bridge(a_proxy, b_proxy);
-        attach_scope(io.0.extensions(), &connection);
+        attach_scope(io.ingress.extensions(), &connection);
 
         let task = tokio::spawn(async move { svc.serve(io).await.unwrap() });
         tokio::task::yield_now().await;
@@ -2243,7 +2246,7 @@ mod tests {
         let (right, right_counts) = side(ReadEnd::Pend, true);
         let right = NestedConnection::new(right, &NoExtensionsTransfer::new());
         _ = IoForwardService::default()
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await;
         assert_eq!(left_counts.get(), (0, 1));
         assert_eq!(right_counts.get(), (0, 1));
@@ -2260,7 +2263,7 @@ mod tests {
             let (left, left_counts) = side(ReadEnd::Fail(kind), true);
             let (right, right_counts) = side(ReadEnd::Pend, true);
             _ = IoForwardService::default()
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await;
             // Reset, never also closed in order.
             assert_eq!(left_counts.get(), (0, 1), "{kind:?}");
@@ -2270,7 +2273,7 @@ mod tests {
             let (left, left_counts) = side(ReadEnd::Fail(kind), true);
             let (right, right_counts) = side(ReadEnd::Pend, true);
             _ = IoForwardService::default()
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await;
             assert_eq!(left_counts.get(), (1, 0), "{kind:?}");
             assert_eq!(right_counts.get(), (1, 0), "{kind:?}");
@@ -2278,7 +2281,7 @@ mod tests {
         let (left, left_counts) = side(ReadEnd::Eof, true);
         let (right, right_counts) = side(ReadEnd::Eof, true);
         IoForwardService::default()
-            .serve(BridgeIo(left, right))
+            .serve(Bridge::io(left, right))
             .await
             .unwrap();
         assert_eq!(left_counts.get(), (1, 0));
@@ -2307,9 +2310,9 @@ mod tests {
                     let (failing, failing_counts) =
                         side_failing_shutdown(ReadEnd::Pend, abortable, Some(shutdown));
                     let ended = if ending_left {
-                        ended(BridgeIo(ending, failing)).await
+                        ended(Bridge::io(ending, failing)).await
                     } else {
-                        ended(BridgeIo(failing, ending)).await
+                        ended(Bridge::io(failing, ending)).await
                     };
                     assert_eq!(ended, reflected, "{case}");
                     let aborts = u64::from(reflected && abortable);
@@ -2350,11 +2353,11 @@ mod tests {
                         let outcome = tokio::time::timeout(Duration::from_secs(1), async {
                             if ending_left {
                                 IoForwardService::default()
-                                    .serve(BridgeIo(ending, other))
+                                    .serve(Bridge::io(ending, other))
                                     .await
                             } else {
                                 IoForwardService::default()
-                                    .serve(BridgeIo(other, ending))
+                                    .serve(Bridge::io(other, ending))
                                     .await
                             }
                         })
@@ -2396,7 +2399,7 @@ mod tests {
             let (right, right_counts) =
                 side(if failing_left { ReadEnd::Pend } else { failure }, false);
             _ = IoForwardService::default()
-                .serve(BridgeIo(left, right))
+                .serve(Bridge::io(left, right))
                 .await;
             assert_eq!(left_counts.get(), (0, 1), "failing_left={failing_left}");
             assert_eq!(right_counts.get(), (1, 0), "failing_left={failing_left}");
@@ -2988,7 +2991,7 @@ mod tests {
         let origin = ServiceInput::new(ResettingOrigin::new(found_by));
         let started = tokio::time::Instant::now();
         let bridge = tokio::spawn(async move {
-            _ = svc.serve(BridgeIo(ingress, origin)).await;
+            _ = svc.serve(Bridge::io(ingress, origin)).await;
             started.elapsed()
         });
         client.write_all(b"upload").await.unwrap();
@@ -3100,9 +3103,12 @@ mod tests {
             // Replies, then resets.
             let origin = ServiceInput::new(ResettingOrigin::new(ResetFoundBy::Write));
             let started = Instant::now();
-            _ = tokio::time::timeout(Duration::from_secs(5), svc.serve(BridgeIo(client, origin)))
-                .await
-                .expect("lingering was not bounded");
+            _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                svc.serve(Bridge::io(client, origin)),
+            )
+            .await
+            .expect("lingering was not bounded");
             assert_eq!(
                 started.elapsed() >= idle,
                 !abortable,
@@ -3123,10 +3129,13 @@ mod tests {
         let svc = IoForwardService::default().with_lingering_close(patient_linger());
         let (client, _) = side(ReadEnd::Fail(std::io::ErrorKind::UnexpectedEof), false);
         let (origin, origin_counts) = side(ReadEnd::Pend, false);
-        tokio::time::timeout(Duration::from_secs(2), svc.serve(BridgeIo(client, origin)))
-            .await
-            .expect("the upstream lingered")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            svc.serve(Bridge::io(client, origin)),
+        )
+        .await
+        .expect("the upstream lingered")
+        .unwrap();
         assert_eq!(origin_counts.get(), (1, 0));
     }
 

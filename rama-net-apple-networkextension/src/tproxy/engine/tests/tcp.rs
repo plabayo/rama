@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use rama_core::{
     extensions::{Extensions, ExtensionsRef},
     graceful::WeakScope,
-    io::{AbortIo, BridgeIo},
+    io::{AbortIo, Bridge, BridgeIo},
     service::{Service, service_fn},
 };
 use rama_net::{address::HostWithPort, proxy::IoForwardService};
@@ -38,7 +38,10 @@ fn tcp_bridge_delivers_server_bytes() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     _ = ingress.write_all(b"pong").await;
                     Ok(())
                 },
@@ -87,7 +90,10 @@ fn tcp_bridge_bounds_each_server_callback_to_exported_write_pump_cap() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     ingress.write_all(&vec![0xA5; PAYLOAD_LEN]).await.unwrap();
                     Ok(())
                 },
@@ -221,7 +227,10 @@ fn tcp_cancel_after_activate_suppresses_close_callback_to_prevent_uaf() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     // Write enough to put the bridge into a steady
                     // state then yield indefinitely so cancel races
                     // against an actively-pumping bridge.
@@ -307,7 +316,10 @@ fn tcp_on_client_eof_drains_response_and_fires_close() {
                 meta,
                 service: service_fn(
                     |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                        let BridgeIo(mut ingress, _egress) = bridge;
+                        let Bridge {
+                            mut ingress,
+                            egress: _egress,
+                        } = bridge;
                         // Drain the client-side EOF, then write the
                         // response and close. Mirrors a real
                         // request/response cycle: client sends a
@@ -433,7 +445,10 @@ fn tcp_demand_callback_fires_after_ingress_channel_drains() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(mut ingress, _egress) = bridge;
+                    let Bridge {
+                        mut ingress,
+                        egress: _egress,
+                    } = bridge;
                     let mut buf = vec![0u8; 4096];
                     loop {
                         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -600,7 +615,10 @@ fn tcp_bridge_idle_timeout_unwinds_session() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())
@@ -652,7 +670,10 @@ fn tcp_bridge_observes_per_flow_shutdown_via_session_cancel() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())
@@ -708,7 +729,10 @@ fn tcp_cancel_after_activate_still_emits_close_telemetry() {
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
                     // Park holding both halves so only the flow-guard
                     // cancellation (from `cancel()`) can end the serve loop.
-                    let BridgeIo(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())
@@ -1003,7 +1027,10 @@ fn tcp_client_eof_after_server_bytes_keeps_egress_alive() {
             meta,
             service: service_fn(
                 |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
-                    let BridgeIo(stream, egress) = bridge;
+                    let Bridge {
+                        ingress: stream,
+                        egress,
+                    } = bridge;
                     let _hold = (stream, egress);
                     std::future::pending::<()>().await;
                     Ok(())
@@ -1122,7 +1149,10 @@ fn tcp_client_eof_after_activate_with_no_bytes_half_closes() {
                         let release = release.clone();
                         let eof_seen_tx = eof_seen_tx.clone();
                         async move {
-                            let BridgeIo(mut ingress, egress) = bridge;
+                            let Bridge {
+                                mut ingress,
+                                egress,
+                            } = bridge;
                             let mut sink = Vec::new();
                             _ = ingress.read_to_end(&mut sink).await;
                             _ = eof_seen_tx.send(());
@@ -1310,7 +1340,7 @@ fn an_egress_end_before_activate_reaches_the_service() {
     for failed in [false, true] {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let service = service_fn(
-            move |BridgeIo(_ingress, mut egress): BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
+            move |Bridge { mut egress, .. }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
                 let done_tx = done_tx.clone();
                 async move {
                     let mut buffer = [0; 16];
@@ -1437,7 +1467,7 @@ fn give_up() -> Result<(), Infallible> {
 #[test]
 fn tcp_flows_the_engine_ends_are_not_orderly() {
     let polled = service_fn(
-        |BridgeIo(mut ingress, _egress): BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
+        |Bridge { mut ingress, .. }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
             _ = ingress.write_all(b"partial").await;
             give_up()
         },
@@ -1487,9 +1517,9 @@ fn tcp_relay_reflects_an_upstream_reset_and_keeps_an_orderly_end() {
         (Some(ErrorKind::UnexpectedEof), 0),
     ] {
         let service = service_fn(
-            move |BridgeIo(ingress, _egress): BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
+            move |Bridge { ingress, .. }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
                 _ = IoForwardService::new(WeakScope::detached())
-                    .serve(BridgeIo(ingress, EndingUpstream::new(end)))
+                    .serve(Bridge::io(ingress, EndingUpstream::new(end)))
                     .await;
                 Ok::<_, Infallible>(())
             },
@@ -1508,7 +1538,7 @@ fn tcp_bridge_ends_each_publish_their_own_abort() {
     // (abort ingress, abort egress): an egress abort shows even after an earlier abnormal end.
     for (abort_ingress, abort_egress) in [(true, false), (false, true), (true, true)] {
         let service = service_fn(
-            move |BridgeIo(ingress, egress): BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
+            move |Bridge { ingress, egress }: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async move {
                 let ingress_abort = ingress
                     .extensions()
                     .get_arc::<AbortIo>()

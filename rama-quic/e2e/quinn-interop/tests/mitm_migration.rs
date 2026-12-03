@@ -9,7 +9,7 @@ use rama::{
     Layer as _, Service,
     error::BoxError,
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, QuicIo},
     net::{
         address::SocketAddress,
         availability::{NetworkAvailability, NetworkChanges},
@@ -48,14 +48,17 @@ fn n(value: usize) -> NonZeroUsize {
 }
 
 #[derive(Clone)]
-struct Observe(Arc<Mutex<Option<Connection>>>);
+struct Observe(Arc<Mutex<Option<QuicIo<Connection>>>>);
 
-impl Service<BridgeIo<Connection, Connection>> for Observe {
+impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for Observe {
     type Output = ();
     type Error = BoxError;
 
-    async fn serve(&self, input: BridgeIo<Connection, Connection>) -> Result<(), BoxError> {
-        *self.0.lock() = Some(input.0.clone());
+    async fn serve(
+        &self,
+        input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
+    ) -> Result<(), BoxError> {
+        *self.0.lock() = Some(input.ingress.clone());
         QuicRelay::new(VarInt::from_u32(1)).serve(input).await
     }
 }

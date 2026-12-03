@@ -4,7 +4,7 @@ use super::lifecycle::{SegmentLog, endpoint_with, exchange, handshake, recording
 use crate::driver::udp::Socket;
 use crate::{Connection, Endpoint, EndpointConfig, proxy::QuicRelay};
 use parking_lot::Mutex;
-use rama_core::{Service as _, graceful::WeakScope, io::BridgeIo};
+use rama_core::{Service as _, graceful::WeakScope, io::Bridge};
 use rama_net::{address::SocketAddress, stream::Socket as _};
 use rama_quic_proto::{
     Version,
@@ -330,7 +330,7 @@ async fn spin_real_udp_terminating_relay_keeps_hop_configuration_independent() {
             let relay = tokio::spawn(async move {
                 let result = QuicRelay::new(500u32.into())
                     .with_datagrams(true)
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::quic(ingress, egress))
                     .await;
                 assert!(result.is_ok(), "relay failed: {result:?}");
                 result
@@ -395,7 +395,7 @@ async fn spin_real_udp_forwarding_preserves_captured_quic_datagrams() {
             };
             let relay = tokio::spawn(async move {
                 DatagramForwardService::new(NonZeroUsize::new(65536).unwrap(), EcnPolicy::Discard)
-                    .serve(BridgeIo(ingress, egress))
+                    .serve(Bridge::datagrams(ingress, egress))
                     .await
             });
             let mut bytes = vec![0; 65536];

@@ -14,7 +14,7 @@ use rama_core::{
     Service,
     error::BoxError,
     graceful::WeakScope,
-    io::BridgeIo,
+    io::{Bridge, QuicIo},
     service::{RejectService, service_fn},
     telemetry::tracing::test_utils::prepare_for_captures,
 };
@@ -177,7 +177,8 @@ async fn a_terminated_association_relays_streams_to_the_verified_origin() {
             relay(issuer(&mitm_identity), &origin_identity)
                 .into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
         );
-        let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+        let relaying =
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
 
         let origin_task = tokio::spawn(async move {
             let connection = origin.accept().await.unwrap().await.unwrap();
@@ -263,7 +264,8 @@ async fn second_connection_is_refused(migration: bool) {
                 .maybe_with_migration_ingress(migration_ingress)
                 .into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
         );
-        let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+        let relaying =
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
 
         let origin_task = tokio::spawn(async move {
             let connection = origin.accept().await.unwrap().await.unwrap();
@@ -367,11 +369,12 @@ async fn unverified_origin_is_refused(client_auth: Option<TlsMitmClientAuthPolic
             BoringTlsProvider::new(),
             relay(issuer, &mitm_identity)
                 .maybe_with_client_auth(client_auth)
-                .into_layer(service_fn(async |_: BridgeIo<Connection, Connection>| {
-                    Ok::<_, BoxError>(())
-                })),
+                .into_layer(service_fn(
+                    async |_: Bridge<QuicIo<Connection>, QuicIo<Connection>>| Ok::<_, BoxError>(()),
+                )),
         );
-        let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+        let relaying =
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         let origin_task = tokio::spawn(async move {
             // The origin's handshake fails on the relay's side; nothing reaches it after.
             let _refused = origin.accept().await.unwrap().await;
@@ -416,7 +419,10 @@ async fn the_alpn_router_dispatches_on_the_negotiated_protocol() {
             relay(issuer(&mitm_identity), &origin_identity).into_layer(AlpnRouter::new(
                 ApplicationProtocol::from(ALPN),
                 service_fn(
-                    move |BridgeIo(ingress, egress): BridgeIo<Connection, Connection>| {
+                    move |Bridge { ingress, egress }: Bridge<
+                        QuicIo<Connection>,
+                        QuicIo<Connection>,
+                    >| {
                         let counted = counted.clone();
                         async move {
                             counted.fetch_add(1, Ordering::Relaxed);
@@ -428,7 +434,8 @@ async fn the_alpn_router_dispatches_on_the_negotiated_protocol() {
                 ),
             )),
         );
-        let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+        let relaying =
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         let origin_task = tokio::spawn(async move {
             let _connection = origin.accept().await.unwrap().await;
             origin
@@ -479,10 +486,10 @@ async fn the_handshake_budget_is_fixed_when_the_association_is_handed_over() {
             BoringTlsProvider::new(),
             service_fn(async |input: InputWithQuicClientHello<_>| Ok::<_, BoxError>(input)),
         )
-        .with_fallback(service_fn(async |_: BridgeIo<_, _>| {
+        .with_fallback(service_fn(async |_: Bridge<_, _>| {
             Err::<InputWithQuicClientHello<_>, _>(BoxError::from_static_str("no ClientHello"))
         }))
-        .serve(BridgeIo(ingress, egress))
+        .serve(Bridge::datagrams(ingress, egress))
         .await
         .unwrap();
         // Plenty for an in-memory handshake, but spent before the relay is first polled.
@@ -523,7 +530,10 @@ async fn an_http3_origin_marks_the_egress_http_version() {
                 VarInt::from_u32(0x0101),
             )
             .into_layer(service_fn(
-                move |BridgeIo(ingress, egress): BridgeIo<Connection, Connection>| {
+                move |Bridge { ingress, egress }: Bridge<
+                    QuicIo<Connection>,
+                    QuicIo<Connection>,
+                >| {
                     let counted = counted.clone();
                     async move {
                         if egress.extensions().get_ref::<TargetHttpVersion>()
@@ -538,7 +548,8 @@ async fn an_http3_origin_marks_the_egress_http_version() {
                 },
             )),
         );
-        let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+        let relaying =
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         let origin_task = tokio::spawn(async move {
             let _connection = origin.accept().await.unwrap().await;
             origin
@@ -588,7 +599,7 @@ async fn published_on_ingress(
         VarInt::from_u32(0x0101),
     )
     .into_layer(service_fn(
-        async |BridgeIo(ingress, egress): BridgeIo<Connection, Connection>| {
+        async |Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
             let published = (
                 ingress
                     .extensions()
@@ -609,7 +620,7 @@ async fn published_on_ingress(
     .with_fallback(RejectService::new(NoQuicRejectError))
     .with_first_flight_retention(retain);
     let relaying = tokio::spawn(async move {
-        let input = peek.serve(BridgeIo(ingress, egress)).await?;
+        let input = peek.serve(Bridge::datagrams(ingress, egress)).await?;
         let peeked = (
             input.peeked.client_hello.clone(),
             input.peeked.first_flight.clone(),
@@ -750,7 +761,10 @@ async fn no_origin_work_runs_for_a_client_that_never_proves_its_address() {
                 BoringTlsProvider::new(),
                 mitm.into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
             );
-            let error = service.serve(BridgeIo(ingress, egress)).await.unwrap_err();
+            let error = service
+                .serve(Bridge::datagrams(ingress, egress))
+                .await
+                .unwrap_err();
             // Validating, it waits for a token that never comes; otherwise the origin work runs.
             if validate {
                 assert!(error.to_string().contains("deadline"), "{error}");
@@ -788,14 +802,14 @@ async fn peeked_client_hello_for(
         .unwrap();
     PeekQuicClientHelloService::new(
         BoringTlsProvider::new(),
-        service_fn(async |input: InputWithQuicClientHello<BridgeIo<_, _>>| {
+        service_fn(async |input: InputWithQuicClientHello<Bridge<_, _>>| {
             Ok::<_, BoxError>(input.peeked)
         }),
     )
-    .with_fallback(service_fn(async |_: BridgeIo<_, _>| {
+    .with_fallback(service_fn(async |_: Bridge<_, _>| {
         Err::<PeekedClientHello, _>(BoxError::from_static_str("no ClientHello"))
     }))
-    .serve(BridgeIo(ingress, egress))
+    .serve(Bridge::datagrams(ingress, egress))
     .await
     .unwrap()
 }
@@ -831,10 +845,10 @@ async fn an_attempt_other_than_the_peeked_one_is_refused_without_origin_work() {
                 BoringTlsProvider::new(),
                 service_fn(async |input: InputWithQuicClientHello<_>| Ok::<_, BoxError>(input)),
             )
-            .with_fallback(service_fn(async |_: BridgeIo<_, _>| {
+            .with_fallback(service_fn(async |_: Bridge<_, _>| {
                 Err::<InputWithQuicClientHello<_>, _>(BoxError::from_static_str("no ClientHello"))
             }))
-            .serve(BridgeIo(ingress, egress))
+            .serve(Bridge::datagrams(ingress, egress))
             .await
             .unwrap();
             peeked.peeked = if other_name {
@@ -939,7 +953,10 @@ async fn the_origin_sees_the_clients_protocols_in_order_and_its_version() {
                     VarInt::from_u32(0x0101),
                 )
                 .into_layer(service_fn(
-                    async |BridgeIo(ingress, egress): BridgeIo<Connection, Connection>| {
+                    async |Bridge { ingress, egress }: Bridge<
+                        QuicIo<Connection>,
+                        QuicIo<Connection>,
+                    >| {
                         let versions = (ingress.version(), egress.version());
                         ingress.close(VarInt::from_u32(0), b"checked");
                         egress.close(VarInt::from_u32(0), b"checked");
@@ -947,13 +964,15 @@ async fn the_origin_sees_the_clients_protocols_in_order_and_its_version() {
                     },
                 )),
             )
-            .with_fallback(service_fn(async |_: BridgeIo<_, _>| {
+            .with_fallback(service_fn(async |_: Bridge<_, _>| {
                 Err::<(rama_quic_proto::Version, rama_quic_proto::Version), _>(
                     BoxError::from_static_str("no ClientHello"),
                 )
             }));
             let relaying =
-                tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+                tokio::spawn(
+                    async move { service.serve(Bridge::datagrams(ingress, egress)).await },
+                );
             let mut config = ClientConfig::try_from_rama_tls(
                 &trusting_with_alpns(&mitm_identity, &[b"a", b"d", b"b"]),
                 TlsOptions::default(),
@@ -999,7 +1018,8 @@ async fn a_client_that_fails_its_handshake_closes_the_origin_with_the_failure_co
             relay(issuer(&mitm_identity), &origin_identity)
                 .into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
         );
-        let relaying = tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+        let relaying =
+            tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         let origin_task = tokio::spawn(async move {
             let connection = origin.accept().await.unwrap().await.unwrap();
             (connection.closed().await, origin)
@@ -1167,13 +1187,13 @@ async fn migration_ingress_survives_repeated_client_port_migration() {
                 capabilities: None,
             },
         );
-        let observed = Arc::new(Mutex::new(None::<Connection>));
+        let observed = Arc::new(Mutex::new(None::<QuicIo<Connection>>));
         let observed_ingress = observed.clone();
         let terminate = relay(issuer(&mitm_identity), &origin_identity)
             .with_migration_ingress(shared.clone())
             .into_layer(service_fn(
-                move |input: BridgeIo<Connection, Connection>| {
-                    *observed_ingress.lock() = Some(input.0.clone());
+                move |input: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+                    *observed_ingress.lock() = Some(input.ingress.clone());
                     async move { QuicRelay::new(VarInt::from_u32(0x0101)).serve(input).await }
                 },
             ));
@@ -1199,7 +1219,7 @@ async fn migration_ingress_survives_repeated_client_port_migration() {
                             .run_connection(async move {
                                 terminate
                                     .serve(super::InputWithQuicClientHello {
-                                        input: BridgeIo(input.input, egress),
+                                        input: Bridge::datagrams(input.input, egress),
                                         peeked: input.peeked,
                                     })
                                     .await
@@ -1332,7 +1352,7 @@ async fn migration_ingress_keeps_concurrent_origin_and_alpn_selection_separate()
                         async move {
                             terminate
                                 .serve(super::InputWithQuicClientHello {
-                                    input: BridgeIo(input.input, egress),
+                                    input: Bridge::datagrams(input.input, egress),
                                     peeked: input.peeked,
                                 })
                                 .await
@@ -1430,7 +1450,9 @@ async fn relay_preserves_ip_literal_sni_and_absence_in_both_egress_forms() {
                     relay.into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
                 );
                 let relaying =
-                    tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+                    tokio::spawn(
+                        async move { service.serve(Bridge::datagrams(ingress, egress)).await },
+                    );
                 let (sent, received) = channel();
                 let upstream = tokio::spawn(async move {
                     let connection = origin.accept().await.unwrap().await.unwrap();
@@ -1511,7 +1533,9 @@ async fn relay_keeps_the_sni_policy_its_egress_configuration_names() {
                 relay.into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
             );
             let relaying =
-                tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+                tokio::spawn(
+                    async move { service.serve(Bridge::datagrams(ingress, egress)).await },
+                );
             let (sent, received) = channel();
             let upstream = tokio::spawn(async move {
                 let connection = origin.accept().await.unwrap().await.unwrap();
@@ -1595,7 +1619,9 @@ async fn relay_names_the_origin_with_or_without_the_root_dot_as_the_client_did()
                     relay.into_layer(QuicRelay::new(VarInt::from_u32(0x0101))),
                 );
                 let relaying =
-                    tokio::spawn(async move { service.serve(BridgeIo(ingress, egress)).await });
+                    tokio::spawn(
+                        async move { service.serve(Bridge::datagrams(ingress, egress)).await },
+                    );
                 let (sent, received) = channel();
                 let upstream = tokio::spawn(async move {
                     let connection = origin.accept().await.unwrap().await.unwrap();

@@ -2,8 +2,13 @@ use crate::limits::{AdmitTunnel, Refused, TunnelLimits};
 use std::{convert::Infallible, fmt, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use rama_core::{
-    Service, error::BoxError, extensions::ExtensionsRef as _, futures::StreamExt as _,
-    graceful::WeakScope, io::BridgeIo, telemetry::tracing,
+    Service,
+    error::BoxError,
+    extensions::ExtensionsRef as _,
+    futures::StreamExt as _,
+    graceful::WeakScope,
+    io::{Bridge, DatagramIo},
+    telemetry::tracing,
 };
 use rama_dns::client::{
     GlobalDnsResolver,
@@ -358,7 +363,11 @@ where
     R: DnsAddressResolver,
     C: ConnectorService<ConnectRequest, Connection = S>,
     S: DatagramSocket,
-    F: Service<BridgeIo<ConnectUdpSocket, S>, Output = (), Error: Into<BoxError>>,
+    F: Service<
+            Bridge<DatagramIo<ConnectUdpSocket>, DatagramIo<S>>,
+            Output = (),
+            Error: Into<BoxError>,
+        >,
 {
     type Output = Response;
     type Error = Infallible;
@@ -500,7 +509,7 @@ where
                     target.host.clone(),
                     target.port.get(),
                 )));
-            watch.end = Some(match relay.serve(BridgeIo(tunnel, egress)).await {
+            watch.end = Some(match relay.serve(Bridge::datagrams(tunnel, egress)).await {
                 Ok(()) => watch.report.end(),
                 Err(error) => {
                     tracing::debug!(error = %error.into(), %target, "connect-udp relay failed");
@@ -619,11 +628,13 @@ impl ConnectUdpRelay {
     }
 }
 
-impl<A: DatagramSocket, B: DatagramSocket> Service<BridgeIo<A, B>> for ConnectUdpRelay {
+impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, DatagramIo<B>>>
+    for ConnectUdpRelay
+{
     type Output = ();
     type Error = BoxError;
 
-    async fn serve(&self, sockets: BridgeIo<A, B>) -> Result<(), BoxError> {
+    async fn serve(&self, sockets: Bridge<DatagramIo<A>, DatagramIo<B>>) -> Result<(), BoxError> {
         match DatagramForwardService::new(RELAY_BUFFER, EcnPolicy::Discard)
             .with_packet_errors(PacketErrorPolicy::DropPacketLocal)
             .serve(sockets)

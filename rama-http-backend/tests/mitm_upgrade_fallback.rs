@@ -16,7 +16,7 @@ use rama_core::{
     error::{BoxError, extra::OpaqueError},
     extensions::ExtensionsRef,
     graceful::{Cause, Scope, WeakScope},
-    io::BridgeIo,
+    io::{Bridge, BridgeIo},
     layer::{ArcLayer, MapOutputLayer},
     matcher::service::MatcherServicePair,
     service::service_fn,
@@ -107,7 +107,10 @@ fn wire(
     let (egress, upstream) = tokio::io::duplex(kib(64));
     let task = tokio::spawn(async move {
         relay
-            .serve(BridgeIo(MockSocket::new(ingress), MockSocket::new(egress)))
+            .serve(Bridge::io(
+                MockSocket::new(ingress),
+                MockSocket::new(egress),
+            ))
             .await
     });
     (client, upstream, task)
@@ -242,7 +245,10 @@ fn tag_forward(
     tag: &'static [u8],
 ) -> impl Service<BridgeIo<Upgraded, Upgraded>, Output = (), Error = std::io::Error> + Clone {
     service_fn(
-        move |BridgeIo(mut ingress, mut egress): BridgeIo<Upgraded, Upgraded>| {
+        move |Bridge {
+                  mut ingress,
+                  mut egress,
+              }: BridgeIo<Upgraded, Upgraded>| {
             calls.fetch_add(1, Ordering::Relaxed);
             async move {
                 egress.write_all(tag).await?;
@@ -452,7 +458,10 @@ async fn active_fallback_drains_on_graceful_shutdown_and_drops_on_abort() {
                 let form = Form::Connect(version);
                 let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
                 let fallback = service_fn(
-                    move |BridgeIo(mut ingress, mut egress): BridgeIo<Upgraded, Upgraded>| {
+                    move |Bridge {
+                              mut ingress,
+                              mut egress,
+                          }: BridgeIo<Upgraded, Upgraded>| {
                         let events = events.clone();
                         async move {
                             let _drop = rama_utils::guard::DropGuard::new(|| {

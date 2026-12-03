@@ -1,3 +1,5 @@
+use rama_core::io::{ByteIo, DatagramIo, MessageIo, QuicIo};
+
 use super::core::SockRef;
 
 /// Borrow a platform socket as a [`SockRef`].
@@ -9,6 +11,19 @@ pub trait AsSocketRef {
     /// Return a non-owning reference to this socket.
     fn as_socket_ref(&self) -> SockRef<'_>;
 }
+
+macro_rules! impl_as_socket_ref_side {
+    ($($name:ident),+ $(,)?) => {$ (
+        impl<I: AsSocketRef> AsSocketRef for $name<I> {
+            #[inline]
+            fn as_socket_ref(&self) -> SockRef<'_> {
+                (**self).as_socket_ref()
+            }
+        }
+    )+ };
+}
+
+impl_as_socket_ref_side!(ByteIo, DatagramIo, MessageIo, QuicIo);
 
 macro_rules! impl_as_socket_ref {
     ($($ty:ty),+ $(,)?) => {$ (

@@ -7,6 +7,8 @@ use std::{
     task::{Context, Poll},
 };
 
+use rama_core::io::DatagramIo;
+
 use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, SendDatagram};
 
 /// Receive side of an asynchronous packet-oriented datagram socket.
@@ -42,6 +44,30 @@ pub trait DatagramSocket: rama_net::stream::Socket + Debug {
 
     /// Current runtime-detected capabilities.
     fn capabilities(&self) -> DatagramCapabilities;
+}
+
+impl<S: DatagramSocket> DatagramSocket for DatagramIo<S> {
+    type Sender = S::Sender;
+
+    #[inline]
+    fn create_sender(&self) -> Self::Sender {
+        (**self).create_sender()
+    }
+
+    #[inline]
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+    ) -> Poll<Result<usize, DatagramError>> {
+        (**self).poll_recv(cx, buffers, metadata)
+    }
+
+    #[inline]
+    fn capabilities(&self) -> DatagramCapabilities {
+        (**self).capabilities()
+    }
 }
 
 /// Independently wakeable send side of a [`DatagramSocket`].

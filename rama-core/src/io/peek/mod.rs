@@ -659,7 +659,7 @@ mod tests {
     use crate::{
         ServiceInput,
         graceful::{Cause, Scope, attach_scope},
-        io::{BridgeIo, Io},
+        io::{Bridge, Io},
         service::service_fn,
     };
     use tokio::io::{AsyncReadExt as _, ReadBuf};
@@ -1499,11 +1499,14 @@ mod tests {
 
     #[tokio::test]
     async fn replay_peeked_replays_both_prefixes_before_live_bytes() {
-        let input = BridgeIo(
+        let input = Bridge::io(
             std::io::Cursor::new(b"live ingress".to_vec()),
             std::io::Cursor::new(b"live egress".to_vec()),
         );
-        let BridgeIo(mut ingress, mut egress) = replay_peeked(
+        let Bridge {
+            mut ingress,
+            mut egress,
+        } = replay_peeked(
             input,
             ReplayReader::new(Bytes::from_static(b"peeked ")),
             Bytes::from_static(b"server "),

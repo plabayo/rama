@@ -12,7 +12,7 @@ use rama_core::{
     conversion::{RamaInto as _, RamaTryInto as _},
     error::{ArcError, BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::{self, Extensions, ExtensionsRef as _},
-    io::{BridgeIo, Io},
+    io::{Bridge, BridgeIo, Io},
     telemetry::tracing,
 };
 #[cfg(feature = "http")]
@@ -266,7 +266,7 @@ where
         let answer =
             ServerAnswerRecorder::of(&mut data.config).map_err(TlsMitmRelayError::config)?;
         let client_ciphers = input
-            .0
+            .ingress
             .extensions()
             .get_ref::<SecureTransport>()
             .and_then(SecureTransport::client_hello)
@@ -311,7 +311,9 @@ where
                 .set_certificate_callback(|_| Err(SelectCertError::ERROR));
             None
         };
-        let BridgeIo(ingress, egress) = input;
+        let Bridge { ingress, egress } = input;
+        let ingress = ingress.into_inner();
+        let egress = egress.into_inner();
         let connect = async {
             client::tls_connect(egress, Some(data))
                 .await
@@ -491,7 +493,7 @@ where
                 by: "rama-tls-boring::TlsMitmRelay",
             });
         }
-        Ok(BridgeIo(ingress, egress))
+        Ok(Bridge::io(ingress, egress))
     }
 }
 

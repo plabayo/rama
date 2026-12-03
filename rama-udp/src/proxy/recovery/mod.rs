@@ -11,7 +11,7 @@ use rama_core::{
     Service,
     error::{BoxError, BoxErrorExt as _},
     futures::{maybe, task::AtomicWaker},
-    io::BridgeIo,
+    io::{Bridge, DatagramIo},
     telemetry::tracing,
 };
 use rama_net::{
@@ -124,7 +124,7 @@ impl DatagramForwardService {
     /// Peer refusal, packet-size and metadata errors remain terminal according to packet policy.
     pub async fn forward_with_recovery<A, B, F>(
         &self,
-        peers: BridgeIo<Peer<A>, Peer<B>>,
+        peers: Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
         recovery: &DatagramRecovery,
         factory: F,
     ) -> Result<(), BoxError>
@@ -140,7 +140,10 @@ impl DatagramForwardService {
 
     pub(super) async fn forward_recovering<A, B, F>(
         &self,
-        BridgeIo(mut ingress, mut egress): BridgeIo<Peer<A>, Peer<B>>,
+        Bridge {
+            mut ingress,
+            mut egress,
+        }: Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
         recovery: &DatagramRecovery,
         factory: F,
         mut changes: watch::Receiver<NetworkState>,
@@ -151,6 +154,8 @@ impl DatagramForwardService {
         F: Service<(), Output = B>,
         F::Error: Into<BoxError>,
     {
+        let ingress = &mut *ingress;
+        let egress = &mut *egress;
         ingress.address = ingress.address.into_canonical_ip_addr();
         egress.address = egress.address.into_canonical_ip_addr();
         loop {
