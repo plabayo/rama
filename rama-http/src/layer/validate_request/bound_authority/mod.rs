@@ -1,7 +1,7 @@
 use rama_core::matcher::Matcher;
 use rama_net::{
     Protocol,
-    address::{AuthorityRef, HostWithPort},
+    address::{AuthorityRef, Host, HostWithOptPort, HostWithPort, OptPort},
 };
 
 use super::ValidateRequest;
@@ -16,7 +16,7 @@ use crate::{Body, Request, Response, StatusCode, header::HOST};
 /// the next service runs. This validator works with H1, H2, and H3 requests.
 #[derive(Debug, Clone)]
 pub struct BoundAuthority<P> {
-    authority: HostWithPort,
+    authority: HostWithOptPort,
     secure: bool,
     policy: P,
 }
@@ -26,7 +26,22 @@ impl<P> BoundAuthority<P> {
     #[must_use]
     pub fn https(authority: HostWithPort, policy: P) -> Self {
         Self {
-            authority: authority.canonicalize(),
+            authority: authority.canonicalize().into(),
+            secure: true,
+            policy,
+        }
+    }
+
+    /// Bind an HTTPS host on an established transport whose destination port is
+    /// unknown, such as a CONNECT-UDP association using a private URI template.
+    /// The caller supplies the trusted host and owns the fixed upstream route.
+    /// Each request must name that host. Its URI and Host header must agree on
+    /// a nonzero port, defaulting to 443 when omitted. Use [`Self::https`] when
+    /// the destination port is known.
+    #[must_use]
+    pub fn https_host(host: Host, policy: P) -> Self {
+        Self {
+            authority: HostWithOptPort::new(host.canonicalize()),
             secure: true,
             policy,
         }
@@ -36,21 +51,23 @@ impl<P> BoundAuthority<P> {
     #[must_use]
     pub fn http(authority: HostWithPort, policy: P) -> Self {
         Self {
-            authority: authority.canonicalize(),
+            authority: authority.canonicalize().into(),
             secure: false,
             policy,
         }
     }
 
-    fn matches_authority(&self, authority: AuthorityRef<'_>) -> bool {
-        // User information is never part of an HTTP routing authority.
-        authority.userinfo().is_none()
-            && authority
-                .into_owned()
-                .address
-                .canonicalize()
-                .into_host_with_port_or(if self.secure { 443 } else { 80 })
-                == self.authority
+    fn matched_port(&self, authority: AuthorityRef<'_>) -> Option<u16> {
+        if authority.userinfo().is_some() || authority.host().canonicalize() != self.authority.host
+        {
+            return None;
+        }
+        let port = authority.port();
+        let effective = port.as_u16().unwrap_or(if self.secure { 443 } else { 80 });
+        match self.authority.port_u16() {
+            Some(bound) => (effective == bound).then_some(effective),
+            None => (!matches!(port, OptPort::Empty | OptPort::Set(0))).then_some(effective),
+        }
     }
 
     fn matches_request<B>(&self, request: &Request<B>) -> bool {
@@ -65,25 +82,26 @@ impl<P> BoundAuthority<P> {
             return false;
         }
 
-        let uri = request.uri().authority();
         let mut hosts = request.headers().get_all(HOST).iter();
-        let host = hosts.next();
+        let host = match hosts.next() {
+            Some(value) => match AuthorityRef::parse_strict(value.as_bytes()) {
+                Ok(host) => Some(host),
+                Err(_) => return false,
+            },
+            None => None,
+        };
         // Even equal duplicate Host fields are ambiguous routing input.
-        if hosts.next().is_some() || (uri.is_none() && host.is_none()) {
+        if hosts.next().is_some() {
             return false;
         }
-        if uri.is_some_and(|authority| !self.matches_authority(authority)) {
+        let mut authorities = request.uri().authority().into_iter().chain(host);
+        let Some(port) = authorities
+            .next()
+            .and_then(|authority| self.matched_port(authority))
+        else {
             return false;
-        }
-        if let Some(host) = host {
-            let Ok(authority) = AuthorityRef::parse_strict(host.as_bytes()) else {
-                return false;
-            };
-            if !self.matches_authority(authority) {
-                return false;
-            }
-        }
-        true
+        };
+        authorities.all(|authority| self.matched_port(authority) == Some(port))
     }
 }
 

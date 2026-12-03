@@ -142,3 +142,35 @@ async fn bound_authority_handles_origin_form_ipv6_and_duplicate_host() {
         .unwrap();
     validator.validate(req).await.unwrap();
 }
+
+#[tokio::test]
+async fn established_https_host_validates_ports_without_selecting_a_route() {
+    let bound = BoundAuthority::https_host("example.com".parse().unwrap(), true);
+    for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+        for (uri, host, accepted) in [
+            ("https://EXAMPLE.com:8443/", Some("example.com:8443"), true),
+            ("https://example.com/", Some("EXAMPLE.COM:443"), true),
+            ("/", Some("example.com:8443"), true),
+            ("https://example.com:9443/", None, true),
+            ("https://example.com:8443/", Some("example.com"), false),
+            ("https://example.com/", Some("example.com:8443"), false),
+            ("https://example.com/", Some("user@example.com"), false),
+            ("https://example.com/", Some("other.example"), false),
+            ("https://other.example/", Some("example.com"), false),
+            ("/", Some("example.com:"), false),
+            ("/", Some("example.com:0"), false),
+            ("/", None, false),
+            ("http://example.com/", None, false),
+        ] {
+            let mut request = Request::builder().version(version).uri(uri);
+            if let Some(host) = host {
+                request = request.header(HOST, host);
+            }
+            assert_eq!(
+                bound.validate(request.body(()).unwrap()).await.is_ok(),
+                accepted,
+                "{version:?} {uri} {host:?}"
+            );
+        }
+    }
+}

@@ -470,6 +470,15 @@ async fn native_h3_mitm_cancellation_before_first_poll_closes_both_hops() {
 
 #[tokio::test(start_paused = true)]
 async fn native_h3_mitm_binds_authority_before_and_after_middleware() {
+    for bound in [
+        BoundAuthority::https("localhost:443".parse().unwrap(), true),
+        BoundAuthority::https_host("localhost".parse().unwrap(), true),
+    ] {
+        check_bound_authority(bound).await;
+    }
+}
+
+async fn check_bound_authority(bound: BoundAuthority<bool>) {
     timeout(LIMIT, async {
         let (browser_endpoint, ingress_endpoint, browser, ingress) = hop().await;
         let (egress_endpoint, origin_endpoint, egress, origin) = hop().await;
@@ -489,10 +498,7 @@ async fn native_h3_mitm_binds_authority_before_and_after_middleware() {
             }
         });
         let relay = Http3MitmRelay::new(WeakScope::detached())
-            .with_bound_authority(BoundAuthority::https(
-                "localhost:443".parse().unwrap(),
-                true,
-            ))
+            .with_bound_authority(bound)
             .with_http_middleware((
                 MapInputLayer::new(|mut request: Request| {
                     match request

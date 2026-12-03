@@ -109,7 +109,9 @@ tunnel. [`ConnectUdpServiceEnd::KeepSideband`] keeps private protocols running.
 The Apple example selects inner HTTP/3 by SNI and ALPN on any proxy URI.
 The established association carries QUIC packets. TLS authenticates the
 upstream using its configured trust policy and server name. A URI template
-and an inner socket address are unnecessary for either step.
+and an inner socket address are unnecessary for either step. When only the
+authenticated upstream host is known, [`BoundAuthority::https_host`] validates
+each request on that fixed association, including agreement between Host and URI ports.
 
 For target metadata, enable [`with_target_extraction`] on the request matcher.
 A known mapping puts the requested [`ConnectUdpTarget`] in [`tunnel.target()`].
@@ -235,3 +237,5 @@ one-retry recovery path.
 [discovery layer]: https://ramaproxy.org/docs/rama/tls/client/ech_discovery/struct.TargetEchConfigLayer.html
 [TLS relay]: https://ramaproxy.org/docs/rama/tls/boring/proxy/struct.TlsMitmRelayService.html
 [`EchRequirement::Required`]: https://ramaproxy.org/docs/rama/tls/client/enum.EchRequirement.html#variant.Required
+
+[`BoundAuthority::https_host`]: https://ramaproxy.org/docs/rama/http/layer/validate_request/struct.BoundAuthority.html#method.https_host

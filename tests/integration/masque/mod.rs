@@ -1072,7 +1072,6 @@ async fn an_unreachable_target_closes_the_tunnel() {
             .await
             .unwrap();
             assert_carrier(&socket, carrier);
-            let mut buffer = [0; 64];
             let mut sender = socket.payload_sender();
             let ended = timeout(Duration::from_secs(10), async {
                 loop {
