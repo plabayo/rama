@@ -2,8 +2,15 @@
 //!
 //! These adapters validate successful responses without interpreting the proxy's URI
 //! template or resolving the UDP target. The chosen proxy validates requests and
-//! owns their error responses. Inner payloads and unknown capsules are
-//! forwarded opaquely. The carrier HTTP version is preserved.
+//! owns their error responses. The default relay forwards datagrams and control
+//! capsules opaquely. Use [`ConnectUdpMitmRelay`] to inspect ordinary UDP
+//! within this same tunnel. The carrier HTTP version is preserved.
+
+mod tunnel;
+pub use tunnel::{
+    ConnectUdpMitmRelay, ConnectUdpTunnel, TunnelDatagramSender, TunnelDatagramSocket,
+    TunnelDatagrams,
+};
 
 use super::request::request_names_connect_udp;
 use rama_core::{
@@ -77,6 +84,7 @@ pub fn relay(scope: impl Into<WeakScope>) -> HttpDatagramRelay {
 /// request and the validated acceptance response with [`HttpDatagrams`]. Refused
 /// responses pass through. Malformed successful handshakes fail before upgrading.
 /// HTTP/3 can use native QUIC DATAGRAM frames when negotiated or reliable Capsules.
+/// Supply [`ConnectUdpMitmRelay`] to inspect UDP while forwarding other tunnel messages.
 /// Use [`ConnectUdpMitmLayer`] to opt into the relay's datagram fallback instead
 /// of supplying a handler.
 #[derive(Debug, Clone)]

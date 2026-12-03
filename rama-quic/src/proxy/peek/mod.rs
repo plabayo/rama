@@ -120,6 +120,16 @@ pub struct InputWithQuicClientHello<Input> {
     pub peeked: PeekedClientHello,
 }
 
+impl<Input> InputWithQuicClientHello<Input> {
+    /// Transform the established input while keeping the ClientHello used to route it.
+    pub fn map_input<T>(self, f: impl FnOnce(Input) -> T) -> InputWithQuicClientHello<T> {
+        InputWithQuicClientHello {
+            input: f(self.input),
+            peeked: self.peeked,
+        }
+    }
+}
+
 /// An association peeked before its egress exists keeps its ClientHello once bridged, so the
 /// egress is created only for the associations a policy routes on.
 impl<S> DatagramBridgeInput for InputWithQuicClientHello<S>
@@ -137,10 +147,7 @@ where
     }
 
     fn bridge<Egress: Send + 'static>(self, egress: Egress) -> Self::Bridged<Egress> {
-        InputWithQuicClientHello {
-            input: Bridge::datagrams(self.input, egress),
-            peeked: self.peeked,
-        }
+        self.map_input(|ingress| Bridge::datagrams(ingress, egress))
     }
 }
 

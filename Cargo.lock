@@ -5341,6 +5341,7 @@ dependencies = [
  "rama-udp",
  "rama-utils",
  "tokio",
+ "tokio-util",
  "tracing-subscriber",
 ]
 

@@ -4,6 +4,7 @@ use crate::shared::{
     env::{AbortOnDrop, setup_env},
     ffi::{engine_with_udp_quic_ports, mitm_ca_pem},
     ingress::spawn_ingress_listener,
+    servers::spawn_udp_echo,
 };
 use rama::{
     Layer as _, Service, ServiceInput,
@@ -39,6 +40,7 @@ use rama::{
         client::{ServerVerifyMode, TlsClientConfig},
         server::{ServerAuthData, TlsServerConfig},
     },
+    udp::{DatagramSenderExt as _, DatagramSocket as _, DatagramSocketExt as _, SendDatagram},
 };
 use serial_test::serial;
 use std::{net::SocketAddr, num::NonZeroU16, sync::Arc, time::Duration};
@@ -98,21 +100,24 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
     timeout(Duration::from_secs(120), async {
         drop(setup_env().await);
         let (origin, origin_task) = super::quic::spawn_h3_origin().await;
-        let _origin = AbortOnDrop(vec![origin_task]);
+        let (echo_port, echo_task) = spawn_udp_echo().await;
+        let echo = SocketAddr::new(origin.ip(), echo_port);
+        let _origins = AbortOnDrop(vec![origin_task, echo_task]);
         for (version, native) in [(Version::HTTP_11, false), (Version::HTTP_2, false), (Version::HTTP_3, false), (Version::HTTP_3, true)] {
             let (proxy, _tasks, server) = proxy(native).await;
             for intercepted in [false, true] {
-                let settings = serde_json::json!({ "exclude_domains": if intercepted {vec![]} else {vec!["localhost"]} });
+                let settings = serde_json::json!({ "exclude_domains": if intercepted {vec!["pass.test"]} else {vec!["localhost"]} });
                 let engine = tokio::task::spawn_blocking(move || engine_with_udp_quic_ports(&[proxy.port()], settings)).await.unwrap();
                 let ingress = spawn_ingress_listener(engine.clone(), proxy).await;
-                for _ in 0..3 {
+                for inner_name in [Some("localhost"), Some("pass.test"), None, Some("localhost")] {
+                    let target_addr = if inner_name.is_some() { origin } else { echo };
                     let tls = if intercepted {
                         TlsClientConfig::new().try_with_server_trust_anchors([
                             CertificateDer::from_pem_slice(mitm_ca_pem().as_bytes()).unwrap()]).unwrap()
                     } else { TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable) };
                     let tls = tls.with_server_name(Domain::tld_localhost());
                     let address: ProxyAddress = format!("h3+udp://localhost:{}", proxy.port()).parse().unwrap();
-                    let target = ConnectUdpTarget::new(Host::from(origin.ip()), NonZeroU16::new(origin.port()).unwrap());
+                    let target = ConnectUdpTarget::new(Host::from(target_addr.ip()), NonZeroU16::new(target_addr.port()).unwrap());
                     let request = connect_udp_request(&address, &target, version).unwrap();
                     request.extensions().insert(HttpDatagrams);
                     request.extensions().insert(TargetHttpVersion(version));
@@ -139,20 +144,13 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
                     validate_connect_udp_response(version, &response).unwrap();
                     let upgraded = handle_upgrade(&response).await.unwrap();
                     let socket = ConnectUdpSocket::new(&Scope::new(), HttpDatagramSession::with_config(upgraded, session_config()),
-                        SocketAddress::local_ipv4(0), origin.into(), Default::default());
-                    let inner = Endpoint::build(WeakScope::detached()).with_datagram_socket(socket).unwrap();
-                    let tls = TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable)
-                        .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
-                    let config = ClientConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
-                    let connection = inner.connect_with(config, origin, "localhost").unwrap().await.unwrap_or_else(|error| panic!("{version:?} native={native} intercepted={intercepted}: inner QUIC handshake: {error}"));
-                    let (mut client, driver) = client::handshake::<Body, _>(connection, Config::default(), WeakScope::detached()).unwrap();
-                    let driver = tokio::spawn(driver.run());
-                    let response = client.send_request(Request::get("https://localhost/").body(Body::empty()).unwrap()).await.unwrap();
-                    assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "origin", "{version:?} native={native} intercepted={intercepted}");
-                    drop(client);
-                    inner.close(0u32, b"done");
-                    inner.shutdown().await;
-                    driver.abort();
+                        SocketAddress::local_ipv4(0), target_addr.into(), Default::default());
+                    if let Some(name) = inner_name {
+                        assert_inner_http3(socket, target_addr, name, intercepted && name == "localhost").await;
+                    } else {
+                        assert_plain_udp(socket, target_addr).await;
+                    }
+
                     if let Some(endpoint) = outer_endpoint { endpoint.close(0u32, b"done"); endpoint.shutdown().await; }
                     if let Some(driver) = outer_driver { driver.abort(); }
                 }
@@ -166,4 +164,63 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
             server.shutdown().await;
         }
     }).await.unwrap();
+}
+
+async fn assert_plain_udp(mut socket: ConnectUdpSocket, echo: SocketAddr) {
+    socket
+        .create_sender()
+        .send(SendDatagram::new(echo, b"ordinary udp"))
+        .await
+        .unwrap();
+    let mut buffer = [0; 32];
+    let packet = socket.recv(&mut buffer).await.unwrap();
+    assert_eq!(&buffer[..packet.len], b"ORDINARY UDP");
+}
+
+async fn assert_inner_http3(
+    socket: ConnectUdpSocket,
+    origin: SocketAddr,
+    inner_name: &str,
+    inspected: bool,
+) {
+    let inner = Endpoint::build(WeakScope::detached())
+        .with_datagram_socket(socket)
+        .unwrap();
+    let tls = TlsClientConfig::new()
+        .with_server_verify(ServerVerifyMode::Disable)
+        .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
+    let config = ClientConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
+    let connection = inner
+        .connect_with(config, origin, inner_name)
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut client, driver) =
+        client::handshake::<Body, _>(connection, Config::default(), WeakScope::detached()).unwrap();
+    let driver = tokio::spawn(driver.run());
+    let response = client
+        .send_request(
+            Request::get(format!("https://{inner_name}/"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .headers()
+            .get("x-rama-inner-relay")
+            .map(|v| v.as_bytes()),
+        inspected.then_some(&b"h3"[..]),
+        "{inner_name}"
+    );
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "origin",
+        "{inner_name}"
+    );
+    drop(client);
+    inner.close(0u32, b"done");
+    inner.shutdown().await;
+    driver.abort();
 }

@@ -2263,6 +2263,7 @@ dependencies = [
  "rama-udp",
  "rama-utils",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

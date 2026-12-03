@@ -239,7 +239,7 @@ struct Shared {
     peer: SocketAddress,
     min_payload: Option<usize>,
     /// The most the proxy can send back in one native datagram.
-    return_floor: usize,
+    proxy_packet_size: Option<u16>,
     stats: StatsCounters,
     /// The proxy's budget for this tunnel, when it has one.
     account: Option<TunnelAccount>,
@@ -316,12 +316,7 @@ impl Shared {
     }
 
     fn max_payload(&self) -> usize {
-        self.native
-            .as_ref()
-            .and_then(|native| native.channel().max_payload_size())
-            .map_or(MAX_UDP_PAYLOAD, |max| {
-                max.saturating_sub(CONTEXT_PREFIX).min(MAX_UDP_PAYLOAD)
-            })
+        max_udp_payload(self.native.as_ref())
     }
 }
 
@@ -450,12 +445,7 @@ where
             progress: IdleActivity::new(),
             peer,
             min_payload: config.min_payload,
-            return_floor: usize::from(
-                config
-                    .proxy_packet_size
-                    .unwrap_or(DEFAULT_PROXY_PACKET_SIZE),
-            )
-            .saturating_sub(NATIVE_DATAGRAM_OVERHEAD),
+            proxy_packet_size: config.proxy_packet_size,
             stats: StatsCounters::default(),
             account: (budget.is_some() || principal.is_some()).then(|| {
                 budget
@@ -519,17 +509,30 @@ impl fmt::Debug for ConnectUdpSender {
     }
 }
 
-fn capabilities(shared: &Shared) -> DatagramCapabilities {
-    let max = shared.max_payload();
+pub(super) fn max_udp_payload(native: Option<&NativeDatagrams>) -> usize {
+    native
+        .and_then(|native| native.channel().max_payload_size())
+        .map_or(MAX_UDP_PAYLOAD, |max| {
+            max.saturating_sub(CONTEXT_PREFIX).min(MAX_UDP_PAYLOAD)
+        })
+}
+
+pub(super) fn tunnel_capabilities(
+    native: Option<&NativeDatagrams>,
+    proxy_packet_size: Option<u16>,
+) -> DatagramCapabilities {
+    let max = max_udp_payload(native);
     let mut capabilities = DatagramCapabilities::portable();
     capabilities.max_payload_ipv4 = max;
     capabilities.max_payload_ipv6 = max;
     // The return direction carries this end's connection ID and packet number, in packets of
     // the proxy's size: an estimate that holds for proxies starting at common packet sizes.
-    if shared.native.is_some() {
+    if native.is_some() {
+        let return_floor = usize::from(proxy_packet_size.unwrap_or(DEFAULT_PROXY_PACKET_SIZE))
+            .saturating_sub(NATIVE_DATAGRAM_OVERHEAD);
         capabilities.max_receive_payload = Some(
             max.saturating_sub(RETURN_DIRECTION_MARGIN)
-                .min(shared.return_floor),
+                .min(return_floor),
         );
     }
     // No MTU discovery through the tunnel: the inner sender sizes its packets itself.
@@ -596,7 +599,7 @@ impl DatagramSender for ConnectUdpSender {
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
-        capabilities(&self.shared)
+        tunnel_capabilities(self.shared.native.as_ref(), self.shared.proxy_packet_size)
     }
 }
 
@@ -707,12 +710,9 @@ where
                         context_id_len(&prefix).map_or(0, |id| length.saturating_sub(id as u64));
                     stats.count_from_client(FromClient::DeclaredOversize(declared));
                     // RFC 9298 §5: a context-0 payload above the UDP limit aborts the stream.
-                    if let Ok((ContextId::UDP, rest)) = decode_context_payload(&prefix) {
-                        let id_len = (prefix.len() - rest.len()) as u64;
-                        if length.saturating_sub(id_len) > MAX_UDP_PAYLOAD as u64 {
-                            stats.count_from_client(FromClient::Oversize);
-                            return Poll::Ready(Err(self.abort()));
-                        }
+                    if super::context::oversized_udp(&prefix, length) {
+                        stats.count_from_client(FromClient::Oversize);
+                        return Poll::Ready(Err(self.abort()));
                     }
                     if self.paid(length) {
                         tracing::trace!(length, "connect-udp drops an oversized datagram");
@@ -730,7 +730,7 @@ where
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
-        capabilities(&self.shared)
+        tunnel_capabilities(self.shared.native.as_ref(), self.shared.proxy_packet_size)
     }
 }
 

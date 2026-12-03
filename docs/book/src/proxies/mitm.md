@@ -90,9 +90,20 @@ To reject a tunnel with an HTTP response, return that response from middleware b
 
 For CONNECT-UDP on HTTP/1.1, HTTP/2, or HTTP/3, install
 [`ConnectUdpRelayRequestMatcher`] in
-`HttpUpgradeMitmRelayLayer` to select a handler. The matcher marks the outgoing request and the accepted response
+[`HttpUpgradeMitmRelayLayer`] to select a handler. The matcher marks the outgoing request and the accepted response
 for HTTP Datagrams. Use [`HttpUpgradeMitmRelayExtensions`] on either message
 to pass selected metadata to its upgraded stream.
+
+The default CONNECT-UDP handler forwards the client's tunnel to its chosen proxy.
+Pass a UDP bridge service to [`ConnectUdpMitmRelay::new`] to handle context-zero
+UDP on the two established legs. Other Context IDs and private control capsules
+continue through the relay. To decide from the first flight, use
+[`ConnectUdpMitmRelay::routed`] with a peeker such as [`PeekQuicClientHelloService`].
+Its route receives a [`ConnectUdpTunnel`] with the inspected datagrams queued on ingress.
+Call [`into_datagrams()`] to serve that bridge, or [`forward()`] to replay the original
+events with their carrier information. Both paths use the client's established tunnel.
+A UDP service that finishes successfully releases context zero. Private tunnel messages
+can continue until the carriers close.
 
 Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.
 This keeps the stream available for that handler during fallback selection.
@@ -181,8 +192,14 @@ one-retry recovery path.
 [`HttpMitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/mitm/struct.HttpMitmRelay.html
 [`Http3MitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/h3/struct.Http3MitmRelay.html
 [`HttpUpgradeMitmRelayLayer`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayLayer.html
-[`BridgeIo<Upgraded, Upgraded>`]: https://ramaproxy.org/docs/rama/io/struct.BridgeIo.html
+[`BridgeIo<Upgraded, Upgraded>`]: https://ramaproxy.org/docs/rama/io/type.BridgeIo.html
 [`ConnectUdpRelayRequestMatcher`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html
+[`ConnectUdpMitmRelay::new`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.new
+[`ConnectUdpMitmRelay::routed`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.routed
+[`ConnectUdpTunnel`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html
+[`into_datagrams()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.into_datagrams
+[`forward()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.forward
+[`PeekQuicClientHelloService`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.PeekQuicClientHelloService.html
 [`HttpUpgradeMitmRelayExtensions`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayExtensions.html
 [`OnUpgrade`]: https://ramaproxy.org/docs/rama/http/io/upgrade/struct.OnUpgrade.html
 [`HttpDatagrams`]: https://ramaproxy.org/docs/rama/http/proto/ext/struct.HttpDatagrams.html

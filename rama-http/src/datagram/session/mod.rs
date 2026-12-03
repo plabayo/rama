@@ -800,6 +800,14 @@ impl<T: AsyncRead> SessionReceiver<T> {
         std::future::poll_fn(|cx| self.poll_recv_from::<false>(cx)).await
     }
 
+    pub(super) async fn recv_ordered(&mut self) -> Result<Option<SessionEvent>, SessionError> {
+        if self.decoder.forwarding_value() {
+            self.recv_reliable().await
+        } else {
+            self.recv().await
+        }
+    }
+
     /// Received datagrams discarded by this session or its native carrier.
     #[must_use]
     pub fn dropped_datagrams(&self) -> u64 {

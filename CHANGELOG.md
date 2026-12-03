@@ -916,6 +916,9 @@ as a compiled, compressed binary, so loading it only decodes.
     `rama::net::ip` packet API (#1295).
   * Added a MITM relay for a client's own CONNECT-UDP sessions on every HTTP
     version (`connect_udp::mitm`) (#1277).
+  * Added `ConnectUdpMitmRelay` to peek, route or inspect UDP inside an
+    established tunnel while forwarding private capsules and other Context IDs.
+    The Apple transparent proxy example uses it to inspect inner HTTP/3.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):

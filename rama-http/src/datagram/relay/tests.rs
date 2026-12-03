@@ -663,3 +663,45 @@ async fn a_huge_idle_timeout_neither_panics_nor_expires() {
     tokio::time::sleep(Duration::from_hours(24 * 365)).await;
     assert!(!relay.is_finished());
 }
+
+#[tokio::test]
+async fn custom_source_must_finish_each_streamed_capsule() {
+    struct Script(VecDeque<SessionEvent>);
+    impl<T: Send> DatagramRelaySource<T> for Script {
+        async fn next_event(
+            &mut self,
+            _: &mut DatagramRelayReader<'_, T>,
+            in_capsule: bool,
+        ) -> Result<Option<SessionEvent>, SessionError> {
+            let next = self.0.pop_front();
+            assert_eq!(
+                in_capsule,
+                !matches!(next, Some(SessionEvent::UnknownCapsule(_)))
+            );
+            Ok(next)
+        }
+    }
+    for inject_datagram in [false, true] {
+        let header =
+            rama_http_types::proto::capsule::CapsuleHeader::new(CapsuleType::new(0x23).unwrap(), 1)
+                .unwrap();
+        let mut events = VecDeque::from([SessionEvent::UnknownCapsule(header)]);
+        if inject_datagram {
+            events.push_back(SessionEvent::Datagram {
+                payload: Bytes::new(),
+                transport: DatagramTransport::Native,
+            });
+        }
+        let (left, _client) = socket(&Native::default());
+        let (right, _proxy) = socket(&Native::default());
+        let error = HttpDatagramRelay::default()
+            .serve_with_sources(Bridge::io(left, right), Script(events), Carrier)
+            .await
+            .unwrap_err();
+        if inject_datagram {
+            assert!(matches!(error, SessionError::CapsuleInProgress));
+        } else {
+            assert!(matches!(error, SessionError::CapsuleLengthMismatch));
+        }
+    }
+}

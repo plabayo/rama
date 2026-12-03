@@ -191,7 +191,8 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
     use rama_http_backend::proxy::h3::Http3MitmRelay;
     use rama_http_core::h3::server;
     use rama_masque::connect_udp::mitm::{
-        ConnectUdpMitmLayer, ConnectUdpRelayRequestMatcher, relay,
+        ConnectUdpMitmLayer, ConnectUdpMitmRelay, ConnectUdpRelayRequestMatcher, ConnectUdpTunnel,
+        relay,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -234,11 +235,41 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
                     async move { forward.serve(bridge).await }
                 })
             };
-            let selected =
-                ConnectUdpRelayRequestMatcher::new(counted_relay(selected_calls.clone()))
-                    .with_matcher(match_fn(|request: &Request| {
-                        request.uri().path_or_root().as_ref() != "/fallback"
-                    }));
+            let peek_calls = selected_calls.clone();
+            let peek = service_fn(move |mut tunnel: ConnectUdpTunnel| {
+                peek_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    use rama_net::stream::Socket as _;
+                    use rama_udp::DatagramPeekInput as _;
+                    let mut buf = [0; 8];
+                    let packet = tunnel.peek_socket_mut().recv(&mut buf).await?;
+                    match &buf[..packet.len] {
+                        b"up" => tunnel.forward(),
+                        b"inspect" => {
+                            let mut sockets = tunnel.into_datagrams();
+                            let peer = sockets.egress.peer_addr()?;
+                            sockets
+                                .egress
+                                .create_sender()
+                                .send(SendDatagram::new(peer, b"UP"))
+                                .await?;
+                            // Every remaining message belongs to a private context.
+                            assert!(matches!(
+                                sockets.ingress.recv(&mut buf).await,
+                                Err(DatagramError::Closed)
+                            ));
+                        }
+                        other => panic!("unexpected first UDP payload: {other:?}"),
+                    }
+                    Ok::<_, rama_core::error::BoxError>(())
+                }
+            });
+            let selected = ConnectUdpRelayRequestMatcher::new(
+                ConnectUdpMitmRelay::routed(peek).with_scope(scope.clone()),
+            )
+            .with_matcher(match_fn(|request: &Request| {
+                request.uri().path_or_root().as_ref() != "/fallback"
+            }));
             let mut ingress_config = config(true);
             let mut egress_config = config(true);
             // An explicit profile keeps the native hop's grant when the other
@@ -286,7 +317,8 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
             for (path, status, selected, fallback) in [
                 ("/refused", StatusCode::FORBIDDEN, 0, 0),
                 ("/selected", StatusCode::OK, 1, 0),
-                ("/fallback", StatusCode::OK, 1, 1),
+                ("/inspect", StatusCode::OK, 2, 0),
+                ("/fallback", StatusCode::OK, 2, 1),
             ] {
                 let mut request = Request::get(format!("https://localhost{path}"))
                     .version(Version::HTTP_3)
@@ -326,24 +358,53 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
                 let response = response.unwrap();
                 assert_eq!(response.status(), status);
                 if let Some(origin_upgrade) = origin_upgrade {
-                    let mut browser_session =
-                        HttpDatagramSession::new(handle_upgrade(&response).await.unwrap());
-                    let mut origin_session = HttpDatagramSession::new(origin_upgrade);
-                    let payload = Bytes::from_static(b"up");
+                    // Only the two endpoints register this private capsule. The
+                    // intermediary must stream its value without knowing its type.
+                    let private_control = CapsuleType::new(0x1234).unwrap();
+                    let mut config = session_config();
+                    config.capsules.capsule_types = Box::new([private_control]);
+                    let mut browser_session = HttpDatagramSession::with_config(
+                        handle_upgrade(&response).await.unwrap(),
+                        config.clone(),
+                    );
+                    let mut origin_session =
+                        HttpDatagramSession::with_config(origin_upgrade, config);
+                    let (payload, expected, transport) = if path == "/inspect" {
+                        (
+                            Bytes::from_static(b"\x00inspect"),
+                            Bytes::from_static(b"\x00UP"),
+                            origin_carrier,
+                        )
+                    } else {
+                        let up = Bytes::from_static(b"\x40\x00up");
+                        (up.clone(), up, forwarded_carrier)
+                    };
                     assert_eq!(
-                        browser_session
-                            .send_datagram(payload.clone())
-                            .await
-                            .unwrap(),
+                        browser_session.send_datagram(payload).await.unwrap(),
                         browser_carrier
                     );
                     assert_eq!(
                         origin_session.recv().await.unwrap(),
                         Some(SessionEvent::Datagram {
-                            payload,
-                            transport: forwarded_carrier
+                            payload: expected,
+                            transport
                         })
                     );
+                    // The client and proxy own these nonzero contexts, including
+                    // while the selected service handles ordinary UDP.
+                    let private = Bytes::from_static(b"\x02private");
+                    browser_session
+                        .send_datagram(private.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        origin_session.recv().await.unwrap(),
+                        Some(SessionEvent::Datagram {
+                            payload: private,
+                            transport: forwarded_carrier,
+                        })
+                    );
+
                     let payload = Bytes::from_static(b"down");
                     assert_eq!(
                         origin_session.send_datagram(payload.clone()).await.unwrap(),
@@ -368,6 +429,29 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
                             transport: DatagramTransport::Capsule,
                         })
                     );
+                    let control = Bytes::from_static(b"private control");
+                    origin_session
+                        .send_capsule(private_control, control.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        browser_session.recv().await.unwrap(),
+                        Some(SessionEvent::Capsule {
+                            ty: private_control,
+                            value: control,
+                        })
+                    );
+                    // A valid 62-bit Context ID can have an empty payload.
+                    let private = Bytes::from_static(&[0xff; 8]);
+                    origin_session.send_datagram(private.clone()).await.unwrap();
+                    assert_eq!(
+                        browser_session.recv().await.unwrap(),
+                        Some(SessionEvent::Datagram {
+                            payload: private,
+                            transport: forwarded_carrier,
+                        })
+                    );
+
                     browser_session.close().await.unwrap();
                     assert_eq!(origin_session.recv().await.unwrap(), None);
                     origin_session.close().await.unwrap();
