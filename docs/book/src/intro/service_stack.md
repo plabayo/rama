@@ -6,7 +6,7 @@ They might also contain as one of its properties another `Service` that somehow 
 An easy example of this is [a `Timeout` service](https://github.com/plabayo/rama/blob/main/rama-core/src/layer/timeout/mod.rs)
 which contains any other `Service` but will return a timeout 'error' in case that service took more
 than the defined deadline to produce a result. A service such as `Timeout` is a middleware service and
-is usually created by a `Layer`, here `TimeoutLayer`, which implements the `Layer` trait as defined in
+is usually created by a `Layer`, here [`TimeoutLayer`], which implements the `Layer` trait as defined in
 <https://github.com/plabayo/rama/blob/main/rama-core/src/layer/mod.rs>.
 
 You can nest `Service`s as deep as you want and some can even contain multiple ones that are either
@@ -34,3 +34,5 @@ What might not be clear on the graph, but what is important to understand,
 is that a response can be produced at any layer of such a service stack. While ideally it is produced by a leaf service, there will be scenarios where this is not the case.
 
 In the case of the example above it will be the `Timeout` layer `Service` to return an `Error` early in case the inner `Service::serve` call takes longer then expanded as defined by its `Duration` property.
+
+[`TimeoutLayer`]: https://ramaproxy.org/docs/rama/layer/struct.TimeoutLayer.html

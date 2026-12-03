@@ -19,7 +19,7 @@ Rama ships it as its own crate pair, mirroring the gRPC ones:
 Services are defined in `.proto` files and compiled from a `build.rs` with
 `rama-ttrpc-build`: `compile_protos` for the simple case, or `configure()` for options
 such as a custom output directory. With the `ttrpc` feature the same API is also
-available as `rama::ttrpc::build`. Include the generated code with
+available as [`rama::ttrpc::build`]. Include the generated code with
 `rama::ttrpc::include_proto!`.
 
 For each service the generator produces a trait with one async method per RPC. You
@@ -37,12 +37,13 @@ cannot be used directly.
 
 `TtrpcServer` is a Rama `Service` that serves one connection per accepted stream, so
 you can hand it straight to a TCP or Unix listener. For a single connection that is
-already established, use `ServerConnection` directly.
+already established, use [`ServerConnection`] directly.
 
 On the client side, `Client::new` wraps a connected stream; all calls made through
-a client and its clones share that one connection. `TtrpcConnector` wraps an inner
-connector so a connector stack yields a ready `Client` instead of a raw stream.
-Per-call metadata and timeouts are set through `ClientExt`.
+a client and its clones share that one connection. [`TtrpcConnector`] wraps an
+inner connector so a connector stack yields a ready
+`Client` instead of a raw stream.
+Per-call metadata and timeouts are set through [`ClientExt`].
 
 A server is built with
 [`TtrpcServer::new`](https://ramaproxy.org/docs/rama/ttrpc/struct.TtrpcServer.html) and
@@ -69,3 +70,8 @@ example does.
 - [/examples/src/ttrpc_server.rs](https://github.com/plabayo/rama/blob/main/examples/src/ttrpc_server.rs):
   serve a ttRPC `Greeter` over a rama-tcp connection. Run it with
   `cargo run -p rama-examples --bin ttrpc_server --features=ttrpc,tcp`.
+
+[`rama::ttrpc::build`]: https://ramaproxy.org/docs/rama/ttrpc/build/index.html
+[`ServerConnection`]: https://ramaproxy.org/docs/rama/ttrpc/struct.ServerConnection.html
+[`TtrpcConnector`]: https://ramaproxy.org/docs/rama/ttrpc/struct.TtrpcConnector.html
+[`ClientExt`]: https://ramaproxy.org/docs/rama/ttrpc/trait.ClientExt.html

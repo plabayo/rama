@@ -42,7 +42,7 @@ More client examples:
 The easy client enables Alt-Svc discovery by default. With a QUIC TLS provider,
 this can open UDP connections for HTTP/3. Use `without_alt_svc()` to disable
 advertised-endpoint selection; explicit HTTP/3 requests remain supported.
-Clear shared discovery with `AltSvcCache::clear_all()`, and report network changes
+Clear shared discovery with [`AltSvcCache::clear_all()`], and report network changes
 with `network_changed()`. Apply destination restrictions in your connector so
 they cover origins, advertisements and DNS results alike.
 
@@ -50,7 +50,7 @@ Alternative services change where and how Rama connects, while preserving the
 request's origin and certificate identity. The easy client selects a service
 before choosing a proxy route and consulting the connection pool.
 
-HTTPS discovery is a reusable layer that supplies `HttpServiceCandidates` to
+HTTPS discovery is a reusable layer that supplies [`HttpServiceCandidates`] to
 the existing selector. Each candidate can carry its own endpoint, ECH configuration
 and address knowledge in optional extensions. Custom preknowledge producers use
 the same contract; easy client is one consumer of these components.
@@ -89,9 +89,10 @@ start after service discovery; cached answers and hints can avoid that extra wai
 `quic` feature, the easy client's default DNS path enables HTTPS discovery;
 `with_dns_resolver` shares a custom resolver with discovery and transport, while
 `with_https_resolver` configures discovery explicitly. Custom stacks compose
-`HttpsServiceLayer` with the existing `HttpServiceConnector`; there is no separate
-HTTPS connector with its own ALPN registry or retry loop. This layer does not
-upgrade `http://` requests to HTTPS.
+[`HttpsServiceLayer`] with the existing [`HttpServiceConnector`]; there is no
+separate HTTPS connector with its own ALPN registry or retry loop. This layer
+does not upgrade
+`http://` requests to HTTPS.
 
 Named-proxy routes disable local HTTPS discovery by default to preserve remote-DNS
 privacy. Use `with_proxy_discovery(true)` only with an appropriate resolver, or
@@ -108,10 +109,11 @@ caller version requirements still constrain the exact HTTP protocol.
 TLS enables opportunistic ECH by default when a capable backend has matching
 endpoint configuration. Explicitly disabling ECH and emulated profile settings
 override that default; an explicit caller setting takes precedence over a profile.
-Real ECH needs configuration from HTTPS discovery, `TargetEchConfigLayer`, or custom
-preknowledge. Without the `quic` feature, easy-client automatic discovery is absent;
+Real ECH needs configuration from HTTPS discovery, [`TargetEchConfigLayer`],
+or custom preknowledge. Without the
+`quic` feature, easy-client automatic discovery is absent;
 TLS defaults alone do not perform DNS queries. Discovery facts remain separate from caller policy; final
-TLS/profile settings determine ECH requirements for new handshakes. `EchRequirement::Required`
+TLS/profile settings determine ECH requirements for new handshakes. [`EchRequirement::Required`]
 also restricts pooled reuse to authenticated connections that accepted real ECH.
 `Optional` adds no caller requirement; DNS-derived rules still govern new handshakes.
 An ECH-capable client discovering only ECH-bearing compatible services therefore
@@ -125,16 +127,18 @@ examples for both integration paths.
 ECH protects the inner ClientHello, not DNS queries or traffic patterns; resolver
 privacy remains a separate choice. The current BoringSSL backend keeps real session
 ticket identities out of the outer ClientHello but does not add a GREASE PSK there,
-so observers can distinguish resumed ECH handshakes. Use `ClientHandshake::Full`
+so observers can distinguish resumed ECH handshakes. Use [`ClientHandshake::Full`]
 when that distinction is unacceptable.
 
 `HttpServiceConnector` returns the underlying connection unchanged. Compose
-`AltSvcLayer::new(cache)` separately with `MapEstablishedConnection`; the easy
-client does this automatically. The layer resolves each request's origin, learns response
-headers and sets `Alt-Used` from the established endpoint. An optional H2 observer
+[`AltSvcLayer::new(cache)`] separately with [`MapEstablishedConnection`]; the
+easy client does this automatically. The layer resolves each request's origin,
+learns response headers and sets
+`Alt-Used` from the established endpoint. An optional H2 observer
 feeds ALTSVC frames into the same cache. Advertisements are not automatically
 forwarded. To send H2 advertisements, enable `set_alt_svc(true)` before the server
-handshake and use `AltSvcSender`; ordinary connections allocate no sender queue.
+handshake and use [`AltSvcSender`]; ordinary connections allocate no sender
+queue.
 
 Selection tries alternatives sequentially. Pure Alt-Svc attempts have a configurable
 300 ms `attempt_timeout` including DNS and TLS; DNS-selected services use the
@@ -148,18 +152,18 @@ Custom connectors use these contracts:
 
 | Type | Responsibility |
 | --- | --- |
-| `HttpServiceSelection` | Request-local advertisement snapshot, index and lookup route plan; never store it on a pooled connection. |
-| `EstablishedHttpService` | Verified connection endpoint and logical origin; selection alone proves neither. |
+| [`HttpServiceSelection`] | Request-local advertisement snapshot, index and lookup route plan; never store it on a pooled connection. |
+| [`EstablishedHttpService`] | Verified connection endpoint and logical origin; selection alone proves neither. |
 | `proxy_request` | Build the input that dials a proxy; its TLS follows the route, never the origin's TLS inputs. |
-| `TargetHttpVersion` | Honor the requested version; report the established version. |
-| `ConnectorTarget` / `ConnectorTargetStream` | Dial the selected endpoint using matching DNS results, preserving the origin. |
-| `TlsServerAuthentication` / `NegotiatedTlsParameters` | Report verified origin identity and actual ALPN; missing proof prevents alternative use. |
-| `ConnectionReuse` | Publish endpoint reuse rules after connecting; pools check them against each request. |
-| `AltSvcObserverExtension` | Install before H2 handshake; authorize origins and process frames promptly. |
-| `ConnectionAttempt` / `ConnectionPolicyScope` | Check peer requirements and restrict request-specific DNS/TLS policy; preserve failure scope across timeouts and pool hits. Both belong to one connection: a connection to a proxy neither answers them nor records into them. |
+| [`TargetHttpVersion`] | Honor the requested version; report the established version. |
+| [`ConnectorTarget`] / [`ConnectorTargetStream`] | Dial the selected endpoint using matching DNS results, preserving the origin. |
+| [`TlsServerAuthentication`] / [`NegotiatedTlsParameters`] | Report verified origin identity and actual ALPN; missing proof prevents alternative use. |
+| [`ConnectionReuse`] | Publish endpoint reuse rules after connecting; pools check them against each request. |
+| [`AltSvcObserverExtension`] | Install before H2 handshake; authorize origins and process frames promptly. |
+| [`ConnectionAttempt`] / [`ConnectionPolicyScope`] | Check peer requirements and restrict request-specific DNS/TLS policy; preserve failure scope across timeouts and pool hits. Both belong to one connection: a connection to a proxy neither answers them nor records into them. |
 
 TLS configuration stays in its connector. Built-in connectors publish reuse rules
-automatically. Custom components publish owned `TlsPoolComponent::Identity`
+automatically. Custom components publish owned [`TlsPoolComponent::Identity`]
 values: equal identities permit reuse. `with_shared_instance` instead retains an
 existing `Arc` and compares allocation identity without boxing a snapshot.
 Policy changes need a new identity. Custom secure connectors without reuse rules
@@ -186,7 +190,8 @@ protocols it supports: `with_all_proxy_protocols()` for every one this build of 
 or a subset with `with_socks5()`, `with_http_connect()`, `with_http_forward()` and
 `with_http_connect_udp()`. A route to a proxy whose protocol is not enabled is refused.
 
-Which proxy a request takes is its own `ProxyRoute`, or an ordered `ProxyRoutes` plan that
+Which proxy a request takes is its own [`ProxyRoute`], or an ordered
+[`ProxyRoutes`] plan that
 is tried in order and may end in `ProxyRoute::Direct`. A proxy address names the protocol
 it speaks, as a base protocol followed by options after `+` in any order:
 
@@ -215,15 +220,10 @@ Credentials in the address, such as `http://user:secret@proxy.example:8080`, are
 that proxy only: the route of a request is matched against the proxy its connection
 actually reaches, and a connection to the origin never carries a `Proxy-Authorization`.
 
-A proxy which answers `407` to a forwarded request answers the client with it. An
-intermediary should not hand its upstream's challenge to its own clients, so it isolates
-that answer into an error, on the connector towards proxies it hands to its client:
-
-```rust,ignore
-let proxies = ProxyConnector::default_with_scope(scope.clone())
-    .with_isolate_forward_proxy_auth_error(true);
-let client = EasyHttpWebClient::default_using_proxies(scope, proxies);
-```
+An HTTP 407 challenges the client that sent the forwarded request. When an
+intermediary authenticates to an upstream proxy, it should handle that
+challenge itself so downstream clients never receive the upstream challenge.
+The [CLI proxy] and [CONNECT proxy example] show where to apply this policy.
 
 ### TLS to a proxy
 
@@ -236,20 +236,10 @@ A connection to a proxy over TLS is never shared with a plaintext one to the sam
 and a client built without TLS support refuses a secure proxy instead of dialing it in
 plaintext.
 
-To secure every TCP connection to a proxy, whatever its address says, map the TLS connector
-to its secure kind after the TLS stage:
-
-```rust,ignore
-let proxies = ProxyConnector::builder(scope)
-    .with_default_transport_connector()
-    .with_default_dns_connector()
-    .with_default_tls_support(tls_config)
-    .map_connector(|tls| tls.into_secure())
-    .with_default_http_connector::<Body>()
-    .with_default_connection_pool()
-    .with_all_proxy_protocols()
-    .build();
-```
+An application can also require TLS for every TCP connection to a proxy,
+regardless of the scheme in its address. Apply that policy to the outgoing
+proxy connection after selecting its TLS settings. See the
+[proxy connector builder].
 
 ## Server certificate pinning
 
@@ -262,7 +252,7 @@ certificate renewal as long as the key pair is unchanged. Pin the exact
 DER-encoded certificate (`TlsServerCertPin::ExactDer`) only when you control
 the certificate file itself.
 
-With the default `ServerVerifyMode::Auto`, both the pin and normal certificate
+With the default [`ServerVerifyMode::Auto`], both the pin and normal certificate
 verification must succeed. `ServerVerifyMode::Disable` makes the applicable
 pins the only certificate check.
 
@@ -328,3 +318,34 @@ cannot stop an attacker who presents another chain.
   HTTPS certificate pinning using rustls;
 - [/examples/src/tls_boring_cert_pinning.rs](https://github.com/plabayo/rama/blob/main/examples/src/tls_boring_cert_pinning.rs):
   HTTPS certificate pinning using BoringSSL.
+
+[`HttpServiceCandidates`]: https://ramaproxy.org/docs/rama/http/conn/struct.HttpServiceCandidates.html
+[`HttpsServiceLayer`]: https://ramaproxy.org/docs/rama/http/layer/https_service/struct.HttpsServiceLayer.html
+[`HttpServiceConnector`]: https://ramaproxy.org/docs/rama/http/layer/http_service/struct.HttpServiceConnector.html
+[`TargetEchConfigLayer`]: https://ramaproxy.org/docs/rama/tls/client/ech_discovery/struct.TargetEchConfigLayer.html
+[`MapEstablishedConnection`]: https://ramaproxy.org/docs/rama/net/client/struct.MapEstablishedConnection.html
+[`AltSvcSender`]: https://ramaproxy.org/docs/rama/http/proto/h2/alt_svc/struct.AltSvcSender.html
+[`HttpServiceSelection`]: https://ramaproxy.org/docs/rama/http/conn/struct.HttpServiceSelection.html
+[`EstablishedHttpService`]: https://ramaproxy.org/docs/rama/http/conn/struct.EstablishedHttpService.html
+[`ConnectorTarget`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectorTarget.html
+[`ConnectorTargetStream`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectorTargetStream.html
+[`TlsServerAuthentication`]: https://ramaproxy.org/docs/rama/tls/client/struct.TlsServerAuthentication.html
+[`ConnectionReuse`]: https://ramaproxy.org/docs/rama/net/client/pool/struct.ConnectionReuse.html
+[`AltSvcObserverExtension`]: https://ramaproxy.org/docs/rama/http/proto/h2/alt_svc/struct.AltSvcObserverExtension.html
+[`ConnectionAttempt`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectionAttempt.html
+[`ConnectionPolicyScope`]: https://ramaproxy.org/docs/rama/net/client/enum.ConnectionPolicyScope.html
+[`ProxyRoute`]: https://ramaproxy.org/docs/rama/net/client/enum.ProxyRoute.html
+[`ProxyRoutes`]: https://ramaproxy.org/docs/rama/net/client/struct.ProxyRoutes.html
+
+[`ProxyConnector`]: https://ramaproxy.org/docs/rama/http/client/struct.ProxyConnector.html
+[CLI proxy]: https://github.com/plabayo/rama/blob/main/rama-cli/src/cmd/serve/proxy/mod.rs
+[CONNECT proxy example]: https://github.com/plabayo/rama/blob/main/examples/src/http_connect_proxy.rs
+[proxy connector builder]: https://ramaproxy.org/docs/rama/http/client/struct.ProxyConnectorBuilder.html
+[`AltSvcCache::clear_all()`]: https://ramaproxy.org/docs/rama/http/layer/alt_svc/struct.AltSvcCache.html#method.clear_all
+[`AltSvcLayer::new(cache)`]: https://ramaproxy.org/docs/rama/http/layer/alt_svc/struct.AltSvcLayer.html#method.new
+[`ClientHandshake::Full`]: https://ramaproxy.org/docs/rama/tls/client/enum.ClientHandshake.html#variant.Full
+[`EchRequirement::Required`]: https://ramaproxy.org/docs/rama/tls/client/enum.EchRequirement.html#variant.Required
+[`NegotiatedTlsParameters`]: https://ramaproxy.org/docs/rama/tls/client/struct.NegotiatedTlsParameters.html
+[`ServerVerifyMode::Auto`]: https://ramaproxy.org/docs/rama/tls/client/enum.ServerVerifyMode.html#variant.Auto
+[`TargetHttpVersion`]: https://ramaproxy.org/docs/rama/http/conn/struct.TargetHttpVersion.html
+[`TlsPoolComponent::Identity`]: https://ramaproxy.org/docs/rama/tls/client/trait.TlsPoolComponent.html#associatedtype.Identity

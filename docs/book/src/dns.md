@@ -24,19 +24,25 @@ It is available as `rama::dns` with the `dns` feature.
 
 ## Resolvers
 
-All resolvers implement the `DnsResolver` trait, which looks up A, AAAA, TXT, CNAME,
-SVCB and HTTPS records. The resolvers in `rama::dns::client` are:
+All resolvers implement the [`DnsResolver`] trait, which looks up A, AAAA,
+TXT, CNAME, SVCB and HTTPS records. The resolvers in
+[`rama::dns::client`] are:
 
-- `NativeDnsResolver`: an alias for the platform resolver: `AppleDnsResolver` (`dns_sd`)
-  on Apple targets, `WindowsDnsResolver` (`DnsQueryEx`) on Windows, `LinuxDnsResolver`
-  on Linux (systemd-resolved when available, otherwise libc), and `TokioDnsResolver` elsewhere.
+- [`NativeDnsResolver`]: an alias for the platform resolver:
+  [`AppleDnsResolver`] (`dns_sd`)
+  on Apple targets, [`WindowsDnsResolver`] (`DnsQueryEx`) on Windows,
+  [`LinuxDnsResolver`]
+  on Linux (systemd-resolved when available, otherwise libc), and
+  [`TokioDnsResolver`] elsewhere.
   Linux CNAME, TXT, SVCB and HTTPS lookups through libc require glibc.
 - `TokioDnsResolver`: portable, backed by `getaddrinfo`. It only resolves A and AAAA
   records and returns an error for CNAME, TXT, SVCB and HTTPS lookups.
-- `HickoryDnsResolver`: a wire-level resolver using Hickory DNS, behind the `dns-hickory` feature.
+- [`HickoryDnsResolver`]: a wire-level resolver using Hickory DNS, behind the
+  `dns-hickory` feature.
   Use it when you need exact TXT octets on Windows or a resolver configuration independent
   of the host.
-- `DenyAllDnsResolver` and `EmptyDnsResolver`: return an error or no records, useful for
+- [`DenyAllDnsResolver`] and [`EmptyDnsResolver`]: return an error or no
+  records, useful for
   tests and for disabling DNS.
 
 Rama uses a global resolver by default, which is the native resolver unless you replace it
@@ -47,3 +53,16 @@ with `init_global_dns_resolver` (or `try_init_global_dns_resolver`) early in you
 
 - [/examples/src/native_dns.rs](https://github.com/plabayo/rama/blob/main/examples/src/native_dns.rs):
   Resolve one or more domains using Rama's best-effort native DNS support.
+
+[`DnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/resolver/trait.DnsResolver.html
+[`rama::dns::client`]: https://ramaproxy.org/docs/rama/dns/client/index.html
+[`NativeDnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/type.NativeDnsResolver.html
+[`LinuxDnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/struct.LinuxDnsResolver.html
+[`TokioDnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/struct.TokioDnsResolver.html
+[`HickoryDnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/struct.HickoryDnsResolver.html
+[`DenyAllDnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/struct.DenyAllDnsResolver.html
+[`EmptyDnsResolver`]: https://ramaproxy.org/docs/rama/dns/client/struct.EmptyDnsResolver.html
+
+[`AppleDnsResolver`]: https://ramaproxy.org/docs/macos/rama/dns/client/struct.AppleDnsResolver.html
+
+[`WindowsDnsResolver`]: https://ramaproxy.org/docs/windows/rama/dns/client/struct.WindowsDnsResolver.html

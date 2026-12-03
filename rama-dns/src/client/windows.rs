@@ -2002,12 +2002,8 @@ mod local_host {
             }
             _ => return None,
         };
-        // SAFETY: a field projection within the live row, as above.
-        let skip_as_source = unsafe { &raw const (*row).SkipAsSource }.cast::<u8>();
-        // SAFETY: `ptr::read` of one initialized byte of the row. The C type
-        // is `BOOLEAN`, a `UCHAR`: read it as `u8` rather than assume the
-        // `bool` windows-sys declares holds 0 or 1.
-        let skip_as_source = unsafe { skip_as_source.read() } != 0;
+        // SAFETY: the aligned row contains an initialized BOOLEAN byte.
+        let skip_as_source = unsafe { (*row).SkipAsSource } != 0;
         // SAFETY: a place read of the `DadState` integer of the aligned,
         // initialized row. No reference is made.
         let dad_state = unsafe { (*row).DadState };
@@ -3766,7 +3762,7 @@ mod tests {
                 }
             }
         }
-        row.SkipAsSource = skip_as_source;
+        row.SkipAsSource = u8::from(skip_as_source);
         row.DadState = dad_state;
         row
     }

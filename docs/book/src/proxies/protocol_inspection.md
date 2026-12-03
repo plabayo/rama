@@ -116,7 +116,7 @@ MITM Protocol Inspection
 
 Rama provides protocol inspection capabilities through its modular architecture. A key example is the SOCKS5 MITM proxy implementation [`socks5_connect_proxy_mitm_proxy.rs`](https://github.com/plabayo/rama/blob/main/examples/src/socks5_connect_proxy_mitm_proxy.rs), which demonstrates how to:
 
-1. Use `PeekTlsRouter` to detect TLS traffic
+1. Use [`TlsPeekRouter`] to detect TLS traffic
 2. Route TLS traffic to a TLS-capable service
 3. Handle non-TLS traffic with a fallback service
 
@@ -134,7 +134,7 @@ Some rama examples that built on top of protocol inspection:
   is another advanced demonstration of Rama's protocol inspection and routing capabilities.
   This example showcases how to build a **single, unified proxy server** that intelligently handles
   HTTP, HTTPS (HTTP within TLS) and SOCKS5 traffic all within the same listener,
-  using `PeekRouter`s and service composition.
+  using [`PeekRouter`]s and service composition.
 - [`proxy_connectivity_check.rs`](https://github.com/plabayo/rama/blob/main/examples/src/proxy_connectivity_check.rs)
   is not about protocol inspection but does use socks5 and http protocol inspection for various purposes,
   including to hijack very specific http data without forcing all socks5 proxy traffic to be http.
@@ -146,3 +146,6 @@ Some rama examples that built on top of protocol inspection:
   cannot hold a connection open in the detection phase.
 - Treat peeked bytes as untrusted: validate protocol signatures, and route malformed or
   unknown input to a fallback service (or drop it) instead of failing the listener.
+
+[`PeekRouter`]: https://ramaproxy.org/docs/rama/io/peek/struct.PeekRouter.html
+[`TlsPeekRouter`]: https://ramaproxy.org/docs/rama/tls/server/struct.TlsPeekRouter.html

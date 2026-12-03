@@ -12,7 +12,8 @@
 
 - [/examples/src/http_mitm_relay_proxy_boring.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_mitm_relay_proxy_boring.rs):
   An HTTP(S) MITM relay proxy which mirrors the client's TLS ClientHello towards the target,
-  and uses `ProfileEmulateLayer` to auto-detect the client's user-agent profile and
+  and uses [`ProfileEmulateLayer`] to auto-detect the client's user-agent
+  profile and
   emulate its outgoing request headers.
 
 ## Description
@@ -38,3 +39,5 @@ by the use of an upstream proxy.
 The goal is to ensure your requests are not being fingerprinted
 either as a collective or in order to connect you to a technology stack or origin
 seen as malicious.
+
+[`ProfileEmulateLayer`]: https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateLayer.html

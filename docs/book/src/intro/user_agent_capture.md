@@ -2,9 +2,10 @@
 
 Rama's embedded profiles cover common browsers. To emulate a browser version, device or
 app of your own choice, capture its traffic and export a profile archive that
-`rama send --emulate=FILE` and `UserAgentDatabase` load. There are two ways. Either way a
-captured request records the transport it travelled on (cleartext TCP, TLS over TCP or
-QUIC with TLS), and emulation replays it only on that transport.
+`rama send --emulate=FILE` and [`UserAgentDatabase`] load. There are two ways.
+Either way a captured request records the transport it travelled on (cleartext
+TCP, TLS over TCP or QUIC with TLS), and emulation replays it only on that
+transport.
 
 ## With your own fingerprinting service
 
@@ -97,3 +98,5 @@ as a desktop or mobile app talking to its own API:
   since Android 7; Firefox uses its own store), cannot be decrypted without modifying the
   device. Their TLS ClientHello and QUIC Initial are still readable in a packet capture,
   since neither is protected by the session keys.
+
+[`UserAgentDatabase`]: https://ramaproxy.org/docs/rama/ua/profile/selection/database/struct.UserAgentDatabase.html

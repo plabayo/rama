@@ -19,7 +19,8 @@ On **Windows**, these settings are primarily stored in the Registry (specificall
 
 ### Real-World Implementations
 
-Rama supports system proxy discovery through `rama_net::client::SystemProxyLayer`:
+Rama supports system proxy discovery through
+[`rama_net::client::SystemProxyLayer`]:
 
 * Windows reads the current user's WinINET Internet Options through the WinHTTP API; it does not read machine-wide `netsh winhttp` defaults.
 * macOS and iOS read CFNetwork's system proxy dictionary.
@@ -32,7 +33,7 @@ The layer is lazy: constructing it performs no platform lookup. The first reques
 
 The native monitor can be replaced or disabled independently of periodic refresh. Refresh itself can also be disabled when a supplied snapshot must remain immutable. These controls and the optional error sink are described in the [`SystemProxyLayer` reference](https://ramaproxy.org/docs/rama/net/client/index.html).
 
-System-provided PAC URLs require a PAC resolver service. The [`rama-pac`](https://crates.io/crates/rama-pac) crate supplies [`SystemPacProxy`](https://ramaproxy.org/docs/rama/js/pac/index.html), which reuses the compiled resolver while evaluating the PAC decision for every request. Fetching and script caching remain explicit, composable concerns; see the [PAC chapter](./pac.md) for the model and the linked API reference for implementation details. PAC creation and evaluation errors propagate by default, so the Rama CLI fails the affected request instead of silently changing the machine's routing policy to direct. Applications that prefer a different security posture can select an explicit `rama-pac` failure policy.
+System-provided PAC URLs require a PAC resolver service. The [`rama-pac`](https://crates.io/crates/rama-pac) crate supplies [`SystemPacProxy`](https://ramaproxy.org/docs/rama/js/pac/struct.SystemPacProxy.html), which reuses the compiled resolver while evaluating the PAC decision for every request. Fetching and script caching remain explicit, composable concerns; see the [PAC chapter](./pac.md) for the model and the linked API reference for implementation details. PAC creation and evaluation errors propagate by default, so the Rama CLI fails the affected request instead of silently changing the machine's routing policy to direct. Applications that prefer a different security posture can select an explicit `rama-pac` failure policy.
 
 The Rama CLI installs these layers automatically. Its routing precedence is `NO_PROXY`, an explicit `--proxy`, proxy environment variables, and finally the operating-system settings. Existing route decisions are preserved unless a layer explicitly opts into overwriting them.
 
@@ -41,3 +42,5 @@ The Rama CLI installs these layers automatically. Its routing precedence is `NO_
 A System Proxy is only a setting in the OS, unlike a [Transparent Proxy](./transparent.md), which redirects packets at the kernel level. Applications decide themselves whether to use it. Browsers generally do, but many other applications - such as CLI tools, games, or background services - ignore these settings and connect directly, bypassing your Rama proxy.
 
 If all traffic must go through the proxy, use [Transparent Interception](./transparent.md) instead.
+
+[`rama_net::client::SystemProxyLayer`]: https://ramaproxy.org/docs/rama/net/client/struct.SystemProxyLayer.html

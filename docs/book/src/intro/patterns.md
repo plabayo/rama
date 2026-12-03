@@ -33,7 +33,8 @@ This approach will be used by Rama in places where we wish to work around the or
 [`RamaTryFrom`](https://ramaproxy.org/docs/rama/conversion/trait.RamaTryFrom.html),
 [`RamaTryInto`](https://ramaproxy.org/docs/rama/conversion/trait.RamaTryInto.html)), defined in
 [`rama-core/src/conversion.rs`](https://github.com/plabayo/rama/blob/main/rama-core/src/conversion.rs).
-The TLS crates implement them with their own markers, `RamaTlsBoringCrateMarker` and `RamaTlsRustlsCrateMarker`; see
+The TLS crates implement them with their own markers,
+[`RamaTlsBoringCrateMarker`] and [`RamaTlsRustlsCrateMarker`]; see
 [`rama-tls-boring/src/type_conversion.rs`](https://github.com/plabayo/rama/blob/main/rama-tls-boring/src/type_conversion.rs) and
 [`rama-tls-rustls/src/type_conversion.rs`](https://github.com/plabayo/rama/blob/main/rama-tls-rustls/src/type_conversion.rs). This also means that community crates can provide other TLS implementations and types in adapter like crates.
 
@@ -42,3 +43,6 @@ This approach does have one drawback: a type can implement the trait more than o
 For example, when the `types` crate implements `IsAvailable` for `StoreItem` itself (with the default `()` marker)
 and your crate also implements `IsAvailable<MyCrateMarker>` for it, a plain `is_available` call on a `StoreItem` no longer compiles.
 Use fully qualified syntax that names the marker, `IsAvailable::<()>` or `IsAvailable::<MyCrateMarker>`, to pick one.
+
+[`RamaTlsBoringCrateMarker`]: https://ramaproxy.org/docs/rama/tls/boring/struct.RamaTlsBoringCrateMarker.html
+[`RamaTlsRustlsCrateMarker`]: https://ramaproxy.org/docs/rama/tls/rustls/struct.RamaTlsRustlsCrateMarker.html

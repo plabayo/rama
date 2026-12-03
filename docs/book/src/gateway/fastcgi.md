@@ -42,9 +42,9 @@ digraph {
 
 | Piece | Direction | Description |
 |---|---|---|
-| `FastCgiServer<S>`        | inbound  | Accepts FastCGI connections, dispatches each request to an inner `Service<FastCgiRequest>` |
-| `FastCgiHttpService<S>`   | inbound  | Wraps any HTTP `Service<Request>` so it can plug into `FastCgiServer` |
-| `FastCgiClient<S>`        | outbound | Wraps a connector, runs the FastCGI exchange |
+| [`FastCgiServer<S>`]        | inbound  | Accepts FastCGI connections, dispatches each request to an inner `Service<FastCgiRequest>` |
+| [`FastCgiHttpService<S>`]   | inbound  | Wraps any HTTP `Service<Request>` so it can plug into `FastCgiServer` |
+| [`FastCgiClient<S>`]        | outbound | Wraps a connector, runs the FastCGI exchange |
 | `FastCgiHttpClient<S>`    | outbound | Same but takes an HTTP `Request` and returns an HTTP `Response` |
 
 ## Common transports
@@ -80,21 +80,21 @@ the inner service; inspect `req.role` to handle each:
   any non-200 denies it. `Variable-`-prefixed response headers are forwarded
   by the web server to the downstream handler.
 - **Filter** — adds an `FCGI_DATA` stream of file content to be transformed.
-  Exposed as `FastCgiRequest.data`. Not surfaced through `FastCgiHttpService` —
+  Exposed as [`FastCgiRequest.data`]. Not surfaced through `FastCgiHttpService` —
   services that need it implement `Service<FastCgiRequest>` directly.
 
 ## Graceful by default, opt into strict
 
 `rama-fastcgi` is **proxy-first**: it parses leniently by default (mirroring
 nginx / php-fpm behaviour) and applies DoS-resistant caps. Tune via
-`ServerOptions` / `ClientOptions`:
+[`ServerOptions`] / [`ClientOptions`]:
 
 - `max_params_bytes` — caps the total `FCGI_PARAMS` size per request (default 1 MiB).
 - `max_stdin_bytes` / `max_data_bytes` — optional caps on streaming body input.
 - `max_stdout_bytes` / `max_stderr_bytes` (client) — caps the accumulated
   backend response and diagnostic output.
 - `read_timeout` / `write_timeout` — applied at the IO layer via
-  `rama_core::io::timeout::TimeoutIo`. Catches slow-loris peers.
+  [`rama_core::io::timeout::TimeoutIo`]. Catches slow-loris peers.
 - `strict_begin_body_size` — reject non-canonical `BEGIN_REQUEST` bodies.
 - `respond_cant_mpx_conn` — reply `FCGI_CANT_MPX_CONN` to a second concurrent
   `BEGIN_REQUEST` (the server is single-request-per-connection).
@@ -200,3 +200,11 @@ just test-fastcgi-php           # both, sequentially
 ```
 
 Crate docs: <https://ramaproxy.org/docs/rama/gateway/fastcgi/index.html>
+
+[`FastCgiServer<S>`]: https://ramaproxy.org/docs/rama/gateway/fastcgi/struct.FastCgiServer.html
+[`FastCgiHttpService<S>`]: https://ramaproxy.org/docs/rama/gateway/fastcgi/struct.FastCgiHttpService.html
+[`FastCgiClient<S>`]: https://ramaproxy.org/docs/rama/gateway/fastcgi/struct.FastCgiClient.html
+[`ServerOptions`]: https://ramaproxy.org/docs/rama/gateway/fastcgi/struct.ServerOptions.html
+[`ClientOptions`]: https://ramaproxy.org/docs/rama/gateway/fastcgi/struct.ClientOptions.html
+[`FastCgiRequest.data`]: https://ramaproxy.org/docs/rama/gateway/fastcgi/struct.FastCgiRequest.html#structfield.data
+[`rama_core::io::timeout::TimeoutIo`]: https://ramaproxy.org/docs/rama/io/timeout/struct.TimeoutIo.html

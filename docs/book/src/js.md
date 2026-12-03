@@ -21,19 +21,21 @@ There are two ways to run a script:
   jobs run in order, and the job queue is bounded so a stalled worker applies
   backpressure instead of growing without limit.
 
-Both are built from a `JsRuntimeBuilder`. The builder is a cloneable blueprint:
-one blueprint can create many runtimes or workers, for example a fresh worker per
-script when one script must not observe state from another.
+Both are built from a [`JsRuntimeBuilder`]. The builder is a cloneable
+blueprint: one blueprint can create many runtimes or workers, for example a
+fresh worker per script when one script must not observe state from another.
 
 ## Host functions
 
 Scripts can only reach what you give them. Register host functions on the builder
 with `with_fn`. Arguments are extracted into typed Rust values, much like a web
 handler extracts a request, and return values are converted back. Values cross the
-boundary as `JsValue`; wrap a type in `Serde` to pass any `serde` type, or expose a
-Rust-owned resource as a `JsHostObject` with typed methods and properties.
-`JsNamespace` groups functions and values under one global name. `console` is
-present by default and drops its output; `Console::trace` routes it to `tracing`.
+boundary as [`JsValue`]; wrap a type in [`Serde`] to pass any `serde` type, or
+expose a Rust-owned resource as a
+[`JsHostObject`] with typed methods and properties.
+[`JsNamespace`] groups functions and values under one global name. `console`
+is present by default and drops its output;
+`Console::trace` routes it to `tracing`.
 
 A typical flow: register host functions on
 [`JsRuntime::builder`](https://ramaproxy.org/docs/rama/js/struct.JsRuntime.html), hand the blueprint to
@@ -50,12 +52,13 @@ unless you register host functions for them. The builder bounds each runtime:
 - **Work**: `with_loop_iteration_limit`, an instruction budget for each evaluation
   or call.
 - **Wall-clock time**: `with_execution_time_limit`, off by default.
-- **Values copied out**: `JsSnapshotLimits` bound depth, size and length of results,
+- **Values copied out**: [`JsSnapshotLimits`] bound depth, size and length of
+  results,
   thrown values and host function arguments.
 
 A script that exceeds a limit fails with an error. When the engine had to be
 aborted mid-execution the runtime is marked as poisoned and later calls fail; the
-rest of the process keeps running. On a worker, `JsWorkerBuilder::with_timeout`
+rest of the process keeps running. On a worker, [`JsWorkerBuilder::with_timeout`]
 releases callers whose job takes too long.
 
 These limits apply to JavaScript. Your own host functions run as normal Rust code
@@ -63,7 +66,7 @@ outside the sandbox, so keep them short and non-blocking.
 
 Two related features exist: `js-interpreter` adds a bytecode interpreter backend
 for platforms that do not allow executable memory (select it with
-`JsBackend::Interpreter`; iOS always uses it), and `js-disk-cache` reuses compiled
+[`JsBackend::Interpreter`]; iOS always uses it), and `js-disk-cache` reuses compiled
 code across process starts. Call `JsRuntime::warm_up` at startup to move the
 one-time engine compilation out of the first request.
 
@@ -81,3 +84,12 @@ API docs:
 
 - <https://ramaproxy.org/docs/rama/js/index.html>
 - <https://ramaproxy.org/docs/rama/js/pac/index.html>
+
+[`JsRuntimeBuilder`]: https://ramaproxy.org/docs/rama/js/struct.JsRuntimeBuilder.html
+[`JsValue`]: https://ramaproxy.org/docs/rama/js/enum.JsValue.html
+[`Serde`]: https://ramaproxy.org/docs/rama/js/struct.Serde.html
+[`JsHostObject`]: https://ramaproxy.org/docs/rama/js/struct.JsHostObject.html
+[`JsNamespace`]: https://ramaproxy.org/docs/rama/js/struct.JsNamespace.html
+[`JsSnapshotLimits`]: https://ramaproxy.org/docs/rama/js/struct.JsSnapshotLimits.html
+[`JsBackend::Interpreter`]: https://ramaproxy.org/docs/rama/js/enum.JsBackend.html#variant.Interpreter
+[`JsWorkerBuilder::with_timeout`]: https://ramaproxy.org/docs/rama/js/struct.JsWorkerBuilder.html#method.with_timeout

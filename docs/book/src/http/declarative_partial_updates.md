@@ -62,7 +62,8 @@ from `unpkg.com/template-for-polyfill`).
 > 📚 Rust Docs: <https://ramaproxy.org/docs/rama/http/service/web/response/struct.PartialUpdates.html>
 
 Enable the `http` feature and the `html` feature (or even better `http-full` to cover it all),
-then use `PartialUpdates` together with the `marker()` helper from `rama::http::protocols::html`.
+then use `PartialUpdates` together with the `marker()` helper from
+[`rama::http::protocols::html`].
 
 ### Example
 
@@ -82,3 +83,5 @@ and are consumed by JS via `EventSource`. Declarative partial updates push
 directly — no JS needed (on Chrome 148+). Use SSE for live data streams
 that the page renders; use partial updates for the first page render itself
 when some panels are slower than others.
+
+[`rama::http::protocols::html`]: https://ramaproxy.org/docs/rama/http/protocols/html/index.html

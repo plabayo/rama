@@ -1,6 +1,7 @@
 //! TCP socket state and options that [`socket2`](super::core) does not cover.
 //!
-//! See [`TcpInfo`] and [`set_tcp_notsent_lowat`].
+//! [`TcpInfo`] reports the kernel’s view of a connection. On Linux, Android,
+//! and Apple platforms, callers can also limit how much unsent data is queued.
 
 use std::io;
 use std::time::Duration;

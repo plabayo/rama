@@ -17,25 +17,32 @@ issuing, see the [MITM chapter](./proxies/mitm.md).
 
 ## Building blocks
 
-- **Lifecycle**: `InspectionState` is one shared switch for the whole process.
+- **Lifecycle**: [`InspectionState`] is one shared switch for the whole
+  process.
   Pausing it stops new captures, cancels running MITM sessions and waits until
   ongoing capture writes finish, so a successful pause is a clean boundary.
-  `InspectionGate` is a `Service` that routes each input to an inspecting service
+  [`InspectionGate`] is a `Service` that routes each input to an inspecting
+  service
   while inspection is enabled, and to a pass-through service while paused.
-- **Interception** (`rama::inspect::intercept`): `Interception` is a bounded queue
+- **Interception** ([`rama::inspect::intercept`]): [`Interception`] is a
+  bounded queue
   of messages that wait for a decision. A protocol service enqueues a message and
   waits on its ticket with a timeout; a UI or API resolves it. The adapter decides
-  what a message and a decision look like. `QueueLimits` bounds the number of
+  what a message and a decision look like. [`QueueLimits`] bounds the number
+  of
   waiting messages and their size.
-- **Subscriptions** (`rama::inspect::subscription`): `subscribe` turns a query
+- **Subscriptions** ([`rama::inspect::subscription`]): `subscribe` turns a
+  query
   service and a change counter into a stream of fresh results. A slow consumer
   skips intermediate revisions instead of building up a queue.
-- **Storage** (`rama::inspect::storage`): captured bodies and messages are
+- **Storage** ([`rama::inspect::storage`]): captured bodies and messages are
   appended as streams and read back as streams, optionally by byte range.
-  `MemoryStore` and `FileStore` are included, both bounded by `StorageLimits`
+  [`MemoryStore`] and `FileStore` are included, both bounded by
+  [`StorageLimits`]
   (64 MiB total and 8 MiB per record by default). Storage is a Rama service, so
   it can be wrapped in layers.
-- **Timeline** (`rama::inspect::timeline`): a format-independent view model for a
+- **Timeline** ([`rama::inspect::timeline`]): a format-independent view model
+  for a
   recorded capture, used to build viewers for HAR or qlog files.
 
 For encrypted capture files, wrap a
@@ -59,9 +66,10 @@ does this in
 | Captured exchanges converted to HAR | [`rama::http::layer::har::inspect`][har-inspect] |
 | Encrypted storage (needs `boring`) | [`rama::crypto::inspect`][crypto-inspect] |
 
-The HTTP adapter shows how the pieces fit: `CaptureHttpLayer` records exchanges
-into a `CaptureStore` that writes to a `Storage`, the control module uses an
-`Interception` queue for requests that wait for approval, and `MitmPolicy`
+The HTTP adapter shows how the pieces fit: [`CaptureHttpLayer`] records
+exchanges into a
+[`CaptureStore`] that writes to a `Storage`, the control module uses an
+`Interception` queue for requests that wait for approval, and [`MitmPolicy`]
 decides which hosts are intercepted at all.
 
 ## In the rama CLI
@@ -91,3 +99,17 @@ is the reference user:
 [ua-inspect]: https://ramaproxy.org/docs/rama/ua/inspect/index.html
 [har-inspect]: https://ramaproxy.org/docs/rama/http/layer/har/inspect/index.html
 [crypto-inspect]: https://ramaproxy.org/docs/rama/crypto/inspect/index.html
+
+[`InspectionState`]: https://ramaproxy.org/docs/rama/inspect/struct.InspectionState.html
+[`InspectionGate`]: https://ramaproxy.org/docs/rama/inspect/struct.InspectionGate.html
+[`rama::inspect::intercept`]: https://ramaproxy.org/docs/rama/inspect/intercept/index.html
+[`Interception`]: https://ramaproxy.org/docs/rama/inspect/intercept/struct.Interception.html
+[`QueueLimits`]: https://ramaproxy.org/docs/rama/inspect/intercept/struct.QueueLimits.html
+[`rama::inspect::subscription`]: https://ramaproxy.org/docs/rama/inspect/subscription/index.html
+[`rama::inspect::storage`]: https://ramaproxy.org/docs/rama/inspect/storage/index.html
+[`MemoryStore`]: https://ramaproxy.org/docs/rama/inspect/storage/struct.MemoryStore.html
+[`StorageLimits`]: https://ramaproxy.org/docs/rama/inspect/storage/struct.StorageLimits.html
+[`rama::inspect::timeline`]: https://ramaproxy.org/docs/rama/inspect/timeline/index.html
+[`CaptureHttpLayer`]: https://ramaproxy.org/docs/rama/http/inspect/capture/struct.CaptureHttpLayer.html
+[`CaptureStore`]: https://ramaproxy.org/docs/rama/http/inspect/capture/struct.CaptureStore.html
+[`MitmPolicy`]: https://ramaproxy.org/docs/rama/http/inspect/mitm_policy/struct.MitmPolicy.html

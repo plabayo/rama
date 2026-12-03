@@ -126,7 +126,7 @@ The same API serves three distinct callers:
   parse a feed, mutate it, and re-serialize. Lossless round-trip is the
   property that makes this safe — anything the proxy doesn't touch must come
   out of the other side byte-for-byte equivalent at the model level. Apply a
-  `BodyLimit` layer upstream of any untrusted parse to cap the memory cost.
+  [`BodyLimit`] layer upstream of any untrusted parse to cap the memory cost.
 
 ## See also
 
@@ -134,3 +134,5 @@ The same API serves three distinct callers:
   than the *polling* model RSS/Atom assume.
 - [Binary Bodies and Multipart Uploads](./multipart.md) — for `<enclosure>`
   binaries (podcast audio) the feed points at.
+
+[`BodyLimit`]: https://ramaproxy.org/docs/rama/http/struct.BodyLimit.html

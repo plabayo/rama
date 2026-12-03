@@ -52,7 +52,8 @@ needed to overlap the downstream handshake with origin work.
   was inherited from an earlier hop, waiting cannot clear it: return 425 instead.
 
 Rama preserves inherited exposure across H1/H2/H3 and ICAP adaptation. Native
-TCP TLS early sending/acceptance is not included. The paired `Http3MitmRelay`
+TCP TLS early sending/acceptance is not included. The paired
+[`Http3MitmRelay`]
 remains handshake-first; opaque QUIC forwarding is unaffected.
 
 ## Try it and explore the APIs
@@ -82,3 +83,5 @@ Implementation details live in the edge API docs:
 
 The protocol contracts are in [RFC 8470](https://www.rfc-editor.org/rfc/rfc8470.html)
 and [RFC 9114 section 7.2.4.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.2).
+
+[`Http3MitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/h3/struct.Http3MitmRelay.html

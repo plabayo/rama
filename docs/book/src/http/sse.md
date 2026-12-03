@@ -76,7 +76,10 @@ Unlike the browser's `EventSource` API which only allows you to *receive* string
 
 > There is no opinionated `EventSource` abstraction in Rama. Instead, you interact directly with typed event streams — giving you full control over framing, backpressure, and logic.
 
-> `EventStream` decodes a stream of body chunks. [`EventDecoder`](https://ramaproxy.org/docs/rama/http/sse/struct.EventDecoder.html) accepts borrowed chunks directly, so a proxy can inspect events while forwarding the body unchanged.
+> [`EventStream`] decodes a stream of body chunks.
+> [`EventDecoder`](https://ramaproxy.org/docs/rama/http/sse/struct.EventDecoder.html)
+> accepts borrowed chunks directly, so a proxy can inspect events while
+> forwarding the body unchanged.
 
 ### Examples
 
@@ -116,7 +119,8 @@ is also built on top of these foundations.
 
 With Rama you can:
 
-- Use `LastEventId` typed header on the server side to resume lost connections based on the last delivered ID;
+- Use [`LastEventId`] typed header on the server side to resume lost
+  connections based on the last delivered ID;
 - Send data as Strings, structured Json or custom type implementations, all with automatic newline splitting;
 - Optionally implement your own **retry strategies** by extracting `retry` hints from events
 
@@ -141,3 +145,6 @@ hold back the rest, see [Declarative Partial Updates](./declarative_partial_upda
 the server streams an HTML shell first, then `<template for=...>` blocks fill in
 the markers out-of-order on a regular `text/html` response — no `EventSource`
 required.
+
+[`EventStream`]: https://ramaproxy.org/docs/rama/http/sse/struct.EventStream.html
+[`LastEventId`]: https://ramaproxy.org/docs/rama/http/headers/struct.LastEventId.html

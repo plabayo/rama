@@ -35,14 +35,11 @@ pub mod dial9;
 /// `$rustls` (an identifier that must already be in scope at the call site).
 macro_rules! rama_rustls_tls_stream {
     ($rustls:ident) => {
-        ::pin_project_lite::pin_project! {
-            #[derive(Debug)]
-            pub struct TlsStream<IO> {
-                #[pin]
-                pub(super) stream: $rustls<IO>,
-                // The connection is a user of its configuration's keylog sink while it lives.
-                _keylog: Option<::rama_tls::keylog::KeyLogLease>,
-            }
+        #[derive(Debug)]
+        pub struct TlsStream<IO> {
+            pub(super) stream: $rustls<IO>,
+            // The connection is a user of its configuration's keylog sink while it lives.
+            _keylog: Option<::rama_tls::keylog::KeyLogLease>,
         }
 
         impl<IO: ::rama_core::extensions::ExtensionsRef> TlsStream<IO> {
@@ -91,7 +88,7 @@ macro_rules! rama_rustls_tls_stream {
                 cx: &mut ::std::task::Context<'_>,
                 buf: &mut ::tokio::io::ReadBuf<'_>,
             ) -> ::std::task::Poll<::std::io::Result<()>> {
-                self.project().stream.poll_read(cx, buf)
+                ::std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
             }
         }
 
@@ -104,7 +101,7 @@ macro_rules! rama_rustls_tls_stream {
                 cx: &mut ::std::task::Context<'_>,
                 buf: &[u8],
             ) -> ::std::task::Poll<::std::io::Result<usize>> {
-                self.project().stream.poll_write(cx, buf)
+                ::std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
             }
 
             fn poll_write_vectored(
@@ -112,21 +109,21 @@ macro_rules! rama_rustls_tls_stream {
                 cx: &mut ::std::task::Context<'_>,
                 bufs: &[::std::io::IoSlice<'_>],
             ) -> ::std::task::Poll<::std::io::Result<usize>> {
-                self.project().stream.poll_write_vectored(cx, bufs)
+                ::std::pin::Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
             }
 
             fn poll_flush(
                 self: ::std::pin::Pin<&mut Self>,
                 cx: &mut ::std::task::Context<'_>,
             ) -> ::std::task::Poll<::std::io::Result<()>> {
-                self.project().stream.poll_flush(cx)
+                ::std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
             }
 
             fn poll_shutdown(
                 self: ::std::pin::Pin<&mut Self>,
                 cx: &mut ::std::task::Context<'_>,
             ) -> ::std::task::Poll<::std::io::Result<()>> {
-                self.project().stream.poll_shutdown(cx)
+                ::std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
             }
 
             fn is_write_vectored(&self) -> bool {
