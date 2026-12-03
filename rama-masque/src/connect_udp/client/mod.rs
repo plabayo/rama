@@ -1,10 +1,4 @@
-use std::{
-    fmt,
-    marker::PhantomData,
-    net::{IpAddr, Ipv4Addr},
-    num::NonZeroU16,
-    time::Duration,
-};
+use std::{fmt, marker::PhantomData, net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 use rama_core::{
     Layer, Service,
@@ -18,7 +12,7 @@ use rama_http::{
     proxy::ProxyRequestBody,
 };
 use rama_net::{
-    address::{Host, ProxyAddress, SocketAddress},
+    address::{ProxyAddress, SocketAddress},
     client::{
         ConnectRequest, ConnectionError, ConnectionErrorDomain, ConnectionErrorKind,
         ConnectorService, EstablishedClientConnection, EstablishedProxyRoute, ProxyDialRequest,
@@ -32,8 +26,11 @@ use super::{
     session_config, validate_connect_udp_response,
 };
 
-/// The peer a client tunnel to a DNS name reports: the IPv4 dummy address ([RFC 7600]),
-/// meant for an interface with no address of its own.
+/// Logical peer IP reported by a tunnel socket for an unresolved hostname.
+///
+/// A send to this peer writes to the established tunnel. The UDP proxy resolves
+/// the original hostname. Rama uses the IPv4 dummy address allocated by [RFC 7600]
+/// locally, including for QUIC APIs that require an IP address.
 ///
 /// [RFC 7600]: https://datatracker.ietf.org/doc/html/rfc7600
 pub const NAME_TARGET_PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
@@ -197,14 +194,10 @@ where
                 )
             })?
             .with_guard(conn);
-        let ip = match target.host {
-            Host::Address(ip) => ip,
-            _ => IpAddr::V4(NAME_TARGET_PEER),
-        };
-        let peer = SocketAddress::new(ip, target.port.get());
+        let peer = target.socket_peer();
         // The socket reports a local address of the peer's family: a QUIC endpoint takes its
         // family from it and only reaches remotes of that family.
-        let local = if ip.is_ipv6() {
+        let local = if peer.ip_addr.is_ipv6() {
             SocketAddress::default_ipv6(0)
         } else {
             SocketAddress::default_ipv4(0)

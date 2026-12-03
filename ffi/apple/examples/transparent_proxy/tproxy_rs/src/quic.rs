@@ -29,7 +29,6 @@ use rama::{
         stream::Socket as _,
         tls::ApplicationProtocol,
     },
-    proxy::masque::connect_udp::mitm::ConnectUdpRelayRequestMatcher,
     quic::{
         proto::VarInt,
         proxy::{
@@ -192,10 +191,7 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
                         rama::http::core::h3::connection::Config::default()
                             .configure_transport(&mut transport)?;
                         let transport = Arc::new(transport);
-                        let connect_udp = ConnectUdpRelayRequestMatcher::new(connect_udp::relay(
-                            scope.clone(),
-                            &settings,
-                        ));
+                        let connect_udp = connect_udp::matcher(scope.clone(), &settings);
                         let h3 = Http3MitmRelay::new(scope.clone()).with_http_middleware((
                             ConsumeErrLayer::trace_as_debug().with_response(DefaultErrorResponse),
                             SetResponseHeaderLayer::overriding(

@@ -103,7 +103,15 @@ Its route receives a [`ConnectUdpTunnel`] with the inspected datagrams queued on
 Call [`into_datagrams()`] to serve that bridge, or [`forward()`] to replay the original
 events with their carrier information. Both paths use the client's established tunnel.
 A UDP service that finishes successfully releases context zero. Private tunnel messages
-can continue until the carriers close.
+can continue until the carriers close. [`ConnectUdpRelayBuffers`] configures
+the per-leg queues and the number and size of events retained while peeking.
+
+When the proxy URI template is known, enable [`with_target_extraction`] on the
+request matcher. A route can then read the original [`ConnectUdpTarget`] from
+[`tunnel.target()`]. This preserves DNS names for policy. Only the chosen UDP
+proxy resolves them. An unfamiliar template leaves the target unknown and the
+tunnel available for forwarding. Use [`with_extensions_transfer`] to carry
+application-specific connection metadata from each HTTP leg to its UDP socket.
 
 Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.
 This keeps the stream available for that handler during fallback selection.
@@ -196,6 +204,11 @@ one-retry recovery path.
 [`ConnectUdpRelayRequestMatcher`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html
 [`ConnectUdpMitmRelay::new`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.new
 [`ConnectUdpMitmRelay::routed`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.routed
+[`with_extensions_transfer`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.with_extensions_transfer
+[`ConnectUdpRelayBuffers`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayBuffers.html
+[`with_target_extraction`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html#method.with_target_extraction
+[`ConnectUdpTarget`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.ConnectUdpTarget.html
+[`tunnel.target()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.target
 [`ConnectUdpTunnel`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html
 [`into_datagrams()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.into_datagrams
 [`forward()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.forward

@@ -1,4 +1,4 @@
-use super::Mode;
+use super::{ConnectUdpRelayBuffers, Mode};
 use crate::{
     connect_udp::{ContextPayloadError, context::oversized_udp, decode_context_payload},
     context::ContextId,
@@ -7,20 +7,15 @@ use rama_core::bytes::Bytes;
 use rama_http::datagram::{
     DatagramRelayReader, DatagramRelaySource, DatagramTransport, SessionError, SessionEvent,
 };
-use rama_utils::octets::mib;
 use std::{collections::VecDeque, io};
 use tokio::{
     io::AsyncRead,
     sync::{mpsc, watch},
 };
 
-// Bound private capsule chunks as well as tiny or empty datagrams while the
-// application is deciding. At the limit the peeker's deadline still runs.
-pub(super) const PREFIX_BYTES: usize = mib(1);
-pub(super) const PREFIX_EVENTS: usize = 512;
-
 pub(super) struct Direction {
-    decision: watch::Receiver<Mode>,
+    decision: Option<watch::Receiver<Mode>>,
+    limits: ConnectUdpRelayBuffers,
     mode: Mode,
     to_socket: Option<mpsc::Sender<Bytes>>,
     from_socket: mpsc::Receiver<Bytes>,
@@ -33,13 +28,19 @@ pub(super) struct Direction {
 
 impl Direction {
     pub(super) fn new(
-        mode: watch::Receiver<Mode>,
+        decision: Option<watch::Receiver<Mode>>,
         to_socket: mpsc::Sender<Bytes>,
         from_socket: mpsc::Receiver<Bytes>,
+        limits: ConnectUdpRelayBuffers,
     ) -> Self {
         Self {
-            decision: mode,
-            mode: Mode::Peek,
+            mode: if decision.is_some() {
+                Mode::Peek
+            } else {
+                Mode::Inspect
+            },
+            decision,
+            limits,
             to_socket: Some(to_socket),
             from_socket,
             prefix: VecDeque::new(),
@@ -51,13 +52,14 @@ impl Direction {
     }
 
     fn retain(&mut self, event: SessionEvent) {
-        self.prefix_bytes += match &event {
+        let bytes = match &event {
             SessionEvent::Datagram { payload, .. } => payload.len(),
             SessionEvent::Capsule { value, .. } => value.len(),
             SessionEvent::UnknownCapsuleData(data) => data.len(),
             SessionEvent::OversizedDatagram { prefix, .. } => prefix.len(),
             SessionEvent::UnknownCapsule(_) => 0,
         };
+        self.prefix_bytes = self.prefix_bytes.saturating_add(bytes);
         self.prefix.push_back(event);
     }
 }
@@ -88,13 +90,19 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
         loop {
             // The route is selected once. Live forwarding never polls the
             // decision channel or holds its read lock on a packet.
-            if self.mode == Mode::Peek {
-                self.mode = *self.decision.borrow_and_update();
+            if let Some(decision) = &mut self.decision {
+                self.mode = *decision.borrow_and_update();
+                if self.mode != Mode::Peek {
+                    self.decision = None;
+                }
             }
             let mode = self.mode;
 
             if mode != Mode::Peek {
                 while let Some(event) = self.prefix.pop_front() {
+                    if self.prefix.is_empty() {
+                        self.prefix = VecDeque::new();
+                    }
                     if mode == Mode::Forward || udp(&event)?.is_none() {
                         return Ok(Some(event));
                     }
@@ -124,11 +132,12 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
             let can_read = !self.input_ended
                 && self.waiting.is_none()
                 && (mode == Mode::Inspect
-                    || (self.prefix.len() < PREFIX_EVENTS && self.prefix_bytes < PREFIX_BYTES));
+                    || (self.prefix.len() < self.limits.peek_events.get()
+                        && self.prefix_bytes < self.limits.peek_bytes.get()));
 
             tokio::select! {
-                changed = self.decision.changed(), if mode == Mode::Peek => {
-                    if changed.is_err() {
+                changed = async { self.decision.as_mut()?.changed().await.ok() }, if self.decision.is_some() => {
+                    if changed.is_none() {
                         return Ok(None);
                     }
                 }
@@ -171,8 +180,12 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
                         return Ok(Some(event));
                     }
 
-                    if self.to_socket.is_some() {
-                        self.waiting = payload;
+                    if let (Some(socket), Some(payload)) = (&self.to_socket, payload) {
+                        match socket.try_send(payload) {
+                            Ok(()) => receiver.record_delivery(),
+                            Err(mpsc::error::TrySendError::Full(payload)) => self.waiting = Some(payload),
+                            Err(mpsc::error::TrySendError::Closed(_)) => self.to_socket = None,
+                        }
                     }
                 }
             }

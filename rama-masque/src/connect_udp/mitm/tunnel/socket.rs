@@ -4,13 +4,10 @@ use crate::connect_udp::{
 };
 use rama_core::{
     bytes::{Bytes, BytesMut},
-    extensions::{Extensions, ExtensionsRef},
+    extensions::{Extensions, ExtensionsRef, ExtensionsTransfer},
 };
 use rama_http::datagram::NativeDatagrams;
-use rama_net::{
-    address::SocketAddress,
-    stream::{DefaultExtensionsTransfer, Socket},
-};
+use rama_net::{address::SocketAddress, stream::Socket};
 use rama_udp::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
     SendDatagram,
@@ -18,6 +15,7 @@ use rama_udp::{
 use std::{
     fmt,
     io::{self, IoSliceMut},
+    num::NonZeroU16,
     task::{Context, Poll, ready},
 };
 use tokio::sync::{mpsc, watch};
@@ -26,8 +24,10 @@ use super::Mode;
 use tokio_util::sync::PollSender;
 
 /// The context-zero UDP side of an accepted client-to-proxy tunnel.
-/// Addresses identify the two ends of this virtual link only. The chosen proxy
-/// resolves the request's target. Sending never opens a local network socket.
+/// Ingress reports the observed client peer when available. Egress reports the
+/// selected [`crate::connect_udp::ConnectUdpTarget`] using its socket convention.
+/// An unknown endpoint is unspecified with port zero. Sending uses the established
+/// tunnel and never opens a socket or resolves the target locally.
 #[derive(ExtensionsRef)]
 pub struct TunnelDatagramSocket {
     incoming: mpsc::Receiver<Bytes>,
@@ -112,26 +112,48 @@ impl DatagramSender for TunnelDatagramSender {
     }
 }
 
+/// The carrier delivers received UDP here and drains the service's replies.
+pub(super) struct SocketQueues {
+    pub(super) to_socket: mpsc::Sender<Bytes>,
+    pub(super) from_socket: mpsc::Receiver<Bytes>,
+}
+
 impl TunnelDatagramSocket {
-    pub(super) fn new(
-        local: SocketAddress,
-        peer: SocketAddress,
+    pub(super) fn channel(
+        peer: Option<SocketAddress>,
         carrier: &Extensions,
-        incoming: mpsc::Receiver<Bytes>,
-        outgoing: mpsc::Sender<Bytes>,
-        decision: watch::Receiver<Mode>,
-    ) -> Self {
-        Self {
+        transfer: &dyn ExtensionsTransfer,
+        queue: NonZeroU16,
+        decision: Option<watch::Receiver<Mode>>,
+    ) -> (Self, SocketQueues) {
+        let peer = peer.unwrap_or(SocketAddress::default_ipv4(0));
+        let local = if peer.ip_addr.is_ipv6() {
+            SocketAddress::default_ipv6(0)
+        } else {
+            SocketAddress::default_ipv4(0)
+        };
+        let queue = usize::from(queue.get());
+        let (to_socket, incoming) = mpsc::channel(queue);
+        let (outgoing, from_socket) = mpsc::channel(queue);
+
+        let socket = Self {
             local,
-            extensions: carrier.fork_connection(&DefaultExtensionsTransfer::new()),
+            extensions: carrier.fork_connection(transfer),
             incoming,
             sender: TunnelDatagramSender {
                 peer,
                 outgoing: PollSender::new(outgoing),
-                decision: Some(decision),
+                decision,
                 native: carrier.get_ref::<NativeDatagrams>().cloned(),
             },
-        }
+        };
+        (
+            socket,
+            SocketQueues {
+                to_socket,
+                from_socket,
+            },
+        )
     }
 }
 

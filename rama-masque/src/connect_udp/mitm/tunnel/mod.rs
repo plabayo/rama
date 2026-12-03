@@ -4,24 +4,53 @@ mod direction;
 mod socket;
 pub use socket::{TunnelDatagramSender, TunnelDatagramSocket};
 
+use crate::connect_udp::ConnectUdpTarget;
 use direction::Direction;
 use rama_core::{
     Service,
     error::BoxError,
-    extensions::ExtensionsRef,
+    extensions::{ExtensionsRef, ExtensionsTransfer, SharedExtensionsTransfer},
     graceful::WeakScope,
     io::{Bridge, BridgeIo, DatagramIo, Io},
     layer::MapInput,
 };
-use rama_net::address::SocketAddress;
+use rama_net::stream::{DefaultExtensionsTransfer, SocketInfo};
 use rama_udp::{DatagramPeekInput, DatagramSocket};
-use tokio::sync::{mpsc, watch};
+use rama_utils::macros::nonzero;
+use std::{
+    num::{NonZeroU16, NonZeroUsize},
+    time::Duration,
+};
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Peek,
     Forward,
     Inspect,
+}
+
+/// Per-tunnel bounds for the UDP service and first-flight replay.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ConnectUdpRelayBuffers {
+    /// Packets per send or receive queue on each UDP leg. Full queues apply backpressure.
+    pub queue: NonZeroU16,
+    /// Retained HTTP events per direction while peeking, including empty capsules.
+    pub peek_events: NonZeroUsize,
+    /// Pause carrier reads once retained bytes reach this threshold. The last
+    /// bounded carrier event may cross it. Applies only before the route decides.
+    pub peek_bytes: NonZeroUsize,
+}
+
+impl Default for ConnectUdpRelayBuffers {
+    fn default() -> Self {
+        Self {
+            queue: nonzero!(8),
+            peek_events: nonzero!(512),
+            peek_bytes: nonzero!(1_048_576),
+        }
+    }
 }
 
 /// The two established context-zero UDP sockets passed to a relay service.
@@ -39,22 +68,35 @@ pub type TunnelDatagrams<I = TunnelDatagramSocket> =
 pub struct ConnectUdpTunnel<I = TunnelDatagramSocket> {
     #[extensions_ref]
     sockets: TunnelDatagrams<I>,
-    mode: watch::Sender<Mode>,
+    mode: Option<watch::Sender<Mode>>,
 }
 
 impl<I> ConnectUdpTunnel<I> {
     /// Forward the retained first flight and all following events through the
     /// existing HTTP relay. Completion and errors belong to the enclosing relay.
     pub fn forward(self) {
-        self.mode.send_replace(Mode::Forward);
+        if let Some(mode) = self.mode {
+            mode.send_replace(Mode::Forward);
+        }
     }
 
     /// Hand context-zero traffic to an ordinary UDP service. A peeker's prefix
     /// stays on ingress. The outer relay continues to forward other contexts
     /// and private control capsules in both directions.
     pub fn into_datagrams(self) -> TunnelDatagrams<I> {
-        self.mode.send_replace(Mode::Inspect);
+        if let Some(mode) = self.mode {
+            mode.send_replace(Mode::Inspect);
+        }
         self.sockets
+    }
+}
+
+impl<I: ExtensionsRef> ConnectUdpTunnel<I> {
+    /// The original hostname or IP and port, when supplied by the request matcher.
+    /// See [`super::ConnectUdpRelayRequestMatcher::with_target_extraction`].
+    #[must_use]
+    pub fn target(&self) -> Option<&ConnectUdpTarget> {
+        self.extensions().self_get_ref()
     }
 }
 
@@ -84,13 +126,16 @@ impl<I: DatagramSocket> DatagramPeekInput for ConnectUdpTunnel<I> {
 /// After the service releases its UDP sockets, subsequent context-zero traffic
 /// is discarded. Other contexts and capsules continue until the carrier ends.
 ///
-/// Until a route chooses, each direction buffers at most 512 events and pauses
-/// reads once retained payloads reach 1 MiB.
+/// By default each direction retains up to 512 events while peeking and pauses
+/// reads once retained payloads reach 1 MiB. See [`ConnectUdpRelayBuffers`].
 /// A peeker with a deadline can still select forwarding while reads are paused.
 #[derive(Debug, Clone)]
 pub struct ConnectUdpMitmRelay<S> {
     inner: S,
     relay: rama_http::datagram::HttpDatagramRelay,
+    buffers: ConnectUdpRelayBuffers,
+    extensions_transfer: SharedExtensionsTransfer,
+    peek: bool,
 }
 
 impl<S> ConnectUdpMitmRelay<S> {
@@ -100,6 +145,42 @@ impl<S> ConnectUdpMitmRelay<S> {
         Self {
             inner,
             relay: super::relay(WeakScope::detached()),
+            buffers: ConnectUdpRelayBuffers::default(),
+            extensions_transfer: DefaultExtensionsTransfer::new().into_shared(),
+            peek: true,
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Select which connection-scoped extensions each UDP socket keeps from
+        /// its own HTTP leg. Defaults to [`DefaultExtensionsTransfer`].
+        pub fn extensions_transfer(mut self, transfer: impl ExtensionsTransfer) -> Self {
+            self.extensions_transfer = transfer.into_shared();
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Configure queue and peek limits independently of the carrier's framing limits.
+        pub fn buffers(mut self, buffers: ConnectUdpRelayBuffers) -> Self {
+            self.buffers = buffers;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Bound inactivity across both legs. Defaults to two minutes.
+        pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+            self.relay.maybe_set_idle_timeout(timeout);
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Bound draining after one forwarding direction finishes. Defaults to five seconds.
+        pub fn close_timeout(mut self, timeout: Option<Duration>) -> Self {
+            self.relay.maybe_set_close_timeout(timeout);
+            self
         }
     }
 
@@ -115,7 +196,10 @@ impl<S> ConnectUdpMitmRelay<S> {
 impl<S> ConnectUdpMitmRelay<MapInput<S, fn(ConnectUdpTunnel) -> TunnelDatagrams>> {
     /// Run an ordinary datagram bridge service without a separate routing step.
     pub fn new(inner: S) -> Self {
-        Self::routed(MapInput::new(inner, ConnectUdpTunnel::into_datagrams))
+        Self {
+            peek: false,
+            ..Self::routed(MapInput::new(inner, ConnectUdpTunnel::into_datagrams))
+        }
     }
 }
 
@@ -129,40 +213,51 @@ where
     type Error = BoxError;
 
     fn serve(&self, bridge: BridgeIo<L, R>) -> impl Future<Output = Result<(), BoxError>> + Send {
-        // A tunnel has one peer. These socket-local addresses identify the two
-        // ends to UDP consumers without resolving or dialing the remote proxy's target.
-        let client = SocketAddress::local_ipv4(1);
-        let proxy = SocketAddress::local_ipv4(2);
-        let (mode, state) = watch::channel(Mode::Peek);
-        let (client_in, ingress) = mpsc::channel(8);
-        let (proxy_in, egress) = mpsc::channel(8);
-        let (client_out, to_client) = mpsc::channel(8);
-        let (proxy_out, to_proxy) = mpsc::channel(8);
-        let sockets = Bridge::datagrams(
-            TunnelDatagramSocket::new(
-                proxy,
-                client,
-                bridge.ingress.extensions(),
-                ingress,
-                client_out,
-                state.clone(),
-            ),
-            TunnelDatagramSocket::new(
-                client,
-                proxy,
-                bridge.egress.extensions(),
-                egress,
-                proxy_out,
-                state.clone(),
-            ),
+        let (mode, state) = self.peek.then(|| watch::channel(Mode::Peek)).unzip();
+        let ingress = bridge.ingress.extensions();
+        let target = ingress.self_get_arc::<ConnectUdpTarget>();
+        let client_peer = SocketInfo::ingress(ingress).map(SocketInfo::peer_addr);
+        let target_peer = target.as_deref().map(ConnectUdpTarget::socket_peer);
+
+        let (client, client_io) = TunnelDatagramSocket::channel(
+            client_peer,
+            ingress,
+            &self.extensions_transfer,
+            self.buffers.queue,
+            state.clone(),
         );
-        let tunnel = ConnectUdpTunnel { sockets, mode };
+        let (upstream, upstream_io) = TunnelDatagramSocket::channel(
+            target_peer,
+            bridge.egress.extensions(),
+            &self.extensions_transfer,
+            self.buffers.queue,
+            state.clone(),
+        );
+        if let Some(target) = target {
+            client.extensions().insert_arc(target.clone());
+            upstream.extensions().insert_arc(target);
+        }
+
+        let tunnel = ConnectUdpTunnel {
+            sockets: Bridge::datagrams(client, upstream),
+            mode,
+        };
         // A selected tunnel owns two HTTP sessions. Keep that state out of the
         // parent upgrade and peeker futures, which may themselves be nested.
         let mut driver = Box::pin(self.relay.serve_with_sources(
             bridge,
-            Direction::new(state.clone(), client_in, to_proxy),
-            Direction::new(state, proxy_in, to_client),
+            Direction::new(
+                state.clone(),
+                client_io.to_socket,
+                upstream_io.from_socket,
+                self.buffers,
+            ),
+            Direction::new(
+                state,
+                upstream_io.to_socket,
+                client_io.from_socket,
+                self.buffers,
+            ),
         ));
         async move {
             tokio::select! {

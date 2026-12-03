@@ -918,7 +918,9 @@ as a compiled, compressed binary, so loading it only decodes.
     version (`connect_udp::mitm`) (#1277).
   * Added `ConnectUdpMitmRelay` to peek, route or inspect UDP inside an
     established tunnel while forwarding private capsules and other Context IDs.
-    The Apple transparent proxy example uses it to inspect inner HTTP/3.
+    Routes can read the original target from a configured proxy URI template
+    and bound their queues and first-flight replay. The Apple transparent
+    proxy example inspects inner HTTP/3 and forwards unknown templates.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):

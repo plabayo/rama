@@ -14,6 +14,7 @@ use rama::{
     layer::{ArcLayer, ConsumeErrLayer, MapInput},
     matcher::{MatcherRouter, match_fn},
     net::tls::ApplicationProtocol,
+    proxy::masque::connect_udp::ConnectUdpRequestMatcher,
     proxy::masque::connect_udp::mitm::{
         ConnectUdpMitmRelay, ConnectUdpRelayRequestMatcher, ConnectUdpTunnel, TunnelDatagramSocket,
     },
@@ -35,10 +36,12 @@ type PeekedTunnel = ConnectUdpTunnel<PrefixedDatagramSocket<TunnelDatagramSocket
 type TunnelHello = InputWithQuicClientHello<PeekedTunnel>;
 
 /// Inspect one layer of HTTP/3. Further CONNECT-UDP tunnels use opaque forwarding.
-pub(crate) fn relay(
+pub(crate) fn matcher(
     scope: WeakScope,
     settings: &LiveSettings,
-) -> impl Service<BridgeIo<Upgraded, Upgraded>, Output = (), Error = BoxError> + Clone + use<> {
+) -> ConnectUdpRelayRequestMatcher<
+    impl Service<BridgeIo<Upgraded, Upgraded>, Output = (), Error = BoxError> + Clone + use<>,
+> {
     let http = Http3MitmRelay::new(scope.clone()).with_http_middleware((
         ConsumeErrLayer::trace_as_debug().with_response(DefaultErrorResponse),
         SetResponseHeaderLayer::overriding(
@@ -83,11 +86,18 @@ pub(crate) fn relay(
         .with_fallback_policy(QuicPeekFallbackPolicy::ALL)
         .with_fallback(service_fn(forward));
 
+    // A private URI template can hide the UDP target. Forward that tunnel
+    // immediately so even a server-first protocol can make progress.
+    let known_target = match_fn(|tunnel: &ConnectUdpTunnel| tunnel.target().is_some());
+    let route = MatcherRouter(((known_target, peek), service_fn(forward)));
+
     // The outer HTTP upgrade task holds only the handle to this nested stack.
-    ConnectUdpMitmRelay::routed(peek).with_scope(scope).boxed()
+    let relay = ConnectUdpMitmRelay::routed(route).with_scope(scope).boxed();
+    ConnectUdpRelayRequestMatcher::new(relay)
+        .with_target_extraction(ConnectUdpRequestMatcher::default())
 }
 
-async fn forward(tunnel: PeekedTunnel) -> Result<(), BoxError> {
+async fn forward<I>(tunnel: ConnectUdpTunnel<I>) -> Result<(), BoxError> {
     tunnel.forward();
     Ok(())
 }

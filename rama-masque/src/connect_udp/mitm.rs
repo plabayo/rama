@@ -8,11 +8,11 @@
 
 mod tunnel;
 pub use tunnel::{
-    ConnectUdpMitmRelay, ConnectUdpTunnel, TunnelDatagramSender, TunnelDatagramSocket,
-    TunnelDatagrams,
+    ConnectUdpMitmRelay, ConnectUdpRelayBuffers, ConnectUdpTunnel, TunnelDatagramSender,
+    TunnelDatagramSocket, TunnelDatagrams,
 };
 
-use super::request::request_names_connect_udp;
+use super::{ConnectUdpRequestMatcher, request::request_names_connect_udp};
 use rama_core::{
     Layer, Service,
     error::BoxError,
@@ -23,6 +23,7 @@ use rama_core::{
         service::{ServiceMatch, ServiceMatcher},
     },
 };
+use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayExtensions;
 use rama_http::{
     Request, Response, StatusCode, Version,
     datagram::{
@@ -31,7 +32,9 @@ use rama_http::{
     },
     proto::ext::{HttpDatagrams, Protocol},
 };
+use rama_net::stream::SocketInfo;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 fn selected<B: Send + 'static>(request: &Request<B>, matcher: &impl Matcher<Request<B>>) -> bool {
     // Most intercepted traffic is ordinary HTTP. Classify before allocating
@@ -91,6 +94,7 @@ pub fn relay(scope: impl Into<WeakScope>) -> HttpDatagramRelay {
 pub struct ConnectUdpRelayRequestMatcher<S = HttpDatagramRelay, M = bool> {
     relay_svc: S,
     matcher: M,
+    target: Option<Arc<ConnectUdpRequestMatcher>>,
 }
 
 impl Default for ConnectUdpRelayRequestMatcher {
@@ -115,11 +119,22 @@ impl<S> ConnectUdpRelayRequestMatcher<S> {
         Self {
             relay_svc,
             matcher: true,
+            target: None,
         }
     }
 }
 
 impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
+    /// Extract the requested UDP target for the selected handler using a known
+    /// proxy URI template. The ingress upgrade receives a request-local
+    /// [`super::ConnectUdpTarget`] on success. Other templates remain opaque;
+    /// their proxy still decides whether to accept them.
+    #[must_use]
+    pub fn with_target_extraction(mut self, matcher: ConnectUdpRequestMatcher) -> Self {
+        self.target = Some(Arc::new(matcher));
+        self
+    }
+
     /// Select sessions by destination, headers or connection metadata.
     /// A non-match leaves the request to other handlers; it does not deny access.
     /// Use HTTP policy middleware to reject a request before forwarding it.
@@ -131,6 +146,7 @@ impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
         ConnectUdpRelayRequestMatcher {
             relay_svc: self.relay_svc,
             matcher,
+            target: self.target,
         }
     }
 }
@@ -150,6 +166,20 @@ where
         request: Request<B>,
     ) -> Result<ServiceMatch<Request<B>, Self::Service>, Infallible> {
         let service = if selected(&request, &self.matcher) {
+            if let Some(parser) = &self.target {
+                let extensions = request.extensions();
+                let selected = &extensions
+                    .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
+                    .0;
+                if let Ok(target) = parser.target_from_uri(request.uri()) {
+                    selected.insert(target);
+                }
+                if let Some(client) = SocketInfo::ingress(extensions) {
+                    let pair = client.address_pair();
+                    selected.insert(SocketInfo::new(pair.local_address, pair.peer_address));
+                }
+            }
+
             Some(ConnectUdpRelayResponseMatcher {
                 version: request.version(),
                 relay_svc: self.relay_svc.clone(),

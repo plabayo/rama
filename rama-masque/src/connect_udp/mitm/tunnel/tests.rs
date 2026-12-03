@@ -1,6 +1,6 @@
-use super::direction::{PREFIX_BYTES, PREFIX_EVENTS};
 use super::*;
 use rama_core::{ServiceInput, bytes::Bytes, io::AbortIo, service::service_fn};
+use rama_net::address::SocketAddress;
 use rama_net::stream::Socket as _;
 use rama_udp::{
     DatagramSenderExt as _, DatagramSocketExt as _, PrefixedDatagramSocket, RetainedDatagram,
@@ -44,6 +44,170 @@ async fn read_bytes(io: &mut DuplexStream, expected: &[u8]) {
     let mut buffer = vec![0; expected.len()];
     io.read_exact(&mut buffer).await.unwrap();
     assert_eq!(buffer, expected);
+}
+
+#[tokio::test]
+async fn tunnel_sockets_report_observed_client_and_requested_target() {
+    let client_peer = SocketAddress::local_ipv6(51234);
+    for (host, expected_peer) in [
+        ("::1", SocketAddress::local_ipv6(8443)),
+        ("127.0.0.1", SocketAddress::local_ipv4(8443)),
+        (
+            "origin.example",
+            SocketAddress::new(crate::connect_udp::NAME_TARGET_PEER.into(), 8443),
+        ),
+    ] {
+        let target = ConnectUdpTarget::from_template_values(host, "8443").unwrap();
+        let (legs, mut client, mut proxy) = legs();
+        legs.ingress
+            .extensions()
+            .insert(SocketInfo::new(None, client_peer));
+        legs.ingress.extensions().insert(target.clone());
+        // This is the outer proxy connection, never the encapsulated target.
+        legs.egress
+            .extensions()
+            .insert(SocketInfo::new(None, SocketAddress::local_ipv4(443)));
+
+        let relay = ConnectUdpMitmRelay::routed(service_fn(move |tunnel: ConnectUdpTunnel| {
+            assert_eq!(tunnel.target(), Some(&target));
+            let sockets = tunnel.into_datagrams();
+            async move {
+                assert_eq!(sockets.ingress.peer_addr()?, client_peer);
+                assert_eq!(sockets.egress.peer_addr()?, expected_peer);
+                assert_eq!(
+                    sockets.egress.local_addr()?.ip_addr.is_ipv6(),
+                    expected_peer.ip_addr.is_ipv6()
+                );
+                assert_eq!(
+                    sockets
+                        .ingress
+                        .extensions()
+                        .self_get_ref::<ConnectUdpTarget>(),
+                    sockets
+                        .egress
+                        .extensions()
+                        .self_get_ref::<ConnectUdpTarget>()
+                );
+                Ok::<_, BoxError>(())
+            }
+        }));
+        client.shutdown().await.unwrap();
+        proxy.shutdown().await.unwrap();
+        relay.serve(legs).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn nested_tunnel_cannot_inherit_the_outer_requested_target() {
+    let outer = rama_core::extensions::Extensions::new();
+    outer.insert(ConnectUdpTarget::from_template_values("outer.example", "443").unwrap());
+    let (mut bridge, mut client, mut proxy) = legs();
+    bridge.ingress.extensions = outer.fork();
+
+    let relay = ConnectUdpMitmRelay::routed(service_fn(async |tunnel: ConnectUdpTunnel| {
+        assert!(tunnel.target().is_none());
+        let sockets = tunnel.into_datagrams();
+        for socket in [&sockets.ingress, &sockets.egress] {
+            assert!(!socket.extensions().contains::<ConnectUdpTarget>());
+        }
+        assert_eq!(sockets.egress.peer_addr()?, SocketAddress::default_ipv4(0));
+        Ok::<_, BoxError>(())
+    }));
+
+    client.shutdown().await.unwrap();
+    proxy.shutdown().await.unwrap();
+    relay.serve(bridge).await.unwrap();
+}
+
+#[tokio::test]
+async fn each_udp_socket_transfers_only_metadata_from_its_own_leg() {
+    use rama_core::extensions::{Extension, Extensions};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Extension)]
+    #[extension(scope(connection))]
+    struct Leg(u8);
+
+    for transfer in [false, true] {
+        let (bridge, mut client, mut proxy) = legs();
+        bridge.ingress.extensions().insert(Leg(1));
+        bridge.egress.extensions().insert(Leg(2));
+
+        let mut relay = ConnectUdpMitmRelay::new(service_fn(move |sockets: Sockets| async move {
+            for (socket, id) in [(&sockets.ingress, 1), (&sockets.egress, 2)] {
+                assert_eq!(
+                    socket.extensions().get_ref::<Leg>().copied(),
+                    transfer.then_some(Leg(id))
+                );
+            }
+            Ok::<_, BoxError>(())
+        }));
+        if transfer {
+            relay.set_extensions_transfer(DefaultExtensionsTransfer::new().and(
+                |parent: &Extensions, child: &Extensions| {
+                    if let Some(leg) = parent.get_ref::<Leg>() {
+                        child.insert(*leg);
+                    }
+                },
+            ));
+        }
+        client.shutdown().await.unwrap();
+        proxy.shutdown().await.unwrap();
+        relay.serve(bridge).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn configured_queue_depth_bounds_sends_and_receives_independently() {
+    let ext = rama_core::extensions::Extensions::new();
+    let (mut socket, mut queues) = TunnelDatagramSocket::channel(
+        None,
+        &ext,
+        &DefaultExtensionsTransfer::new(),
+        nonzero!(1),
+        None,
+    );
+
+    let mut sender = socket.create_sender();
+    let packet = SendDatagram::new(socket.peer_addr().unwrap(), b"x");
+    sender.send(packet).await.unwrap();
+    let next = SendDatagram::new(socket.peer_addr().unwrap(), b"y");
+    let mut blocked = std::pin::pin!(sender.send(next));
+    assert!(rama_core::futures::poll!(&mut blocked).is_pending());
+
+    queues.to_socket.try_send(Bytes::from_static(b"a")).unwrap();
+    assert!(matches!(
+        queues.to_socket.try_send(Bytes::from_static(b"b")),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+    ));
+    assert_eq!(socket.recv(&mut [0]).await.unwrap().len, 1);
+    assert!(rama_core::futures::poll!(&mut blocked).is_pending());
+    assert_eq!(queues.from_socket.recv().await.unwrap().as_ref(), b"\0x");
+    blocked.await.unwrap();
+    assert_eq!(queues.from_socket.recv().await.unwrap().as_ref(), b"\0y");
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_honours_idle_and_half_close_timeouts() {
+    for half_close in [false, true] {
+        let (legs, mut client, _proxy) = legs();
+        if half_close {
+            client.shutdown().await.unwrap();
+        }
+        let relay = ConnectUdpMitmRelay::new(service_fn(async |_: Sockets| Ok::<_, BoxError>(())))
+            .with_idle_timeout(Duration::from_secs(10))
+            .with_close_timeout(Duration::from_secs(2));
+
+        let now = tokio::time::Instant::now();
+        let error = relay.serve(legs).await.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<rama_http::datagram::SessionError>(),
+            Some(rama_http::datagram::SessionError::Io(err)) if err.kind() == io::ErrorKind::TimedOut)
+        );
+        assert_eq!(
+            now.elapsed(),
+            Duration::from_secs(if half_close { 2 } else { 10 })
+        );
+    }
 }
 
 #[tokio::test]
@@ -264,15 +428,26 @@ async fn forwarding_after_peek_backpressure_drains_the_unread_tail() {
     // Limit events with empty controls and bytes with one streamed private value.
     // The tiny duplex buffers make each writer wait for the corresponding reader.
     use rama_http::proto::capsule::{CapsuleHeader, CapsuleType};
-    for wire in [[0x23, 0].repeat(PREFIX_EVENTS + 300), {
-        let len = PREFIX_BYTES + 32 * 1024;
-        let mut wire = Vec::new();
-        CapsuleHeader::new(CapsuleType::new(0x23).unwrap(), len as u64)
-            .unwrap()
-            .encode(&mut wire);
-        wire.resize(wire.len() + len, 7);
-        wire
-    }] {
+    let events = ConnectUdpRelayBuffers {
+        peek_events: nonzero!(32),
+        ..Default::default()
+    };
+    let bytes = ConnectUdpRelayBuffers {
+        peek_bytes: nonzero!(4096),
+        ..Default::default()
+    };
+    for (limits, wire) in [
+        (events, [0x23, 0].repeat(events.peek_events.get() + 300)),
+        (bytes, {
+            let len = bytes.peek_bytes.get() + 32 * 1024;
+            let mut wire = Vec::new();
+            CapsuleHeader::new(CapsuleType::new(0x23).unwrap(), len as u64)
+                .unwrap()
+                .encode(&mut wire);
+            wire.resize(wire.len() + len, 7);
+            wire
+        }),
+    ] {
         let resume = Arc::new(tokio::sync::Notify::new());
         let release = resume.clone();
         let relay = ConnectUdpMitmRelay::routed(service_fn(move |tunnel: ConnectUdpTunnel| {
@@ -282,7 +457,8 @@ async fn forwarding_after_peek_backpressure_drains_the_unread_tail() {
                 tunnel.forward();
                 Ok::<_, BoxError>(())
             }
-        }));
+        }))
+        .with_buffers(limits);
         let (legs, mut client, mut proxy) = legs();
         let peers = async {
             let mut write = std::pin::pin!(client.write_all(&wire));
@@ -315,11 +491,15 @@ async fn udp_socket_reports_truncation_and_refuses_invalid_sends() {
         assert_eq!(&buf, b"ab");
         assert!(packet.truncated);
         assert_eq!((packet.original_len, packet.len), (3, 2));
+        assert_eq!(sockets.ingress.peer_addr()?, SocketAddress::default_ipv4(0));
+        assert_eq!(sockets.egress.peer_addr()?, SocketAddress::default_ipv4(0));
         assert_eq!(packet.local, sockets.ingress.local_addr()?);
         assert_eq!(packet.peer, sockets.ingress.peer_addr()?);
         let mut sender = sockets.ingress.create_sender();
         assert!(matches!(
-            sender.send(SendDatagram::new(packet.local, b"x")).await,
+            sender
+                .send(SendDatagram::new(SocketAddress::local_ipv4(1234), b"x"))
+                .await,
             Err(DatagramError::ForeignDestination(_))
         ));
         let too_big = vec![0; MAX_UDP_PAYLOAD + 1];

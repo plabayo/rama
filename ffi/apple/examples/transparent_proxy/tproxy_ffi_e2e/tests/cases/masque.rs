@@ -24,7 +24,7 @@ use rama::{
         server::HttpServer,
     },
     net::{
-        address::{Domain, Host, ProxyAddress, SocketAddress},
+        address::{Domain, Host, ProxyAddress, ProxyPathTemplate, SocketAddress},
         tls::ApplicationProtocol,
     },
     proxy::masque::connect_udp::{
@@ -46,11 +46,15 @@ use serial_test::serial;
 use std::{net::SocketAddr, num::NonZeroU16, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
-async fn proxy(native: bool) -> (SocketAddr, AbortOnDrop, Endpoint) {
+async fn proxy(
+    version: Version,
+    native: bool,
+    path: Option<&ProxyPathTemplate>,
+) -> (SocketAddr, AbortOnDrop, Option<Endpoint>) {
     let scope = WeakScope::detached();
     let service = Arc::new(
         ErrorHandlerLayer::new().into_layer(
-            ConnectUdpService::try_new(scope.clone(), None)
+            ConnectUdpService::try_new(scope.clone(), path)
                 .unwrap()
                 .with_policy(DestinationScopePolicy::allow_private()),
         ),
@@ -66,32 +70,37 @@ async fn proxy(native: bool) -> (SocketAddr, AbortOnDrop, Endpoint) {
             .into_iter()
             .collect(),
         );
-    let mut h3 = HttpServer::new_http3(scope.clone());
-    h3.http3_mut().extended_connect = true;
-    if !native {
-        h3.http3_mut().datagrams = None;
+    if version == Version::HTTP_3 {
+        let mut h3 = HttpServer::new_http3(scope.clone());
+        h3.http3_mut().extended_connect = true;
+        if !native {
+            h3.http3_mut().datagrams = None;
+        }
+        let mut transport = masque_quic_transport();
+        h3.http3().configure_transport(&mut transport).unwrap();
+        let mut config = ServerConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
+        config.set_transport_config(Arc::new(transport));
+        let endpoint = Endpoint::build(scope.clone())
+            .with_server_config(config)
+            .bind_address(SocketAddress::local_ipv4(0))
+            .await
+            .unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let udp = tokio::spawn(endpoint.clone().serve(scope, h3.service(service)));
+        return (address, AbortOnDrop(vec![udp]), Some(endpoint));
     }
-    let mut transport = masque_quic_transport();
-    h3.http3().configure_transport(&mut transport).unwrap();
-    let mut config = ServerConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
-    config.set_transport_config(Arc::new(transport));
+
     let listener = rama::tcp::server::TcpListener::bind_address("127.0.0.1:0", scope.clone())
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let endpoint = Endpoint::build(scope.clone())
-        .with_server_config(config)
-        .bind_address(address)
-        .await
-        .unwrap();
     let mut http = HttpServer::auto(scope.clone());
     http.h2_mut().set_enable_connect_protocol();
-    let tcp = TlsAcceptorLayer::new(tls).into_layer(http.service(service.clone()));
+    let tcp = TlsAcceptorLayer::new(tls).into_layer(http.service(service));
     let tcp = tokio::spawn(async move {
         listener.serve(tcp).await;
     });
-    let udp = tokio::spawn(endpoint.clone().serve(scope, h3.service(service)));
-    (address, AbortOnDrop(vec![tcp, udp]), endpoint)
+    (address, AbortOnDrop(vec![tcp]), None)
 }
 
 #[tokio::test]
@@ -103,8 +112,24 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
         let (echo_port, echo_task) = spawn_udp_echo().await;
         let echo = SocketAddr::new(origin.ip(), echo_port);
         let _origins = AbortOnDrop(vec![origin_task, echo_task]);
-        for (version, native) in [(Version::HTTP_11, false), (Version::HTTP_2, false), (Version::HTTP_3, false), (Version::HTTP_3, true)] {
-            let (proxy, _tasks, server) = proxy(native).await;
+        let custom = "/relay?h={target_host}&p={target_port}";
+        for (version, native, template) in [
+            (Version::HTTP_11, false, None),
+            (Version::HTTP_2, false, None),
+            (Version::HTTP_3, false, None),
+            (Version::HTTP_3, true, None),
+            (Version::HTTP_11, false, Some(custom)),
+            (Version::HTTP_2, false, Some(custom)),
+            (Version::HTTP_3, false, Some(custom)),
+            (Version::HTTP_3, true, Some(custom)),
+        ] {
+            let parser = template.map(|path| ProxyPathTemplate::try_new(path).unwrap());
+            let (proxy, _tasks, server) = proxy(version, native, parser.as_ref()).await;
+            let address: ProxyAddress = match template {
+                Some(path) => format!("h3://localhost:{}{path}", proxy.port()),
+                None => format!("h3+udp://localhost:{}", proxy.port()),
+            }.parse().unwrap();
+
             for intercepted in [false, true] {
                 let settings = serde_json::json!({ "exclude_domains": if intercepted {vec!["pass.test"]} else {vec!["localhost"]} });
                 let engine = tokio::task::spawn_blocking(move || engine_with_udp_quic_ports(&[proxy.port()], settings)).await.unwrap();
@@ -116,7 +141,6 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
                             CertificateDer::from_pem_slice(mitm_ca_pem().as_bytes()).unwrap()]).unwrap()
                     } else { TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable) };
                     let tls = tls.with_server_name(Domain::tld_localhost());
-                    let address: ProxyAddress = format!("h3+udp://localhost:{}", proxy.port()).parse().unwrap();
                     let target = ConnectUdpTarget::new(Host::from(target_addr.ip()), NonZeroU16::new(target_addr.port()).unwrap());
                     let request = connect_udp_request(&address, &target, version).unwrap();
                     request.extensions().insert(HttpDatagrams);
@@ -146,7 +170,7 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
                     let socket = ConnectUdpSocket::new(&Scope::new(), HttpDatagramSession::with_config(upgraded, session_config()),
                         SocketAddress::local_ipv4(0), target_addr.into(), Default::default());
                     if let Some(name) = inner_name {
-                        assert_inner_http3(socket, target_addr, name, intercepted && name == "localhost").await;
+                        assert_inner_http3(socket, target_addr, name, intercepted && template.is_none() && name == "localhost").await;
                     } else {
                         assert_plain_udp(socket, target_addr).await;
                     }
@@ -160,8 +184,10 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
                 }).await.expect("MASQUE flows release the engine");
                 timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || drop(engine))).await.unwrap().unwrap();
             }
-            server.close(0u32, b"done");
-            server.shutdown().await;
+            if let Some(server) = server {
+                server.close(0u32, b"done");
+                server.shutdown().await;
+            }
         }
     }).await.unwrap();
 }

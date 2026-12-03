@@ -260,9 +260,7 @@ impl DemoTcpMitmService {
             HttpUpgradeMitmRelayLayer::new(
                 scope.clone(),
                 (
-                    rama::proxy::masque::connect_udp::mitm::ConnectUdpRelayRequestMatcher::new(
-                        crate::quic::connect_udp::relay(scope.clone(), &settings),
-                    ),
+                    crate::quic::connect_udp::matcher(scope.clone(), &settings),
                     HttpWebSocketRelayServiceRequestMatcher::new(WebSocketRelayService::new(
                         DemoTraceTrafficLayer.into_layer(MirrorService::new()),
                     )),
