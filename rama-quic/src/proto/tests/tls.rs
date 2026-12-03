@@ -191,7 +191,7 @@ fn failed_client_session_releases_reserved_cid() {
                 .connect(
                     Instant::now(),
                     config.clone(),
-                    "127.0.0.1:443".parse().unwrap(),
+                    "127.0.0.1:443".parse::<std::net::SocketAddr>().unwrap(),
                     "localhost",
                 )
                 .err()

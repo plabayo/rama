@@ -1,6 +1,7 @@
 //! The handshake: crypto progression, the packet spaces and keys it installs and discards,
 //! the peer's transport parameters, and 0-RTT.
 
+use crate::proto::Peer;
 #[cfg(all(
     test,
     any(
@@ -142,7 +143,7 @@ impl Connection {
     pub(crate) fn handle_first_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         packet_number: u64,

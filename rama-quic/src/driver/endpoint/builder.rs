@@ -188,6 +188,16 @@ impl EndpointBuilder {
         self.on_socket(Socket::new(socket).map_err(DatagramError::from)?)
     }
 
+    /// Build an endpoint on one established datagram association. Both roles use
+    /// the association to deliver packets, without a network address or DNS lookup.
+    pub fn with_connected_datagrams(
+        self,
+        transport: impl rama_udp::ConnectedDatagrams,
+    ) -> Result<super::ConnectedEndpoint, DatagramError> {
+        self.on_socket(Socket::connected(transport))
+            .map(super::ConnectedEndpoint)
+    }
+
     /// Build on a bound standard socket. The packet metadata a [`UdpSocketConfig`] describes is
     /// not set up here; a caller that needs it wraps the socket first and uses
     /// [`with_packet_socket`](Self::with_packet_socket).

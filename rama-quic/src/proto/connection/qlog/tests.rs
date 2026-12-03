@@ -412,7 +412,7 @@ async fn qlog_recovery_metrics_emit_initial_snapshot_then_changes() {
         .unwrap();
     let sink = ConnectionQlog::from(Some(stream.clone()));
     let mut path = PathData::new(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -527,7 +527,7 @@ async fn rejected_recovery_snapshot_is_retried_and_unchanged_metrics_remain_supp
     let start = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -648,7 +648,7 @@ async fn recording_toggles_refresh_recovery_snapshot_without_redundant_state_upd
     let now = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -717,7 +717,7 @@ async fn dynamic_filter_generation_refreshes_previously_suppressed_recovery_snap
     let now = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -782,7 +782,7 @@ fn post_build_recovery_snapshot_rejection_retries_complete_snapshot() {
     let now = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -845,7 +845,12 @@ async fn migration_with_unusable_fallback_does_not_log_abandonment() {
     let connection = pair.client_conn_mut(client);
     connection.qlog_sink = ConnectionQlog::from(Some(recorder.clone()));
     let moved_to = SocketAddr::from(([127, 0, 0, 7], 443));
-    connection.migrate(now, moved_to, None, PreviousPath::Keep(PrevCid::Gone));
+    connection.migrate(
+        now,
+        crate::proto::Peer::Network(moved_to),
+        None,
+        PreviousPath::Keep(PrevCid::Gone),
+    );
     assert!(connection.prev_path.is_some());
     while connection.rem_cids.next().is_some() {}
 

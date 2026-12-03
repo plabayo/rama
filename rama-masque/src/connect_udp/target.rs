@@ -56,16 +56,13 @@ impl ConnectUdpTarget {
         Self { host, port }
     }
 
-    /// The peer address for an IP-shaped socket on this tunnel. A literal keeps
-    /// its address. A hostname keeps its requested port and uses
-    /// [`super::NAME_TARGET_PEER`]; only the chosen proxy resolves it.
+    /// The requested socket address for an IP literal. Hostnames are resolved by the proxy.
     #[must_use]
-    pub fn socket_peer(&self) -> SocketAddress {
-        let ip = match self.host {
-            Host::Address(ip) => ip,
-            _ => IpAddr::V4(super::NAME_TARGET_PEER),
-        };
-        SocketAddress::new(ip, self.port.get())
+    pub fn socket_peer(&self) -> Option<SocketAddress> {
+        match self.host {
+            Host::Address(ip) => Some(SocketAddress::new(ip.to_canonical(), self.port.get())),
+            _ => None,
+        }
     }
 
     /// Parse decoded `target_host` and `target_port` template values.

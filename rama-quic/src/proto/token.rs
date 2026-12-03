@@ -172,6 +172,20 @@ impl TokenStore for NoneTokenStore {
     }
 }
 
+/// What an encrypted Retry token proves the peer can receive on. A tunnel
+/// binding belongs to one endpoint, even if several share a token key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetryBinding {
+    Network(SocketAddr),
+    Association(u128),
+}
+
+impl From<SocketAddr> for RetryBinding {
+    fn from(address: SocketAddr) -> Self {
+        Self::Network(address)
+    }
+}
+
 /// State in an `Incoming` determined by a token or lack thereof
 #[derive(Debug)]
 pub(crate) struct IncomingToken {
@@ -186,7 +200,7 @@ impl IncomingToken {
     pub(crate) fn from_header(
         header: &InitialHeader,
         server_config: &ServerConfig,
-        remote_address: SocketAddr,
+        binding: impl Into<RetryBinding>,
     ) -> Result<Self, InvalidRetryTokenError> {
         let unvalidated = Self {
             retry_src_cid: None,
@@ -195,6 +209,7 @@ impl IncomingToken {
         };
 
         // Decode token or short-circuit
+        let binding = binding.into();
         if header.token.is_empty() {
             return Ok(unvalidated);
         }
@@ -221,7 +236,7 @@ impl IncomingToken {
                 version,
             } => {
                 // The Initial carrying a Retry token keeps the Retry's version (RFC 9369 §4.1).
-                if address != remote_address || version != header.version.version() {
+                if address != binding || version != header.version.version() {
                     return Err(InvalidRetryTokenError);
                 }
                 // An expiry the clock cannot represent cannot validate the token.
@@ -245,7 +260,9 @@ impl IncomingToken {
             } => {
                 // A token belongs to the version of the connection that issued it
                 // (RFC 9369 §5); one from another version leaves the address unvalidated.
-                if ip != remote_address.ip() || version != header.version.version() {
+                if !matches!(binding, RetryBinding::Network(remote) if remote.ip() == ip)
+                    || version != header.version.version()
+                {
                     return Ok(unvalidated);
                 }
                 if issued
@@ -276,6 +293,7 @@ impl IncomingToken {
 /// Error for a token being unambiguously from a Retry packet, and not valid
 ///
 /// The connection cannot be established.
+#[derive(Debug)]
 pub(crate) struct InvalidRetryTokenError;
 
 /// Retry or validation token
@@ -310,7 +328,13 @@ impl Token {
                 version,
             } => {
                 buf.put_u8(TokenType::Retry as u8);
-                encode_addr(&mut buf, address);
+                match address {
+                    RetryBinding::Network(address) => encode_addr(&mut buf, address),
+                    RetryBinding::Association(id) => {
+                        buf.put_u8(2);
+                        buf.put_u128(id);
+                    }
+                }
                 orig_dst_cid.encode_long(&mut buf);
                 encode_unix_secs(&mut buf, issued);
                 buf.put_u32(version.as_u32());
@@ -350,7 +374,15 @@ impl Token {
         let mut reader = &data[..];
         let payload = match TokenType::from_byte((&mut reader).get::<u8>().ok()?)? {
             TokenType::Retry => TokenPayload::Retry {
-                address: decode_addr(&mut reader)?,
+                address: if reader.first() == Some(&2) {
+                    reader.advance(1);
+                    if reader.remaining() < 16 {
+                        return None;
+                    }
+                    RetryBinding::Association(reader.get_u128())
+                } else {
+                    RetryBinding::Network(decode_addr(&mut reader)?)
+                },
                 orig_dst_cid: ConnectionId::decode_long(&mut reader)?,
                 issued: decode_unix_secs(&mut reader)?,
                 version: decode_version(&mut reader)?,
@@ -376,7 +408,7 @@ pub(crate) enum TokenPayload {
     /// Token originating from a Retry packet
     Retry {
         /// The client's address
-        address: SocketAddr,
+        address: RetryBinding,
         /// The destination connection ID set in the very first packet from the client
         orig_dst_cid: ConnectionId,
         /// The time at which this token was issued
@@ -596,7 +628,7 @@ mod test {
         let orig_dst_cid_1 = RandomConnectionIdGenerator::of_max_size().generate_cid();
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
         let payload_1 = TokenPayload::Retry {
-            address: address_1,
+            address: address_1.into(),
             orig_dst_cid: orig_dst_cid_1,
             issued: issued_1,
             version: Version::V2,
@@ -611,7 +643,7 @@ mod test {
             panic!("token decoded as wrong variant");
         };
 
-        assert_eq!(address_1, address_2);
+        assert_eq!(RetryBinding::Network(address_1), address_2);
         assert_eq!(orig_dst_cid_1, orig_dst_cid_2);
         assert_eq!(issued_1, issued_2);
         assert_eq!(version_2, Version::V2);

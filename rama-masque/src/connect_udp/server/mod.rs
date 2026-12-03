@@ -463,8 +463,6 @@ where
         let upgrade = handle_upgrade(&request);
         let tunnel_scope = scope.clone();
         let socket_config = self.socket.clone();
-        let tunnel_local = proxy_address.unwrap_or(SocketAddress::default_ipv4(0));
-        let tunnel_peer = client_address.unwrap_or(SocketAddress::default_ipv4(0));
         let relay = self.relay.clone();
         let tunnel_budget = self.tunnel_budget;
         let principal = lease.principal_spend();
@@ -490,8 +488,8 @@ where
             let tunnel = ConnectUdpSocket::with_accounting(
                 &tunnel_scope,
                 HttpDatagramSession::with_config(upgraded, session_config()),
-                tunnel_local,
-                tunnel_peer,
+                proxy_address,
+                client_address,
                 socket_config,
                 TunnelAccounting {
                     budget: tunnel_budget,
@@ -643,6 +641,24 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, Datagra
             Ok(()) | Err(DatagramForwardError::Datagram(DatagramError::Closed)) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+impl<A: rama_udp::ConnectedDatagrams, B: rama_udp::ConnectedDatagrams>
+    Service<Bridge<rama_core::io::MessageIo<A>, rama_core::io::MessageIo<B>>> for ConnectUdpRelay
+{
+    type Output = ();
+    type Error = BoxError;
+
+    async fn serve(
+        &self,
+        bridge: Bridge<rama_core::io::MessageIo<A>, rama_core::io::MessageIo<B>>,
+    ) -> Result<(), BoxError> {
+        DatagramForwardService::new(RELAY_BUFFER, EcnPolicy::Discard)
+            .with_packet_errors(PacketErrorPolicy::DropPacketLocal)
+            .serve(bridge)
+            .await
+            .map_err(Into::into)
     }
 }
 

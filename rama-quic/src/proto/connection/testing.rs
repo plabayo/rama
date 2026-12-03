@@ -195,7 +195,9 @@ impl Connection {
     /// Tests: the address of the path kept as a fallback, if one is kept.
     #[cfg(test)]
     pub(crate) fn previous_path_remote(&self) -> Option<SocketAddr> {
-        self.prev_path.as_ref().map(|it| it.path.remote)
+        self.prev_path
+            .as_ref()
+            .and_then(|it| it.path.remote.address())
     }
 
     /// Tests: install a validation on the current path directly, for a case that drives the

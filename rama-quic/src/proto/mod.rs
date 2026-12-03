@@ -221,11 +221,74 @@ pub(crate) const DRAFT_VERSIONS: &[Version] = &[
     Version::from_u32(0xff00_0022),
 ];
 
+/// The peer that a packet reaches. A dedicated connected transport has one
+/// peer for its entire lifetime, including before any connection IDs exist.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum Peer {
+    Network(SocketAddr),
+    Connected,
+}
+
+impl Peer {
+    // Network-only handles carry an address. Dedicated association handles
+    // do not expose the network address accessors.
+    #[expect(
+        clippy::unreachable,
+        reason = "only handles for an addressed endpoint expose a mandatory remote address; a connected endpoint returns ConnectedPath and a connector returns ClientPath"
+    )]
+    pub(crate) fn network_address(self) -> SocketAddr {
+        match self {
+            Self::Network(address) => address,
+            Self::Connected => unreachable!("network-only handle on a connected transport"),
+        }
+    }
+
+    pub(crate) fn address(self) -> Option<SocketAddr> {
+        match self {
+            Self::Network(address) => Some(address),
+            Self::Connected => None,
+        }
+    }
+}
+
+impl From<rama_net::address::SocketAddress> for Peer {
+    fn from(address: rama_net::address::SocketAddress) -> Self {
+        Self::Network(address.into())
+    }
+}
+
+impl From<SocketAddr> for Peer {
+    fn from(address: SocketAddr) -> Self {
+        Self::Network(address)
+    }
+}
+
+impl PartialEq<SocketAddr> for Peer {
+    fn eq(&self, address: &SocketAddr) -> bool {
+        self.address().as_ref() == Some(address)
+    }
+}
+
+impl PartialEq<Peer> for SocketAddr {
+    fn eq(&self, peer: &Peer) -> bool {
+        peer == self
+    }
+}
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Network(address) => address.fmt(f),
+            Self::Connected => f.write_str("connected transport"),
+        }
+    }
+}
+
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Transmit {
     /// The socket this datagram should be sent to
-    pub(crate) destination: SocketAddr,
+    pub(crate) destination: Peer,
     /// Explicit congestion notification bits to set on the packet
     pub(crate) ecn: Option<EcnCodepoint>,
     /// Amount of data written to the caller-supplied buffer

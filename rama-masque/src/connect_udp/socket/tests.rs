@@ -104,6 +104,51 @@ async fn recv(
 }
 
 #[tokio::test]
+async fn standalone_client_routes_by_association_and_keeps_hostname_metadata() {
+    use crate::connect_udp::ConnectUdpTarget;
+    use rama_net::stream::SocketInfo;
+    use rama_udp::{ConnectedDatagramSender as _, ConnectedDatagrams as _};
+
+    for (name, address) in [
+        ("one.example", None),
+        ("two.example", None),
+        ("::ffff:127.0.0.1", Some(PEER)),
+    ] {
+        let target = ConnectUdpTarget::from_template_values(name, "443").unwrap();
+        let (a, b) = tokio::io::duplex(128);
+        let mut tunnel = ConnectUdpSocket::from_client_session(
+            &Scope::new(),
+            HttpDatagramSession::with_config(ServiceInput::new(a), session_config()),
+            target.clone(),
+            ConnectUdpSocketConfig::default(),
+        );
+        let mut proxy = HttpDatagramSession::with_config(ServiceInput::new(b), session_config());
+
+        assert_eq!(
+            tunnel.extensions().self_get_ref::<ConnectUdpTarget>(),
+            Some(&target)
+        );
+        assert!(tunnel.extensions().self_get_ref::<SocketInfo>().is_none());
+        assert_eq!(
+            tunnel.local_addr().unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+        assert_eq!(tunnel.peer_addr().ok(), address);
+        tunnel
+            .payload_sender()
+            .send_payload(name.as_bytes())
+            .await
+            .unwrap();
+        let Some(SessionEvent::Datagram { payload, .. }) = proxy.recv().await.unwrap() else {
+            panic!("expected UDP")
+        };
+        assert_eq!(payload, context0(name.as_bytes()));
+        proxy.send_datagram(context0(b"")).await.unwrap();
+        assert!(tunnel.recv_payload().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn payloads_travel_with_context_zero_both_ways() {
     let (mut socket, mut peer) = pair(ConnectUdpSocketConfig::default());
     socket

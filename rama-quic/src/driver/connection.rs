@@ -80,7 +80,7 @@ pub(crate) struct Descriptor {
     /// The bytes offered, so a test can compare what reached the socket with what was built.
     pub(crate) bytes: Vec<u8>,
     pub(crate) segment_size: Option<usize>,
-    pub(crate) destination: SocketAddr,
+    pub(crate) destination: crate::proto::Peer,
     pub(crate) cid_used: Option<u64>,
     pub(crate) outcome: Outcome,
     /// Whether the connection was actually told this offer's identifier reached the network. It
@@ -125,7 +125,7 @@ pub struct Connecting {
 struct Restart {
     endpoint: crate::driver::Endpoint,
     config: crate::proto::ClientConfig,
-    addr: SocketAddr,
+    addr: crate::proto::Peer,
     server_name: String,
 }
 
@@ -214,7 +214,7 @@ impl Connecting {
         mut self,
         endpoint: crate::driver::Endpoint,
         config: crate::proto::ClientConfig,
-        addr: SocketAddr,
+        addr: crate::proto::Peer,
         server_name: &str,
     ) -> Self {
         self.restart = Some(Restart {
@@ -248,7 +248,7 @@ impl Connecting {
         debug!(%version, "restarting after Version Negotiation");
         let next = restart
             .endpoint
-            .connect_with(config, restart.addr, &restart.server_name)
+            .connect_peer(config, restart.addr, &restart.server_name)
             .map_err(|error| {
                 ConnectionError::from(
                     rama_quic_proto::TransportError::INTERNAL_ERROR(
@@ -333,7 +333,10 @@ impl Connecting {
 
         if is_ok {
             let conn = self.take_connection();
-            Ok((Connection(conn), ZeroRttAccepted(self.connected)))
+            Ok((
+                Connection(conn, std::marker::PhantomData),
+                ZeroRttAccepted(self.connected),
+            ))
         } else {
             Err(self)
         }
@@ -405,7 +408,12 @@ impl Connecting {
     /// Will panic if called after `poll` has returned `Ready`.
     pub fn remote_address(&self) -> SocketAddr {
         let conn_ref: &ConnectionRef = self.connection_ref();
-        conn_ref.state.lock().inner.remote_address()
+        conn_ref
+            .state
+            .lock()
+            .inner
+            .remote_address()
+            .network_address()
     }
 }
 
@@ -431,7 +439,12 @@ impl Future for Connecting {
                 }
             };
             match outcome {
-                Ok(()) => return Poll::Ready(Ok(Connection(self.take_connection()))),
+                Ok(()) => {
+                    return Poll::Ready(Ok(Connection(
+                        self.take_connection(),
+                        std::marker::PhantomData,
+                    )));
+                }
                 Err(ConnectionError::VersionMismatch { offered }) => {
                     if let Err(error) = self.restart_after_version_negotiation(offered) {
                         self.take_connection();
@@ -922,14 +935,47 @@ impl Drop for ConnectionDriver {
 /// May be cloned to obtain another handle to the same connection.
 /// Connection-scoped extensions are shared by all handles and can be accessed
 /// through [`ExtensionsRef::extensions`], independently of the transport state lock.
-/// The connection publishes its [`SocketInfo`], its [`NegotiatedTlsParameters`] and, once the
-/// handshake completes, its [`QuicConnectionInfo`] there.
+/// The connection publishes [`NegotiatedTlsParameters`] and, after the handshake,
+/// [`QuicConnectionInfo`] there. Only addressed network connections publish [`SocketInfo`].
 /// `peer_certificate_chain` is only filled when the TLS configuration asked to store it
 /// (`store_server_cert_chain` on a client, `store_client_cert_chain` on a server).
 ///
 /// [`Connection::close()`]: Connection::close
 #[derive(Debug, Clone)]
-pub struct Connection(ConnectionRef);
+pub struct Connection<P = NetworkPath>(ConnectionRef, std::marker::PhantomData<P>);
+
+/// A QUIC connection over an addressed network transport.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkPath;
+
+/// A QUIC connection carried by a dedicated, established datagram association.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectedPath;
+
+/// A client connection whose connector selects either a network path or an established tunnel.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientPath;
+
+impl Connection<ClientPath> {
+    /// Recover an addressed handle when the connector selected a network socket.
+    pub fn into_network(self) -> Result<Connection<NetworkPath>, Self> {
+        if self.remote_address().is_some() {
+            Ok(Connection(self.0, std::marker::PhantomData))
+        } else {
+            Err(self)
+        }
+    }
+
+    /// The validated UDP peer for a network path. An established association has no socket address.
+    pub fn remote_address(&self) -> Option<SocketAddr> {
+        self.0
+            .state
+            .lock()
+            .inner
+            .validated_remote_address()
+            .address()
+    }
+}
 
 /// Internal observation without keeping the application connection alive.
 #[derive(Debug, Clone)]
@@ -944,7 +990,8 @@ impl WeakConnection {
         state
             .error
             .is_none()
-            .then(|| state.inner.validated_remote_address())
+            .then(|| state.inner.validated_remote_address().address())
+            .flatten()
     }
 }
 
@@ -1000,13 +1047,48 @@ impl Drop for CloseLease {
     }
 }
 
-impl ExtensionsRef for Connection {
+impl<P> ExtensionsRef for Connection<P> {
     fn extensions(&self) -> &Extensions {
         &self.0.extensions
     }
 }
 
 impl Connection {
+    pub(crate) fn into_connected(self) -> Connection<ConnectedPath> {
+        Connection(self.0, std::marker::PhantomData)
+    }
+
+    /// The peer's UDP address, as last validated.
+    ///
+    /// If `ServerConfig::migration` is `true`, clients may change addresses at will, e.g. when
+    /// switching to a cellular internet connection. A new address is reported once the peer
+    /// proved it receives there, and never if it does not, so this is the address to base
+    /// access decisions, limits and logs on. Before the handshake proved any address, as on a
+    /// server handle taken for 0-RTT, it is the address the attempt came from.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.0
+            .state
+            .lock()
+            .inner
+            .validated_remote_address()
+            .network_address()
+    }
+
+    /// The peer's UDP address on the path packets are sent to right now.
+    ///
+    /// During a migration this is the new address before the peer proved it receives there:
+    /// anyone able to forward one of the peer's packets can make it name an address of their
+    /// choosing until validation fails. Use it for diagnostics only.
+    pub fn path_remote_address(&self) -> SocketAddr {
+        self.0.state.lock().inner.remote_address().network_address()
+    }
+}
+
+impl<P> Connection<P> {
+    pub(crate) fn into_client_path(self) -> Connection<ClientPath> {
+        Connection(self.0, std::marker::PhantomData)
+    }
+
     /// Initiate a new outgoing unidirectional stream.
     ///
     /// Streams are cheap and instantaneous to open unless blocked by flow control. As a
@@ -1352,7 +1434,7 @@ impl Connection {
             all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
         )
     ))]
-    pub(crate) fn held_transmit(&self) -> Option<(Vec<u8>, std::net::SocketAddr, Option<u64>)> {
+    pub(crate) fn held_transmit(&self) -> Option<(Vec<u8>, crate::proto::Peer, Option<u64>)> {
         let state = self.0.state.lock();
         let held = state.buffered_transmit.as_ref()?;
         let bytes = held.payload(&state.send_buffer)?.to_vec();
@@ -1488,7 +1570,11 @@ impl Connection {
         )
     ))]
     pub(crate) fn send_permit(&self, seq: u64, remote: std::net::SocketAddr) -> SendPermit {
-        self.0.state.lock().inner.may_send_cid(seq, remote)
+        self.0
+            .state
+            .lock()
+            .inner
+            .may_send_cid(seq, crate::proto::Peer::Network(remote))
     }
 
     /// Tests: whether a datagram carrying the identifier numbered `seq` has gone out towards
@@ -1607,7 +1693,12 @@ impl Connection {
         )
     ))]
     pub(crate) fn sending_from(&self) -> Option<std::net::SocketAddr> {
-        self.0.state.lock().socket.as_ref().map(Sender::local_addr)
+        self.0
+            .state
+            .lock()
+            .socket
+            .as_ref()
+            .and_then(Sender::local_addr)
     }
 
     /// Tests: the sequence number of the connection ID this side is addressing its peer with.
@@ -1818,26 +1909,6 @@ impl Connection {
     #[must_use]
     pub fn side(&self) -> Side {
         self.0.state.lock().inner.side()
-    }
-
-    /// The peer's UDP address, as last validated.
-    ///
-    /// If `ServerConfig::migration` is `true`, clients may change addresses at will, e.g. when
-    /// switching to a cellular internet connection. A new address is reported once the peer
-    /// proved it receives there, and never if it does not, so this is the address to base
-    /// access decisions, limits and logs on. Before the handshake proved any address, as on a
-    /// server handle taken for 0-RTT, it is the address the attempt came from.
-    pub fn remote_address(&self) -> SocketAddr {
-        self.0.state.lock().inner.validated_remote_address()
-    }
-
-    /// The peer's UDP address on the path packets are sent to right now.
-    ///
-    /// During a migration this is the new address before the peer proved it receives there:
-    /// anyone able to forward one of the peer's packets can make it name an address of their
-    /// choosing until validation fails. Use it for diagnostics only.
-    pub fn path_remote_address(&self) -> SocketAddr {
-        self.0.state.lock().inner.remote_address()
     }
 
     /// The local IP address which was used when the peer established
@@ -2062,7 +2133,7 @@ impl Connection {
             .lock()
             .socket
             .as_ref()
-            .map(|socket| socket.local_addr().into())
+            .and_then(|socket| socket.local_addr().map(Into::into))
     }
 
     /// Inspect native migration constraints before preparing a replacement transport.
@@ -2078,7 +2149,7 @@ impl Connection {
         if state
             .socket
             .as_ref()
-            .is_some_and(|socket| socket.local_addr() == SocketAddr::from(address))
+            .is_some_and(|socket| socket.local_addr() == Some(SocketAddr::from(address)))
         {
             return LocalMigrationCapability::SameAddress;
         }
@@ -2580,12 +2651,14 @@ impl ConnectionRef {
         receive_queue: PacketBudget,
         admission: Option<AdmissionLease>,
     ) -> Self {
-        conn.set_spin_local_address(Some(socket.local_addr()));
+        conn.set_spin_local_address(socket.local_addr());
         let extensions = Extensions::new();
-        let socket_info = extensions.insert_arc(Arc::new(SocketInfo::new(
-            known_local_address(socket.local_addr(), conn.local_ip()).map(Into::into),
-            conn.remote_address().into(),
-        )));
+        let socket_info = conn.remote_address().address().map(|peer| {
+            extensions.insert_arc(Arc::new(SocketInfo::new(
+                known_local_address(socket.local_addr(), conn.local_ip()).map(Into::into),
+                peer.into(),
+            )))
+        });
         conn.publish_observation(&extensions, true, false);
         #[cfg(feature = "dial9")]
         let dial9 = crate::dial9::Lifecycle::new(&conn);
@@ -2901,7 +2974,7 @@ impl ConnectionInner {
             } else {
                 let released = match offered {
                     LocalSocket::Owned(sender)
-                        if sender.local_addr() != local && !sender.can_select_source() =>
+                        if sender.local_addr() != Some(local) && !sender.can_select_source() =>
                     {
                         // That socket is not bound to the path's address and cannot put another
                         // source on the wire, so it cannot honour this path after all. The
@@ -3053,7 +3126,7 @@ pub(crate) struct State {
     available_streams: [u64; 2],
     stream_budget_changed: [BudgetChange; 2],
     /// Updated in place when a validated path changes.
-    socket_info: Arc<SocketInfo>,
+    socket_info: Option<Arc<SocketInfo>>,
     path_changes: Option<Reactive<usize>>,
     reserved_streams: [u64; 2],
     handshake_confirmed: bool,
@@ -3240,7 +3313,8 @@ impl State {
             return Station::Primary;
         };
         let ours = self.socket.as_ref().is_some_and(|socket| {
-            socket.local_addr() == local || self.covered_local == Some((socket.socket_id(), local))
+            socket.local_addr() == Some(local)
+                || self.covered_local == Some((socket.socket_id(), local))
         });
         if ours {
             return Station::Primary;
@@ -3526,7 +3600,12 @@ impl State {
         let previous = self
             .covered_local
             .filter(|(id, _)| *id == primary.socket_id())
-            .map_or_else(|| primary.local_addr(), |(_, address)| address);
+            .map(|(_, address)| address)
+            .or(primary.local_addr());
+        let Some(previous) = previous else {
+            self.socket = Some(primary);
+            return;
+        };
         let waiting = self
             .buffered_transmit
             .take_if(|held| primary.accepted_any(held.id));
@@ -3877,7 +3956,7 @@ impl State {
     /// Keep spin's local address in sync with the sender before receiving or building packets.
     fn update_spin_local(&mut self) {
         if let Some(socket) = &self.socket {
-            self.inner.set_spin_local_address(Some(socket.local_addr()));
+            self.inner.set_spin_local_address(socket.local_addr());
         }
     }
 
@@ -3914,8 +3993,12 @@ impl State {
         }
         let local_addr =
             known_local_address(socket.local_addr(), self.inner.local_ip()).map(Into::into);
-        let peer_addr = self.inner.remote_address().into();
-        if self.socket_info.set_current(local_addr, peer_addr) {
+        let (Some(info), Some(peer)) = (&self.socket_info, self.inner.remote_address().address())
+        else {
+            return;
+        };
+        let peer_addr = peer.into();
+        if info.set_current(local_addr, peer_addr) {
             if let Some(changes) = &self.path_changes {
                 changes.set(changes.get().wrapping_add(1));
             }
@@ -4091,7 +4174,10 @@ impl State {
     }
 
     /// Whether this connection, currently sending from `current`, may send from `candidate`.
-    fn switch_from(&self, current: SocketAddr, candidate: &Sender) -> Switch {
+    fn switch_from(&self, current: Option<SocketAddr>, candidate: &Sender) -> Switch {
+        if current.is_none() {
+            return Switch::Never;
+        }
         if candidate.local_addr() == current {
             return Switch::SameAddress;
         }
@@ -4407,7 +4493,7 @@ mod tests {
     #[test]
     fn only_a_single_datagram_above_the_confirmed_mtu_is_an_mtu_probe() {
         let transmit = |size, segment_size| crate::proto::Transmit {
-            destination: SocketAddr::from(([127, 0, 0, 1], 443)),
+            destination: crate::proto::Peer::Network(SocketAddr::from(([127, 0, 0, 1], 443))),
             ecn: None,
             size,
             segment_size,
@@ -4499,7 +4585,10 @@ mod tests {
             None,
         );
         driver.spawn(crate::driver::lifecycle::Lifecycle::default().reserve());
-        let connection = Connection(connecting.conn.as_ref().unwrap().clone());
+        let connection = Connection(
+            connecting.conn.as_ref().unwrap().clone(),
+            std::marker::PhantomData,
+        );
         (connecting, connection, alive, packets)
     }
 
@@ -4512,7 +4601,10 @@ mod tests {
             None,
         );
         (
-            Connection(connecting.conn.as_ref().unwrap().clone()),
+            Connection(
+                connecting.conn.as_ref().unwrap().clone(),
+                std::marker::PhantomData,
+            ),
             driver,
         )
     }
@@ -4607,7 +4699,7 @@ mod tests {
             .connect(
                 Instant::now(),
                 config,
-                ([127, 0, 0, 2], 443).into(),
+                std::net::SocketAddr::from(([127, 0, 0, 2], 443)),
                 "localhost",
             )
             .unwrap();
@@ -4724,7 +4816,7 @@ mod tests {
                 wire[1..1 + cid.len()].copy_from_slice(&cid);
                 let event = endpoint.handle(
                     now(),
-                    ([127, 0, 0, 2], 443).into(),
+                    std::net::SocketAddr::from(([127, 0, 0, 2], 443)),
                     None,
                     None,
                     wire.as_slice().into(),

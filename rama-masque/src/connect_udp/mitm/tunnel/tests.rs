@@ -1,11 +1,8 @@
 use super::*;
 use rama_core::{ServiceInput, bytes::Bytes, io::AbortIo, service::service_fn};
-use rama_net::address::SocketAddress;
-use rama_net::stream::Socket as _;
-use rama_udp::{
-    DatagramSenderExt as _, DatagramSocketExt as _, PrefixedDatagramSocket, RetainedDatagram,
-    SendDatagram,
-};
+use rama_net::{address::SocketAddress, stream::SocketInfo};
+
+use rama_udp::{ConnectedDatagramSender as _, ConnectedDatagrams as _, PrefixedConnectedDatagrams};
 use std::{
     io,
     sync::{
@@ -17,7 +14,7 @@ use std::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 type Legs = BridgeIo<ServiceInput<DuplexStream>, ServiceInput<DuplexStream>>;
-type Sockets = Bridge<DatagramIo<TunnelDatagramSocket>, DatagramIo<TunnelDatagramSocket>>;
+type Sockets = TunnelDatagrams;
 
 fn legs() -> (Legs, DuplexStream, DuplexStream) {
     let (left, client) = tokio::io::duplex(128);
@@ -50,12 +47,10 @@ async fn read_bytes(io: &mut DuplexStream, expected: &[u8]) {
 async fn tunnel_sockets_report_observed_client_and_requested_target() {
     let client_peer = SocketAddress::local_ipv6(51234);
     for (host, expected_peer) in [
-        ("::1", SocketAddress::local_ipv6(8443)),
-        ("127.0.0.1", SocketAddress::local_ipv4(8443)),
-        (
-            "origin.example",
-            SocketAddress::new(crate::connect_udp::NAME_TARGET_PEER.into(), 8443),
-        ),
+        ("::1", Some(SocketAddress::local_ipv6(8443))),
+        ("127.0.0.1", Some(SocketAddress::local_ipv4(8443))),
+        ("::ffff:127.0.0.1", Some(SocketAddress::local_ipv4(8443))),
+        ("origin.example", None),
     ] {
         let target = ConnectUdpTarget::from_template_values(host, "8443").unwrap();
         let (legs, mut client, mut proxy) = legs();
@@ -72,11 +67,20 @@ async fn tunnel_sockets_report_observed_client_and_requested_target() {
             assert_eq!(tunnel.target(), Some(&target));
             let sockets = tunnel.into_datagrams();
             async move {
-                assert_eq!(sockets.ingress.peer_addr()?, client_peer);
-                assert_eq!(sockets.egress.peer_addr()?, expected_peer);
                 assert_eq!(
-                    sockets.egress.local_addr()?.ip_addr.is_ipv6(),
-                    expected_peer.ip_addr.is_ipv6()
+                    sockets
+                        .ingress
+                        .extensions()
+                        .self_get_ref::<ConnectUdpTarget>()
+                        .and_then(ConnectUdpTarget::socket_peer),
+                    expected_peer
+                );
+                assert!(
+                    sockets
+                        .egress
+                        .extensions()
+                        .self_get_ref::<SocketInfo>()
+                        .is_none()
                 );
                 assert_eq!(
                     sockets
@@ -110,7 +114,13 @@ async fn nested_tunnel_cannot_inherit_the_outer_requested_target() {
         for socket in [&sockets.ingress, &sockets.egress] {
             assert!(!socket.extensions().contains::<ConnectUdpTarget>());
         }
-        assert_eq!(sockets.egress.peer_addr()?, SocketAddress::default_ipv4(0));
+        assert!(
+            sockets
+                .egress
+                .extensions()
+                .self_get_ref::<SocketInfo>()
+                .is_none()
+        );
         Ok::<_, BoxError>(())
     }));
 
@@ -159,19 +169,12 @@ async fn each_udp_socket_transfers_only_metadata_from_its_own_leg() {
 #[tokio::test]
 async fn configured_queue_depth_bounds_sends_and_receives_independently() {
     let ext = rama_core::extensions::Extensions::new();
-    let (mut socket, mut queues) = TunnelDatagramSocket::channel(
-        None,
-        &ext,
-        &DefaultExtensionsTransfer::new(),
-        nonzero!(1),
-        None,
-    );
+    let (mut socket, mut queues) =
+        TunnelDatagramSocket::channel(&ext, &DefaultExtensionsTransfer::new(), nonzero!(1), None);
 
-    let mut sender = socket.create_sender();
-    let packet = SendDatagram::new(socket.peer_addr().unwrap(), b"x");
-    sender.send(packet).await.unwrap();
-    let next = SendDatagram::new(socket.peer_addr().unwrap(), b"y");
-    let mut blocked = std::pin::pin!(sender.send(next));
+    let mut sender = socket.payload_sender();
+    sender.send_payload(b"x").await.unwrap();
+    let mut blocked = std::pin::pin!(sender.send_payload(b"y"));
     assert!(rama_core::futures::poll!(&mut blocked).is_pending());
 
     queues.to_socket.try_send(Bytes::from_static(b"a")).unwrap();
@@ -179,7 +182,7 @@ async fn configured_queue_depth_bounds_sends_and_receives_independently() {
         queues.to_socket.try_send(Bytes::from_static(b"b")),
         Err(tokio::sync::mpsc::error::TrySendError::Full(_))
     ));
-    assert_eq!(socket.recv(&mut [0]).await.unwrap().len, 1);
+    assert_eq!(socket.recv_payload().await.unwrap().len(), 1);
     assert!(rama_core::futures::poll!(&mut blocked).is_pending());
     assert_eq!(queues.from_socket.recv().await.unwrap().as_ref(), b"\0x");
     blocked.await.unwrap();
@@ -194,6 +197,7 @@ async fn relay_honours_idle_and_half_close_timeouts() {
             client.shutdown().await.unwrap();
         }
         let relay = ConnectUdpMitmRelay::new(service_fn(async |_: Sockets| Ok::<_, BoxError>(())))
+            .with_service_end(ConnectUdpServiceEnd::KeepSideband)
             .with_idle_timeout(Duration::from_secs(10))
             .with_close_timeout(Duration::from_secs(2));
 
@@ -211,12 +215,92 @@ async fn relay_honours_idle_and_half_close_timeouts() {
 }
 
 #[tokio::test]
+async fn private_prelude_can_elicit_udp_before_policy_decides() {
+    let (legs, mut client, mut proxy) = legs();
+    let service = ConnectUdpMitmRelay::routed(service_fn(async |mut tunnel: ConnectUdpTunnel| {
+        assert_eq!(
+            tunnel.peek_socket_mut().recv_payload().await?.as_ref(),
+            b"x"
+        );
+        tunnel.forward();
+        Ok::<_, BoxError>(())
+    }));
+    let peers = async {
+        client.write_all(&[0x23, 1, 7]).await.unwrap();
+        read_bytes(&mut proxy, &[0x23, 1, 7]).await;
+        proxy.write_all(&[0, 2, 1, 9]).await.unwrap();
+        read_bytes(&mut client, &[0, 2, 1, 9]).await;
+        client.write_all(&[0, 2, 0, b'x']).await.unwrap();
+        read_bytes(&mut proxy, &[0, 2, 0, b'x']).await;
+        tokio::try_join!(client.shutdown(), proxy.shutdown()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(service.serve(legs), peers)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_context_before_claim_replays_in_order() {
+    let (legs, mut client, mut proxy) = legs();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let release = resume.clone();
+    let service = ConnectUdpMitmRelay::routed(service_fn(move |mut tunnel: ConnectUdpTunnel| {
+        let release = release.clone();
+        async move {
+            assert_eq!(
+                tunnel.peek_socket_mut().recv_payload().await?.as_ref(),
+                b"x"
+            );
+            release.notified().await;
+            tunnel.forward();
+            Ok::<_, BoxError>(())
+        }
+    }));
+    let peers = async {
+        let malformed = [0, 1, 0x40];
+        client.write_all(&malformed).await.unwrap();
+        read_bytes(&mut proxy, &malformed).await;
+        let retained = [0, 2, 0, b'x', 0, 1, 0x40];
+        client.write_all(&retained).await.unwrap();
+        resume.notify_one();
+        read_bytes(&mut proxy, &retained).await;
+        tokio::try_join!(client.shutdown(), proxy.shutdown()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(service.serve(legs), peers)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn completed_service_drains_its_reply_and_closes_without_waiting_for_more_udp() {
+    let (legs, mut client, mut proxy) = legs();
+    let service = ConnectUdpMitmRelay::new(service_fn(async |sockets: Sockets| {
+        sockets.ingress.payload_sender().send_payload(b"x").await?;
+        Ok::<_, BoxError>(())
+    }));
+    tokio::time::timeout(Duration::from_secs(2), service.serve(legs))
+        .await
+        .unwrap()
+        .unwrap();
+    read_bytes(&mut client, &[0, 2, 0, b'x']).await;
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(proxy.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn forwarding_replays_original_context_encodings_and_private_capsules_once() {
     let service = ConnectUdpMitmRelay::routed(service_fn(async |mut tunnel: ConnectUdpTunnel| {
-        let mut buffer = [0; 8];
         for expected in [b"hi".as_slice(), b""] {
-            let packet = tunnel.peek_socket_mut().recv(&mut buffer).await?;
-            assert_eq!(&buffer[..packet.len], expected);
+            assert_eq!(
+                tunnel.peek_socket_mut().recv_payload().await?.as_ref(),
+                expected
+            );
         }
         tunnel.forward();
         Ok::<_, BoxError>(())
@@ -252,36 +336,23 @@ async fn forwarding_replays_original_context_encodings_and_private_capsules_once
 #[tokio::test]
 async fn inspected_prefix_reaches_udp_service_once_and_controls_bypass_it() {
     let service = ConnectUdpMitmRelay::routed(service_fn(async |mut tunnel: ConnectUdpTunnel| {
-        let mut buffer = [0; 16];
-        let metadata = tunnel.peek_socket_mut().recv(&mut buffer).await?;
-        let first = RetainedDatagram {
-            payload: Bytes::copy_from_slice(&buffer[..metadata.len]),
-            metadata,
-        };
+        let first = tunnel.peek_socket_mut().recv_payload().await?;
         let mut sockets = tunnel
-            .map_peek_socket(|socket| PrefixedDatagramSocket::new(socket, [first]))
+            .map_peek_socket(|socket| PrefixedConnectedDatagrams::new(socket, [first].into()))
             .into_datagrams();
         for &expected in b"ab" {
-            let packet = sockets.ingress.recv(&mut buffer).await?;
-            assert_eq!(&buffer[..packet.len], &[expected]);
+            assert_eq!(sockets.ingress.recv_payload().await?.as_ref(), &[expected]);
             sockets
                 .egress
-                .create_sender()
-                .send(SendDatagram::new(
-                    sockets.egress.peer_addr()?,
-                    &[expected.to_ascii_uppercase()],
-                ))
+                .payload_sender()
+                .send_payload(&[expected.to_ascii_uppercase()])
                 .await?;
         }
-        let packet = sockets.egress.recv(&mut buffer).await?;
-        assert_eq!(&buffer[..packet.len], b"r");
-        sockets
-            .ingress
-            .create_sender()
-            .send(SendDatagram::new(sockets.ingress.peer_addr()?, b"R"))
-            .await?;
+        assert_eq!(sockets.egress.recv_payload().await?.as_ref(), b"r");
+        sockets.ingress.payload_sender().send_payload(b"R").await?;
         Ok::<_, BoxError>(())
-    }));
+    }))
+    .with_service_end(ConnectUdpServiceEnd::KeepSideband);
     let (legs, mut client, mut proxy) = legs();
     let controls = [0x23, 3, 5, 6, 7, 0, 3, 0x40, 1, 4];
     let peers = async {
@@ -320,13 +391,8 @@ async fn inspected_prefix_reaches_udp_service_once_and_controls_bypass_it() {
 #[tokio::test]
 async fn generated_datagrams_wait_for_the_end_of_a_streamed_control_capsule() {
     let service = ConnectUdpMitmRelay::new(service_fn(async |mut sockets: Sockets| {
-        let mut buf = [0; 4];
-        sockets.egress.recv(&mut buf).await?;
-        sockets
-            .egress
-            .create_sender()
-            .send(SendDatagram::new(sockets.egress.peer_addr()?, b"q"))
-            .await?;
+        sockets.egress.recv_payload().await?;
+        sockets.egress.payload_sender().send_payload(b"q").await?;
         Ok::<_, BoxError>(())
     }));
     let (legs, mut client, mut proxy) = legs();
@@ -352,11 +418,11 @@ async fn generated_datagrams_wait_for_the_end_of_a_streamed_control_capsule() {
 #[tokio::test]
 async fn dropping_a_peeked_tunnel_closes_both_legs_without_forwarding() {
     let service = ConnectUdpMitmRelay::routed(service_fn(async |mut tunnel: ConnectUdpTunnel| {
-        tunnel.peek_socket_mut().recv(&mut [0; 1]).await?;
+        tunnel.peek_socket_mut().recv_payload().await?;
         Ok::<_, BoxError>(())
     }));
     let (legs, mut client, mut proxy) = legs();
-    client.write_all(&[0x23, 1, 9, 0, 1, 0]).await.unwrap();
+    client.write_all(&[0, 1, 0, 0x23, 1, 9]).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), service.serve(legs))
         .await
         .unwrap()
@@ -402,10 +468,8 @@ fn cancelling_before_the_first_poll_aborts_both_streams() {
 async fn ingress_remains_readable_when_the_udp_service_drops_egress() {
     let service = ConnectUdpMitmRelay::routed(service_fn(async |tunnel: ConnectUdpTunnel| {
         let mut ingress = tunnel.into_peek_socket();
-        let mut byte = [0];
-        let packet = ingress.recv(&mut byte).await?;
-        assert_eq!(packet.len, 1);
-        assert_eq!(&byte, b"x");
+        let packet = ingress.recv_payload().await?;
+        assert_eq!(packet.as_ref(), b"x");
         Ok::<_, BoxError>(())
     }));
     let (legs, mut client, mut proxy) = legs();
@@ -436,7 +500,7 @@ async fn forwarding_after_peek_backpressure_drains_the_unread_tail() {
         peek_bytes: nonzero!(4096),
         ..Default::default()
     };
-    for (limits, wire) in [
+    for (limits, sideband) in [
         (events, [0x23, 0].repeat(events.peek_events.get() + 300)),
         (bytes, {
             let len = bytes.peek_bytes.get() + 32 * 1024;
@@ -448,6 +512,7 @@ async fn forwarding_after_peek_backpressure_drains_the_unread_tail() {
             wire
         }),
     ] {
+        let wire = [&[0, 1, 0][..], &sideband].concat();
         let resume = Arc::new(tokio::sync::Notify::new());
         let release = resume.clone();
         let relay = ConnectUdpMitmRelay::routed(service_fn(move |tunnel: ConnectUdpTunnel| {
@@ -482,31 +547,17 @@ async fn forwarding_after_peek_backpressure_drains_the_unread_tail() {
 }
 
 #[tokio::test]
-async fn udp_socket_reports_truncation_and_refuses_invalid_sends() {
+async fn connected_datagrams_preserve_boundaries_and_enforce_the_payload_limit() {
     use crate::connect_udp::MAX_UDP_PAYLOAD;
     use rama_udp::DatagramError;
     let service = ConnectUdpMitmRelay::new(service_fn(async |mut sockets: Sockets| {
-        let mut buf = [0; 2];
-        let packet = sockets.ingress.recv(&mut buf).await?;
-        assert_eq!(&buf, b"ab");
-        assert!(packet.truncated);
-        assert_eq!((packet.original_len, packet.len), (3, 2));
-        assert_eq!(sockets.ingress.peer_addr()?, SocketAddress::default_ipv4(0));
-        assert_eq!(sockets.egress.peer_addr()?, SocketAddress::default_ipv4(0));
-        assert_eq!(packet.local, sockets.ingress.local_addr()?);
-        assert_eq!(packet.peer, sockets.ingress.peer_addr()?);
-        let mut sender = sockets.ingress.create_sender();
-        assert!(matches!(
-            sender
-                .send(SendDatagram::new(SocketAddress::local_ipv4(1234), b"x"))
-                .await,
-            Err(DatagramError::ForeignDestination(_))
-        ));
+        assert_eq!(sockets.ingress.recv_payload().await?.as_ref(), b"abc");
+        let mut sender = sockets.ingress.payload_sender();
         let too_big = vec![0; MAX_UDP_PAYLOAD + 1];
         assert!(
-            matches!(sender.send(SendDatagram::new(packet.peer, &too_big)).await, Err(DatagramError::PayloadTooLarge{len, max}) if len == too_big.len() && max == MAX_UDP_PAYLOAD)
+            matches!(sender.send_payload(&too_big).await, Err(DatagramError::PayloadTooLarge{len, max}) if len == too_big.len() && max == MAX_UDP_PAYLOAD)
         );
-        sender.send(SendDatagram::new(packet.peer, b"")).await?;
+        sender.send_payload(b"").await?;
         Ok::<_, BoxError>(())
     }));
     let (legs, mut client, mut proxy) = legs();
@@ -526,7 +577,7 @@ async fn udp_socket_reports_truncation_and_refuses_invalid_sends() {
 #[tokio::test]
 async fn application_error_after_peek_aborts_the_established_tunnel() {
     let service = ConnectUdpMitmRelay::routed(service_fn(async |mut tunnel: ConnectUdpTunnel| {
-        tunnel.peek_socket_mut().recv(&mut [0]).await?;
+        tunnel.peek_socket_mut().recv_payload().await?;
         Err::<(), BoxError>(io::Error::other("policy error").into())
     }));
     let (legs, mut client, mut proxy) = legs();
@@ -545,7 +596,7 @@ async fn locally_consumed_input_keeps_the_tunnel_active() {
     // Drop every ordinary UDP packet, so all recorded activity is local delivery.
     let relay = ConnectUdpMitmRelay::new(service_fn(async |mut sockets: Sockets| {
         for _ in 0..4 {
-            sockets.ingress.recv(&mut [0]).await?;
+            sockets.ingress.recv_payload().await?;
         }
         Ok::<_, BoxError>(())
     }));
@@ -569,20 +620,18 @@ async fn retained_sender_observes_the_tunnel_ownership_decision() {
         let relay = ConnectUdpMitmRelay::routed(service_fn(
             move |mut tunnel: ConnectUdpTunnel| async move {
                 let ingress = tunnel.peek_socket_mut();
-                let peer = ingress.peer_addr()?;
-                let mut retained = ingress.create_sender();
-                let send = SendDatagram::new(peer, b"x");
+                let mut retained = ingress.payload_sender();
                 assert!(
-                    matches!(retained.send(send).await, Err(DatagramError::Io(error)) if error.kind() == io::ErrorKind::NotConnected)
+                    matches!(retained.send_payload(b"x").await, Err(DatagramError::Io(error)) if error.kind() == io::ErrorKind::NotConnected)
                 );
 
                 if inspect {
                     let _bridge = tunnel.into_datagrams();
-                    retained.send(SendDatagram::new(peer, b"x")).await?;
+                    retained.send_payload(b"x").await?;
                 } else {
                     tunnel.forward();
                     assert!(matches!(
-                        retained.send(SendDatagram::new(peer, b"x")).await,
+                        retained.send_payload(b"x").await,
                         Err(DatagramError::Closed)
                     ));
                 }

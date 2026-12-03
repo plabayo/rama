@@ -9,8 +9,8 @@ pub use budget::{ConnectUdpStats, TunnelBudget};
 mod client;
 #[doc(inline)]
 pub use client::{
-    HttpConnectUdpProxyConnector, HttpConnectUdpProxyConnectorLayer, NAME_TARGET_PEER,
-    OUTER_IDLE_TIMEOUT, OUTER_INITIAL_MTU,
+    HttpConnectUdpProxyConnector, HttpConnectUdpProxyConnectorLayer, OUTER_IDLE_TIMEOUT,
+    OUTER_INITIAL_MTU,
 };
 
 mod context;
@@ -60,3 +60,8 @@ pub mod fuzzing {
 mod target;
 #[doc(inline)]
 pub use target::{ConnectUdpTarget, ConnectUdpTargetError};
+
+mod target_hint;
+pub use target_hint::{
+    ConnectUdpTargetHint, ConnectUdpTargetParser, InferConnectUdpTarget, TargetEvidence,
+};

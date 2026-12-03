@@ -1012,7 +1012,12 @@ mod concrete_transport_tests {
                 .serve(ConnectRequest::new(HostWithPort::local_ipv4(443)))
                 .await
                 .unwrap();
-            conn.ready(&input).await.unwrap().endpoint().clone()
+            conn.ready(&input)
+                .await
+                .unwrap()
+                .network_endpoint()
+                .unwrap()
+                .clone()
         };
         let (first, second) = tokio::join!(endpoint(connector), endpoint(clone));
         assert_eq!(first.local_addr().unwrap(), second.local_addr().unwrap());
@@ -1054,7 +1059,8 @@ mod concrete_transport_tests {
         conn.ready(&input)
             .await
             .unwrap()
-            .endpoint()
+            .network_endpoint()
+            .unwrap()
             .close(0u32, b"test complete");
     }
 

@@ -21,6 +21,16 @@ use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, SendDatagram}
 /// a single-logical-consumer operation: at most one task may poll a socket's
 /// receive side at a time.
 pub trait DatagramSocket: rama_net::stream::Socket + Debug {
+    /// Hand this socket to a transport consumer such as QUIC. A tunnel can
+    /// provide its established association directly, even when neither socket
+    /// address is available to the caller.
+    fn into_transport(self) -> crate::DatagramTransport<Self>
+    where
+        Self: Sized,
+    {
+        crate::DatagramTransport::Network(self)
+    }
+
     /// Independently wakeable send handle created by this socket.
     type Sender: DatagramSender;
 
@@ -48,6 +58,10 @@ pub trait DatagramSocket: rama_net::stream::Socket + Debug {
 
 impl<S: DatagramSocket> DatagramSocket for DatagramIo<S> {
     type Sender = S::Sender;
+
+    fn into_transport(self) -> crate::DatagramTransport<Self> {
+        self.into_inner().into_transport().map_network(Self::new)
+    }
 
     #[inline]
     fn create_sender(&self) -> Self::Sender {

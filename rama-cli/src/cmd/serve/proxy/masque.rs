@@ -17,10 +17,10 @@ use rama::{
         Protocol,
         address::{Host, ProxyPathTemplate},
         client::{ConnectRequest, ConnectorService},
-        stream::SocketAddresses,
+        stream::SocketInfo,
     },
     proxy::masque::connect_udp::{ConnectUdpService, ConnectUdpSocket, DestinationScopePolicy},
-    quic::{Connection, proxy::InputWithQuicClientHello},
+    quic::proxy::InputWithQuicClientHello,
     tls::client::TlsClientConfig,
     udp::UdpPacketSocket,
 };
@@ -131,23 +131,22 @@ pub(super) struct ObserveQuicConnectionService<S> {
     pub(super) inner: S,
 }
 
-impl<S> Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for ObserveQuicConnectionService<S>
+impl<S, I, E> Service<Bridge<QuicIo<I>, QuicIo<E>>> for ObserveQuicConnectionService<S>
 where
-    S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>>,
+    I: ExtensionsRef + Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    S: Service<Bridge<QuicIo<I>, QuicIo<E>>>,
 {
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(
-        &self,
-        input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
-    ) -> Result<S::Output, S::Error> {
+    async fn serve(&self, input: Bridge<QuicIo<I>, QuicIo<E>>) -> Result<S::Output, S::Error> {
         let Bridge { ingress, .. } = &input;
         let id = self.capture.begin_connection_if_enabled(
-            Some(SocketAddresses {
-                local_address: None,
-                peer_address: ingress.remote_address().into(),
-            }),
+            ingress
+                .extensions()
+                .self_get_ref::<SocketInfo>()
+                .map(SocketInfo::address_pair),
             Protocol::HTTPS,
             None,
         );

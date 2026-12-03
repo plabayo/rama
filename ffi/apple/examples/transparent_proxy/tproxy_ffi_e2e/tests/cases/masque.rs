@@ -40,7 +40,7 @@ use rama::{
         client::{ServerVerifyMode, TlsClientConfig},
         server::{ServerAuthData, TlsServerConfig},
     },
-    udp::{DatagramSenderExt as _, DatagramSocket as _, DatagramSocketExt as _, SendDatagram},
+    udp::{ConnectedDatagramSender as _, ConnectedDatagrams as _},
 };
 use serial_test::serial;
 use std::{net::SocketAddr, num::NonZeroU16, sync::Arc, time::Duration};
@@ -167,12 +167,11 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
                     };
                     validate_connect_udp_response(version, &response).unwrap();
                     let upgraded = handle_upgrade(&response).await.unwrap();
-                    let socket = ConnectUdpSocket::new(&Scope::new(), HttpDatagramSession::with_config(upgraded, session_config()),
-                        SocketAddress::local_ipv4(0), target_addr.into(), Default::default());
+                    let socket = ConnectUdpSocket::from_client_session(&Scope::new(), HttpDatagramSession::with_config(upgraded, session_config()), target, Default::default());
                     if let Some(name) = inner_name {
-                        assert_inner_http3(socket, target_addr, name, intercepted && template.is_none() && name == "localhost").await;
+                        assert_inner_http3(socket, name, intercepted && name == "localhost").await;
                     } else {
-                        assert_plain_udp(socket, target_addr).await;
+                        assert_plain_udp(socket).await;
                     }
 
                     if let Some(endpoint) = outer_endpoint { endpoint.close(0u32, b"done"); endpoint.shutdown().await; }
@@ -192,35 +191,43 @@ async fn ffi_contract_own_masque_session_on_every_carrier() {
     }).await.unwrap();
 }
 
-async fn assert_plain_udp(mut socket: ConnectUdpSocket, echo: SocketAddr) {
+async fn assert_plain_udp(mut socket: ConnectUdpSocket) {
     socket
-        .create_sender()
-        .send(SendDatagram::new(echo, b"ordinary udp"))
+        .payload_sender()
+        .send_payload(b"ordinary udp")
         .await
         .unwrap();
-    let mut buffer = [0; 32];
-    let packet = socket.recv(&mut buffer).await.unwrap();
-    assert_eq!(&buffer[..packet.len], b"ORDINARY UDP");
+    let reply = socket.recv_payload().await.unwrap();
+    assert_eq!(reply.as_ref(), b"ORDINARY UDP");
 }
 
-async fn assert_inner_http3(
-    socket: ConnectUdpSocket,
-    origin: SocketAddr,
-    inner_name: &str,
-    inspected: bool,
-) {
+async fn assert_inner_http3(socket: ConnectUdpSocket, inner_name: &str, inspected: bool) {
     let inner = Endpoint::build(WeakScope::detached())
-        .with_datagram_socket(socket)
+        .with_connected_datagrams(socket)
         .unwrap();
-    let tls = TlsClientConfig::new()
-        .with_server_verify(ServerVerifyMode::Disable)
-        .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
+    let tls = if inspected {
+        TlsClientConfig::new()
+            .try_with_server_trust_anchors([CertificateDer::from_pem_slice(
+                mitm_ca_pem().as_bytes(),
+            )
+            .unwrap()])
+            .unwrap()
+    } else {
+        TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable)
+    }
+    .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
     let config = ClientConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
     let connection = inner
-        .connect_with(config, origin, inner_name)
+        .connect_with(config, inner_name)
         .unwrap()
         .await
         .unwrap();
+    assert!(
+        connection
+            .extensions()
+            .self_get_ref::<rama::net::stream::SocketInfo>()
+            .is_none()
+    );
     let (mut client, driver) =
         client::handshake::<Body, _>(connection, Config::default(), WeakScope::detached()).unwrap();
     let driver = tokio::spawn(driver.run());

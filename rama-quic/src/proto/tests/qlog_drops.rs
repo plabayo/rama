@@ -35,7 +35,7 @@ fn deliver_from(pair: &mut Pair, client: ConnectionHandle, packet: BytesMut, rem
         .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
             DatagramConnectionEvent {
                 now,
-                remote,
+                remote: crate::proto::Peer::Network(remote),
                 local,
                 ecn: None,
                 first_decode,
@@ -362,7 +362,7 @@ fn replay_after_zero_rtt_key_discard_keeps_early_packet_type() {
         .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
             DatagramConnectionEvent {
                 now,
-                remote,
+                remote: crate::proto::Peer::Network(remote),
                 local,
                 ecn: None,
                 first_decode,

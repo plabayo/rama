@@ -355,7 +355,10 @@ fn a_third_move_keeps_the_fallback_that_is_proven() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
-    let proven = pair.server_conn_mut(server_ch).remote_address();
+    let proven = pair
+        .server_conn_mut(server_ch)
+        .remote_address()
+        .network_address();
 
     // The peer moves and the server settles that address but not its MTU.
     through_the_undersized_validation(&mut pair, client_ch, server_ch);
@@ -387,7 +390,10 @@ fn a_fallback_keeps_its_identifier_and_carries_traffic() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
-    let proven = pair.server_conn_mut(server_ch).remote_address();
+    let proven = pair
+        .server_conn_mut(server_ch)
+        .remote_address()
+        .network_address();
     through_the_undersized_validation(&mut pair, client_ch, server_ch);
 
     // Nothing answers the expanded challenge, so the attempts run out and the path goes.

@@ -339,6 +339,31 @@ pub struct QuicMigrationService<S> {
     layer: QuicMigrationLayer,
 }
 
+impl<S> Service<Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>>
+    for QuicMigrationService<S>
+where
+    S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>, Error: Into<BoxError>>,
+{
+    type Output = S::Output;
+    type Error = BoxError;
+
+    async fn serve(
+        &self,
+        input: Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>,
+    ) -> Result<Self::Output, BoxError> {
+        let egress = input.egress.try_map_inner(|conn| {
+            conn.into_network().map_err(|_association| {
+                BoxError::from_static_str("QUIC path migration requires a network egress")
+            })
+        })?;
+        self.serve(Bridge {
+            ingress: input.ingress,
+            egress,
+        })
+        .await
+    }
+}
+
 impl<S> Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicMigrationService<S>
 where
     S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>, Error: Into<BoxError>>,

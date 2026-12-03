@@ -87,7 +87,7 @@ mod packet_budget_tests {
                     .connect(
                         now,
                         config.clone(),
-                        "[::1]:4433".parse().unwrap(),
+                        "[::1]:4433".parse::<std::net::SocketAddr>().unwrap(),
                         "localhost",
                     )
                     .unwrap();

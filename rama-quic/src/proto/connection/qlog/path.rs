@@ -1,4 +1,5 @@
 //! Path observations use only tuples and transitions known to the engine.
+use crate::proto::Peer;
 use std::net::SocketAddr;
 
 use rama_quic_proto::ConnectionId;
@@ -67,7 +68,7 @@ impl Connection {
         self.qlog_sink.emit(self.trace_cid, now, || {
             PathEvent::TupleAssigned(TupleAssigned {
                 tuple_id: tuple_id(self.path.generation()),
-                tuple_remote: Some(self.path.remote.into()),
+                tuple_remote: self.path.remote.address().map(Into::into),
                 tuple_local: self.path.local.map(Into::into),
             })
         });
@@ -93,7 +94,7 @@ impl Connection {
         &self,
         now: Instant,
         seq: u64,
-        remote: SocketAddr,
+        remote: Peer,
         new: MigrationState,
     ) {
         // The reserved CID sequence is unique for each probing attempt. A path generation is
@@ -101,7 +102,7 @@ impl Connection {
         self.qlog_sink.emit(self.trace_cid, now, || {
             PathEvent::TupleAssigned(TupleAssigned {
                 tuple_id: TupleId::Probe(seq),
-                tuple_remote: Some(remote.into()),
+                tuple_remote: remote.address().map(Into::into),
                 tuple_local: self.path.local.map(Into::into),
             })
         });

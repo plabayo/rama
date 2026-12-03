@@ -167,7 +167,7 @@ impl Connection {
     pub(in crate::proto::connection) fn qlog_connection_started(&mut self, now: Instant) {
         self.qlog_sink.emit(self.trace_cid, now, || Event::Started {
             local: TupleEndpointInfo::new(self.path.local, self.handshake_cid),
-            remote: TupleEndpointInfo::new(Some(self.path.remote), self.rem_handshake_cid),
+            remote: TupleEndpointInfo::new(self.path.remote.address(), self.rem_handshake_cid),
         });
         self.qlog_state_updated(now, ConnectionState::Attempted);
     }

@@ -247,7 +247,7 @@ impl AdmissionController {
         &mut self,
         now: Instant,
         config: Option<&AdmissionConfig>,
-        source: IpAddr,
+        source: impl Into<Option<IpAddr>>,
         validated: bool,
     ) -> Decision<Ticket> {
         self.rate.advance(now);
@@ -259,8 +259,8 @@ impl AdmissionController {
         }
         let threshold = config.threshold(self.rate.per_window());
         self.update_mode(threshold);
-        let source = match config.max_in_progress_per_source {
-            Some(limit) if validated => {
+        let source = match (config.max_in_progress_per_source, source.into()) {
+            (Some(limit), Some(source)) if validated => {
                 let key = SourceKey::of(source);
                 if self
                     .per_source
@@ -377,7 +377,7 @@ impl Admission {
         &self,
         now: Instant,
         config: Option<&AdmissionConfig>,
-        source: IpAddr,
+        source: impl Into<Option<IpAddr>>,
         validated: bool,
     ) -> Decision<AdmissionLease> {
         let decision = self.0.lock().arrive(now, config, source, validated);

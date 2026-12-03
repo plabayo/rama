@@ -8,6 +8,7 @@ use super::{
 use rama::net::client::MaybeProxied;
 use rama::proxy::masque::budget::{DatagramRate, PrincipalBudget};
 use rama::proxy::masque::limits::TunnelLimits;
+use rama::udp::{ConnectedDatagramSender as _, ConnectedDatagrams};
 use rama::{
     Service as _,
     futures::future::join_all,
@@ -15,10 +16,8 @@ use rama::{
     net::{
         address::{HostWithPort, ProxyAddress, SocketAddress},
         client::{ConnectRequest, EstablishedClientConnection, ProxyRoute},
-        stream::Socket as _,
     },
     proxy::masque::connect_udp::{ConnectUdpSocket, DestinationScopePolicy, TunnelBudget},
-    udp::{DatagramSenderExt as _, DatagramSocket as _, DatagramSocketExt as _, SendDatagram},
     utils::{octets::mib, rate::Rate},
 };
 use std::{
@@ -115,9 +114,8 @@ async fn tunnel(proxy: &ProxyAddress, target: SocketAddress, carrier: Carrier) -
 
 /// Receive datagrams until none arrives for `quiet`, returning how many did.
 async fn drain(socket: &mut ConnectUdpSocket, quiet: Duration) -> u64 {
-    let mut buffer = vec![0; 65536];
     let mut count = 0;
-    while let Ok(result) = timeout(quiet, socket.recv(&mut buffer)).await {
+    while let Ok(result) = timeout(quiet, socket.recv_payload()).await {
         result.unwrap();
         count += 1;
     }
@@ -186,10 +184,10 @@ async fn a_reflecting_target_reaches_the_client_only_within_its_rate_on_every_ca
             for (budget, limited) in [(TunnelBudget::new(), false), (limited, true)] {
                 let (proxy, _proxy) = proxy_for(carrier, TunnelLimits::new(), budget).await;
                 let mut socket = tunnel(&proxy, target, carrier).await;
-                let peer = socket.peer_addr().unwrap();
+
                 socket
-                    .create_sender()
-                    .send(SendDatagram::new(peer, b"reflect me"))
+                    .payload_sender()
+                    .send_payload(b"reflect me")
                     .await
                     .unwrap();
                 let delivered = drain(&mut socket, Duration::from_millis(300)).await;
@@ -257,22 +255,18 @@ async fn a_tunnel_dropped_mid_flood_frees_its_place_and_socket_on_every_carrier(
             let egress = fixture.proxy.clone().unwrap();
             let mut socket = tunnel(&proxy, target, carrier).await;
             let before = received.packets();
-            let mut sender = socket.create_sender();
-            let peer = socket.peer_addr().unwrap();
+            let mut sender = socket.payload_sender();
+
             let datagram = payload(&socket, 1000, 7);
             let flood = tokio::spawn(async move {
-                while sender
-                    .send(SendDatagram::new(peer, &datagram))
-                    .await
-                    .is_ok()
-                {
+                while sender.send_payload(&datagram).await.is_ok() {
                     tokio::task::yield_now().await;
                 }
             });
-            let mut buffer = vec![0; 65536];
+
             // Both ways busy: the target has answered a good deal of the flood.
             while received.packets() < before + 100 {
-                timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+                timeout(Duration::from_secs(5), socket.recv_payload())
                     .await
                     .unwrap_or_else(|_| panic!("{carrier:?}: answers within 5s"))
                     .unwrap();
@@ -330,8 +324,8 @@ async fn a_graceful_proxy_shutdown_ends_every_tunnel_on_every_carrier() {
                 .expect("not aborted");
             assert_eq!(limits.live_tunnels(), 0, "{carrier:?}");
             assert_eq!(egress.active(), 0, "{carrier:?}");
-            let mut buffer = [0; 64];
-            let ended = timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+
+            let ended = timeout(Duration::from_secs(5), socket.recv_payload())
                 .await
                 .unwrap_or_else(|_| panic!("{carrier:?}: the tunnel ends within 5s"));
             assert!(ended.is_err(), "{carrier:?}: {ended:?}");
@@ -379,9 +373,8 @@ async fn round_trips(
     pace: Option<Duration>,
     lost_after: Duration,
 ) -> RoundTrips {
-    let peer = socket.peer_addr().unwrap();
-    let mut sender = socket.create_sender();
-    let mut buffer = vec![0; 65536];
+    let mut sender = socket.payload_sender();
+
     let mut trips = RoundTrips::default();
     let mut ticks = pace.map(|pace| {
         let mut ticks = tokio::time::interval(pace);
@@ -399,14 +392,11 @@ async fn round_trips(
         let mut datagram = payload(socket, len(index).max(4), 0);
         datagram[..4].copy_from_slice(&(index as u32).to_be_bytes());
         let started = Instant::now();
-        sender
-            .send(SendDatagram::new(peer, &datagram))
-            .await
-            .unwrap();
+        sender.send_payload(&datagram).await.unwrap();
         let answered = timeout(lost_after, async {
             loop {
-                let metadata = socket.recv(&mut buffer).await.unwrap();
-                if buffer[..metadata.len] == datagram[..] {
+                let received = socket.recv_payload().await.unwrap();
+                if received.as_ref() == datagram.as_slice() {
                     return;
                 }
             }
@@ -524,16 +514,11 @@ enum Flood {
 /// stopped; returns how many it sent.
 fn flood(socket: ConnectUdpSocket, len: usize, stop: Arc<AtomicBool>) -> JoinHandle<u64> {
     tokio::spawn(async move {
-        let peer = socket.peer_addr().unwrap();
-        let mut sender = socket.create_sender();
+        let mut sender = socket.payload_sender();
         let datagram = payload(&socket, len, 9);
         let mut sent = 0;
         while !stop.load(Ordering::Relaxed) {
-            if sender
-                .send(SendDatagram::new(peer, &datagram))
-                .await
-                .is_err()
-            {
+            if sender.send_payload(&datagram).await.is_err() {
                 break;
             }
             sent += 1;

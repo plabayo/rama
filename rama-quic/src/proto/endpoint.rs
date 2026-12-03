@@ -1,3 +1,4 @@
+use crate::proto::Peer;
 use rama_utils::{
     collections::smallvec::{SmallVec, smallvec},
     time::deadline_after,
@@ -63,6 +64,7 @@ use crate::proto::{
 /// connection-generated events via `handle` and `handle_event`.
 pub(crate) struct Endpoint {
     rng: StdRng,
+    tunnel_binding: Option<u128>,
     index: ConnectionIndex,
     connections: Slab<ConnectionMeta>,
     /// A profiled zero-CID client owns this endpoint until its connection drains.
@@ -120,6 +122,7 @@ impl Endpoint {
         rng_seed: Option<[u8; 32]>,
     ) -> Self {
         Self {
+            tunnel_binding: None,
             rng: match rng_seed.or(config.rng_seed) {
                 Some(seed) => StdRng::from_seed(seed),
                 None => StdRng::try_from_rng(&mut SysRng)
@@ -205,13 +208,23 @@ impl Endpoint {
         self.admission_stats
     }
 
+    fn retry_binding(&mut self, peer: Peer) -> super::token::RetryBinding {
+        match peer {
+            Peer::Network(address) => super::token::RetryBinding::Network(address),
+            Peer::Connected => super::token::RetryBinding::Association(
+                *self.tunnel_binding.get_or_insert_with(|| self.rng.random()),
+            ),
+        }
+    }
+
     /// Tests: which connection a reset carrying `token` from `remote` would reach.
     #[cfg(test)]
     pub(crate) fn reset_route_for(
         &self,
-        remote: SocketAddr,
+        remote: impl Into<Peer>,
         token: ResetToken,
     ) -> Option<ConnectionHandle> {
+        let remote = remote.into();
         self.index
             .connection_reset_tokens
             .0
@@ -339,7 +352,7 @@ impl Endpoint {
     /// Consult the native routing index without copying, admitting or authenticating a packet.
     pub(crate) fn routes_datagram(
         &self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         data: &[u8],
     ) -> bool {
@@ -374,12 +387,13 @@ impl Endpoint {
     pub(crate) fn handle(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: impl Into<Peer>,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
+        let remote = remote.into();
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let event = match PartialDecode::new(
@@ -489,7 +503,10 @@ impl Endpoint {
                     ConnectionEvent(ConnectionEventInner::Datagram(event)),
                 )),
             }
-        } else if self.unrouted.as_ref().is_some_and(|handle| handle(remote)) {
+        } else if remote
+            .address()
+            .is_some_and(|address| self.unrouted.as_ref().is_some_and(|handle| handle(address)))
+        {
             // The owner retired a stale association. Otherwise retain normal refusal/reset
             // processing, without decoding again or copying the owned packet.
             None
@@ -587,9 +604,10 @@ impl Endpoint {
         &mut self,
         now: Instant,
         config: ClientConfig,
-        remote: SocketAddr,
+        remote: impl Into<Peer>,
         server_name: &str,
     ) -> Result<(ConnectionHandle, Connection), ConnectError> {
+        let remote = remote.into();
         // Validate before allocating a CID or starting TLS. A transport-only
         // profile must not silently inherit incompatible endpoint wire settings.
         config
@@ -608,8 +626,10 @@ impl Endpoint {
         {
             return Err(ConnectError::EndpointInUse);
         }
-        if remote.port() == 0 || remote.ip().is_unspecified() {
-            return Err(ConnectError::InvalidRemoteAddress(remote));
+        if let Some(address) = remote.address()
+            && (address.port() == 0 || address.ip().is_unspecified())
+        {
+            return Err(ConnectError::InvalidRemoteAddress(address));
         }
         // Every version the policy can end up in must be one this endpoint decodes.
         if config
@@ -837,8 +857,11 @@ impl Endpoint {
         )]
         let server_config = self.server_config.as_ref().unwrap().clone();
 
-        let Ok(token) = IncomingToken::from_header(&header, &server_config, addresses.remote)
-        else {
+        let Ok(token) = IncomingToken::from_header(
+            &header,
+            &server_config,
+            self.retry_binding(addresses.remote),
+        ) else {
             debug!("rejecting invalid retry token");
             return self
                 .initial_close(
@@ -875,7 +898,7 @@ impl Endpoint {
         let admission = match self.admission.arrive(
             event.now,
             server_config.admission.as_ref(),
-            addresses.remote.ip(),
+            addresses.remote.address().map(|addr| addr.ip()),
             token.validated,
         ) {
             Decision::Admit(lease) => lease,
@@ -1484,7 +1507,7 @@ impl Endpoint {
         buf: &mut Vec<u8>,
     ) -> Result<Transmit, RetryRefused> {
         let payload = TokenPayload::Retry {
-            address: addresses.remote,
+            address: self.retry_binding(addresses.remote),
             orig_dst_cid: header.dst_cid,
             issued: server_config.time_source.now(),
             version: header.version.version(),
@@ -1824,7 +1847,7 @@ impl Endpoint {
 
     /// A zero-length CID leaves only addresses to distinguish connections, and client routes
     /// lack a local-address key, so a client route to `remote` overlaps every route to that peer.
-    fn zero_cid_route_in_use(&self, remote: SocketAddr) -> bool {
+    fn zero_cid_route_in_use(&self, remote: Peer) -> bool {
         self.zero_cid_client_route_in_use(remote)
             || (self.local_cid_generator.cid_len() == 0
                 && self
@@ -1847,7 +1870,7 @@ impl Endpoint {
 
     /// Whether this zero-CID endpoint already dialed `remote`: an incoming connection from that
     /// peer could not be told apart from it.
-    fn zero_cid_client_route_in_use(&self, remote: SocketAddr) -> bool {
+    fn zero_cid_client_route_in_use(&self, remote: Peer) -> bool {
         self.local_cid_generator.cid_len() == 0
             && self.index.outgoing_connection_remotes.contains_key(&remote)
     }
@@ -2100,7 +2123,7 @@ struct ConnectionIndex {
     /// necessarily know what address we're sending from, and hence receiving at.
     ///
     /// Uses a standard `HashMap` to protect against hash collision attacks.
-    outgoing_connection_remotes: HashMap<SocketAddr, ConnectionHandle>,
+    outgoing_connection_remotes: HashMap<Peer, ConnectionHandle>,
     /// Reset tokens provided by the peer for the CID each connection is currently sending to
     ///
     /// Incoming stateless resets do not have correct CIDs, so we need this to identify the correct
@@ -2318,7 +2341,7 @@ enum Installed {
 #[derive(Debug, Copy, Clone)]
 struct Association {
     seq: u64,
-    remote: SocketAddr,
+    remote: Peer,
     token: ResetToken,
     generation: u64,
 }
@@ -2333,13 +2356,7 @@ impl UsedResetTokens {
 
     /// Record that the ID with `seq` is sent to `remote`. `true` when this is a new association;
     /// a repetition of one already held changes nothing.
-    fn insert(
-        &mut self,
-        seq: u64,
-        remote: SocketAddr,
-        token: ResetToken,
-        generation: u64,
-    ) -> Installed {
+    fn insert(&mut self, seq: u64, remote: Peer, token: ResetToken, generation: u64) -> Installed {
         if let Some(held) = self
             .entries
             .iter_mut()
@@ -2381,7 +2398,7 @@ impl UsedResetTokens {
 
     /// Release the route for `seq` at `remote`, when it is still the installation `generation`
     /// names. `true` when a route was removed.
-    fn release(&mut self, seq: u64, remote: SocketAddr, generation: u64) -> bool {
+    fn release(&mut self, seq: u64, remote: Peer, generation: u64) -> bool {
         let Some(slot) = self.entries.iter().position(|e| {
             e.is_some_and(|held| {
                 held.seq == seq && held.remote == remote && held.generation == generation
@@ -2394,7 +2411,7 @@ impl UsedResetTokens {
     }
 
     /// Forget the associations of the IDs with sequence numbers in `seqs`.
-    fn remove_range(&mut self, seqs: Range<u64>) -> impl Iterator<Item = (SocketAddr, ResetToken)> {
+    fn remove_range(&mut self, seqs: Range<u64>) -> impl Iterator<Item = (Peer, ResetToken)> {
         self.entries.iter_mut().filter_map(move |entry| {
             if entry.is_some_and(|held| seqs.contains(&held.seq)) {
                 entry.take().map(|held| (held.remote, held.token))
@@ -2404,7 +2421,7 @@ impl UsedResetTokens {
         })
     }
 
-    fn iter(&self) -> impl Iterator<Item = (SocketAddr, ResetToken)> {
+    fn iter(&self) -> impl Iterator<Item = (Peer, ResetToken)> {
         self.entries
             .iter()
             .flatten()
@@ -2500,7 +2517,7 @@ impl Incoming {
     }
 
     /// The peer's UDP address
-    pub(crate) fn remote_address(&self) -> SocketAddr {
+    pub(crate) fn remote_address(&self) -> Peer {
         self.addresses.remote
     }
 
@@ -2905,10 +2922,10 @@ impl RetryError {
 /// The standard `HashMap` is used since both `SocketAddr` and `ResetToken` are
 /// peer generated and might be usable for hash collision attacks.
 #[derive(Default, Debug)]
-struct ResetTokenTable(HashMap<SocketAddr, HashMap<ResetToken, ConnectionHandle>>);
+struct ResetTokenTable(HashMap<Peer, HashMap<ResetToken, ConnectionHandle>>);
 
 impl ResetTokenTable {
-    fn insert(&mut self, remote: SocketAddr, token: ResetToken, ch: ConnectionHandle) -> bool {
+    fn insert(&mut self, remote: Peer, token: ResetToken, ch: ConnectionHandle) -> bool {
         self.0
             .entry(remote)
             .or_default()
@@ -2916,7 +2933,7 @@ impl ResetTokenTable {
             .is_some()
     }
 
-    fn remove(&mut self, remote: SocketAddr, token: ResetToken) {
+    fn remove(&mut self, remote: Peer, token: ResetToken) {
         match self.0.entry(remote) {
             Entry::Vacant(_) => {}
             Entry::Occupied(mut e) => {
@@ -2928,7 +2945,7 @@ impl ResetTokenTable {
         }
     }
 
-    fn get(&self, remote: SocketAddr, token: &[u8]) -> Option<&ConnectionHandle> {
+    fn get(&self, remote: Peer, token: &[u8]) -> Option<&ConnectionHandle> {
         let token = ResetToken::from(<[u8; RESET_TOKEN_SIZE]>::try_from(token).ok()?);
         self.0.get(&remote)?.get(&token)
     }
@@ -2940,7 +2957,7 @@ impl ResetTokenTable {
 /// subnet and zero-length connection IDs are in use.
 #[derive(Hash, Eq, PartialEq, Debug, Copy, Clone)]
 struct FourTuple {
-    remote: SocketAddr,
+    remote: Peer,
     /// The receiving local socket address (ip and port); an endpoint may own several sockets.
     local: Option<SocketAddr>,
 }
@@ -2960,7 +2977,7 @@ mod tests {
             for replaced in [false, true] {
                 let mut index = ConnectionIndex::default();
                 let addresses = FourTuple {
-                    remote: "127.0.0.1:1234".parse().unwrap(),
+                    remote: crate::proto::Peer::Network("127.0.0.1:1234".parse().unwrap()),
                     local: Some("127.0.0.1:5678".parse().unwrap()),
                 };
                 let cid = ConnectionId::new(&[]);
@@ -3004,35 +3021,41 @@ mod tests {
     fn a_route_is_released_only_by_the_installation_that_owns_it() {
         let mut routes = UsedResetTokens::default();
         assert_eq!(
-            routes.insert(1, addr(1), token(1), 10),
+            routes.insert(1, crate::proto::Peer::Network(addr(1)), token(1), 10),
             Installed::New,
             "a new route"
         );
         assert_eq!(
-            routes.insert(1, addr(1), token(1), 11),
+            routes.insert(1, crate::proto::Peer::Network(addr(1)), token(1), 11),
             Installed::Refreshed,
             "the same pair again is not a second route"
         );
         assert!(
-            !routes.release(1, addr(1), 10),
+            !routes.release(1, crate::proto::Peer::Network(addr(1)), 10),
             "a release naming the installation that was replaced does nothing"
         );
         assert_eq!(routes.iter().count(), 1, "so the live route is still there");
         assert!(
-            routes.release(1, addr(1), 11),
+            routes.release(1, crate::proto::Peer::Network(addr(1)), 11),
             "the installation that owns it can release it"
         );
         assert_eq!(routes.iter().count(), 0);
         assert!(
-            !routes.release(1, addr(1), 11),
+            !routes.release(1, crate::proto::Peer::Network(addr(1)), 11),
             "and releasing it twice is not a route"
         );
 
         // The same identifier at two addresses is two routes, and one does not remove the other.
-        assert_eq!(routes.insert(2, addr(1), token(2), 20), Installed::New);
-        assert_eq!(routes.insert(2, addr(2), token(2), 21), Installed::New);
+        assert_eq!(
+            routes.insert(2, crate::proto::Peer::Network(addr(1)), token(2), 20),
+            Installed::New
+        );
+        assert_eq!(
+            routes.insert(2, crate::proto::Peer::Network(addr(2)), token(2), 21),
+            Installed::New
+        );
         assert_eq!(routes.iter().count(), 2);
-        assert!(routes.release(2, addr(1), 20));
+        assert!(routes.release(2, crate::proto::Peer::Network(addr(1)), 20));
         assert_eq!(routes.iter().count(), 1);
         assert!(
             routes.iter().any(|(remote, _)| remote == addr(2)),
@@ -3040,8 +3063,14 @@ mod tests {
         );
 
         // Retirement takes every route the identifier had, at every address.
-        assert_eq!(routes.insert(3, addr(3), token(3), 30), Installed::New);
-        assert_eq!(routes.insert(3, addr(4), token(3), 31), Installed::New);
+        assert_eq!(
+            routes.insert(3, crate::proto::Peer::Network(addr(3)), token(3), 30),
+            Installed::New
+        );
+        assert_eq!(
+            routes.insert(3, crate::proto::Peer::Network(addr(4)), token(3), 31),
+            Installed::New
+        );
         let removed = routes.remove_range(3..4).count();
         assert_eq!(removed, 2, "both of the retired identifier's routes go");
         assert_eq!(routes.iter().count(), 1);
@@ -3062,14 +3091,19 @@ mod tests {
         let slots = super::CidQueue::INLINE_PRESENT * super::RemCid::REMOTES;
         for step in 0..slots {
             assert_eq!(
-                routes.insert(step as u64, addr(1), token(step as u8), step as u64),
+                routes.insert(
+                    step as u64,
+                    crate::proto::Peer::Network(addr(1)),
+                    token(step as u8),
+                    step as u64
+                ),
                 Installed::New,
                 "slot {step} of {slots}"
             );
         }
         assert_eq!(routes.iter().count(), slots, "the table is full");
         assert_eq!(
-            routes.insert(9_999, addr(2), token(7), 9_999),
+            routes.insert(9_999, crate::proto::Peer::Network(addr(2)), token(7), 9_999),
             Installed::Full,
             "one more route is refused, not squeezed in"
         );
@@ -3079,9 +3113,9 @@ mod tests {
             "and nothing live was evicted to make room"
         );
         // Releasing one makes room again, so a refusal is about the moment, not the connection.
-        assert!(routes.release(0, addr(1), 0));
+        assert!(routes.release(0, crate::proto::Peer::Network(addr(1)), 0));
         assert_eq!(
-            routes.insert(9_999, addr(2), token(7), 9_999),
+            routes.insert(9_999, crate::proto::Peer::Network(addr(2)), token(7), 9_999),
             Installed::New
         );
     }
@@ -3094,20 +3128,23 @@ mod tests {
         let mut routes = UsedResetTokens::default();
         let slots = super::CidQueue::INLINE_PRESENT * super::RemCid::REMOTES;
         let home = addr(1);
-        assert_eq!(routes.insert(1, home, token(1), 0), Installed::New);
+        assert_eq!(
+            routes.insert(1, crate::proto::Peer::Network(home), token(1), 0),
+            Installed::New
+        );
         // One identifier, forty different addresses, two of them always live.
         let mut previous: Option<(SocketAddr, u64)> = None;
         for step in 0..40u64 {
             let remote = addr(10 + step as u8);
             let generation = step + 1;
             assert_eq!(
-                routes.insert(1, remote, token(1), generation),
+                routes.insert(1, crate::proto::Peer::Network(remote), token(1), generation),
                 Installed::New,
                 "step {step} installs"
             );
             if let Some((old, old_generation)) = previous.replace((remote, generation)) {
                 assert!(
-                    routes.release(1, old, old_generation),
+                    routes.release(1, crate::proto::Peer::Network(old), old_generation),
                     "step {step} releases the one it displaced"
                 );
             }

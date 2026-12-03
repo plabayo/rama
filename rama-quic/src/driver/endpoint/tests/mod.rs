@@ -241,7 +241,7 @@ impl DatagramSender for TestSender {
 fn recv_state(segments: usize, endpoint: &proto::Endpoint) -> RecvState {
     let mut capabilities = TestSocket::default().capabilities();
     capabilities.max_receive_segments = segments;
-    RecvState::new(capabilities, endpoint)
+    RecvState::new(Some(capabilities), endpoint)
 }
 
 fn metadata(len: usize, segment_size: Option<usize>) -> DatagramMetadata {
@@ -589,7 +589,7 @@ fn response_queued_between_polls_wakes_the_endpoint() {
     assert!(driver.as_mut().poll(&mut cx).is_pending());
     endpoint.state.lock().respond_active(
         proto::Transmit {
-            destination: ([127, 0, 0, 2], 5555).into(),
+            destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
             ecn: None,
             size: 1,
             segment_size: None,
@@ -703,7 +703,7 @@ fn refused_stateless_response_keeps_the_endpoint_driver_running() {
     for _ in 0..2 {
         endpoint.state.lock().respond_active(
             proto::Transmit {
-                destination: ([127, 0, 0, 2], 5555).into(),
+                destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
                 ecn: None,
                 size: 1,
                 segment_size: None,
@@ -790,7 +790,7 @@ fn probe_socket(observer: &Arc<DropObserver>, inner: TestSocket) -> Socket {
 
 fn one_byte_response() -> proto::Transmit {
     proto::Transmit {
-        destination: ([127, 0, 0, 2], 5555).into(),
+        destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
         ecn: None,
         size: 1,
         segment_size: None,
@@ -1464,7 +1464,7 @@ fn endpoint_stats_report_truncation_and_response_drops() {
         for _ in 0..=64 {
             state.respond_active(
                 proto::Transmit {
-                    destination: ([127, 0, 0, 2], 5555).into(),
+                    destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
                     ecn: None,
                     size: 0,
                     segment_size: None,
@@ -1507,7 +1507,7 @@ async fn retired_sockets_keep_their_response_counters() {
     assert!(driver.as_mut().poll(&mut cx).is_pending());
     endpoint.inner.state.lock().respond_active(
         proto::Transmit {
-            destination: ([127, 0, 0, 2], 5555).into(),
+            destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
             ecn: None,
             size: 1,
             segment_size: None,
@@ -1752,7 +1752,7 @@ async fn queued_responses_on_a_replaced_socket_finish_from_their_own_continuatio
     for _ in 0..queued {
         endpoint.inner.state.lock().respond_active(
             proto::Transmit {
-                destination: ([127, 0, 0, 2], 5555).into(),
+                destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
                 ecn: None,
                 size: 1,
                 segment_size: None,
@@ -1824,7 +1824,7 @@ async fn a_failing_retiring_socket_is_isolated_and_the_active_socket_keeps_servi
     let respond = |endpoint: &Endpoint| {
         endpoint.inner.state.lock().respond_active(
             proto::Transmit {
-                destination: ([127, 0, 0, 2], 5555).into(),
+                destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
                 ecn: None,
                 size: 1,
                 segment_size: None,
@@ -1911,7 +1911,7 @@ async fn a_pending_response_sender_parks_the_endpoint_until_it_is_writable() {
     // the poll finds the sender pending and parks without asking to run again.
     endpoint.inner.state.lock().respond_active(
         proto::Transmit {
-            destination: ([127, 0, 0, 2], 5555).into(),
+            destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
             ecn: None,
             size: 1,
             segment_size: None,
@@ -2075,7 +2075,7 @@ fn a_single_receive_slot_reserves_only_one_gro_buffer() {
     let budget = PacketBudget::new(endpoint.config().endpoint_receive_queue);
     let mut caps = DatagramCapabilities::portable();
     caps.max_receive_segments = 8;
-    let mut recv = RecvState::new(caps, &endpoint);
+    let mut recv = RecvState::new(Some(caps), &endpoint);
     assert_eq!(recv.recv_buf.len(), 65527 * 8);
 
     // The next socket has more slots and smaller groups. It can receive all

@@ -4,7 +4,7 @@ use std::{slice, sync::Arc};
 
 use rama_core::{
     error::{BoxError, BoxErrorExt as _},
-    extensions::{Extension, Extensions, ExtensionsRef as _},
+    extensions::{Extension, Extensions, ExtensionsRef},
     telemetry::tracing,
 };
 use rama_http_types::{
@@ -19,7 +19,7 @@ use rama_net::{
     },
     tls::{ApplicationProtocol, ServerName},
 };
-use rama_quic::{Connection, tls::QuicClientConfigProvider};
+use rama_quic::tls::QuicClientConfigProvider;
 use rama_tls::client::{
     NegotiatedTlsParameters, TlsClientConfig, TlsServerAuthenticatedAliases,
     TlsServerAuthentication,
@@ -146,7 +146,11 @@ impl PendingAliases {
             .then_some(Self { group, tls })
     }
 
-    pub(super) fn verify(self, connection: &Connection, provider: &dyn QuicClientConfigProvider) {
+    pub(super) fn verify(
+        self,
+        connection: &impl ExtensionsRef,
+        provider: &dyn QuicClientConfigProvider,
+    ) {
         let extensions = connection.extensions();
         let Some(primary) = extensions
             .get_ref::<TlsServerAuthentication>()

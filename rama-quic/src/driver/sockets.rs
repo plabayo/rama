@@ -104,7 +104,9 @@ impl Entry {
 
 /// Whether `entry` is a usable wildcard socket for the local address `local`.
 fn covers(entry: &Entry, local: std::net::SocketAddr) -> bool {
-    let bound = entry.socket.local_addr();
+    let Some(bound) = entry.socket.local_addr() else {
+        return false;
+    };
     !entry.failed
         && bound.ip().is_unspecified()
         && bound.port() == local.port()
@@ -278,7 +280,7 @@ impl SocketRegistry {
     /// addresses and its own is not one of them.
     pub(crate) fn id_for_local(&self, local: std::net::SocketAddr) -> Option<SocketId> {
         self.entries()
-            .find(|entry| !entry.failed && entry.socket.local_addr() == local)
+            .find(|entry| !entry.failed && entry.socket.local_addr() == Some(local))
             .map(|entry| entry.id)
     }
 
@@ -309,7 +311,7 @@ impl SocketRegistry {
     pub(crate) fn advertised_addrs(&self) -> impl Iterator<Item = std::net::SocketAddr> + '_ {
         self.advertised
             .iter()
-            .map(|entry| entry.socket.local_addr())
+            .filter_map(|entry| entry.socket.local_addr())
     }
 
     /// Identities of the retained sockets, active first.
@@ -318,7 +320,7 @@ impl SocketRegistry {
     }
 
     pub(crate) fn local_addr(&self, id: SocketId) -> Option<std::net::SocketAddr> {
-        self.entry(id).map(|e| e.socket.local_addr())
+        self.entry(id).and_then(|e| e.socket.local_addr())
     }
 
     /// Whether `id` names a retained, usable socket.
@@ -509,7 +511,9 @@ impl SocketRegistry {
         // holding a retained slot until the endpoint shuts down.
         if let Some(pos) = self.advertised.iter().position(|entry| entry.id == id) {
             let entry = self.advertised.remove(pos);
-            self.withdrawn.push(entry.socket.local_addr());
+            if let Some(address) = entry.socket.local_addr() {
+                self.withdrawn.push(address);
+            }
             self.retiring.push(entry);
         }
         self.retire_if_idle(id, now)
@@ -870,7 +874,7 @@ mod tests {
 
     fn transmit() -> proto::Transmit {
         proto::Transmit {
-            destination: ([127, 0, 0, 2], 5555).into(),
+            destination: std::net::SocketAddr::from(([127, 0, 0, 2], 5555)).into(),
             ecn: None,
             size: 1,
             segment_size: None,
@@ -1156,7 +1160,7 @@ mod tests {
         assert_eq!(registry.len(), 2);
         let retired = registry.expire_routes(start + Duration::from_secs(1));
         assert_eq!(retired.len(), 1, "and ends exactly there");
-        assert_eq!(retired[0].local_addr().port(), 1);
+        assert_eq!(retired[0].local_addr().unwrap().port(), 1);
         assert_eq!(registry.len(), 1);
         assert_eq!(registry.next_route_expiry(), None);
         assert_eq!(registry.retired_sockets(), 1);
@@ -1195,7 +1199,7 @@ mod tests {
         let refused = registry.activate(socket(99).0, start).unwrap_err();
         assert_eq!(refused.error.kind(), io::ErrorKind::QuotaExceeded);
         assert_eq!(
-            refused.socket.local_addr().port(),
+            refused.socket.local_addr().unwrap().port(),
             99,
             "the rejected socket comes back to the caller"
         );
@@ -1207,7 +1211,7 @@ mod tests {
             MAX_RETAINED_SOCKETS - 1
         );
         registry.activate(refused.socket, start).unwrap();
-        assert_eq!(registry.active().local_addr().port(), 99);
+        assert_eq!(registry.active().local_addr().unwrap().port(), 99);
     }
 
     #[test]
@@ -1220,7 +1224,7 @@ mod tests {
         assert!(retired.is_some());
         let refused = registry.activate(socket(3).0, start).unwrap_err();
         assert_eq!(refused.error.kind(), io::ErrorKind::QuotaExceeded);
-        assert_eq!(refused.socket.local_addr().port(), 3);
+        assert_eq!(refused.socket.local_addr().unwrap().port(), 3);
         assert_eq!(registry.active_id(), id);
         assert_eq!(registry.len(), 1);
     }

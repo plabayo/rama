@@ -134,7 +134,7 @@ async fn new_connections_follow_the_reach_of_the_socket_rebound_to() {
 async fn a_wildcard_listener_and_a_concrete_advertised_socket_keep_their_own_tuples() {
     let (client_config, mut server_config) = configs();
     let (advertised, advertised_log) = recording_socket();
-    let preferred = advertised.local_addr();
+    let preferred = advertised.local_addr().unwrap();
     let SocketAddr::V4(preferred_v4) = preferred else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -402,7 +402,7 @@ async fn the_datagrams_of_each_path_leave_by_that_paths_socket() {
     let (client_config, mut server_config) = configs();
     let (listener, listener_log) = recording_socket();
     let (advertised, advertised_log) = recording_socket();
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -558,7 +558,7 @@ async fn a_failed_advertised_socket_stops_being_advertised() {
     let (client_config, mut server_config) = configs();
     let (listener, _listener_log) = recording_socket();
     let (advertised, _gate, fault, sent_by_advertised) = breakable_socket(None);
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -679,7 +679,7 @@ async fn preferring_server_with_a_stuck_candidate() -> (
     let (client_config, mut server_config) = configs();
     let (listener, listener_log) = recording_socket();
     let (advertised, advertised_log) = recording_socket();
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -833,7 +833,7 @@ async fn a_part_sent_descriptor_stays_with_its_handle_when_the_path_moves() {
         1,
     );
     let (advertised, advertised_log) = recording_socket();
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -1056,7 +1056,7 @@ async fn a_candidate_paths_answer_waits_for_its_route_with_nothing_on_the_wire()
     let (client_config, mut server_config) = configs();
     let (listener, _listener_log) = recording_socket();
     let (advertised, advertised_log) = recording_socket();
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -1122,7 +1122,7 @@ async fn a_candidate_paths_answer_is_given_up_when_its_route_is_refused() {
     let (client_config, mut server_config) = configs();
     let (listener, _listener_log) = recording_socket();
     let (advertised, advertised_log) = recording_socket();
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };
@@ -1235,7 +1235,7 @@ async fn a_descriptor_whose_bytes_are_gone_is_retired_rather_than_carried() {
     let (advertised, advertised_log) = recording_socket();
     // Keep the first candidate probe unread until the ownership fault is armed.
     close_receive(&advertised_log);
-    let advertised_addr = advertised.local_addr();
+    let advertised_addr = advertised.local_addr().unwrap();
     let SocketAddr::V4(advertised_v4) = advertised_addr else {
         panic!("the fixture binds an IPv4 loopback socket");
     };

@@ -918,9 +918,16 @@ as a compiled, compressed binary, so loading it only decodes.
     version (`connect_udp::mitm`) (#1277).
   * Added `ConnectUdpMitmRelay` to peek, route or inspect UDP inside an
     established tunnel while forwarding private capsules and other Context IDs.
-    Routes can read the original target from a configured proxy URI template
-    and bound their queues and first-flight replay. The Apple transparent
-    proxy example inspects inner HTTP/3 and forwards unknown templates.
+    Inner QUIC peeking and termination use the established datagram association
+    on any proxy URI. The standalone client keeps hostname targets intact
+    without a synthetic peer address. Optional target parsers expose exact or
+    inferred metadata. The Apple example inspects inner HTTP/3 on private and
+    well-known templates over HTTP/1.1, HTTP/2 and HTTP/3. On success the UDP
+    service drains its queued replies and closes the tunnel by default.
+    Select `ConnectUdpServiceEnd::KeepSideband` to keep private traffic flowing.
+  * QUIC client connectors can return connections over an established tunnel.
+    Their `remote_address()` and `ReadyClientEndpoint::network_endpoint()`
+    return `None` on that transport. Raw UDP connections retain their address.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):

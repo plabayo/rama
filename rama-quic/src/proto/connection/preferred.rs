@@ -1,6 +1,7 @@
 //! Moving to the address a server advertised: probing the candidate with the identifier
 //! reserved for it, and giving up when it never answers.
 
+use crate::proto::Peer;
 use std::net::{IpAddr, SocketAddr};
 
 use rama_core::telemetry::tracing::{debug, trace};
@@ -56,13 +57,16 @@ impl Connection {
         // IPv4 peer, and the address advertised for IPv4 is the one it can reach. Whether the
         // local socket can reach the chosen family is not knowable here; a family it cannot reach
         // ends as a failed probe, which leaves the connection where it is.
-        let remote = SocketAddress::from(self.path.remote).into_canonical_ip_addr();
+        let Some(address) = self.path.remote.address() else {
+            return;
+        };
+        let remote = SocketAddress::from(address).into_canonical_ip_addr();
         let advertised = match remote.ip_addr {
             IpAddr::V4(_) => info.address_v4.map(SocketAddr::V4),
             IpAddr::V6(_) => info.address_v6.map(SocketAddr::V6),
         };
         match advertised {
-            Some(remote) if remote != self.path.remote => {
+            Some(remote) if remote != address => {
                 trace!(%remote, "the server prefers another address");
                 self.preferred_address = Some(remote);
                 self.preferred_state = PreferredAddressState::Armed;
@@ -79,6 +83,7 @@ impl Connection {
         let Some(remote) = self.preferred_address else {
             return;
         };
+        let remote = Peer::Network(remote);
         let Some(cid) = self
             .rem_cids
             .reserve_seq(PREFERRED_ADDRESS_CID_SEQ)
@@ -172,7 +177,7 @@ impl Connection {
     /// Whether the peer's connection ID with this sequence number is still one this connection
     /// may put on the wire. A datagram written before the identifier was retired, or before the
     /// attempt it belonged to was given up, must not go out afterwards (RFC 9000 §9.5).
-    pub(crate) fn may_send_cid(&self, seq: u64, destination: SocketAddr) -> SendPermit {
+    pub(crate) fn may_send_cid(&self, seq: u64, destination: Peer) -> SendPermit {
         let known = seq == self.rem_cids.active_seq()
             || self.rem_cids.held().is_some_and(|held| held.seq == seq)
             || self.rem_cids.is_bound(seq)
@@ -200,7 +205,7 @@ impl Connection {
     /// number to the network, so that identifier is one this connection has used and a stateless
     /// reset carrying its token belongs to us (RFC 9000 §10.3.1). A probe also counts here, and
     /// only here, against its attempt's bound.
-    pub(crate) fn cid_sent(&mut self, seq: u64, destination: SocketAddr) {
+    pub(crate) fn cid_sent(&mut self, seq: u64, destination: Peer) {
         #[cfg(test)]
         {
             self.cid_sent_calls += 1;
@@ -389,7 +394,7 @@ pub(crate) enum PreferredAddressState {
 /// A client's attempt at the server's preferred address (RFC 9000 §9.6.2): a path of its own,
 /// probed with an identifier no other path is sent with.
 pub(super) struct PreferredCandidate {
-    pub(super) remote: SocketAddr,
+    pub(super) remote: Peer,
     /// The identifier reserved for this path.
     cid: ConnectionId,
     /// Its sequence number. The token that resets this connection from this path once a probe

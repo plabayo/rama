@@ -13,7 +13,6 @@ use rama_net::{
         ConnectRequest, ConnectionError, ConnectionErrorKind, ConnectorService,
         EstablishedClientConnection,
     },
-    stream::Socket as _,
 };
 use rama_quic_proto::profile::QuicProfile;
 use rama_udp::{DatagramError, DatagramSocket};
@@ -38,7 +37,7 @@ pub(super) const MAX_CACHED_PROFILE_ENDPOINTS: usize = 8;
 #[derive(ExtensionsRef)]
 pub struct ClientEndpoint {
     source: EndpointSource,
-    peer: Option<SocketAddr>,
+    pub(super) peer: Option<crate::proto::Peer>,
     extensions: Extensions,
     // An endpoint that serves one connection at a time is held for one attempt.
     _exclusive: Option<OwnedSemaphorePermit>,
@@ -88,17 +87,20 @@ impl ClientEndpoint {
     }
 
     /// An endpoint whose socket reaches `peer` only, such as a connected socket or a
-    /// tunnel: connections from it are opened to `peer`.
+    /// network tunnel. An established addressless association retains its transport route.
     #[must_use]
     pub fn with_peer(mut self, peer: SocketAddr) -> Self {
-        self.peer = Some(peer);
+        // An established association already selects its peer on the transport.
+        if self.peer != Some(crate::proto::Peer::Connected) {
+            self.peer = Some(peer.into());
+        }
         self
     }
 
     /// The only remote this endpoint reaches, when its socket is fixed to one.
     #[must_use]
     pub fn peer(&self) -> Option<SocketAddr> {
-        self.peer
+        self.peer.and_then(crate::proto::Peer::address)
     }
 
     /// The local address of the endpoint's socket.
@@ -107,7 +109,12 @@ impl ClientEndpoint {
             EndpointSource::Fixed(endpoint) | EndpointSource::Managed { endpoint, .. } => {
                 endpoint.local_addr()
             }
-            EndpointSource::Socket { socket, .. } => Ok(socket.lock().local_addr()),
+            EndpointSource::Socket { socket, .. } => socket.lock().local_addr().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "datagram transport has no local address",
+                )
+            }),
         }
     }
 
@@ -158,8 +165,8 @@ impl ClientEndpoint {
 /// to open that request's connection from.
 #[derive(ExtensionsRef)]
 pub struct ReadyClientEndpoint {
-    endpoint: Endpoint,
-    peer: Option<SocketAddr>,
+    pub(super) endpoint: Endpoint,
+    pub(super) peer: Option<crate::proto::Peer>,
     extensions: Extensions,
     // An endpoint that serves one connection at a time is held for one attempt.
     _exclusive: Option<OwnedSemaphorePermit>,
@@ -175,16 +182,17 @@ impl fmt::Debug for ReadyClientEndpoint {
 }
 
 impl ReadyClientEndpoint {
-    /// The endpoint.
+    /// The underlying endpoint when the connector supplied an addressed network transport.
+    /// A network endpoint remains available here after shutdown.
     #[must_use]
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
+    pub fn network_endpoint(&self) -> Option<&Endpoint> {
+        (self.peer != Some(crate::proto::Peer::Connected)).then_some(&self.endpoint)
     }
 
     /// The only remote this endpoint reaches, when its socket is fixed to one.
     #[must_use]
     pub fn peer(&self) -> Option<SocketAddr> {
-        self.peer
+        self.peer.and_then(crate::proto::Peer::address)
     }
 }
 
@@ -424,10 +432,12 @@ pub struct QuicEndpointConnector<C> {
 }
 
 impl<C> QuicEndpointConnector<C> {
-    /// Endpoints on the sockets `inner` establishes; their drivers run in `scope`.
+    /// Build endpoints on the datagram transports established by `inner`.
     pub fn new(inner: C, scope: impl Into<WeakScope>) -> Self {
-        let scope = scope.into();
-        Self { inner, scope }
+        Self {
+            inner,
+            scope: scope.into(),
+        }
     }
 }
 
@@ -439,22 +449,33 @@ where
     type Error = ConnectionError;
 
     async fn serve(&self, input: ConnectRequest) -> Result<Self::Output, Self::Error> {
-        let EstablishedClientConnection {
-            input,
-            conn: socket,
-        } = self.inner.connect(input).await?;
-        let peer = socket.peer_addr().ok().map(SocketAddr::from);
-        let extensions = socket.extensions().clone();
+        let EstablishedClientConnection { input, conn } = self.inner.connect(input).await?;
+        let extensions = conn.extensions().clone();
         let socket =
-            Socket::new(socket).map_err(|error| socket_build_error(DatagramError::from(error)))?;
-        let mut conn = ClientEndpoint::from_source(EndpointSource::Socket {
-            socket: parking_lot::Mutex::new(socket),
-            scope: self.scope.clone(),
-        });
-        conn.peer = peer;
-        conn.extensions = extensions;
-        Ok(EstablishedClientConnection { input, conn })
+            Socket::from_datagrams(conn).map_err(|error| socket_build_error(error.into()))?;
+        Ok(established_endpoint(
+            input,
+            socket,
+            extensions,
+            self.scope.clone(),
+        ))
     }
+}
+
+fn established_endpoint(
+    input: ConnectRequest,
+    socket: Socket,
+    extensions: Extensions,
+    scope: WeakScope,
+) -> EstablishedClientConnection<ClientEndpoint, ConnectRequest> {
+    let peer = socket.fixed_peer();
+    let mut conn = ClientEndpoint::from_source(EndpointSource::Socket {
+        socket: parking_lot::Mutex::new(socket),
+        scope,
+    });
+    conn.peer = peer;
+    conn.extensions = extensions;
+    EstablishedClientConnection { input, conn }
 }
 
 fn build_on_socket(

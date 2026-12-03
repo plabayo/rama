@@ -1,6 +1,7 @@
 //! Taking a datagram apart: dispatch by space, decryption, the packets coalesced behind the
 //! first, and what an authenticated packet settles.
 
+use crate::proto::Peer;
 use crate::qlog::event::negotiation::KeyChangeTrigger;
 use rama_quic_proto::{
     EcnCodepoint, TransportError, TransportErrorCode, Version,
@@ -77,7 +78,7 @@ impl Connection {
     pub(super) fn handle_coalesced(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         data: &[u8],
@@ -123,7 +124,7 @@ impl Connection {
     pub(super) fn handle_decode(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
@@ -135,7 +136,7 @@ impl Connection {
     pub(super) fn receive_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
@@ -209,7 +210,7 @@ impl Connection {
     fn handle_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         packet: Option<Packet>,
@@ -476,7 +477,7 @@ impl Connection {
     pub(super) fn process_decrypted_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         number: Option<u64>,
         packet: Packet,
@@ -499,7 +500,7 @@ impl Connection {
     fn process_decrypted_packet_with_info(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         packet: Packet,
         info: DropInfo,

@@ -1,6 +1,7 @@
 //! Path transitions: following a peer that moves, moving this side, and the identifiers and
 //! challenges each path carries while it is validated.
 
+use crate::proto::Peer;
 use std::{
     cmp, mem,
     net::{IpAddr, SocketAddr},
@@ -32,7 +33,7 @@ impl Connection {
     /// sequence number. A path this connection does not send on has none.
     pub(super) fn cid_for_path(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
     ) -> Option<(ConnectionId, u64)> {
         // A zero-length identifier is the one used on every path (RFC 9000 §5.1.1).
@@ -85,7 +86,7 @@ impl Connection {
     /// answer on as many such paths as the peer left it identifiers for. `None` means exhaustion.
     fn bind_path_cid(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
     ) -> Option<(ConnectionId, u64)> {
         let slot = self.path_cids.iter().position(Option::is_none)?;
@@ -142,14 +143,14 @@ impl Connection {
 
     /// The peer address of the path in use, which the peer may not have proven yet: a packet
     /// from a new address moves the connection there before validation (RFC 9000 §9.3).
-    pub(crate) fn remote_address(&self) -> SocketAddr {
+    pub(crate) fn remote_address(&self) -> Peer {
         self.path.remote
     }
 
     /// The peer address last proven to reach the peer: that of the path in use once it passed
     /// validation, else of the last one that did, whether or not that path is still kept as a
     /// fallback. Until any path has, it is the address the attempt came from.
-    pub(crate) fn validated_remote_address(&self) -> SocketAddr {
+    pub(crate) fn validated_remote_address(&self) -> Peer {
         if self.path.validated {
             self.path.remote
         } else {
@@ -217,7 +218,7 @@ impl Connection {
     pub(super) fn follow_peer_move(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         received_dcid: ConnectionId,
         nat_rebinding: bool,
@@ -356,14 +357,14 @@ impl Connection {
 
     /// Whether `remote` is an address this client is probing: a response is accepted from there
     /// though the connection has not moved.
-    pub(super) fn probing_address(&self, remote: SocketAddr) -> bool {
+    pub(super) fn probing_address(&self, remote: Peer) -> bool {
         self.candidate.as_ref().is_some_and(|c| c.remote == remote)
     }
 
     pub(super) fn migrate(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         previous: PreviousPath,
     ) {
@@ -373,7 +374,8 @@ impl Connection {
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
-        let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
+        let mut new_path = if matches!((remote.address(), self.path.remote.address()), (Some(SocketAddr::V4(a)), Some(SocketAddr::V4(b))) if a.ip() == b.ip())
+        {
             PathData::from_previous(remote, local, &self.path, self.path_counter, now)
         } else {
             let peer_max_udp_payload_size =
@@ -614,8 +616,11 @@ impl Connection {
         };
         let new_tokens = &mut self.spaces[SpaceId::Data].pending.new_tokens;
         new_tokens.clear();
+        let Some(address) = self.path.remote.address() else {
+            return;
+        };
         for _ in 0..server_config.validation_token.sent {
-            new_tokens.push(self.path.remote);
+            new_tokens.push(address);
         }
     }
 }
@@ -652,7 +657,7 @@ pub(super) enum PrevCid {
 /// A peer move that waits for an unused destination connection ID.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DeferredMigration {
-    pub(super) remote: SocketAddr,
+    pub(super) remote: Peer,
     pub(super) local: Option<SocketAddr>,
     /// The destination connection ID the peer used for the move.
     pub(super) received_dcid: ConnectionId,
@@ -672,7 +677,7 @@ pub(super) const PATH_CIDS: usize = 2;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PathCid {
     /// The address the identifier is sent to.
-    pub(super) remote: SocketAddr,
+    pub(super) remote: Peer,
     /// The local address it is sent from, when known.
     pub(super) local: Option<SocketAddr>,
     id: ConnectionId,

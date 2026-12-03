@@ -1,5 +1,6 @@
 //! A server probes its preferred local address without interrupting the original path.
 
+use crate::proto::Peer;
 use std::net::SocketAddr;
 
 use rama_quic_proto::{
@@ -28,7 +29,7 @@ struct PromotedCid {
 }
 
 pub(super) struct ServerCandidate {
-    pub(super) remote: SocketAddr,
+    pub(super) remote: Peer,
     pub(super) local: Option<SocketAddr>,
     pub(super) cid: ConnectionId,
     pub(super) seq: u64,
@@ -64,7 +65,7 @@ impl Connection {
     pub(super) fn observe_server_preferred(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         number: u64,
         dcid: ConnectionId,

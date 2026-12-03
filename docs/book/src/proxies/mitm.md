@@ -95,23 +95,29 @@ for HTTP Datagrams. Use [`HttpUpgradeMitmRelayExtensions`] on either message
 to pass selected metadata to its upgraded stream.
 
 The default CONNECT-UDP handler forwards the client's tunnel to its chosen proxy.
-Pass a UDP bridge service to [`ConnectUdpMitmRelay::new`] to handle context-zero
-UDP on the two established legs. Other Context IDs and private control capsules
-continue through the relay. To decide from the first flight, use
-[`ConnectUdpMitmRelay::routed`] with a peeker such as [`PeekQuicClientHelloService`].
-Its route receives a [`ConnectUdpTunnel`] with the inspected datagrams queued on ingress.
-Call [`into_datagrams()`] to serve that bridge, or [`forward()`] to replay the original
-events with their carrier information. Both paths use the client's established tunnel.
-A UDP service that finishes successfully releases context zero. Private tunnel messages
-can continue until the carriers close. [`ConnectUdpRelayBuffers`] configures
-the per-leg queues and the number and size of events retained while peeking.
+Pass a service to [`ConnectUdpMitmRelay::new`] to exchange complete UDP
+payloads on the two established legs. Nonzero Context IDs and private capsules
+continue through the relay. To select a handler from the first flight, use
+[`ConnectUdpMitmRelay::routed`] with [`over_connected_datagrams`]. The peeker
+hands its route a [`ConnectUdpTunnel`]. [`into_datagrams()`] hands the two
+associations to the selected service, including the first flight on ingress.
+[`forward()`] resumes ordered, opaque forwarding. A private capsule can pass
+before the first UDP packet. [`ConnectUdpRelayBuffers`] bounds retained events.
+After a UDP service succeeds, the relay drains queued replies and closes the
+tunnel. [`ConnectUdpServiceEnd::KeepSideband`] keeps private protocols running.
 
-When the proxy URI template is known, enable [`with_target_extraction`] on the
-request matcher. A route can then read the original [`ConnectUdpTarget`] from
-[`tunnel.target()`]. This preserves DNS names for policy. Only the chosen UDP
-proxy resolves them. An unfamiliar template leaves the target unknown and the
-tunnel available for forwarding. Use [`with_extensions_transfer`] to carry
-application-specific connection metadata from each HTTP leg to its UDP socket.
+The Apple example selects inner HTTP/3 by SNI and ALPN on any proxy URI.
+The established association carries QUIC packets. TLS authenticates the
+upstream using its configured trust policy and server name. A URI template
+and an inner socket address are unnecessary for either step.
+
+For target metadata, enable [`with_target_extraction`] on the request matcher.
+A known mapping puts the requested [`ConnectUdpTarget`] in [`tunnel.target()`].
+[`InferConnectUdpTarget`] also recognizes named query parameters and
+host/port path segments. Its [`ConnectUdpTargetHint`] records the strength of the
+evidence. Conflicting candidates produce no hint. A custom [`ConnectUdpTargetParser`]
+can recognize a proxy-specific convention. Only the chosen proxy resolves names.
+Use [`with_extensions_transfer`] to choose which outer metadata reaches each leg.
 
 Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.
 This keeps the stream available for that handler during fallback selection.
@@ -205,6 +211,11 @@ one-retry recovery path.
 [`ConnectUdpMitmRelay::new`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.new
 [`ConnectUdpMitmRelay::routed`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.routed
 [`with_extensions_transfer`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.with_extensions_transfer
+[`over_connected_datagrams`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.PeekQuicClientHelloService.html#method.over_connected_datagrams
+[`ConnectUdpServiceEnd::KeepSideband`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/enum.ConnectUdpServiceEnd.html#variant.KeepSideband
+[`InferConnectUdpTarget`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.InferConnectUdpTarget.html
+[`ConnectUdpTargetHint`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.ConnectUdpTargetHint.html
+[`ConnectUdpTargetParser`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/trait.ConnectUdpTargetParser.html
 [`ConnectUdpRelayBuffers`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayBuffers.html
 [`with_target_extraction`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html#method.with_target_extraction
 [`ConnectUdpTarget`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.ConnectUdpTarget.html

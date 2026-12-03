@@ -8352,7 +8352,12 @@ fn a_preferred_address_of_another_family_is_not_probed() {
     drive_settled(&mut pair);
     let server_ch = pair.server.assert_accept();
     drive_settled(&mut pair);
-    assert!(pair.client_conn_mut(ch).remote_address().is_ipv6());
+    assert!(
+        pair.client_conn_mut(ch)
+            .remote_address()
+            .network_address()
+            .is_ipv6()
+    );
     assert_eq!(
         pair.client_conn_mut(ch).preferred_address_state(),
         PreferredAddressState::Unused
@@ -8867,7 +8872,7 @@ fn an_endpoint_with_no_room_refuses_the_route_and_indexes_nothing() {
         let answer = pair.client.endpoint.handle_event(
             client_ch,
             EndpointEvent(EndpointEventInner::ResetTokenUsed(
-                remote,
+                crate::proto::Peer::Network(remote),
                 step as u64,
                 token,
                 step as u64,
@@ -8875,12 +8880,18 @@ fn an_endpoint_with_no_room_refuses_the_route_and_indexes_nothing() {
         );
         match answer.map(|event| event.0) {
             Some(ConnectionEventInner::ResetRouteInstalled(at, seq, generation)) => {
-                assert_eq!((at, seq, generation), (remote, step as u64, step as u64));
+                assert_eq!(
+                    (at, seq, generation),
+                    (remote.into(), step as u64, step as u64)
+                );
                 accepted.push((remote, token));
                 installed += 1;
             }
             Some(ConnectionEventInner::ResetRouteRefused(at, seq, generation)) => {
-                assert_eq!((at, seq, generation), (remote, step as u64, step as u64));
+                assert_eq!(
+                    (at, seq, generation),
+                    (remote.into(), step as u64, step as u64)
+                );
                 denied.push((remote, token));
                 refused += 1;
             }
@@ -8992,7 +9003,7 @@ fn step_checking_server_destinations(pair: &mut Pair, allowed: &[SocketAddr]) ->
     pair.server.drive(pair.time, pair.client.addr);
     for (transmit, buffer) in pair.server.outbound.drain(..) {
         assert!(
-            allowed.contains(&transmit.destination),
+            allowed.contains(&transmit.destination.network_address()),
             "the server sent to {}, allowed: {allowed:?}",
             transmit.destination
         );
@@ -9418,7 +9429,10 @@ fn a_deferred_peer_move_is_dropped_when_the_peer_is_back_on_the_current_path() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
     exhaust_server_cids(&mut pair, client_ch, server_ch);
-    let current = pair.server_conn_mut(server_ch).remote_address();
+    let current = pair
+        .server_conn_mut(server_ch)
+        .remote_address()
+        .network_address();
 
     let elsewhere = SocketAddr::new(
         Ipv4Addr::new(127, 0, 0, 1).into(),
@@ -9466,7 +9480,7 @@ fn server_dcids_by_destination(pair: &Pair, len: usize) -> FxHashMap<SocketAddr,
             continue; // long header: handshake traffic
         }
         if let Some(cid) = buffer.get(1..1 + len) {
-            seen.entry(transmit.destination)
+            seen.entry(transmit.destination.network_address())
                 .or_default()
                 .push(cid.to_vec());
         }
@@ -9484,7 +9498,7 @@ fn server_emitted(pair: &Pair, len: usize) -> Vec<(Option<SocketAddr>, SocketAdd
         .filter_map(|(transmit, buffer)| {
             Some((
                 transmit.local,
-                transmit.destination,
+                transmit.destination.network_address(),
                 buffer.get(1..1 + len)?.to_vec(),
             ))
         })
@@ -10059,7 +10073,10 @@ fn a_deferred_peer_move_follows_the_latest_candidate() {
     let (client_ch, server_ch) = pair.connect();
     pair.drive();
     exhaust_server_cids(&mut pair, client_ch, server_ch);
-    let current = pair.server_conn_mut(server_ch).remote_address();
+    let current = pair
+        .server_conn_mut(server_ch)
+        .remote_address()
+        .network_address();
 
     let mut latest = current;
     for index in 0..40 {

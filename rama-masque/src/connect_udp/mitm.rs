@@ -1,18 +1,20 @@
 //! Relay a client's own CONNECT-UDP session to its chosen proxy.
 //!
-//! These adapters validate successful responses without interpreting the proxy's URI
-//! template or resolving the UDP target. The chosen proxy validates requests and
+//! These adapters validate successful responses. A configured URI template can expose
+//! the requested target for policy. The chosen proxy resolves names, validates requests and
 //! owns their error responses. The default relay forwards datagrams and control
 //! capsules opaquely. Use [`ConnectUdpMitmRelay`] to inspect ordinary UDP
 //! within this same tunnel. The carrier HTTP version is preserved.
 
 mod tunnel;
 pub use tunnel::{
-    ConnectUdpMitmRelay, ConnectUdpRelayBuffers, ConnectUdpTunnel, TunnelDatagramSender,
-    TunnelDatagramSocket, TunnelDatagrams,
+    ConnectUdpMitmRelay, ConnectUdpRelayBuffers, ConnectUdpServiceEnd, ConnectUdpTunnel,
+    TunnelDatagramSender, TunnelDatagramSocket, TunnelDatagrams,
 };
 
-use super::{ConnectUdpRequestMatcher, request::request_names_connect_udp};
+#[cfg(test)]
+use super::ConnectUdpRequestMatcher;
+use super::{ConnectUdpTargetParser, TargetEvidence, request::request_names_connect_udp};
 use rama_core::{
     Layer, Service,
     error::BoxError,
@@ -32,7 +34,6 @@ use rama_http::{
     },
     proto::ext::{HttpDatagrams, Protocol},
 };
-use rama_net::stream::SocketInfo;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -94,7 +95,7 @@ pub fn relay(scope: impl Into<WeakScope>) -> HttpDatagramRelay {
 pub struct ConnectUdpRelayRequestMatcher<S = HttpDatagramRelay, M = bool> {
     relay_svc: S,
     matcher: M,
-    target: Option<Arc<ConnectUdpRequestMatcher>>,
+    target: Option<Arc<dyn ConnectUdpTargetParser>>,
 }
 
 impl Default for ConnectUdpRelayRequestMatcher {
@@ -125,14 +126,15 @@ impl<S> ConnectUdpRelayRequestMatcher<S> {
 }
 
 impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
-    /// Extract the requested UDP target for the selected handler using a known
-    /// proxy URI template. The ingress upgrade receives a request-local
-    /// [`super::ConnectUdpTarget`] on success. Other templates remain opaque;
-    /// their proxy still decides whether to accept them.
-    #[must_use]
-    pub fn with_target_extraction(mut self, matcher: ConnectUdpRequestMatcher) -> Self {
-        self.target = Some(Arc::new(matcher));
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Attach URI-derived target metadata to the selected tunnel. A known
+        /// template supplies the requested target. Heuristics and custom parsers
+        /// can supply a [`ConnectUdpTargetHint`](super::ConnectUdpTargetHint).
+        /// Extraction failure leaves the tunnel eligible for selection.
+        pub fn target_extraction(mut self, matcher: impl ConnectUdpTargetParser) -> Self {
+            self.target = Some(Arc::new(matcher));
+            self
+        }
     }
 
     /// Select sessions by destination, headers or connection metadata.
@@ -171,12 +173,11 @@ where
                 let selected = &extensions
                     .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
                     .0;
-                if let Ok(target) = parser.target_from_uri(request.uri()) {
-                    selected.insert(target);
-                }
-                if let Some(client) = SocketInfo::ingress(extensions) {
-                    let pair = client.address_pair();
-                    selected.insert(SocketInfo::new(pair.local_address, pair.peer_address));
+                if let Some(hint) = parser.parse_target(request.uri()) {
+                    if hint.evidence == TargetEvidence::KnownTemplate {
+                        selected.insert(hint.target.clone());
+                    }
+                    selected.insert(hint);
                 }
             }
 

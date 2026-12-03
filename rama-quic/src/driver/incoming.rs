@@ -129,7 +129,7 @@ impl Incoming {
 
     /// The peer's UDP address
     pub fn remote_address(&self) -> SocketAddr {
-        self.state().inner.remote_address()
+        self.state().inner.remote_address().network_address()
     }
 
     /// Whether the socket address that is initiating this connection has been validated

@@ -239,23 +239,18 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
             let peek = service_fn(move |mut tunnel: ConnectUdpTunnel| {
                 peek_calls.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    use rama_net::stream::Socket as _;
-                    use rama_udp::DatagramPeekInput as _;
-                    let mut buf = [0; 8];
-                    let packet = tunnel.peek_socket_mut().recv(&mut buf).await?;
-                    match &buf[..packet.len] {
+                    use rama_udp::{
+                        ConnectedDatagramSender as _, ConnectedDatagrams as _,
+                        DatagramPeekInput as _,
+                    };
+                    match tunnel.peek_socket_mut().recv_payload().await?.as_ref() {
                         b"up" => tunnel.forward(),
                         b"inspect" => {
                             let mut sockets = tunnel.into_datagrams();
-                            let peer = sockets.egress.peer_addr()?;
-                            sockets
-                                .egress
-                                .create_sender()
-                                .send(SendDatagram::new(peer, b"UP"))
-                                .await?;
+                            sockets.egress.payload_sender().send_payload(b"UP").await?;
                             // Every remaining message belongs to a private context.
                             assert!(matches!(
-                                sockets.ingress.recv(&mut buf).await,
+                                sockets.ingress.recv_payload().await,
                                 Err(DatagramError::Closed)
                             ));
                         }

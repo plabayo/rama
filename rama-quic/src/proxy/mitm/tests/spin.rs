@@ -24,12 +24,18 @@ async fn spin_mitm_applies_unilateral_policy_to_each_terminated_hop() {
                     .maybe_with_datagram_receive_buffer_size(None),
             );
             let forward = service_fn(
-                move |connections: Bridge<QuicIo<Connection>, QuicIo<Connection>>| async move {
+                move |connections: Bridge<
+                    QuicIo<Connection>,
+                    QuicIo<Connection<crate::ClientPath>>,
+                >| async move {
                     let Bridge { ingress, egress } = connections;
                     // Permission can still be randomly suppressed; the administratively
                     // disabled hop must always be off, whichever direction was selected.
-                    let disabled = if ingress_allowed { &egress } else { &ingress };
-                    assert!(!disabled.spin_enabled_for_test());
+                    assert!(!if ingress_allowed {
+                        egress.spin_enabled_for_test()
+                    } else {
+                        ingress.spin_enabled_for_test()
+                    });
                     QuicRelay::new(VarInt::from_u32(0x0101))
                         .serve(Bridge { ingress, egress })
                         .await

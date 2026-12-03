@@ -62,7 +62,7 @@ impl PacketBuilder {
         now: Instant,
         space_id: SpaceId,
         dst_cid: ConnectionId,
-        path: (SocketAddr, Option<SocketAddr>),
+        path: (crate::proto::Peer, Option<SocketAddr>),
         buffer: &mut Vec<u8>,
         buffer_capacity: usize,
         datagram_start: usize,
@@ -573,7 +573,7 @@ mod token_budget_tests {
                 .connect(
                     Instant::now(),
                     config,
-                    "[::1]:4433".parse().unwrap(),
+                    "[::1]:4433".parse::<std::net::SocketAddr>().unwrap(),
                     "localhost",
                 )
                 .unwrap();
@@ -608,7 +608,12 @@ mod token_budget_tests {
             );
             let now = Instant::now();
             let (_, mut conn) = endpoint
-                .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+                .connect(
+                    now,
+                    config,
+                    "[::1]:4433".parse::<std::net::SocketAddr>().unwrap(),
+                    "localhost",
+                )
                 .unwrap();
             let mut buffer = Vec::new();
             assert!(conn.poll_transmit(now, 1, &mut buffer).is_some());
@@ -640,7 +645,12 @@ mod token_budget_tests {
                     );
                     let now = Instant::now();
                     let (_, mut conn) = endpoint
-                        .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+                        .connect(
+                            now,
+                            config,
+                            "[::1]:4433".parse::<std::net::SocketAddr>().unwrap(),
+                            "localhost",
+                        )
                         .unwrap();
                     // A Retry token is required to go on; one from an earlier connection is not.
                     if retried {

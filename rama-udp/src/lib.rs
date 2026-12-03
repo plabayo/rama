@@ -35,7 +35,12 @@ pub use group::{
 };
 
 mod batch;
+mod connected;
 pub use batch::{DatagramSender, DatagramSenderExt, DatagramSocket, DatagramSocketExt};
+pub use connected::{
+    BoxedConnectedDatagrams, ConnectedDatagramSender, ConnectedDatagrams, DatagramTransport,
+    PrefixedConnectedDatagrams,
+};
 
 mod meta;
 pub use meta::{

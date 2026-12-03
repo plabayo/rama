@@ -14,7 +14,6 @@ use rama::{
     layer::{ArcLayer, ConsumeErrLayer, MapInput},
     matcher::{MatcherRouter, match_fn},
     net::tls::ApplicationProtocol,
-    proxy::masque::connect_udp::ConnectUdpRequestMatcher,
     proxy::masque::connect_udp::mitm::{
         ConnectUdpMitmRelay, ConnectUdpRelayRequestMatcher, ConnectUdpTunnel, TunnelDatagramSocket,
     },
@@ -27,12 +26,12 @@ use rama::{
         tls::BoringTlsProvider,
     },
     service::service_fn,
-    udp::PrefixedDatagramSocket,
+    udp::PrefixedConnectedDatagrams,
 };
 
 use crate::{policy::DomainExclusionList, state::LiveSettings};
 
-type PeekedTunnel = ConnectUdpTunnel<PrefixedDatagramSocket<TunnelDatagramSocket>>;
+type PeekedTunnel = ConnectUdpTunnel<PrefixedConnectedDatagrams<TunnelDatagramSocket>>;
 type TunnelHello = InputWithQuicClientHello<PeekedTunnel>;
 
 /// Inspect one layer of HTTP/3. Further CONNECT-UDP tunnels use opaque forwarding.
@@ -84,17 +83,12 @@ pub(crate) fn matcher(
 
     let peek = PeekQuicClientHelloService::new(BoringTlsProvider::new(), route)
         .with_fallback_policy(QuicPeekFallbackPolicy::ALL)
-        .with_fallback(service_fn(forward));
-
-    // A private URI template can hide the UDP target. Forward that tunnel
-    // immediately so even a server-first protocol can make progress.
-    let known_target = match_fn(|tunnel: &ConnectUdpTunnel| tunnel.target().is_some());
-    let route = MatcherRouter(((known_target, peek), service_fn(forward)));
+        .with_fallback(service_fn(forward))
+        .over_connected_datagrams();
 
     // The outer HTTP upgrade task holds only the handle to this nested stack.
-    let relay = ConnectUdpMitmRelay::routed(route).with_scope(scope).boxed();
+    let relay = ConnectUdpMitmRelay::routed(peek).with_scope(scope).boxed();
     ConnectUdpRelayRequestMatcher::new(relay)
-        .with_target_extraction(ConnectUdpRequestMatcher::default())
 }
 
 async fn forward<I>(tunnel: ConnectUdpTunnel<I>) -> Result<(), BoxError> {

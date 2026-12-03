@@ -19,11 +19,12 @@ pub(super) struct Direction {
     mode: Mode,
     to_socket: Option<mpsc::Sender<Bytes>>,
     from_socket: mpsc::Receiver<Bytes>,
-    prefix: VecDeque<SessionEvent>,
+    prefix: VecDeque<(SessionEvent, bool)>,
     prefix_bytes: usize,
     waiting: Option<Bytes>,
     input_ended: bool,
     output_ended: bool,
+    completion: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl Direction {
@@ -32,6 +33,7 @@ impl Direction {
         to_socket: mpsc::Sender<Bytes>,
         from_socket: mpsc::Receiver<Bytes>,
         limits: ConnectUdpRelayBuffers,
+        completion: Option<tokio_util::sync::CancellationToken>,
     ) -> Self {
         Self {
             mode: if decision.is_some() {
@@ -48,10 +50,11 @@ impl Direction {
             waiting: None,
             input_ended: false,
             output_ended: false,
+            completion,
         }
     }
 
-    fn retain(&mut self, event: SessionEvent) {
+    fn retain(&mut self, event: SessionEvent, delivered_as_udp: bool) {
         let bytes = match &event {
             SessionEvent::Datagram { payload, .. } => payload.len(),
             SessionEvent::Capsule { value, .. } => value.len(),
@@ -60,7 +63,7 @@ impl Direction {
             SessionEvent::UnknownCapsule(_) => 0,
         };
         self.prefix_bytes = self.prefix_bytes.saturating_add(bytes);
-        self.prefix.push_back(event);
+        self.prefix.push_back((event, delivered_as_udp));
     }
 }
 
@@ -99,11 +102,11 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
             let mode = self.mode;
 
             if mode != Mode::Peek {
-                while let Some(event) = self.prefix.pop_front() {
+                while let Some((event, delivered_as_udp)) = self.prefix.pop_front() {
                     if self.prefix.is_empty() {
                         self.prefix = VecDeque::new();
                     }
-                    if mode == Mode::Forward || udp(&event)?.is_none() {
+                    if mode == Mode::Forward || !delivered_as_udp {
                         return Ok(Some(event));
                     }
                 }
@@ -116,6 +119,21 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
                     return Ok(None);
                 }
                 return receiver.recv().await;
+            }
+
+            if mode == Mode::Inspect
+                && !in_capsule
+                && self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|done| done.is_cancelled())
+            {
+                return Ok(self.from_socket.try_recv().ok().map(|payload| {
+                    SessionEvent::Datagram {
+                        payload,
+                        transport: DatagramTransport::Native,
+                    }
+                }));
             }
 
             tokio::task::consume_budget().await;
@@ -136,6 +154,9 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
                         && self.prefix_bytes < self.limits.peek_bytes.get()));
 
             tokio::select! {
+                () = async { if let Some(done) = &self.completion { done.cancelled().await } },
+                    if mode == Mode::Inspect && !in_capsule && self.completion.is_some() => {},
+
                 changed = async { self.decision.as_mut()?.changed().await.ok() }, if self.decision.is_some() => {
                     if changed.is_none() {
                         return Ok(None);
@@ -173,9 +194,17 @@ impl<T: AsyncRead + Send> DatagramRelaySource<T> for Direction {
                         continue;
                     };
 
-                    let payload = udp(&event).inspect_err(|_| receiver.abort_malformed())?;
+                    let payload = if mode == Mode::Peek {
+                        // Only the chosen UDP endpoint enforces context-zero framing.
+                        udp(&event).unwrap_or(None)
+                    } else {
+                        udp(&event).inspect_err(|_| receiver.abort_malformed())?
+                    };
                     if mode == Mode::Peek {
-                        self.retain(event);
+                        // A sideband prelude can solicit the first UDP message. Preserve order
+                        // once a UDP message is retained for a possible transparent replay.
+                        if payload.is_none() && self.prefix.is_empty() { return Ok(Some(event)); }
+                        self.retain(event, payload.is_some());
                     } else if payload.is_none() {
                         return Ok(Some(event));
                     }

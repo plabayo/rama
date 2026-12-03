@@ -1,5 +1,6 @@
 //! Packet I/O ownership and transmit adaptation.
 
+use rama_udp::ConnectedDatagrams as _;
 use rama_utils::octets;
 use std::{
     collections::VecDeque,
@@ -109,13 +110,51 @@ impl<T: DatagramSocket> ReceiveSocket for T {
     }
 }
 
+#[derive(Debug)]
+enum Receive {
+    Network(Box<dyn ReceiveSocket>),
+    Connected(rama_udp::BoxedConnectedDatagrams),
+}
+
+impl Receive {
+    fn sender(&self) -> SendTo {
+        match self {
+            Self::Network(socket) => SendTo::Network(socket.create_sender()),
+            Self::Connected(messages) => SendTo::Connected(messages.payload_sender()),
+        }
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        match self {
+            Self::Network(socket) => socket.capabilities(),
+            Self::Connected(messages) => {
+                let caps = messages.capabilities();
+                // This transport exchanges complete payloads. Address selection,
+                // ECN and segmentation require network metadata on each message.
+                let mut limits = DatagramCapabilities::portable();
+                limits.max_payload_ipv4 = caps.max_payload_ipv4;
+                limits.max_payload_ipv6 = caps.max_payload_ipv6;
+                limits.max_receive_payload = caps.max_receive_payload;
+                limits.may_fragment = caps.may_fragment;
+                limits
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SendTo {
+    Network(Box<dyn DatagramSender>),
+    Connected(Box<dyn rama_udp::ConnectedDatagramSender>),
+}
+
 /// One mutable receive owner and a dedicated sender for stateless responses.
 #[derive(Debug)]
 pub(crate) struct Socket {
-    inner: Box<dyn ReceiveSocket>,
-    local_addr: SocketAddr,
+    inner: Receive,
+    local_addr: Option<SocketAddr>,
     /// The only remote a connected socket or a tunnel reaches.
-    fixed_peer: Option<SocketAddr>,
+    fixed_peer: Option<proto::Peer>,
     /// Evidence that this socket receives IPv4, including IPv4 on an IPv6 wildcard bind.
     received_ipv4: bool,
     response_sender: Sender,
@@ -133,13 +172,41 @@ impl Socket {
     pub(crate) fn new<T: DatagramSocket>(socket: T) -> io::Result<Self> {
         let local_addr = socket.local_addr()?.into();
         let fixed_peer = socket.peer_addr().ok().map(SocketAddr::from);
-        let response_sender = Sender::new(
-            Box::new(DatagramSocket::create_sender(&socket)),
-            local_addr,
+        Ok(Self::from_transport(
+            Receive::Network(Box::new(socket)),
+            Some(local_addr),
+            fixed_peer.map(proto::Peer::Network),
+        ))
+    }
+
+    pub(crate) fn connected(messages: impl rama_udp::ConnectedDatagrams) -> Self {
+        Self::from_transport(
+            Receive::Connected(rama_udp::BoxedConnectedDatagrams::new(messages)),
             None,
-        );
-        Ok(Self {
-            inner: Box::new(socket),
+            Some(proto::Peer::Connected),
+        )
+    }
+
+    pub(crate) fn from_datagrams<S: DatagramSocket>(socket: S) -> io::Result<Self> {
+        match socket.into_transport() {
+            rama_udp::DatagramTransport::Network(socket) => Self::new(socket),
+            rama_udp::DatagramTransport::Connected(transport) => Ok(Self::from_transport(
+                Receive::Connected(transport),
+                None,
+                Some(proto::Peer::Connected),
+            )),
+        }
+    }
+
+    fn from_transport(
+        inner: Receive,
+        local_addr: Option<SocketAddr>,
+        fixed_peer: Option<proto::Peer>,
+    ) -> Self {
+        let response_sender =
+            Sender::from_transport(inner.sender(), local_addr, inner.capabilities(), None);
+        Self {
+            inner,
             local_addr,
             fixed_peer,
             received_ipv4: false,
@@ -150,7 +217,7 @@ impl Socket {
             dropped_responses: 0,
             failed_responses: 0,
             failure_log: FailureLog::default(),
-        })
+        }
     }
 
     /// Wrap a bound standard socket for the current Tokio runtime.
@@ -168,19 +235,29 @@ impl Socket {
     }
 
     /// The only remote this socket reaches, when it is connected or a tunnel.
-    pub(crate) fn fixed_peer(&self) -> Option<SocketAddr> {
+    pub(crate) fn fixed_peer(&self) -> Option<proto::Peer> {
         self.fixed_peer
     }
 
     /// A send handle that owns `lease` on its registry socket.
     pub(crate) fn sender_for(&self, lease: Lease) -> Sender {
-        Sender::new(self.inner.create_sender(), self.local_addr, Some(lease))
+        Sender::from_transport(
+            self.inner.sender(),
+            self.local_addr,
+            self.inner.capabilities(),
+            Some(lease),
+        )
     }
 
     /// A send handle outside any registry (tests).
     #[cfg(test)]
     pub(crate) fn create_sender(&self) -> Sender {
-        Sender::new(self.inner.create_sender(), self.local_addr, None)
+        Sender::from_transport(
+            self.inner.sender(),
+            self.local_addr,
+            self.inner.capabilities(),
+            None,
+        )
     }
 
     /// Whether stateless responses are still queued on this socket.
@@ -196,7 +273,7 @@ impl Socket {
         dropped
     }
 
-    pub(crate) fn local_addr(&self) -> SocketAddr {
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
     }
 
@@ -210,10 +287,10 @@ impl Socket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<io::Result<usize>> {
-        let outcome = self
-            .inner
-            .poll_recv(cx, buffers, metadata)
-            .map_err(io_error);
+        let Receive::Network(socket) = &mut self.inner else {
+            return Poll::Ready(Err(io::Error::other("expected a network socket")));
+        };
+        let outcome = socket.poll_recv(cx, buffers, metadata).map_err(io_error);
         if !self.received_ipv4
             && let Poll::Ready(Ok(received)) = &outcome
             && *received <= buffers.len().min(metadata.len())
@@ -224,6 +301,16 @@ impl Socket {
                 .any(|meta| meta.peer.into_canonical_ip_addr().ip_addr.is_ipv4());
         }
         outcome
+    }
+
+    pub(crate) fn poll_message(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Option<Poll<io::Result<rama_core::bytes::Bytes>>> {
+        match &mut self.inner {
+            Receive::Connected(messages) => Some(messages.poll_recv(cx).map_err(io_error)),
+            Receive::Network(_) => None,
+        }
     }
 
     /// Whether an IPv4 datagram actually arrived on this socket. The shared UDP abstraction
@@ -351,9 +438,10 @@ struct InFlight {
 /// The port of the `bound` socket, with the IP packets were sent to (`observed`) when the socket
 /// is bound to a wildcard. `None` when neither tells a specific IP.
 pub(crate) fn known_local_address(
-    bound: SocketAddr,
+    bound: impl Into<Option<SocketAddr>>,
     observed: Option<IpAddr>,
 ) -> Option<SocketAddr> {
+    let bound = bound.into()?;
     let ip = observed
         .filter(|ip| !ip.is_unspecified())
         .or_else(|| (!bound.ip().is_unspecified()).then_some(bound.ip()))?;
@@ -363,8 +451,9 @@ pub(crate) fn known_local_address(
 /// A single independently wakeable sender. No Sync bound is required.
 #[derive(Debug)]
 pub(crate) struct Sender {
-    inner: Box<dyn DatagramSender>,
-    local_addr: SocketAddr,
+    inner: SendTo,
+    local_addr: Option<SocketAddr>,
+    capabilities: DatagramCapabilities,
     /// The hold on the registry socket this handle was created from; `None` for a socket's own
     /// response sender and for handles created outside a registry.
     lease: Option<Lease>,
@@ -372,10 +461,27 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
+    #[cfg(test)]
     fn new(inner: Box<dyn DatagramSender>, local_addr: SocketAddr, lease: Option<Lease>) -> Self {
+        let capabilities = inner.capabilities();
+        Self::from_transport(
+            SendTo::Network(inner),
+            Some(local_addr),
+            capabilities,
+            lease,
+        )
+    }
+
+    fn from_transport(
+        inner: SendTo,
+        local_addr: Option<SocketAddr>,
+        capabilities: DatagramCapabilities,
+        lease: Option<Lease>,
+    ) -> Self {
         Self {
             inner,
             local_addr,
+            capabilities,
             lease,
             in_flight: None,
         }
@@ -430,22 +536,25 @@ impl Sender {
     }
 
     /// The local address this handle sends from.
-    pub(crate) fn local_addr(&self) -> SocketAddr {
+    pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
         self.local_addr
     }
 
     /// Whether this handle can put a source address other than its own bind on the wire, which
     /// is what a wildcard-bound socket needs to serve a concrete path.
     pub(crate) fn can_select_source(&self) -> bool {
-        self.inner.capabilities().send_source_ip
+        self.capabilities().send_source_ip
     }
 
     pub(crate) fn capabilities(&self) -> DatagramCapabilities {
-        self.inner.capabilities()
+        match &self.inner {
+            SendTo::Network(sender) => sender.capabilities(),
+            SendTo::Connected(_) => self.capabilities,
+        }
     }
 
     pub(crate) fn max_transmit_segments(&self) -> usize {
-        self.inner.capabilities().max_send_segments.max(1)
+        self.capabilities().max_send_segments.max(1)
     }
 
     /// Keep the same descriptor and bytes until Ready. Accepted fallback segments are never
@@ -469,7 +578,7 @@ impl Sender {
             _ => None,
         };
         for _ in 0..SEND_WORK_LIMIT {
-            let caps = self.inner.capabilities();
+            let caps = self.capabilities();
             let Some(remaining) = payload.get(offset..) else {
                 // The offset belongs to this descriptor, so it cannot exceed it; refuse rather
                 // than splice if that ever stops being true.
@@ -483,40 +592,54 @@ impl Sender {
             } else {
                 remaining.len()
             };
-            let mut datagram = SendDatagram::new(transmit.destination, &remaining[..len]);
-            if !split
-                && let Some(size) = segment_size
-                    .filter(|&size| size < len)
-                    .and_then(NonZeroUsize::new)
-            {
-                datagram.set_segment_size(size);
-            }
-            // ECN is optional in QUIC. A backend without transmit ECN sends unmarked packets.
-            // Source selection, in contrast, is required unless the bind already enforces it.
-            if caps.send_ecn
-                && let Some(ecn) = transmit.ecn
-            {
-                datagram.set_ecn(udp_ecn(ecn));
-            }
-            if let Some(source) = transmit
-                .local
-                .map(|local| local.ip())
-                .filter(|ip| !ip.is_unspecified())
-            {
-                let source = SocketAddress::from((source, 0))
-                    .into_canonical_ip_addr()
-                    .ip_addr;
-                let bound = SocketAddress::from(self.local_addr)
-                    .into_canonical_ip_addr()
-                    .ip_addr;
-                if caps.send_source_ip {
-                    datagram.set_source_ip(source);
-                } else if source != bound || bound.is_unspecified() {
-                    return self
-                        .fail(DatagramError::Unsupported(DatagramFeature::SendSourceIp).into());
+            let result = match (&mut self.inner, transmit.destination) {
+                (SendTo::Connected(sender), proto::Peer::Connected) => {
+                    ready!(sender.poll_send(cx, &remaining[..len]))
                 }
-            }
-            let result = ready!(self.inner.poll_send(cx, &datagram));
+                (SendTo::Network(sender), proto::Peer::Network(destination)) => {
+                    let mut datagram = SendDatagram::new(destination, &remaining[..len]);
+                    if !split
+                        && let Some(size) = segment_size
+                            .filter(|&size| size < len)
+                            .and_then(NonZeroUsize::new)
+                    {
+                        datagram.set_segment_size(size);
+                    }
+                    // ECN is optional in QUIC. A backend without transmit ECN sends unmarked packets.
+                    // Source selection, in contrast, is required unless the bind already enforces it.
+                    if caps.send_ecn
+                        && let Some(ecn) = transmit.ecn
+                    {
+                        datagram.set_ecn(udp_ecn(ecn));
+                    }
+                    if let Some(source) = transmit
+                        .local
+                        .map(|local| local.ip())
+                        .filter(|ip| !ip.is_unspecified())
+                    {
+                        let source = SocketAddress::from((source, 0))
+                            .into_canonical_ip_addr()
+                            .ip_addr;
+                        let Some(bound) = self.local_addr else {
+                            return self.fail(SendError::descriptor("no local network address"));
+                        };
+                        let bound = SocketAddress::from(bound).into_canonical_ip_addr().ip_addr;
+                        if caps.send_source_ip {
+                            datagram.set_source_ip(source);
+                        } else if source != bound || bound.is_unspecified() {
+                            return self.fail(
+                                DatagramError::Unsupported(DatagramFeature::SendSourceIp).into(),
+                            );
+                        }
+                    }
+                    ready!(sender.poll_send(cx, &datagram))
+                }
+                _ => {
+                    return self.fail(SendError::descriptor(
+                        "QUIC path belongs to another transport",
+                    ));
+                }
+            };
             match result {
                 Ok(()) => {
                     offset += len;
@@ -540,15 +663,15 @@ impl Sender {
                     // P1 segmented sends are atomic: a capability downgrade did not accept a
                     // prefix. Retry only if this was a segmented descriptor and its capability
                     // actually fell. Unrelated metadata/validation/I/O errors remain errors.
-                    let downgraded =
-                        self.inner.capabilities().max_send_segments < datagram.segment_count();
+                    let downgraded = self.capabilities().max_send_segments
+                        < segment_size.map_or(1, |size| len.div_ceil(size));
                     let segmentation_error = matches!(
                         error,
                         DatagramError::Unsupported(DatagramFeature::Segmentation)
                             | DatagramError::TooManySegments { .. }
                             | DatagramError::SegmentationRejected(_)
                     );
-                    if datagram.segment_size().is_some() && downgraded && segmentation_error {
+                    if !split && segment_size.is_some() && downgraded && segmentation_error {
                         continue;
                     }
                     return self.fail(error.into());
@@ -736,7 +859,7 @@ mod tests {
 
     fn transmit(size: usize, segment_size: Option<usize>) -> proto::Transmit {
         proto::Transmit {
-            destination: ([127, 0, 0, 2], 443).into(),
+            destination: std::net::SocketAddr::from(([127, 0, 0, 2], 443)).into(),
             ecn: Some(rama_quic_proto::EcnCodepoint::Ect0),
             size,
             segment_size: segment_size.map(|size| NonZeroUsize::new(size).unwrap()),
@@ -826,7 +949,7 @@ mod tests {
             sender.poll_transmit(&mut cx, TransmitId(1), &t, b"a"),
             Poll::Ready(Err(e)) if e.error.kind() == io::ErrorKind::Unsupported && e.class == SendFailure::Descriptor,
         );
-        sender.local_addr = ([0, 0, 0, 0], 1234).into();
+        sender.local_addr = Some(([0, 0, 0, 0], 1234).into());
         t.local = Some(([127, 0, 0, 1], 0).into());
         assert_matches!(
             sender.poll_transmit(&mut cx, TransmitId(1), &t, b"a"),

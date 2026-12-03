@@ -128,10 +128,10 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
 /// or the ingress side of a [`Bridge`] whose egress was already prepared.
 pub trait DatagramPeekInput: Send + 'static {
     /// The socket an inspection reads from.
-    type Socket: DatagramSocket;
+    type Socket: Send + 'static;
 
     /// This input with its peeked socket replaced, usually by a [`PrefixedDatagramSocket`].
-    type Mapped<Peeked: DatagramSocket>: Send + 'static;
+    type Mapped<Peeked: Send + 'static>: Send + 'static;
 
     /// The socket an inspection reads from.
     fn peek_socket_mut(&mut self) -> &mut Self::Socket;
@@ -142,13 +142,13 @@ pub trait DatagramPeekInput: Send + 'static {
     /// Rebuild this input around `map`'s result for its peeked socket.
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
     where
-        Peeked: DatagramSocket,
+        Peeked: Send + 'static,
         F: FnOnce(Self::Socket) -> Peeked;
 }
 
 impl<S: DatagramSocket> DatagramPeekInput for S {
     type Socket = S;
-    type Mapped<Peeked: DatagramSocket> = Peeked;
+    type Mapped<Peeked: Send + 'static> = Peeked;
 
     fn peek_socket_mut(&mut self) -> &mut Self::Socket {
         self
@@ -160,7 +160,7 @@ impl<S: DatagramSocket> DatagramPeekInput for S {
 
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
     where
-        Peeked: DatagramSocket,
+        Peeked: Send + 'static,
         F: FnOnce(Self::Socket) -> Peeked,
     {
         map(self)
@@ -173,7 +173,7 @@ where
     Egress: Send + 'static,
 {
     type Socket = Ingress;
-    type Mapped<Peeked: DatagramSocket> = Bridge<DatagramIo<Peeked>, DatagramIo<Egress>>;
+    type Mapped<Peeked: Send + 'static> = Bridge<DatagramIo<Peeked>, DatagramIo<Egress>>;
 
     fn peek_socket_mut(&mut self) -> &mut Self::Socket {
         &mut self.ingress
@@ -185,7 +185,7 @@ where
 
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
     where
-        Peeked: DatagramSocket,
+        Peeked: Send + 'static,
         F: FnOnce(Self::Socket) -> Peeked,
     {
         Bridge {

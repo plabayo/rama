@@ -1,5 +1,6 @@
 //! Optional, passive latency signaling (RFC 9000 §17.4), independent of recovery.
 
+use crate::proto::Peer;
 use std::net::SocketAddr;
 
 use rama_net::address::ip::IntoCanonicalIpAddr as _;
@@ -51,13 +52,13 @@ impl Spin {
 
 #[derive(Debug)]
 pub(super) struct PathSpin {
-    remote: SocketAddr,
+    remote: Peer,
     local: Option<SocketAddr>,
     state: Spin,
 }
 
 impl PathSpin {
-    fn matches(&self, remote: SocketAddr, local: Option<SocketAddr>) -> bool {
+    fn matches(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
         self.remote == remote && self.local == local
     }
 }
@@ -99,7 +100,7 @@ impl Connection {
 
     pub(super) fn spin_cid_changed(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         cid: ConnectionId,
     ) {
@@ -118,7 +119,7 @@ impl Connection {
     /// CIDs, and queued PATH_RESPONSE destinations. Those collections already have fixed
     /// bounds (at most 22 distinct paths); a packet being handled can add one more.
     /// Unknown local addresses match the transport's `same_local` convention.
-    fn spin_path(&mut self, remote: SocketAddr, local: Option<SocketAddr>) -> &mut Spin {
+    fn spin_path(&mut self, remote: Peer, local: Option<SocketAddr>) -> &mut Spin {
         // Use the transport's canonical local address for an owned path. In particular,
         // an abstract socket with no local-address provenance must not turn each reported
         // address into another retained entry matching the same unknown current path.
@@ -187,7 +188,7 @@ impl Connection {
     /// Called only for authenticated, nonduplicate 1-RTT packets accepted by frame dispatch.
     pub(super) fn receive_spin(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         number: u64,
         spin: bool,
@@ -203,7 +204,7 @@ impl Connection {
     /// changes also reset eagerly, before a subsequent reception can update the signal.
     pub(super) fn send_spin(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         cid: ConnectionId,
     ) -> bool {
