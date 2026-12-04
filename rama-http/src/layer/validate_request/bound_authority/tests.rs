@@ -327,6 +327,29 @@ async fn proxy_connect_requires_authority_form_and_binds_extended_connect_to_pro
             StatusCode::MISDIRECTED_REQUEST
         );
     }
+    // Change one component at a time on an otherwise valid CONNECT target.
+    let target = rama_net::uri::Uri::parse_authority_form("target.example:443").unwrap();
+    for uri in [
+        rama_net::uri::Uri::from_authority(
+            Protocol::HTTPS,
+            "target.example:443".parse::<HostWithPort>().unwrap(),
+        ),
+        target.clone().with_path("/relay"),
+        target.clone().with_query_from_bytes(""),
+        target.with_fragment(""),
+    ] {
+        let request = Request::builder()
+            .method(crate::Method::CONNECT)
+            .version(Version::HTTP_3)
+            .uri(uri)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validator.validate(request).await.unwrap_err().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+
     for version in [Version::HTTP_2, Version::HTTP_3] {
         for (uri, accepted) in [
             ("https://proxy.example/websocket", true),
