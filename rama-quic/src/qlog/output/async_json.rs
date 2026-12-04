@@ -4,6 +4,7 @@
 //! directly to AsyncWrite. Keep this traversal in parity with the schema's Serialize mapping.
 
 use super::{NamedQlogEventView, TraceInfo};
+use crate::QuicTransportLimits;
 use crate::qlog::schema;
 use crate::qlog::{
     QlogEventView,
@@ -11,7 +12,7 @@ use crate::qlog::{
         EventView, LifecycleEventView, NegotiationEventView, PacketEvent, PathEvent,
         drops::DropEvent,
         lifecycle::{ReasonView, TupleEndpointInfo as ConnectionEndpoint},
-        negotiation::{RestoredParameters, Version, VersionListView},
+        negotiation::{Version, VersionListView},
         packet::{PacketHeader, RawInfo},
         path::TupleEndpointInfo as PathEndpoint,
     },
@@ -494,7 +495,7 @@ async fn raw_info<W: AsyncWrite + Unpin + Send>(output: &mut W, raw: &RawInfo) -
 
 async fn restored_parameters<W: AsyncWrite + Unpin + Send>(
     object: &mut Object<'_, W>,
-    params: &RestoredParameters,
+    params: &QuicTransportLimits,
 ) -> io::Result<()> {
     fields!(object, params; disable_active_migration, max_idle_timeout, max_udp_payload_size, active_connection_id_limit,
         initial_max_data, initial_max_stream_data_bidi_local, initial_max_stream_data_bidi_remote,
@@ -785,8 +786,8 @@ mod tests {
         }
     }
 
-    fn params() -> RestoredParameters {
-        RestoredParameters {
+    fn params() -> QuicTransportLimits {
+        QuicTransportLimits {
             disable_active_migration: true,
             max_idle_timeout: u64::MAX,
             max_udp_payload_size: 65_527,

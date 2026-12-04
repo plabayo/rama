@@ -10,7 +10,12 @@ use rama::{
     },
 };
 
-use super::{Table, ech_tables, json_data_block, render_tables, tls_display_views};
+use super::{
+    Table, comparison_cell, ech_tables, json_data_block, render_tables, tls_display_views,
+};
+
+const OFFERED: &str = "Client offered";
+const SELECTED: &str = "Used on this connection";
 
 pub(super) fn report(ext: &Extensions) -> Result<impl IntoHtml, BoxError> {
     let hellos = ServerClientHellos::from_extensions(ext);
@@ -61,8 +66,8 @@ fn comparison(info: NegotiatedTlsInfo, hello: Option<&ClientHello>) -> impl Into
         table!(
             thead!(tr!(
                 th!(scope = "col", "Parameter"),
-                th!(scope = "col", "Client offered"),
-                th!(scope = "col", "Used on this connection")
+                th!(scope = "col", OFFERED),
+                th!(scope = "col", SELECTED)
             )),
             tbody!(
                 row("TLS version", versions, Some(info.protocol_version)),
@@ -105,7 +110,7 @@ fn row(
     let unavailable = selected.is_none().then_some("Unavailable");
     tr!(
         th!(scope = "row", label),
-        td!(offered, no_offer),
-        td!(selected, unavailable)
+        comparison_cell(OFFERED, (offered, no_offer)),
+        comparison_cell(SELECTED, (selected, unavailable))
     )
 }

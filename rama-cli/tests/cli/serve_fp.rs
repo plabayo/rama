@@ -70,6 +70,7 @@ async fn test_http3_fp() {
     assert!(quic["peer"]["initial_max_data"].is_u64());
     assert!(quic["effective_idle_timeout_ms"].is_u64());
     assert!(lines.contains("HTTP/3 SETTINGS — server advertised"));
+    assert_comparison_labels(&lines, ["Client advertised", "Server advertised"]);
 
     let lines =
         utils::RamaService::http(vec!["--http2", &format!("https://127.0.0.1:{port}/report")])
@@ -123,4 +124,14 @@ fn assert_negotiated_tls(page: &str, alpn: &str) {
     assert!(negotiated["key_exchange_group"].is_string());
     assert!(negotiated["cipher_suite"].is_string());
     assert!(page.contains("TLS negotiated on this connection"));
+    assert_comparison_labels(page, ["Client offered", "Used on this connection"]);
+}
+
+fn assert_comparison_labels(page: &str, labels: [&str; 2]) {
+    for label in labels {
+        assert!(page.contains(&format!(r#"<th scope="col">{label}</th>"#)));
+        assert!(page.contains(&format!(
+            r#"<span class="comparison-label" aria-hidden="true">{label}</span>"#
+        )));
+    }
 }

@@ -1106,6 +1106,14 @@ fn report_body(top: Option<impl IntoHtml>, sections: impl IntoHtml) -> impl Into
     (top, div!(class = "report", sections))
 }
 
+/// Repeat the column heading visually when comparison rows stack on small screens.
+fn comparison_cell(label: &'static str, value: impl IntoHtml) -> impl IntoHtml {
+    td!(
+        span!(class = "comparison-label", "aria-hidden" = "true", label),
+        value
+    )
+}
+
 /// Render a list of [`Table`]s as a flat sequence of `<h2>` + `<table>`
 /// pairs. All user-supplied table titles, keys, and values are emitted
 /// through the `html!`-macro escape pipeline.

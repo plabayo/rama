@@ -1,6 +1,7 @@
 //! Version, ALPN, transport parameter, and traffic-key event data.
 
 use super::Initiator;
+use crate::QuicTransportLimits;
 use rama_quic_proto::ConnectionId;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::borrow::Cow;
@@ -26,7 +27,7 @@ pub enum NegotiationEventView<'a> {
 
     /// Remembered transport parameters were restored for session resumption.
     #[serde(rename = "quic:parameters_restored")]
-    ParametersRestored(RestoredParameters),
+    ParametersRestored(QuicTransportLimits),
 
     /// Packet-protection keys became available or advanced to a new generation.
     #[serde(rename = "quic:key_updated")]
@@ -228,9 +229,6 @@ impl NegotiationEventView<'_> {
     }
 }
 
-/// Transport limits retained across session resumption.
-pub use crate::QuicTransportLimits as RestoredParameters;
-
 #[derive(Clone, Copy, Debug, Serialize)]
 /// Local or remote transport parameters, including public connection IDs.
 /// Excludes reset tokens. Maximum ACK delay is expressed in milliseconds.
@@ -240,7 +238,7 @@ pub struct ParametersSet {
 
     /// Transport parameters also retained across session resumption.
     #[serde(flatten)]
-    pub parameters: RestoredParameters,
+    pub parameters: QuicTransportLimits,
 
     /// Base-two exponent scaling encoded acknowledgement delays.
     pub ack_delay_exponent: u64,

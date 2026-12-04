@@ -318,7 +318,7 @@ fn wrapper_preserves_tagged_packet_drop_schema() {
 fn transport_parameter_cids_are_inline_and_hex_only_at_serialization() {
     let params = negotiation::ParametersSet {
         initiator: Initiator::Local,
-        parameters: negotiation::RestoredParameters {
+        parameters: crate::QuicTransportLimits {
             disable_active_migration: false,
             max_idle_timeout: 0,
             max_udp_payload_size: 1200,

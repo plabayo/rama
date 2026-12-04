@@ -238,6 +238,8 @@ fn quic_overview(
 }
 
 pub(super) fn quic_parameters_report(params: &QuicHandshakeParameters) -> impl IntoHtml {
+    const CLIENT: &str = "Client advertised";
+    const SERVER: &str = "Server advertised";
     let client = &params.peer;
     let server = &params.local;
     fn row(
@@ -247,8 +249,8 @@ pub(super) fn quic_parameters_report(params: &QuicHandshakeParameters) -> impl I
     ) -> impl IntoHtml {
         tr!(
             th!(scope = "row", name),
-            td!(client.to_string()),
-            td!(server.to_string())
+            super::comparison_cell(CLIENT, client.to_string()),
+            super::comparison_cell(SERVER, server.to_string())
         )
     }
     let datagram =
@@ -267,8 +269,8 @@ pub(super) fn quic_parameters_report(params: &QuicHandshakeParameters) -> impl I
             table!(
                 thead!(tr!(
                     th!(scope = "col", "Parameter"),
-                    th!(scope = "col", "Client advertised"),
-                    th!(scope = "col", "Server advertised")
+                    th!(scope = "col", CLIENT),
+                    th!(scope = "col", SERVER)
                 )),
                 tbody!(
                     row(

@@ -223,3 +223,35 @@ main h1 {
 .protocol-comparison summary {
     cursor: pointer;
 }
+
+.protocol-comparison .comparison-label {
+    display: none;
+}
+
+@media (max-width: 600px) {
+    .protocol-comparison thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
+
+    .protocol-comparison tbody,
+    .report .protocol-comparison tbody tr,
+    .protocol-comparison tbody th,
+    .protocol-comparison tbody td {
+        display: block;
+    }
+
+    .protocol-comparison tbody td {
+        padding-top: 0;
+    }
+
+    .protocol-comparison .comparison-label {
+        display: block;
+        color: #173f78;
+        font-size: 0.875rem;
+        font-weight: bold;
+    }
+}
