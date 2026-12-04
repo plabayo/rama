@@ -107,6 +107,10 @@ impl crate::net::stream::Socket for NoProxyConnection {
 impl crate::udp::DatagramSocket for NoProxyConnection {
     type Sender = Self;
 
+    fn into_transport(self) -> crate::udp::DatagramTransport<Self> {
+        match self {}
+    }
+
     fn create_sender(&self) -> Self::Sender {
         match *self {}
     }

@@ -90,9 +90,36 @@ To reject a tunnel with an HTTP response, return that response from middleware b
 
 For CONNECT-UDP on HTTP/1.1, HTTP/2, or HTTP/3, install
 [`ConnectUdpRelayRequestMatcher`] in
-`HttpUpgradeMitmRelayLayer` to select a handler. The matcher marks the outgoing request and the accepted response
+[`HttpUpgradeMitmRelayLayer`] to select a handler. The matcher marks the outgoing request and the accepted response
 for HTTP Datagrams. Use [`HttpUpgradeMitmRelayExtensions`] on either message
 to pass selected metadata to its upgraded stream.
+
+The default CONNECT-UDP handler forwards the client's tunnel to its chosen proxy.
+Pass a service to [`ConnectUdpMitmRelay::new`] to exchange complete UDP
+payloads on the two established legs. Nonzero Context IDs and private capsules
+continue through the relay. To select a handler from the first flight, use
+[`ConnectUdpMitmRelay::routed`] with [`over_connected_datagrams`]. The peeker
+hands its route a [`ConnectUdpTunnel`]. [`into_datagrams()`] hands the two
+associations to the selected service, including the first flight on ingress.
+[`forward()`] resumes ordered, opaque forwarding. A private capsule can pass
+before the first UDP packet. [`ConnectUdpRelayBuffers`] bounds retained events.
+After a UDP service succeeds, the relay drains queued replies and closes the
+tunnel. [`ConnectUdpServiceEnd::KeepSideband`] keeps private protocols running.
+
+The Apple example selects inner HTTP/3 by SNI and ALPN on any proxy URI.
+The established association carries QUIC packets. TLS authenticates the
+upstream using its configured trust policy and server name. A URI template
+and an inner socket address are unnecessary for either step. When only the
+authenticated upstream host is known, [`BoundAuthority::https_host`] validates
+each request on that fixed association, including agreement between Host and URI ports.
+
+The request matcher uses [`InferConnectUdpTarget`] by default. A match on the
+well-known template puts the requested [`ConnectUdpTarget`] in [`tunnel.target()`].
+Named query parameters and adjacent host/port path segments can supply an advisory
+[`ConnectUdpTargetHint`]. The Apple example traces the hint and its evidence.
+Conflicting candidates produce no hint. Use [`with_target_extraction`] with a
+custom [`ConnectUdpTargetParser`] to recognize a proxy-specific convention. Only the chosen proxy resolves names.
+Use [`with_extensions_transfer`] to choose which outer metadata reaches each leg.
 
 Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.
 This keeps the stream available for that handler during fallback selection.
@@ -181,8 +208,24 @@ one-retry recovery path.
 [`HttpMitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/mitm/struct.HttpMitmRelay.html
 [`Http3MitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/h3/struct.Http3MitmRelay.html
 [`HttpUpgradeMitmRelayLayer`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayLayer.html
-[`BridgeIo<Upgraded, Upgraded>`]: https://ramaproxy.org/docs/rama/io/struct.BridgeIo.html
+[`BridgeIo<Upgraded, Upgraded>`]: https://ramaproxy.org/docs/rama/io/type.BridgeIo.html
 [`ConnectUdpRelayRequestMatcher`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html
+[`ConnectUdpMitmRelay::new`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.new
+[`ConnectUdpMitmRelay::routed`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.routed
+[`with_extensions_transfer`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmRelay.html#method.with_extensions_transfer
+[`over_connected_datagrams`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.PeekQuicClientHelloService.html#method.over_connected_datagrams
+[`ConnectUdpServiceEnd::KeepSideband`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/enum.ConnectUdpServiceEnd.html#variant.KeepSideband
+[`InferConnectUdpTarget`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.InferConnectUdpTarget.html
+[`ConnectUdpTargetHint`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.ConnectUdpTargetHint.html
+[`ConnectUdpTargetParser`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/trait.ConnectUdpTargetParser.html
+[`ConnectUdpRelayBuffers`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayBuffers.html
+[`with_target_extraction`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html#method.with_target_extraction
+[`ConnectUdpTarget`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/struct.ConnectUdpTarget.html
+[`tunnel.target()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.target
+[`ConnectUdpTunnel`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html
+[`into_datagrams()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.into_datagrams
+[`forward()`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpTunnel.html#method.forward
+[`PeekQuicClientHelloService`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.PeekQuicClientHelloService.html
 [`HttpUpgradeMitmRelayExtensions`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayExtensions.html
 [`OnUpgrade`]: https://ramaproxy.org/docs/rama/http/io/upgrade/struct.OnUpgrade.html
 [`HttpDatagrams`]: https://ramaproxy.org/docs/rama/http/proto/ext/struct.HttpDatagrams.html
@@ -193,3 +236,5 @@ one-retry recovery path.
 [discovery layer]: https://ramaproxy.org/docs/rama/tls/client/ech_discovery/struct.TargetEchConfigLayer.html
 [TLS relay]: https://ramaproxy.org/docs/rama/tls/boring/proxy/struct.TlsMitmRelayService.html
 [`EchRequirement::Required`]: https://ramaproxy.org/docs/rama/tls/client/enum.EchRequirement.html#variant.Required
+
+[`BoundAuthority::https_host`]: https://ramaproxy.org/docs/rama/http/layer/validate_request/struct.BoundAuthority.html#method.https_host

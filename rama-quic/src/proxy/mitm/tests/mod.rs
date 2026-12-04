@@ -370,7 +370,9 @@ async fn unverified_origin_is_refused(client_auth: Option<TlsMitmClientAuthPolic
             relay(issuer, &mitm_identity)
                 .maybe_with_client_auth(client_auth)
                 .into_layer(service_fn(
-                    async |_: Bridge<QuicIo<Connection>, QuicIo<Connection>>| Ok::<_, BoxError>(()),
+                    async |_: Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>| {
+                        Ok::<_, BoxError>(())
+                    },
                 )),
         );
         let relaying =
@@ -421,7 +423,7 @@ async fn the_alpn_router_dispatches_on_the_negotiated_protocol() {
                 service_fn(
                     move |Bridge { ingress, egress }: Bridge<
                         QuicIo<Connection>,
-                        QuicIo<Connection>,
+                        QuicIo<Connection<crate::ClientPath>>,
                     >| {
                         let counted = counted.clone();
                         async move {
@@ -532,7 +534,7 @@ async fn an_http3_origin_marks_the_egress_http_version() {
             .into_layer(service_fn(
                 move |Bridge { ingress, egress }: Bridge<
                     QuicIo<Connection>,
-                    QuicIo<Connection>,
+                    QuicIo<Connection<crate::ClientPath>>,
                 >| {
                     let counted = counted.clone();
                     async move {
@@ -599,7 +601,10 @@ async fn published_on_ingress(
         VarInt::from_u32(0x0101),
     )
     .into_layer(service_fn(
-        async |Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+        async |Bridge { ingress, egress }: Bridge<
+            QuicIo<Connection>,
+            QuicIo<Connection<crate::ClientPath>>,
+        >| {
             let published = (
                 ingress
                     .extensions()
@@ -955,7 +960,7 @@ async fn the_origin_sees_the_clients_protocols_in_order_and_its_version() {
                 .into_layer(service_fn(
                     async |Bridge { ingress, egress }: Bridge<
                         QuicIo<Connection>,
-                        QuicIo<Connection>,
+                        QuicIo<Connection<crate::ClientPath>>,
                     >| {
                         let versions = (ingress.version(), egress.version());
                         ingress.close(VarInt::from_u32(0), b"checked");
@@ -1101,7 +1106,7 @@ async fn origin_connect_failure_logs_its_public_class() {
             peeked,
             server_name: "localhost".parse().unwrap(),
             client_auth: None,
-            egress: Mutex::new(Some(egress)),
+            egress: Mutex::new(Some(rama_core::io::DatagramIo::new(egress))),
             origin: Arc::new(Mutex::new(None)),
         };
         assert!(resolver.reach_origin().await.is_err());
@@ -1192,7 +1197,7 @@ async fn migration_ingress_survives_repeated_client_port_migration() {
         let terminate = relay(issuer(&mitm_identity), &origin_identity)
             .with_migration_ingress(shared.clone())
             .into_layer(service_fn(
-                move |input: Bridge<QuicIo<Connection>, QuicIo<Connection>>| {
+                move |input: Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>| {
                     *observed_ingress.lock() = Some(input.ingress.clone());
                     async move { QuicRelay::new(VarInt::from_u32(0x0101)).serve(input).await }
                 },

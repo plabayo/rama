@@ -236,10 +236,11 @@ struct Shared {
     // Notified on close or receiver drop, so the pump rechecks what it can drain.
     stopped: Notify,
     progress: IdleActivity,
-    peer: SocketAddress,
+    local: Option<SocketAddress>,
+    peer: Option<SocketAddress>,
     min_payload: Option<usize>,
     /// The most the proxy can send back in one native datagram.
-    return_floor: usize,
+    proxy_packet_size: Option<u16>,
     stats: StatsCounters,
     /// The proxy's budget for this tunnel, when it has one.
     account: Option<TunnelAccount>,
@@ -256,7 +257,7 @@ impl Shared {
             let mut close = self.close.lock();
             if close.is_none() {
                 *close = Some(reason);
-                tracing::debug!(?reason, peer = %self.peer, "connect-udp tunnel closed");
+                tracing::debug!(?reason, peer = ?self.peer, "connect-udp tunnel closed");
             }
         }
         self.send_closed.store(true, Ordering::Release);
@@ -316,12 +317,7 @@ impl Shared {
     }
 
     fn max_payload(&self) -> usize {
-        self.native
-            .as_ref()
-            .and_then(|native| native.channel().max_payload_size())
-            .map_or(MAX_UDP_PAYLOAD, |max| {
-                max.saturating_sub(CONTEXT_PREFIX).min(MAX_UDP_PAYLOAD)
-            })
+        max_udp_payload(self.native.as_ref())
     }
 }
 
@@ -367,7 +363,6 @@ pub struct ConnectUdpSocket<T = Upgraded> {
     receiver: SessionReceiver<T>,
     shared: Arc<Shared>,
     tx: mpsc::Sender<Bytes>,
-    local: SocketAddress,
     extensions: Extensions,
 }
 
@@ -383,7 +378,7 @@ impl<T> Drop for ConnectUdpSocket<T> {
 impl<T> fmt::Debug for ConnectUdpSocket<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectUdpSocket")
-            .field("local", &self.local)
+            .field("local", &self.shared.local)
             .field("peer", &self.shared.peer)
             .field("close", &self.close_reason())
             .finish_non_exhaustive()
@@ -399,7 +394,7 @@ where
     /// Build the session with [`session_config`].
     ///
     /// `local` and `peer` are what [`Socket`] reports: the target's address on the
-    /// client side, the client's or a documented placeholder on the proxy side.
+    /// client side or the observed endpoint addresses on the proxy side.
     /// IPv4-mapped IPv6 addresses are reported as IPv4.
     pub fn new(
         scope: &Scope,
@@ -418,20 +413,45 @@ where
         )
     }
 
+    /// Carry UDP over a session established by a client. The proxy resolves
+    /// the requested target. Use [`rama_udp::ConnectedDatagrams`] to exchange
+    /// complete payloads on this association. [`Socket::local_addr`] reports
+    /// [`io::ErrorKind::AddrNotAvailable`]. [`Socket::peer_addr`] returns a
+    /// canonical address for an IP literal and the same error for a hostname.
+    /// Addressed datagram sends and receives require both socket addresses.
+    /// On a client session both return `AddrNotAvailable` without consuming a payload.
+    pub fn from_client_session(
+        scope: &Scope,
+        session: HttpDatagramSession<T>,
+        target: super::ConnectUdpTarget,
+        config: ConnectUdpSocketConfig,
+    ) -> Self {
+        let socket = Self::with_accounting(
+            scope,
+            session,
+            None,
+            target.socket_peer(),
+            config,
+            TunnelAccounting::default(),
+        );
+        socket.extensions().insert(target);
+        socket
+    }
+
     /// As [`ConnectUdpSocket::new`], charging what the tunnel moves to its principal's
     /// budget and then to its own, and recording its end.
     pub(crate) fn with_accounting(
         scope: &Scope,
         session: HttpDatagramSession<T>,
-        local: SocketAddress,
-        peer: SocketAddress,
+        local: impl Into<Option<SocketAddress>>,
+        peer: impl Into<Option<SocketAddress>>,
         config: ConnectUdpSocketConfig,
         accounting: TunnelAccounting,
     ) -> Self {
         let TunnelAccounting { budget, principal } = accounting;
         let (local, peer) = (
-            local.into_canonical_ip_addr(),
-            peer.into_canonical_ip_addr(),
+            local.into().map(|addr| addr.into_canonical_ip_addr()),
+            peer.into().map(|addr| addr.into_canonical_ip_addr()),
         );
         let native = session.native().cloned();
         let extensions = session
@@ -448,14 +468,10 @@ where
             space: Arc::new(Notify::new()),
             stopped: Notify::new(),
             progress: IdleActivity::new(),
+            local,
             peer,
             min_payload: config.min_payload,
-            return_floor: usize::from(
-                config
-                    .proxy_packet_size
-                    .unwrap_or(DEFAULT_PROXY_PACKET_SIZE),
-            )
-            .saturating_sub(NATIVE_DATAGRAM_OVERHEAD),
+            proxy_packet_size: config.proxy_packet_size,
             stats: StatsCounters::default(),
             account: (budget.is_some() || principal.is_some()).then(|| {
                 budget
@@ -470,7 +486,6 @@ where
             receiver,
             shared,
             tx,
-            local,
             extensions,
         }
     }
@@ -519,17 +534,30 @@ impl fmt::Debug for ConnectUdpSender {
     }
 }
 
-fn capabilities(shared: &Shared) -> DatagramCapabilities {
-    let max = shared.max_payload();
+pub(super) fn max_udp_payload(native: Option<&NativeDatagrams>) -> usize {
+    native
+        .and_then(|native| native.channel().max_payload_size())
+        .map_or(MAX_UDP_PAYLOAD, |max| {
+            max.saturating_sub(CONTEXT_PREFIX).min(MAX_UDP_PAYLOAD)
+        })
+}
+
+pub(super) fn tunnel_capabilities(
+    native: Option<&NativeDatagrams>,
+    proxy_packet_size: Option<u16>,
+) -> DatagramCapabilities {
+    let max = max_udp_payload(native);
     let mut capabilities = DatagramCapabilities::portable();
     capabilities.max_payload_ipv4 = max;
     capabilities.max_payload_ipv6 = max;
     // The return direction carries this end's connection ID and packet number, in packets of
     // the proxy's size: an estimate that holds for proxies starting at common packet sizes.
-    if shared.native.is_some() {
+    if native.is_some() {
+        let return_floor = usize::from(proxy_packet_size.unwrap_or(DEFAULT_PROXY_PACKET_SIZE))
+            .saturating_sub(NATIVE_DATAGRAM_OVERHEAD);
         capabilities.max_receive_payload = Some(
             max.saturating_sub(RETURN_DIRECTION_MARGIN)
-                .min(shared.return_floor),
+                .min(return_floor),
         );
     }
     // No MTU discovery through the tunnel: the inner sender sizes its packets itself.
@@ -547,7 +575,10 @@ impl DatagramSender for ConnectUdpSender {
         if self.shared.send_closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(DatagramError::Closed));
         }
-        if datagram.destination() != self.shared.peer {
+        let Some(peer) = self.shared.peer.filter(|_| self.shared.local.is_some()) else {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::AddrNotAvailable).into()));
+        };
+        if datagram.destination() != peer {
             return Poll::Ready(Err(DatagramError::ForeignDestination(
                 datagram.destination(),
             )));
@@ -555,7 +586,23 @@ impl DatagramSender for ConnectUdpSender {
         if datagram.segment_size().is_some() {
             return Poll::Ready(Err(DatagramError::TooManySegments { count: 2, max: 1 }));
         }
-        let payload = datagram.payload();
+        rama_udp::ConnectedDatagramSender::poll_send(self, cx, datagram.payload())
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        tunnel_capabilities(self.shared.native.as_ref(), self.shared.proxy_packet_size)
+    }
+}
+
+impl rama_udp::ConnectedDatagramSender for ConnectUdpSender {
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> Poll<Result<(), DatagramError>> {
+        if self.shared.send_closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(DatagramError::Closed));
+        }
         let max = match self.shared.check_capacity() {
             Ok(max) => max,
             Err(error) => return Poll::Ready(Err(error)),
@@ -594,10 +641,6 @@ impl DatagramSender for ConnectUdpSender {
             }
         }
     }
-
-    fn capabilities(&self) -> DatagramCapabilities {
-        capabilities(&self.shared)
-    }
 }
 
 impl<T> Socket for ConnectUdpSocket<T>
@@ -605,11 +648,15 @@ where
     T: Send + 'static,
 {
     fn local_addr(&self) -> io::Result<SocketAddress> {
-        Ok(self.local)
+        self.shared
+            .local
+            .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
     }
 
     fn peer_addr(&self) -> io::Result<SocketAddress> {
-        Ok(self.shared.peer)
+        self.shared
+            .peer
+            .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
     }
 }
 
@@ -618,6 +665,10 @@ where
     T: AsyncRead + Send + 'static,
 {
     type Sender = ConnectUdpSender;
+
+    fn into_transport(self) -> rama_udp::DatagramTransport<Self> {
+        rama_udp::DatagramTransport::Connected(rama_udp::BoxedConnectedDatagrams::new(self))
+    }
 
     fn create_sender(&self) -> Self::Sender {
         ConnectUdpSender {
@@ -636,6 +687,48 @@ where
         let (Some(buffer), Some(meta)) = (buffers.first_mut(), metadata.first_mut()) else {
             return Poll::Ready(Err(DatagramError::EmptyReceiveBatch));
         };
+        let peer = self.peer_addr()?;
+        let local = self.local_addr()?;
+        let udp = std::task::ready!(self.poll_payload(cx))?;
+        let copied = udp.len().min(buffer.len());
+        buffer[..copied].copy_from_slice(&udp[..copied]);
+        let mut received = DatagramMetadata::empty();
+        received.len = copied;
+        received.original_len = udp.len();
+        received.peer = peer;
+        received.local = local;
+        received.truncated = copied < udp.len();
+        *meta = received;
+        self.shared
+            .stats
+            .count_from_client(FromClient::Forwarded(copied as u64));
+        Poll::Ready(Ok(1))
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        tunnel_capabilities(self.shared.native.as_ref(), self.shared.proxy_packet_size)
+    }
+}
+
+impl<T: AsyncRead + Send + 'static> rama_udp::ConnectedDatagrams for ConnectUdpSocket<T> {
+    type Sender = ConnectUdpSender;
+    fn payload_sender(&self) -> Self::Sender {
+        DatagramSocket::create_sender(self)
+    }
+    fn capabilities(&self) -> DatagramCapabilities {
+        DatagramSocket::capabilities(self)
+    }
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, DatagramError>> {
+        let bytes = std::task::ready!(self.poll_payload(cx))?;
+        self.shared
+            .stats
+            .count_from_client(FromClient::Forwarded(bytes.len() as u64));
+        Poll::Ready(Ok(bytes))
+    }
+}
+
+impl<T: AsyncRead + Send + 'static> ConnectUdpSocket<T> {
+    fn poll_payload(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, DatagramError>> {
         // Skipped contexts/capsules must not monopolize a worker under sustained input.
         for _ in 0..32 {
             if self.shared.is_closed() {
@@ -685,18 +778,8 @@ where
                     if !self.may_reach_target(udp.len() as u64) {
                         continue;
                     }
-                    let copied = udp.len().min(buffer.len());
-                    buffer[..copied].copy_from_slice(&udp[..copied]);
-                    let mut received = DatagramMetadata::empty();
-                    received.len = copied;
-                    received.original_len = udp.len();
-                    received.peer = self.shared.peer;
-                    received.local = self.local;
-                    received.truncated = copied < udp.len();
-                    *meta = received;
-                    stats.count_from_client(FromClient::Forwarded(copied as u64));
                     self.shared.progressed();
-                    return Poll::Ready(Ok(1));
+                    return Poll::Ready(Ok(payload.slice_ref(udp)));
                 }
                 SessionEvent::OversizedDatagram { prefix, length } => {
                     stats.count_from_client(FromClient::Received(
@@ -707,12 +790,9 @@ where
                         context_id_len(&prefix).map_or(0, |id| length.saturating_sub(id as u64));
                     stats.count_from_client(FromClient::DeclaredOversize(declared));
                     // RFC 9298 §5: a context-0 payload above the UDP limit aborts the stream.
-                    if let Ok((ContextId::UDP, rest)) = decode_context_payload(&prefix) {
-                        let id_len = (prefix.len() - rest.len()) as u64;
-                        if length.saturating_sub(id_len) > MAX_UDP_PAYLOAD as u64 {
-                            stats.count_from_client(FromClient::Oversize);
-                            return Poll::Ready(Err(self.abort()));
-                        }
+                    if super::context::oversized_udp(&prefix, length) {
+                        stats.count_from_client(FromClient::Oversize);
+                        return Poll::Ready(Err(self.abort()));
                     }
                     if self.paid(length) {
                         tracing::trace!(length, "connect-udp drops an oversized datagram");
@@ -727,10 +807,6 @@ where
         }
         cx.waker().wake_by_ref();
         Poll::Pending
-    }
-
-    fn capabilities(&self) -> DatagramCapabilities {
-        capabilities(&self.shared)
     }
 }
 

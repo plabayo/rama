@@ -76,6 +76,24 @@ impl<S: Socket> Socket for PrefixedDatagramSocket<S> {
 impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
     type Sender = S::Sender;
 
+    fn into_transport(self) -> crate::DatagramTransport<Self> {
+        use crate::{BoxedConnectedDatagrams, DatagramTransport};
+
+        let Self { inner, prefix } = self;
+        match inner.into_transport() {
+            DatagramTransport::Network(inner) => DatagramTransport::Network(Self { inner, prefix }),
+            DatagramTransport::Connected(inner) if prefix.is_empty() => {
+                DatagramTransport::Connected(inner)
+            }
+            DatagramTransport::Connected(inner) => {
+                DatagramTransport::Connected(BoxedConnectedDatagrams::new(PrefixedDatagramSocket {
+                    inner,
+                    prefix,
+                }))
+            }
+        }
+    }
+
     fn create_sender(&self) -> Self::Sender {
         self.inner.create_sender()
     }
@@ -124,14 +142,49 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
     }
 }
 
+// A connector can reveal a dedicated association after an addressed peeker
+// retained a batch. Deliver its logical datagrams individually, without copying.
+impl crate::ConnectedDatagrams for PrefixedDatagramSocket<crate::BoxedConnectedDatagrams> {
+    type Sender = <crate::BoxedConnectedDatagrams as crate::ConnectedDatagrams>::Sender;
+
+    fn payload_sender(&self) -> Self::Sender {
+        self.inner.payload_sender()
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, DatagramError>> {
+        let Some(mut item) = self.prefix.pop_front() else {
+            return self.inner.poll_recv(cx);
+        };
+        item.metadata
+            .validate(item.payload.len())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        item.payload.truncate(item.metadata.len);
+        if let Some(size) = item.metadata.segment_size {
+            let first = item.payload.split_to(size.get());
+            item.metadata.len = item.payload.len();
+            item.metadata.original_len = item.payload.len();
+            if item.payload.len() <= size.get() {
+                item.metadata.segment_size = None;
+            }
+            self.prefix.push_front(item);
+            return Poll::Ready(Ok(first));
+        }
+        Poll::Ready(Ok(item.payload))
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        self.inner.capabilities()
+    }
+}
+
 /// An input whose ingress datagrams an inspection may read ahead: a [`DatagramSocket`] itself,
 /// or the ingress side of a [`Bridge`] whose egress was already prepared.
 pub trait DatagramPeekInput: Send + 'static {
     /// The socket an inspection reads from.
-    type Socket: DatagramSocket;
+    type Socket: Send + 'static;
 
     /// This input with its peeked socket replaced, usually by a [`PrefixedDatagramSocket`].
-    type Mapped<Peeked: DatagramSocket>: Send + 'static;
+    type Mapped<Peeked: Send + 'static>: Send + 'static;
 
     /// The socket an inspection reads from.
     fn peek_socket_mut(&mut self) -> &mut Self::Socket;
@@ -142,13 +195,13 @@ pub trait DatagramPeekInput: Send + 'static {
     /// Rebuild this input around `map`'s result for its peeked socket.
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
     where
-        Peeked: DatagramSocket,
+        Peeked: Send + 'static,
         F: FnOnce(Self::Socket) -> Peeked;
 }
 
 impl<S: DatagramSocket> DatagramPeekInput for S {
     type Socket = S;
-    type Mapped<Peeked: DatagramSocket> = Peeked;
+    type Mapped<Peeked: Send + 'static> = Peeked;
 
     fn peek_socket_mut(&mut self) -> &mut Self::Socket {
         self
@@ -160,7 +213,7 @@ impl<S: DatagramSocket> DatagramPeekInput for S {
 
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
     where
-        Peeked: DatagramSocket,
+        Peeked: Send + 'static,
         F: FnOnce(Self::Socket) -> Peeked,
     {
         map(self)
@@ -173,7 +226,7 @@ where
     Egress: Send + 'static,
 {
     type Socket = Ingress;
-    type Mapped<Peeked: DatagramSocket> = Bridge<DatagramIo<Peeked>, DatagramIo<Egress>>;
+    type Mapped<Peeked: Send + 'static> = Bridge<DatagramIo<Peeked>, DatagramIo<Egress>>;
 
     fn peek_socket_mut(&mut self) -> &mut Self::Socket {
         &mut self.ingress
@@ -185,7 +238,7 @@ where
 
     fn map_peek_socket<Peeked, F>(self, map: F) -> Self::Mapped<Peeked>
     where
-        Peeked: DatagramSocket,
+        Peeked: Send + 'static,
         F: FnOnce(Self::Socket) -> Peeked,
     {
         Bridge {

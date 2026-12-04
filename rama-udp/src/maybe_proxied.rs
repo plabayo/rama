@@ -13,6 +13,17 @@ use crate::{
 impl<A: DatagramSocket, B: DatagramSocket> DatagramSocket for MaybeProxied<A, B> {
     type Sender = MaybeProxied<A::Sender, B::Sender>;
 
+    fn into_transport(self) -> crate::DatagramTransport<Self> {
+        match self {
+            Self::Direct { conn } => conn
+                .into_transport()
+                .map_network(|conn| Self::Direct { conn }),
+            Self::Proxied { conn } => conn
+                .into_transport()
+                .map_network(|conn| Self::Proxied { conn }),
+        }
+    }
+
     fn create_sender(&self) -> Self::Sender {
         match self {
             Self::Direct { conn } => MaybeProxied::Direct {

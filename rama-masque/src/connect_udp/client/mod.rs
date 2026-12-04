@@ -1,10 +1,4 @@
-use std::{
-    fmt,
-    marker::PhantomData,
-    net::{IpAddr, Ipv4Addr},
-    num::NonZeroU16,
-    time::Duration,
-};
+use std::{fmt, marker::PhantomData, num::NonZeroU16, time::Duration};
 
 use rama_core::{
     Layer, Service,
@@ -18,7 +12,7 @@ use rama_http::{
     proxy::ProxyRequestBody,
 };
 use rama_net::{
-    address::{Host, ProxyAddress, SocketAddress},
+    address::ProxyAddress,
     client::{
         ConnectRequest, ConnectionError, ConnectionErrorDomain, ConnectionErrorKind,
         ConnectorService, EstablishedClientConnection, EstablishedProxyRoute, ProxyDialRequest,
@@ -31,12 +25,6 @@ use super::{
     ConnectUdpSocket, ConnectUdpSocketConfig, ConnectUdpTarget, connect_udp_request,
     session_config, validate_connect_udp_response,
 };
-
-/// The peer a client tunnel to a DNS name reports: the IPv4 dummy address ([RFC 7600]),
-/// meant for an interface with no address of its own.
-///
-/// [RFC 7600]: https://datatracker.ietf.org/doc/html/rfc7600
-pub const NAME_TARGET_PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
 
 /// Initial MTU for a QUIC connection to a MASQUE proxy that carries tunnels as HTTP/3
 /// datagrams: an inner QUIC packet needs 1200 bytes plus the outer packet's overhead, which
@@ -143,9 +131,8 @@ where
 {
     /// Open a tunnel to `target` through `proxy`.
     ///
-    /// The socket's peer is the target when it is an IP literal, otherwise
-    /// [`NAME_TARGET_PEER`] with the target port: the proxy resolves names, so the client
-    /// never learns the address.
+    /// The proxy resolves hostnames. The tunnel carries the requested target in
+    /// its connection metadata and sends datagrams on the established association.
     async fn open(
         &self,
         proxy: &ProxyAddress,
@@ -197,23 +184,10 @@ where
                 )
             })?
             .with_guard(conn);
-        let ip = match target.host {
-            Host::Address(ip) => ip,
-            _ => IpAddr::V4(NAME_TARGET_PEER),
-        };
-        let peer = SocketAddress::new(ip, target.port.get());
-        // The socket reports a local address of the peer's family: a QUIC endpoint takes its
-        // family from it and only reaches remotes of that family.
-        let local = if ip.is_ipv6() {
-            SocketAddress::default_ipv6(0)
-        } else {
-            SocketAddress::default_ipv4(0)
-        };
-        let socket = ConnectUdpSocket::new(
+        let socket = ConnectUdpSocket::from_client_session(
             &scope,
             HttpDatagramSession::with_config(upgraded, session_config()),
-            local,
-            peer,
+            target,
             self.socket.clone(),
         );
         socket

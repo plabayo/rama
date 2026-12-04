@@ -19,7 +19,7 @@ use rama_http::{
 };
 use rama_net::{
     address::{ProxyAddress, ProxyPathProtocolTemplate, ProxyPathTemplate},
-    uri::{TemplateVariable, UriTemplate, UriTemplateError, UriTemplateMatcher},
+    uri::{TemplateVariable, Uri, UriTemplate, UriTemplateError, UriTemplateMatcher},
     user::ProxyCredential,
 };
 
@@ -167,6 +167,16 @@ pub struct ConnectUdpRequestMatcher {
     target_port: TemplateVariable,
 }
 
+impl Default for ConnectUdpRequestMatcher {
+    fn default() -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "the built-in URI template is a tested constant"
+        )]
+        Self::try_new(None).expect("the built-in CONNECT-UDP template is valid")
+    }
+}
+
 impl ConnectUdpRequestMatcher {
     /// A matcher for `template`, or for the RFC 9298 default template when `None`.
     pub fn try_new(template: Option<&ProxyPathTemplate>) -> Result<Self, UriTemplateError> {
@@ -238,7 +248,13 @@ impl ConnectUdpRequestMatcher {
         {
             return Err(ConnectUdpRequestError::MalformedRequestLine);
         }
-        let uri = request.uri();
+        self.target_from_uri(request.uri())
+    }
+
+    pub(super) fn target_from_uri(
+        &self,
+        uri: &Uri,
+    ) -> Result<ConnectUdpTarget, ConnectUdpRequestError> {
         let Some(path) = uri.path().filter(|path| !path.is_empty()) else {
             return Err(ConnectUdpRequestError::MalformedRequestLine);
         };

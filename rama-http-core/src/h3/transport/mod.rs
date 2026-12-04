@@ -231,7 +231,7 @@ pub trait StreamHandle: Send + Sync + 'static {
     fn try_send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError>;
 }
 
-impl Connection for rama_quic::Connection {
+impl<P: Clone + Debug + Send + Sync + 'static> Connection for rama_quic::Connection<P> {
     type SendStream = rama_quic::SendStream;
     type RecvStream = rama_quic::RecvStream;
     type CloseLease = rama_quic::CloseLease;
@@ -333,7 +333,7 @@ impl Connection for rama_quic::Connection {
         Self::received_datagrams(self)
     }
 
-    fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+    fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<P> {
         Self::datagram_send_ready(self)
     }
 
@@ -346,7 +346,7 @@ impl Connection for rama_quic::Connection {
     }
 }
 
-impl ReserveBiStreams for rama_quic::Connection {
+impl<P: Clone + Debug + Send + Sync + 'static> ReserveBiStreams for rama_quic::Connection<P> {
     type Reservation = rama_quic::BiStreamReservation;
 
     fn try_reserve_bi(&self) -> Result<Option<Self::Reservation>, ConnectionError> {

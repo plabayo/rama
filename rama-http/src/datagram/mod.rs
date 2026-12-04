@@ -24,4 +24,7 @@ pub use session::{
 };
 
 mod relay;
-pub use relay::{DatagramRelayDirection, DatagramRelayOutcome, HttpDatagramRelay};
+pub use relay::{
+    DatagramRelayDirection, DatagramRelayOutcome, DatagramRelayReader, DatagramRelaySource,
+    HttpDatagramRelay,
+};

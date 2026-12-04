@@ -61,8 +61,10 @@ pub(crate) mod ceiling;
 mod routing;
 #[cfg(feature = "dial9")]
 pub(crate) use routing::RoutingStats;
+mod connected;
 mod serve;
 pub use builder::{DEFAULT_SHUTDOWN_BUDGET, EndpointBuilder};
+pub use connected::ConnectedEndpoint;
 pub use routing::{EndpointRoute, EndpointRouteDirectory, EndpointRouteRegistration};
 
 const BATCH_SIZE: usize = 32;
@@ -375,7 +377,7 @@ impl Endpoint {
                 allow_mtud,
                 None,
             ),
-            addr.is_ipv6(),
+            addr.is_some_and(|addr| addr.is_ipv6()),
             ceiling,
             fixed_peer,
         );
@@ -575,6 +577,16 @@ impl Endpoint {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
+        let addr = SocketAddress::from(addr).into_canonical_ip_addr();
+        self.connect_peer(config, addr.into(), server_name)
+    }
+
+    pub(crate) fn connect_peer(
+        &self,
+        config: ClientConfig,
+        peer: crate::proto::Peer,
+        server_name: &str,
+    ) -> Result<Connecting, ConnectError> {
         let mut endpoint = self.inner.state.lock();
         if endpoint.driver_lost || endpoint.recv_state.connections.close.is_some() {
             return Err(ConnectError::EndpointStopping);
@@ -584,8 +596,10 @@ impl Endpoint {
             // A server's preferred address is unreachable from a socket fixed to one peer.
             config.preferred_address_policy = PreferredAddressPolicy::Decline;
         }
-        let addr: SocketAddr = SocketAddress::from(addr).into_canonical_ip_addr().into();
-        if addr.is_ipv6() && !endpoint.ipv6 {
+        if let Some(addr) = peer.address()
+            && addr.is_ipv6()
+            && !endpoint.ipv6
+        {
             return Err(ConnectError::InvalidRemoteAddress(addr));
         }
 
@@ -601,7 +615,7 @@ impl Endpoint {
         let now = now();
         // A first attempt may be restarted once in another version (RFC 9368 §2.1).
         let restart = config.negotiation_offer.is_none().then(|| config.clone());
-        let (ch, conn) = match endpoint.inner.connect(now, config, addr, server_name) {
+        let (ch, conn) = match endpoint.inner.connect(now, config, peer, server_name) {
             Ok(registered) => registered,
             Err(error) => {
                 // The unused send handle and any socket it retired are dropped after unlocking.
@@ -630,7 +644,7 @@ impl Endpoint {
         drop(endpoint);
         driver.spawn(slot);
         Ok(match restart {
-            Some(config) => connecting.with_restart(self.clone(), config, addr, server_name),
+            Some(config) => connecting.with_restart(self.clone(), config, peer, server_name),
             None => connecting,
         })
     }
@@ -698,6 +712,14 @@ impl Endpoint {
             drop(socket);
             return Err(io::ErrorKind::NotConnected.into());
         }
+        if inner.sockets.live().is_some_and(|sockets| {
+            sockets.active().fixed_peer() == Some(crate::proto::Peer::Connected)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an established datagram association cannot rebind to a network socket",
+            ));
+        }
         if inner.preserve_ingress_transport {
             drop(inner);
             drop(socket);
@@ -755,7 +777,7 @@ impl Endpoint {
                 channel.inner.control(Control::Rebind(sender));
             }
         }
-        inner.ipv6 = addr.is_ipv6();
+        inner.ipv6 = addr.is_some_and(|addr| addr.is_ipv6());
         inner.payload_ceiling = ceiling;
         inner.fixed_peer = fixed_peer;
         if let Some(driver) = inner.driver.take() {
@@ -786,7 +808,7 @@ impl Endpoint {
             .lock()
             .sockets
             .live()
-            .map(|sockets| sockets.active().local_addr())
+            .and_then(|sockets| sockets.active().local_addr())
             .ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
 
@@ -2119,7 +2141,11 @@ impl EndpointRef {
         fixed_peer: bool,
     ) -> Self {
         let packet_budget = PacketBudget::new(inner.config().endpoint_receive_queue);
-        let recv_state = RecvState::new(socket.capabilities(), &inner);
+        let recv_state = RecvState::new(
+            (socket.fixed_peer() != Some(crate::proto::Peer::Connected))
+                .then(|| socket.capabilities()),
+            &inner,
+        );
         Self(Arc::new(EndpointInner {
             shared: Shared {
                 incoming: Notify::new(),
@@ -2203,6 +2229,96 @@ struct RecvState {
     forced_recv_allowance: Option<usize>,
 }
 
+/// Shared packet admission for network receives and complete tunnel messages.
+struct PacketDispatch<'a> {
+    endpoint: &'a mut crate::proto::Endpoint,
+    connections: &'a ConnectionSet,
+    budget: &'a PacketBudget,
+    now: Instant,
+    received: &'a mut u64,
+    dropped: &'a mut u64,
+}
+
+impl PacketDispatch<'_> {
+    fn deliver(
+        &mut self,
+        socket: &mut Socket,
+        peer: crate::proto::Peer,
+        local: Option<SocketAddr>,
+        ecn: Option<rama_quic_proto::EcnCodepoint>,
+        payload: impl AsRef<[u8]> + Into<BytesMut>,
+        progress: &mut PollProgress,
+    ) {
+        *self.received += 1;
+        // Charge the packet before parsing: a refused packet costs no engine
+        // work. Each admitted packet owns its backing bytes, so retaining one
+        // small packet never retains a whole coalesced receive allocation.
+        let Some(mut permit) = self.budget.reserve(payload.as_ref().len()) else {
+            *self.dropped += 1;
+            return;
+        };
+        let buf = payload.into();
+        let mut response_buffer = Vec::new();
+        match self
+            .endpoint
+            .handle(self.now, peer, local, ecn, buf, &mut response_buffer)
+        {
+            Some(DatagramEvent::NewConnection(incoming)) => {
+                if self.connections.close.is_some() {
+                    if let Some(transmit) = self.endpoint.refuse(incoming, &mut response_buffer) {
+                        respond(transmit, &response_buffer, socket);
+                    }
+                } else if permit.widen(INCOMING_OVERHEAD - PACKET_OVERHEAD) {
+                    // Charged until the application takes the attempt; it is
+                    // queued by the caller once this socket is released.
+                    progress.admitted.push((incoming, permit));
+                } else {
+                    // No room to hold the attempt; the peer retries.
+                    *self.dropped += 1;
+                    self.endpoint.ignore(incoming);
+                }
+            }
+            Some(DatagramEvent::ConnectionEvent(handle, event)) => {
+                progress.received_connection_packet = true;
+                // A connection that already drained has no channel; a
+                // saturated connection budget drops the packet here.
+                if let Some(channel) = self.connections.channels.get(&handle) {
+                    match permit.for_connection(&channel.budget) {
+                        Ok(permit) => {
+                            match channel.packets.send(QueuedPacket {
+                                event,
+                                _permit: permit,
+                            }) {
+                                Ok(()) => {}
+                                // The driver closed its queue on the way
+                                // out: the packet is for a connection that
+                                // is gone, not a receive drop.
+                                Err((_packet, Refusal::Closed)) => {}
+                                // Storage was refused although the budget
+                                // accepted the packet: a real receive drop,
+                                // counted once here and on the connection.
+                                Err((_packet, Refusal::Full)) => {
+                                    *self.dropped += 1;
+                                    channel.budget.count_drop();
+                                }
+                            }
+                        }
+                        Err(_permit) => *self.dropped += 1,
+                    }
+                }
+            }
+            Some(DatagramEvent::Response(transmit)) => {
+                respond(transmit, &response_buffer, socket);
+            }
+            Some(DatagramEvent::Retry(transmit)) => {
+                // Only a Retry that leaves needs its route kept for the return.
+                progress.retried |= respond(transmit, &response_buffer, socket);
+            }
+            None => {}
+        }
+    }
+}
+
 impl RecvState {
     fn start_recv_cycle(&self) -> WorkCycle {
         #[cfg(test)]
@@ -2212,9 +2328,12 @@ impl RecvState {
         self.recv_limiter.start_cycle(crate::driver::now)
     }
 
-    fn new(capabilities: DatagramCapabilities, endpoint: &crate::proto::Endpoint) -> Self {
-        let (slots, slot_size) = Self::receive_layout(capabilities, endpoint);
-        let recv_buf = vec![0; slots * slot_size];
+    fn new(capabilities: Option<DatagramCapabilities>, endpoint: &crate::proto::Endpoint) -> Self {
+        let size = capabilities.map_or(0, |caps| {
+            let (slots, slot_size) = Self::receive_layout(caps, endpoint);
+            slots * slot_size
+        });
+        let recv_buf = vec![0; size];
         Self {
             connections: ConnectionSet {
                 channels: FxHashMap::default(),
@@ -2264,6 +2383,48 @@ impl RecvState {
         budget: &PacketBudget,
         cycle: &mut WorkCycle,
     ) -> PollProgress {
+        let mut dispatch = PacketDispatch {
+            endpoint,
+            connections: &self.connections,
+            budget,
+            now,
+            received: &mut self.received_datagrams,
+            dropped: &mut self.dropped_packets,
+        };
+        if socket.fixed_peer() == Some(crate::proto::Peer::Connected) {
+            let mut progress = PollProgress::default();
+            while let Some(message) = socket.poll_message(cx) {
+                match message {
+                    Poll::Ready(Ok(bytes)) => {
+                        cycle.record_work(1);
+                        if bytes.len() as u64
+                            > dispatch.endpoint.config().get_max_udp_payload_size()
+                        {
+                            *dispatch.dropped += 1;
+                        } else if !bytes.is_empty() {
+                            dispatch.deliver(
+                                socket,
+                                crate::proto::Peer::Connected,
+                                None,
+                                None,
+                                bytes,
+                                &mut progress,
+                            );
+                        }
+                        if !cycle.allow_work(crate::driver::now) {
+                            progress.keep_going = true;
+                            break;
+                        }
+                    }
+                    Poll::Ready(Err(error)) => {
+                        progress.error = Some(error);
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+            return progress;
+        }
         let capabilities = socket.capabilities();
         if capabilities.min_receive_buffer_size > octets::kib(64) {
             return PollProgress {
@@ -2278,7 +2439,7 @@ impl RecvState {
         // Grow before receiving a group; a buffer sized for the first socket
         // would truncate valid groups from a later one. Keep the allocation for
         // subsequent polls and smaller-capability sockets.
-        let (slots, slot_size) = Self::receive_layout(capabilities, endpoint);
+        let (slots, slot_size) = Self::receive_layout(capabilities, dispatch.endpoint);
         let required = slots * slot_size;
         if self.recv_buf.len() < required {
             self.recv_buf = vec![0; required].into_boxed_slice();
@@ -2327,91 +2488,20 @@ impl RecvState {
                         if data.is_empty() {
                             continue;
                         }
-                        for segment in
-                            data.chunks(meta.segment_size.map_or(data.len(), |size| size.get()))
-                        {
-                            self.received_datagrams += 1;
-                            // Charge the packet before parsing: a refused packet costs no engine
-                            // work. Each admitted packet owns its backing bytes, so retaining one
-                            // small packet never retains a whole coalesced receive allocation.
-                            let Some(mut permit) = budget.reserve(segment.len()) else {
-                                self.dropped_packets += 1;
-                                continue;
-                            };
-                            let buf = BytesMut::from(segment);
-                            let mut response_buffer = Vec::new();
-                            // The receiving socket identifies the path's local side: its bound
-                            // port, and the datagram's destination ip when the platform reports
-                            // one (a wildcard bind without that metadata keeps an unspecified ip).
-                            let local = SocketAddr::new(
+                        let local = socket.local_addr().map(|bound| {
+                            SocketAddr::new(
                                 SocketAddress::from((meta.local.ip_addr, 0))
                                     .into_canonical_ip_addr()
                                     .ip_addr,
-                                socket.local_addr().port(),
-                            );
-                            match endpoint.handle(
-                                now,
-                                meta.peer.into_canonical_ip_addr().into(),
-                                Some(local),
-                                meta.ecn.and_then(proto_ecn),
-                                buf,
-                                &mut response_buffer,
-                            ) {
-                                Some(DatagramEvent::NewConnection(incoming)) => {
-                                    if self.connections.close.is_some() {
-                                        if let Some(transmit) =
-                                            endpoint.refuse(incoming, &mut response_buffer)
-                                        {
-                                            respond(transmit, &response_buffer, socket);
-                                        }
-                                    } else if permit.widen(INCOMING_OVERHEAD - PACKET_OVERHEAD) {
-                                        // Charged until the application takes the attempt; it is
-                                        // queued by the caller once this socket is released.
-                                        progress.admitted.push((incoming, permit));
-                                    } else {
-                                        // No room to hold the attempt; the peer retries.
-                                        self.dropped_packets += 1;
-                                        endpoint.ignore(incoming);
-                                    }
-                                }
-                                Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                                    progress.received_connection_packet = true;
-                                    // A connection that already drained has no channel; a
-                                    // saturated connection budget drops the packet here.
-                                    if let Some(channel) = self.connections.channels.get(&handle) {
-                                        match permit.for_connection(&channel.budget) {
-                                            Ok(permit) => {
-                                                match channel.packets.send(QueuedPacket {
-                                                    event,
-                                                    _permit: permit,
-                                                }) {
-                                                    Ok(()) => {}
-                                                    // The driver closed its queue on the way
-                                                    // out: the packet is for a connection that
-                                                    // is gone, not a receive drop.
-                                                    Err((_packet, Refusal::Closed)) => {}
-                                                    // Storage was refused although the budget
-                                                    // accepted the packet: a real receive drop,
-                                                    // counted once here and on the connection.
-                                                    Err((_packet, Refusal::Full)) => {
-                                                        self.dropped_packets += 1;
-                                                        channel.budget.count_drop();
-                                                    }
-                                                }
-                                            }
-                                            Err(_permit) => self.dropped_packets += 1,
-                                        }
-                                    }
-                                }
-                                Some(DatagramEvent::Response(transmit)) => {
-                                    respond(transmit, &response_buffer, socket);
-                                }
-                                Some(DatagramEvent::Retry(transmit)) => {
-                                    // Only a Retry that leaves needs its route kept for the return.
-                                    progress.retried |= respond(transmit, &response_buffer, socket);
-                                }
-                                None => {}
-                            }
+                                bound.port(),
+                            )
+                        });
+                        let peer = meta.peer.into_canonical_ip_addr().into();
+                        let ecn = meta.ecn.and_then(proto_ecn);
+                        for segment in
+                            data.chunks(meta.segment_size.map_or(data.len(), |size| size.get()))
+                        {
+                            dispatch.deliver(socket, peer, local, ecn, segment, &mut progress);
                         }
                     }
                 }
@@ -2444,7 +2534,7 @@ impl RecvState {
                     }
                     // A non-retaining socket already discarded the packet. Do
                     // not let network input enlarge the endpoint's allocation.
-                    self.dropped_packets += 1;
+                    *dispatch.dropped += 1;
                     cycle.record_work(1);
                     if !cycle.allow_work(crate::driver::now) {
                         progress.keep_going = true;

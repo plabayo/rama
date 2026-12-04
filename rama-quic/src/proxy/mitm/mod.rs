@@ -11,7 +11,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     extensions::{Extensions, ExtensionsRef},
     graceful::WeakScope,
-    io::{Bridge, DatagramIo, QuicIo},
+    io::{Bridge, DatagramIo, MessageIo, QuicIo},
     telemetry::tracing,
 };
 use rama_crypto::{
@@ -337,7 +337,10 @@ impl<Issuer, S, Ingress, Egress>
     for QuicMitmRelayService<Issuer, S>
 where
     Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
-    S: Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>, Error: Into<BoxError>>,
+    S: Service<
+            Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>,
+            Error: Into<BoxError>,
+        >,
     Ingress: DatagramSocket + ExtensionsRef,
     Egress: DatagramSocket,
 {
@@ -348,6 +351,57 @@ where
         &self,
         input: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
     ) -> impl Future<Output = Result<S::Output, BoxError>> + Send + '_ {
+        self.serve_association(input, std::convert::identity, Connection::into_client_path)
+    }
+}
+
+impl<Issuer, S, Ingress, Egress>
+    Service<InputWithQuicClientHello<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>>
+    for QuicMitmRelayService<Issuer, S>
+where
+    Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
+    S: Service<
+            Bridge<
+                QuicIo<Connection<crate::ConnectedPath>>,
+                QuicIo<Connection<crate::ConnectedPath>>,
+            >,
+            Error: Into<BoxError>,
+        >,
+    Ingress: rama_udp::ConnectedDatagrams + ExtensionsRef,
+    Egress: rama_udp::ConnectedDatagrams,
+{
+    type Output = S::Output;
+    type Error = BoxError;
+
+    fn serve(
+        &self,
+        input: InputWithQuicClientHello<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>,
+    ) -> impl Future<Output = Result<S::Output, BoxError>> + Send + '_ {
+        self.serve_association(
+            input,
+            Connection::into_connected,
+            Connection::into_connected,
+        )
+    }
+}
+
+impl<Issuer, S> QuicMitmRelayService<Issuer, S>
+where
+    Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
+{
+    fn serve_association<I, E, C, D, O>(
+        &self,
+        input: InputWithQuicClientHello<Bridge<I, E>>,
+        ingress_handle: fn(Connection) -> C,
+        egress_handle: fn(Connection) -> D,
+    ) -> impl Future<Output = Result<O, BoxError>> + Send + '_
+    where
+        I: RelayLeg + ExtensionsRef,
+        E: RelayLeg,
+        C: Send + 'static,
+        D: Send + 'static,
+        S: Service<Bridge<QuicIo<C>, QuicIo<D>>, Output = O, Error: Into<BoxError>>,
+    {
         // Fixed at hand-over, so a late first poll cannot renew the budget.
         let deadline = deadline_after(Instant::now(), self.relay.handshake_timeout);
         async move {
@@ -368,7 +422,6 @@ where
             let refuse_more = async {
                 while let Some(incoming) = endpoints[0].accept().await {
                     tracing::debug!(
-                        remote = %incoming.remote_address(),
                         "QUIC MITM refuses another connection on an established association"
                     );
                     incoming.refuse();
@@ -377,13 +430,88 @@ where
                 std::future::pending::<Result<S::Output, S::Error>>().await
             };
             let result = tokio::select! {
-                result = self.inner.serve(Bridge::quic(ingress, egress)) => result,
+                result = self.inner.serve(Bridge::quic(ingress_handle(ingress), egress_handle(egress))) => result,
                 result = refuse_more => result,
             };
             // The endpoints drive both connections until the inner service is done with them.
             drop(endpoints);
             result.map_err(Into::into)
         }
+    }
+}
+
+trait RelayLeg: Sized + Send + Sync + 'static {
+    fn accept_on(
+        self,
+        scope: WeakScope,
+        server: ServerConfig,
+        migration: Option<&QuicMitmIngress>,
+    ) -> Result<(Endpoint, Option<ingress::Attempt>), BoxError>;
+    fn origin_on(
+        self,
+        builder: crate::EndpointBuilder,
+    ) -> Result<(Endpoint, crate::proto::Peer), BoxError>;
+}
+
+impl<S: DatagramSocket> RelayLeg for DatagramIo<S> {
+    fn accept_on(
+        self,
+        scope: WeakScope,
+        server: ServerConfig,
+        migration: Option<&QuicMitmIngress>,
+    ) -> Result<(Endpoint, Option<ingress::Attempt>), BoxError> {
+        if let Some(migration) = migration {
+            let attempt = migration.accept(self, server)?;
+            Ok((attempt.endpoint(), Some(attempt)))
+        } else {
+            Ok((
+                Endpoint::build(scope)
+                    .with_server_config(server)
+                    .with_datagram_socket(self)?,
+                None,
+            ))
+        }
+    }
+
+    fn origin_on(
+        self,
+        builder: crate::EndpointBuilder,
+    ) -> Result<(Endpoint, crate::proto::Peer), BoxError> {
+        let socket = crate::driver::Socket::from_datagrams(self.into_inner())?;
+        let peer = socket.fixed_peer().ok_or_else(|| {
+            origin_refusal(
+                "origin-address",
+                std::io::Error::from(std::io::ErrorKind::NotConnected),
+            )
+        })?;
+        Ok((builder.on_socket(socket)?, peer))
+    }
+}
+
+impl<S: rama_udp::ConnectedDatagrams> RelayLeg for MessageIo<S> {
+    fn accept_on(
+        self,
+        scope: WeakScope,
+        server: ServerConfig,
+        _: Option<&QuicMitmIngress>,
+    ) -> Result<(Endpoint, Option<ingress::Attempt>), BoxError> {
+        let socket = crate::driver::Socket::connected(self.into_inner());
+        Ok((
+            Endpoint::build(scope)
+                .with_server_config(server)
+                .on_socket(socket)?,
+            None,
+        ))
+    }
+
+    fn origin_on(
+        self,
+        builder: crate::EndpointBuilder,
+    ) -> Result<(Endpoint, crate::proto::Peer), BoxError> {
+        Ok((
+            builder.on_socket(crate::driver::Socket::connected(self.into_inner()))?,
+            crate::proto::Peer::Connected,
+        ))
     }
 }
 
@@ -400,11 +528,11 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
         InputWithQuicClientHello {
             input: Bridge { ingress, egress },
             peeked,
-        }: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
+        }: InputWithQuicClientHello<Bridge<Ingress, Egress>>,
     ) -> Result<Established, BoxError>
     where
-        Ingress: DatagramSocket + ExtensionsRef,
-        Egress: DatagramSocket,
+        Ingress: RelayLeg + ExtensionsRef,
+        Egress: RelayLeg,
     {
         let hello = &peeked.client_hello;
         if hello.ext_alpn().is_none() {
@@ -462,15 +590,8 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
             origin: origin.clone(),
         }));
         server.set_transport_config(self.ingress_transport.clone());
-        let (ingress_endpoint, attempt) = if let Some(migration) = &self.migration_ingress {
-            let attempt = migration.accept(ingress, server)?;
-            (attempt.endpoint(), Some(attempt))
-        } else {
-            let endpoint = Endpoint::build(self.scope.clone())
-                .with_server_config(server)
-                .with_datagram_socket(ingress)?;
-            (endpoint, None)
-        };
+        let (ingress_endpoint, attempt) =
+            ingress.accept_on(self.scope.clone(), server, self.migration_ingress.as_ref())?;
         let ingress_connection = loop {
             let incoming = ingress_endpoint.accept().await.ok_or_else(|| {
                 BoxError::from_static_str("QUIC MITM ingress closed before accept")
@@ -644,7 +765,7 @@ struct OriginResolver<Issuer, Egress> {
 impl<Issuer, Egress> OriginResolver<Issuer, Egress>
 where
     Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
-    Egress: DatagramSocket,
+    Egress: RelayLeg,
 {
     async fn reach_origin(&self) -> Result<Arc<dyn crypto::ServerConfig>, BoxError> {
         let egress = self.egress.lock().take().ok_or_else(|| {
@@ -773,17 +894,12 @@ where
             None
         };
 
-        let origin = egress
-            .peer_addr()
-            .map_err(|error| origin_refusal("origin-address", error))?;
-        // QUIC bit greasing and the payload limit are endpoint-wide; a mirroring egress
-        // advertises them as its client did.
-        let endpoint = Endpoint::build(self.relay.scope.clone())
-            .maybe_with_config(endpoint_config)
-            .with_datagram_socket(egress)
+        let builder = Endpoint::build(self.relay.scope.clone()).maybe_with_config(endpoint_config);
+        let (endpoint, peer) = egress
+            .origin_on(builder)
             .map_err(|error| origin_refusal("origin-endpoint", error))?;
         let mut connecting = endpoint
-            .connect_with(client, origin.into(), &self.server_name.to_string())
+            .connect_peer(client, peer, &self.server_name.to_string())
             .map_err(|error| origin_refusal("origin-connect", error))?;
         let (connection, negotiated, origin_leaf, request) = if let Some(requested) = requested {
             tokio::select! {
@@ -951,7 +1067,7 @@ where
 impl<Issuer, Egress> crypto::ServerConfigResolver for OriginResolver<Issuer, Egress>
 where
     Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
-    Egress: DatagramSocket,
+    Egress: RelayLeg,
 {
     fn resolve(
         self: Arc<Self>,

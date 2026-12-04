@@ -1,3 +1,4 @@
+use crate::proto::Peer;
 use std::net::SocketAddr;
 use std::ops::Range;
 
@@ -24,10 +25,10 @@ pub(crate) enum ConnectionEventInner {
     /// The route a stateless reset for this identifier at this address would arrive by is now
     /// installed, so a datagram carrying that identifier may go to that address. The last field
     /// names the installation, and an acknowledgement naming any other one is stale.
-    ResetRouteInstalled(SocketAddr, u64, u64),
+    ResetRouteInstalled(Peer, u64, u64),
     /// The endpoint has no room to route a reset for this identifier at this address, so the
     /// route does not exist and the datagram waiting on it can never be sent.
-    ResetRouteRefused(SocketAddr, u64, u64),
+    ResetRouteRefused(Peer, u64, u64),
 }
 
 impl ConnectionEvent {
@@ -44,7 +45,7 @@ impl ConnectionEvent {
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
     pub(crate) now: Instant,
-    pub(crate) remote: SocketAddr,
+    pub(crate) remote: Peer,
     /// The local socket address the datagram arrived on (ip and port), when known. The ip may
     /// be unspecified for a wildcard-bound socket whose platform reports no destination address.
     pub(crate) local: Option<SocketAddr>,
@@ -103,10 +104,10 @@ pub(crate) enum EndpointEventInner {
     /// address: a stateless reset from there carrying this token belongs to it.
     /// A datagram carrying this identifier reached the network for this address: install the
     /// route a stateless reset would arrive by. The last field names the installation.
-    ResetTokenUsed(SocketAddr, u64, ResetToken, u64),
+    ResetTokenUsed(Peer, u64, ResetToken, u64),
     /// This identifier is no longer sent to this address: release that route. The last field names
     /// the installation being released, so a newer one is left in place.
-    ResetTokenReleased(SocketAddr, u64, ResetToken, u64),
+    ResetTokenReleased(Peer, u64, ResetToken, u64),
     /// The remote connection IDs with these sequence numbers were retired: their tokens no longer
     /// identify a reset for this connection.
     ResetTokensRetired(Range<u64>),

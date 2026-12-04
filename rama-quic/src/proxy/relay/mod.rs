@@ -176,7 +176,11 @@ impl QuicRelay {
         }
     }
 
-    async fn unidirectional(self, from: &Connection, to: &Connection) -> Result<(), BoxError> {
+    async fn unidirectional(
+        self,
+        from: &Connection<crate::ClientPath>,
+        to: &Connection<crate::ClientPath>,
+    ) -> Result<(), BoxError> {
         let mut work = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -200,7 +204,11 @@ impl QuicRelay {
         }
     }
 
-    async fn bidirectional(self, from: &Connection, to: &Connection) -> Result<(), BoxError> {
+    async fn bidirectional(
+        self,
+        from: &Connection<crate::ClientPath>,
+        to: &Connection<crate::ClientPath>,
+    ) -> Result<(), BoxError> {
         let mut work = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -213,7 +221,11 @@ impl QuicRelay {
         }
     }
 
-    async fn forward_datagrams(self, from: &Connection, to: &Connection) -> Result<(), BoxError> {
+    async fn forward_datagrams(
+        self,
+        from: &Connection<crate::ClientPath>,
+        to: &Connection<crate::ClientPath>,
+    ) -> Result<(), BoxError> {
         if !self.datagrams {
             return pending().await;
         }
@@ -226,7 +238,9 @@ impl QuicRelay {
     }
 }
 
-impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicRelay {
+impl<I: Send + Sync + 'static, E: Send + Sync + 'static>
+    Service<Bridge<QuicIo<Connection<I>>, QuicIo<Connection<E>>>> for QuicRelay
+{
     type Output = ();
     type Error = BoxError;
 
@@ -245,8 +259,10 @@ impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicRelay {
     /// transport errors belonging to that independent connection.
     fn serve(
         &self,
-        Bridge { ingress, egress }: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
+        Bridge { ingress, egress }: Bridge<QuicIo<Connection<I>>, QuicIo<Connection<E>>>,
     ) -> impl Future<Output = Result<(), BoxError>> + Send + '_ {
+        let ingress = ingress.map_inner(Connection::into_client_path);
+        let egress = egress.map_inner(Connection::into_client_path);
         let guard = CloseOnDrop {
             ingress,
             egress,
@@ -259,8 +275,8 @@ impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for QuicRelay {
 }
 
 struct CloseOnDrop {
-    ingress: QuicIo<Connection>,
-    egress: QuicIo<Connection>,
+    ingress: QuicIo<Connection<crate::ClientPath>>,
+    egress: QuicIo<Connection<crate::ClientPath>>,
     code: VarInt,
 }
 
@@ -271,7 +287,7 @@ impl Drop for CloseOnDrop {
     }
 }
 
-fn negotiated_alpn(connection: &Connection) -> Option<ApplicationProtocol> {
+fn negotiated_alpn(connection: &Connection<crate::ClientPath>) -> Option<ApplicationProtocol> {
     connection
         .extensions()
         .get_ref::<NegotiatedTlsParameters>()?
@@ -281,7 +297,7 @@ fn negotiated_alpn(connection: &Connection) -> Option<ApplicationProtocol> {
 }
 
 fn propagate_close(
-    to: &Connection,
+    to: &Connection<crate::ClientPath>,
     reason: ConnectionError,
     fallback: VarInt,
 ) -> Result<(), BoxError> {
@@ -295,10 +311,10 @@ fn propagate_close(
     Err(reason.into())
 }
 
-async fn relay_bidi(
+async fn relay_bidi<P>(
     mut recv: RecvStream,
     send: SendStream,
-    to: &Connection,
+    to: &Connection<P>,
     maximum: NonZeroUsize,
 ) -> Result<(), BoxError> {
     let mut request_reset = None;

@@ -36,6 +36,8 @@ use crate::{
     },
 };
 
+mod connected;
+
 pub(super) fn configs() -> (ClientConfig, ServerConfig) {
     configs_with_options(crate::test_helpers::options())
 }
@@ -6705,7 +6707,7 @@ async fn a_retirement_mid_descriptor_gives_up_only_the_unsent_suffix() {
             );
             assert_eq!(
                 matching[0].destination,
-                SocketAddress::from(taken.destination),
+                SocketAddress::from(taken.destination.network_address()),
                 "at the destination it was built for"
             );
         }
@@ -7899,7 +7901,7 @@ async fn socket_info_waits_for_the_new_path_to_be_validated() {
 
     // The server follows the client's new address but cannot validate it: its challenge waits.
     let moved = loopback_socket();
-    let moved_addr = moved.local_addr();
+    let moved_addr = moved.local_addr().unwrap();
     gate.close_for(SocketAddress::from(moved_addr));
     client.rebind_abstract(moved).unwrap();
     let mut stream = c.open_uni().await.unwrap();

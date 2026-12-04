@@ -321,7 +321,8 @@ async fn fixture_with_connections(profile: QuicProfile, connections: usize) -> F
         .ready(&endpoint_request)
         .await
         .unwrap()
-        .endpoint()
+        .network_endpoint()
+        .unwrap()
         .clone();
     let source = ConnectRequest::new(HostWithPort::localhost_domain_with_port(port))
         .with_application_protocol(Protocol::HTTPS);

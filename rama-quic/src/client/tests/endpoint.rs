@@ -42,7 +42,12 @@ async fn endpoint(
         input.extensions().insert(profile.clone());
     }
     let EstablishedClientConnection { input, conn } = shared.serve(input).await?;
-    Ok(conn.ready(&input).await?.endpoint().clone())
+    Ok(conn
+        .ready(&input)
+        .await?
+        .network_endpoint()
+        .unwrap()
+        .clone())
 }
 
 fn zero_cid_profile() -> QuicProfile {
@@ -304,7 +309,7 @@ async fn quic_endpoint_connector_dials_the_socket_peer() {
             .extensions()
             .insert(ConnectorTarget(HostWithPort::local_ipv4(9)));
         let connection = quic.serve(input).await.unwrap().conn;
-        assert_eq!(connection.remote_address(), peer);
+        assert_eq!(connection.remote_address(), Some(peer));
         let accepted = serve.await.unwrap();
         connection.close(0u32, b"test complete");
         accepted.close(0u32, b"test complete");
@@ -374,7 +379,7 @@ async fn quic_endpoint_connector_serves_the_proxy_route_its_socket_establishes()
         let input = ConnectRequest::new(HostWithPort::localhost_domain_with_port(443));
         input.extensions().insert(ProxyRoute::Proxy(proxy.clone()));
         let connection = quic.serve(input).await.unwrap().conn;
-        assert_eq!(connection.remote_address(), peer);
+        assert_eq!(connection.remote_address(), Some(peer));
         assert_eq!(
             connection
                 .extensions()
@@ -410,12 +415,20 @@ async fn managed_endpoints_reselect_final_connection_id_policy() {
     let final_endpoint = conn.ready(&input).await.unwrap();
     assert_ne!(
         early.local_addr().unwrap(),
-        final_endpoint.endpoint().local_addr().unwrap()
+        final_endpoint
+            .network_endpoint()
+            .unwrap()
+            .local_addr()
+            .unwrap()
     );
     let expected = endpoint(&shared, Some(&profile)).await.unwrap();
     assert_eq!(
         expected.local_addr().unwrap(),
-        final_endpoint.endpoint().local_addr().unwrap()
+        final_endpoint
+            .network_endpoint()
+            .unwrap()
+            .local_addr()
+            .unwrap()
     );
     early.shutdown().await;
     expected.shutdown().await;
@@ -459,7 +472,8 @@ async fn socket_endpoints_are_built_for_the_final_profile() {
         let accept = server.clone();
         let serve = spawn(async move { accept.accept().await.unwrap().await.unwrap() });
         let connection = ready
-            .endpoint()
+            .network_endpoint()
+            .unwrap()
             .connect_with(client(&identity), peer, "localhost")
             .unwrap()
             .await

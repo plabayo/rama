@@ -9,9 +9,10 @@ pub use admission::{
 
 mod peek;
 pub use peek::{
-    DEFAULT_QUIC_PEEK_LIMITS, DEFAULT_QUIC_PEEK_TIMEOUT, InputWithQuicClientHello,
-    NoQuicPeekRouting, NoQuicRejectError, PeekQuicClientHelloService, QuicPeekFallbackPolicy,
-    QuicPeekRejectedError, QuicPeekRejection, QuicPeekRoute, QuicPeekRouter,
+    ConnectedQuicPeek, DEFAULT_QUIC_PEEK_LIMITS, DEFAULT_QUIC_PEEK_TIMEOUT,
+    InputWithQuicClientHello, NoQuicPeekRouting, NoQuicRejectError, PeekQuicClientHelloService,
+    QuicPeekFallbackPolicy, QuicPeekRejectedError, QuicPeekRejection, QuicPeekRoute,
+    QuicPeekRouter,
 };
 
 mod relay;

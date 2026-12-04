@@ -22,7 +22,6 @@ use rama::{
             MaybeProxiedConnector, ProxiedRoute, ProxyRoute,
         },
         socket::opts::SocketOptions,
-        stream::Socket as _,
         tls::ApplicationProtocol,
     },
     proxy::masque::connect_udp::{
@@ -48,10 +47,7 @@ use rama::{
             selection::database::UserAgentDatabase,
         },
     },
-    udp::{
-        DatagramSenderExt as _, DatagramSocket as _, DatagramSocketExt as _, SendDatagram,
-        UdpPacketSocket, UdpSocketConfig, proxy::UdpConnector,
-    },
+    udp::{UdpPacketSocket, UdpSocketConfig, proxy::UdpConnector},
 };
 use tokio::{net::UdpSocket, sync::mpsc};
 
@@ -142,18 +138,13 @@ async fn tunnel(
 }
 
 async fn echo(socket: &mut ConnectUdpSocket, payload: &[u8]) {
-    let peer = socket.peer_addr().unwrap();
-    socket
-        .create_sender()
-        .send(SendDatagram::new(peer, payload))
-        .await
-        .unwrap();
-    let mut buffer = vec![0; 2048];
-    let metadata = timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+    use rama::udp::{ConnectedDatagramSender as _, ConnectedDatagrams};
+    socket.payload_sender().send_payload(payload).await.unwrap();
+    let received = timeout(Duration::from_secs(5), socket.recv_payload())
         .await
         .expect("echo within 5s")
         .unwrap();
-    assert_eq!(&buffer[..metadata.len], payload);
+    assert_eq!(received.as_ref(), payload);
 }
 
 const VERSIONS: [Version; 3] = [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3];
@@ -292,7 +283,7 @@ async fn mitm_relays_a_clients_own_authenticated_masque_session() {
                     .await
                     .unwrap();
                 let ep = Endpoint::build(WeakScope::detached())
-                    .with_datagram_socket(socket)
+                    .with_connected_datagrams(socket)
                     .unwrap();
                 let mut config = rama::quic::ClientConfig::try_from_rama_tls_with_provider(
                     &tls.with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect()),
@@ -301,11 +292,7 @@ async fn mitm_relays_a_clients_own_authenticated_masque_session() {
                 )
                 .unwrap();
                 config.set_transport_config(Arc::new(masque_quic_transport()));
-                let connection = ep
-                    .connect_with(config, own, "localhost")
-                    .unwrap()
-                    .await
-                    .unwrap();
+                let connection = ep.connect_with(config, "localhost").unwrap().await.unwrap();
                 let (mut client, task) = client::handshake::<Body, _>(
                     connection,
                     H3Config::default(),
@@ -803,7 +790,7 @@ fn tunneling_endpoints() -> QuicEndpointConnector<
 }
 
 /// A QUIC connection to the origin, directly or through `proxy`, keeping the peer's chain.
-async fn origin_connection(port: u16, proxy: Option<&str>) -> Connection {
+async fn origin_connection(port: u16, proxy: Option<&str>) -> Connection<rama::quic::ClientPath> {
     let tls = TlsClientConfig::new()
         .with_server_verify(ServerVerifyMode::Disable)
         .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect())

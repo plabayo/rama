@@ -120,6 +120,16 @@ pub struct InputWithQuicClientHello<Input> {
     pub peeked: PeekedClientHello,
 }
 
+impl<Input> InputWithQuicClientHello<Input> {
+    /// Transform the established input while keeping the ClientHello used to route it.
+    pub fn map_input<T>(self, f: impl FnOnce(Input) -> T) -> InputWithQuicClientHello<T> {
+        InputWithQuicClientHello {
+            input: f(self.input),
+            peeked: self.peeked,
+        }
+    }
+}
+
 /// An association peeked before its egress exists keeps its ClientHello once bridged, so the
 /// egress is created only for the associations a policy routes on.
 impl<S> DatagramBridgeInput for InputWithQuicClientHello<S>
@@ -137,10 +147,7 @@ where
     }
 
     fn bridge<Egress: Send + 'static>(self, egress: Egress) -> Self::Bridged<Egress> {
-        InputWithQuicClientHello {
-            input: Bridge::datagrams(self.input, egress),
-            peeked: self.peeked,
-        }
+        self.map_input(|ingress| Bridge::datagrams(ingress, egress))
     }
 }
 
@@ -457,6 +464,7 @@ impl<K: Clone, S: Clone, F: Clone, R: Clone> Clone for PeekQuicClientHelloServic
 impl<I, K, S, F, O, R> Service<I> for PeekQuicClientHelloService<K, S, F, R>
 where
     I: DatagramPeekInput + ExtensionsRef,
+    I::Socket: DatagramSocket,
     I::Mapped<PrefixedDatagramSocket<I::Socket>>: ExtensionsRef,
     K: KeyProvider + Send + Sync + 'static,
     S: Service<
@@ -500,39 +508,51 @@ where
             };
             let input =
                 input.map_peek_socket(|socket| PrefixedDatagramSocket::new(socket, retained));
-            let failure = peeked.as_ref().err().and_then(|reason| match reason {
-                QuicPeekRejection::NotQuic => None,
-                QuicPeekRejection::Malformed | QuicPeekRejection::UnsupportedVersion => {
-                    Some(PeekStopReason::Rejected)
-                }
-                QuicPeekRejection::Budget => Some(PeekStopReason::MaxPeekSizeReached),
-                QuicPeekRejection::Deadline | QuicPeekRejection::Cancelled => {
-                    Some(PeekStopReason::Cancelled)
-                }
-            });
-            match peeked {
-                Ok(client_hello) => {
-                    input.extensions().insert(ClientHelloPeekStatus::default());
-                    self.inner
-                        .serve(InputWithQuicClientHello {
-                            input,
-                            peeked: client_hello,
-                        })
-                        .await
-                        .map_err(Into::into)
-                }
-                Err(rejection) if self.fallback_policy.admits(rejection) => {
-                    input.extensions().insert(ClientHelloPeekStatus { failure });
-                    input.extensions().insert(rejection);
-                    self.fallback.serve(input).await.map_err(Into::into)
-                }
-                Err(rejection) => Err(QuicPeekRejectedError(rejection).into()),
-            }
+            self.dispatch(input, peeked).await
         }
     }
 }
 
 impl<K: KeyProvider, S, F, R> PeekQuicClientHelloService<K, S, F, R> {
+    async fn dispatch<I: ExtensionsRef + Send + 'static, O>(
+        &self,
+        input: I,
+        peeked: Result<PeekedClientHello, QuicPeekRejection>,
+    ) -> Result<O, BoxError>
+    where
+        S: Service<InputWithQuicClientHello<I>, Output = O, Error: Into<BoxError>>,
+        F: Service<I, Output = O, Error: Into<BoxError>>,
+    {
+        let failure = peeked.as_ref().err().and_then(|reason| match reason {
+            QuicPeekRejection::NotQuic => None,
+            QuicPeekRejection::Malformed | QuicPeekRejection::UnsupportedVersion => {
+                Some(PeekStopReason::Rejected)
+            }
+            QuicPeekRejection::Budget => Some(PeekStopReason::MaxPeekSizeReached),
+            QuicPeekRejection::Deadline | QuicPeekRejection::Cancelled => {
+                Some(PeekStopReason::Cancelled)
+            }
+        });
+        match peeked {
+            Ok(client_hello) => {
+                input.extensions().insert(ClientHelloPeekStatus::default());
+                self.inner
+                    .serve(InputWithQuicClientHello {
+                        input,
+                        peeked: client_hello,
+                    })
+                    .await
+                    .map_err(Into::into)
+            }
+            Err(rejection) if self.fallback_policy.admits(rejection) => {
+                input.extensions().insert(ClientHelloPeekStatus { failure });
+                input.extensions().insert(rejection);
+                self.fallback.serve(input).await.map_err(Into::into)
+            }
+            Err(rejection) => Err(QuicPeekRejectedError(rejection).into()),
+        }
+    }
+
     async fn peek<Socket: rama_udp::DatagramSocket, O: Send + 'static>(
         &self,
         socket: &mut Socket,
@@ -604,6 +624,78 @@ impl<K: KeyProvider, S, F, R> PeekQuicClientHelloService<K, S, F, R> {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Peeks QUIC on an established datagram association and replays its complete first flight.
+#[derive(Debug, Clone)]
+pub struct ConnectedQuicPeek<K, S, F>(PeekQuicClientHelloService<K, S, F>);
+
+impl<K, S, F> PeekQuicClientHelloService<K, S, F> {
+    pub fn over_connected_datagrams(self) -> ConnectedQuicPeek<K, S, F> {
+        ConnectedQuicPeek(self)
+    }
+}
+
+impl<K, S, F, I, O> Service<I> for ConnectedQuicPeek<K, S, F>
+where
+    I: DatagramPeekInput + ExtensionsRef,
+    I::Socket: rama_udp::ConnectedDatagrams,
+    I::Mapped<rama_udp::PrefixedConnectedDatagrams<I::Socket>>: ExtensionsRef,
+    K: KeyProvider + Send + Sync + 'static,
+    S: Service<
+            InputWithQuicClientHello<I::Mapped<rama_udp::PrefixedConnectedDatagrams<I::Socket>>>,
+            Output = O,
+            Error: Into<BoxError>,
+        >,
+    F: Service<
+            I::Mapped<rama_udp::PrefixedConnectedDatagrams<I::Socket>>,
+            Output = O,
+            Error: Into<BoxError>,
+        >,
+    O: Send + 'static,
+{
+    type Output = O;
+    type Error = BoxError;
+    fn serve(&self, mut input: I) -> impl Future<Output = Result<O, BoxError>> + Send {
+        use rama_udp::ConnectedDatagrams as _;
+        let peek = &self.0;
+        let deadline = deadline_after(Instant::now(), peek.peek_timeout);
+        let mut waiter = PeekWaiter::new()
+            .with_policy(peek.peek_policy)
+            .maybe_with_scope(scope_context(input.extensions()));
+        async move {
+            let mut retained = std::collections::VecDeque::new();
+            let mut inspector = if peek.retain_first_flight {
+                InitialPeek::new_with_first_flight(peek.limits, deadline.into_std())
+            } else {
+                InitialPeek::new(peek.limits, deadline.into_std())
+            };
+            let result = loop {
+                let read = std::future::poll_fn(|cx| input.peek_socket_mut().poll_recv(cx));
+                let payload = match waiter
+                    .wait_for(timeout_at(deadline, read), retained.len())
+                    .await
+                {
+                    Err(_) => {
+                        waiter.check::<PeekCutoffError>()?;
+                        break Err(QuicPeekRejection::Cancelled);
+                    }
+                    Ok(Err(_)) => break Err(QuicPeekRejection::Deadline),
+                    Ok(Ok(packet)) => packet?,
+                };
+                let parsed = inspector.inspect(Instant::now().into_std(), &payload, &peek.keys);
+                retained.push_back(payload);
+                match parsed {
+                    Ok(Some(hello)) => break Ok(hello),
+                    Ok(None) => (),
+                    Err(error) => break Err(rejection(&error)),
+                }
+            };
+            let input = input
+                .map_peek_socket(|leg| rama_udp::PrefixedConnectedDatagrams::new(leg, retained));
+            peek.dispatch(input, result).await
         }
     }
 }

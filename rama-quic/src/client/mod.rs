@@ -425,11 +425,11 @@ impl<E> QuicConnector<E> {
     async fn dial(
         &self,
         endpoint: ReadyClientEndpoint,
-        address: SocketAddr,
+        address: crate::proto::Peer,
         prepared: &Prepared,
     ) -> Result<(ReadyClientEndpoint, Connection), BoxError> {
-        let remote = endpoint.peer().unwrap_or(address);
-        let connecting = endpoint.endpoint().connect_with(
+        let remote = endpoint.peer.unwrap_or(address);
+        let connecting = endpoint.endpoint.connect_peer(
             prepared.config.clone(),
             remote,
             &prepared.server_name,
@@ -443,7 +443,7 @@ impl<E> QuicConnector<E> {
                     let offered = prepared.alpn_offered;
                     let policy = prepared.alpn_policy;
                     let identity = prepared.authenticated_identity.clone();
-                    endpoint.endpoint().spawn_connection_task(async move {
+                    endpoint.endpoint.spawn_connection_task(async move {
                         let result = match verifying.handshake_confirmed_inner().await {
                             Ok(()) => {
                                 check_negotiated_alpn(&verifying, served.as_ref(), offered, policy)
@@ -681,7 +681,7 @@ where
             .get_ref::<EstablishedProxyRoute>()
             .filter(|route| route.proxy_address() == Some(proxy))
             .cloned();
-        let (Some(route), Some(peer)) = (route, endpoint.peer()) else {
+        let (Some(route), Some(peer)) = (route, endpoint.peer) else {
             return Err(ConnectionError::local(
                 BoxError::from_static_str(
                     "no connector below this QUIC connector serves the proxy route",
@@ -756,7 +756,7 @@ where
                     .insert(ConnectorTarget(target.clone()));
                 let prepared = preparation.finish(&connected).await?;
                 let endpoint = endpoint.ready(&connected).await?;
-                let (endpoint, connection) = self.dial(endpoint, address, &prepared).await?;
+                let (endpoint, connection) = self.dial(endpoint, address.into(), &prepared).await?;
                 Ok((
                     endpoint,
                     Connected {
@@ -832,7 +832,10 @@ where
     async fn establish(
         &self,
         input: &ConnectRequest,
-    ) -> Result<EstablishedClientConnection<Connection, ConnectRequest>, ConnectionError> {
+    ) -> Result<
+        EstablishedClientConnection<Connection<crate::ClientPath>, ConnectRequest>,
+        ConnectionError,
+    > {
         self.check_attempt_policy(input)?;
         let target = input.connector_target().ok_or_else(|| {
             ConnectionError::local(
@@ -881,7 +884,7 @@ where
         }
         Ok(EstablishedClientConnection {
             input,
-            conn: connection,
+            conn: connection.into_client_path(),
         })
     }
 }
@@ -890,7 +893,7 @@ impl<E> Service<ConnectRequest> for QuicConnector<E>
 where
     E: ConnectorService<ConnectRequest, Connection = ClientEndpoint>,
 {
-    type Output = EstablishedClientConnection<Connection, ConnectRequest>;
+    type Output = EstablishedClientConnection<Connection<crate::ClientPath>, ConnectRequest>;
     type Error = ConnectionError;
 
     async fn serve(&self, input: ConnectRequest) -> Result<Self::Output, Self::Error> {

@@ -1,11 +1,23 @@
 //! Relay a client's own CONNECT-UDP session to its chosen proxy.
 //!
-//! These adapters validate successful responses without interpreting the proxy's URI
-//! template or resolving the UDP target. The chosen proxy validates requests and
-//! owns their error responses. Inner payloads and unknown capsules are
-//! forwarded opaquely. The carrier HTTP version is preserved.
+//! These adapters validate successful responses. A configured URI template can expose
+//! the requested target for policy. The chosen proxy resolves names, validates requests and
+//! owns their error responses. The default relay forwards datagrams and control
+//! capsules opaquely. Use [`ConnectUdpMitmRelay`] to inspect ordinary UDP
+//! within this same tunnel. The carrier HTTP version is preserved.
 
-use super::request::request_names_connect_udp;
+mod tunnel;
+pub use tunnel::{
+    ConnectUdpMitmRelay, ConnectUdpRelayBuffers, ConnectUdpServiceEnd, ConnectUdpTunnel,
+    TunnelDatagramSender, TunnelDatagramSocket, TunnelDatagrams,
+};
+
+#[cfg(test)]
+use super::ConnectUdpRequestMatcher;
+use super::{
+    ConnectUdpTargetHint, ConnectUdpTargetParser, InferConnectUdpTarget, TargetEvidence,
+    request::request_names_connect_udp,
+};
 use rama_core::{
     Layer, Service,
     error::BoxError,
@@ -16,6 +28,7 @@ use rama_core::{
         service::{ServiceMatch, ServiceMatcher},
     },
 };
+use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayExtensions;
 use rama_http::{
     Request, Response, StatusCode, Version,
     datagram::{
@@ -24,7 +37,9 @@ use rama_http::{
     },
     proto::ext::{HttpDatagrams, Protocol},
 };
+use rama_net::uri::Uri;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 fn selected<B: Send + 'static>(request: &Request<B>, matcher: &impl Matcher<Request<B>>) -> bool {
     // Most intercepted traffic is ordinary HTTP. Classify before allocating
@@ -77,12 +92,30 @@ pub fn relay(scope: impl Into<WeakScope>) -> HttpDatagramRelay {
 /// request and the validated acceptance response with [`HttpDatagrams`]. Refused
 /// responses pass through. Malformed successful handshakes fail before upgrading.
 /// HTTP/3 can use native QUIC DATAGRAM frames when negotiated or reliable Capsules.
+/// Supply [`ConnectUdpMitmRelay`] to inspect UDP while forwarding other tunnel messages.
 /// Use [`ConnectUdpMitmLayer`] to opt into the relay's datagram fallback instead
 /// of supplying a handler.
 #[derive(Debug, Clone)]
 pub struct ConnectUdpRelayRequestMatcher<S = HttpDatagramRelay, M = bool> {
     relay_svc: S,
     matcher: M,
+    target_parser: TargetParser,
+}
+
+#[derive(Debug, Clone)]
+enum TargetParser {
+    Inferred(InferConnectUdpTarget),
+    Custom(Arc<dyn ConnectUdpTargetParser>),
+}
+
+impl ConnectUdpTargetParser for TargetParser {
+    #[inline(always)]
+    fn parse_target(&self, uri: &Uri) -> Option<ConnectUdpTargetHint> {
+        match self {
+            Self::Inferred(parser) => parser.parse_target(uri),
+            Self::Custom(parser) => parser.parse_target(uri),
+        }
+    }
 }
 
 impl Default for ConnectUdpRelayRequestMatcher {
@@ -102,16 +135,30 @@ impl ConnectUdpRelayRequestMatcher {
 
 impl<S> ConnectUdpRelayRequestMatcher<S> {
     /// Use a relay service, optionally decorated with ordinary Rama layers.
+    /// The default [`InferConnectUdpTarget`] attaches a hint when the URI yields
+    /// an unambiguous target. Only a known template also sets [`ConnectUdpTunnel::target`].
     #[must_use]
     pub fn new(relay_svc: S) -> Self {
         Self {
             relay_svc,
             matcher: true,
+            target_parser: TargetParser::Inferred(InferConnectUdpTarget::default()),
         }
     }
 }
 
 impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
+    rama_utils::macros::generate_set_and_with! {
+        /// Replace the default [`InferConnectUdpTarget`] parser. A known
+        /// template supplies the requested target. Heuristics and custom parsers
+        /// can supply a [`ConnectUdpTargetHint`](super::ConnectUdpTargetHint).
+        /// Extraction failure leaves the tunnel eligible for selection.
+        pub fn target_extraction(mut self, parser: impl ConnectUdpTargetParser) -> Self {
+            self.target_parser = TargetParser::Custom(Arc::new(parser));
+            self
+        }
+    }
+
     /// Select sessions by destination, headers or connection metadata.
     /// A non-match leaves the request to other handlers; it does not deny access.
     /// Use HTTP policy middleware to reject a request before forwarding it.
@@ -123,6 +170,7 @@ impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
         ConnectUdpRelayRequestMatcher {
             relay_svc: self.relay_svc,
             matcher,
+            target_parser: self.target_parser,
         }
     }
 }
@@ -142,6 +190,17 @@ where
         request: Request<B>,
     ) -> Result<ServiceMatch<Request<B>, Self::Service>, Infallible> {
         let service = if selected(&request, &self.matcher) {
+            if let Some(hint) = self.target_parser.parse_target(request.uri()) {
+                let extensions = request.extensions();
+                let selected = &extensions
+                    .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
+                    .0;
+                if hint.evidence == TargetEvidence::KnownTemplate {
+                    selected.insert(hint.target.clone());
+                }
+                selected.insert(hint);
+            }
+
             Some(ConnectUdpRelayResponseMatcher {
                 version: request.version(),
                 relay_svc: self.relay_svc.clone(),

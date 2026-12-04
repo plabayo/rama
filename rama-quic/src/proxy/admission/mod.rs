@@ -418,6 +418,7 @@ impl<S> QuicAdmissionService<S> {
 impl<I, S> Service<I> for QuicAdmissionService<S>
 where
     I: DatagramPeekInput<Socket: Socket>,
+    I::Socket: rama_udp::DatagramSocket,
     S: Service<I, Error: Into<BoxError>>,
 {
     type Output = S::Output;

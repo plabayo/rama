@@ -184,6 +184,10 @@ impl CapsuleDecoder {
         }
     }
 
+    pub(super) fn forwarding_value(&self) -> bool {
+        matches!(self.state, State::Forward(remaining) if remaining > 0)
+    }
+
     fn observed_complete(&mut self) {
         if let Some(header) = self.observed_header.take()
             && let Some(observation) = &self.observation

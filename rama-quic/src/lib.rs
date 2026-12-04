@@ -114,14 +114,14 @@ mod driver;
 // The runtime: endpoints, connections, streams and the errors they report. Rama owns these
 // types; the engine that drives them and the TLS provider behind them stay private.
 pub use driver::{
-    Accept, AcceptBi, AcceptUni, BiStreamReservation, CloseLease, Connecting, Connection,
-    DEFAULT_SHUTDOWN_BUDGET, DEFAULT_SOCKET_BUFFER_SIZE, DatagramSendReady, DriverStats, Endpoint,
-    EndpointBuilder, EndpointRoute, EndpointRouteDirectory, EndpointRouteRegistration,
-    EndpointStats, Incoming, IncomingFuture, IncomingOutcome, LocalMigrationCapability,
-    MIN_UDP_PAYLOAD, OpenBi, OpenUni, PacketQueueStats, QuicConnectionInfo, ReadDatagram,
-    ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError, RetryError, SendDatagram,
-    SendDatagramError, SendStream, ShutdownOutcome, SocketCapacityError, StoppedError,
-    StreamHandle, WriteError, ZeroRttAccepted,
+    Accept, AcceptBi, AcceptUni, BiStreamReservation, ClientPath, CloseLease, ConnectedEndpoint,
+    ConnectedPath, Connecting, Connection, DEFAULT_SHUTDOWN_BUDGET, DEFAULT_SOCKET_BUFFER_SIZE,
+    DatagramSendReady, DriverStats, Endpoint, EndpointBuilder, EndpointRoute,
+    EndpointRouteDirectory, EndpointRouteRegistration, EndpointStats, Incoming, IncomingFuture,
+    IncomingOutcome, LocalMigrationCapability, MIN_UDP_PAYLOAD, NetworkPath, OpenBi, OpenUni,
+    PacketQueueStats, QuicConnectionInfo, ReadDatagram, ReadError, ReadExactError, ReadToEndError,
+    RecvStream, ResetError, RetryError, SendDatagram, SendDatagramError, SendStream,
+    ShutdownOutcome, SocketCapacityError, StoppedError, StreamHandle, WriteError, ZeroRttAccepted,
 };
 
 #[cfg(fuzzing)]

@@ -180,11 +180,16 @@ impl Pair {
                 self.last_spin = spin;
             }
             if let Some(ref socket) = self.client.socket {
-                socket.send_to(&buffer, packet.destination).unwrap();
+                socket
+                    .send_to(&buffer, packet.destination.network_address())
+                    .unwrap();
             }
-            if self.server.accepts(packet.destination) {
+            if self.server.accepts(packet.destination.network_address()) {
                 let ecn = set_congestion_experienced(packet.ecn, self.congestion_experienced);
-                let to = (!self.server.hide_local).then_some(packet.destination);
+                let to = packet
+                    .destination
+                    .address()
+                    .filter(|_| !self.server.hide_local);
                 let mut datagram: BytesMut = buffer.as_ref().into();
                 if let Some(tamper) = self.server.tamper_inbound.as_mut() {
                     tamper(&mut datagram);
@@ -212,11 +217,16 @@ impl Pair {
                 continue;
             }
             if let Some(ref socket) = self.server.socket {
-                socket.send_to(&buffer, packet.destination).unwrap();
+                socket
+                    .send_to(&buffer, packet.destination.network_address())
+                    .unwrap();
             }
-            if self.client.accepts(packet.destination) {
+            if self.client.accepts(packet.destination.network_address()) {
                 let ecn = set_congestion_experienced(packet.ecn, self.congestion_experienced);
-                let to = (!self.client.hide_local).then_some(packet.destination);
+                let to = packet
+                    .destination
+                    .address()
+                    .filter(|_| !self.client.hide_local);
                 let mut datagram: BytesMut = buffer.as_ref().into();
                 if let Some(tamper) = self.client.tamper_inbound.as_mut() {
                     tamper(&mut datagram);
@@ -419,7 +429,7 @@ impl Sent {
         let packets = walk_packets(buffer);
         Self {
             local: packet.local,
-            to: packet.destination,
+            to: packet.destination.network_address(),
             cid: packet.cid_used,
             bytes: packet_size(packet, buffer),
             first_byte: buffer[0],

@@ -70,7 +70,7 @@ async fn hop(version: Version, allow: [bool; 2], enabled: [bool; 2], preferred: 
         let mut server_config = server_config.clone();
         let (advertised, preferred) = if preferred {
             let (socket, log) = capture();
-            let addr = socket.local_addr();
+            let addr = socket.local_addr().unwrap();
             let SocketAddr::V4(v4) = addr else {
                 panic!("IPv4 fixture")
             };
@@ -236,7 +236,7 @@ async fn spin_real_udp_stream_survives_rebind_cid_retirement_and_preferred_addre
                 } else {
                     capture()
                 };
-                let mut moved_addr = moved.local_addr();
+                let mut moved_addr = moved.local_addr().unwrap();
                 moved_addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
                 hop.client_endpoint.rebind_abstract(moved).unwrap();
                 let mut before_retirement = None;

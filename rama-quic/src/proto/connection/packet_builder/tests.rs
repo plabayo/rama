@@ -61,7 +61,12 @@ fn jumbo_initial_uses_wide_length_varint() {
             );
             let now = Instant::now();
             let (_, mut conn) = endpoint
-                .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+                .connect(
+                    now,
+                    config,
+                    "[::1]:4433".parse::<std::net::SocketAddr>().unwrap(),
+                    "localhost",
+                )
                 .unwrap();
             let mut buffer = Vec::new();
             let transmit = conn

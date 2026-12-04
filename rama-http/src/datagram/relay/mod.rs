@@ -140,11 +140,82 @@ where
 
     fn serve(
         &self,
+        bridge: BridgeIo<L, R>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
+        self.serve_with_sources(bridge, Carrier, Carrier)
+    }
+}
+
+/// Ordered input from one relay hop. The reader
+/// finishes a streamed capsule value before polling native datagrams again.
+pub struct DatagramRelayReader<'a, T> {
+    receiver: &'a mut SessionReceiver<T>,
+    progress: Option<&'a Progress>,
+}
+
+impl<T: AsyncRead> DatagramRelayReader<'_, T> {
+    /// Receive the next relay event, or `None` at clean end of input.
+    pub async fn recv(&mut self) -> Result<Option<SessionEvent>, SessionError> {
+        self.receiver.recv_ordered().await
+    }
+
+    /// Count a payload delivered to a local consumer toward the shared idle
+    /// timeout. The relay already counts events forwarded to the opposite hop.
+    pub fn record_delivery(&self) {
+        if let Some(progress) = self.progress {
+            progress.activity.record();
+        }
+    }
+
+    /// Abort this hop's stream after a protocol-specific framing violation.
+    pub fn abort_malformed(&self) {
+        self.receiver.abort_malformed();
+    }
+}
+
+/// A source of events for one forwarding direction. Implement this to select
+/// or replace protocol data while the relay owns framing, writes and shutdown.
+/// Return original events to preserve their delivery semantics. For generated
+/// datagrams, [`DatagramTransport::Native`] selects native delivery when
+/// negotiated, falling back to a DATAGRAM capsule on a capsule-only hop.
+pub trait DatagramRelaySource<T>: Send {
+    /// Return the next event for the opposite hop. While a streamed capsule
+    /// value is in progress, return only its chunks.
+    fn next_event(
+        &mut self,
+        receiver: &mut DatagramRelayReader<'_, T>,
+        in_capsule: bool,
+    ) -> impl Future<Output = Result<Option<SessionEvent>, SessionError>> + Send;
+}
+
+struct Carrier;
+
+impl<T: AsyncRead + Send> DatagramRelaySource<T> for Carrier {
+    async fn next_event(
+        &mut self,
+        receiver: &mut DatagramRelayReader<'_, T>,
+        _in_capsule: bool,
+    ) -> Result<Option<SessionEvent>, SessionError> {
+        receiver.recv().await
+    }
+}
+
+impl HttpDatagramRelay {
+    /// Run the normal relay with a distinct event source for each direction.
+    /// Each source reads its own carrier. The relay is the sole writer on each hop.
+    pub fn serve_with_sources<L, R>(
+        &self,
         Bridge {
             ingress: left,
             egress: right,
         }: BridgeIo<L, R>,
-    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
+        ingress_source: impl DatagramRelaySource<rama_core::io::ByteIo<L>>,
+        egress_source: impl DatagramRelaySource<rama_core::io::ByteIo<R>>,
+    ) -> impl Future<Output = Result<DatagramRelayOutcome, SessionError>> + Send
+    where
+        L: Io + Unpin + ExtensionsRef,
+        R: Io + Unpin + ExtensionsRef,
+    {
         // Reserve only each stream's own abort handle, never its parent connection's.
         // Construct the guard before the first poll so cancellation also covers setup.
         let abort_left = left.extensions().get_arc::<AbortIo>();
@@ -172,12 +243,14 @@ where
                 &scope,
                 close_timeout,
                 forward(
+                    ingress_source,
                     left_receive,
                     right_send,
                     prefer_native,
                     progress.as_ref().map(Forwarding::new),
                 ),
                 forward(
+                    egress_source,
                     right_receive,
                     left_send,
                     prefer_native,
@@ -330,6 +403,7 @@ async fn finish<L, R: AsyncWrite>(ended: Ended<L, R>) -> Result<(), SessionError
 /// Forward one direction until its input ends, which leaves its halves to [`finish`], or
 /// its destination closed.
 async fn forward<L: AsyncRead, R: AsyncWrite>(
+    mut source: impl DatagramRelaySource<L>,
     mut receive: SessionReceiver<L>,
     mut send: SessionSender<R>,
     prefer_native: bool,
@@ -337,17 +411,22 @@ async fn forward<L: AsyncRead, R: AsyncWrite>(
 ) -> Result<(DatagramRelayDirection, Ended<L, R>), SessionError> {
     let mut result = DatagramRelayDirection::default();
     let mut remaining = 0_u64;
+    let mut reader = DatagramRelayReader {
+        receiver: &mut receive,
+        progress: progress.as_ref().map(|guard| guard.0),
+    };
     loop {
         tokio::task::consume_budget().await;
-        let event = if remaining == 0 {
-            receive.recv().await?
-        } else {
-            // Reliable fallback must not splice a datagram into an opaque value.
-            receive.recv_reliable().await?
-        };
+        let event = source.next_event(&mut reader, remaining != 0).await?;
         let Some(event) = event else {
+            if remaining != 0 {
+                return Err(SessionError::CapsuleLengthMismatch);
+            }
             return Ok((result, Some((receive, send))));
         };
+        if remaining != 0 && !matches!(event, SessionEvent::UnknownCapsuleData(_)) {
+            return Err(SessionError::CapsuleInProgress);
+        }
         let sent =
             forward_event(&mut send, event, prefer_native, &mut result, &mut remaining).await;
         match sent {

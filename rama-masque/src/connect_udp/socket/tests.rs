@@ -104,6 +104,101 @@ async fn recv(
 }
 
 #[tokio::test]
+async fn standalone_client_routes_by_association_and_keeps_hostname_metadata() {
+    use crate::connect_udp::ConnectUdpTarget;
+    use rama_net::stream::SocketInfo;
+    use rama_udp::{ConnectedDatagramSender as _, ConnectedDatagrams as _};
+
+    for (name, address) in [
+        ("one.example", None),
+        ("two.example", None),
+        ("127.0.0.1", Some(PEER)),
+        ("::ffff:127.0.0.1", Some(PEER)),
+    ] {
+        let target = ConnectUdpTarget::from_template_values(name, "443").unwrap();
+        let (a, b) = tokio::io::duplex(128);
+        let mut tunnel = ConnectUdpSocket::from_client_session(
+            &Scope::new(),
+            HttpDatagramSession::with_config(ServiceInput::new(a), session_config()),
+            target.clone(),
+            ConnectUdpSocketConfig::default(),
+        );
+        let mut proxy = HttpDatagramSession::with_config(ServiceInput::new(b), session_config());
+
+        assert_eq!(
+            tunnel.extensions().self_get_ref::<ConnectUdpTarget>(),
+            Some(&target)
+        );
+        assert!(tunnel.extensions().self_get_ref::<SocketInfo>().is_none());
+        assert_eq!(
+            tunnel.local_addr().unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+        assert_eq!(tunnel.peer_addr().ok(), address);
+        let mut sender = tunnel.create_sender();
+        let err = sender
+            .send(SendDatagram::new(PEER, b"addressed"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DatagramError::Io(e) if e.kind() == io::ErrorKind::AddrNotAvailable));
+        tunnel
+            .payload_sender()
+            .send_payload(name.as_bytes())
+            .await
+            .unwrap();
+        let Some(SessionEvent::Datagram { payload, .. }) = proxy.recv().await.unwrap() else {
+            panic!("expected UDP")
+        };
+        assert_eq!(payload, context0(name.as_bytes()));
+        proxy.send_datagram(context0(b"")).await.unwrap();
+        let err = tunnel.recv(&mut [0; 8]).await.unwrap_err();
+        assert!(matches!(err, DatagramError::Io(e) if e.kind() == io::ErrorKind::AddrNotAvailable));
+        assert!(tunnel.recv_payload().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn handing_a_prefixed_tunnel_to_a_connector_preserves_its_complete_messages() {
+    use rama_udp::{
+        ConnectedDatagrams as _, DatagramTransport, PrefixedDatagramSocket, RetainedDatagram,
+    };
+    use std::num::NonZeroUsize;
+
+    let (tunnel, mut peer) = pair(Default::default());
+    let retained = |payload: &'static [u8], segment_size: Option<usize>, truncated| {
+        let mut metadata = DatagramMetadata::empty();
+        metadata.len = payload.len();
+        metadata.original_len = payload.len();
+        metadata.segment_size = segment_size.and_then(NonZeroUsize::new);
+        metadata.truncated = truncated;
+        RetainedDatagram {
+            payload: Bytes::from_static(payload),
+            metadata,
+        }
+    };
+    let socket = PrefixedDatagramSocket::new(
+        tunnel,
+        [
+            retained(b"abcde", Some(2), false),
+            retained(b"x", None, true),
+            retained(b"", None, false),
+        ],
+    );
+    let DatagramTransport::Connected(mut messages) = socket.into_transport() else {
+        panic!("wrapped tunnel lost its association");
+    };
+    peer.send_datagram(context0(b"live")).await.unwrap();
+    for expected in [b"ab".as_slice(), b"cd", b"e"] {
+        assert_eq!(messages.recv_payload().await.unwrap().as_ref(), expected);
+    }
+    assert!(
+        matches!(messages.recv_payload().await, Err(DatagramError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert!(messages.recv_payload().await.unwrap().is_empty());
+    assert_eq!(messages.recv_payload().await.unwrap().as_ref(), b"live");
+}
+
+#[tokio::test]
 async fn payloads_travel_with_context_zero_both_ways() {
     let (mut socket, mut peer) = pair(ConnectUdpSocketConfig::default());
     socket

@@ -34,13 +34,13 @@ struct ObservedRelay {
     policy: Option<crate::proxy::QuicMigrationLayer>,
 }
 
-impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection>>> for ObservedRelay {
+impl Service<Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>> for ObservedRelay {
     type Output = ();
     type Error = BoxError;
 
     async fn serve(
         &self,
-        input: Bridge<QuicIo<Connection>, QuicIo<Connection>>,
+        input: Bridge<QuicIo<Connection>, QuicIo<Connection<crate::ClientPath>>>,
     ) -> Result<(), BoxError> {
         self.connections.lock().push(input.ingress.clone());
         let relay = QuicRelay::new(VarInt::from_u32(1));

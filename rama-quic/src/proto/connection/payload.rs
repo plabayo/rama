@@ -1,6 +1,7 @@
 //! The frames of an established packet: what each one means for this connection, and the
 //! identifiers a NEW_CONNECTION_ID brings with it.
 
+use crate::proto::Peer;
 use std::net::SocketAddr;
 
 use rama_core::telemetry::tracing::{debug, trace, trace_span};
@@ -157,7 +158,7 @@ impl Connection {
     pub(super) fn process_payload(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         number: u64,
         packet: Packet,
@@ -614,7 +615,7 @@ mod tests {
         let moved = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 47_312, 0, 0));
         let number = conn.spaces[SpaceId::Data].rx_packet;
         conn.deferred_migration = Some(DeferredMigration {
-            remote: moved,
+            remote: crate::proto::Peer::Network(moved),
             local: Some(alt),
             received_dcid: conn.handshake_cid,
             number,

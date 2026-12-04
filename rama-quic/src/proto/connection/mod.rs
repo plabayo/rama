@@ -1,3 +1,4 @@
+use crate::proto::Peer;
 #[cfg(all(
     any(fuzzing, test),
     any(
@@ -202,7 +203,7 @@ pub(crate) struct Connection {
     path: PathData,
     /// The peer address of the last path that passed validation, kept across a move to a
     /// path that has not: the address the attempt came from until one has.
-    proven_remote: SocketAddr,
+    proven_remote: Peer,
     /// Incremented every time we see a new path
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
@@ -383,7 +384,7 @@ impl Connection {
         init_cid: ConnectionId,
         loc_cid: ConnectionId,
         rem_cid: ConnectionId,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         crypto: Box<dyn crypto::Session>,
         cid_len: usize,

@@ -86,7 +86,7 @@ async fn exchange(client_ciphers: Option<Vec<CipherSuite>>, port: u16) -> (Answe
             .into_layer(service_fn(
                 async |Bridge { ingress, egress }: Bridge<
                     QuicIo<Connection>,
-                    QuicIo<Connection>,
+                    QuicIo<Connection<crate::ClientPath>>,
                 >| {
                     egress.handshake_confirmed().await?;
                     ingress.handshake_confirmed().await?;

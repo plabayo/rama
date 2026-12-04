@@ -20,6 +20,40 @@ use super::*;
 use crate::proto::crypto::{AeadKey, HandshakeTokenKey};
 
 #[test]
+fn retry_proof_is_specific_to_its_established_association() {
+    use crate::proto::token::{IncomingToken, RetryBinding, Token, TokenPayload};
+    use rama_quic_proto::packet::{InitialHeader, PacketNumber};
+
+    let config = server_config();
+    let issued_to = RetryBinding::Association(17);
+    let sealed = Token::new(
+        TokenPayload::Retry {
+            address: issued_to,
+            orig_dst_cid: ConnectionId::new(&[1; 8]),
+            issued: config.time_source.now(),
+            version: Version::V1,
+        },
+        &mut rand::rng(),
+    )
+    .encode(&*config.token_key)
+    .unwrap();
+    let header = InitialHeader {
+        dst_cid: ConnectionId::new(&[2; 8]),
+        src_cid: ConnectionId::new(&[3; 8]),
+        token: sealed.into(),
+        number: PacketNumber::U8(0),
+        version: Version::V1.to_wire().unwrap(),
+    };
+
+    let proof = IncomingToken::from_header(&header, &config, issued_to).unwrap();
+    assert!(proof.validated);
+    assert_eq!(proof.orig_dst_cid, ConnectionId::new(&[1; 8]));
+    IncomingToken::from_header(&header, &config, RetryBinding::Association(18)).unwrap_err();
+    IncomingToken::from_header(&header, &config, SocketAddr::from(([127, 0, 0, 1], 443)))
+        .unwrap_err();
+}
+
+#[test]
 fn stateless_retry() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -1002,7 +1036,12 @@ fn oversized_cached_initial_token() {
             );
             let now = Instant::now();
             let (_, mut conn) = endpoint
-                .connect(now, config, "[::1]:4433".parse().unwrap(), "localhost")
+                .connect(
+                    now,
+                    config,
+                    "[::1]:4433".parse::<std::net::SocketAddr>().unwrap(),
+                    "localhost",
+                )
                 .unwrap();
             // A token from an earlier connection is optional (RFC 9000 §8.1.3): one that leaves
             // no room is left out, and the first flight goes without it.
@@ -1045,7 +1084,7 @@ fn retried_client_after(
     token_len: usize,
     delay: Duration,
 ) -> (Connection, Instant, Option<Instant>) {
-    let address = "[::1]:4433".parse().unwrap();
+    let address = "[::1]:4433".parse::<std::net::SocketAddr>().unwrap();
     let mut endpoint = Endpoint::new(
         Arc::new(EndpointConfig::try_with_rand_key().unwrap()),
         None,
@@ -1168,7 +1207,7 @@ fn retry_token_and_scid_of_the_reported_size_end_the_attempt() {
 fn retry_source_must_change_the_initial_destination() {
     for version in [Version::V1, Version::V2] {
         for same_cid in [true, false] {
-            let address = "[::1]:4433".parse().unwrap();
+            let address = "[::1]:4433".parse::<std::net::SocketAddr>().unwrap();
             let mut endpoint = Endpoint::new(
                 Arc::new(EndpointConfig::try_with_rand_key().unwrap()),
                 None,

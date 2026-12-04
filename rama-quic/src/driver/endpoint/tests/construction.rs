@@ -395,7 +395,7 @@ async fn an_ipv6_only_wildcard_receiver_does_not_cover_ipv4() {
         .await
         .unwrap();
     let mut socket = Socket::new(packet).unwrap();
-    let port = socket.local_addr().port();
+    let port = socket.local_addr().unwrap().port();
     let peer = tokio::net::UdpSocket::bind(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0))
         .await
         .unwrap();

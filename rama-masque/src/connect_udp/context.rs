@@ -53,6 +53,14 @@ pub(crate) fn context_id_len(datagram: &[u8]) -> Option<usize> {
     Some(datagram.len() - rest.len())
 }
 
+/// Test the UDP limit from the retained Context ID and a capsule's declared length.
+pub(super) fn oversized_udp(prefix: &[u8], length: u64) -> bool {
+    decode_context_payload(prefix).is_ok_and(|(id, rest)| {
+        id == ContextId::UDP
+            && length.saturating_sub((prefix.len() - rest.len()) as u64) > MAX_UDP_PAYLOAD as u64
+    })
+}
+
 /// Append a context-0 HTTP Datagram payload carrying `payload`.
 ///
 /// Payloads above [`MAX_UDP_PAYLOAD`] are refused and nothing is written.
@@ -104,6 +112,24 @@ mod tests {
                 "{datagram:?}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_capsule_checks_payload_length_after_the_context_id() {
+        for prefix in [
+            &[0][..],
+            &[0x40, 0],
+            &[0x80, 0, 0, 0],
+            &[0xc0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let at_limit = MAX_UDP_PAYLOAD as u64 + prefix.len() as u64;
+            // A retained prefix can include the first UDP bytes as well.
+            let prefix = [prefix, b"udp"].concat();
+            assert!(!oversized_udp(&prefix, at_limit));
+            assert!(oversized_udp(&prefix, at_limit + 1));
+        }
+        assert!(!oversized_udp(&[0x40, 1], u64::MAX));
+        assert!(!oversized_udp(&[], u64::MAX));
     }
 
     #[test]

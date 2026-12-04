@@ -4,12 +4,14 @@ use std::{
     num::NonZeroU16,
 };
 
-use rama_net::address::{Domain, Host};
+use rama_core::extensions::Extension;
+use rama_net::address::{Domain, Host, SocketAddress};
 
 /// The UDP target of a CONNECT-UDP tunnel ([RFC 9298 §3]).
 ///
 /// [RFC 9298 §3]: https://datatracker.ietf.org/doc/html/rfc9298#section-3
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Extension)]
+#[extension(scope(connection))]
 pub struct ConnectUdpTarget {
     /// A DNS name or IP literal.
     pub host: Host,
@@ -52,6 +54,15 @@ impl ConnectUdpTarget {
     #[must_use]
     pub fn new(host: Host, port: NonZeroU16) -> Self {
         Self { host, port }
+    }
+
+    /// The requested socket address for an IP literal. Hostnames are resolved by the proxy.
+    #[must_use]
+    pub fn socket_peer(&self) -> Option<SocketAddress> {
+        match self.host {
+            Host::Address(ip) => Some(SocketAddress::new(ip.to_canonical(), self.port.get())),
+            _ => None,
+        }
     }
 
     /// Parse decoded `target_host` and `target_port` template values.

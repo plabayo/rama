@@ -1,5 +1,7 @@
+use crate::proto::Peer;
 use rama_quic_proto::{ConnectionId, ResetToken, TransportError, frame::NewConnectionId};
 use rama_utils::collections::smallvec::{SmallVec, smallvec};
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::Range;
 
@@ -27,7 +29,7 @@ pub(crate) struct RemCid {
 /// address.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct Association {
-    pub(crate) remote: SocketAddr,
+    pub(crate) remote: Peer,
     /// Where this route stands with the endpoint. One value, so that learning a token, being
     /// confirmed and being replaced cannot disagree with each other.
     state: RouteState,
@@ -103,12 +105,12 @@ impl RouteDelta {
 /// association a role owns is never displaced.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct OwnedRemotes {
-    pub(crate) current: Option<SocketAddr>,
-    pub(crate) fallback: Option<SocketAddr>,
+    pub(crate) current: Option<Peer>,
+    pub(crate) fallback: Option<Peer>,
 }
 
 impl OwnedRemotes {
-    pub(crate) fn owns(&self, remote: SocketAddr) -> bool {
+    pub(crate) fn owns(&self, remote: Peer) -> bool {
         self.current == Some(remote) || self.fallback == Some(remote)
     }
 }
@@ -122,7 +124,7 @@ impl RemCid {
 
     /// The token a stateless reset from `remote` must carry to reset us with this identifier, or
     /// `None` when nothing has gone out with it towards that address.
-    pub(crate) fn used_reset_token(&self, remote: SocketAddr) -> Option<ResetToken> {
+    pub(crate) fn used_reset_token(&self, remote: Peer) -> Option<ResetToken> {
         self.reset_token.filter(|_| self.is_sent_to(remote))
     }
 
@@ -133,7 +135,8 @@ impl RemCid {
     }
 
     /// Whether a datagram carrying this identifier has gone out towards `remote`.
-    pub(crate) fn is_sent_to(&self, remote: SocketAddr) -> bool {
+    pub(crate) fn is_sent_to(&self, remote: impl Into<Peer>) -> bool {
+        let remote = remote.into();
         self.associations()
             .any(|assoc| assoc.remote == remote && assoc.sent)
     }
@@ -149,7 +152,7 @@ impl RemCid {
 
     /// Whether this identifier may be sent to `remote`: the route has to exist first, and an
     /// identifier with no token has no route to wait for.
-    pub(crate) fn is_installed_for(&self, remote: SocketAddr) -> bool {
+    pub(crate) fn is_installed_for(&self, remote: Peer) -> bool {
         if self.reset_token.is_none() {
             // No token means no route for a reset to arrive by, so there is nothing to wait for.
             return true;
@@ -177,7 +180,7 @@ impl RemCid {
     /// not as nothing to do.
     fn route_to(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         generation: u64,
         sent: bool,
         token_known: bool,
@@ -828,10 +831,7 @@ impl CidQueue {
     /// The tokens that can reset this connection: one for every identifier a datagram has
     /// actually gone out with and that is not retired (RFC 9000 §10.3.1). An identifier that only
     /// changed role, or one moved aside before anything was sent with it, is not among them.
-    pub(crate) fn used_reset_tokens(
-        &self,
-        remote: SocketAddr,
-    ) -> impl Iterator<Item = ResetToken> + '_ {
+    pub(crate) fn used_reset_tokens(&self, remote: Peer) -> impl Iterator<Item = ResetToken> + '_ {
         self.present()
             .filter_map(move |cid| cid.used_reset_token(remote))
     }
@@ -850,7 +850,8 @@ impl CidQueue {
     /// The endpoint has installed the route for `seq` at `remote`, when that is still the
     /// installation `generation` names. An acknowledgement for anything else is stale and does
     /// nothing: it cannot revive a retired identifier, nor open one a newer installation owns.
-    pub(crate) fn route_installed(&mut self, seq: u64, remote: SocketAddr, generation: u64) {
+    pub(crate) fn route_installed(&mut self, seq: u64, remote: impl Into<Peer>, generation: u64) {
+        let remote = remote.into();
         let Some(cid) = self.present_mut().find(|cid| cid.seq == seq) else {
             return;
         };
@@ -867,7 +868,13 @@ impl CidQueue {
     /// The endpoint could not install the route for `seq` at `remote`. `true` when that was the
     /// installation still being waited on, which is a failure the connection has to act on; a
     /// refusal naming anything else is stale and is ignored.
-    pub(crate) fn route_refused(&mut self, seq: u64, remote: SocketAddr, generation: u64) -> bool {
+    pub(crate) fn route_refused(
+        &mut self,
+        seq: u64,
+        remote: impl Into<Peer>,
+        generation: u64,
+    ) -> bool {
+        let remote = remote.into();
         let Some(cid) = self.present_mut().find(|cid| cid.seq == seq) else {
             return false;
         };
@@ -878,7 +885,8 @@ impl CidQueue {
     }
 
     /// Whether a datagram carrying the identifier numbered `seq` may go to `remote` yet.
-    pub(crate) fn is_installed(&self, seq: u64, remote: SocketAddr) -> bool {
+    pub(crate) fn is_installed(&self, seq: u64, remote: impl Into<Peer>) -> bool {
+        let remote = remote.into();
         self.present()
             .find(|cid| cid.seq == seq)
             .is_some_and(|cid| cid.is_installed_for(remote))
@@ -893,7 +901,7 @@ impl CidQueue {
     pub(crate) fn mark_sent(
         &mut self,
         seq: u64,
-        remote: SocketAddr,
+        remote: Peer,
         generation: u64,
         owned: OwnedRemotes,
     ) -> Result<Option<(RouteDelta, ResetToken)>, RouteError> {
@@ -933,7 +941,7 @@ impl CidQueue {
     pub(crate) fn install_route(
         &mut self,
         seq: u64,
-        remote: SocketAddr,
+        remote: Peer,
         generation: u64,
         owned: OwnedRemotes,
     ) -> Result<Option<(RouteDelta, ResetToken)>, RouteError> {
@@ -943,7 +951,7 @@ impl CidQueue {
     fn route(
         &mut self,
         seq: u64,
-        remote: SocketAddr,
+        remote: Peer,
         generation: u64,
         sent: bool,
         owned: OwnedRemotes,
@@ -974,7 +982,8 @@ impl CidQueue {
 
     #[cfg(test)]
     /// Whether a datagram carrying the identifier numbered `seq` has gone out towards `remote`.
-    pub(crate) fn is_sent_to(&self, seq: u64, remote: SocketAddr) -> bool {
+    pub(crate) fn is_sent_to(&self, seq: u64, remote: impl Into<Peer>) -> bool {
+        let remote = remote.into();
         self.present()
             .any(|cid| cid.seq == seq && cid.is_sent_to(remote))
     }
@@ -1871,17 +1880,23 @@ mod tests {
         q.set_initial_reset_token(token(0));
         let here = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 4433));
         let there = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 4434));
-        let used = |q: &CidQueue, remote: SocketAddr| -> Vec<ResetToken> {
+        let used = |q: &CidQueue, remote: Peer| -> Vec<ResetToken> {
             q.used_reset_tokens(remote).collect()
         };
-        sent(&mut q, 0, here, 1, OwnedRemotes::default());
+        sent(
+            &mut q,
+            0,
+            crate::proto::Peer::Network(here),
+            1,
+            OwnedRemotes::default(),
+        );
         assert_eq!(
-            used(&q, here),
+            used(&q, crate::proto::Peer::Network(here)),
             vec![token(0)],
             "only the identifier the handshake sent with"
         );
         assert!(
-            used(&q, there).is_empty(),
+            used(&q, crate::proto::Peer::Network(there)).is_empty(),
             "and only towards the address it was sent to"
         );
 
@@ -1889,9 +1904,18 @@ mod tests {
         q.next().expect("an unused identifier");
         assert_eq!(q.active_seq(), 1);
         assert!(!q.is_sent(1), "nothing has gone out with it yet");
-        assert!(used(&q, here).is_empty(), "so nothing can reset us");
-        sent(&mut q, 1, here, 2, OwnedRemotes::default());
-        assert_eq!(used(&q, here), vec![token(1)]);
+        assert!(
+            used(&q, crate::proto::Peer::Network(here)).is_empty(),
+            "so nothing can reset us"
+        );
+        sent(
+            &mut q,
+            1,
+            crate::proto::Peer::Network(here),
+            2,
+            OwnedRemotes::default(),
+        );
+        assert_eq!(used(&q, crate::proto::Peer::Network(here)), vec![token(1)]);
 
         // Held: the one in use goes aside with its history, the replacement arrives without one.
         // An unconditional `held` would invent a history here.
@@ -1902,7 +1926,7 @@ mod tests {
         assert!(q.is_sent(1), "the one put aside had been sent");
         assert!(!q.is_sent(2), "the replacement had not");
         assert_eq!(
-            used(&q, here),
+            used(&q, crate::proto::Peer::Network(here)),
             vec![token(1)],
             "the replacement's token resets nothing until it is sent"
         );
@@ -1919,22 +1943,34 @@ mod tests {
         q.promote_reserved();
         assert_eq!(q.active_seq(), reserved.seq);
         assert!(!q.is_sent(reserved.seq), "promotion is not sending");
-        assert!(!used(&q, here).contains(&token(reserved.seq as u8)));
-        sent(&mut q, reserved.seq, here, 3, OwnedRemotes::default());
-        assert!(used(&q, here).contains(&token(reserved.seq as u8)));
+        assert!(!used(&q, crate::proto::Peer::Network(here)).contains(&token(reserved.seq as u8)));
+        sent(
+            &mut q,
+            reserved.seq,
+            crate::proto::Peer::Network(here),
+            3,
+            OwnedRemotes::default(),
+        );
+        assert!(used(&q, crate::proto::Peer::Network(here)).contains(&token(reserved.seq as u8)));
 
         // Binding to a path of its own: same rule, and retirement ends it.
         q.insert(cid_token(7, 0)).unwrap();
         let bound = q.bind_unused(0).expect("an unused identifier");
         assert!(!q.is_sent(bound.seq));
-        sent(&mut q, bound.seq, there, 4, OwnedRemotes::default());
+        sent(
+            &mut q,
+            bound.seq,
+            crate::proto::Peer::Network(there),
+            4,
+            OwnedRemotes::default(),
+        );
         assert!(q.is_sent(bound.seq));
         assert!(
-            used(&q, there).contains(&token(bound.seq as u8)),
+            used(&q, crate::proto::Peer::Network(there)).contains(&token(bound.seq as u8)),
             "the address it was bound to recognises it"
         );
         assert!(
-            !used(&q, here).contains(&token(bound.seq as u8)),
+            !used(&q, crate::proto::Peer::Network(here)).contains(&token(bound.seq as u8)),
             "the address it was never sent to does not"
         );
         let aside = q.retire_aside(bound.seq + 1);
@@ -1944,7 +1980,7 @@ mod tests {
         );
         assert!(!q.is_sent(bound.seq), "a retired identifier has no history");
         assert!(
-            !used(&q, there).contains(&token(bound.seq as u8)),
+            !used(&q, crate::proto::Peer::Network(there)).contains(&token(bound.seq as u8)),
             "and its token is no longer ours"
         );
     }
@@ -1958,7 +1994,7 @@ mod tests {
     fn sent(
         q: &mut CidQueue,
         seq: u64,
-        remote: SocketAddr,
+        remote: Peer,
         generation: u64,
         owned: OwnedRemotes,
     ) -> Option<(RouteDelta, ResetToken)> {
@@ -1969,8 +2005,8 @@ mod tests {
     /// The roles that own an address for an identifier at one moment.
     fn roles(current: SocketAddr, fallback: Option<SocketAddr>) -> OwnedRemotes {
         OwnedRemotes {
-            current: Some(current),
-            fallback,
+            current: Some(crate::proto::Peer::Network(current)),
+            fallback: fallback.map(Into::into),
         }
     }
 
@@ -1997,7 +2033,16 @@ mod tests {
             q.is_installed(0, here),
             "no token means nothing to wait for"
         );
-        assert!(sent(&mut q, 0, here, 1, OwnedRemotes::default()).is_none());
+        assert!(
+            sent(
+                &mut q,
+                0,
+                crate::proto::Peer::Network(here),
+                1,
+                OwnedRemotes::default()
+            )
+            .is_none()
+        );
         assert!(q.is_sent(0), "and the send is on record");
         assert!(q.is_installed(0, here));
 
@@ -2005,15 +2050,21 @@ mod tests {
         // the route is there so a reset can be placed, not because we used it.
         q.insert(cid_token(1, 0)).unwrap();
         let unused = q.reserve().expect("an unused identifier");
-        q.install_route(unused.seq, here, 2, OwnedRemotes::default())
-            .expect("there is room")
-            .expect("a route to install");
+        q.install_route(
+            unused.seq,
+            crate::proto::Peer::Network(here),
+            2,
+            OwnedRemotes::default(),
+        )
+        .expect("there is room")
+        .expect("a route to install");
         assert!(
             !q.is_sent(unused.seq),
             "installing a route is not sending with the identifier"
         );
         assert!(
-            !q.used_reset_tokens(here).any(|t| t == token(1)),
+            !q.used_reset_tokens(crate::proto::Peer::Network(here))
+                .any(|t| t == token(1)),
             "so a reset carrying its token is not ours"
         );
         q.route_installed(unused.seq, here, 2);
@@ -2021,13 +2072,21 @@ mod tests {
             !q.is_sent(unused.seq),
             "and confirming the route is not sending either"
         );
-        assert!(!q.used_reset_tokens(here).any(|t| t == token(1)));
+        assert!(
+            !q.used_reset_tokens(crate::proto::Peer::Network(here))
+                .any(|t| t == token(1))
+        );
 
         // The peer names the token. Now a route exists to install, and until the endpoint says it
         // is in place this identifier may not be sent to this address.
         q.set_initial_reset_token(token(0));
         let (delta, installed_token) = q
-            .install_route(0, here, 7, OwnedRemotes::default())
+            .install_route(
+                0,
+                crate::proto::Peer::Network(here),
+                7,
+                OwnedRemotes::default(),
+            )
             .expect("there is room")
             .expect("the route has to be installed now");
         assert_eq!(installed_token, token(0));
@@ -2058,7 +2117,8 @@ mod tests {
         q.route_installed(0, here, 7);
         assert!(q.is_installed(0, here));
         assert_eq!(
-            q.used_reset_tokens(here).count(),
+            q.used_reset_tokens(crate::proto::Peer::Network(here))
+                .count(),
             1,
             "and a reset from there is ours, because a datagram did go out with it"
         );
@@ -2073,8 +2133,17 @@ mod tests {
         let (a, b) = (addr(1), addr(2));
 
         // The handshake identifier has no token yet, so it sends to two addresses ungated.
-        assert!(sent(&mut q, 0, a, 1, roles(a, None)).is_none());
-        assert!(sent(&mut q, 0, b, 2, roles(b, Some(a))).is_none());
+        assert!(sent(&mut q, 0, crate::proto::Peer::Network(a), 1, roles(a, None)).is_none());
+        assert!(
+            sent(
+                &mut q,
+                0,
+                crate::proto::Peer::Network(b),
+                2,
+                roles(b, Some(a))
+            )
+            .is_none()
+        );
         assert!(q.is_sent_to(0, a) && q.is_sent_to(0, b));
         assert!(q.is_installed(0, a) && q.is_installed(0, b));
 
@@ -2107,19 +2176,19 @@ mod tests {
         );
 
         // Each is confirmed on its own name; confirming one does not open the other.
-        let generation_of = |remote: SocketAddr| {
+        let generation_of = |remote: Peer| {
             named
                 .iter()
                 .find(|(r, _)| *r == remote)
                 .and_then(|(_, generation)| *generation)
                 .expect("it was announced")
         };
-        q.route_installed(0, a, generation_of(a));
+        q.route_installed(0, a, generation_of(crate::proto::Peer::Network(a)));
         assert!(q.is_installed(0, a));
         assert!(!q.is_installed(0, b), "b is still waiting for its own");
-        q.route_installed(0, b, generation_of(a));
+        q.route_installed(0, b, generation_of(crate::proto::Peer::Network(a)));
         assert!(!q.is_installed(0, b), "and not on a's name");
-        q.route_installed(0, b, generation_of(b));
+        q.route_installed(0, b, generation_of(crate::proto::Peer::Network(b)));
         assert!(q.is_installed(0, b));
 
         // Announcing again has nothing left to do.
@@ -2136,18 +2205,43 @@ mod tests {
         let (a, b, c, d) = (addr(1), addr(2), addr(3), addr(4));
 
         // A, then an unvalidated move to B, then on to C: A is still the fallback throughout.
-        sent(&mut q, seq, a, 1, roles(a, None));
-        sent(&mut q, seq, b, 2, roles(b, Some(a)));
-        sent(&mut q, seq, c, 3, roles(c, Some(a)));
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(a),
+            1,
+            roles(a, None),
+        );
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(b),
+            2,
+            roles(b, Some(a)),
+        );
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(c),
+            3,
+            roles(c, Some(a)),
+        );
         for remote in [a, b, c] {
             assert!(q.is_sent_to(seq, remote), "{remote} is recognised");
         }
 
         // A fourth address has to displace something. B is the one no role owns.
-        let (delta, _) = sent(&mut q, seq, d, 4, roles(d, Some(a))).expect("a route to install");
+        let (delta, _) = sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(d),
+            4,
+            roles(d, Some(a)),
+        )
+        .expect("a route to install");
         assert_eq!(
             delta.released.map(|r| r.remote),
-            Some(b),
+            Some(b.into()),
             "the address that stopped being relevant gives way"
         );
         assert!(
@@ -2165,15 +2259,46 @@ mod tests {
     fn a_returning_address_keeps_its_route_and_the_idle_one_goes() {
         let (mut q, seq) = queue_with_one_used_cid();
         let (a, b, c, d) = (addr(1), addr(2), addr(3), addr(4));
-        sent(&mut q, seq, a, 1, roles(a, None));
-        sent(&mut q, seq, b, 2, roles(b, Some(a)));
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(a),
+            1,
+            roles(a, None),
+        );
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(b),
+            2,
+            roles(b, Some(a)),
+        );
         // Back to A: it is in use again, so B is now the idle one.
-        sent(&mut q, seq, a, 3, roles(a, Some(b)));
-        sent(&mut q, seq, c, 4, roles(c, Some(a)));
-        let (delta, _) = sent(&mut q, seq, d, 5, roles(d, Some(a))).expect("a route to install");
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(a),
+            3,
+            roles(a, Some(b)),
+        );
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(c),
+            4,
+            roles(c, Some(a)),
+        );
+        let (delta, _) = sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(d),
+            5,
+            roles(d, Some(a)),
+        )
+        .expect("a route to install");
         assert_eq!(
             delta.released.map(|r| r.remote),
-            Some(b),
+            Some(b.into()),
             "B went longest without a send and no role owns it"
         );
         assert!(
@@ -2191,12 +2316,24 @@ mod tests {
         let (mut q, seq) = queue_with_one_used_cid();
         let home = addr(1);
         let mut installed = 0i64;
-        sent(&mut q, seq, home, 0, roles(home, None));
+        sent(
+            &mut q,
+            seq,
+            crate::proto::Peer::Network(home),
+            0,
+            roles(home, None),
+        );
         installed += 1;
         for step in 0..40u8 {
             let remote = addr(10 + step);
             let owned = roles(remote, Some(home));
-            let Some((delta, _)) = sent(&mut q, seq, remote, step as u64 + 1, owned) else {
+            let Some((delta, _)) = sent(
+                &mut q,
+                seq,
+                crate::proto::Peer::Network(remote),
+                step as u64 + 1,
+                owned,
+            ) else {
                 continue;
             };
             installed += i64::from(delta.added.is_some());

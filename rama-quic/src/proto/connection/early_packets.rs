@@ -1,6 +1,7 @@
 //! Packets that arrive during the handshake before the keys that open them, held until those
 //! keys are available instead of waiting for the peer to resend them (RFC 9001 §4.1.4).
 
+use crate::proto::Peer;
 use std::{collections::VecDeque, mem, net::SocketAddr};
 
 use rama_core::telemetry::tracing::{debug, trace};
@@ -16,7 +17,7 @@ use crate::proto::{
 
 /// A held packet with what its datagram carried alongside it.
 struct EarlyPacket {
-    remote: SocketAddr,
+    remote: Peer,
     local: Option<SocketAddr>,
     ecn: Option<EcnCodepoint>,
     packet: PartialDecode,
@@ -70,7 +71,7 @@ impl Connection {
     pub(super) fn try_hold_early_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         packet: PartialDecode,

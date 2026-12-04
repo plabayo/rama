@@ -79,9 +79,9 @@ use rama::{
         server::{GeneratedServerAuthConfig, SelfSignedCaConfig, ServerAuthData, TlsServerConfig},
     },
     udp::{
-        DatagramCapabilities, DatagramDemux, DatagramError, DatagramMetadata,
-        DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, DemuxBytes, DemuxConfig,
-        DemuxedSocket, PrefixedDatagramSocket, SendDatagram, UdpPacketSender, UdpPacketSocket,
+        DatagramCapabilities, DatagramDemux, DatagramError, DatagramMetadata, DatagramSocket,
+        DemuxBytes, DemuxConfig, DemuxedSocket, PrefixedDatagramSocket, UdpPacketSender,
+        UdpPacketSocket,
         proxy::{
             DatagramForwardService, DatagramToProxyBridge, EcnPolicy, PacketErrorPolicy,
             UdpConnector,
@@ -621,20 +621,15 @@ async fn open_tunnel(
     Ok(socket)
 }
 
+use rama::udp::{ConnectedDatagramSender as _, ConnectedDatagrams};
 async fn echo(socket: &mut ConnectUdpSocket, payload: &[u8]) {
-    let peer = socket.peer_addr().unwrap();
-    socket
-        .create_sender()
-        .send(SendDatagram::new(peer, payload))
-        .await
-        .unwrap();
-    let mut buffer = vec![0; 65536];
-    let metadata = timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+    socket.payload_sender().send_payload(payload).await.unwrap();
+
+    let received = timeout(Duration::from_secs(5), socket.recv_payload())
         .await
         .expect("echo within 5s")
         .unwrap();
-    assert_eq!(&buffer[..metadata.len], payload);
-    assert!(!metadata.truncated);
+    assert_eq!(received.as_ref(), payload);
 }
 
 /// The tunnel runs on the named carrier: only native HTTP/3 datagrams limit payloads below
@@ -737,20 +732,18 @@ async fn tunnels_share_one_connection_except_on_http1() {
             }
             // All tunnels send before any receives, so a misrouted payload would show.
             for (index, socket) in sockets.iter().enumerate() {
-                let peer = socket.peer_addr().unwrap();
                 socket
-                    .create_sender()
-                    .send(SendDatagram::new(peer, &[index as u8; 32]))
+                    .payload_sender()
+                    .send_payload(&[index as u8; 32])
                     .await
                     .unwrap();
             }
             for (index, socket) in sockets.iter_mut().enumerate() {
-                let mut buffer = vec![0; 64];
-                let metadata = timeout(Duration::from_secs(5), socket.recv(&mut buffer))
+                let received = timeout(Duration::from_secs(5), socket.recv_payload())
                     .await
                     .unwrap_or_else(|_| panic!("{carrier:?}: tunnel {index} echo within 5s"))
                     .unwrap();
-                assert_eq!(&buffer[..metadata.len], &[index as u8; 32], "{carrier:?}");
+                assert_eq!(received.as_ref(), &[index as u8; 32], "{carrier:?}");
             }
             assert_eq!(
                 fixture.proxy.as_ref().unwrap().active(),
@@ -951,12 +944,9 @@ async fn a_silent_target_receives_only_the_first_reply_allowance_on_every_carrie
                 .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
             assert_carrier(&socket, carrier);
             let before = received.load(Ordering::SeqCst);
-            let mut sender = socket.create_sender();
+            let mut sender = socket.payload_sender();
             for _ in 0..8 {
-                sender
-                    .send(SendDatagram::new(target, b"anyone?"))
-                    .await
-                    .unwrap();
+                sender.send_payload(b"anyone?").await.unwrap();
             }
             // Room for all eight to arrive, had they been forwarded.
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1012,12 +1002,9 @@ async fn a_principals_tunnels_share_its_budget_across_connections_on_every_carri
                 .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
             assert_carrier(&first, carrier);
             for socket in [&first, &second] {
-                let mut sender = socket.create_sender();
+                let mut sender = socket.payload_sender();
                 for _ in 0..5 {
-                    sender
-                        .send(SendDatagram::new(target, b"shared"))
-                        .await
-                        .unwrap();
+                    sender.send_payload(b"shared").await.unwrap();
                 }
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1085,21 +1072,15 @@ async fn an_unreachable_target_closes_the_tunnel() {
             .await
             .unwrap();
             assert_carrier(&socket, carrier);
-            let peer = socket.peer_addr().unwrap();
-            let mut buffer = [0; 64];
-            let mut sender = socket.create_sender();
+            let mut sender = socket.payload_sender();
             let ended = timeout(Duration::from_secs(10), async {
                 loop {
                     // Keep sending until the refusal ends the relay and the tunnel with it.
-                    if sender
-                        .send(SendDatagram::new(peer, b"anyone?"))
-                        .await
-                        .is_err()
-                    {
+                    if sender.send_payload(b"anyone?").await.is_err() {
                         break;
                     }
                     tokio::select! {
-                        result = socket.recv(&mut buffer) => {
+                        result = socket.recv_payload() => {
                             assert!(result.is_err(), "{carrier:?}: unexpected answer");
                             break;
                         }

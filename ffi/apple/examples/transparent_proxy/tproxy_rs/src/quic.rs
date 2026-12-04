@@ -55,6 +55,8 @@ use rama::{
 
 use crate::{concurrency::ConcurrencyLimiter, policy::DomainExclusionList, state::SharedState};
 
+pub(crate) mod connect_udp;
+
 /// The application error code closing both hops when an interception fails.
 const FAILURE: u32 = 0x0101;
 
@@ -189,7 +191,7 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
                         rama::http::core::h3::connection::Config::default()
                             .configure_transport(&mut transport)?;
                         let transport = Arc::new(transport);
-                        let connect_udp = rama::proxy::masque::connect_udp::mitm::ConnectUdpRelayRequestMatcher::default_with_scope(scope.clone());
+                        let connect_udp = connect_udp::matcher(scope.clone(), &settings);
                         let h3 = Http3MitmRelay::new(scope.clone()).with_http_middleware((
                             ConsumeErrLayer::trace_as_debug().with_response(DefaultErrorResponse),
                             SetResponseHeaderLayer::overriding(

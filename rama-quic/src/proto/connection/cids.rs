@@ -1,7 +1,8 @@
 //! Connection identifiers and the reset tokens bound to them: issuing this side's, retiring
 //! the peer's, and keeping the endpoint's routing table in step with both.
 
-use std::{net::SocketAddr, ops::Range};
+use crate::proto::Peer;
+use std::ops::Range;
 
 use rama_core::telemetry::tracing::debug;
 
@@ -28,10 +29,7 @@ impl Connection {
     /// The reset tokens that can reset this connection: the identifiers it sends with, which are
     /// the active one, one kept for a previous path, and one a probe has already gone out with
     /// (RFC 9000 §10.3.1).
-    pub(super) fn used_reset_tokens(
-        &self,
-        remote: SocketAddr,
-    ) -> impl Iterator<Item = ResetToken> + '_ {
+    pub(super) fn used_reset_tokens(&self, remote: Peer) -> impl Iterator<Item = ResetToken> + '_ {
         // Every identifier carries its own history, per address it was sent to, so this is simply
         // the ones a datagram has gone out with towards `remote`. A change of role neither grants
         // nor erases that, and a token used only at another address is not ours here
@@ -151,7 +149,7 @@ impl Connection {
 
     /// The active remote connection ID is now sent to `remote`: a stateless reset from there
     /// carrying `reset_token` is ours.
-    pub(super) fn set_reset_token(&mut self, remote: SocketAddr, reset_token: ResetToken) {
+    pub(super) fn set_reset_token(&mut self, remote: Peer, reset_token: ResetToken) {
         let seq = self.rem_cids.active_seq();
         // The endpoint routes a reset carrying this token to us from now on; whether we treat it
         // as ours waits for a datagram with this identifier to have gone out, which the identifier
@@ -164,7 +162,7 @@ impl Connection {
     /// so a stateless reset from there carrying its token reaches this connection.
     /// Install the route a reset for the identifier numbered `seq` at `remote` would arrive by,
     /// before anything is sent with it.
-    pub(super) fn install_reset_route(&mut self, seq: u64, remote: SocketAddr) {
+    pub(super) fn install_reset_route(&mut self, seq: u64, remote: Peer) {
         let generation = self.reset_generation;
         let owned = self.owned_remotes();
         match self.rem_cids.install_route(seq, remote, generation, owned) {
@@ -229,7 +227,7 @@ impl Connection {
 
     fn note_reset_token(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         seq: u64,
         reset_token: ResetToken,
         generation: u64,
@@ -247,7 +245,7 @@ impl Connection {
     /// so a newer one that reuses the same identifier and address is left alone.
     fn release_reset_token(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         seq: u64,
         reset_token: ResetToken,
         generation: u64,

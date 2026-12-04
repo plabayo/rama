@@ -8,6 +8,7 @@
 
 use std::{error::Error, fmt, io::ErrorKind, net::IpAddr, num::NonZeroUsize, time::Duration};
 
+mod connected;
 mod recovery;
 pub use recovery::{DatagramRecovery, DatagramRecoveryConfig, DatagramRecoveryFailureAction};
 
@@ -210,11 +211,19 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, Datagra
         &self,
         Bridge { ingress, egress }: Bridge<DatagramIo<A>, DatagramIo<B>>,
     ) -> Result<(), Self::Error> {
-        let peers = Bridge {
-            ingress: ingress.try_map_inner(|socket| Peer::connected(socket))?,
-            egress: egress.try_map_inner(|socket| Peer::connected(socket))?,
-        };
-        self.serve(peers).await
+        use crate::DatagramTransport::{Connected, Network};
+        match (
+            ingress.into_inner().into_transport(),
+            egress.into_inner().into_transport(),
+        ) {
+            (Network(a), Network(b)) => {
+                self.serve(Bridge::datagrams(Peer::connected(a)?, Peer::connected(b)?))
+                    .await
+            }
+            (Network(a), Connected(b)) => self.network_and_association(a, b).await,
+            (Connected(a), Network(b)) => self.network_and_association(b, a).await,
+            (Connected(a), Connected(b)) => self.serve(Bridge::messages(a, b)).await,
+        }
     }
 }
 
@@ -267,16 +276,21 @@ impl DatagramForwardService {
     }
 
     /// Decide whether a send error only loses this datagram.
-    fn drop_send_error(&self, error: &DatagramError, destination: SocketAddress) -> bool {
+    fn drop_send_error(
+        &self,
+        error: &DatagramError,
+        destination: impl Into<Option<SocketAddress>>,
+    ) -> bool {
         if self.packet_errors == PacketErrorPolicy::FailAll || error.is_destination_unreachable() {
             return false;
         }
+        let destination = destination.into();
         match (error.send_failure(), error) {
             (SendFailure::TooLarge, _) | (_, DatagramError::PayloadTooLarge { .. }) => {
-                tracing::trace!(%error, %destination, "dropped datagram too large to forward");
+                tracing::trace!(%error, ?destination, "dropped datagram too large to forward");
             }
             (SendFailure::Datagram, _) => {
-                tracing::trace!(%error, %destination, "dropped datagram refused by the socket");
+                tracing::trace!(%error, ?destination, "dropped datagram refused by the socket");
             }
             (SendFailure::Descriptor | SendFailure::Socket, _) => return false,
         }

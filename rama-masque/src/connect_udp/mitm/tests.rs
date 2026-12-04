@@ -7,7 +7,139 @@ use rama_http::{
     io::upgrade::Upgraded,
     proto::ext::Protocol,
 };
+use rama_net::stream::SocketInfo;
 use std::time::Duration;
+
+#[tokio::test]
+async fn inferred_and_custom_targets_keep_their_evidence_on_every_carrier() {
+    use crate::connect_udp::{ConnectUdpTarget, ConnectUdpTargetHint, TargetEvidence};
+    use rama_net::uri::Uri;
+    let inferred = ConnectUdpRelayRequestMatcher::new(());
+    let custom = inferred.clone().with_target_extraction(|_: &Uri| {
+        Some(ConnectUdpTargetHint {
+            target: ConnectUdpTarget::from_template_values("configured.example", "443").unwrap(),
+            evidence: TargetEvidence::KnownTemplate,
+        })
+    });
+    for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+        for (matcher, path, evidence) in [
+            (
+                &inferred,
+                "/.well-known/masque/udp/origin.example/8443/",
+                TargetEvidence::KnownTemplate,
+            ),
+            (
+                &inferred,
+                "/relay?h=origin.example&p=8443",
+                TargetEvidence::NamedQuery,
+            ),
+            (
+                &inferred,
+                "/private/origin.example/8443",
+                TargetEvidence::PathSegments,
+            ),
+            (
+                &custom,
+                "/private/origin.example/8443",
+                TargetEvidence::KnownTemplate,
+            ),
+        ] {
+            let mut input = request(version);
+            *input.uri_mut() = format!("https://proxy.example{path}").parse().unwrap();
+            let selected = matcher.match_service(input).await.unwrap();
+            assert!(selected.service.is_some());
+            let metadata = &selected
+                .input
+                .extensions()
+                .self_get_ref::<HttpUpgradeMitmRelayExtensions>()
+                .unwrap()
+                .0;
+            assert_eq!(
+                metadata
+                    .self_get_ref::<ConnectUdpTargetHint>()
+                    .unwrap()
+                    .evidence,
+                evidence
+            );
+            assert_eq!(
+                metadata.self_contains::<ConnectUdpTarget>(),
+                evidence == TargetEvidence::KnownTemplate
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn target_extraction_is_optional_and_independent_of_tunnel_selection() {
+    use crate::connect_udp::ConnectUdpTarget;
+    use rama_net::address::{ProxyPathTemplate, SocketAddress};
+
+    let template = ProxyPathTemplate::try_new("/custom?h={target_host}&p={target_port}").unwrap();
+    for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+        for (path, configured, expected) in [
+            (
+                "/custom?h=origin.example&p=8443",
+                true,
+                Some("origin.example:8443"),
+            ),
+            ("/custom?h=origin.example&p=8443", false, None),
+            (
+                "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/",
+                false,
+                Some("[2001:db8::1]:443"),
+            ),
+            ("/custom?h=origin.example&p=0", true, None),
+        ] {
+            let mut input = request(version);
+            *input.uri_mut() = format!("https://proxy.example{path}").parse().unwrap();
+            let client = SocketAddress::local_ipv4(43980);
+            input.extensions().insert(SocketInfo::new(None, client));
+
+            let parser =
+                ConnectUdpRequestMatcher::try_new(configured.then_some(&template)).unwrap();
+            let matcher = ConnectUdpRelayRequestMatcher::new(()).with_target_extraction(parser);
+            let selected = matcher.match_service(input).await.unwrap();
+            assert!(selected.service.is_some());
+            let metadata = selected
+                .input
+                .extensions()
+                .self_get_ref::<HttpUpgradeMitmRelayExtensions>();
+            let target =
+                metadata.and_then(|selected| selected.0.self_get_ref::<ConnectUdpTarget>());
+            assert_eq!(target.map(ToString::to_string).as_deref(), expected);
+            if let Some(metadata) = metadata {
+                assert!(SocketInfo::ingress(&metadata.0).is_none());
+            }
+        }
+
+        let matcher = ConnectUdpRelayRequestMatcher::new(());
+        let opaque = matcher.match_service(request(version)).await.unwrap();
+        assert!(opaque.service.is_some());
+        assert!(
+            !opaque
+                .input
+                .extensions()
+                .self_contains::<HttpUpgradeMitmRelayExtensions>()
+        );
+
+        let mut input = request(version);
+        *input.uri_mut() = "https://proxy.example/relay?h=origin.example&p=8443"
+            .parse()
+            .unwrap();
+        let skipped = matcher
+            .with_matcher(false)
+            .match_service(input)
+            .await
+            .unwrap();
+        assert!(skipped.service.is_none());
+        assert!(
+            !skipped
+                .input
+                .extensions()
+                .self_contains::<HttpUpgradeMitmRelayExtensions>()
+        );
+    }
+}
 
 #[tokio::test]
 async fn request_policy_selects_sessions_and_preserves_matcher_metadata() {

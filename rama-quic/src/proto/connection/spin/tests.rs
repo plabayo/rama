@@ -88,10 +88,16 @@ fn packet(peer: &Connection, number: u64, spin: bool) -> BytesMut {
     bytes.as_slice().into()
 }
 
+fn with_port(peer: crate::proto::Peer, port: u16) -> crate::proto::Peer {
+    let mut address = peer.network_address();
+    address.set_port(port);
+    address.into()
+}
+
 fn receive(
     conn: &mut Connection,
     now: Instant,
-    from: SocketAddr,
+    from: crate::proto::Peer,
     local: Option<SocketAddr>,
     packet: BytesMut,
 ) {
@@ -267,8 +273,7 @@ fn spin_paths_keep_independent_watermarks_and_late_old_packets_cannot_undo_reset
     let (old, local, cid) = (conn.path.remote, conn.path.local, conn.rem_cids.active());
     conn.receive_spin(old, local, 1000, true);
     assert!(conn.send_spin(old, local, cid));
-    let mut moved = old;
-    moved.set_port(old.port() + 1);
+    let moved = with_port(old, old.network_address().port() + 1);
     conn.migrate(
         now,
         moved,
@@ -308,8 +313,7 @@ fn spin_state_is_bounded_under_authenticated_path_churn() {
     let (remote, local, cid) = (conn.path.remote, conn.path.local, conn.rem_cids.active());
     conn.receive_spin(remote, local, 1000, true);
     for port in 10_000..11_000 {
-        let mut off_path = remote;
-        off_path.set_port(port);
+        let off_path = with_port(remote, port);
         conn.receive_spin(off_path, local, u64::from(port), false);
         assert!(conn.spins.len() <= 2);
         assert!(conn.send_spin(remote, local, cid));
@@ -346,17 +350,15 @@ fn spin_send_and_receive_share_keys_for_all_sending_roles_after_rebind() {
         "client transport has no receive binding"
     );
     let original = conn.path.remote;
-    let mut current = original;
-    current.set_port(original.port() + 1);
+    let current = with_port(original, original.network_address().port() + 1);
     conn.migrate(
         now,
         current,
         None,
         PreviousPath::Keep(super::super::migration::PrevCid::Active),
     );
-    let mut preferred = current;
-    preferred.set_port(current.port() + 1);
-    conn.preferred_address = Some(preferred);
+    let preferred = with_port(current, current.network_address().port() + 1);
+    conn.preferred_address = preferred.address();
     conn.begin_candidate();
     assert!(conn.candidate.is_some());
     for port in [4000, 4001] {
@@ -364,8 +366,7 @@ fn spin_send_and_receive_share_keys_for_all_sending_roles_after_rebind() {
         let wildcard: SocketAddr = format!("[::]:{port}").parse().unwrap();
         for provenance in [None, Some(local), Some(wildcard)] {
             conn.set_spin_local_address(provenance);
-            let mut off_path = preferred;
-            off_path.set_port(preferred.port() + 1);
+            let off_path = with_port(preferred, preferred.network_address().port() + 1);
             // These are the tuple forms passed by every PacketBuilder caller: main/MTU,
             // previous challenge, preferred probe, off-path response and server candidate.
             for (role, remote, sending_local) in [
@@ -425,8 +426,7 @@ fn spin_server_keys_include_current_previous_and_preferred_local_paths() {
         }
         conn.path.local = Some(bound);
         let previous = conn.path.remote;
-        let mut current = previous;
-        current.set_port(previous.port() + 1);
+        let current = with_port(previous, previous.network_address().port() + 1);
         conn.migrate(
             now,
             current,
@@ -454,8 +454,7 @@ fn spin_server_keys_include_current_previous_and_preferred_local_paths() {
         .unwrap();
         let candidate = conn.server_candidate.as_ref().unwrap();
         let candidate_path = (candidate.remote, candidate.local);
-        let mut off_path = current;
-        off_path.set_port(current.port() + 1);
+        let off_path = with_port(current, current.network_address().port() + 1);
         for (role, remote, sending_local, received_local) in [
             ("current", current, Some(bound), Some(reported)),
             ("previous challenge", previous, Some(bound), Some(reported)),

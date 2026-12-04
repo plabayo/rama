@@ -1,3 +1,4 @@
+use crate::proto::Peer;
 use std::{cmp, net::SocketAddr};
 
 use rama_core::telemetry::tracing::trace;
@@ -16,7 +17,7 @@ use crate::proto::{
 
 /// Description of a particular network path
 pub(super) struct PathData {
-    pub(super) remote: SocketAddr,
+    pub(super) remote: Peer,
     /// The local socket address (ip and port) this path's packets arrive on and leave from, when
     /// known; an endpoint with several sockets keeps each path on its own.
     pub(super) local: Option<SocketAddr>,
@@ -214,7 +215,7 @@ impl Challenge {
 
 impl PathData {
     pub(super) fn new(
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         allow_mtud: bool,
         peer_max_udp_payload_size: Option<u16>,
@@ -270,7 +271,7 @@ impl PathData {
     }
 
     pub(super) fn from_previous(
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         prev: &Self,
         generation: u64,
@@ -561,7 +562,8 @@ pub(crate) struct PathResponses {
 
 impl PathResponses {
     /// Whether this path still has a queued answer and therefore retains spin state.
-    pub(super) fn contains_path(&self, remote: SocketAddr, local: Option<SocketAddr>) -> bool {
+    pub(super) fn contains_path(&self, remote: impl Into<Peer>, local: Option<SocketAddr>) -> bool {
+        let remote = remote.into();
         self.pending
             .iter()
             .any(|response| response.remote == remote && response.local == local)
@@ -573,7 +575,7 @@ impl PathResponses {
         &mut self,
         packet: u64,
         token: u64,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
         received_bytes: usize,
     ) {
@@ -624,7 +626,7 @@ impl PathResponses {
     /// The next response that must leave on a path other than (`remote`, `local`): its token and
     /// the path it must leave on.
     /// Whether an answer is queued for a path other than the one in use, without taking it.
-    pub(crate) fn has_off_path(&self, remote: SocketAddr, local: Option<SocketAddr>) -> bool {
+    pub(crate) fn has_off_path(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
         self.pending
             .last()
             .is_some_and(|response| !response.on_path(remote, local))
@@ -632,9 +634,9 @@ impl PathResponses {
 
     pub(crate) fn pop_off_path(
         &mut self,
-        remote: SocketAddr,
+        remote: Peer,
         local: Option<SocketAddr>,
-    ) -> Option<(Vec<u64>, SocketAddr, Option<SocketAddr>, usize)> {
+    ) -> Option<(Vec<u64>, Peer, Option<SocketAddr>, usize)> {
         let response = *self.pending.last()?;
         if response.on_path(remote, local) {
             // We don't bother searching further because we expect that the on-path response will
@@ -657,11 +659,7 @@ impl PathResponses {
         Some((tokens, response.remote, response.local, max_response_size))
     }
 
-    pub(crate) fn pop_on_path(
-        &mut self,
-        remote: SocketAddr,
-        local: Option<SocketAddr>,
-    ) -> Option<u64> {
+    pub(crate) fn pop_on_path(&mut self, remote: Peer, local: Option<SocketAddr>) -> Option<u64> {
         // Answer the oldest queued challenge first. All answers for this path
         // can share the packet, without delaying the peer's earliest probe.
         let index = self
@@ -682,7 +680,7 @@ struct PathResponse {
     packet: u64,
     token: u64,
     /// The address the corresponding PATH_CHALLENGE was received from
-    remote: SocketAddr,
+    remote: Peer,
     /// The local socket address the corresponding PATH_CHALLENGE was received on
     local: Option<SocketAddr>,
     // Each queued response spends at most this challenge packet's own receive credit.
@@ -692,7 +690,7 @@ struct PathResponse {
 impl PathResponse {
     /// Whether this response belongs to the path (`remote`, `local`). A challenge received without
     /// local provenance belongs to whatever path shares its remote.
-    fn on_path(&self, remote: SocketAddr, local: Option<SocketAddr>) -> bool {
+    fn on_path(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
         self.remote == remote && (self.local.is_none() || local.is_none() || self.local == local)
     }
 }
@@ -746,7 +744,15 @@ mod tests {
     fn reset_refreshes_pacer_budget() {
         let now = Instant::now();
         let config = TransportConfig::default();
-        let mut path = PathData::new(addr(4433), None, true, None, 0, now, &config);
+        let mut path = PathData::new(
+            crate::proto::Peer::Network(addr(4433)),
+            None,
+            true,
+            None,
+            0,
+            now,
+            &config,
+        );
         let mtu = path.current_mtu();
         let window = path.congestion.window();
         for _ in 0..1000 {
@@ -785,7 +791,7 @@ mod tests {
     fn qlog_recovery_snapshot_is_only_allocated_when_recording() {
         let now = Instant::now();
         let mut path = PathData::new(
-            addr(443),
+            crate::proto::Peer::Network(addr(443)),
             None,
             false,
             None,
@@ -800,13 +806,15 @@ mod tests {
             ConnectionId::new(&[]),
         );
         assert!(path.recovery_metrics.is_none());
-        let untraced = PathData::from_previous(addr(444), None, &path, 1, now);
+        let untraced =
+            PathData::from_previous(crate::proto::Peer::Network(addr(444)), None, &path, 1, now);
         assert!(untraced.recovery_metrics.is_none());
 
         assert!(path.qlog_recovery_metrics(0).is_some());
         assert!(path.recovery_metrics.is_some());
         assert!(path.qlog_recovery_metrics(0).is_none());
-        let mut migrated = PathData::from_previous(addr(444), None, &path, 1, now);
+        let mut migrated =
+            PathData::from_previous(crate::proto::Peer::Network(addr(444)), None, &path, 1, now);
         assert!(migrated.qlog_recovery_metrics(0).is_none());
         assert_eq!(
             migrated.qlog_recovery_metrics(1).unwrap().pto_count,
@@ -822,7 +830,7 @@ mod tests {
     fn qlog_rejected_snapshot_reset_reuses_storage_and_recreates_full_metrics() {
         let now = Instant::now();
         let mut path = PathData::new(
-            addr(443),
+            crate::proto::Peer::Network(addr(443)),
             None,
             false,
             None,
@@ -888,14 +896,32 @@ mod tests {
     fn responses_are_kept_per_path() {
         let (peer, first, second) = (addr(1), addr(10), addr(20));
         let mut responses = PathResponses::default();
-        responses.push(0, 0xAA, peer, Some(first), 1200);
-        responses.push(1, 0xBB, peer, Some(second), 1200);
+        responses.push(
+            0,
+            0xAA,
+            crate::proto::Peer::Network(peer),
+            Some(first),
+            1200,
+        );
+        responses.push(
+            1,
+            0xBB,
+            crate::proto::Peer::Network(peer),
+            Some(second),
+            1200,
+        );
         // Sending on `first`: the answer for `second` must leave on its own path.
         let (token, remote, local, _) = responses
-            .pop_off_path(peer, Some(first))
+            .pop_off_path(crate::proto::Peer::Network(peer), Some(first))
             .expect("the other path's answer is off-path here");
-        assert_eq!((token, remote, local), (vec![0xBB], peer, Some(second)));
-        assert_eq!(responses.pop_on_path(peer, Some(first)), Some(0xAA));
+        assert_eq!(
+            (token, remote, local),
+            (vec![0xBB], crate::proto::Peer::Network(peer), Some(second))
+        );
+        assert_eq!(
+            responses.pop_on_path(crate::proto::Peer::Network(peer), Some(first)),
+            Some(0xAA)
+        );
         assert!(responses.is_empty());
     }
 
@@ -905,22 +931,36 @@ mod tests {
     fn a_response_without_provenance_belongs_to_its_remote() {
         let (peer, other, local) = (addr(1), addr(2), addr(10));
         let mut responses = PathResponses::default();
-        responses.push(0, 0xAA, peer, None, 1200);
+        responses.push(0, 0xAA, crate::proto::Peer::Network(peer), None, 1200);
         assert!(
-            responses.pop_off_path(peer, Some(local)).is_none(),
+            responses
+                .pop_off_path(crate::proto::Peer::Network(peer), Some(local))
+                .is_none(),
             "an answer without provenance is on the path with its remote"
         );
-        assert_eq!(responses.pop_on_path(peer, Some(local)), Some(0xAA));
-        responses.push(1, 0xBB, other, Some(local), 1200);
         assert_eq!(
-            responses.pop_on_path(peer, Some(local)),
+            responses.pop_on_path(crate::proto::Peer::Network(peer), Some(local)),
+            Some(0xAA)
+        );
+        responses.push(
+            1,
+            0xBB,
+            crate::proto::Peer::Network(other),
+            Some(local),
+            1200,
+        );
+        assert_eq!(
+            responses.pop_on_path(crate::proto::Peer::Network(peer), Some(local)),
             None,
             "another remote is another path"
         );
         let (token, remote, _, _) = responses
-            .pop_off_path(peer, Some(local))
+            .pop_off_path(crate::proto::Peer::Network(peer), Some(local))
             .expect("the other remote's answer is off-path here");
-        assert_eq!((token, remote), (vec![0xBB], other));
+        assert_eq!(
+            (token, remote),
+            (vec![0xBB], crate::proto::Peer::Network(other))
+        );
     }
 
     /// Distinct challenges must each get a response, including reordered packets.
@@ -929,10 +969,18 @@ mod tests {
         let (peer, local) = (addr(1), addr(10));
         let mut responses = PathResponses::default();
         for (packet, token) in [(5, 0xAA), (4, 0xBB), (6, 0xCC), (6, 0xDD)] {
-            responses.push(packet, token, peer, Some(local), 1200);
+            responses.push(
+                packet,
+                token,
+                crate::proto::Peer::Network(peer),
+                Some(local),
+                1200,
+            );
         }
         let mut tokens = Vec::new();
-        while let Some(token) = responses.pop_on_path(peer, Some(local)) {
+        while let Some(token) =
+            responses.pop_on_path(crate::proto::Peer::Network(peer), Some(local))
+        {
             tokens.push(token);
         }
         tokens.sort_unstable();
@@ -944,27 +992,54 @@ mod tests {
     fn repeated_challenges_coalesce_without_losing_receive_credit() {
         let (peer, local) = (addr(1), addr(10));
         let mut responses = PathResponses::default();
-        responses.push(5, 0xAA, peer, Some(local), 100);
-        responses.push(4, 0xAA, peer, Some(local), 20);
+        responses.push(5, 0xAA, crate::proto::Peer::Network(peer), Some(local), 100);
+        responses.push(4, 0xAA, crate::proto::Peer::Network(peer), Some(local), 20);
         assert_eq!(
-            responses.pop_off_path(peer, Some(addr(20))),
-            Some((vec![0xAA], peer, Some(local), 300))
+            responses.pop_off_path(crate::proto::Peer::Network(peer), Some(addr(20))),
+            Some((
+                vec![0xAA],
+                crate::proto::Peer::Network(peer),
+                Some(local),
+                300
+            ))
         );
         assert!(responses.is_empty());
         for packets in [[(5, 100), (6, 20)], [(5, 20), (4, 100)]] {
             for (packet, bytes) in packets {
-                responses.push(packet, 0xAA, peer, Some(local), bytes);
+                responses.push(
+                    packet,
+                    0xAA,
+                    crate::proto::Peer::Network(peer),
+                    Some(local),
+                    bytes,
+                );
             }
             assert_eq!(
-                responses.pop_off_path(peer, Some(addr(20))),
-                Some((vec![0xAA], peer, Some(local), 300))
+                responses.pop_off_path(crate::proto::Peer::Network(peer), Some(addr(20))),
+                Some((
+                    vec![0xAA],
+                    crate::proto::Peer::Network(peer),
+                    Some(local),
+                    300
+                ))
             );
         }
-        responses.push(5, 0xAA, peer, Some(local), 100);
-        responses.push(6, 0xAA, peer, Some(local), 1200);
+        responses.push(5, 0xAA, crate::proto::Peer::Network(peer), Some(local), 100);
+        responses.push(
+            6,
+            0xAA,
+            crate::proto::Peer::Network(peer),
+            Some(local),
+            1200,
+        );
         assert_eq!(
-            responses.pop_off_path(peer, Some(addr(20))),
-            Some((vec![0xAA], peer, Some(local), 1200))
+            responses.pop_off_path(crate::proto::Peer::Network(peer), Some(addr(20))),
+            Some((
+                vec![0xAA],
+                crate::proto::Peer::Network(peer),
+                Some(local),
+                1200
+            ))
         );
         assert!(responses.is_empty());
     }
@@ -975,13 +1050,23 @@ mod tests {
         let peer = addr(1);
         let mut responses = PathResponses::default();
         for i in 0..40u16 {
-            responses.push(u64::from(i), u64::from(i), peer, Some(addr(100 + i)), 1200);
+            responses.push(
+                u64::from(i),
+                u64::from(i),
+                crate::proto::Peer::Network(peer),
+                Some(addr(100 + i)),
+                1200,
+            );
         }
         let mut popped = 0;
         while responses
-            .pop_off_path(peer, Some(addr(1)))
+            .pop_off_path(crate::proto::Peer::Network(peer), Some(addr(1)))
             .map(|_| ())
-            .or_else(|| responses.pop_on_path(peer, Some(addr(1))).map(|_| ()))
+            .or_else(|| {
+                responses
+                    .pop_on_path(crate::proto::Peer::Network(peer), Some(addr(1)))
+                    .map(|_| ())
+            })
             .is_some()
         {
             popped += 1;
@@ -995,13 +1080,30 @@ mod tests {
         let peer = addr(1);
         let mut responses = PathResponses::default();
         for token in 0..20 {
-            responses.push(token, token, peer, Some(addr(10)), 1200);
+            responses.push(
+                token,
+                token,
+                crate::proto::Peer::Network(peer),
+                Some(addr(10)),
+                1200,
+            );
         }
-        responses.push(0, 99, peer, Some(addr(20)), 1200);
+        responses.push(
+            0,
+            99,
+            crate::proto::Peer::Network(peer),
+            Some(addr(20)),
+            1200,
+        );
         assert_eq!(responses.pending.len(), 5);
-        assert_eq!(responses.pop_on_path(peer, Some(addr(20))), Some(99));
+        assert_eq!(
+            responses.pop_on_path(crate::proto::Peer::Network(peer), Some(addr(20))),
+            Some(99)
+        );
         let mut tokens = Vec::new();
-        while let Some(token) = responses.pop_on_path(peer, Some(addr(10))) {
+        while let Some(token) =
+            responses.pop_on_path(crate::proto::Peer::Network(peer), Some(addr(10)))
+        {
             tokens.push(token);
         }
         tokens.sort_unstable();
@@ -1019,15 +1121,20 @@ mod tests {
         pair.drive();
         let now = pair.time;
         let conn = pair.server_conn_mut(server);
-        let remote = addr(conn.path.remote.port().wrapping_add(1));
+        let remote = addr(conn.path.remote.network_address().port().wrapping_add(1));
         let local = conn.path.local;
         for received_bytes in [64, 200] {
             let before = conn.stats.frame_tx.path_response;
             for token in 0..4 {
                 // All four tokens come from the same received packet. Each
                 // receives the same datagram length from process_payload.
-                conn.path_responses
-                    .push(10, token, remote, local, received_bytes);
+                conn.path_responses.push(
+                    10,
+                    token,
+                    crate::proto::Peer::Network(remote),
+                    local,
+                    received_bytes,
+                );
             }
             let mut buffer = Vec::new();
             let sent = conn.poll_transmit(now, 1, &mut buffer).unwrap();
@@ -1051,11 +1158,16 @@ mod tests {
         pair.drive();
         let now = pair.time;
         let conn = pair.server_conn_mut(server);
-        let remote = addr(conn.path.remote.port().wrapping_add(1));
+        let remote = addr(conn.path.remote.network_address().port().wrapping_add(1));
         let local = conn.path.local;
         for (number, bytes) in [(10, 64usize), (11, 1200)] {
-            conn.path_responses
-                .push(number, number, remote, local, bytes);
+            conn.path_responses.push(
+                number,
+                number,
+                crate::proto::Peer::Network(remote),
+                local,
+                bytes,
+            );
             let mut buffer = Vec::new();
             let sent = conn.poll_transmit(now, 1, &mut buffer).unwrap();
             assert_eq!(sent.destination, remote);
