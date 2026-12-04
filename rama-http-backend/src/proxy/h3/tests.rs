@@ -1106,6 +1106,22 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
 
 #[tokio::test(start_paused = true)]
 async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
+    async fn finish_transport_after_websocket_close(mut io: Upgraded) {
+        if let Err(error) = io.shutdown().await {
+            // After both Close frames, the peer can stop the H3 send stream
+            // before our FIN is sent. Other I/O errors still fail the test.
+            assert!(
+                error.kind() == io::ErrorKind::BrokenPipe
+                    && error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<rama_http_core::h3::Error>())
+                        .is_some_and(|h3| h3.scope() == ErrorScope::Stream
+                            && h3.raw_code() == Code::H3_NO_ERROR),
+                "unexpected WebSocket transport shutdown error: {error:?}"
+            );
+        }
+    }
+
     use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
     use rama_ws::handshake::{
         matcher::HttpWebSocketRelayServiceRequestMatcher,
@@ -1249,7 +1265,7 @@ async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
 
             assert_eq!(socket.recv_message().await.unwrap(), Message::Close(None));
             socket.flush().await.unwrap();
-            socket.into_inner().shutdown().await.unwrap();
+            finish_transport_after_websocket_close(socket.into_inner()).await;
             origin.drained().await.unwrap();
         });
 
@@ -1299,7 +1315,7 @@ async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
 
         socket.close(None).await.unwrap();
         assert_eq!(socket.recv_message().await.unwrap(), Message::Close(None));
-        socket.into_inner().shutdown().await.unwrap();
+        finish_transport_after_websocket_close(socket.into_inner()).await;
         origin_task.await.unwrap();
         relay.await.unwrap().unwrap();
         for endpoint in [

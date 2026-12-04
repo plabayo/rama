@@ -9,7 +9,7 @@ use super::{
         ReceiveEnd, Semantics,
     },
     frame::{FrameDecoder, FrameEvent},
-    headers::{encode_request, encode_request_fields, request_head as decode_request_head},
+    headers::{encode_request_fields, request_head as decode_request_head},
     observation::Recorder,
     qpack::{Decoder, DecoderConfig, Encoder, EncoderConfig, FieldPair},
     quic::RecvStream,
@@ -23,10 +23,13 @@ use rama_core::{
 };
 use rama_http::datagram::ViolationPolicy;
 use rama_http_types::{
-    Method, Request,
+    HeaderValue, Method, Request, header,
     proto::{
         ext::Protocol,
-        h3::{Code, Settings, StreamType, observation::ObservationLimits},
+        h3::{
+            Code, PseudoHeader, PseudoHeaderSensitivity, Settings, StreamType,
+            observation::ObservationLimits,
+        },
     },
 };
 use rama_utils::octets;
@@ -688,8 +691,8 @@ const REQUEST_FIELD_NAMES: [&[u8]; 12] = [
 ];
 
 /// Decode arbitrary request field lines with and without Extended CONNECT (RFC 9220 §3).
-/// A head that is accepted must re-encode, and decode back to the same request, so a relay
-/// can forward everything it accepts. Each field is a selector byte, a length and a value.
+/// A routable accepted head must re-encode and preserve the request target and the fields
+/// sent on the wire. Each field is a selector byte, a length and a value.
 /// Returns how many of the two variants accepted the head.
 #[expect(
     clippy::expect_used,
@@ -743,9 +746,9 @@ pub fn request_head(input: &[u8]) -> usize {
                 OutgoingHost::Unusable => true,
                 OutgoingHost::Usable { .. } => false,
             };
-        let encoded = encode_request(&shared, 0, &request);
+        let encoded = encode_request_fields(&shared, 0, &request);
         assert_eq!(encoded.is_err(), unroutable, "an accepted head re-encodes");
-        let Ok(encoded) = encoded else {
+        let Ok((encoded, sent)) = encoded else {
             continue;
         };
         let decoded = Decoder::new(DecoderConfig::default())
@@ -755,7 +758,23 @@ pub fn request_head(input: &[u8]) -> usize {
         let again = decode_request_head(decoded, extended_connect).expect("re-encoded head");
         assert_eq!(again.method(), request.method());
         assert_eq!(again.uri(), request.uri());
-        assert_eq!(again.headers(), request.headers());
+        let sent = sent.of(request.headers().clone());
+        assert_eq!(again.headers(), &sent);
+        if sent
+            .get(header::HOST)
+            .is_some_and(HeaderValue::is_sensitive)
+        {
+            assert!(again.headers()[header::HOST].is_sensitive());
+        }
+        let authority_is_sensitive = |request: &Request<()>| {
+            request
+                .extensions()
+                .get_ref::<PseudoHeaderSensitivity>()
+                .is_some_and(|flags| flags.is_sensitive(PseudoHeader::Authority))
+        };
+        if authority_is_sensitive(&request) {
+            assert!(authority_is_sensitive(&again));
+        }
         assert_eq!(again.extensions().get_ref::<Protocol>().cloned(), protocol);
     }
     accepted
@@ -779,7 +798,7 @@ mod tests {
     }
 
     /// The forwarding contract on named targets: how many of the two variants (Extended
-    /// CONNECT off/on) accept each head; every accepted one must round-trip unchanged.
+    /// CONNECT off/on) accept each head and forward its normalized wire representation.
     #[test]
     fn named_request_targets_follow_the_forwarding_contract() {
         let (method, scheme, authority, path, protocol, host) = (
@@ -1028,6 +1047,19 @@ mod tests {
             accepted > 0,
             "some mutations stay acceptable and round-trip"
         );
+    }
+
+    #[test]
+    fn request_head_accepts_normalized_sensitive_host() {
+        let mut input = head(&[
+            (b":method", "OPTIONS"),
+            (b":scheme", "https"),
+            (b":path", "*"),
+        ]);
+        let host_selector = input.len();
+        input.extend(head(&[(b"host", "2001:db8::1")]));
+        input[host_selector] |= 0x80;
+        assert_eq!(request_head(&input), 2);
     }
 
     /// The fuzz oracle over deterministic inputs, so its conservation checks run with every
