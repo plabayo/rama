@@ -144,6 +144,18 @@ fn sse_decode(bencher: divan::Bencher, chunk_size: usize) {
         .bench_local(|| pollster_block_on(decode(black_box(&chunks))));
 }
 
+#[divan::bench(args = [512, 16 * 1024])]
+fn sse_decode_multibyte(bencher: divan::Bencher, chunk_size: usize) {
+    let line = format!("data: {}\n", "hié".repeat(38));
+    let event = format!("{}\n", line.repeat(4));
+    let encoded = event.repeat(EVENTS);
+    let chunks = chunks_for_encoded(encoded.as_bytes(), chunk_size);
+    assert_eq!(pollster_block_on(decode(&chunks)), EVENTS * (4 * 153 - 1));
+    bencher
+        .counter(BytesCount::new(encoded.len()))
+        .bench_local(|| pollster_block_on(decode(black_box(&chunks))));
+}
+
 /// CRLF coverage for the branch that handles split and paired terminators.
 #[divan::bench(args = CRLF_CHUNK_SIZES, sample_count = 30)]
 fn sse_decode_crlf(bencher: divan::Bencher, chunk_size: usize) {

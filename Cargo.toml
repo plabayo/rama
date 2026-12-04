@@ -257,6 +257,7 @@ serde_test = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 slab = "0.4"
+simdutf8 = "0.1.5"
 smallvec = { version = "1.16", default-features = false }
 smol_str = { version = "0.3", default-features = false }
 socket2 = "0.6"

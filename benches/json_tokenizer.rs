@@ -70,6 +70,17 @@ fn incremental_scalar<const NUMBER: bool>(bencher: divan::Bencher, width: usize)
         .bench_local(|| tokenize(black_box(&input), width));
 }
 
+#[divan::bench(args = [64, 16 * 1024])]
+fn multibyte_strings(bencher: divan::Bencher, width: usize) {
+    let field = format!("\"{}\"", "é".repeat(2048));
+    let input = format!("[{}]", vec![field.as_str(); 128].join(","));
+    let bytes = input.as_bytes();
+    assert_eq!(tokenize(bytes, width), bytes.len());
+    bencher
+        .counter(BytesCount::new(bytes.len()))
+        .bench_local(|| tokenize(black_box(bytes), width));
+}
+
 fn document(escaped: bool) -> Vec<u8> {
     if escaped {
         let mut input = vec![b'"'];

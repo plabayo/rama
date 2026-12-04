@@ -590,7 +590,7 @@ impl Tokenizer {
     ) -> Result<(), TokenizeError<S::Error>> {
         if scan.non_ascii {
             count_scanned(raw.len());
-            if std::str::from_utf8(raw).is_err() {
+            if simdutf8::compat::from_utf8(raw).is_err() {
                 return Err(JsonError::at(JsonErrorKind::InvalidUtf8, offset).into());
             }
         }

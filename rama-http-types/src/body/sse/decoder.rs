@@ -529,7 +529,7 @@ impl<T: EventDataRead> DecodeState<T> {
         // the very end is carried over, invalid bytes fail after the valid
         // prefix has been processed
         let rest = &input[offset..];
-        let (valid, utf8_tail, utf8_err) = match std::str::from_utf8(rest) {
+        let (valid, utf8_tail, utf8_err) = match simdutf8::compat::from_utf8(rest) {
             Ok(s) => (s, &[][..], None),
             Err(err) => {
                 let (head, tail) = rest.split_at(err.valid_up_to());

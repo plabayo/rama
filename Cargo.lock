@@ -5235,6 +5235,7 @@ dependencies = [
  "serde_json",
  "serde_test",
  "sha2 0.11.3",
+ "simdutf8",
  "sync_wrapper",
  "tokio",
 ]
@@ -5299,6 +5300,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
+ "simdutf8",
 ]
 
 [[package]]
