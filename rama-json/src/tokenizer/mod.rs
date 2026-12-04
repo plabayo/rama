@@ -49,6 +49,7 @@
 use std::cell::Cell;
 use std::{borrow::Cow, fmt};
 
+use fearless_simd::{Level, dispatch, prelude::*};
 use rama_core::bytes::{Bytes, BytesMut};
 use rama_utils::octets::mib;
 
@@ -590,7 +591,7 @@ impl Tokenizer {
     ) -> Result<(), TokenizeError<S::Error>> {
         if scan.non_ascii {
             count_scanned(raw.len());
-            if std::str::from_utf8(raw).is_err() {
+            if simdutf8::compat::from_utf8(raw).is_err() {
                 return Err(JsonError::at(JsonErrorKind::InvalidUtf8, offset).into());
             }
         }
@@ -989,14 +990,13 @@ impl StringScan {
 /// Length of the leading run of string bytes that need no special handling.
 #[inline(always)]
 fn plain_string_len(input: &[u8], non_ascii: &mut bool) -> usize {
-    // Short strings end within the byte loop; long runs continue word-wise.
+    // Most keys and short values terminate before SIMD dispatch.
     let head = input.len().min(16);
     let len = plain_string_len_bytewise(&input[..head], non_ascii);
     if len < head || head == input.len() {
         return len;
     }
-    let len = head + plain_string_len_wordwise(&input[head..], non_ascii);
-    len + plain_string_len_bytewise(&input[len..], non_ascii)
+    head + dispatch!(Level::new(), simd => plain_string_len_simd(simd, &input[head..], non_ascii))
 }
 
 #[inline(always)]
@@ -1013,32 +1013,22 @@ fn plain_string_len_bytewise(input: &[u8], non_ascii: &mut bool) -> usize {
     input.len()
 }
 
-/// Skips whole eight-byte words without a quote, backslash or control byte.
-fn plain_string_len_wordwise(input: &[u8], non_ascii: &mut bool) -> usize {
-    const LOW: u64 = u64::from_ne_bytes([0x01; 8]);
-    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
-    const QUOTE: u64 = u64::from_ne_bytes([b'"'; 8]);
-    const BACKSLASH: u64 = u64::from_ne_bytes([b'\\'; 8]);
-    const SPACE: u64 = u64::from_ne_bytes([0x20; 8]);
-
-    let mut seen = 0;
-    let mut len = 0;
-    for word in input.as_chunks::<8>().0 {
-        let word = u64::from_ne_bytes(*word);
-        let quote = word ^ QUOTE;
-        let backslash = word ^ BACKSLASH;
-        // A high bit is set in some byte iff a byte is zero (below 0x20 for the last term).
-        let special = (quote.wrapping_sub(LOW) & !quote)
-            | (backslash.wrapping_sub(LOW) & !backslash)
-            | (word.wrapping_sub(SPACE) & !word);
-        if special & HIGH != 0 {
+/// Check whole vectors for JSON syntax and collect high bits only from consumed bytes.
+#[inline(always)]
+fn plain_string_len_simd<S: Simd>(simd: S, input: &[u8], non_ascii: &mut bool) -> usize {
+    let mut consumed = 0;
+    let mut seen = fearless_simd::u8x32::splat(simd, 0);
+    for chunk in input.as_chunks::<32>().0 {
+        let bytes = fearless_simd::u8x32::from_slice(simd, chunk);
+        let special = bytes.simd_eq(b'"') | bytes.simd_eq(b'\\') | bytes.simd_lt(0x20);
+        if special.any_true() {
             break;
         }
-        seen |= word;
-        len += 8;
+        seen |= bytes;
+        consumed += 32;
     }
-    *non_ascii |= seen & HIGH != 0;
-    len
+    *non_ascii |= seen.reduce_max() >= 0x80;
+    consumed + plain_string_len_bytewise(&input[consumed..], non_ascii)
 }
 
 /// Position in the JSON number grammar after the bytes scanned so far.

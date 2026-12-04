@@ -126,11 +126,11 @@ pub fn escape_into(output: &mut String, input: &str) {
 /// between escapables.
 pub(crate) fn escape_attr_value_into(output: &mut Vec<u8>, value: &[u8]) {
     let mut start = 0;
-    for (i, &b) in value.iter().enumerate() {
-        let replacement: &[u8] = match b {
-            b'&' => b"&amp;",
-            b'"' => b"&quot;",
-            _ => continue,
+    for i in memchr::memchr2_iter(b'&', b'"', value) {
+        let replacement: &[u8] = if value[i] == b'&' {
+            b"&amp;"
+        } else {
+            b"&quot;"
         };
         output.extend_from_slice(&value[start..i]);
         output.extend_from_slice(replacement);

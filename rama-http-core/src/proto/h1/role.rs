@@ -83,20 +83,11 @@ fn is_complete_fast(bytes: &[u8], prev_len: usize) -> bool {
     let start = prev_len.saturating_sub(3);
     let bytes = &bytes[start..];
 
-    for (i, b) in bytes.iter().copied().enumerate() {
-        if b == b'\r' {
-            if bytes[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
-                return true;
-            }
-        } else if b == b'\n'
-            && (bytes.get(i + 1) == Some(&b'\n')
-                || bytes[i + 1..].chunks(2).next() == Some(&b"\r\n"[..]))
-        {
-            return true;
-        }
-    }
-
-    false
+    // CRLFCRLF, LFLF, and LFCRLF all end with LF followed by LF or CRLF.
+    memchr::memchr_iter(b'\n', bytes).any(|at| {
+        let after = &bytes[at + 1..];
+        after.starts_with(b"\n") || after.starts_with(b"\r\n")
+    })
 }
 
 pub(super) fn encode_headers<T>(

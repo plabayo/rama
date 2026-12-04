@@ -562,15 +562,16 @@ pub(super) async fn http_response_to_fastcgi(resp: Response) -> Result<FastCgiRe
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Split a CGI stdout buffer into `(headers_with_trailing_separator, body)`.
-///
-/// `pos` from `slice::windows(N).position(...)` is bounded by
-/// `data.len() - N`, so the additions below never overflow on practical
-/// inputs (a `&[u8]` has `len <= isize::MAX`).
 pub(super) fn split_cgi_response(data: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+    use memchr::memmem::Finder;
+    use std::sync::LazyLock;
+    static CRLF: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\r\n\r\n"));
+    static LF: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\n\n"));
+
+    if let Some(pos) = CRLF.find(data) {
         return (&data[..pos + 2], &data[pos + 4..]);
     }
-    if let Some(pos) = data.windows(2).position(|w| w == b"\n\n") {
+    if let Some(pos) = LF.find(data) {
         return (&data[..pos + 1], &data[pos + 2..]);
     }
     (data, b"")
@@ -594,6 +595,19 @@ mod tests {
         let (h, b) = split_cgi_response(b"Content-Type: text/plain\n\nhello");
         assert_eq!(h, b"Content-Type: text/plain\n");
         assert_eq!(b, b"hello");
+    }
+
+    #[test]
+    fn split_preserves_crlf_precedence_and_unterminated_input() {
+        let input = b"First\n\nSecond\r\n\r\nbody";
+        assert_eq!(
+            split_cgi_response(input),
+            (&b"First\n\nSecond\r\n"[..], &b"body"[..])
+        );
+        assert_eq!(
+            split_cgi_response(b"abc\r\n\r"),
+            (&b"abc\r\n\r"[..], &b""[..])
+        );
     }
 
     #[test]

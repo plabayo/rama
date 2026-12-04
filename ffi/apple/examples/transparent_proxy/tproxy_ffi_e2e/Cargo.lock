@@ -654,6 +654,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1984,6 +1990,7 @@ dependencies = [
 name = "rama-fastcgi"
 version = "0.5.0"
 dependencies = [
+ "memchr",
  "rama-core",
  "rama-http-types",
  "rama-net",
@@ -2116,6 +2123,7 @@ dependencies = [
  "httparse",
  "indexmap",
  "itoa",
+ "memchr",
  "parking_lot 0.13.0",
  "pin-project-lite",
  "rama-core",
@@ -2196,6 +2204,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "simdutf8",
  "sync_wrapper",
  "tokio",
 ]
@@ -2205,6 +2214,7 @@ name = "rama-icap"
 version = "0.5.0"
 dependencies = [
  "itoa",
+ "memchr",
  "parking_lot 0.13.0",
  "rama-core",
  "rama-http-types",
@@ -2218,12 +2228,14 @@ dependencies = [
 name = "rama-json"
 version = "0.5.0"
 dependencies = [
+ "fearless_simd",
  "itoa",
  "rama-core",
  "rama-utils",
  "ryu",
  "serde",
  "serde_json",
+ "simdutf8",
 ]
 
 [[package]]
@@ -2543,6 +2555,7 @@ dependencies = [
  "rama-utils",
  "rand",
  "serde",
+ "simdutf8",
  "tokio",
 ]
 

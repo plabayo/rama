@@ -27,10 +27,11 @@ targets = [
 
 [features]
 default = ["transport"]
-http = ["dep:rama-http-types", "dep:tokio-util"]
+http = ["dep:memchr", "dep:rama-http-types", "dep:tokio-util"]
 transport = ["dep:rama-tcp", "dep:rama-unix"]
 
 [dependencies]
+memchr = { workspace = true, default-features = true, optional = true }
 rama-core = { workspace = true, features = ["std"] }
 rama-http-types = { workspace = true, optional = true }
 rama-net = { workspace = true, features = ["std"] }
