@@ -446,6 +446,15 @@ impl Builder {
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// Publish the ordered local initial SETTINGS as a
+        /// [`LocalH2Settings`](rama_http_types::conn::LocalH2Settings) connection extension.
+        pub fn observe_local_settings(mut self, enabled: bool) -> Self {
+            self.h2_builder.observe_local_settings = enabled;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Retain bounded peer SETTINGS occurrences and wire order. Disabled by default.
         pub fn observe_peer_settings(mut self, enabled: bool) -> Self {
             self.h2_builder.observe_peer_settings = enabled;

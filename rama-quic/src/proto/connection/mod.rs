@@ -192,6 +192,7 @@ use timer::{Timer, TimerTable};
 /// events or timeouts with different instants must not be interleaved.
 pub(crate) struct Connection {
     pub(crate) observation: Option<Box<ServerObservation>>,
+    observed_local_limits: Option<Box<crate::QuicTransportLimits>>,
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     rng: StdRng,
@@ -444,6 +445,7 @@ impl Connection {
         let mut rng = StdRng::from_seed(rng_seed);
         let mut this = Self {
             observation: None,
+            observed_local_limits: None,
             endpoint_config,
             crypto,
             handshake_cid: loc_cid,
@@ -648,6 +650,24 @@ impl Connection {
     /// The QUIC version of the client's first flight.
     pub(crate) fn original_version(&self) -> Version {
         self.original_wire_version.version()
+    }
+
+    pub(crate) fn observe_local_parameters(&mut self, now: Instant, params: &TransportParameters) {
+        self.qlog_local_parameters(now, params);
+        if self.config.observe_handshake_parameters {
+            self.observed_local_limits = Some(Box::new(params.into()));
+        }
+    }
+
+    pub(crate) fn take_handshake_parameters(&mut self) -> Option<crate::QuicHandshakeParameters> {
+        let local = self.observed_local_limits.take()?;
+        debug_assert!(self.peer_params_received);
+        Some(crate::QuicHandshakeParameters {
+            local: *local,
+            peer: (&self.peer_params).into(),
+            // The negotiated duration comes from a 62-bit millisecond transport parameter.
+            effective_idle_timeout_ms: self.idle_timeout.map(|timeout| timeout.as_millis() as u64),
+        })
     }
 
     /// The transport parameters the peer sent, as this connection applied them.

@@ -451,6 +451,8 @@ where
                 let mut http = HttpServer::new_h2(scope.clone());
                 http.h2_mut()
                     .set_observe_early_frames(self.http2_observation);
+                http.h2_mut()
+                    .set_observe_local_settings(self.http2_observation);
                 if self.ws_support {
                     http.h2_mut().set_enable_connect_protocol();
                 }
@@ -467,6 +469,8 @@ where
                 let mut http = HttpServer::auto(scope.clone());
                 http.h2_mut()
                     .set_observe_early_frames(self.http2_observation);
+                http.h2_mut()
+                    .set_observe_local_settings(self.http2_observation);
                 if self.ws_support {
                     http.h2_mut().set_enable_connect_protocol();
                 }
@@ -1042,6 +1046,7 @@ impl Service<Request> for EchoService {
 
             h2 = Some(json!({
                 "early_frames": early_frames,
+                "local_settings": parts.extensions.get_ref::<crate::http::conn::LocalH2Settings>(),
                 "pseudo_headers": pseudo_headers,
                 "akamai_h2": akamai_h2,
             }));
@@ -1068,8 +1073,11 @@ impl Service<Request> for EchoService {
             .extensions
             .get_ref::<QuicConnectionInfo>()
             .map(EchoQuicConnection::from);
+        #[cfg(feature = "quic")]
+        let quic_parameters = parts.extensions.get_ref::<quic::QuicHandshakeParameters>();
         #[cfg(not(feature = "quic"))]
-        let (h3, quic, quic_connection) = (
+        let (h3, quic, quic_connection, quic_parameters) = (
+            serde_json::Value::Null,
             serde_json::Value::Null,
             serde_json::Value::Null,
             serde_json::Value::Null,
@@ -1108,6 +1116,7 @@ impl Service<Request> for EchoService {
             "ech_accepted": ech_accepted,
             "quic": quic,
             "quic_connection": quic_connection,
+            "quic_parameters": quic_parameters,
             "socket_addr": parts.extensions.forwarded_client_socket_addr()
                 .map(|addr| addr.to_string())
                 .or_else(|| parts.extensions.forwarded_client_ip().map(|ip| ip.to_string()))
@@ -1293,6 +1302,7 @@ mod tests {
             json!({
                 "version": {"raw": "0x6b3343cf", "name": "v2"},
                 "original_version": {"raw": "0x00000001", "name": "v1"},
+                "early_data_keys_enabled": false, "handshake_mtu": 1200, "handshake_rtt_us": 10000,
             })
         );
         assert!(value["quic"].is_null());

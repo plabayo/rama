@@ -195,31 +195,31 @@ main h1 {
     color: #586579;
 }
 
-.report .tls-negotiated tr {
+.report .protocol-comparison tr {
     display: table-row;
 }
 
-.tls-negotiated th,
-.tls-negotiated td {
+.protocol-comparison th,
+.protocol-comparison td {
     padding: 0.5rem;
     text-align: left;
     vertical-align: top;
     overflow-wrap: anywhere;
 }
 
-.tls-negotiated thead,
-.tls-negotiated .kx-kind {
+.protocol-comparison thead,
+.protocol-comparison .kx-kind {
     color: #173f78;
     background: #eaf1fa;
 }
 
-.tls-negotiated .kx-kind {
+.protocol-comparison .kx-kind {
     display: block;
     width: fit-content;
     border-radius: 0.25rem;
     padding: 0.1rem 0.35rem;
 }
 
-.tls-negotiated summary {
+.protocol-comparison summary {
     cursor: pointer;
 }

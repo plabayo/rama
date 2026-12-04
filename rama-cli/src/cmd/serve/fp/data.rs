@@ -10,6 +10,7 @@ use rama::{
     extensions::Extensions,
     http::{
         self, HeaderMap,
+        conn::LocalH2Settings,
         core::{
             h2::frame::EarlyFrameCapture,
             h3::observation::{FirstRequestObservation, H3Observer},
@@ -230,10 +231,17 @@ pub(super) struct HttpInfo {
     pub(super) headers: Vec<(String, String)>,
     pub(super) version: http::Version,
     pub(super) initiator: Initiator,
-    pub(super) h2_settings: Option<Http2Settings>,
+    pub(super) h2_settings: Option<H2Report>,
     pub(super) h3: Option<Http3Info>,
     pub(super) quic: Option<Arc<QuicObservation>>,
     pub(super) quic_connection: Option<QuicConnectionDetails>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct H2Report {
+    #[serde(flatten)]
+    pub(super) client: Http2Settings,
+    pub(super) local_settings: Option<Arc<LocalH2Settings>>,
 }
 
 /// Negotiated facts are independent of whether first-flight capture is enabled.
@@ -241,6 +249,9 @@ pub(super) struct HttpInfo {
 pub(super) struct QuicConnectionDetails {
     pub(super) version: QuicVersion,
     pub(super) original_version: QuicVersion,
+    pub(super) early_data_keys_enabled: bool,
+    pub(super) handshake_mtu: u16,
+    pub(super) handshake_rtt_us: u128,
 }
 
 /// FP waits for native publication while keeping the decoded request snapshot immutable.
@@ -309,12 +320,18 @@ pub(super) async fn get_http_info_and_capture(
         .map(|info| QuicConnectionDetails {
             version: info.version,
             original_version: info.original_version,
+            early_data_keys_enabled: info.early_data_keys_enabled,
+            handshake_mtu: info.handshake_mtu,
+            handshake_rtt_us: info.handshake_rtt.as_micros(),
         });
 
     let h2_settings = match http_version {
-        http::Version::HTTP_2 => Some(Http2Settings {
-            http_pseudo_headers: ext.get_ref::<PseudoHeaderOrder>().cloned(),
-            early_frames: ext.get_ref::<EarlyFrameCapture>().cloned(),
+        http::Version::HTTP_2 => Some(H2Report {
+            local_settings: ext.get_arc(),
+            client: Http2Settings {
+                http_pseudo_headers: ext.get_ref::<PseudoHeaderOrder>().cloned(),
+                early_frames: ext.get_ref::<EarlyFrameCapture>().cloned(),
+            },
         }),
         _ => None,
     };

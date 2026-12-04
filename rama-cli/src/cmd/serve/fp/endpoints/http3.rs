@@ -12,8 +12,9 @@ use rama::{
             ObservedEncoderInstruction, ObservedFieldRepresentation, ObservedSetting,
             ObservedUniStream,
         },
-        protocols::html::IntoHtml,
+        protocols::html::*,
     },
+    quic::QuicHandshakeParameters,
     quic::proto::{
         VarInt, Version,
         capture::{
@@ -52,6 +53,21 @@ pub(super) fn http3_tables(
             h3.connection.settings.as_deref(),
             h3.connection.settings_received,
         ));
+        let local = &h3.connection;
+        tables.push(Table {
+            title: "🚀 HTTP/3 SETTINGS — server advertised".to_owned(),
+            rows: if !local.completeness.local_settings {
+                vec![("settings".to_owned(), "unavailable".to_owned())]
+            } else if local.local_settings.is_empty() {
+                vec![("settings".to_owned(), "none sent".to_owned())]
+            } else {
+                local
+                    .local_settings
+                    .iter()
+                    .map(|setting| (h3_setting_label(setting), setting.value.to_string()))
+                    .collect()
+            },
+        });
         tables.push(http3_streams(h3));
     }
     if quic.is_some() || connection.is_some() {
@@ -113,7 +129,7 @@ fn http3_settings(settings: Option<&[ObservedSetting]>, received: bool) -> Table
         None => vec![("settings".to_owned(), "not received".to_owned())],
     };
     Table {
-        title: "🚀 HTTP/3 SETTINGS".to_owned(),
+        title: "🚀 HTTP/3 SETTINGS — client advertised".to_owned(),
         rows,
     }
 }
@@ -188,6 +204,20 @@ fn quic_overview(
             "negotiated version".to_owned(),
             version_label(connection.version),
         ));
+        rows.extend([
+            (
+                "early data keys enabled".to_owned(),
+                connection.early_data_keys_enabled.to_string(),
+            ),
+            (
+                "handshake RTT (µs)".to_owned(),
+                connection.handshake_rtt_us.to_string(),
+            ),
+            (
+                "handshake path MTU (bytes)".to_owned(),
+                connection.handshake_mtu.to_string(),
+            ),
+        ]);
         if connection.original_version != connection.version {
             rows.push((
                 "original version".to_owned(),
@@ -205,6 +235,106 @@ fn quic_overview(
         title: "🧊 QUIC".to_owned(),
         rows,
     }
+}
+
+pub(super) fn quic_parameters_report(params: &QuicHandshakeParameters) -> impl IntoHtml {
+    let client = &params.peer;
+    let server = &params.local;
+    fn row(
+        name: &'static str,
+        client: impl std::fmt::Display,
+        server: impl std::fmt::Display,
+    ) -> impl IntoHtml {
+        tr!(
+            th!(scope = "row", name),
+            td!(client.to_string()),
+            td!(server.to_string())
+        )
+    }
+    let datagram =
+        |value: Option<u64>| value.map_or_else(|| "Disabled".to_owned(), |n| n.to_string());
+    (
+        super::json_data_block("rama-quic-parameters", params),
+        section!(
+            class = "protocol-comparison",
+            h2!("QUIC handshake transport limits"),
+            p!(
+                "Effective idle timeout: ",
+                params
+                    .effective_idle_timeout_ms
+                    .map_or_else(|| "disabled".to_owned(), |ms| format!("{ms} ms"))
+            ),
+            table!(
+                thead!(tr!(
+                    th!(scope = "col", "Parameter"),
+                    th!(scope = "col", "Client advertised"),
+                    th!(scope = "col", "Server advertised")
+                )),
+                tbody!(
+                    row(
+                        "Maximum idle timeout (ms)",
+                        client.max_idle_timeout,
+                        server.max_idle_timeout
+                    ),
+                    row(
+                        "Initial bidirectional stream limit",
+                        client.initial_max_streams_bidi,
+                        server.initial_max_streams_bidi
+                    ),
+                    row(
+                        "Initial unidirectional stream limit",
+                        client.initial_max_streams_uni,
+                        server.initial_max_streams_uni
+                    ),
+                    row(
+                        "Initial connection credit (bytes)",
+                        client.initial_max_data,
+                        server.initial_max_data
+                    ),
+                    row(
+                        "Initial credit per locally initiated bidirectional stream (bytes)",
+                        client.initial_max_stream_data_bidi_local,
+                        server.initial_max_stream_data_bidi_local
+                    ),
+                    row(
+                        "Initial credit per remotely initiated bidirectional stream (bytes)",
+                        client.initial_max_stream_data_bidi_remote,
+                        server.initial_max_stream_data_bidi_remote
+                    ),
+                    row(
+                        "Initial credit per unidirectional stream (bytes)",
+                        client.initial_max_stream_data_uni,
+                        server.initial_max_stream_data_uni
+                    ),
+                    row(
+                        "Maximum UDP payload size (bytes)",
+                        client.max_udp_payload_size,
+                        server.max_udp_payload_size
+                    ),
+                    row(
+                        "Active connection ID limit",
+                        client.active_connection_id_limit,
+                        server.active_connection_id_limit
+                    ),
+                    row(
+                        "Active migration disabled",
+                        client.disable_active_migration,
+                        server.disable_active_migration
+                    ),
+                    row(
+                        "QUIC bit greasing",
+                        client.grease_quic_bit,
+                        server.grease_quic_bit
+                    ),
+                    row(
+                        "Maximum DATAGRAM frame size (bytes)",
+                        datagram(client.max_datagram_frame_size),
+                        datagram(server.max_datagram_frame_size)
+                    ),
+                ),
+            ),
+        ),
+    )
 }
 
 fn quic_transport_parameters(parameters: &[RawParameter]) -> Table {
@@ -506,6 +636,11 @@ mod tests {
         let connection = Arc::new(H3ObservationSnapshot {
             revision: 2,
             settings_received: true,
+            local_settings: vec![ObservedSetting {
+                id: 1,
+                value: 128,
+                grease: false,
+            }],
             settings: Some(vec![ObservedSetting {
                 id: 1,
                 value: 4096,
@@ -644,7 +779,7 @@ mod tests {
             },
         ];
         let table = http3_settings(Some(&settings), true);
-        assert_eq!(table.title, "🚀 HTTP/3 SETTINGS");
+        assert_eq!(table.title, "🚀 HTTP/3 SETTINGS — client advertised");
         assert_eq!(
             rows(&table),
             [
@@ -712,7 +847,8 @@ mod tests {
             titles,
             [
                 "🚀 HTTP/3",
-                "🚀 HTTP/3 SETTINGS",
+                "🚀 HTTP/3 SETTINGS — client advertised",
+                "🚀 HTTP/3 SETTINGS — server advertised",
                 "🚀 HTTP/3 streams and frames"
             ]
         );
@@ -726,8 +862,9 @@ mod tests {
             ]
         );
         assert_eq!(rows(&tables[1]), [("QPACK_MAX_TABLE_CAPACITY", "4096")]);
+        assert_eq!(rows(&tables[2]), [("QPACK_MAX_TABLE_CAPACITY", "128")]);
         assert_eq!(
-            rows(&tables[2]),
+            rows(&tables[3]),
             [
                 (
                     "unidirectional streams",
@@ -858,6 +995,9 @@ mod tests {
         let mut connection = QuicConnectionDetails {
             version: QuicVersion::V2,
             original_version: QuicVersion::V1,
+            early_data_keys_enabled: false,
+            handshake_mtu: 1200,
+            handshake_rtt_us: 10000,
         };
         let tables = http3_tables(None, Some(&quic), Some(&connection));
         let overview = rows(&tables[1]);
@@ -874,6 +1014,9 @@ mod tests {
             [
                 ("Initial flight", "not captured"),
                 ("negotiated version", "v2"),
+                ("early data keys enabled", "false"),
+                ("handshake RTT (µs)", "10000"),
+                ("handshake path MTU (bytes)", "1200"),
             ]
         );
     }

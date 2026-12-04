@@ -350,6 +350,10 @@ async fn test_https_echo() {
     assert!(lines.contains(r##""cipher_suites""##), "lines: {lines:?}");
     assert!(lines.contains(r#""alpn":"h2""#), "lines: {lines:?}");
     assert!(
+        lines.contains(r#""local_settings":[["#),
+        "missing local H2 SETTINGS"
+    );
+    assert!(
         lines.contains(r#""key_exchange_group":""#),
         "lines: {lines:?}"
     );
@@ -562,6 +566,10 @@ async fn test_http3_echo() {
     assert!(lines.contains(r##""query":"q=1""##), "lines: {lines:?}");
 
     assert!(lines.contains(r#""alpn":"h3""#), "lines: {lines:?}");
+    assert!(
+        lines.contains(r#""effective_idle_timeout_ms":"#),
+        "missing QUIC handshake parameters"
+    );
     assert!(
         lines.contains(r#""key_exchange_group":""#),
         "lines: {lines:?}"

@@ -186,7 +186,22 @@ infrastructure behind it.
 The report and form pages show the client’s offers alongside the negotiated
 values. Tools can read the same JSON from the `rama-tls-negotiated` data block
 on those pages or from `fp.tls_negotiated` in the fetch and XHR responses.
-These connection diagnostics are omitted from stored fingerprint profiles.
+HTTP/2 exposes the server's ordered initial SETTINGS under `local_settings`
+alongside the client’s early frames. The HTTP/3 report shows both endpoints’
+SETTINGS. For QUIC, `quic_parameters.local` describes the server’s transport
+limits and `peer` describes the client’s, including protocol defaults.
+`effective_idle_timeout_ms` is the negotiated result. The HTML data blocks
+`rama-h2-local-settings` and `rama-quic-parameters` expose these observations
+on their respective transports. These connection diagnostics are omitted from
+stored fingerprint profiles.
+
+In a custom service or relay, enable `set_observe_local_settings(true)` on
+the HTTP/2 builder and read `LocalH2Settings` from the connection extensions.
+For QUIC, enable `TransportConfig::set_observe_handshake_parameters(true)`
+on each endpoint you want to observe and read `QuicHandshakeParameters` after
+the handshake. Both options work independently of first-flight capture. A
+relay can read each leg separately, with `local` referring to its own
+endpoint on that leg.
 
 ## Install
 

@@ -264,3 +264,11 @@ impl H2SettingsLimits {
 /// `Arc<PeerH2Settings>` and shared per-response via
 /// [`rama_core::extensions::Extensions::insert_arc`].
 pub struct PeerH2Settings(pub Settings);
+
+/// Ordered initial HTTP/2 SETTINGS queued by this endpoint, after applying
+/// per-connection overrides. Published once when local observation is enabled.
+/// Each serialized entry is a pair of the wire identifier and value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Extension)]
+#[extension(tags(http), scope(connection))]
+#[serde(transparent)]
+pub struct LocalH2Settings(pub Box<[frame::Setting]>);

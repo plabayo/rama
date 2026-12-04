@@ -276,6 +276,7 @@ pub struct Builder {
     /// Whether application handlers can emit ALTSVC frames.
     send_alt_svc: bool,
 
+    observe_local_settings: bool,
     observe_early_frames: bool,
 
     /// Maximum number of locally reset streams to keep at a time.
@@ -597,7 +598,8 @@ where
 
         // Send initial settings frame.
         let advertised = advertised.unwrap_or_else(|| builder.settings.clone());
-        if let Err(err) = codec.buffer(advertised.into()) {
+        if let Err(err) = codec.buffer_initial_settings(advertised, builder.observe_local_settings)
+        {
             warn!(
                 "h2 server: invalid SETTINGS frame: failed to buffer: {err}; continue regardless (report bug in rama)"
             );
@@ -895,6 +897,7 @@ impl Builder {
         Self {
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             send_alt_svc: false,
+            observe_local_settings: false,
             observe_early_frames: false,
             reset_stream_max: None,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
@@ -918,6 +921,15 @@ impl Builder {
         /// A server frame must not advertise SETTINGS_ENABLE_PUSH.
         pub fn initial_settings(mut self, settings: Option<Arc<Settings>>) -> Self {
             self.initial_settings = settings;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Publish the ordered local initial SETTINGS as a
+        /// [`LocalH2Settings`](rama_http_types::conn::LocalH2Settings) connection extension.
+        pub fn observe_local_settings(mut self, enabled: bool) -> Self {
+            self.observe_local_settings = enabled;
             self
         }
     }

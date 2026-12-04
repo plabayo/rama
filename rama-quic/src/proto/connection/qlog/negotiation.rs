@@ -7,32 +7,11 @@ use std::borrow::Cow;
 
 use crate::proto::{Instant, connection::Connection};
 
-fn restored_parameters(params: &TransportParameters) -> RestoredParameters {
-    RestoredParameters {
-        disable_active_migration: params.disable_active_migration,
-        max_idle_timeout: params.max_idle_timeout.into_inner(),
-        max_udp_payload_size: params.max_udp_payload_size.into_inner(),
-        active_connection_id_limit: params.active_connection_id_limit.into_inner(),
-        initial_max_data: params.initial_max_data.into_inner(),
-        initial_max_stream_data_bidi_local: params.initial_max_stream_data_bidi_local.into_inner(),
-        initial_max_stream_data_bidi_remote: params
-            .initial_max_stream_data_bidi_remote
-            .into_inner(),
-        initial_max_stream_data_uni: params.initial_max_stream_data_uni.into_inner(),
-        initial_max_streams_bidi: params.initial_max_streams_bidi.into_inner(),
-        initial_max_streams_uni: params.initial_max_streams_uni.into_inner(),
-        max_datagram_frame_size: params
-            .max_datagram_frame_size
-            .map(|value| value.into_inner()),
-        grease_quic_bit: params.grease_quic_bit,
-    }
-}
-
 impl ParametersSet {
     fn new(initiator: Initiator, params: &TransportParameters) -> Self {
         Self {
             initiator,
-            parameters: restored_parameters(params),
+            parameters: params.into(),
             ack_delay_exponent: params.ack_delay_exponent.into_inner(),
             max_ack_delay: params.max_ack_delay.into_inner(),
             original_destination_connection_id: params.original_dst_cid,
@@ -97,7 +76,7 @@ impl Connection {
         params: &TransportParameters,
     ) {
         self.qlog_sink.emit(self.trace_cid, now, || {
-            Event::ParametersRestored(restored_parameters(params))
+            Event::ParametersRestored(params.into())
         });
     }
 

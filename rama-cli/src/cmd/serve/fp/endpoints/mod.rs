@@ -31,6 +31,7 @@ use rama::{
         AuthorityInputExt as _, Protocol,
         address::{Host, ip::geo::IpGeoInfo},
     },
+    quic::QuicHandshakeParameters,
     telemetry::tracing,
     tls::server::ServerClientHellos,
     ua::profile::model::{http::Http2Settings, js::JsProfileWebApis, ua::UserAgentSourceInfo},
@@ -321,9 +322,9 @@ pub(super) async fn get_report(
         })
     }
 
-    if let Some(h2_settings) = http_info.h2_settings {
-        extend_tables_with_h2_settings(h2_settings, &mut tables);
-    }
+    let h2_data = http_info
+        .h2_settings
+        .and_then(|h2| h2_report(h2, &mut tables));
 
     let h3_data = http3_observation_data(http_info.h3.as_ref());
     if parts.version == Version::HTTP_3 {
@@ -338,6 +339,11 @@ pub(super) async fn get_report(
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
     let sections = (
         render_tables(tables),
+        h2_data,
+        parts
+            .extensions
+            .get_ref::<QuicHandshakeParameters>()
+            .map(http3::quic_parameters_report),
         tls,
         geo.as_ref().map(|geo| render_tables(geo_tables(geo))),
     );
@@ -477,6 +483,20 @@ pub(super) async fn get_frame(parts: Parts) -> impl IntoResponse {
             body!(p!("rama-fp frame probe")),
         ),
     )
+}
+
+fn h2_report(h2: super::data::H2Report, tables: &mut Vec<Table>) -> Option<impl IntoHtml + use<>> {
+    extend_tables_with_h2_settings(h2.client, tables);
+    let local = h2.local_settings?;
+    tables.push(Table {
+        title: "HTTP/2 SETTINGS — server advertised".to_owned(),
+        rows: local
+            .0
+            .iter()
+            .map(|setting| (setting.id.to_string(), setting.value.to_string()))
+            .collect(),
+    });
+    json_data_block("rama-h2-local-settings", local.as_ref())
 }
 
 fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<Table>) {
@@ -685,6 +705,7 @@ pub(super) async fn post_api_fetch_number(
             "ech_accepted": hellos.ech_accepted(),
             "quic": http_info.quic,
             "quic_connection": http_info.quic_connection,
+            "quic_parameters": parts.extensions.get_ref::<QuicHandshakeParameters>(),
             "http_info": json!({
                 "headers": http_info.headers,
                 "version": http_info.version,
@@ -743,6 +764,7 @@ pub(super) async fn post_api_xml_http_request_number(
             "ech_accepted": hellos.ech_accepted(),
             "quic": http_info.quic,
             "quic_connection": http_info.quic_connection,
+            "quic_parameters": parts.extensions.get_ref::<QuicHandshakeParameters>(),
             "http_info": json!({
                 "headers": http_info.headers,
                 "version": http_info.version,
@@ -821,9 +843,9 @@ pub(super) async fn form(
         })
     }
 
-    if let Some(h2_settings) = http_info.h2_settings {
-        extend_tables_with_h2_settings(h2_settings, &mut tables);
-    }
+    let h2_data = http_info
+        .h2_settings
+        .and_then(|h2| h2_report(h2, &mut tables));
 
     let h3_data = http3_observation_data(http_info.h3.as_ref());
     if parts.version == Version::HTTP_3 {
@@ -838,6 +860,11 @@ pub(super) async fn form(
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
     let sections = (
         render_tables(tables),
+        h2_data,
+        parts
+            .extensions
+            .get_ref::<QuicHandshakeParameters>()
+            .map(http3::quic_parameters_report),
         tls,
         geo.as_ref().map(|geo| render_tables(geo_tables(geo))),
     );
@@ -1373,6 +1400,7 @@ mod tests {
                 json!({
                     "version": QuicVersion::V2.as_u32(),
                     "original_version": QuicVersion::V1.as_u32(),
+                    "early_data_keys_enabled": false, "handshake_mtu": 1200, "handshake_rtt_us": 10000,
                 })
             );
             assert!(payload["fp"]["quic"].is_null());

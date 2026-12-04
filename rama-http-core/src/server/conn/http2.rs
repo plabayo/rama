@@ -113,6 +113,15 @@ impl Builder {
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// Publish the ordered local initial SETTINGS as a
+        /// [`LocalH2Settings`](rama_http_types::conn::LocalH2Settings) connection extension.
+        pub fn observe_local_settings(mut self, enabled: bool) -> Self {
+            self.h2_builder.observe_local_settings = enabled;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Retain bounded early frames and ordered SETTINGS for observation.
         /// Disabled by default; enable only for fingerprinting or preservation.
         pub fn observe_early_frames(mut self, enabled: bool) -> Self {

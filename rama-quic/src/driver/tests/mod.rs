@@ -268,6 +268,58 @@ async fn established_connections_publish_their_negotiated_tls_parameters() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn handshake_limits_are_directional_independent_of_capture_and_opt_in() {
+    use crate::QuicHandshakeParameters;
+    let factory = EndpointFactory::new();
+    for enabled in [false, true] {
+        let endpoint = factory.endpoint_with_config(
+            TransportConfig::default()
+                .with_observe_handshake_parameters(enabled)
+                .with_max_concurrent_bidi_streams(13u32)
+                .with_max_idle_timeout(Duration::from_secs(8).try_into().unwrap()),
+        );
+        let mut client = test_helpers::client(&factory.identity);
+        client.set_transport_config(Arc::new(
+            TransportConfig::default()
+                .with_observe_handshake_parameters(true)
+                .with_max_concurrent_bidi_streams(7u32)
+                .with_max_idle_timeout(Duration::from_secs(3).try_into().unwrap()),
+        ));
+        let connecting = endpoint
+            .connect_with(client, endpoint.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (outgoing, incoming) = timeout(Duration::from_secs(5), async {
+            join!(connecting, async { endpoint.accept().await.unwrap().await })
+        })
+        .await
+        .unwrap();
+        let outgoing = outgoing.unwrap();
+        let incoming = incoming.unwrap();
+        let client = outgoing
+            .extensions()
+            .get_ref::<QuicHandshakeParameters>()
+            .unwrap();
+        assert_eq!(client.local.initial_max_streams_bidi, 7);
+        assert_eq!(client.peer.initial_max_streams_bidi, 13);
+        assert_eq!(client.effective_idle_timeout_ms, Some(3000));
+        let server = incoming.extensions().get_ref::<QuicHandshakeParameters>();
+        assert_eq!(server.is_some(), enabled);
+        if let Some(server) = server {
+            assert_eq!(server.local, client.peer);
+            assert_eq!(server.peer, client.local);
+            assert_eq!(
+                server.effective_idle_timeout_ms,
+                client.effective_idle_timeout_ms
+            );
+        }
+        endpoint.close(0u32, b"done");
+        timeout(Duration::from_secs(5), endpoint.shutdown())
+            .await
+            .unwrap();
+    }
+}
+
 #[test]
 fn export_keying_material() {
     let _guard = subscribe();

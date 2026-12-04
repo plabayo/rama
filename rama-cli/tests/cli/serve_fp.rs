@@ -29,6 +29,16 @@ async fn test_https_fp() {
     assert!(lines.contains("Fingerprint Report"), "lines: {lines:?}");
     assert!(lines.contains("Http Headers"), "lines: {lines:?}");
     assert_negotiated_tls(&lines, "h2");
+    assert_api_settings(port, "--http2");
+    let settings = json_block(&lines, "rama-h2-local-settings");
+    assert!(
+        settings
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry[0] == 4 && entry[1].is_u64())
+    );
+    assert!(lines.contains("HTTP/2 SETTINGS — server advertised"));
     assert!(
         lines.contains("TLS Client Hello — Header"),
         "lines: {lines:?}"
@@ -54,6 +64,12 @@ async fn test_http3_fp() {
     assert!(lines.contains("Http Headers"), "lines: {lines:?}");
     assert!(lines.contains("HTTP/3 SETTINGS"), "lines: {lines:?}");
     assert_negotiated_tls(&lines, "h3");
+    assert_api_settings(h3_port, "--http3");
+    let quic = json_block(&lines, "rama-quic-parameters");
+    assert!(quic["local"]["initial_max_data"].is_u64());
+    assert!(quic["peer"]["initial_max_data"].is_u64());
+    assert!(quic["effective_idle_timeout_ms"].is_u64());
+    assert!(lines.contains("HTTP/3 SETTINGS — server advertised"));
 
     let lines =
         utils::RamaService::http(vec!["--http2", &format!("https://127.0.0.1:{port}/report")])
@@ -64,15 +80,45 @@ async fn test_http3_fp() {
     );
 }
 
-fn assert_negotiated_tls(page: &str, alpn: &str) {
+fn assert_api_settings(port: u16, protocol: &str) {
+    for endpoint in ["fetch", "xml"] {
+        let url = format!("https://127.0.0.1:{port}/api/{endpoint}/number/1");
+        let (ok, body, stderr) = utils::RamaService::run_capture(&[
+            "-k",
+            protocol,
+            "--json",
+            "-d",
+            r#"{"number":1}"#,
+            &url,
+        ])
+        .unwrap();
+        assert!(ok, "{stderr}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let fp = &json["fp"];
+        if protocol == "--http2" {
+            assert!(fp["http_info"]["h2"]["local_settings"].is_array());
+            assert!(fp["quic_parameters"].is_null());
+        } else {
+            assert!(fp["http_info"]["h3"]["local_settings"].is_array());
+            assert!(fp["quic_parameters"]["local"]["initial_max_streams_bidi"].is_u64());
+            assert!(fp["quic_parameters"]["peer"]["initial_max_streams_bidi"].is_u64());
+        }
+    }
+}
+
+fn json_block(page: &str, id: &str) -> serde_json::Value {
     let json = page
-        .split_once(r#"id="rama-tls-negotiated">"#)
+        .split_once(&format!(r#"id="{id}">"#))
         .unwrap()
         .1
         .split_once("</script>")
         .unwrap()
         .0;
-    let negotiated: serde_json::Value = serde_json::from_str(json).unwrap();
+    serde_json::from_str(json).unwrap()
+}
+
+fn assert_negotiated_tls(page: &str, alpn: &str) {
+    let negotiated = json_block(page, "rama-tls-negotiated");
     assert_eq!(negotiated["alpn"], alpn);
     assert!(negotiated["key_exchange_group"].is_string());
     assert!(negotiated["cipher_suite"].is_string());

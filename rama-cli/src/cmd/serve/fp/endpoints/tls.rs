@@ -56,7 +56,7 @@ fn comparison(info: NegotiatedTlsInfo, hello: Option<&ClientHello>) -> impl Into
     });
 
     section!(
-        class = "tls-negotiated",
+        class = "protocol-comparison",
         h2!("TLS negotiated on this connection"),
         table!(
             thead!(tr!(

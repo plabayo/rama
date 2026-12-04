@@ -182,6 +182,24 @@ where
         self.framed_write().buffer(item)
     }
 
+    /// Snapshot the frame the encoder actually queues, including exact replay entries.
+    pub(crate) fn buffer_initial_settings(
+        &mut self,
+        settings: frame::Settings,
+        observe: bool,
+    ) -> Result<(), UserError>
+    where
+        T: ExtensionsRef,
+    {
+        let local = observe
+            .then(|| rama_http_types::conn::LocalH2Settings(settings.encoded_entries().collect()));
+        self.buffer(settings.into())?;
+        if let Some(local) = local {
+            self.extensions().insert(local);
+        }
+        Ok(())
+    }
+
     /// Flush buffered data to the wire
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.framed_write().flush(cx)
