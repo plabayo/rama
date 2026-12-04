@@ -175,6 +175,28 @@ async fn established_https_host_validates_ports_without_selecting_a_route() {
     }
 }
 
+#[tokio::test]
+async fn bound_authority_keeps_canonical_host_matching() {
+    for (bound, uri_host, host, accepted) in [
+        ("example.test:443", "EXAMPLE.test", "example.test.", true),
+        ("example.test:443", "exa%6dple.test", "exa%6Dple.test", true),
+        ("192.0.2.1:443", "%31%39%32.0.2.1", "192.0.2.1", true),
+        ("192.0.2.1:443", "[::ffff:192.0.2.1]", "192.0.2.1", false),
+    ] {
+        let validator = BoundAuthority::https(bound.parse().unwrap(), true);
+        let request = Request::builder()
+            .uri(format!("https://{uri_host}/"))
+            .header(HOST, host)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validator.validate(request).await.is_ok(),
+            accepted,
+            "{uri_host}"
+        );
+    }
+}
+
 fn tunnel_request(version: Version, target: &str) -> Request<()> {
     Request::builder()
         .method(crate::Method::CONNECT)
@@ -215,7 +237,12 @@ async fn forward_proxy_connect_admits_only_the_declared_destination() {
             request.headers_mut().insert(HOST, host.parse().unwrap());
             let request = proxy.validate(request).await.unwrap();
             assert_eq!(
-                admitted_connect_target(&request),
+                request
+                    .extensions()
+                    .get_ref::<AdmittedRequestAuthority>()
+                    .unwrap()
+                    .connect_target()
+                    .cloned(),
                 Some(host.parse().unwrap())
             );
             forward.validate(request).await.unwrap();
@@ -271,6 +298,17 @@ async fn proxy_connect_rechecks_policy_destination_and_request_kind() {
             .body(())
             .unwrap()
     };
+
+    let request = validator.validate(origin()).await.unwrap();
+    let admission = request
+        .extensions()
+        .get_ref::<AdmittedRequestAuthority>()
+        .unwrap();
+    assert!(admission.connect_target().is_none());
+    assert_eq!(
+        forward.validate(origin()).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
 
     let mut request = validator.validate(tunnel()).await.unwrap();
     *request.uri_mut() = rama_net::uri::Uri::parse_authority_form("other.example:443").unwrap();
@@ -383,7 +421,12 @@ async fn request_attempts_keep_the_admission_and_child_connections_start_fresh()
     let _parent = request.fork_extensions_in_place();
     let request = forward.validate(request).await.unwrap();
     assert_eq!(
-        admitted_connect_target(&request),
+        request
+            .extensions()
+            .get_ref::<AdmittedRequestAuthority>()
+            .unwrap()
+            .connect_target()
+            .cloned(),
         Some(target.parse().unwrap())
     );
 
@@ -397,7 +440,7 @@ async fn request_attempts_keep_the_admission_and_child_connections_start_fresh()
     .uri(request.uri().clone())
     .body(())
     .unwrap();
-    assert!(admitted_connect_target(&child).is_none());
+    assert!(!child.extensions().contains::<AdmittedRequestAuthority>());
     assert_eq!(
         forward.validate(child).await.unwrap_err().status(),
         StatusCode::MISDIRECTED_REQUEST

@@ -146,8 +146,7 @@ mod validate_request_header;
 #[doc(inline)]
 pub use accept_header::AcceptHeader;
 #[doc(inline)]
-pub use bound_authority::BoundAuthority;
-pub(crate) use bound_authority::admitted_connect_target;
+pub use bound_authority::{AdmittedRequestAuthority, BoundAuthority};
 #[doc(inline)]
 pub use validate::ValidateRequest;
 #[doc(inline)]

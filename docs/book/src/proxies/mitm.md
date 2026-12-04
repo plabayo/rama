@@ -88,11 +88,12 @@ The relay decides once, after response middleware has run. It requires a success
 `101 Switching Protocols` response that agrees with the request. The final response must carry its own origin upgrade.
 To reject a tunnel with an HTTP response, return that response from middleware before the relay accepts the upgrade.
 
-An HTTP/3 relay forwards requests over its established upstream connection.
+An HTTP relay forwards CONNECT over its established upstream connection.
 When that peer is a forward proxy and the relay uses an origin guard, enable
 [`BoundAuthority::with_proxy_connect`] to allow ordinary CONNECT to name the
 tunnel destination. The guard checks the destination before and after HTTP
-middleware. Extended CONNECT still addresses a resource on the proxy. The
+middleware. Request middleware can read the validated destination from
+[`AdmittedRequestAuthority`]. Extended CONNECT still addresses a resource on the proxy. The
 upstream proxy decides whether to open the tunnel. After a successful response,
 the ordinary CONNECT matcher makes the declared [`ConnectorTarget`] available
 on the upgraded ingress for inner policy.
@@ -249,3 +250,5 @@ one-retry recovery path.
 [`BoundAuthority::https_host`]: https://ramaproxy.org/docs/rama/http/layer/validate_request/struct.BoundAuthority.html#method.https_host
 
 [`BoundAuthority::with_proxy_connect`]: https://ramaproxy.org/docs/rama/http/layer/validate_request/struct.BoundAuthority.html#method.with_proxy_connect
+
+[`AdmittedRequestAuthority`]: https://ramaproxy.org/docs/rama/http/layer/validate_request/struct.AdmittedRequestAuthority.html

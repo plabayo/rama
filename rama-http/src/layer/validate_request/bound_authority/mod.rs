@@ -5,7 +5,7 @@ use rama_core::{
 use rama_http_types::proxy::is_req_http_proxy_connect;
 use rama_net::{
     Protocol,
-    address::{AuthorityRef, Host, HostWithOptPort, HostWithPort, OptPort},
+    address::{AuthorityRef, Host, HostRef, HostWithOptPort, HostWithPort, OptPort},
 };
 
 use super::ValidateRequest;
@@ -35,13 +35,24 @@ enum ProxyConnect {
     Recheck,
 }
 
-// Forwarding attempts may fork the admitted request’s extensions. An inner
-// connection starts a fresh admission scope.
+/// The authority admitted by [`BoundAuthority::with_proxy_connect`] for this request.
+///
+/// Look up this extension in request middleware to distinguish an accepted tunnel
+/// destination from a request addressed to the bound origin. Retries may fork
+/// the request's extensions. A child connection starts a fresh admission scope.
 #[derive(Debug, PartialEq, Eq, Extension)]
 #[extension(tags(http), scope(connection))]
-enum AdmittedAuthority {
-    Origin,
-    Tunnel(HostWithPort),
+pub struct AdmittedRequestAuthority {
+    connect_target: Option<HostWithPort>,
+}
+
+impl AdmittedRequestAuthority {
+    /// The validated destination of an ordinary CONNECT. Returns `None` for
+    /// requests addressed to the bound origin, including Extended CONNECT.
+    #[must_use]
+    pub fn connect_target(&self) -> Option<&HostWithPort> {
+        self.connect_target.as_ref()
+    }
 }
 
 impl<P> BoundAuthority<P> {
@@ -89,6 +100,9 @@ impl<P> BoundAuthority<P> {
     /// established. CONNECT must carry an authority-form target with an explicit
     /// nonzero port. The policy matcher still sees the complete request.
     /// Extended CONNECT and other requests remain bound to the intercepted origin.
+    /// On admission, the validator inserts [`AdmittedRequestAuthority`]. Middleware
+    /// that rebuilds a request must retain or fork its extensions so the relay
+    /// can recheck the admission before forwarding. Missing admission returns 421.
     #[must_use]
     pub fn with_proxy_connect(mut self) -> Self {
         self.proxy_connect = ProxyConnect::Admit;
@@ -99,8 +113,8 @@ impl<P> BoundAuthority<P> {
     ///
     /// When proxy CONNECT is enabled, this requires a matching admission from
     /// the ingress validator on the same request. Changing the CONNECT destination
-    /// or switching between an origin request and ordinary CONNECT fails validation. HTTP/3 MITM relays apply this check
-    /// automatically when configured with a bound authority.
+    /// or switching between an origin request and ordinary CONNECT fails validation.
+    /// Rama's HTTP/1, HTTP/2 and HTTP/3 MITM relays install both checks.
     #[must_use]
     pub fn for_forwarding(mut self) -> Self {
         if matches!(self.proxy_connect, ProxyConnect::Admit) {
@@ -109,22 +123,33 @@ impl<P> BoundAuthority<P> {
         self
     }
 
-    fn admit<B>(&self, request: &Request<B>) -> Option<AdmittedAuthority>
+    fn admit<B>(&self, request: &Request<B>) -> Option<AdmittedRequestAuthority>
     where
         P: Matcher<Request<B>>,
     {
-        let authority = if is_req_http_proxy_connect(request) {
-            AdmittedAuthority::Tunnel(proxy_connect_target(request)?)
+        let connect_target = if is_req_http_proxy_connect(request) {
+            Some(proxy_connect_target(request)?)
+        } else if self.matches_request(request) {
+            None
         } else {
-            self.matches_request(request)
-                .then_some(AdmittedAuthority::Origin)?
+            return None;
         };
-        self.policy.matches(None, request).then_some(authority)
+        self.policy
+            .matches(None, request)
+            .then_some(AdmittedRequestAuthority { connect_target })
     }
 
     fn matched_port(&self, authority: AuthorityRef<'_>) -> Option<u16> {
-        if authority.userinfo().is_some() || authority.host().canonicalize() != self.authority.host
-        {
+        if authority.userinfo().is_some() {
+            return None;
+        }
+        let host = authority.host();
+        let same_typed_host = match (host, self.authority.host.view()) {
+            (HostRef::Name(left), HostRef::Name(right)) => left == right,
+            (HostRef::Address(left), HostRef::Address(right)) => left == right,
+            _ => false,
+        };
+        if !same_typed_host && host.canonicalize() != self.authority.host {
             return None;
         }
         let port = authority.port();
@@ -147,18 +172,9 @@ impl<P> BoundAuthority<P> {
             return false;
         }
 
-        let mut hosts = request.headers().get_all(HOST).iter();
-        let host = match hosts.next() {
-            Some(value) => match AuthorityRef::parse_strict(value.as_bytes()) {
-                Ok(host) => Some(host),
-                Err(_) => return false,
-            },
-            None => None,
-        };
-        // Even equal duplicate Host fields are ambiguous routing input.
-        if hosts.next().is_some() {
+        let Ok(host) = single_host(request) else {
             return false;
-        }
+        };
         let mut authorities = request.uri().authority().into_iter().chain(host);
         let Some(port) = authorities
             .next()
@@ -182,14 +198,18 @@ where
             ProxyConnect::Disabled => {
                 self.matches_request(&request) && self.policy.matches(None, &request)
             }
-            ProxyConnect::Admit => self.admit(&request).is_some_and(|authority| {
-                request.extensions().insert(authority);
-                true
-            }),
+            ProxyConnect::Admit => {
+                if let Some(authority) = self.admit(&request) {
+                    request.extensions().insert(authority);
+                    true
+                } else {
+                    false
+                }
+            }
             ProxyConnect::Recheck => self.admit(&request).is_some_and(|authority| {
                 request
                     .extensions()
-                    .get_ref::<AdmittedAuthority>()
+                    .get_ref::<AdmittedRequestAuthority>()
                     .is_some_and(|admitted| *admitted == authority)
             }),
         };
@@ -219,25 +239,29 @@ fn proxy_connect_target<B>(request: &Request<B>) -> Option<HostWithPort> {
     if port == 0 || authority.host().is_empty() || authority.userinfo().is_some() {
         return None;
     }
-    let mut hosts = request.headers().get_all(HOST).iter();
-    if let Some(value) = hosts.next() {
-        let host = AuthorityRef::parse_strict(value.as_bytes()).ok()?;
-        if hosts.next().is_some()
-            || host.userinfo().is_some()
+    if let Some(host) = single_host(request).ok()?
+        && (host.userinfo().is_some()
             || host.port() != authority.port()
-            || host.host() != authority.host()
-        {
-            return None;
-        }
+            || host.host() != authority.host())
+    {
+        return None;
     }
     Some(HostWithPort::new(authority.host().canonicalize(), port))
 }
 
-pub(crate) fn admitted_connect_target<B>(request: &Request<B>) -> Option<HostWithPort> {
-    match request.extensions().get_ref::<AdmittedAuthority>()? {
-        AdmittedAuthority::Tunnel(target) => Some(target.clone()),
-        AdmittedAuthority::Origin => None,
+// A missing Host is valid when the URI supplies the authority. Even equal
+// duplicate Host fields are ambiguous routing input.
+fn single_host<B>(request: &Request<B>) -> Result<Option<AuthorityRef<'_>>, ()> {
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let host = hosts
+        .next()
+        .map(|value| AuthorityRef::parse_strict(value.as_bytes()))
+        .transpose()
+        .map_err(|_invalid_host| ())?;
+    if hosts.next().is_some() {
+        return Err(());
     }
+    Ok(host)
 }
 
 #[cfg(test)]

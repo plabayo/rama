@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use crate::{
     Request, Response,
     layer::{
-        upgrade::mitm::HttpUpgradeMitmRelayExtensions, validate_request::admitted_connect_target,
+        upgrade::mitm::HttpUpgradeMitmRelayExtensions, validate_request::AdmittedRequestAuthority,
     },
 };
 use rama_core::{
@@ -23,7 +23,8 @@ use rama_net::{
 /// Select a relay for an ordinary HTTP proxy CONNECT followed by a successful
 /// upstream response. With
 /// [`BoundAuthority::with_proxy_connect`](crate::layer::validate_request::BoundAuthority::with_proxy_connect),
-/// the upgraded ingress carries the declared [`ConnectorTarget`].
+/// the matcher copies the [`AdmittedRequestAuthority`]'s tunnel destination
+/// into the upgraded ingress as a [`ConnectorTarget`].
 pub struct HttpProxyConnectRelayServiceRequestMatcher<S = IoForwardService> {
     relay_svc: S,
 }
@@ -145,12 +146,16 @@ where
 }
 
 fn select_tunnel_target<B>(request: &Request<B>) {
-    if let Some(target) = admitted_connect_target(request) {
+    if let Some(target) = request
+        .extensions()
+        .get_ref::<AdmittedRequestAuthority>()
+        .and_then(AdmittedRequestAuthority::connect_target)
+    {
         request
             .extensions()
             .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
             .0
-            .insert(ConnectorTarget(target));
+            .insert(ConnectorTarget(target.clone()));
     }
 }
 
