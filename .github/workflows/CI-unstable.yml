@@ -980,7 +980,19 @@ jobs:
       run: |
         set -euo pipefail
         branch="ci/tcp-info-bindings"
-        for patch in "$RUNNER_TEMP"/generated-patch/*/changes.patch; do
+        # One matching artifact is extracted directly into the download path.
+        # With multiple artifacts the action creates a directory for each.
+        shopt -s nullglob
+        patch_dir="$RUNNER_TEMP/generated-patch"
+        patches=("$patch_dir"/*/changes.patch)
+        if [[ -f "$patch_dir/changes.patch" ]]; then
+          patches+=("$patch_dir/changes.patch")
+        fi
+        if (( ${#patches[@]} == 0 )); then
+          echo "No TCP info binding patches were downloaded" >&2
+          exit 1
+        fi
+        for patch in "${patches[@]}"; do
           git apply --index --include=rama-net/src/socket/tcp/linux_bindings.rs --include=rama-net/src/socket/tcp/apple_bindings.rs "$patch"
         done
         if git diff --cached --quiet; then exit 0; fi

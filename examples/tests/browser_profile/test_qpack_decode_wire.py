@@ -319,6 +319,42 @@ class BlockedQpackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "header mismatch"):
             resolve(root)
 
+    def test_fatal_tshark_head_needs_earlier_repeated_encoder_and_dynamic_section(self):
+        fatal = "QPACK decoding error -108 (ERR_QPACK_FATAL)"
+        cases = (
+            ("explicit fatal error", 7, DYNAMIC, (fatal,), True),
+            ("different description", 7, DYNAMIC, ("Decoder reported -108 (ERR_QPACK_FATAL)",), True),
+            ("different error code", 7, DYNAMIC, ("-109 (ERR_QPACK_FATAL)",), False),
+            ("missing error", 7, DYNAMIC, (), False),
+            ("different error", 7, DYNAMIC, ("another decoding error",), False),
+            ("ambiguous error", 7, DYNAMIC, (fatal, fatal), False),
+            ("later repeat", 9, DYNAMIC, (fatal,), False),
+            ("static section", 7, b"\x00\x00\xd1", (fatal,), False),
+        )
+        for label, repeat_ordinal, payload, diagnostics, recover in cases:
+            with self.subTest(case=label):
+                root = fixture()
+                repeat = deepcopy(root.findall("packet")[2])
+                repeat.find("field[@name='frame.number']").set("show", str(repeat_ordinal))
+                failed = packet(root, 8)
+                frame = head(failed, 8, payload, blocked=False)
+                frame.remove(frame.find("field[@name='http3.headers.count']"))
+                for diagnostic in diagnostics:
+                    expert = field(frame, "_ws.expert")
+                    error = field(expert, "http3.expert.header_decoding.failed")
+                    error.set("showname", diagnostic)
+                if repeat_ordinal < 8:
+                    root.insert(len(root) - 1, repeat)
+                else:
+                    root.append(repeat)
+                if recover:
+                    frames = parse_pdml(ET.tostring(root), "h3", 443)
+                    self.assertEqual(frames[-1].headers, (("a", "b"),))
+                    self.assertEqual(frames[-1].header_decoder, "ls-qpack")
+                else:
+                    with self.assertRaisesRegex(ValueError, "header mismatch"):
+                        resolve(root)
+
     def test_retransmitted_blocked_head_is_one_section(self):
         root = fixture()
         packets = root.findall("packet")

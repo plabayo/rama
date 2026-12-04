@@ -141,7 +141,7 @@ class Reaper:
         self.branches.clear()
         ids = [run["id"] for run in self.active_runs() if self.obsolete(run)]
         print(f"Merged PR runs{' (dry run)' if dry_run else ''}: {ids}", flush=True)
-        if not dry_run:
+        if ids and not dry_run:
             self.cancel(ids)
         return ids
 

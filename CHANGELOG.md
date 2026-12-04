@@ -18,6 +18,11 @@ setting the `TargetHttpVersion`) or by making use of the Alt-Svc and DNS HTTPS
 discovery support that is now also available for your own network stacks as
 well as built into the `EasyHttpWebClient`.
 
+An HTTP MITM relay bound to a forward proxy can now admit ordinary CONNECT
+requests for a separate tunnel destination with `BoundAuthority::with_proxy_connect`.
+The HTTP/3 relay checks the declared destination across middleware before
+sending CONNECT to the existing proxy connection.
+
 On top of that foundation comes MASQUE, with the new `rama-masque` crate: proxying
 UDP (CONNECT-UDP) and IP (CONNECT-IP) over HTTP/1.1, HTTP/2 and HTTP/3, a
 CONNECT-UDP proxy hardened for untrusted networks, a MITM relay for MASQUE

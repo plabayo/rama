@@ -15,12 +15,14 @@ use rama::{
     crypto::pki_types::{CertificateDer, pem::PemObject as _},
     graceful::WeakScope,
     http::{
-        Body, Request, Response, StatusCode,
+        Body, Method, Request, Response, StatusCode, Version,
         body::util::BodyExt as _,
-        core::h3::{client as h3_client, connection::Config as H3Config},
+        core::h3::{Error as H3Error, client as h3_client, connection::Config as H3Config},
+        io::upgrade::handle_upgrade,
+        proto::h3::Code as H3Code,
         server::HttpServer,
     },
-    net::{address::SocketAddress, tls::ApplicationProtocol},
+    net::{address::SocketAddress, tls::ApplicationProtocol, uri::Uri},
     quic::{ClientConfig, Endpoint, ServerConfig, TransportConfig, tls::TlsOptions},
     service::service_fn,
     tls::{
@@ -30,12 +32,20 @@ use rama::{
     udp::{DatagramSenderExt as _, DatagramSocket as _, DatagramSocketExt as _, SendDatagram},
 };
 use serial_test::serial;
-use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional},
+    net::{TcpStream, UdpSocket},
+    sync::mpsc,
+    task::JoinHandle,
+    time::timeout,
+};
 
 use crate::shared::{
     clients::UdpFfiSession,
-    env::setup_env,
+    env::{AbortOnDrop, setup_env},
     ffi::{EngineHandle, engine_with_udp_quic_ports, mitm_ca_pem},
+    servers::{spawn_http_server, spawn_raw_tcp_echo},
+    types::{OBSERVED_HEADER, SharedObservations},
 };
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -44,6 +54,15 @@ const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// An HTTP/3 origin on loopback answering every request with `origin`.
 pub(super) async fn spawn_h3_origin() -> (SocketAddr, JoinHandle<()>) {
+    spawn_h3_service(service_fn(async |_: Request| {
+        Ok::<_, Infallible>(Response::new(Body::from("origin")))
+    }))
+    .await
+}
+
+async fn spawn_h3_service(
+    service: impl Service<Request, Output = Response, Error = Infallible> + Clone,
+) -> (SocketAddr, JoinHandle<()>) {
     let tls = TlsServerConfig::new()
         .with_server_auth(ServerAuthData::new_self_signed_leaf(Default::default()).unwrap())
         .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
@@ -58,9 +77,7 @@ pub(super) async fn spawn_h3_origin() -> (SocketAddr, JoinHandle<()>) {
         .await
         .unwrap();
     let address = endpoint.local_addr().unwrap();
-    let service = server.service(service_fn(async |_: Request| {
-        Ok::<_, Infallible>(Response::new(Body::from("origin")))
-    }));
+    let service = server.service(service);
     let handle = tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let service = service.clone();
@@ -72,6 +89,185 @@ pub(super) async fn spawn_h3_origin() -> (SocketAddr, JoinHandle<()>) {
         }
     });
     (address, handle)
+}
+
+#[derive(Clone, Copy)]
+enum ConnectExchange {
+    Opaque,
+    Http,
+    Refused,
+}
+
+async fn check_h3_forward_proxy_connect(exchange: ConnectExchange) {
+    const OPAQUE_REQUEST: &[u8] = b"\0client payload";
+    const INNER_GET: &[u8] =
+        b"GET /json HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n";
+
+    timeout(LIMIT, async {
+        let observations = SharedObservations::default();
+        let (target_port, target_task) = if matches!(exchange, ConnectExchange::Http) {
+            spawn_http_server(observations.clone()).await
+        } else {
+            spawn_raw_tcp_echo().await
+        };
+        let authority = format!("target.test:{target_port}");
+        let (completion, mut upstream_copy) = mpsc::unbounded_channel();
+        let (proxy, task) = spawn_h3_service(service_fn({
+            let authority = authority.clone();
+            move |request: Request| {
+                let authority = authority.clone();
+                let completion = completion.clone();
+                async move {
+                    assert_eq!(request.method(), Method::CONNECT);
+                    assert_eq!(request.uri().authority().unwrap().to_string(), authority);
+                    let response = if matches!(exchange, ConnectExchange::Refused) {
+                        Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .body(Body::from("upstream refused CONNECT"))
+                            .unwrap()
+                    } else {
+                        let upgrade = handle_upgrade(&request);
+                        let mut target = TcpStream::connect(("127.0.0.1", target_port))
+                            .await
+                            .unwrap();
+                        tokio::spawn(async move {
+                            let result = async {
+                                let mut tunnel = upgrade.await.map_err(std::io::Error::other)?;
+                                copy_bidirectional(&mut tunnel, &mut target).await
+                            }
+                            .await;
+                            let _ = completion.send(result);
+                        });
+                        Response::new(Body::empty())
+                    };
+                    Ok::<_, Infallible>(response)
+                }
+            }
+        }))
+        .await;
+        let _listeners = AbortOnDrop(vec![task, target_task]);
+        let engine = engine_for(proxy, serde_json::json!({})).await;
+        let endpoint = Endpoint::build(WeakScope::detached())
+            .with_datagram_socket(
+                UdpFfiSession::new(engine.clone(), proxy).into_datagram_socket(proxy),
+            )
+            .unwrap();
+        let tls =
+            trusting_the_mitm_ca().with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
+        let config = ClientConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
+        let connection = endpoint
+            .connect_with(config, proxy, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut h3, driver) =
+            h3_client::handshake::<Body, _>(connection, H3Config::default(), WeakScope::detached())
+                .unwrap();
+        let _driver = AbortOnDrop(vec![tokio::spawn(async {
+            let _ = driver.run().await;
+        })]);
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .version(Version::HTTP_3)
+            .uri(Uri::parse_http_request_target(authority.as_str(), true).unwrap())
+            .body(Body::empty())
+            .unwrap();
+        let response = h3.send_request(request).await.unwrap();
+        assert_eq!(response.headers().get("x-rama-mitm").unwrap(), "h3");
+        if matches!(exchange, ConnectExchange::Refused) {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(
+                handle_upgrade(&response).await.is_err(),
+                "refusal opened a tunnel"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), b"upstream refused CONNECT");
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut tunnel = handle_upgrade(&response)
+                .await
+                .expect("downstream CONNECT tunnel");
+            if matches!(exchange, ConnectExchange::Opaque) {
+                tunnel.write_all(OPAQUE_REQUEST).await.unwrap();
+                tunnel.shutdown().await.unwrap();
+                let mut reply = [0; OPAQUE_REQUEST.len()];
+                tunnel.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, OPAQUE_REQUEST);
+                assert_eq!(tunnel.read(&mut [0]).await.unwrap(), 0, "upstream FIN");
+            } else {
+                tunnel.write_all(INNER_GET).await.unwrap();
+                tunnel.shutdown().await.unwrap();
+                let mut reply = String::new();
+                tunnel.read_to_string(&mut reply).await.unwrap();
+                assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+                let (_, body) = reply.split_once("\r\n\r\n").expect("inner response body");
+                let body: serde_json::Value =
+                    serde_json::from_str(body).expect("complete inner JSON response");
+                assert_eq!(body["path"], "/json");
+                assert_eq!(body["observed"], true);
+                assert!(
+                    reply
+                        .to_ascii_lowercase()
+                        .contains(&format!("\r\n{OBSERVED_HEADER}:")),
+                    "{reply}"
+                );
+                let observations = observations.lock().await;
+                assert_eq!(observations.len(), 1);
+                assert!(observations[0].observed_header.is_some());
+            }
+            let copied = upstream_copy
+                .recv()
+                .await
+                .expect("upstream copy completion");
+            if matches!(exchange, ConnectExchange::Opaque) {
+                let size = OPAQUE_REQUEST.len() as u64;
+                assert_eq!(copied.expect("opaque tunnel FINs"), (size, size));
+            } else {
+                match copied {
+                    Ok((sent, received)) => assert!(sent > 0 && received > 0),
+                    Err(error) => {
+                        // The inner HTTP relay may stop reading the tunnel when the
+                        // complete Connection: close response has already arrived.
+                        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                        assert_eq!(
+                            error
+                                .get_ref()
+                                .and_then(|error| error.downcast_ref::<H3Error>())
+                                .map(|error| error.code()),
+                            Some(H3Code::H3_REQUEST_CANCELLED),
+                            "{error}",
+                        );
+                    }
+                }
+            }
+        }
+        drop(h3);
+        endpoint.close(0u32, b"done");
+        endpoint.shutdown().await;
+        tokio::task::spawn_blocking(move || drop(engine))
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("HTTP/3 forward-proxy CONNECT exchange");
+}
+
+#[tokio::test]
+#[serial]
+async fn ffi_contract_h3_connect_forwards_opaque_bytes() {
+    check_h3_forward_proxy_connect(ConnectExchange::Opaque).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn ffi_contract_h3_connect_inspects_inner_http() {
+    check_h3_forward_proxy_connect(ConnectExchange::Http).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn ffi_contract_h3_connect_preserves_upstream_refusal() {
+    check_h3_forward_proxy_connect(ConnectExchange::Refused).await;
 }
 
 /// An engine serving the origin's port on its QUIC path, with `settings` overriding its config.

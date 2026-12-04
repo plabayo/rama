@@ -1,6 +1,11 @@
 use std::convert::Infallible;
 
-use crate::{Request, Response};
+use crate::{
+    Request, Response,
+    layer::{
+        upgrade::mitm::HttpUpgradeMitmRelayExtensions, validate_request::AdmittedRequestAuthority,
+    },
+};
 use rama_core::{
     extensions::ExtensionsRef,
     graceful::WeakScope,
@@ -15,11 +20,11 @@ use rama_net::{
 };
 
 #[derive(Debug, Clone)]
-/// Default matcher that can be used for Http proxy connects.
-///
-/// Request matches for an http proxy connect request return
-/// a [`HttpProxyConnectRelayServiceResponseMatcher`] instance which
-/// will match on any success responses...
+/// Select a relay for an ordinary HTTP proxy CONNECT followed by a successful
+/// upstream response. With
+/// [`BoundAuthority::with_proxy_connect`](crate::layer::validate_request::BoundAuthority::with_proxy_connect),
+/// the matcher copies the [`AdmittedRequestAuthority`]'s tunnel destination
+/// into the upgraded ingress as a [`ConnectorTarget`].
 pub struct HttpProxyConnectRelayServiceRequestMatcher<S = IoForwardService> {
     relay_svc: S,
 }
@@ -95,6 +100,7 @@ where
             svc_match.input.uri(),
         );
 
+        select_tunnel_target(&svc_match.input);
         svc_match.service = Some(HttpProxyConnectRelayServiceResponseMatcher {
             relay_svc: relay_svc.clone(),
         });
@@ -132,9 +138,24 @@ where
             svc_match.input.request_uri(),
         );
 
+        select_tunnel_target(&svc_match.input);
         svc_match.service = Some(HttpProxyConnectRelayServiceResponseMatcher { relay_svc });
 
         Ok(svc_match)
+    }
+}
+
+fn select_tunnel_target<B>(request: &Request<B>) {
+    if let Some(target) = request
+        .extensions()
+        .get_ref::<AdmittedRequestAuthority>()
+        .and_then(AdmittedRequestAuthority::connect_target)
+    {
+        request
+            .extensions()
+            .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
+            .0
+            .insert(ConnectorTarget(target.clone()));
     }
 }
 

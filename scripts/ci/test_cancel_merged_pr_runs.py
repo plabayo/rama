@@ -57,3 +57,12 @@ class MatchingTests(unittest.TestCase):
         for candidate, pulls in cases:
             with self.subTest(run=candidate, pulls=pulls):
                 self.assertFalse(self.reaper(pulls).obsolete(candidate))
+
+
+class SweepTests(unittest.TestCase):
+    def test_empty_sweep_uses_only_active_run_list_reads(self):
+        def request(path, method="GET", paginate=False):
+            self.assertEqual(method, "GET")
+            return [{"workflow_runs": []}]
+
+        self.assertEqual(Reaper(REPO, "main", 99, request=request).sweep(), [])

@@ -524,6 +524,9 @@ where
                 .insert(TransportEndSignal::new(end.clone_weak()));
             end.into_weak_scope()
         });
+        let forwarding = ValidateRequestHeaderLayer::custom(
+            self.authority.clone().map(BoundAuthority::for_forwarding),
+        );
         let relay_state = if egress_is_h2 {
             let scope = request_scope.clone();
             let (conn, peer_handle) = tokio::time::timeout_at(
@@ -575,7 +578,7 @@ where
                 RemoveRequestHeaderLayer::hop_by_hop(),
                 self.middleware.clone(),
                 RemoveResponseHeaderLayer::hop_by_hop(),
-                ValidateRequestHeaderLayer::custom(self.authority.clone()),
+                forwarding,
             )
                 .layer(conn);
             RelayState::Http2 { client, health }
@@ -586,7 +589,7 @@ where
                     RemoveRequestHeaderLayer::hop_by_hop(),
                     self.middleware.clone(),
                     RemoveResponseHeaderLayer::hop_by_hop(),
-                    ValidateRequestHeaderLayer::custom(self.authority.clone()),
+                    forwarding,
                 ),
             )
         };

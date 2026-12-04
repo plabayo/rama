@@ -118,6 +118,10 @@ pub(super) struct DemoTcpMitmService {
 }
 
 impl DemoTcpMitmService {
+    pub(super) fn from_state(state: SharedState) -> Self {
+        Self { state }
+    }
+
     pub(super) async fn try_new(
         ctx: TransparentProxyServiceContext,
     ) -> Result<(Self, SharedState), BoxError> {
@@ -145,9 +149,7 @@ impl DemoTcpMitmService {
         };
         let state: SharedState = Arc::new(arc_swap::ArcSwap::from_pointee(initial_settings));
 
-        let service = Self {
-            state: state.clone(),
-        };
+        let service = Self::from_state(state.clone());
 
         Ok((service, state))
     }
@@ -162,7 +164,7 @@ impl DemoTcpMitmService {
         }
     }
 
-    fn new_bridge_service<Ingress, Egress>(
+    pub(super) fn new_bridge_service<Ingress, Egress>(
         &self,
         scope: WeakScope,
         within_connect_tunnel: bool,
