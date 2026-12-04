@@ -3,10 +3,11 @@ name: Cancel merged PR workflows
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [closed]
-  # Catch late starts and reruns as well as the merge itself.
+  # The close event sweeps queued runs. Catch late starts and reruns
+  # here, once they start, without a second run for every request.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI, "Deploy mdBook site to Pages", "CI (daily platforms)", "CI (unstable toolchains)"]
-    types: [requested, in_progress]
+    types: [in_progress]
   workflow_dispatch: {}
 
 permissions: {}
@@ -20,7 +21,8 @@ jobs:
   cancel-pr-workflows:
     if: >-
       (github.event_name != 'pull_request_target' || github.event.pull_request.merged == true) &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'workflow_dispatch')
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' ||
+        (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch != github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
