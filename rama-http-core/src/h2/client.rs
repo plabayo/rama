@@ -346,6 +346,7 @@ pub struct PushPromises {
 #[derive(Clone, Debug)]
 pub struct Builder {
     initial_settings: Option<Arc<Settings>>,
+    observe_local_settings: bool,
     observe_peer_settings: bool,
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
@@ -807,6 +808,7 @@ impl Builder {
             headers_pseudo_order: None,
             early_frames: None,
             initial_settings: None,
+            observe_local_settings: false,
             observe_peer_settings: false,
         }
     }
@@ -816,6 +818,15 @@ impl Builder {
         /// None keeps the configured scalar/replay settings.
         pub fn initial_settings(mut self, settings: Option<Arc<Settings>>) -> Self {
             self.initial_settings = settings;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Publish the ordered local initial SETTINGS as a
+        /// [`LocalH2Settings`](rama_http_types::conn::LocalH2Settings) connection extension.
+        pub fn observe_local_settings(mut self, enabled: bool) -> Self {
+            self.observe_local_settings = enabled;
             self
         }
     }
@@ -1722,7 +1733,8 @@ where
 
         // Send initial settings frame
         let advertised = advertised.unwrap_or_else(|| initial_settings.clone());
-        if let Err(err) = codec.buffer(advertised.into()) {
+        if let Err(err) = codec.buffer_initial_settings(advertised, builder.observe_local_settings)
+        {
             debug!(
                 "h2 client: invalid SETTINGS frame: failed to buffer: {err}; return error; report bug in rama"
             );

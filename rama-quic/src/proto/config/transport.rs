@@ -43,6 +43,7 @@ pub enum CongestionControl {
 /// link with a 100ms round trip time.
 #[derive(Clone)]
 pub struct TransportConfig {
+    pub(crate) observe_handshake_parameters: bool,
     pub(crate) max_concurrent_bidi_streams: VarInt,
     pub(crate) max_concurrent_uni_streams: VarInt,
     pub(crate) max_idle_timeout: Option<VarInt>,
@@ -86,6 +87,15 @@ pub struct TransportConfig {
 }
 
 impl TransportConfig {
+    rama_utils::macros::generate_set_and_with! {
+        /// Publish [`crate::QuicHandshakeParameters`] when the handshake completes.
+        /// Independent of first-flight capture and disabled by default.
+        pub fn observe_handshake_parameters(mut self, enabled: bool) -> Self {
+            self.observe_handshake_parameters = enabled;
+            self
+        }
+    }
+
     /// The encoded DATAGRAM frame limit advertised to the peer.
     ///
     /// A profile can separate this wire limit from the local retention budget.
@@ -634,6 +644,7 @@ impl Default for TransportConfig {
         const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
 
         Self {
+            observe_handshake_parameters: false,
             max_concurrent_bidi_streams: 100u32.into(),
             max_concurrent_uni_streams: 100u32.into(),
             // 30 second default recommended by RFC 9308 § 3.2
@@ -682,6 +693,7 @@ impl Default for TransportConfig {
 impl fmt::Debug for TransportConfig {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            observe_handshake_parameters,
             max_concurrent_bidi_streams,
             max_concurrent_uni_streams,
             max_idle_timeout,
@@ -720,7 +732,8 @@ impl fmt::Debug for TransportConfig {
         } = self;
         let mut s = fmt.debug_struct("TransportConfig");
 
-        s.field("max_concurrent_bidi_streams", max_concurrent_bidi_streams)
+        s.field("observe_handshake_parameters", observe_handshake_parameters)
+            .field("max_concurrent_bidi_streams", max_concurrent_bidi_streams)
             .field("max_concurrent_uni_streams", max_concurrent_uni_streams)
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)

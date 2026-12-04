@@ -156,6 +156,65 @@ async fn whole_frame_contexts_emit_exact_order_duplicates_and_absence_in_both_ro
 }
 
 #[tokio::test]
+async fn local_settings_snapshot_matches_wire_in_both_roles_without_frame_capture() {
+    use rama_http::conn::LocalH2Settings;
+    timeout(Duration::from_secs(5), async {
+        for enabled in [false, true] {
+            for client in [false, true] {
+                let (io, mut peer) = tokio::io::duplex(65536);
+                let io = MockSocket::new(io);
+                let extensions = io.extensions().clone();
+                let entries = vec![(1, 23), (0xa0a1, 9), (1, 32)];
+                let initial = settings(&entries);
+                let task = tokio::spawn(async move {
+                    if client {
+                        let (_sender, connection) = CoreH2ClientBuilder::new(WeakScope::detached())
+                            .with_observe_local_settings(enabled)
+                            .with_initial_settings(initial)
+                            .handshake::<_, Body>(io)
+                            .await
+                            .unwrap();
+                        connection.await.unwrap();
+                    } else {
+                        io.extensions().insert(H2ServerContextParams {
+                            initial_settings: Some(initial),
+                            ..Default::default()
+                        });
+                        let mut http = HttpServer::new_h2(WeakScope::detached());
+                        http.h2_mut().set_observe_local_settings(enabled);
+                        http.serve(
+                            io,
+                            service_fn(|_: Request| async {
+                                Ok::<_, Infallible>(Response::new(Body::empty()))
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                });
+                let wire = first_settings(&mut peer, client).await;
+                assert_eq!(wire, entries);
+                let local = extensions.get_ref::<LocalH2Settings>();
+                assert_eq!(local.is_some(), enabled);
+                if let Some(local) = local {
+                    assert_eq!(
+                        local
+                            .0
+                            .iter()
+                            .map(|s| (u16::from(s.id), s.value))
+                            .collect::<Vec<_>>(),
+                        wire
+                    );
+                }
+                task.abort();
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn exact_server_advertisement_drives_real_frame_header_and_stream_limits() {
     timeout(Duration::from_secs(5), async {
         let (client, server) = tokio::io::duplex(262144);

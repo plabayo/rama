@@ -31,6 +31,9 @@ use crate::{
 pub(super) struct EchoQuicConnection {
     version: Named<String>,
     original_version: Named<String>,
+    early_data_keys_enabled: bool,
+    handshake_mtu: u16,
+    handshake_rtt_us: u128,
 }
 
 impl From<&QuicConnectionInfo> for EchoQuicConnection {
@@ -38,6 +41,9 @@ impl From<&QuicConnectionInfo> for EchoQuicConnection {
         Self {
             version: named_quic_version(info.version),
             original_version: named_quic_version(info.original_version),
+            early_data_keys_enabled: info.early_data_keys_enabled,
+            handshake_mtu: info.handshake_mtu,
+            handshake_rtt_us: info.handshake_rtt.as_micros(),
         }
     }
 }

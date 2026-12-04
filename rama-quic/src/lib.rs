@@ -46,6 +46,8 @@ mod test_helpers;
 #[cfg(feature = "dial9")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dial9")))]
 pub mod dial9;
+mod handshake_parameters;
+pub use handshake_parameters::{QuicHandshakeParameters, QuicTransportLimits};
 pub mod profile;
 mod proto;
 pub mod proxy;

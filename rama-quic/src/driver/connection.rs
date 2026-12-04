@@ -4053,6 +4053,9 @@ impl State {
                     if let Some(parameters) = self.inner.crypto_session().handshake_summary() {
                         extensions.insert(parameters);
                     }
+                    if let Some(params) = self.inner.take_handshake_parameters() {
+                        extensions.insert(params);
+                    }
                     extensions.insert(QuicConnectionInfo {
                         version: self.inner.version(),
                         original_version: self.inner.original_version(),

@@ -211,7 +211,7 @@ function showProtocol(flow, protocol, status = "") {
     report = document.createElement("ul");
     report.id = "flow-protocols";
     section.append(heading, report);
-    document.getElementById("input").before(section);
+    document.getElementById("report-source").append(section);
   }
   const versions = {
     "h2": "HTTP/2", "HTTP/2.0": "HTTP/2",

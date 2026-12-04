@@ -673,7 +673,7 @@ impl Endpoint {
             }
         };
 
-        let conn = self
+        let mut conn = self
             .add_connection(
                 ch,
                 version,
@@ -705,7 +705,7 @@ impl Endpoint {
         if dedicated {
             self.exclusive_connection = Some(ch);
         }
-        conn.qlog_local_parameters(now, &params);
+        conn.observe_local_parameters(now, &params);
         Ok((ch, conn))
     }
 
@@ -2793,7 +2793,7 @@ impl Accepting {
             .map_err(ConnectionError::from)
             .and_then(|mut conn| {
                 conn.observation = observation;
-                conn.qlog_local_parameters(received_at, &params);
+                conn.observe_local_parameters(received_at, &params);
                 conn.handle_first_packet(
                     received_at,
                     remote,

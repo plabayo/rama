@@ -1,6 +1,7 @@
 //! Version, ALPN, transport parameter, and traffic-key event data.
 
 use super::Initiator;
+use crate::QuicTransportLimits;
 use rama_quic_proto::ConnectionId;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::borrow::Cow;
@@ -26,7 +27,7 @@ pub enum NegotiationEventView<'a> {
 
     /// Remembered transport parameters were restored for session resumption.
     #[serde(rename = "quic:parameters_restored")]
-    ParametersRestored(RestoredParameters),
+    ParametersRestored(QuicTransportLimits),
 
     /// Packet-protection keys became available or advanced to a new generation.
     #[serde(rename = "quic:key_updated")]
@@ -229,48 +230,6 @@ impl NegotiationEventView<'_> {
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
-/// Remembered transport parameters restored by the implementation.
-/// Local and remote stream directions are relative to the endpoint advertising these parameters.
-pub struct RestoredParameters {
-    /// Whether the advertising endpoint prohibits peer-initiated active migration.
-    pub disable_active_migration: bool,
-
-    /// Advertised maximum idle timeout, in milliseconds; zero disables this timeout.
-    pub max_idle_timeout: u64,
-
-    /// Largest UDP payload the advertising endpoint accepts, in bytes.
-    pub max_udp_payload_size: u64,
-
-    /// Maximum peer-issued connection IDs the advertising endpoint retains.
-    pub active_connection_id_limit: u64,
-
-    /// Initial connection-wide receive credit, in bytes.
-    pub initial_max_data: u64,
-
-    /// Initial receive credit for locally initiated bidirectional streams, in bytes.
-    pub initial_max_stream_data_bidi_local: u64,
-
-    /// Initial receive credit for remotely initiated bidirectional streams, in bytes.
-    pub initial_max_stream_data_bidi_remote: u64,
-
-    /// Initial receive credit per remotely initiated unidirectional stream, in bytes.
-    pub initial_max_stream_data_uni: u64,
-
-    /// Initial number of bidirectional streams the peer may open.
-    pub initial_max_streams_bidi: u64,
-
-    /// Initial number of unidirectional streams the peer may open.
-    pub initial_max_streams_uni: u64,
-
-    /// Largest accepted DATAGRAM frame, including its header, in bytes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_datagram_frame_size: Option<u64>,
-
-    /// Whether the endpoint accepts a cleared QUIC fixed bit.
-    pub grease_quic_bit: bool,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
 /// Local or remote transport parameters, including public connection IDs.
 /// Excludes reset tokens. Maximum ACK delay is expressed in milliseconds.
 pub struct ParametersSet {
@@ -279,7 +238,7 @@ pub struct ParametersSet {
 
     /// Transport parameters also retained across session resumption.
     #[serde(flatten)]
-    pub parameters: RestoredParameters,
+    pub parameters: QuicTransportLimits,
 
     /// Base-two exponent scaling encoded acknowledgement delays.
     pub ack_delay_exponent: u64,

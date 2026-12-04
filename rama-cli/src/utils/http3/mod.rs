@@ -283,10 +283,11 @@ async fn bind_http3_with_capture(
         &BoringTlsProvider::new(),
     )
     .context("QUIC TLS server config")?;
-    config.set_transport_config(Arc::new(transport));
     if capture {
+        transport.set_observe_handshake_parameters(true);
         config.set_capture(CaptureLimits::default());
     }
+    config.set_transport_config(Arc::new(transport));
     let builder = Endpoint::build(WeakScope::detached()).with_server_config(config);
     #[cfg(target_os = "windows")]
     let endpoint = builder

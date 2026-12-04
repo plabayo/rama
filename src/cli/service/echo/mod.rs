@@ -451,6 +451,8 @@ where
                 let mut http = HttpServer::new_h2(scope.clone());
                 http.h2_mut()
                     .set_observe_early_frames(self.http2_observation);
+                http.h2_mut()
+                    .set_observe_local_settings(self.http2_observation);
                 if self.ws_support {
                     http.h2_mut().set_enable_connect_protocol();
                 }
@@ -467,6 +469,8 @@ where
                 let mut http = HttpServer::auto(scope.clone());
                 http.h2_mut()
                     .set_observe_early_frames(self.http2_observation);
+                http.h2_mut()
+                    .set_observe_local_settings(self.http2_observation);
                 if self.ws_support {
                     http.h2_mut().set_enable_connect_protocol();
                 }
@@ -1021,6 +1025,11 @@ impl Service<Request> for EchoService {
         #[cfg(not(any(feature = "rustls", feature = "boring")))]
         let tls_info: Option<()> = None;
 
+        #[cfg(feature = "tls")]
+        let tls_negotiated = super::tls::NegotiatedTlsInfo::from_extensions(&parts.extensions);
+        #[cfg(not(feature = "tls"))]
+        let tls_negotiated: Option<()> = None;
+
         let mut h2 = None;
         if parts.version == Version::HTTP_2 {
             let early_frames = parts.extensions.get_ref::<EarlyFrameCapture>();
@@ -1037,6 +1046,7 @@ impl Service<Request> for EchoService {
 
             h2 = Some(json!({
                 "early_frames": early_frames,
+                "local_settings": parts.extensions.get_ref::<crate::http::conn::LocalH2Settings>(),
                 "pseudo_headers": pseudo_headers,
                 "akamai_h2": akamai_h2,
             }));
@@ -1063,8 +1073,11 @@ impl Service<Request> for EchoService {
             .extensions
             .get_ref::<QuicConnectionInfo>()
             .map(EchoQuicConnection::from);
+        #[cfg(feature = "quic")]
+        let quic_parameters = parts.extensions.get_ref::<quic::QuicHandshakeParameters>();
         #[cfg(not(feature = "quic"))]
-        let (h3, quic, quic_connection) = (
+        let (h3, quic, quic_connection, quic_parameters) = (
+            serde_json::Value::Null,
             serde_json::Value::Null,
             serde_json::Value::Null,
             serde_json::Value::Null,
@@ -1098,10 +1111,12 @@ impl Service<Request> for EchoService {
                 "curl": curl_request,
             },
             "tls": tls_info,
+            "tls_negotiated": tls_negotiated,
             "tls_inner": tls_inner,
             "ech_accepted": ech_accepted,
             "quic": quic,
             "quic_connection": quic_connection,
+            "quic_parameters": quic_parameters,
             "socket_addr": parts.extensions.forwarded_client_socket_addr()
                 .map(|addr| addr.to_string())
                 .or_else(|| parts.extensions.forwarded_client_ip().map(|ip| ip.to_string()))
@@ -1158,6 +1173,65 @@ mod tests {
         assert_eq!(value["tls"]["extensions"][0]["data"], json!("10.20.30.40"));
     }
 
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn echoes_negotiated_tls_without_client_hello_capture() {
+        use crate::tls::{
+            ProtocolVersion, SupportedGroup,
+            client::{NegotiatedTlsAlgorithms, NegotiatedTlsParameters},
+        };
+
+        for (group, kind) in [
+            (Some(SupportedGroup::X25519), Some("classical")),
+            (
+                Some(SupportedGroup::X25519MLKEM768),
+                Some("hybrid_post_quantum"),
+            ),
+            (Some(SupportedGroup::MLKEM1024), Some("post_quantum")),
+            (Some(SupportedGroup::from(0xfe01)), Some("unknown")),
+            (None, None),
+        ] {
+            let request = Request::get("https://example.test/")
+                .body(Body::empty())
+                .unwrap();
+            request.extensions().insert(NegotiatedTlsParameters {
+                protocol_version: ProtocolVersion::TLSv1_3,
+                application_layer_protocol: None,
+                peer_certificate_chain: None,
+                server_name: None,
+                resumed: Some(true),
+                algorithms: NegotiatedTlsAlgorithms {
+                    key_exchange_group: group,
+                    ..Default::default()
+                },
+                server_hello: None,
+            });
+            let response = EchoService {
+                profiles: None,
+                geo_db: None,
+            }
+            .serve(request)
+            .await
+            .unwrap();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value["tls"].is_null());
+            assert_eq!(
+                value["tls_negotiated"],
+                json!({
+                    "protocol_version": "TLSv1_3 (0x0304)",
+                    "alpn": null,
+                    "cipher_suite": null,
+                    "key_exchange_group": group.map(|g| g.to_string()),
+                    "key_exchange_kind": kind,
+                    "resumed": true,
+                    "certificate_compression": null,
+                    "client_signature_scheme": null,
+                })
+            );
+        }
+    }
+
     #[tokio::test]
     async fn binary_request_body_is_echoed_with_lossless_platform_curl_scripts() {
         let payload = rama_core::bytes::Bytes::from_static(b"\0\xfftail\n");
@@ -1184,6 +1258,7 @@ mod tests {
             .to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).expect("parse echo response");
 
+        assert_eq!(json.get("tls_negotiated"), Some(&serde_json::Value::Null));
         assert_eq!(json["http"]["payload"], "00ff7461696c0a");
         let unix = json["http"]["curl"]["unix"]
             .as_str()
@@ -1227,6 +1302,7 @@ mod tests {
             json!({
                 "version": {"raw": "0x6b3343cf", "name": "v2"},
                 "original_version": {"raw": "0x00000001", "name": "v1"},
+                "early_data_keys_enabled": false, "handshake_mtu": 1200, "handshake_rtt_us": 10000,
             })
         );
         assert!(value["quic"].is_null());

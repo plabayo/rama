@@ -64,6 +64,7 @@ pub(crate) struct Config {
     pub(crate) max_frame_size: u32,
     pub(crate) enable_connect_protocol: bool,
     pub(crate) send_alt_svc: bool,
+    pub(crate) observe_local_settings: bool,
     pub(crate) observe_early_frames: bool,
     pub(crate) max_concurrent_streams: Option<u32>,
     pub(crate) max_concurrent_reset_streams: Option<usize>,
@@ -92,6 +93,7 @@ impl Default for Config {
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             enable_connect_protocol: false,
             send_alt_svc: false,
+            observe_local_settings: false,
             observe_early_frames: false,
             max_concurrent_streams: Some(200),
             max_concurrent_reset_streams: None,
@@ -150,6 +152,7 @@ impl Config {
             builder.set_initial_settings(settings.clone());
         }
         builder.set_alt_svc(self.send_alt_svc);
+        builder.set_observe_local_settings(self.observe_local_settings);
         builder.set_observe_early_frames(self.observe_early_frames);
         builder
     }
