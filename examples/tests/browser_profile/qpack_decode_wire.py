@@ -181,8 +181,16 @@ def resolve_blocked_headers(packets, server_port, *, from_server=False):
             payload = raw(single(frame, "http3.frame_payload"))
             # A nonzero Encoded Required Insert Count identifies a dynamic
             # section. Static sections stay comparable even after a duplicate.
-            if repeat is None or ordinal < repeat or not payload[0] or not displayed:
+            if repeat is None or ordinal < repeat or not payload[0]:
                 raise ValueError("independent QPACK/tshark header mismatch")
+            if not displayed:
+                # After replaying encoder bytes, tshark can abandon the section
+                # entirely. An empty display requires its explicit frame error.
+                failures = nodes(frame, "http3.expert.header_decoding.failed")
+                if len(failures) != 1 or failures[0].get("showname") != (
+                    "QPACK decoding error -108 (ERR_QPACK_FATAL)"
+                ):
+                    raise ValueError("independent QPACK/tshark header mismatch")
             recovered.add(key)
         resolved[key] = headers
 
