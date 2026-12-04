@@ -13,6 +13,8 @@ async fn test_http_fp() {
     assert!(lines.contains("Fingerprint Report"), "lines: {lines:?}");
     assert!(lines.contains("Http Headers"), "lines: {lines:?}");
     assert!(!lines.contains("rama-tls-negotiated"));
+    assert_report_identity_and_sections(&lines);
+    assert!(!lines.contains(r##"href="#report-tls""##));
 }
 
 #[tokio::test]
@@ -119,12 +121,37 @@ fn json_block(page: &str, id: &str) -> serde_json::Value {
 }
 
 fn assert_negotiated_tls(page: &str, alpn: &str) {
+    assert_report_identity_and_sections(page);
+    assert!(page.contains(r##"href="#report-tls""##));
     let negotiated = json_block(page, "rama-tls-negotiated");
     assert_eq!(negotiated["alpn"], alpn);
     assert!(negotiated["key_exchange_group"].is_string());
     assert!(negotiated["cipher_suite"].is_string());
     assert!(page.contains("TLS negotiated on this connection"));
     assert_comparison_labels(page, ["Client offered", "Used on this connection"]);
+}
+
+fn assert_report_identity_and_sections(response: &str) {
+    let identity = response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.strip_prefix("< ")?.split_once(':')?;
+            name.eq_ignore_ascii_case("server").then(|| value.trim())
+        })
+        .expect("fp response Server header");
+    assert!(!identity.is_empty());
+    assert!(response.contains(&format!(
+        r#"<strong class="server-identity">{identity}</strong>"#
+    )));
+    let endpoints = response.split_once(r#"<div class="endpoints">"#).unwrap().1;
+    let (client, server) = endpoints.split_once("<small>Server</small>").unwrap();
+    assert!(client.contains("<small>Reported client IP</small><code>127.0.0.1</code>"));
+    assert!(server.contains("<small>Request authority</small>"));
+    assert!(response.contains(r#"<p class="request-line"><code>GET /report</code></p>"#));
+    for id in ["context", "http", "transport", "source"] {
+        assert!(response.contains(&format!(r##"href="#report-{id}""##)));
+        assert!(response.contains(&format!(r#"id="report-{id}""#)));
+    }
 }
 
 fn assert_comparison_labels(page: &str, labels: [&str; 2]) {

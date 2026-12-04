@@ -17,7 +17,7 @@ use super::{
 const OFFERED: &str = "Client offered";
 const SELECTED: &str = "Used on this connection";
 
-pub(super) fn report(ext: &Extensions) -> Result<impl IntoHtml, BoxError> {
+pub(super) fn report(ext: &Extensions) -> Result<Option<impl IntoHtml + use<>>, BoxError> {
     let hellos = ServerClientHellos::from_extensions(ext);
     let (wire, inner) = tls_display_views(ext, &hellos)?;
     let negotiated = NegotiatedTlsInfo::from_extensions(ext).map(|info| {
@@ -27,11 +27,13 @@ pub(super) fn report(ext: &Extensions) -> Result<impl IntoHtml, BoxError> {
         )
     });
     let wire_tables: Vec<Table> = wire.map(Into::into).unwrap_or_default();
-    Ok((
+    let ech_tables = ech_tables(&hellos, inner);
+    let observed = negotiated.is_some() || !wire_tables.is_empty() || !ech_tables.is_empty();
+    Ok(observed.then_some((
         negotiated,
         render_tables(wire_tables),
-        render_tables(ech_tables(&hellos, inner)),
-    ))
+        render_tables(ech_tables),
+    )))
 }
 
 fn comparison(info: NegotiatedTlsInfo, hello: Option<&ClientHello>) -> impl IntoHtml + use<> {
@@ -48,6 +50,7 @@ fn comparison(info: NegotiatedTlsInfo, hello: Option<&ClientHello>) -> impl Into
     let cipher_offers = hello.map(|hello| {
         let suites = hello.cipher_suites();
         details!(
+            open? = true,
             summary!(suites.len(), " offered"),
             code!(suites.iter().join(", "))
         )

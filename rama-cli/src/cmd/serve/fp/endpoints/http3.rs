@@ -37,39 +37,55 @@ use super::{
 const MAX_HEX_BYTES: usize = 32;
 
 /// The native H3 view as a JSON data block, for tooling that binds it to a capture.
-pub(super) fn http3_observation_data(h3: Option<&Http3Info>) -> Option<impl IntoHtml> {
+pub(super) fn http3_observation_data(h3: Option<&Http3Info>) -> Option<impl IntoHtml + use<>> {
     super::json_data_block("rama-h3-observation", h3?)
 }
 
-/// HTTP/3 and QUIC report tables, one per logical section.
-pub(super) fn http3_tables(
-    h3: Option<&Http3Info>,
+/// Keep the two ordered SETTINGS lists together, including unknown entries.
+pub(super) fn http3_report(h3: Option<&Http3Info>) -> impl IntoHtml + use<> {
+    (
+        super::render_tables(vec![http3_overview(h3)]),
+        h3.map(|h3| {
+            (
+                div!(
+                    class = "settings-pair",
+                    super::render_tables(vec![
+                        http3_settings(
+                            h3.connection.settings.as_deref(),
+                            h3.connection.settings_received
+                        ),
+                        local_settings(h3)
+                    ])
+                ),
+                super::render_tables(vec![http3_streams(h3)]),
+            )
+        }),
+    )
+}
+
+fn local_settings(h3: &Http3Info) -> Table {
+    let local = &h3.connection;
+    Table {
+        title: "🚀 HTTP/3 SETTINGS — server advertised".to_owned(),
+        rows: if !local.completeness.local_settings {
+            vec![("settings".to_owned(), "unavailable".to_owned())]
+        } else if local.local_settings.is_empty() {
+            vec![("settings".to_owned(), "none sent".to_owned())]
+        } else {
+            local
+                .local_settings
+                .iter()
+                .map(|setting| (h3_setting_label(setting), setting.value.to_string()))
+                .collect()
+        },
+    }
+}
+
+pub(super) fn quic_tables(
     quic: Option<&QuicObservation>,
     connection: Option<&QuicConnectionDetails>,
 ) -> Vec<Table> {
-    let mut tables = vec![http3_overview(h3)];
-    if let Some(h3) = h3 {
-        tables.push(http3_settings(
-            h3.connection.settings.as_deref(),
-            h3.connection.settings_received,
-        ));
-        let local = &h3.connection;
-        tables.push(Table {
-            title: "🚀 HTTP/3 SETTINGS — server advertised".to_owned(),
-            rows: if !local.completeness.local_settings {
-                vec![("settings".to_owned(), "unavailable".to_owned())]
-            } else if local.local_settings.is_empty() {
-                vec![("settings".to_owned(), "none sent".to_owned())]
-            } else {
-                local
-                    .local_settings
-                    .iter()
-                    .map(|setting| (h3_setting_label(setting), setting.value.to_string()))
-                    .collect()
-            },
-        });
-        tables.push(http3_streams(h3));
-    }
+    let mut tables = Vec::new();
     if quic.is_some() || connection.is_some() {
         tables.push(quic_overview(quic, connection));
     }
@@ -237,7 +253,7 @@ fn quic_overview(
     }
 }
 
-pub(super) fn quic_parameters_report(params: &QuicHandshakeParameters) -> impl IntoHtml {
+pub(super) fn quic_parameters_report(params: &QuicHandshakeParameters) -> impl IntoHtml + use<> {
     const CLIENT: &str = "Client advertised";
     const SERVER: &str = "Server advertised";
     let client = &params.peer;
@@ -843,19 +859,23 @@ mod tests {
             grease: true,
         });
         connection.connection_error = Some(0x0101);
-        let tables = http3_tables(Some(&info), None, None);
-        let titles: Vec<_> = tables.iter().map(|table| table.title.as_str()).collect();
+        let page = http3_report(Some(&info)).into_string();
+        let titles: Vec<_> = page
+            .split("<h2>")
+            .skip(1)
+            .map(|part| part.split_once("</h2>").unwrap().0)
+            .collect();
         assert_eq!(
             titles,
             [
                 "🚀 HTTP/3",
                 "🚀 HTTP/3 SETTINGS — client advertised",
                 "🚀 HTTP/3 SETTINGS — server advertised",
-                "🚀 HTTP/3 streams and frames"
+                "🚀 HTTP/3 streams and frames",
             ]
         );
         assert_eq!(
-            rows(&tables[0]),
+            rows(&http3_overview(Some(&info))),
             [
                 ("SETTINGS observation", "received"),
                 ("request stream id", "0"),
@@ -863,10 +883,19 @@ mod tests {
                 ("connection error", "H3_GENERAL_PROTOCOL_ERROR"),
             ]
         );
-        assert_eq!(rows(&tables[1]), [("QPACK_MAX_TABLE_CAPACITY", "4096")]);
-        assert_eq!(rows(&tables[2]), [("QPACK_MAX_TABLE_CAPACITY", "128")]);
         assert_eq!(
-            rows(&tables[3]),
+            rows(&http3_settings(
+                info.connection.settings.as_deref(),
+                info.connection.settings_received
+            )),
+            [("QPACK_MAX_TABLE_CAPACITY", "4096")]
+        );
+        assert_eq!(
+            rows(&local_settings(&info)),
+            [("QPACK_MAX_TABLE_CAPACITY", "128")]
+        );
+        assert_eq!(
+            rows(&http3_streams(&info)),
             [
                 (
                     "unidirectional streams",
@@ -885,7 +914,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&http3_tables(None, None, None)[0]),
+            rows(&http3_overview(None)),
             [("observation", "unavailable")]
         );
     }
@@ -930,19 +959,18 @@ mod tests {
             parameter(0x2ab2, &[]),
             parameter(0x4243, &[0xaa; 40]),
         ];
-        let tables = http3_tables(None, Some(&quic), None);
+        let tables = quic_tables(Some(&quic), None);
         let titles: Vec<_> = tables.iter().map(|table| table.title.as_str()).collect();
         assert_eq!(
             titles,
             [
-                "🚀 HTTP/3",
                 "🧊 QUIC",
                 "🧊 QUIC transport parameters",
                 "🧊 QUIC Initial flight"
             ]
         );
         assert_eq!(
-            rows(&tables[1]),
+            rows(&tables[0]),
             [
                 ("version", "v1"),
                 ("chosen version", "v1"),
@@ -955,7 +983,7 @@ mod tests {
         );
         let long_hex = format!("0x{}… (40 bytes)", "aa".repeat(MAX_HEX_BYTES));
         assert_eq!(
-            rows(&tables[2]),
+            rows(&tables[1]),
             [
                 (
                     "initial_source_connection_id",
@@ -973,7 +1001,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows(&tables[3]),
+            rows(&tables[2]),
             [
                 ("datagram #1", "1200 bytes"),
                 ("datagram #2", "1252 bytes (40 trailing)"),
@@ -1001,18 +1029,18 @@ mod tests {
             handshake_mtu: 1200,
             handshake_rtt_us: 10000,
         };
-        let tables = http3_tables(None, Some(&quic), Some(&connection));
-        let overview = rows(&tables[1]);
+        let tables = quic_tables(Some(&quic), Some(&connection));
+        let overview = rows(&tables[0]);
         assert!(overview.contains(&("version", "v1")));
         assert!(overview.contains(&("negotiated version", "v2")));
         assert!(overview.contains(&("original version", "v1")));
 
         // Normal connections still have negotiated facts when capture is disabled.
         connection.original_version = QuicVersion::V2;
-        let tables = http3_tables(None, None, Some(&connection));
-        assert_eq!(tables.len(), 2);
+        let tables = quic_tables(None, Some(&connection));
+        assert_eq!(tables.len(), 1);
         assert_eq!(
-            rows(&tables[1]),
+            rows(&tables[0]),
             [
                 ("Initial flight", "not captured"),
                 ("negotiated version", "v2"),
@@ -1028,17 +1056,17 @@ mod tests {
         let mut quic = observed();
         quic.first_flight = None;
         quic.transport_parameters.clear();
-        let tables = http3_tables(None, Some(&quic), None);
-        assert_eq!(tables.len(), 3);
+        let tables = quic_tables(Some(&quic), None);
+        assert_eq!(tables.len(), 2);
         assert_eq!(
-            rows(&tables[1]),
+            rows(&tables[0]),
             [
                 ("Initial flight", "not captured"),
                 ("incomplete parts", "none")
             ]
         );
         assert_eq!(
-            rows(&tables[2]),
+            rows(&tables[1]),
             [("transport parameters", "none captured")]
         );
     }

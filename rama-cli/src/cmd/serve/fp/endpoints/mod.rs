@@ -1,4 +1,5 @@
 mod http3;
+mod report;
 mod tls;
 mod websocket;
 
@@ -13,7 +14,7 @@ use rama::{
     extensions::ExtensionsRef,
     graceful::{Cause, scope_context},
     http::{
-        BodyExtractExt, Response, StatusCode, Version,
+        BodyExtractExt, Response, StatusCode,
         headers::{
             ContentSecurityPolicy, ContentType, HashAlgorithm, SecFetchMode, SourceList,
             all_client_hints,
@@ -39,13 +40,12 @@ use rama::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use self::http3::{http3_observation_data, http3_tables};
 use super::{
     State, StorageAuthorized,
     data::{
         DataSource, Initiator, RequestInfo, ResourceType, TlsDisplayInfo,
-        TlsDisplayInfoExtensionData, UserAgentInfo, get_akamai_h2_info, get_http_info_and_capture,
-        get_ja4h_info, get_request_info, get_user_agent_info, tls_display_views,
+        TlsDisplayInfoExtensionData, UserAgentInfo, get_http_info_and_capture, get_ja4h_info,
+        get_request_info, get_user_agent_info, tls_display_views,
     },
     sites::SiteGrant,
 };
@@ -261,103 +261,21 @@ pub(super) async fn get_report(
         Some(false) => "false",
         None => "unknown",
     };
-    let ja4h = get_ja4h_info(&parts);
     let site_probes = (!connection_only)
         .then(|| site_probes(&state, &parts))
         .flatten();
-
-    let mut request_info = get_request_info(
+    let sections = report::sections(
+        &state,
+        parts,
         SecFetchMode::Navigate,
         ResourceType::Document,
         Initiator::Navigator,
-        &parts,
-        state.geo_db.as_deref(),
     )
     .await
     .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-    // taken out so the merged + per-source geo render as their own tables
-    let geo = request_info.geo.take();
-
-    let user_agent_info = get_user_agent_info(&parts.extensions).await;
-
-    let http_info = get_http_info_and_capture(
-        &state,
-        parts.headers,
-        &parts.extensions,
-        parts.version,
-        Initiator::Navigator,
-    )
-    .await
-    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-
-    let mut tables = vec![
-        state.data_source.clone().into(),
-        user_agent_info.into(),
-        request_info.into(),
-        Table {
-            title: "🚗 Http Headers".to_owned(),
-            rows: http_info.headers,
-        },
-    ];
-
-    if let Some(ja4h) = ja4h {
-        tables.push(Table {
-            title: "🆔 Ja4H".to_owned(),
-            rows: vec![
-                ("HTTP Client Fingerprint".to_owned(), ja4h.hash),
-                ("Raw (Debug) String".to_owned(), ja4h.human_str),
-            ],
-        })
-    }
-
-    if parts.version == Version::HTTP_2
-        && let Some(akamai_h2) = get_akamai_h2_info(&parts.extensions)
-    {
-        tables.push(Table {
-            title: "🆔 Akamai h2".to_owned(),
-            rows: vec![
-                ("Akamai h2 Client Fingerprint".to_owned(), akamai_h2.hash),
-                ("Raw (Debug) String".to_owned(), akamai_h2.human_str),
-            ],
-        })
-    }
-
-    let h2_data = http_info
-        .h2_settings
-        .and_then(|h2| h2_report(h2, &mut tables));
-
-    let h3_data = http3_observation_data(http_info.h3.as_ref());
-    if parts.version == Version::HTTP_3 {
-        tables.extend(http3_tables(
-            http_info.h3.as_ref(),
-            http_info.quic.as_deref(),
-            http_info.quic_connection.as_ref(),
-        ));
-    }
-
-    let tls = tls::report(&parts.extensions)
-        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-    let sections = (
-        render_tables(tables),
-        h2_data,
-        parts
-            .extensions
-            .get_ref::<QuicHandshakeParameters>()
-            .map(http3::quic_parameters_report),
-        tls,
-        geo.as_ref().map(|geo| render_tables(geo_tables(geo))),
-    );
-    let geo_comment = rama::cli::service::geo::geo_attribution_html_comment(
-        &state
-            .geo_db
-            .as_ref()
-            .map(|db| db.attributions().collect::<Vec<_>>())
-            .unwrap_or_default(),
-    )
-    .map(PreEscaped);
 
     Ok(page(
-        "🕵️ Fingerprint Report",
+        "Fingerprint Report",
         (
             (!connection_only).then(|| script!(src = "/assets/script.js")),
             meta!(name = "rama-ech-accepted", content = ech_accepted),
@@ -371,7 +289,7 @@ pub(super) async fn get_report(
             ),
             site_probes.map(|content| meta!(name = "rama-fp-sites", content = content)),
         ),
-        (geo_comment, h3_data, report_body(None::<&str>, sections)),
+        report_body(None::<&str>, sections),
     )
     .into_response())
 }
@@ -485,18 +403,60 @@ pub(super) async fn get_frame(parts: Parts) -> impl IntoResponse {
     )
 }
 
-fn h2_report(h2: super::data::H2Report, tables: &mut Vec<Table>) -> Option<impl IntoHtml + use<>> {
-    extend_tables_with_h2_settings(h2.client, tables);
-    let local = h2.local_settings?;
-    tables.push(Table {
-        title: "HTTP/2 SETTINGS — server advertised".to_owned(),
-        rows: local
-            .0
+fn h2_report(h2: super::data::H2Report) -> impl IntoHtml {
+    let peer = h2.client.early_frames.as_ref().and_then(|frames| {
+        frames.iter().find_map(|frame| match frame {
+            h2::frame::EarlyFrame::Settings(settings) if !settings.flags.is_ack() => Some(settings),
+            _ => None,
+        })
+    });
+    let rows = |entries: &[h2::frame::Setting]| {
+        entries
             .iter()
             .map(|setting| (setting.id.to_string(), setting.value.to_string()))
-            .collect(),
+            .collect::<Vec<_>>()
+    };
+    let peer_rows = peer.map(|settings| {
+        if let Some(wire) = settings.observation.as_deref() {
+            let mut list = rows(&wire.entries);
+            if !wire.complete {
+                list.push(("Observation".to_owned(), "Partial".to_owned()));
+            }
+            list
+        } else {
+            let mut list: Vec<_> = settings
+                .encoded_entries()
+                .map(|s| (s.id.to_string(), s.value.to_string()))
+                .collect();
+            list.push(("Observation".to_owned(), "Decoded settings only".to_owned()));
+            list
+        }
     });
-    json_data_block("rama-h2-local-settings", local.as_ref())
+    let settings = |title: &str, values: Option<Vec<(String, String)>>| Table {
+        title: title.to_owned(),
+        rows: match values {
+            Some(values) if values.is_empty() => {
+                vec![("Settings".to_owned(), "Empty SETTINGS frame".to_owned())]
+            }
+            Some(values) => values,
+            None => vec![("Observation".to_owned(), "Unavailable".to_owned())],
+        },
+    };
+    let local = h2.local_settings.as_deref();
+    let pair = render_tables(vec![
+        settings("HTTP/2 SETTINGS — client advertised", peer_rows),
+        settings(
+            "HTTP/2 SETTINGS — server advertised",
+            local.map(|s| rows(&s.0)),
+        ),
+    ]);
+    let mut frames = Vec::new();
+    extend_tables_with_h2_settings(h2.client, &mut frames);
+    (
+        local.and_then(|s| json_data_block("rama-h2-local-settings", s)),
+        div!(class = "settings-pair", pair),
+        render_tables(frames),
+    )
 }
 
 fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<Table>) {
@@ -785,108 +745,21 @@ pub(super) async fn form(
     StateParam(state): StateParam<State>,
     parts: Parts,
 ) -> Result<Response, ErrorResponse> {
-    let ja4h = get_ja4h_info(&parts);
-
-    let mut request_info = get_request_info(
+    let show_form = parts.method == "POST";
+    let sections = report::sections(
+        &state,
+        parts,
         SecFetchMode::SameOrigin,
         ResourceType::Form,
         Initiator::Form,
-        &parts,
-        state.geo_db.as_deref(),
     )
     .await
     .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-    // taken out so the merged + per-source geo render as their own tables
-    let geo = request_info.geo.take();
-
-    let user_agent_info = get_user_agent_info(&parts.extensions).await;
-
-    let http_info = get_http_info_and_capture(
-        &state,
-        parts.headers,
-        &parts.extensions,
-        parts.version,
-        Initiator::Form,
-    )
-    .await
-    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-
-    let mut tables = vec![
-        state.data_source.clone().into(),
-        user_agent_info.into(),
-        request_info.into(),
-        Table {
-            title: "🚗 Http Headers".to_owned(),
-            rows: http_info.headers,
-        },
-    ];
-
-    if let Some(ja4h) = ja4h {
-        tables.push(Table {
-            title: "🆔 Ja4H".to_owned(),
-            rows: vec![
-                ("HTTP Client Fingerprint".to_owned(), ja4h.hash),
-                ("Raw (Debug) String".to_owned(), ja4h.human_str),
-            ],
-        })
-    }
-
-    if parts.version == Version::HTTP_2
-        && let Some(akamai_h2) = get_akamai_h2_info(&parts.extensions)
-    {
-        tables.push(Table {
-            title: "🆔 Akamai h2".to_owned(),
-            rows: vec![
-                ("Akamai h2 Client Fingerprint".to_owned(), akamai_h2.hash),
-                ("Raw (Debug) String".to_owned(), akamai_h2.human_str),
-            ],
-        })
-    }
-
-    let h2_data = http_info
-        .h2_settings
-        .and_then(|h2| h2_report(h2, &mut tables));
-
-    let h3_data = http3_observation_data(http_info.h3.as_ref());
-    if parts.version == Version::HTTP_3 {
-        tables.extend(http3_tables(
-            http_info.h3.as_ref(),
-            http_info.quic.as_deref(),
-            http_info.quic_connection.as_ref(),
-        ));
-    }
-
-    let tls = tls::report(&parts.extensions)
-        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-    let sections = (
-        render_tables(tables),
-        h2_data,
-        parts
-            .extensions
-            .get_ref::<QuicHandshakeParameters>()
-            .map(http3::quic_parameters_report),
-        tls,
-        geo.as_ref().map(|geo| render_tables(geo_tables(geo))),
-    );
-    let geo_comment = rama::cli::service::geo::geo_attribution_html_comment(
-        &state
-            .geo_db
-            .as_ref()
-            .map(|db| db.attributions().collect::<Vec<_>>())
-            .unwrap_or_default(),
-    )
-    .map(PreEscaped);
-
-    let show_form = parts.method == "POST";
 
     Ok(page(
-        "🕵️ Fingerprint Report » Form",
+        "Fingerprint Report » Form",
         (),
-        (
-            geo_comment,
-            h3_data,
-            report_body(Some(form_top(show_form)), sections),
-        ),
+        report_body(Some(form_top(show_form)), sections),
     )
     .into_response())
 }
@@ -1067,10 +940,10 @@ where
                     title = "rama-fp home",
                     // Same-origin so the capture service records the image subresource.
                     img!(src = "/assets/llama.svg", alt = ""),
-                    "ラマ",
+                    span!(class = "wordmark", "rama-fp"),
+                    span!(lang = "ja", "ラマ"),
                 ),
-                PreEscaped(" &nbsp; | &nbsp; "),
-                h1_title,
+                span!(class = "page-title", h1_title),
             ),
             div!(id = "content", body_content),
             // `#input` is populated dynamically by `script.js`; we keep it
@@ -1125,7 +998,11 @@ fn render_tables(tables: Vec<Table>) -> impl IntoHtml {
                 .rows
                 .into_iter()
                 .map(|(key, value)| tr!(td!(class = "key", key), td!(code!(value)),));
-            (h2!(t.title), table!(rows.collect::<Vec<_>>()))
+            div!(
+                class = "report-table",
+                h2!(t.title),
+                table!(rows.collect::<Vec<_>>())
+            )
         })
         .collect::<Vec<_>>()
 }
@@ -1276,7 +1153,7 @@ mod tests {
         Service,
         bytes::Bytes,
         http::{
-            Request,
+            Request, Version,
             body::{Frame, util::BodyExt as _},
             header::{CONTENT_SECURITY_POLICY, SET_COOKIE},
             service::web::Router,

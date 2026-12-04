@@ -1,257 +1,173 @@
-*,
-*::before,
-*::after {
-    box-sizing: border-box;
+/* ramaproxy.org palette and typography, with fluid spacing for report data. */
+:root {
+    color-scheme: dark;
+    --green: #3be064;
+    --green-dim: #0a3d12;
+    --bg: #000;
+    --surface: #0b0d0b;
+    --raised: #101310;
+    --rule: #2e382e;
+    --text: #f2f5f2;
+    --muted: #b3bdb4;
+    --gutter: clamp(1rem, 3.5vw, 2.5rem);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font: 100%/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
 }
 
-* {
-    margin: 0;
+*, *::before, *::after { box-sizing: border-box; }
+body, h1, h2, p, dl, dd { margin: 0; }
+body { -webkit-font-smoothing: antialiased; }
+img { display: block; max-inline-size: 100%; }
+a, summary { color: var(--green); text-underline-offset: .22em; }
+:is(a, summary, select, input, button):focus-visible {
+    outline: 2px solid var(--green);
+    outline-offset: 3px;
 }
-
-body {
-    line-height: 1.5;
-    -webkit-font-smoothing: antialiased;
-}
-
-img,
-picture,
-video,
-canvas,
-svg {
-    display: block;
-    max-width: 100%;
-}
-
-input,
-button,
-textarea,
-select {
-    font: inherit;
-}
-
-p,
-h1,
-h2,
-h3,
-h4,
-h5,
-h6 {
-    overflow-wrap: break-word;
-}
-
-h1 a {
-    text-decoration: none;
-    font-weight: bold;
-    color: darkblue;
-}
-
-h1 a img {
-    display: inline-block;
-    width: 1em;
-    height: 1em;
-    margin-right: 0.25em;
-    vertical-align: -0.125em;
-}
-
-#root,
-#__next {
-    isolation: isolate;
-}
-
-main {
-    max-width: 800px;
-    margin: 0 auto;
-    padding: 0 15px;
-}
-
-main h1 {
-    margin-bottom: 20px;
-}
-
-.report table {
-    margin-bottom: 20px;
-    table-layout: fixed;
-    border-collapse: collapse;
-    border-spacing: 0;
-    width: 100%;
-}
-
-.report td {
-    padding: 5px;
-    overflow-x: hidden;
-    word-break: break-word;
-}
-
-.report td.key {
-    width: 200px;
-    font-weight: bold;
-    background-color: lightpink;
-}
-
-.report tr {
-    display: block;
-    width: 100%;
-}
-
-.report tr:nth-child(odd) {
-    background-color: lightgray;
-}
-
-.report tr:not(:last-child) {
-    border-bottom: 1px solid #000;
-}
-
-#input {
-    margin: 0 auto;
-    width: fit-content;
-    padding: 10px 20px;
-    border: 1px solid black;
-}
-
-.section {
-    margin: 15px 0;
-    padding: 5px 0;
-    border-top: 1px solid grey;
-    border-bottom: 1px solid grey;
-}
-
-.button {
-    padding: 10px 20px;
-    border: 1px solid black;
-    background-color: lightgray;
-    cursor: pointer;
-    color: black;
-    font-weight: bold;
-}
-
-.controls {
-    margin: 20px auto;
-    padding: 10px;
-    width: fit-content;
-}
-
-.button:hover {
-    background-color: lightblue;
-}
-
-.button:visited {
-    color: black;
-}
-
-.small {
-    font-size: 0.8em;
-    color: darkgrey;
-}
-
-/* A compact, responsive summary above the report form. */
-.flow-protocols {
-    margin: 24px 0;
-    padding: 20px;
-    border: 1px solid #d9e1eb;
-    border-radius: 12px;
-    background: #f7f9fc;
-    color: #243247;
-    font-family: system-ui, sans-serif;
-}
-
-.flow-protocols h2 {
-    margin-bottom: 14px;
-    font-size: 1rem;
-    font-weight: 600;
-}
-
-#flow-protocols {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-    gap: 10px;
-    padding: 0;
-    list-style: none;
-}
-
-#flow-protocols li {
+main { max-inline-size: 1180px; margin-inline: auto; padding: 0 var(--gutter) var(--gutter); }
+main > h1 { margin-block-end: 1.4rem; }
+main > h1 a {
     display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px 12px;
-    padding: 12px;
-    border-radius: 8px;
-    background: white;
-    box-shadow: 0 1px 3px #24324712;
-    font-size: 0.875rem;
+    align-items: center;
+    gap: .55rem;
+    min-block-size: 3.8rem;
+    border-block-end: 1px solid var(--rule);
+    color: var(--green);
+    font-size: 1rem;
+    text-decoration: none;
 }
-
-.flow-label {
-    flex: 1;
+main > h1 img { inline-size: 1.6rem; block-size: 1.8rem; }
+.page-title {
+    display: block;
+    padding-block-start: clamp(1.3rem, 3vw, 2.5rem);
+    font-size: clamp(2.1rem, 5vw, 3.75rem);
+    line-height: 1.07;
+    letter-spacing: -.045em;
+    text-wrap: balance;
 }
-
-.flow-version {
-    color: #173f78;
-    font-weight: 600;
-    white-space: nowrap;
+.wordmark { font-weight: 750; color: var(--text); }
+.request-line { margin-block-start: 1.15rem; overflow-wrap: anywhere; }
+.report { container-type: inline-size; }
+.connection-overview, .report-section, .flow-protocols {
+    border: 1px solid var(--rule);
+    border-radius: 14px;
+    background: var(--surface);
+    padding: var(--gutter);
 }
-
-#flow-protocols small {
-    flex-basis: 100%;
-    color: #586579;
+.connection-overview { background: linear-gradient(120deg, #102214, var(--surface) 63%); }
+.endpoints {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 var(--gutter);
+    align-items: stretch;
 }
-
-.report .protocol-comparison tr {
-    display: table-row;
+.endpoints > div { display: flex; flex-direction: column; min-inline-size: 0; }
+.endpoints > div + div { border-inline-start: 1px solid var(--rule); padding-inline-start: var(--gutter); }
+.endpoints :is(small, strong, span) { display: block; }
+.endpoints small, .layer-name, .connection-stack dt {
+    color: var(--green);
+    font-size: .79rem;
+    font-weight: 650;
 }
-
-.protocol-comparison th,
-.protocol-comparison td {
-    padding: 0.5rem;
-    text-align: left;
-    vertical-align: top;
+.endpoints strong {
+    margin-block: .2rem;
+    font-size: clamp(1.15rem, 3cqi, 1.8rem);
+    line-height: 1.2;
     overflow-wrap: anywhere;
 }
-
-.protocol-comparison thead,
-.protocol-comparison .kx-kind {
-    color: #173f78;
-    background: #eaf1fa;
+.endpoints span { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+.endpoint-address { margin-block-start: auto; padding-block-start: .65rem; overflow-wrap: anywhere; }
+.endpoints .endpoint-address code { font-size: .85rem; }
+.endpoints .endpoint-address small { color: var(--muted); font-weight: 500; }
+@supports (grid-template-rows: subgrid) {
+    .endpoints > div {
+        display: grid;
+        grid-row: 1 / span 4;
+        grid-template-rows: subgrid;
+    }
+    .endpoints .endpoint-address { grid-row: 4; margin-block-start: 0; }
 }
 
-.protocol-comparison .kx-kind {
-    display: block;
-    width: fit-content;
-    border-radius: 0.25rem;
-    padding: 0.1rem 0.35rem;
+.connection-stack {
+    display: grid;
+    gap: .9rem 1rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-block-start: 1.25rem;
+    padding-block-start: 1rem;
+    border-block-start: 1px solid var(--rule);
+}
+.connection-stack dt { color: var(--muted); }
+.connection-stack dd { margin-block-start: .15rem; font: 600 .95rem/1.5 var(--mono); overflow-wrap: anywhere; }
+.report-index { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .3rem; margin-block: .9rem; }
+.report-index a { display: inline-flex; align-items: center; padding: .5rem .85rem; border-radius: 8px; background: var(--surface); color: var(--text); text-decoration: none; }
+.report-index a:hover { background: var(--raised); color: var(--green); }
+.report-section { margin-block-end: var(--gutter); scroll-margin-block: 1rem; }
+.section-title { margin-block: .25rem 1.25rem; font-size: clamp(1.4rem, 3cqi, 2rem); line-height: 1.2; letter-spacing: -.025em; }
+.report-table, .protocol-comparison, .geo-tables { min-inline-size: 0; }
+.report-table > h2, .protocol-comparison > h2, .flow-protocols h2 {
+    margin-block: 0 .65rem;
+    font-size: 1.07rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+.report-table + .report-table, .protocol-comparison + .report-table, .settings-pair + .report-table { margin-block-start: 1.6rem; }
+.settings-pair, .context-grid { display: grid; gap: 1.45rem var(--gutter); align-items: start; }
+.settings-pair { margin-block: 1.35rem; }
+:is(.settings-pair, .context-grid) > .report-table { margin-block: 0; }
+.report table { inline-size: 100%; border-collapse: collapse; table-layout: fixed; }
+.report :is(td, th) { padding: .65rem .5rem; border-block-start: 1px solid var(--rule); text-align: start; vertical-align: top; overflow-wrap: anywhere; }
+.report td.key, .report tbody th { color: var(--muted); font-weight: 550; }
+.report code { font: .9em/1.6 var(--mono); }
+.report tr, .report tbody, .report td, .report tbody th { display: block; }
+.report td.key, .report tbody th { padding-block-end: .12rem; }
+.report td + td, .report th + td { border: 0; padding-block-start: .15rem; }
+.protocol-comparison thead { position: absolute; clip-path: inset(50%); inline-size: 1px; block-size: 1px; overflow: hidden; }
+.protocol-comparison .comparison-label { display: block; font-size: .8rem; color: var(--green); font-weight: 600; }
+.protocol-comparison .kx-kind { display: block; width: fit-content; margin-block-start: .25rem; padding: .1rem .5rem; background: var(--green-dim); border-radius: 4px; color: #b5f6be; }
+.protocol-comparison summary { cursor: pointer; }
+.protocol-comparison > p { margin-block-end: .75rem; color: var(--muted); }
+.flow-protocols { margin-block: 1rem; background: var(--raised); }
+#flow-protocols { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: .75rem; padding: 0; }
+#flow-protocols li { overflow-wrap: anywhere; }
+.flow-label, #flow-protocols small { display: block; color: var(--muted); }
+.flow-version { font-weight: 600; }
+
+@container (min-width: 34rem) {
+    .report-index { display: flex; flex-wrap: wrap; }
+    .report tbody { display: table-row-group; }
+    .report tr { display: table-row; }
+    .report td, .report tbody th { display: table-cell; }
+    .report td.key { width: 30%; }
+    .report td + td, .report th + td { border-block-start: 1px solid var(--rule); padding-block-start: .65rem; }
+    .protocol-comparison thead { position: static; clip-path: none; }
+    .protocol-comparison thead th { color: var(--green); }
+    .protocol-comparison .comparison-label { display: none; }
 }
 
-.protocol-comparison summary {
-    cursor: pointer;
+@container (min-width: 44rem) {
+    .connection-stack { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); grid-template-columns: none; }
+    .settings-pair, .context-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .geo-tables { grid-column: 1 / -1; }
+    .context-grid td.key { width: 42%; }
+    .settings-pair td.key { width: 68%; }
 }
 
-.protocol-comparison .comparison-label {
-    display: none;
+@container (min-width: 60rem) {
+    .context-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .geo-tables { grid-column: auto; }
+    .context-grid :is(tbody, tr, td) { display: block; }
+    .context-grid td.key { width: auto; }
+    .context-grid td + td { padding-block-start: .1rem; border: 0; }
 }
 
-@media (max-width: 600px) {
-    .protocol-comparison thead {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        overflow: hidden;
-        clip-path: inset(50%);
-    }
-
-    .protocol-comparison tbody,
-    .report .protocol-comparison tbody tr,
-    .protocol-comparison tbody th,
-    .protocol-comparison tbody td {
-        display: block;
-    }
-
-    .protocol-comparison tbody td {
-        padding-top: 0;
-    }
-
-    .protocol-comparison .comparison-label {
-        display: block;
-        color: #173f78;
-        font-size: 0.875rem;
-        font-weight: bold;
-    }
+#input, .controls, .consent .section { margin-block: 1.25rem; padding: var(--gutter); border: 1px solid var(--rule); border-radius: 14px; background: var(--surface); }
+button, input, select, textarea { font: inherit; }
+button, .button, select { padding: .5rem .85rem; border: 1px solid var(--rule); border-radius: 8px; }
+button, .button { background: var(--green); color: #071007; font-weight: 650; text-decoration: none; cursor: pointer; }
+#banner { margin-block-start: 2rem; }
+#banner img { margin-inline: auto; border-radius: 14px; }
+.small { font-size: .85em; color: var(--muted); }
+@media (pointer: coarse) {
+    .report-index a, button, .button, select, summary { min-block-size: 44px; }
 }
