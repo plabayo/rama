@@ -1028,7 +1028,7 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
                 .uri(if extended {
                     "https://localhost/tunnel".parse::<Uri>().unwrap()
                 } else {
-                    Uri::parse_authority_form("localhost:443").unwrap()
+                    Uri::parse_authority_form("tunnel.example:8443").unwrap()
                 })
                 .body(Body::empty())
                 .unwrap();
@@ -1043,6 +1043,9 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
                 let (request, response) = origin.accept().await.unwrap().resolve().await.unwrap();
                 assert_eq!(request.method(), Method::CONNECT);
                 assert_eq!(request.extensions().contains::<Protocol>(), extended);
+                if !extended {
+                    assert_eq!(request.uri().as_str(), "tunnel.example:8443");
+                }
                 let upgrade = handle_upgrade(&request);
                 response
                     .send_response(Response::new(Body::empty()))

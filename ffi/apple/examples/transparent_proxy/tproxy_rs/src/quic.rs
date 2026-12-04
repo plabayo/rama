@@ -10,13 +10,20 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use rama::{
     Layer as _, Service,
     error::{BoxError, BoxErrorExt as _},
-    extensions::ExtensionsRef as _,
+    extensions::{ExtensionsRef as _, NoExtensionsTransfer},
     graceful::WeakScope,
     http::{
         HeaderName, HeaderValue,
-        layer::{set_header::SetResponseHeaderLayer, upgrade::mitm::HttpUpgradeMitmRelayLayer},
+        io::upgrade::Upgraded,
+        layer::{
+            set_header::SetResponseHeaderLayer,
+            upgrade::{
+                HttpProxyConnectRelayServiceRequestMatcher, mitm::HttpUpgradeMitmRelayLayer,
+            },
+        },
         proxy::{h3::Http3MitmRelay, mitm::DefaultErrorResponse},
     },
+    io::{Bridge, BridgeIo},
     layer::{ArcLayer, ConsumeErrLayer},
     net::{
         address::Host,
@@ -39,7 +46,7 @@ use rama::{
         },
         tls::BoringTlsProvider,
     },
-    service::service_fn,
+    service::{BoxService, service_fn},
     telemetry::tracing,
     tls::alpn::AlpnRouter,
     udp::{
@@ -53,9 +60,39 @@ use rama::{
     utils::octets::kib,
 };
 
-use crate::{concurrency::ConcurrencyLimiter, policy::DomainExclusionList, state::SharedState};
+use crate::{
+    concurrency::ConcurrencyLimiter, policy::DomainExclusionList, state::SharedState,
+    tcp::DemoTcpMitmService,
+};
 
 pub(crate) mod connect_udp;
+
+fn connect_tcp(
+    scope: WeakScope,
+    tcp_mitm: DemoTcpMitmService,
+) -> BoxService<BridgeIo<Upgraded, Upgraded>, (), std::convert::Infallible> {
+    service_fn(move |bridge: BridgeIo<Upgraded, Upgraded>| {
+        let tcp_mitm = tcp_mitm.clone();
+        let scope = scope.clone();
+        async move {
+            // Start the inner byte connection without the outer HTTP/3 version.
+            let ingress = bridge.ingress.into_inner();
+            let egress = bridge.egress.into_inner();
+            let transfer = NoExtensionsTransfer::new();
+            let ingress_ext = ingress.extensions().fork_connection(&transfer);
+            let egress_ext = egress.extensions().fork_connection(&transfer);
+            tcp_mitm
+                .new_bridge_service(scope, true)
+                .boxed()
+                .serve(Bridge::io(
+                    ingress.with_extensions(ingress_ext),
+                    egress.with_extensions(egress_ext),
+                ))
+                .await
+        }
+    })
+    .boxed()
+}
 
 /// The application error code closing both hops when an interception fails.
 const FAILURE: u32 = 0x0101;
@@ -152,6 +189,7 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
             let egress_preparations = egress_preparations.clone();
             let migration_ingress = migration_ingress.clone();
             let settings = state.load_full();
+            let tcp_mitm = DemoTcpMitmService::from_state(state.clone());
             let exclusions = DomainExclusionList::new(settings.exclude_domains.iter());
             let scope = scope.clone();
             let forward = forward.clone();
@@ -198,7 +236,16 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
                                 HeaderName::from_static("x-rama-mitm"),
                                 HeaderValue::from_static("h3"),
                             ),
-                            HttpUpgradeMitmRelayLayer::new(scope.clone(), connect_udp),
+                            HttpUpgradeMitmRelayLayer::new(
+                                scope.clone(),
+                                (
+                                    connect_udp,
+                                    HttpProxyConnectRelayServiceRequestMatcher::new(connect_tcp(
+                                        scope.clone(),
+                                        tcp_mitm,
+                                    )),
+                                ),
+                            ),
                             ArcLayer::new(),
                         ));
                         // Use the same connector and original policy extensions as the initial

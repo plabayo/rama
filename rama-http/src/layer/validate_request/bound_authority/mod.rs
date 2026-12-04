@@ -17,8 +17,9 @@ use crate::{Body, Request, Response, StatusCode, header::HOST};
 /// The authority comes from the interception decision, never from the first
 /// request on a connection. By default, URI authority and Host must both agree
 /// with it when present. For a forward proxy, [`Self::with_proxy_connect`]
-/// validates ordinary CONNECT against its declared tunnel destination. A mismatch, missing authority, or policy denial returns 421 before
-/// the next service runs. This validator works with H1, H2, and H3 requests.
+/// validates ordinary CONNECT against its declared tunnel destination. A
+/// mismatch, missing authority, or policy denial returns 421 before the next
+/// service runs. This validator works with H1, H2, and H3 requests.
 #[derive(Debug, Clone)]
 pub struct BoundAuthority<P> {
     authority: HostWithOptPort,
