@@ -808,7 +808,23 @@ fn quickcheck_valid_documents_match_reference() {
 }
 
 #[test]
-fn quickcheck_wordwise_string_scan_matches_bytewise() {
+fn string_scan_reports_high_bytes_only_before_the_first_special() {
+    for special in [b'"', b'\\', 0x1f] {
+        for stop in 16..=145 {
+            for high in [stop - 1, stop + 1] {
+                let mut input = [b'a'; 148];
+                input[stop] = special;
+                input[high] = 0xff;
+                let mut non_ascii = false;
+                assert_eq!(plain_string_len(&input, &mut non_ascii), stop);
+                assert_eq!(non_ascii, high < stop);
+            }
+        }
+    }
+}
+
+#[test]
+fn quickcheck_simd_string_scan_matches_bytewise() {
     const RARE: &[u8] = b"\"\\\x00\x1f\x20\x7f\x80\xff";
 
     #[expect(

@@ -29,6 +29,7 @@ default = ["std"]
 std = ["rama-utils/std", "serde/std"]
 
 [dependencies]
+fearless_simd = { workspace = true }
 itoa = { workspace = true }
 rama-core = { workspace = true }
 rama-utils = { workspace = true, features = ["std"] }
