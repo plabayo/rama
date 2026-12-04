@@ -5142,6 +5142,7 @@ dependencies = [
  "httparse",
  "indexmap",
  "itoa",
+ "memchr",
  "parking_lot 0.13.0",
  "pin-project-lite",
  "quickcheck",
