@@ -920,9 +920,10 @@ as a compiled, compressed binary, so loading it only decodes.
     established tunnel while forwarding private capsules and other Context IDs.
     Inner QUIC peeking and termination use the established datagram association
     on any proxy URI. The standalone client keeps hostname targets intact
-    without a synthetic peer address. Optional target parsers expose exact or
-    inferred metadata. The Apple example inspects inner HTTP/3 on private and
-    well-known templates over HTTP/1.1, HTTP/2 and HTTP/3. On success the UDP
+    without a synthetic peer address. The request matcher exposes known-template
+    targets and infers advisory hints for private URIs by default. The Apple
+    example inspects inner HTTP/3 on private and well-known templates over
+    HTTP/1.1, HTTP/2 and HTTP/3. On success the UDP
     service drains its queued replies and closes the tunnel by default.
     Select `ConnectUdpServiceEnd::KeepSideband` to keep private traffic flowing
     after the UDP service and all its sender handles close. Use the connected

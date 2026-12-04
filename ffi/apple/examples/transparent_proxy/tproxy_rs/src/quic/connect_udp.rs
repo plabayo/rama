@@ -26,6 +26,7 @@ use rama::{
         tls::BoringTlsProvider,
     },
     service::service_fn,
+    telemetry::tracing,
     udp::PrefixedConnectedDatagrams,
 };
 
@@ -85,6 +86,18 @@ pub(crate) fn matcher(
         .with_fallback_policy(QuicPeekFallbackPolicy::ALL)
         .with_fallback(service_fn(forward))
         .over_connected_datagrams();
+
+    let peek = MapInput::new(peek, |tunnel: ConnectUdpTunnel| {
+        if let Some(hint) = tunnel.target_hint() {
+            tracing::trace!(
+                target_host = %hint.target.host,
+                target_port = hint.target.port.get(),
+                target_evidence = ?hint.evidence,
+                "CONNECT-UDP target hint",
+            );
+        }
+        tunnel
+    });
 
     // The outer HTTP upgrade task holds only the handle to this nested stack.
     let relay = ConnectUdpMitmRelay::routed(peek).with_scope(scope).boxed();

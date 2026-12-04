@@ -113,13 +113,12 @@ and an inner socket address are unnecessary for either step. When only the
 authenticated upstream host is known, [`BoundAuthority::https_host`] validates
 each request on that fixed association, including agreement between Host and URI ports.
 
-For target metadata, enable [`with_target_extraction`] on the request matcher.
-A known mapping puts the requested [`ConnectUdpTarget`] in [`tunnel.target()`].
-`with_target_extraction(InferConnectUdpTarget::default())` recognizes the
-well-known template and enables inference. [`InferConnectUdpTarget`] also recognizes named query parameters and
-host/port path segments. Its [`ConnectUdpTargetHint`] records the strength of the
-evidence. Conflicting candidates produce no hint. A custom [`ConnectUdpTargetParser`]
-can recognize a proxy-specific convention. Only the chosen proxy resolves names.
+The request matcher uses [`InferConnectUdpTarget`] by default. A match on the
+well-known template puts the requested [`ConnectUdpTarget`] in [`tunnel.target()`].
+Named query parameters and adjacent host/port path segments can supply an advisory
+[`ConnectUdpTargetHint`]. The Apple example traces the hint and its evidence.
+Conflicting candidates produce no hint. Use [`with_target_extraction`] with a
+custom [`ConnectUdpTargetParser`] to recognize a proxy-specific convention. Only the chosen proxy resolves names.
 Use [`with_extensions_transfer`] to choose which outer metadata reaches each leg.
 
 Custom handlers can call `handle_upgrade` on the request or response to express interest in its stream before polling.

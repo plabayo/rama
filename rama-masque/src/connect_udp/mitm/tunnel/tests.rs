@@ -104,12 +104,19 @@ async fn tunnel_sockets_report_observed_client_and_requested_target() {
 #[tokio::test]
 async fn nested_tunnel_cannot_inherit_the_outer_requested_target() {
     let outer = rama_core::extensions::Extensions::new();
-    outer.insert(ConnectUdpTarget::from_template_values("outer.example", "443").unwrap());
+    use crate::connect_udp::{ConnectUdpTargetHint, TargetEvidence};
+    let target = ConnectUdpTarget::from_template_values("outer.example", "443").unwrap();
+    outer.insert(target.clone());
+    outer.insert(ConnectUdpTargetHint {
+        target,
+        evidence: TargetEvidence::KnownTemplate,
+    });
     let (mut bridge, mut client, mut proxy) = legs();
     bridge.ingress.extensions = outer.fork();
 
     let relay = ConnectUdpMitmRelay::routed(service_fn(async |tunnel: ConnectUdpTunnel| {
         assert!(tunnel.target().is_none());
+        assert!(tunnel.target_hint().is_none());
         let sockets = tunnel.into_datagrams();
         for socket in [&sockets.ingress, &sockets.egress] {
             assert!(!socket.extensions().contains::<ConnectUdpTarget>());
