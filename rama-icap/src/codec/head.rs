@@ -222,8 +222,9 @@ pub enum ParseStatus<T> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeadScanner {
     scanned: usize,
-    tail: [u8; 3],
-    tail_len: u8,
+    // A CR can be the last byte of a read. Remember whether that line was empty.
+    pending_cr: bool,
+    line_start: bool,
 }
 
 impl HeadScanner {
@@ -232,8 +233,8 @@ impl HeadScanner {
     pub const fn new() -> Self {
         Self {
             scanned: 0,
-            tail: [0; 3],
-            tail_len: 0,
+            pending_cr: false,
+            line_start: false,
         }
     }
 
@@ -246,55 +247,42 @@ impl HeadScanner {
         src: &[u8],
         config: HeadParserConfig,
     ) -> Result<ScanStatus<Self>, ParseError> {
-        if self.scanned > config.max_bytes {
+        let remaining = config
+            .max_bytes
+            .checked_sub(self.scanned)
+            .ok_or(ParseError::HeadTooLarge)?;
+        let bytes = &src[..remaining.min(src.len())];
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.pending_cr {
+                if bytes[at] != b'\n' {
+                    return Err(ParseError::InvalidLineEnding);
+                }
+                at += 1;
+                if self.line_start {
+                    return Ok(ScanStatus::Complete(Framed::new(self.scanned + at)));
+                }
+                self.line_start = true;
+                self.pending_cr = false;
+            } else {
+                let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[at..]) else {
+                    self.line_start = false;
+                    break;
+                };
+                at += offset;
+                if bytes[at] == b'\n' {
+                    return Err(ParseError::InvalidLineEnding);
+                }
+                self.line_start &= offset == 0;
+                self.pending_cr = true;
+                at += 1;
+            }
+        }
+        if bytes.len() < src.len() {
             return Err(ParseError::HeadTooLarge);
         }
-        for byte in src.iter().copied() {
-            if self.scanned >= config.max_bytes {
-                return Err(ParseError::HeadTooLarge);
-            }
-            let previous = self.previous();
-            match byte {
-                b'\n' if previous != Some(b'\r') => {
-                    return Err(ParseError::InvalidLineEnding);
-                }
-                b'\n' => {}
-                _ if previous == Some(b'\r') => {
-                    return Err(ParseError::InvalidLineEnding);
-                }
-                _ => {}
-            }
-            let complete = self.tail_len == 3 && self.tail == *b"\r\n\r" && byte == b'\n';
-            self.scanned = self
-                .scanned
-                .checked_add(1)
-                .ok_or(ParseError::HeadTooLarge)?;
-            if complete {
-                return Ok(ScanStatus::Complete(Framed::new(self.scanned)));
-            }
-            self.push_tail(byte);
-        }
+        self.scanned += bytes.len();
         Ok(ScanStatus::Partial(self))
-    }
-
-    fn previous(&self) -> Option<u8> {
-        if self.tail_len == 0 {
-            None
-        } else {
-            Some(self.tail[usize::from(self.tail_len) - 1])
-        }
-    }
-
-    fn push_tail(&mut self, byte: u8) {
-        let tail_len = usize::from(self.tail_len);
-        if tail_len < self.tail.len() {
-            self.tail[tail_len] = byte;
-            self.tail_len += 1;
-        } else {
-            // Only the last three bytes can begin the CRLFCRLF terminator.
-            self.tail.copy_within(1.., 0);
-            self.tail[2] = byte;
-        }
     }
 }
 
@@ -311,8 +299,8 @@ impl TrailerScanner {
     pub const fn new() -> Self {
         Self(HeadScanner {
             scanned: 0,
-            tail: [b'\r', b'\n', 0],
-            tail_len: 2,
+            pending_cr: false,
+            line_start: true,
         })
     }
 
@@ -3461,6 +3449,36 @@ mod tests {
             panic!("complete head expected");
         };
         assert_eq!(framed.consumed(), 5);
+    }
+
+    #[test]
+    fn scanner_handles_split_line_endings_after_long_values() {
+        let mut prefix = b"X: ".to_vec();
+        prefix.extend_from_slice(&[b'x'; 129]);
+        let config = HeadParserConfig::new();
+        for (ending, expected) in [
+            (&b"\r\n\r\nbody"[..], Ok(prefix.len() + 4)),
+            (&b"\r\nX\ny"[..], Err(ParseError::InvalidLineEnding)),
+            (&b"\r\n\rx"[..], Err(ParseError::InvalidLineEnding)),
+        ] {
+            let bytes = [prefix.as_slice(), ending].concat();
+            for split in 0..=bytes.len() {
+                let mut scanner = HeadScanner::new();
+                let result = [&bytes[..split], &bytes[split..]]
+                    .into_iter()
+                    .find_map(
+                        |chunk| match core::mem::take(&mut scanner).scan(chunk, config) {
+                            Ok(ScanStatus::Partial(next)) => {
+                                scanner = next;
+                                None
+                            }
+                            Ok(ScanStatus::Complete(frame)) => Some(Ok(frame.consumed())),
+                            Err(err) => Some(Err(err)),
+                        },
+                    );
+                assert_eq!(result, Some(expected), "split {split}");
+            }
+        }
     }
 
     #[test]

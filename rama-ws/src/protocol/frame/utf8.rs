@@ -131,8 +131,8 @@ impl TryFrom<Bytes> for Utf8Bytes {
 
     #[inline]
     fn try_from(bytes: Bytes) -> Result<Self, Self::Error> {
-        // validation upholds the field invariant
-        str::from_utf8(&bytes)?;
+        // Preserve the public std error type and its exact offset on the error path.
+        simdutf8::compat::from_utf8(&bytes).or_else(|_| str::from_utf8(&bytes))?;
         Ok(Self(bytes))
     }
 }
@@ -191,6 +191,16 @@ mod tests {
         borrow::Borrow,
         hash::{BuildHasher, RandomState},
     };
+
+    #[test]
+    fn reports_std_error_offsets_for_invalid_and_truncated_frames() {
+        for suffix in [&b"\xe2\x82"[..], &b"\xe2\x82!"[..]] {
+            let mut input = vec![b'a'; 127];
+            input.extend_from_slice(suffix);
+            let expected = str::from_utf8(&input).unwrap_err();
+            assert_eq!(Utf8Bytes::try_from(input).unwrap_err(), expected);
+        }
+    }
 
     #[test]
     fn hash_consistency() {

@@ -46,6 +46,7 @@ rama-utils = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
+simdutf8 = { workspace = true }
 tokio = { workspace = true, features = ["time", "macros", "sync"] }
 
 [dev-dependencies]
