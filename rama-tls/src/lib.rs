@@ -37,6 +37,7 @@ pub mod client;
 
 pub mod fingerprint;
 mod key_exchange;
+pub use key_exchange::KeyExchangeKind;
 pub mod key_schedule;
 pub mod keylog;
 pub mod server;

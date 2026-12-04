@@ -10,6 +10,8 @@ pub mod fs;
 pub mod geo;
 pub mod http_security;
 pub mod ip;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod wire_names;
 
 #[cfg(feature = "quic")]

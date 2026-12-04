@@ -12,6 +12,7 @@ async fn test_http_fp() {
     assert!(lines.contains("HTTP/1.1 200 OK"), "lines: {lines:?}");
     assert!(lines.contains("Fingerprint Report"), "lines: {lines:?}");
     assert!(lines.contains("Http Headers"), "lines: {lines:?}");
+    assert!(!lines.contains("rama-tls-negotiated"));
 }
 
 #[tokio::test]
@@ -27,6 +28,7 @@ async fn test_https_fp() {
     assert!(lines.contains("HTTP/2.0 200 OK"), "lines: {lines:?}");
     assert!(lines.contains("Fingerprint Report"), "lines: {lines:?}");
     assert!(lines.contains("Http Headers"), "lines: {lines:?}");
+    assert_negotiated_tls(&lines, "h2");
     assert!(
         lines.contains("TLS Client Hello — Header"),
         "lines: {lines:?}"
@@ -51,6 +53,7 @@ async fn test_http3_fp() {
     assert!(lines.contains("Fingerprint Report"), "lines: {lines:?}");
     assert!(lines.contains("Http Headers"), "lines: {lines:?}");
     assert!(lines.contains("HTTP/3 SETTINGS"), "lines: {lines:?}");
+    assert_negotiated_tls(&lines, "h3");
 
     let lines =
         utils::RamaService::http(vec!["--http2", &format!("https://127.0.0.1:{port}/report")])
@@ -59,4 +62,19 @@ async fn test_http3_fp() {
         lines.contains(&format!(r#"alt-svc: h3=":{h3_port}"; ma=86400"#)),
         "lines: {lines:?}"
     );
+}
+
+fn assert_negotiated_tls(page: &str, alpn: &str) {
+    let json = page
+        .split_once(r#"id="rama-tls-negotiated">"#)
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let negotiated: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(negotiated["alpn"], alpn);
+    assert!(negotiated["key_exchange_group"].is_string());
+    assert!(negotiated["cipher_suite"].is_string());
+    assert!(page.contains("TLS negotiated on this connection"));
 }

@@ -1,4 +1,5 @@
 mod http3;
+mod tls;
 mod websocket;
 
 use std::{sync::LazyLock, time::SystemTime};
@@ -6,6 +7,7 @@ use std::{sync::LazyLock, time::SystemTime};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use itertools::Itertools as _;
 use rama::{
+    cli::service::tls::NegotiatedTlsInfo,
     crypto::digest::sha256_slices,
     error::BoxError,
     extensions::ExtensionsRef,
@@ -332,19 +334,13 @@ pub(super) async fn get_report(
         ));
     }
 
-    let hellos = ServerClientHellos::from_extensions(&parts.extensions);
-    let (tls_info, tls_inner_info) = tls_display_views(&parts.extensions, &hellos)
+    let tls = tls::report(&parts.extensions)
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-
-    if let Some(tls_info) = tls_info {
-        let mut tls_tables = tls_info.into();
-        tables.append(&mut tls_tables);
-    }
-    tables.extend(ech_tables(&hellos, tls_inner_info));
-
-    if let Some(geo) = &geo {
-        tables.extend(geo_tables(geo));
-    }
+    let sections = (
+        render_tables(tables),
+        tls,
+        geo.as_ref().map(|geo| render_tables(geo_tables(geo))),
+    );
     let geo_comment = rama::cli::service::geo::geo_attribution_html_comment(
         &state
             .geo_db
@@ -369,7 +365,7 @@ pub(super) async fn get_report(
             ),
             site_probes.map(|content| meta!(name = "rama-fp-sites", content = content)),
         ),
-        (geo_comment, h3_data, report_body(None::<&str>, tables)),
+        (geo_comment, h3_data, report_body(None::<&str>, sections)),
     )
     .into_response())
 }
@@ -684,6 +680,7 @@ pub(super) async fn post_api_fetch_number(
             "user_agent_info": user_agent_info,
             "request_info": request_info,
             "tls_info": tls_info,
+            "tls_negotiated": NegotiatedTlsInfo::from_extensions(&parts.extensions),
             "tls_inner_info": tls_inner_info,
             "ech_accepted": hellos.ech_accepted(),
             "quic": http_info.quic,
@@ -741,6 +738,7 @@ pub(super) async fn post_api_xml_http_request_number(
             "user_agent_info": user_agent_info,
             "request_info": request_info,
             "tls_info": tls_info,
+            "tls_negotiated": NegotiatedTlsInfo::from_extensions(&parts.extensions),
             "tls_inner_info": tls_inner_info,
             "ech_accepted": hellos.ech_accepted(),
             "quic": http_info.quic,
@@ -836,19 +834,13 @@ pub(super) async fn form(
         ));
     }
 
-    let hellos = ServerClientHellos::from_extensions(&parts.extensions);
-    let (tls_info, tls_inner_info) = tls_display_views(&parts.extensions, &hellos)
+    let tls = tls::report(&parts.extensions)
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
-
-    if let Some(tls_info) = tls_info {
-        let mut tls_tables = tls_info.into();
-        tables.append(&mut tls_tables);
-    }
-    tables.extend(ech_tables(&hellos, tls_inner_info));
-
-    if let Some(geo) = &geo {
-        tables.extend(geo_tables(geo));
-    }
+    let sections = (
+        render_tables(tables),
+        tls,
+        geo.as_ref().map(|geo| render_tables(geo_tables(geo))),
+    );
     let geo_comment = rama::cli::service::geo::geo_attribution_html_comment(
         &state
             .geo_db
@@ -866,7 +858,7 @@ pub(super) async fn form(
         (
             geo_comment,
             h3_data,
-            report_body(Some(form_top(show_form)), tables),
+            report_body(Some(form_top(show_form)), sections),
         ),
     )
     .into_response())
@@ -1070,14 +1062,21 @@ where
     )
 }
 
+/// Embed a JSON value without allowing a string to close the script element.
+fn json_data_block<T: Serialize>(id: &'static str, value: &T) -> Option<impl IntoHtml + use<T>> {
+    let json = serde_json::to_string(value).ok()?;
+    Some(script!(
+        r#type = "application/json",
+        id = id,
+        PreEscaped(json.replace('<', "\\u003c")),
+    ))
+}
+
 /// Wraps optional top-of-content (e.g. the form's back-link + submit form)
 /// and the rendered fingerprint tables inside the standard `report`
 /// container.
-fn report_body<T>(top: Option<T>, tables: Vec<Table>) -> impl IntoHtml
-where
-    T: IntoHtml,
-{
-    (top, div!(class = "report", render_tables(tables)))
+fn report_body(top: Option<impl IntoHtml>, sections: impl IntoHtml) -> impl IntoHtml {
+    (top, div!(class = "report", sections))
 }
 
 /// Render a list of [`Table`]s as a flat sequence of `<h2>` + `<table>`
@@ -1381,6 +1380,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn negotiated_tls_matches_in_api_and_html_reports() {
+        use rama::{
+            net::tls::ApplicationProtocol,
+            tls::{
+                CertificateCompressionAlgorithm, CipherSuite, CompressionAlgorithm,
+                ProtocolVersion, SecureTransport, SignatureScheme, SupportedGroup,
+                client::{
+                    ClientHello, ClientHelloExtension, NegotiatedTlsAlgorithms,
+                    NegotiatedTlsParameters,
+                },
+                server::publish_server_client_hellos,
+            },
+        };
+
+        let service = Router::new_with_state(State {
+            data_source: DataSource::default(),
+            probe_http3: false,
+            storage: None,
+            storage_auth: None,
+            geo_db: None,
+            sites: None,
+        })
+        .with_post("/fetch/{number}", post_api_fetch_number)
+        .with_post("/xhr/{number}", post_api_xml_http_request_number)
+        .with_get("/report", get_report)
+        .with_post("/form", form);
+
+        let expected = json!({
+            "protocol_version": "TLSv1_3 (0x0304)", "alpn": "Unknown (<test>)",
+            "cipher_suite": "TLS13_AES_128_GCM_SHA256 (0x1301)",
+            "key_exchange_group": "X25519 (0x001d)", "key_exchange_kind": "classical",
+            "resumed": false, "certificate_compression": "Brotli (0x0002)",
+            "client_signature_scheme": "ED25519 (0x0807)",
+        });
+        let hello = |groups| {
+            ClientHello::new(
+                ProtocolVersion::TLSv1_2,
+                vec![CipherSuite::TLS13_AES_128_GCM_SHA256],
+                vec![CompressionAlgorithm::Null],
+                vec![
+                    ClientHelloExtension::SupportedVersions(vec![ProtocolVersion::TLSv1_3]),
+                    ClientHelloExtension::SupportedGroups(groups),
+                    ClientHelloExtension::CertificateCompression(vec![
+                        CertificateCompressionAlgorithm::Zlib,
+                        CertificateCompressionAlgorithm::Brotli,
+                    ]),
+                ],
+            )
+        };
+
+        for path in ["/fetch/1", "/xhr/1", "/report", "/form"] {
+            let html = matches!(path, "/report" | "/form");
+            let request = (if path == "/report" {
+                Request::get(path)
+            } else {
+                Request::post(path)
+            })
+            .header("host", "example.com")
+            .body(r#"{"number":1}"#.into())
+            .unwrap();
+            request.extensions().insert(NegotiatedTlsParameters {
+                protocol_version: ProtocolVersion::TLSv1_3,
+                application_layer_protocol: Some(ApplicationProtocol::from(b"<test>")),
+                peer_certificate_chain: None,
+                server_name: None,
+                resumed: Some(false),
+                algorithms: NegotiatedTlsAlgorithms {
+                    cipher_suite: Some(CipherSuite::TLS13_AES_128_GCM_SHA256),
+                    key_exchange_group: Some(SupportedGroup::X25519),
+                    peer_signature_scheme: Some(SignatureScheme::ED25519),
+                    certificate_compression: Some(CertificateCompressionAlgorithm::Brotli),
+                },
+                server_hello: None,
+            });
+            if html {
+                request
+                    .extensions()
+                    .insert(SecureTransport::with_client_hello(hello(vec![
+                        SupportedGroup::SECP384R1,
+                    ])));
+                publish_server_client_hellos(
+                    request.extensions(),
+                    Some(true),
+                    Some(hello(vec![
+                        SupportedGroup::X25519MLKEM768,
+                        SupportedGroup::X25519,
+                    ])),
+                );
+            }
+            let response = service.serve(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            if html {
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let page = std::str::from_utf8(&body).unwrap();
+                let block = page
+                    .split_once(r#"id="rama-tls-negotiated">"#)
+                    .unwrap()
+                    .1
+                    .split_once("</script>")
+                    .unwrap()
+                    .0;
+                assert!(!block.contains('<'));
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(block).unwrap(),
+                    expected
+                );
+                let table = page
+                    .split_once("TLS negotiated on this connection</h2>")
+                    .unwrap()
+                    .1
+                    .split_once("</table>")
+                    .unwrap()
+                    .0;
+                assert!(table.contains("X25519MLKEM768 (0x11ec), X25519 (0x001d)"));
+                assert!(!table.contains("SECP384R1"));
+                assert!(table.contains("Classical"));
+                assert!(table.contains("Zlib (0x0001), Brotli (0x0002)"));
+                assert!(table.contains("Unknown (&lt;test&gt;)"));
+            } else {
+                let payload: serde_json::Value = response.try_into_json().await.unwrap();
+                assert!(payload["fp"]["tls_info"].is_null());
+                assert_eq!(payload["fp"]["tls_negotiated"], expected);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn unavailable_storage_does_not_fail_reports_or_protocol_probes() {
         let service = Router::new_with_state(State {
             data_source: DataSource::default(),
@@ -1602,7 +1728,7 @@ mod tests {
             title: "T".to_owned(),
             rows: vec![("k".to_owned(), "v".to_owned())],
         }];
-        let out = report_body(None::<&str>, tables).into_string();
+        let out = report_body(None::<&str>, render_tables(tables)).into_string();
         assert!(out.contains(r#"<div class="report">"#));
         assert!(out.contains("<h2>T</h2>"));
         assert!(out.contains(r#"<tr><td class="key">k</td><td><code>v</code></td></tr>"#));

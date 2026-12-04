@@ -158,6 +158,12 @@ curl -XPOST 'https://echo.ramaproxy.org/foo?bar=baz' \
   -H 'x-magic: 42' --data 'whatever forever'
 ```
 
+The `tls_negotiated` object shows the TLS version, ALPN, cipher suite and key
+exchange group used on this connection. For example, a `key_exchange_kind` of
+`hybrid_post_quantum` with `X25519MLKEM768` means the handshake used both
+X25519 and ML-KEM-768 for key exchange. A null group means the TLS backend
+reported no group. On plain HTTP, `tls_negotiated` is null.
+
 The echo service also supports WebSockets. The default subprotocol is `echo`;
 `echo-upper` and `echo-lower` can be used to uppercase or lowercase echoed
 messages.
@@ -176,6 +182,11 @@ Rama's automated User-Agent profile collection. See the
 [User Agent chapter](../intro/user_agent.md) for more about HTTP and TLS
 fingerprinting, emulation profiles, and the BrowserStack/fly.io sponsored
 infrastructure behind it.
+
+The report and form pages show the client’s offers alongside the negotiated
+values. Tools can read the same JSON from the `rama-tls-negotiated` data block
+on those pages or from `fp.tls_negotiated` in the fetch and XHR responses.
+These connection diagnostics are omitted from stored fingerprint profiles.
 
 ## Install
 

@@ -12,7 +12,7 @@ use rama::{
             ObservedEncoderInstruction, ObservedFieldRepresentation, ObservedSetting,
             ObservedUniStream,
         },
-        protocols::html::{IntoHtml, PreEscaped, script},
+        protocols::html::IntoHtml,
     },
     quic::proto::{
         VarInt, Version,
@@ -26,7 +26,6 @@ use rama::{
     },
     utils::fmt::hex as hex_bytes,
 };
-use serde_json::to_string as to_json;
 
 use super::{
     super::data::{Http3Info, QuicConnectionDetails},
@@ -38,13 +37,7 @@ const MAX_HEX_BYTES: usize = 32;
 
 /// The native H3 view as a JSON data block, for tooling that binds it to a capture.
 pub(super) fn http3_observation_data(h3: Option<&Http3Info>) -> Option<impl IntoHtml> {
-    let json = to_json(h3?).ok()?;
-    // '<' only occurs inside JSON strings, so its escape keeps the block closed.
-    Some(script!(
-        r#type = "application/json",
-        id = "rama-h3-observation",
-        PreEscaped(json.replace('<', "\\u003c")),
-    ))
+    super::json_data_block("rama-h3-observation", h3?)
 }
 
 /// HTTP/3 and QUIC report tables, one per logical section.

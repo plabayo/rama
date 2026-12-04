@@ -194,3 +194,32 @@ main h1 {
     flex-basis: 100%;
     color: #586579;
 }
+
+.report .tls-negotiated tr {
+    display: table-row;
+}
+
+.tls-negotiated th,
+.tls-negotiated td {
+    padding: 0.5rem;
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}
+
+.tls-negotiated thead,
+.tls-negotiated .kx-kind {
+    color: #173f78;
+    background: #eaf1fa;
+}
+
+.tls-negotiated .kx-kind {
+    display: block;
+    width: fit-content;
+    border-radius: 0.25rem;
+    padding: 0.1rem 0.35rem;
+}
+
+.tls-negotiated summary {
+    cursor: pointer;
+}

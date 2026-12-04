@@ -348,6 +348,11 @@ async fn test_https_echo() {
 
     // do test however that we now also get tls info
     assert!(lines.contains(r##""cipher_suites""##), "lines: {lines:?}");
+    assert!(lines.contains(r#""alpn":"h2""#), "lines: {lines:?}");
+    assert!(
+        lines.contains(r#""key_exchange_group":""#),
+        "lines: {lines:?}"
+    );
 
     // test default WS protocol
 
@@ -555,6 +560,12 @@ async fn test_http3_echo() {
     assert!(lines.contains(r##""method":"POST""##), "lines: {lines:?}");
     assert!(lines.contains(r##""foo","bar""##), "lines: {lines:?}");
     assert!(lines.contains(r##""query":"q=1""##), "lines: {lines:?}");
+
+    assert!(lines.contains(r#""alpn":"h3""#), "lines: {lines:?}");
+    assert!(
+        lines.contains(r#""key_exchange_group":""#),
+        "lines: {lines:?}"
+    );
 
     // TCP responses advertise HTTP/3 on its own port.
     let lines =
