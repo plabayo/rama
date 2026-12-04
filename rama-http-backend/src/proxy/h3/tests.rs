@@ -1109,6 +1109,16 @@ async fn native_h3_mitm_tunnels_keep_bytes_half_closes_and_goaway() {
 
 #[tokio::test(start_paused = true)]
 async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
+    use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
+    use rama_ws::handshake::{
+        matcher::HttpWebSocketRelayServiceRequestMatcher,
+        mitm::{
+            WebSocketRelayDirection, WebSocketRelayInput, WebSocketRelayIoLayer,
+            WebSocketRelayMessage, WebSocketRelayOutput, WebSocketRelayService,
+        },
+        server::WebSocketAcceptor,
+    };
+
     async fn finish_transport_after_websocket_close(mut io: Upgraded) {
         if let Err(error) = io.shutdown().await {
             // After both Close frames, the peer can stop the H3 send stream
@@ -1124,16 +1134,6 @@ async fn native_h3_mitm_gives_selected_websocket_relay_the_tunnel() {
             );
         }
     }
-
-    use rama_http::layer::upgrade::mitm::HttpUpgradeMitmRelayLayer;
-    use rama_ws::handshake::{
-        matcher::HttpWebSocketRelayServiceRequestMatcher,
-        mitm::{
-            WebSocketRelayDirection, WebSocketRelayInput, WebSocketRelayIoLayer,
-            WebSocketRelayMessage, WebSocketRelayOutput, WebSocketRelayService,
-        },
-        server::WebSocketAcceptor,
-    };
 
     timeout(LIMIT, async {
         let (browser_endpoint, ingress_endpoint, browser, ingress) = hop().await;

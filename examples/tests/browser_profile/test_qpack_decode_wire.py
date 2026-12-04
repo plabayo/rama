@@ -323,6 +323,8 @@ class BlockedQpackTests(unittest.TestCase):
         fatal = "QPACK decoding error -108 (ERR_QPACK_FATAL)"
         cases = (
             ("explicit fatal error", 7, DYNAMIC, (fatal,), True),
+            ("different description", 7, DYNAMIC, ("Decoder reported -108 (ERR_QPACK_FATAL)",), True),
+            ("different error code", 7, DYNAMIC, ("-109 (ERR_QPACK_FATAL)",), False),
             ("missing error", 7, DYNAMIC, (), False),
             ("different error", 7, DYNAMIC, ("another decoding error",), False),
             ("ambiguous error", 7, DYNAMIC, (fatal, fatal), False),

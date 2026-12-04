@@ -5,7 +5,7 @@
 //! that is not excluded is terminated with the TCP relay's CA and its HTTP/3 relayed request by
 //! request; anything else is forwarded to its destination untouched.
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{convert::Infallible, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use rama::{
     Layer as _, Service,
@@ -70,7 +70,7 @@ pub(crate) mod connect_udp;
 fn connect_tcp(
     scope: WeakScope,
     tcp_mitm: DemoTcpMitmService,
-) -> BoxService<BridgeIo<Upgraded, Upgraded>, (), std::convert::Infallible> {
+) -> BoxService<BridgeIo<Upgraded, Upgraded>, (), Infallible> {
     service_fn(move |bridge: BridgeIo<Upgraded, Upgraded>| {
         let tcp_mitm = tcp_mitm.clone();
         let scope = scope.clone();
