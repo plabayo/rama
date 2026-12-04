@@ -193,7 +193,9 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
 
     /// Bind the relayed connection to its trusted logical origin and policy.
     ///
-    /// Mismatches return 421 without opening an upstream request stream.
+    /// Mismatches return 421 without opening an upstream request stream. When
+    /// the authenticated peer is a forward proxy, [`BoundAuthority::with_proxy_connect`]
+    /// admits ordinary CONNECT for a separate tunnel destination over that peer.
     pub fn with_bound_authority<Q>(self, authority: BoundAuthority<Q>) -> Http3MitmRelay<M, Q, D> {
         Http3MitmRelay {
             middleware: self.middleware,
@@ -508,7 +510,9 @@ where
             RemoveRequestHeaderLayer::hop_by_hop(),
             self.middleware.clone(),
             RemoveResponseHeaderLayer::hop_by_hop(),
-            ValidateRequestHeaderLayer::custom(self.authority.clone()),
+            ValidateRequestHeaderLayer::custom(
+                self.authority.clone().map(BoundAuthority::for_forwarding),
+            ),
         )
             .layer(Http3EgressService::new(sender, egress_extensions));
         let authority = self.authority.clone();

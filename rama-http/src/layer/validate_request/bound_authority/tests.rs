@@ -174,3 +174,209 @@ async fn established_https_host_validates_ports_without_selecting_a_route() {
         }
     }
 }
+
+fn tunnel_request(version: Version, target: &str) -> Request<()> {
+    Request::builder()
+        .method(crate::Method::CONNECT)
+        .version(version)
+        .uri(rama_net::uri::Uri::parse_authority_form(target).unwrap())
+        .body(())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn forward_proxy_connect_admits_only_the_declared_destination() {
+    let strict = BoundAuthority::https("proxy.example:443".parse().unwrap(), true);
+    let proxy = strict.clone().with_proxy_connect();
+    let forward = proxy.clone().for_forwarding();
+    for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+        assert_eq!(
+            strict
+                .validate(tunnel_request(version, "target.example:443"))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        assert_eq!(
+            forward
+                .validate(tunnel_request(version, "target.example:443"))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        for (target, host) in [
+            ("TARGET.example:443", "target.example:443"),
+            ("[::1]:8443", "[::1]:8443"),
+        ] {
+            let mut request = tunnel_request(version, target);
+            request.headers_mut().insert(HOST, host.parse().unwrap());
+            let request = proxy.validate(request).await.unwrap();
+            assert_eq!(
+                admitted_connect_target(&request),
+                Some(host.parse().unwrap())
+            );
+            forward.validate(request).await.unwrap();
+        }
+
+        for (target, host) in [
+            ("target.example", None),
+            ("target.example:0", None),
+            ("user@target.example:443", None),
+            ("target.example:443", Some("target.example")),
+            ("target.example:443", Some("target.example:444")),
+            ("target.example:443", Some("other.example:443")),
+            ("target.example:443", Some("user@target.example:443")),
+        ] {
+            let mut request = tunnel_request(version, target);
+            if let Some(host) = host {
+                request.headers_mut().insert(HOST, host.parse().unwrap());
+            }
+            assert_eq!(
+                proxy.validate(request).await.unwrap_err().status(),
+                StatusCode::MISDIRECTED_REQUEST,
+                "{version:?} {target} {host:?}"
+            );
+        }
+        let mut duplicate = tunnel_request(version, "target.example:443");
+        for _ in 0..2 {
+            duplicate
+                .headers_mut()
+                .append(HOST, "target.example:443".parse().unwrap());
+        }
+        assert_eq!(
+            proxy.validate(duplicate).await.unwrap_err().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+async fn proxy_connect_rechecks_policy_destination_and_request_kind() {
+    let allowed = Arc::new(AtomicBool::new(true));
+    let flag = allowed.clone();
+    let validator = BoundAuthority::https_host(
+        "proxy.example".parse().unwrap(),
+        match_fn(move |_: &Request<()>| flag.load(Ordering::SeqCst)),
+    )
+    .with_proxy_connect();
+    let forward = validator.clone().for_forwarding();
+    let tunnel = || tunnel_request(Version::HTTP_3, "target.example:443");
+    let origin = || {
+        Request::builder()
+            .version(Version::HTTP_3)
+            .uri("https://proxy.example/")
+            .body(())
+            .unwrap()
+    };
+
+    let mut request = validator.validate(tunnel()).await.unwrap();
+    *request.uri_mut() = rama_net::uri::Uri::parse_authority_form("other.example:443").unwrap();
+    assert_eq!(
+        forward.validate(request).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    let mut request = validator.validate(tunnel()).await.unwrap();
+    *request.method_mut() = crate::Method::GET;
+    *request.uri_mut() = origin().uri().clone();
+    assert_eq!(
+        forward.validate(request).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    let mut request = validator.validate(origin()).await.unwrap();
+    *request.method_mut() = crate::Method::CONNECT;
+    *request.uri_mut() = tunnel().uri().clone();
+    assert_eq!(
+        forward.validate(request).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+
+    let request = validator.validate(tunnel()).await.unwrap();
+    allowed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        forward.validate(request).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert_eq!(
+        validator.validate(tunnel()).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn proxy_connect_requires_authority_form_and_binds_extended_connect_to_proxy() {
+    let validator =
+        BoundAuthority::https("proxy.example:443".parse().unwrap(), true).with_proxy_connect();
+    for uri in [
+        "/",
+        "https://proxy.example/",
+        "https://target.example:443/path?x=1",
+    ] {
+        let request = Request::builder()
+            .method(crate::Method::CONNECT)
+            .version(Version::HTTP_3)
+            .uri(uri)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            validator.validate(request).await.unwrap_err().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+    for version in [Version::HTTP_2, Version::HTTP_3] {
+        for (uri, accepted) in [
+            ("https://proxy.example/websocket", true),
+            ("https://target.example/websocket", false),
+        ] {
+            let request = Request::builder()
+                .version(version)
+                .method(crate::Method::CONNECT)
+                .uri(uri)
+                .body(())
+                .unwrap();
+            request
+                .extensions()
+                .insert(crate::proto::ext::Protocol::from_static("websocket"));
+            assert_eq!(validator.validate(request).await.is_ok(), accepted);
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_attempts_keep_the_admission_and_child_connections_start_fresh() {
+    use rama_core::extensions::NoExtensionsTransfer;
+    let proxy =
+        BoundAuthority::https("proxy.example:443".parse().unwrap(), true).with_proxy_connect();
+    let forward = proxy.clone().for_forwarding();
+    let target = "target.example:443";
+    let mut request = proxy
+        .validate(tunnel_request(Version::HTTP_3, target))
+        .await
+        .unwrap();
+    let _parent = request.fork_extensions_in_place();
+    let request = forward.validate(request).await.unwrap();
+    assert_eq!(
+        admitted_connect_target(&request),
+        Some(target.parse().unwrap())
+    );
+
+    let child = Request::builder_with_extensions(
+        request
+            .extensions()
+            .fork_connection(&NoExtensionsTransfer::default()),
+    )
+    .method(crate::Method::CONNECT)
+    .version(Version::HTTP_3)
+    .uri(request.uri().clone())
+    .body(())
+    .unwrap();
+    assert!(admitted_connect_target(&child).is_none());
+    assert_eq!(
+        forward.validate(child).await.unwrap_err().status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+}

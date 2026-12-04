@@ -1,3 +1,4 @@
+mod proxy_connect;
 mod spin;
 
 use std::{
