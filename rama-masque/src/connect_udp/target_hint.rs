@@ -2,7 +2,10 @@
 use super::{ConnectUdpRequestMatcher, ConnectUdpTarget};
 use rama_core::extensions::Extension;
 use rama_net::uri::Uri;
-use std::{fmt, sync::LazyLock};
+use std::{
+    fmt,
+    sync::{Arc, LazyLock},
+};
 
 /// How the target was recovered, in increasing order of confidence.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -64,13 +67,15 @@ impl ConnectUdpTargetParser for ConnectUdpRequestMatcher {
 /// works on individual components, so encoded separators cannot create segments.
 #[derive(Debug, Clone, Default)]
 pub struct InferConnectUdpTarget {
-    known: Option<ConnectUdpRequestMatcher>,
+    known: Option<Arc<ConnectUdpRequestMatcher>>,
 }
 
 impl InferConnectUdpTarget {
     /// Prefer the exact mapping of this proxy before trying inferred targets.
     pub fn new(known: ConnectUdpRequestMatcher) -> Self {
-        Self { known: Some(known) }
+        Self {
+            known: Some(Arc::new(known)),
+        }
     }
 }
 
@@ -78,7 +83,7 @@ impl ConnectUdpTargetParser for InferConnectUdpTarget {
     fn parse_target(&self, uri: &Uri) -> Option<ConnectUdpTargetHint> {
         static WELL_KNOWN: LazyLock<ConnectUdpRequestMatcher> =
             LazyLock::new(ConnectUdpRequestMatcher::default);
-        let known = self.known.as_ref().or_else(|| {
+        let known = self.known.as_deref().or_else(|| {
             let first = uri.path()?.segments().next()?;
             (first.as_encoded_str() == ".well-known").then(|| &*WELL_KNOWN)
         });

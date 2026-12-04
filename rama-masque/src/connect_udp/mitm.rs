@@ -15,7 +15,7 @@ pub use tunnel::{
 #[cfg(test)]
 use super::ConnectUdpRequestMatcher;
 use super::{
-    ConnectUdpTargetParser, InferConnectUdpTarget, TargetEvidence,
+    ConnectUdpTargetHint, ConnectUdpTargetParser, InferConnectUdpTarget, TargetEvidence,
     request::request_names_connect_udp,
 };
 use rama_core::{
@@ -37,6 +37,7 @@ use rama_http::{
     },
     proto::ext::{HttpDatagrams, Protocol},
 };
+use rama_net::uri::Uri;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -98,7 +99,23 @@ pub fn relay(scope: impl Into<WeakScope>) -> HttpDatagramRelay {
 pub struct ConnectUdpRelayRequestMatcher<S = HttpDatagramRelay, M = bool> {
     relay_svc: S,
     matcher: M,
-    custom_target_parser: Option<Arc<dyn ConnectUdpTargetParser>>,
+    target_parser: TargetParser,
+}
+
+#[derive(Debug, Clone)]
+enum TargetParser {
+    Inferred(InferConnectUdpTarget),
+    Custom(Arc<dyn ConnectUdpTargetParser>),
+}
+
+impl ConnectUdpTargetParser for TargetParser {
+    #[inline(always)]
+    fn parse_target(&self, uri: &Uri) -> Option<ConnectUdpTargetHint> {
+        match self {
+            Self::Inferred(parser) => parser.parse_target(uri),
+            Self::Custom(parser) => parser.parse_target(uri),
+        }
+    }
 }
 
 impl Default for ConnectUdpRelayRequestMatcher {
@@ -125,7 +142,7 @@ impl<S> ConnectUdpRelayRequestMatcher<S> {
         Self {
             relay_svc,
             matcher: true,
-            custom_target_parser: None,
+            target_parser: TargetParser::Inferred(InferConnectUdpTarget::default()),
         }
     }
 }
@@ -136,8 +153,8 @@ impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
         /// template supplies the requested target. Heuristics and custom parsers
         /// can supply a [`ConnectUdpTargetHint`](super::ConnectUdpTargetHint).
         /// Extraction failure leaves the tunnel eligible for selection.
-        pub fn target_extraction(mut self, matcher: impl ConnectUdpTargetParser) -> Self {
-            self.custom_target_parser = Some(Arc::new(matcher));
+        pub fn target_extraction(mut self, parser: impl ConnectUdpTargetParser) -> Self {
+            self.target_parser = TargetParser::Custom(Arc::new(parser));
             self
         }
     }
@@ -153,7 +170,7 @@ impl<S, M> ConnectUdpRelayRequestMatcher<S, M> {
         ConnectUdpRelayRequestMatcher {
             relay_svc: self.relay_svc,
             matcher,
-            custom_target_parser: self.custom_target_parser,
+            target_parser: self.target_parser,
         }
     }
 }
@@ -173,12 +190,7 @@ where
         request: Request<B>,
     ) -> Result<ServiceMatch<Request<B>, Self::Service>, Infallible> {
         let service = if selected(&request, &self.matcher) {
-            let default_parser = InferConnectUdpTarget::default();
-            let parser = self
-                .custom_target_parser
-                .as_deref()
-                .unwrap_or(&default_parser);
-            if let Some(hint) = parser.parse_target(request.uri()) {
+            if let Some(hint) = self.target_parser.parse_target(request.uri()) {
                 let extensions = request.extensions();
                 let selected = &extensions
                     .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
