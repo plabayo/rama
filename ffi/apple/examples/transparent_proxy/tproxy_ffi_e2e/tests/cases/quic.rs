@@ -17,8 +17,9 @@ use rama::{
     http::{
         Body, Method, Request, Response, StatusCode, Version,
         body::util::BodyExt as _,
-        core::h3::{client as h3_client, connection::Config as H3Config},
+        core::h3::{Error as H3Error, client as h3_client, connection::Config as H3Config},
         io::upgrade::handle_upgrade,
+        proto::h3::Code as H3Code,
         server::HttpServer,
     },
     net::{address::SocketAddress, tls::ApplicationProtocol, uri::Uri},
@@ -199,7 +200,11 @@ async fn check_h3_forward_proxy_connect(exchange: ConnectExchange) {
                 let mut reply = String::new();
                 tunnel.read_to_string(&mut reply).await.unwrap();
                 assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
-                assert!(reply.contains(r#""path":"/json""#), "{reply}");
+                let (_, body) = reply.split_once("\r\n\r\n").expect("inner response body");
+                let body: serde_json::Value =
+                    serde_json::from_str(body).expect("complete inner JSON response");
+                assert_eq!(body["path"], "/json");
+                assert_eq!(body["observed"], true);
                 assert!(
                     reply
                         .to_ascii_lowercase()
@@ -214,12 +219,26 @@ async fn check_h3_forward_proxy_connect(exchange: ConnectExchange) {
                 .recv()
                 .await
                 .expect("upstream copy completion");
-            let (sent, received) = copied.expect("upstream copy shutdown");
             if matches!(exchange, ConnectExchange::Opaque) {
                 let size = OPAQUE_REQUEST.len() as u64;
-                assert_eq!((sent, received), (size, size));
+                assert_eq!(copied.expect("opaque tunnel FINs"), (size, size));
             } else {
-                assert!(sent > 0 && received > 0);
+                match copied {
+                    Ok((sent, received)) => assert!(sent > 0 && received > 0),
+                    Err(error) => {
+                        // The inner HTTP relay may stop reading the tunnel when the
+                        // complete Connection: close response has already arrived.
+                        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                        assert_eq!(
+                            error
+                                .get_ref()
+                                .and_then(|error| error.downcast_ref::<H3Error>())
+                                .map(|error| error.code()),
+                            Some(H3Code::H3_REQUEST_CANCELLED),
+                            "{error}",
+                        );
+                    }
+                }
             }
         }
         drop(h3);
