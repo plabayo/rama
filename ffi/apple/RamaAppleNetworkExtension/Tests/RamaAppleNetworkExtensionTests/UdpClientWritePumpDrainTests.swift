@@ -305,8 +305,11 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
         let pump = UdpClientWritePump(
             flow: flow, queue: queue, logger: { _ in }, onTerminalError: { _ in })
         pump.markOpened()
-        pump.enqueue(tag(1), sentBy: ep())
-        pump.enqueue(tag(2), sentBy: ep())
+        // Enqueue together so the inbox produces one batch.
+        queue.sync {
+            pump.enqueue(tag(1), sentBy: ep())
+            pump.enqueue(tag(2), sentBy: ep())
+        }
         queue.sync {}
 
         var drainResult: Bool?
@@ -315,19 +318,19 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
             drainResult = result
             drained.fulfill()
         }
-        // Admission closes synchronously, before the queue-side drain block.
+        // Admission closes before the queue handles the drain.
         pump.enqueue(tag(3), sentBy: ep())
         XCTAssertEqual(pump.testAdmissionSnapshot.acceptedDispatches, 2)
+        XCTAssertEqual(pump.dropCounts.closed, 1)
 
-        XCTAssertEqual(flow.writtenBatches.first.map { tagOf($0.datagrams[0]) }, 1)
-        XCTAssertTrue(flow.completePendingWrite(error: nil))
-        queue.sync {}
-        XCTAssertEqual(flow.writtenBatches.first.map { tagOf($0.datagrams[0]) }, 2)
+        queue.sync { XCTAssertNil(drainResult) }
+        XCTAssertEqual(flow.writtenBatches.map(\.datagrams), [[tag(1), tag(2)]])
         XCTAssertTrue(flow.completePendingWrite(error: nil))
 
         wait(for: [drained], timeout: 2)
         queue.sync {}
         XCTAssertEqual(drainResult, true)
+        XCTAssertTrue(flow.writtenBatches.isEmpty)
         XCTAssertTrue(pump.testAdmissionSnapshot.closed)
         XCTAssertEqual(pump.testAdmissionSnapshot.retainedBytes, 0)
     }
@@ -509,8 +512,10 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
             flow: flow, queue: queue, logger: { _ in }, onTerminalError: { _ in })
         pump.markOpened()
         pump.enqueue(tag(1), sentBy: ep())
+        queue.sync {}
         pump.enqueue(tag(2), sentBy: ep())
         queue.sync {}
+        XCTAssertEqual(pump.testAdmissionSnapshot.waiting, 1)
 
         let blockerStarted = DispatchSemaphore(value: 0)
         let releaseBlocker = DispatchSemaphore(value: 0)
