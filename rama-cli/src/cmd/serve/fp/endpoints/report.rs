@@ -2,6 +2,7 @@
 
 use rama::{
     cli::service::wire_names::quic_version_name,
+    combinators::Either,
     error::BoxError,
     http::{Version, headers::SecFetchMode, protocols::html::*, request::Parts},
     net::{client_ip::client_ip, stream::SocketInfo},
@@ -14,7 +15,7 @@ use super::{
         Initiator, ResourceType, get_akamai_h2_info, get_http_info_and_capture, get_ja4h_info,
         get_request_info, get_user_agent_info,
     },
-    State, Table, geo_tables, h2_report, http3, render_tables, tls,
+    State, Table, geo_report, h2_report, http3, render_tables, tls,
 };
 
 pub(super) async fn sections(
@@ -78,8 +79,8 @@ pub(super) async fn sections(
     let client_address = request.peer_addr.clone();
     let geo = request.geo.take();
     let location = match &geo {
-        Some(info) => geo_tables(info),
-        None => vec![Table {
+        Some(info) => Either::A(geo_report(info)),
+        None => Either::B(render_tables(vec![Table {
             title: "Location".to_owned(),
             rows: vec![(
                 "Geolocation".to_owned(),
@@ -90,7 +91,7 @@ pub(super) async fn sections(
                 }
                 .to_owned(),
             )],
-        }],
+        }])),
     };
     let geo_comment = rama::cli::service::geo::geo_attribution_html_comment(
         &state
@@ -161,7 +162,7 @@ pub(super) async fn sections(
         div!(
             class = "context-grid",
             render_tables(vec![request.into(), ua.into()]),
-            div!(class = "geo-tables", render_tables(location))
+            div!(class = "geo-tables", location)
         ),
     );
 

@@ -161,6 +161,42 @@ main > h1 img { inline-size: 1.6rem; block-size: 1.8rem; }
     .context-grid td + td { padding-block-start: .1rem; border: 0; }
 }
 
+/* Per-source geolocation: a popover where supported, inline tables otherwise. */
+.geo-sources-toggle { margin-block-start: 1rem; }
+.geo-sources > header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-block-end: 1rem; }
+.geo-sources > header h2 { font-size: 1.07rem; line-height: 1.4; }
+.geo-source-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1.6rem var(--gutter); }
+.geo-source-tables > .report-table + .report-table { margin-block-start: 0; }
+.geo-sources:not(:popover-open) { margin-block-start: 1.6rem; }
+.geo-sources:not(:popover-open) > header button { display: none; }
+@supports not selector(:popover-open) {
+    .geo-sources-toggle { display: none; }
+}
+.geo-sources:popover-open {
+    container-type: inline-size;
+    inline-size: min(100% - 2 * var(--gutter), 64rem);
+    max-block-size: min(100dvh - 2 * var(--gutter), 52rem);
+    margin: auto;
+    padding: var(--gutter);
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--rule);
+    border-radius: 14px;
+    background: var(--surface);
+    color: var(--text);
+}
+.geo-sources::backdrop { background: rgb(0 0 0 / .72); }
+@media (prefers-reduced-motion: no-preference) {
+    .geo-sources:popover-open, .geo-sources::backdrop {
+        transition: opacity .18s ease, translate .18s ease, overlay .18s allow-discrete, display .18s allow-discrete;
+    }
+    .geo-sources:popover-open { opacity: 1; translate: 0; }
+    @starting-style {
+        .geo-sources:popover-open { opacity: 0; translate: 0 .75rem; }
+        .geo-sources:popover-open::backdrop { opacity: 0; }
+    }
+}
+
 #input, .controls, .consent .section { margin-block: 1.25rem; padding: var(--gutter); border: 1px solid var(--rule); border-radius: 14px; background: var(--surface); }
 button, input, select, textarea { font: inherit; }
 button, .button, select { padding: .5rem .85rem; border: 1px solid var(--rule); border-radius: 8px; }
