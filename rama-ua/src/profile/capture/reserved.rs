@@ -93,7 +93,7 @@ impl ReservedFamily {
     pub(in crate::profile) fn slot(self, id: u64) -> Option<ReservedSlot> {
         let ordinal = self.ordinal(id)?;
         let slot = ReservedSlot {
-            bits: u8::try_from(u64::BITS - ordinal.leading_zeros()).ok()? + 1,
+            bits: u8::try_from(ordinal.bit_width()).ok()? + 1,
             length: ReservedLength::from_code(u8::try_from(ordinal.trailing_zeros()).ok()?)?,
         };
         (self.slot_id(slot) == Some(id)).then_some(slot)

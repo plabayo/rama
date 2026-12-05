@@ -789,7 +789,7 @@ impl Dedup {
         };
         let gaps = !self.window & mask;
 
-        let smallest_missing_offset = 128 - gaps.leading_zeros() as u64;
+        let smallest_missing_offset = u64::from(gaps.bit_width());
         let smallest_missing_packet = self.highest() - smallest_missing_offset;
 
         if smallest_missing_packet <= upper_bound {

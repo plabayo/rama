@@ -579,10 +579,7 @@ fn incr_power_of_two(n: usize) -> usize {
 }
 
 fn prev_power_of_two(n: usize) -> usize {
-    // Only way this shift can underflow is if n is less than 4.
-    // (Which would means `usize::MAX >> 64` and underflowed!)
-    debug_assert!(n >= 4);
-    (usize::MAX >> (n.leading_zeros() + 2)) + 1
+    n.isolate_highest_one() >> 1
 }
 
 impl Default for ReadStrategy {
