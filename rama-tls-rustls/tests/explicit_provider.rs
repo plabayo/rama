@@ -37,9 +37,15 @@ mod tests {
     #[test]
     fn explicit_provider_is_independent_of_process_default() {
         assert!(CryptoProvider::get_default().is_none());
+        #[cfg(feature = "ring")]
+        #[expect(
+            deprecated,
+            reason = "the ring backend has no post-quantum key exchange"
+        )]
+        let ring = rustls::crypto::ring::default_provider();
         let providers = vec![
             #[cfg(feature = "ring")]
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(ring),
             #[cfg(feature = "aws-lc")]
             Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         ];

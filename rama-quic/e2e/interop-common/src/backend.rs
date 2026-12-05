@@ -19,6 +19,10 @@ mod rustls_backend {
         #[cfg(feature = "rustls-aws-lc")]
         let expected = rustls::crypto::aws_lc_rs::default_provider();
         #[cfg(not(feature = "rustls-aws-lc"))]
+        #[expect(
+            deprecated,
+            reason = "the ring backend has no post-quantum key exchange"
+        )]
         let expected = rustls::crypto::ring::default_provider();
         expected
     }

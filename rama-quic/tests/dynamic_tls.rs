@@ -1169,7 +1169,12 @@ mod rustls {
         }
         #[cfg(not(feature = "aws-lc"))]
         {
-            Arc::new(rustls::crypto::ring::default_provider())
+            #[expect(
+                deprecated,
+                reason = "the ring backend has no post-quantum key exchange"
+            )]
+            let provider = rustls::crypto::ring::default_provider();
+            Arc::new(provider)
         }
     }
 

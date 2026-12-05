@@ -115,7 +115,7 @@ impl Identifiers {
         if ids.len() < MINIMUM_GENERATED {
             return None;
         }
-        let bits = u8::try_from(u64::BITS - any.leading_zeros()).ok()?;
+        let bits = u8::try_from(any.bit_width()).ok()?;
         // A bit never seen set, or never seen clear, is not drawn freely.
         if all != 0 || any.count_ones() != u32::from(bits) {
             return None;

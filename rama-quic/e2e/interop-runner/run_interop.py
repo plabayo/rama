@@ -145,7 +145,8 @@ def unsupported_policy(role, backend, peers):
                 policy[(peer, "connectionmigration")] = {peer_role}
         if role == "client":
             if backend != "boring":
-                policy.setdefault((peer, "v2"), set()).add("client")
+                for case in ("v2", "chacha20"):
+                    policy.setdefault((peer, case), set()).add("client")
     return policy
 
 

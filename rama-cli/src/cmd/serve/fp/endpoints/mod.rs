@@ -1107,26 +1107,62 @@ impl From<RequestInfo> for Table {
     }
 }
 
-/// Build the geolocation report tables: a merged table plus one per source,
-/// side-by-side. Attribution is carried in the `x-geo-attribution` header.
-fn geo_tables(info: &IpGeoInfo) -> Vec<Table> {
+/// Render the merged geolocation, with each source's view in a popover that
+/// shows inline where the Popover API is missing. Attribution is carried in
+/// the `x-geo-attribution` header.
+fn geo_report(info: &IpGeoInfo) -> impl IntoHtml + use<> {
     let rows = |loc: &rama::net::address::ip::geo::GeoLocation| {
         rama::cli::service::geo::geo_location_rows(loc)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
             .collect::<Vec<_>>()
     };
-    let mut tables = vec![Table {
+    let merged = Table {
         title: format!("🌍 Geolocation ({})", info.ip),
         rows: rows(&info.location),
-    }];
-    for source in &info.by_source {
-        tables.push(Table {
-            title: format!("🌍 {} (source)", source.label),
+    };
+    let sources = info
+        .by_source
+        .iter()
+        .map(|source| Table {
+            title: format!("🌍 {}", source.label),
             rows: rows(&source.location),
-        });
-    }
-    tables
+        })
+        .collect::<Vec<_>>();
+    let count = sources.len();
+    (
+        render_tables(vec![merged]),
+        (count > 0).then(|| {
+            (
+                button!(
+                    r#type = "button",
+                    class = "geo-sources-toggle",
+                    popovertarget = "geo-sources",
+                    if count == 1 {
+                        "View source".to_owned()
+                    } else {
+                        format!("Compare {count} sources")
+                    }
+                ),
+                div!(
+                    id = "geo-sources",
+                    class = "geo-sources",
+                    popover? = true,
+                    "aria-labelledby" = "geo-sources-title",
+                    header!(
+                        h2!(id = "geo-sources-title", "Geolocation per source"),
+                        button!(
+                            r#type = "button",
+                            popovertarget = "geo-sources",
+                            popovertargetaction = "hide",
+                            "Close"
+                        )
+                    ),
+                    div!(class = "geo-source-tables", render_tables(sources))
+                ),
+            )
+        }),
+    )
 }
 
 impl From<DataSource> for Table {
@@ -1158,11 +1194,52 @@ mod tests {
             header::{CONTENT_SECURITY_POLICY, SET_COOKIE},
             service::web::Router,
         },
-        net::address::Domain,
+        net::address::{
+            Domain,
+            ip::geo::{GeoLocation, IpGeoSourceResult},
+        },
         quic::{QuicConnectionInfo, proto::Version as QuicVersion},
     };
 
     use super::{super::sites::Sites, *};
+
+    fn geo_info(sources: &[&str]) -> IpGeoInfo {
+        let location = GeoLocation {
+            city: Some("Ghent".into()),
+            ..Default::default()
+        };
+        IpGeoInfo {
+            ip: [78, 20, 25, 223].into(),
+            location: location.clone(),
+            by_source: sources
+                .iter()
+                .map(|label| IpGeoSourceResult {
+                    label: (*label).into(),
+                    location: location.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn geo_report_keeps_sources_out_of_the_summary() {
+        let out = geo_report(&geo_info(&["geolite2", "dbip"])).into_string();
+        let (summary, sources) = out.split_once(r#"<div id="geo-sources""#).unwrap();
+        assert_eq!(summary.matches(r#"class="report-table""#).count(), 1);
+        assert!(summary.contains(r#"popovertarget="geo-sources""#));
+        assert!(summary.contains("Compare 2 sources"));
+        assert!(sources.contains("popover"));
+        assert!(sources.contains(r#"popovertargetaction="hide""#));
+        assert_eq!(sources.matches(r#"class="report-table""#).count(), 2);
+        assert!(sources.contains("geolite2") && sources.contains("dbip"));
+    }
+
+    #[test]
+    fn geo_report_without_sources_has_no_popover() {
+        let out = geo_report(&geo_info(&[])).into_string();
+        assert_eq!(out.matches(r#"class="report-table""#).count(), 1);
+        assert!(!out.contains("popover"));
+    }
 
     #[tokio::test]
     async fn consent_sets_two_distinct_short_lived_cookie_layout_probes() {

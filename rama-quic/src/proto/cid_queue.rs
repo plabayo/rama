@@ -269,10 +269,7 @@ impl Skipped {
     pub(crate) fn iter(self) -> impl Iterator<Item = Range<u64>> {
         let mut missing = self.missing;
         std::iter::from_fn(move || {
-            if missing == 0 {
-                return None;
-            }
-            let offset = missing.trailing_zeros();
+            let offset = missing.lowest_one()?;
             let length = (missing >> offset).trailing_ones();
             missing &= u64::MAX.checked_shl(offset + length).unwrap_or(0);
             Some(self.start + u64::from(offset)..self.start + u64::from(offset + length))

@@ -20,7 +20,7 @@ class DailyJobMatricesTest(unittest.TestCase):
 
     def test_exact_names_select_only_the_requested_entries(self):
         browser = "browser-firefox-h1-tls-debug"
-        quic = "test-quic-interop-qa-rustls-ring-1.96.0-windows-latest"
+        quic = "test-quic-interop-qa-rustls-ring-1.97.0-windows-latest"
         base = "test-rust-base-minimal-stable-macos-15"
         relay = "native-relay-h3-v2-release"
         android = "android-on-device-api-34"

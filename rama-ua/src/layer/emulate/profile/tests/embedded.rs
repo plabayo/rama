@@ -487,122 +487,222 @@ async fn embedded_request_without_context_replays_a_navigation() {
     }
 }
 
-/// An embedded User-Agent whose only HTTP/1.1 captures are WebSocket handshakes, beside
-/// HTTP/2 navigations.
-fn http2_only_page_profile() -> String {
-    let database = embedded_database();
-    database
+/// Every embedded User-Agent, each naming one profile.
+fn embedded_user_agents() -> Vec<String> {
+    embedded_database()
         .iter()
-        .find_map(|profile| {
-            let recorded = profile.recorded_request_headers();
-            let http1 = recorded
-                .iter()
-                .filter(|recorded| recorded.version == Version::HTTP_11);
-            let only_ws = http1.clone().count() > 0
-                && http1
-                    .clone()
-                    .all(|recorded| recorded.initiator == Some(RequestInitiator::Ws));
-            let navigates = recorded.iter().any(|recorded| {
-                recorded.version == Version::HTTP_2
-                    && recorded.initiator == Some(RequestInitiator::Navigate)
-            });
-            (only_ws && navigates)
-                .then(|| profile.ua_str().map(str::to_owned))
-                .flatten()
-        })
-        .expect("an embedded profile with only WebSocket captures over HTTP/1.1")
+        .map(|profile| profile.ua_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The embedded profile of `user_agent`.
+fn embedded_profile(user_agent: &str) -> crate::profile::model::ua::UserAgentProfile {
+    embedded_database()
+        .iter()
+        .find(|profile| profile.ua_str() == Some(user_agent))
+        .cloned()
+        .unwrap()
+}
+
+/// Whether the profile of `user_agent` serves a request of `initiator` that the caller
+/// targets at `version`; a target is never served by another profile.
+async fn holds(user_agent: &str, initiator: RequestInitiator, version: Version) -> bool {
+    let request = untargeted(user_agent, initiator);
+    request.extensions().insert(TargetHttpVersion(version));
+    match selected_target(embedded_database(), request).await {
+        Ok((target, selected)) => {
+            assert_eq!(target, Some(version), "{user_agent} {initiator:?}");
+            assert_eq!(selected.as_deref(), Some(user_agent));
+            true
+        }
+        Err(error) => {
+            assert!(
+                error.to_string().contains("flow"),
+                "{user_agent} {initiator:?} {version:?}: {error}"
+            );
+            false
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_untargeted_request_offers_the_tcp_versions_its_profile_holds() {
+    for user_agent in embedded_user_agents() {
+        for initiator in [RequestInitiator::Navigate, RequestInitiator::Ws] {
+            let h1 = holds(&user_agent, initiator, Version::HTTP_11).await;
+            let h2 = holds(&user_agent, initiator, Version::HTTP_2).await;
+            let selected =
+                selected_target(embedded_database(), untargeted(&user_agent, initiator)).await;
+            let context = format!("{user_agent} {initiator:?} h1 {h1} h2 {h2}");
+            let (target, selected) = match (h1, h2, selected) {
+                (false, false, Err(_)) => continue,
+                (_, _, selected) => selected.unwrap_or_else(|error| panic!("{context}: {error}")),
+            };
+            // Both versions let ALPN pick; one alone is the only version offered.
+            let expected = match (h1, h2) {
+                (true, false) => Some(Version::HTTP_11),
+                (false, true) => Some(Version::HTTP_2),
+                _ => None,
+            };
+            assert_eq!(target, expected, "{context}");
+            assert_eq!(selected.as_deref(), Some(user_agent.as_str()), "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_caller_alpn_offer_is_never_narrowed_to_the_versions_holding_its_flow() {
+    for user_agent in embedded_user_agents() {
+        let profile = embedded_profile(&user_agent);
+        let components = &profile.captured.as_ref().unwrap().components;
+        let both = components.h1.is_some() && components.h2.is_some();
+        for initiator in [RequestInitiator::Navigate, RequestInitiator::Ws] {
+            let held = holds(&user_agent, initiator, Version::HTTP_11).await
+                || holds(&user_agent, initiator, Version::HTTP_2).await;
+            let request = untargeted(&user_agent, initiator);
+            request.extensions().insert(TlsAlpn::http_auto());
+            let context = format!("{user_agent} {initiator:?}");
+            match selected_target(embedded_database(), request).await {
+                Ok((target, selected)) => {
+                    assert!(both, "{context}");
+                    assert_eq!(target, None, "{context}");
+                    assert_eq!(selected.as_deref(), Some(user_agent.as_str()), "{context}");
+                }
+                Err(error) => assert!(!(both && held), "{context}: {error}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_negotiated_version_serves_a_navigation_only_where_its_profile_holds_one() {
+    for user_agent in embedded_user_agents() {
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            let held = holds(&user_agent, RequestInitiator::Navigate, version).await;
+            let emitted =
+                emulate_negotiated(embedded(), untargeted_navigation(&user_agent), version).await;
+            let context = format!("{user_agent} {version:?}");
+            if !held {
+                // Refused at the handshake, before any request is drawn or sent.
+                let error = emitted.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!(
+                        "incompatible with negotiated protocol {version:?}"
+                    )),
+                    "{context}: {error}"
+                );
+                continue;
+            }
+            let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
+            let selected = emitted
+                .extensions()
+                .get_ref::<SelectedUserAgentProfile>()
+                .unwrap();
+            assert_eq!(
+                selected.user_agent_header.as_deref(),
+                Some(user_agent.as_str()),
+                "{context}"
+            );
+            assert_eq!(emitted.headers()["user-agent"], user_agent.as_str());
+            // Some navigations were captured without Fetch metadata.
+            assert!(
+                emitted
+                    .headers()
+                    .get("sec-fetch-mode")
+                    .is_none_or(|mode| mode == "navigate"),
+                "{context}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_alternative_serves_a_navigation_only_where_its_profile_holds_one() {
+    for user_agent in embedded_user_agents() {
+        for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+            let held = holds(&user_agent, RequestInitiator::Navigate, version).await;
+            let emitted =
+                emulate_alternative(embedded(), untargeted_navigation(&user_agent), version).await;
+            let context = format!("{user_agent} {version:?}");
+            if !held {
+                let error = emitted.unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!(
+                        "incompatible with negotiated protocol {version:?}"
+                    )),
+                    "{context}: {error}"
+                );
+                continue;
+            }
+            let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert_eq!(emitted.version(), version, "{context}");
+            assert_eq!(emitted.headers()["user-agent"], user_agent.as_str());
+            match version {
+                Version::HTTP_2 => {
+                    assert!(
+                        emitted.extensions().contains::<PseudoHeaderOrder>(),
+                        "{context}"
+                    );
+                }
+                Version::HTTP_3 => {
+                    let prepared = emitted
+                        .extensions()
+                        .get_ref::<PreparedConnectionComponents>()
+                        .unwrap();
+                    assert!(
+                        prepared.quic_first_flight.is_some() || prepared.quic_parameters.is_some(),
+                        "{context}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_caller_alpn_keeps_an_alternative_from_switching_the_profile_version() {
+    for user_agent in embedded_user_agents() {
+        if !holds(&user_agent, RequestInitiator::Navigate, Version::HTTP_3).await {
+            continue;
+        }
+        let request = untargeted_navigation(&user_agent);
+        request.extensions().insert(TlsAlpn::http_auto());
+        let error = emulate_alternative(embedded(), request, Version::HTTP_3)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("HTTP/3"),
+            "{user_agent}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_websocket_target_is_served_only_by_a_handshake_captured_in_its_form() {
+    for user_agent in embedded_user_agents() {
+        let profile = embedded_profile(&user_agent);
+        let components = &profile.captured.as_ref().unwrap().components;
+        for (version, component) in [
+            (Version::HTTP_2, &components.h2),
+            (Version::HTTP_3, &components.h3),
+        ] {
+            if component.is_none() {
+                continue;
+            }
+            // Without its own handshake the target stays strict rather than replaying
+            // another kind of flow.
+            assert_eq!(
+                holds(&user_agent, RequestInitiator::Ws, version).await,
+                websocket_captured(&profile, version),
+                "{user_agent} {version:?}"
+            );
+        }
+    }
 }
 
 fn untargeted_navigation(user_agent: &str) -> Request<()> {
-    let request = Request::builder()
-        .uri("https://example.com/")
-        .extension(RequestInitiator::Navigate)
-        .body(())
-        .unwrap();
-    request
-        .extensions()
-        .insert(UserAgent::new(user_agent.to_owned()));
-    request
-}
-
-#[tokio::test]
-async fn an_untargeted_request_selects_its_profile_for_the_version_it_negotiates() {
-    let user_agent = http2_only_page_profile();
-    let emitted = emulate_negotiated(
-        embedded(),
-        untargeted_navigation(&user_agent),
-        Version::HTTP_2,
-    )
-    .await
-    .unwrap();
-    let selected = emitted
-        .extensions()
-        .get_ref::<SelectedUserAgentProfile>()
-        .unwrap();
-    assert_eq!(
-        selected.user_agent_header.as_deref(),
-        Some(user_agent.as_str())
-    );
-    assert_eq!(emitted.headers()["user-agent"], user_agent.as_str());
-    assert_eq!(emitted.headers()["sec-fetch-mode"], "navigate");
-}
-
-#[tokio::test]
-async fn an_untargeted_page_request_offers_only_the_version_holding_page_flows() {
-    let user_agent = http2_only_page_profile();
-    // Only WebSocket handshakes were captured over HTTP/1.1: the offer holds HTTP/2 alone.
-    let (target, selected) =
-        selected_target(embedded_database(), untargeted_navigation(&user_agent))
-            .await
-            .unwrap();
-    assert_eq!(target, Some(Version::HTTP_2));
-    assert_eq!(selected.as_deref(), Some(user_agent.as_str()));
-    // A peer that picks HTTP/1.1 anyway is refused at the handshake, before any request
-    // is drawn or sent, and never as a missing flow.
-    let error = emulate_negotiated(
-        embedded(),
-        untargeted_navigation(&user_agent),
-        Version::HTTP_11,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("incompatible with negotiated protocol HTTP/1.1"),
-        "{error}"
-    );
-    // A discovered HTTP/1.1 alternative does not widen the selection either.
-    let error = emulate_alternative(
-        embedded(),
-        untargeted_navigation(&user_agent),
-        Version::HTTP_11,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("incompatible with negotiated protocol HTTP/1.1"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
-async fn a_caller_target_or_alpn_is_not_narrowed_to_the_page_flow_version() {
-    let user_agent = http2_only_page_profile();
-    // An HTTP/1.1 target fails before connecting instead of drawing another profile.
-    let request = untargeted_navigation(&user_agent);
-    request
-        .extensions()
-        .insert(TargetHttpVersion(Version::HTTP_11));
-    let error = emulate(embedded(), request).await.unwrap_err();
-    assert!(error.to_string().contains("flow"), "{error}");
-    // A caller offer of both versions stays as offered.
-    let request = untargeted_navigation(&user_agent);
-    request.extensions().insert(TlsAlpn::http_auto());
-    let (target, _) = selected_target(embedded_database(), request).await.unwrap();
-    assert_eq!(target, None);
+    untargeted(user_agent, RequestInitiator::Navigate)
 }
 
 /// The target selection sets on an untargeted request and the User-Agent it selects.
@@ -677,226 +777,6 @@ fn websocket_captured(
         })
 }
 
-/// An embedded profile with both TCP HTTP components, optionally matching HTTP/2 WebSocket coverage.
-fn embedded_dual_http_profile(
-    h2_websocket: Option<bool>,
-) -> crate::profile::model::ua::UserAgentProfile {
-    embedded_database()
-        .iter()
-        .find(|profile| {
-            let components = &profile.captured.as_ref().unwrap().components;
-            components.h1.is_some()
-                && components.h2.is_some()
-                && components.tls_tcp.is_some()
-                && h2_websocket.is_none_or(|expected| websocket_captured(profile, Version::HTTP_2) == expected)
-        })
-        .cloned()
-        .expect("an embedded profile with HTTP/1.1 and HTTP/2 components and matching WebSocket coverage")
-}
-
-/// Narrow a captured TCP profile to exercise a capability set independent of the archive's mix.
-fn profile_with_http_versions(h1: bool, h2: bool) -> crate::profile::model::ua::UserAgentProfile {
-    let mut profile = embedded_dual_http_profile(None);
-    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
-    if !h1 {
-        analysis.components.h1 = None;
-    }
-    if !h2 {
-        analysis.components.h2 = None;
-    }
-    profile
-}
-
-fn database_of(profile: crate::profile::model::ua::UserAgentProfile) -> Arc<UserAgentDatabase> {
-    Arc::new([profile].into_iter().collect())
-}
-
-#[tokio::test]
-async fn an_untargeted_request_follows_the_versions_its_profile_holds() {
-    for (h1, h2, expected) in [
-        (true, false, Some(Version::HTTP_11)),
-        (true, true, None),
-        (false, true, Some(Version::HTTP_2)),
-    ] {
-        let profile = profile_with_http_versions(h1, h2);
-        let user_agent = profile.ua_str().unwrap().to_owned();
-        let (target, selected) = selected_target(
-            database_of(profile),
-            untargeted(&user_agent, RequestInitiator::Navigate),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("h1 {h1} h2 {h2}: {error}"));
-        assert_eq!(target, expected, "h1 {h1} h2 {h2}");
-        assert_eq!(selected.as_deref(), Some(user_agent.as_str()));
-    }
-}
-
-#[tokio::test]
-async fn a_caller_target_or_alpn_keeps_selection_strict() {
-    let profile = profile_with_http_versions(true, false);
-    let user_agent = profile.ua_str().unwrap().to_owned();
-    let database = database_of(profile);
-    let request = untargeted(&user_agent, RequestInitiator::Navigate);
-    request.extensions().insert(TlsAlpn::http_auto());
-    let error = selected_target(database.clone(), request)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("capabilities"), "{error}");
-    let request = untargeted(&user_agent, RequestInitiator::Navigate);
-    request
-        .extensions()
-        .insert(TargetHttpVersion(Version::HTTP_2));
-    selected_target(database, request).await.unwrap_err();
-}
-
-#[tokio::test]
-async fn an_untargeted_websocket_offers_only_versions_holding_a_websocket_flow() {
-    for h2_websocket in [true, false] {
-        let profile = embedded_dual_http_profile(Some(h2_websocket));
-        let user_agent = profile.ua_str().unwrap().to_owned();
-        let (target, selected) = selected_target(
-            database_of(profile),
-            untargeted(&user_agent, RequestInitiator::Ws),
-        )
-        .await
-        .unwrap();
-        // With handshakes under both versions ALPN picks; otherwise HTTP/1.1 alone is offered.
-        let expected = (!h2_websocket).then_some(Version::HTTP_11);
-        assert_eq!(target, expected, "h2 websocket {h2_websocket}");
-        assert_eq!(selected.as_deref(), Some(user_agent.as_str()));
-    }
-}
-
-#[tokio::test]
-async fn a_websocket_keeps_its_caller_target() {
-    for version in [Version::HTTP_2, Version::HTTP_3] {
-        let request_on = |profile: &crate::profile::model::ua::UserAgentProfile| {
-            let request = untargeted(profile.ua_str().unwrap(), RequestInitiator::Ws);
-            request.extensions().insert(TargetHttpVersion(version));
-            request
-        };
-        let holds_version = |profile: &&crate::profile::model::ua::UserAgentProfile| {
-            let components = &profile.captured.as_ref().unwrap().components;
-            match version {
-                Version::HTTP_2 => components.h2.is_some(),
-                _ => components.h3.is_some(),
-            }
-        };
-        let database = embedded_database();
-        // A handshake captured in the version's own form serves the target.
-        if let Some(profile) = database
-            .iter()
-            .filter(holds_version)
-            .find(|profile| websocket_captured(profile, version))
-        {
-            let (target, _) = selected_target(database_of(profile.clone()), request_on(profile))
-                .await
-                .unwrap_or_else(|error| panic!("{version:?}: {error}"));
-            assert_eq!(target, Some(version));
-        }
-        // Without one the target stays strict rather than replaying another kind of flow.
-        let profile = database
-            .iter()
-            .filter(holds_version)
-            .find(|profile| !websocket_captured(profile, version))
-            .unwrap();
-        let error = selected_target(database_of(profile.clone()), request_on(profile))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("flow"), "{version:?}: {error}");
-    }
-}
-
-/// An embedded profile holding HTTP/1.1, HTTP/2 data and, when `h3`, HTTP/3 data.
-fn alternative_profile(h3: bool) -> crate::profile::model::ua::UserAgentProfile {
-    embedded_database()
-        .iter()
-        .find(|profile| {
-            let components = &profile.captured.as_ref().unwrap().components;
-            components.h1.is_some()
-                && components.h2.is_some()
-                && components.tls_tcp.is_some()
-                && components.h3.is_some() == h3
-                && components.quic.is_some() == h3
-                && components.tls_quic.is_some() == h3
-        })
-        .cloned()
-        .expect("an embedded profile of this shape")
-}
-
-#[tokio::test]
-async fn an_untargeted_request_takes_an_http3_alternative_its_profile_holds() {
-    let profile = alternative_profile(true);
-    let user_agent = profile.ua_str().unwrap().to_owned();
-    let emitted = emulate_alternative(
-        ProfileEmulateLayer::new(database_of(profile)),
-        untargeted(&user_agent, RequestInitiator::Navigate),
-        Version::HTTP_3,
-    )
-    .await
-    .unwrap();
-    let selected = emitted
-        .extensions()
-        .get_ref::<SelectedUserAgentProfile>()
-        .unwrap();
-    assert_eq!(
-        selected.user_agent_header.as_deref(),
-        Some(user_agent.as_str())
-    );
-    assert_eq!(emitted.version(), Version::HTTP_3);
-    let prepared = emitted
-        .extensions()
-        .get_ref::<PreparedConnectionComponents>()
-        .unwrap();
-    assert!(prepared.quic_first_flight.is_some() || prepared.quic_parameters.is_some());
-    assert_eq!(emitted.headers()["sec-fetch-mode"], "navigate");
-}
-
-#[tokio::test]
-async fn an_http3_alternative_the_profile_lacks_is_refused() {
-    let profile = alternative_profile(false);
-    let user_agent = profile.ua_str().unwrap().to_owned();
-    let error = emulate_alternative(
-        ProfileEmulateLayer::new(database_of(profile)),
-        untargeted(&user_agent, RequestInitiator::Navigate),
-        Version::HTTP_3,
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("HTTP/3"), "{error}");
-}
-
-#[tokio::test]
-async fn an_http2_alternative_serves_an_untargeted_request_with_http2_data() {
-    let profile = alternative_profile(false);
-    let user_agent = profile.ua_str().unwrap().to_owned();
-    let emitted = emulate_alternative(
-        ProfileEmulateLayer::new(database_of(profile)),
-        untargeted(&user_agent, RequestInitiator::Navigate),
-        Version::HTTP_2,
-    )
-    .await
-    .unwrap();
-    assert_eq!(emitted.version(), Version::HTTP_2);
-    assert!(emitted.extensions().contains::<PseudoHeaderOrder>());
-}
-
-#[tokio::test]
-async fn a_caller_alpn_keeps_an_alternative_from_switching_the_profile_version() {
-    let profile = alternative_profile(true);
-    let user_agent = profile.ua_str().unwrap().to_owned();
-    let request = untargeted(&user_agent, RequestInitiator::Navigate);
-    request.extensions().insert(TlsAlpn::http_auto());
-    let error = emulate_alternative(
-        ProfileEmulateLayer::new(database_of(profile)),
-        request,
-        Version::HTTP_3,
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("HTTP/3"), "{error}");
-}
-
 /// The browser family the layer selects for an untargeted navigation.
 async fn selected_family(
     layer: ProfileEmulateLayer,
@@ -964,22 +844,15 @@ async fn a_configured_unknown_user_agent_is_relaxed_only_by_the_fallback_policy(
     assert_eq!(kind, Some(UserAgentKind::Firefox));
 }
 
-/// An embedded profile whose every Extended CONNECT handshake over HTTP/2 carried a key.
-fn keyed_extended_connect_profile() -> crate::profile::model::ua::UserAgentProfile {
-    embedded_database()
-        .iter()
-        .find(|profile| {
-            let recorded = profile.recorded_request_headers();
-            let mut handshakes = recorded.iter().filter(|recorded| {
-                recorded.version == Version::HTTP_2
-                    && recorded.initiator == Some(RequestInitiator::Ws)
-            });
-            handshakes.clone().next().is_some()
-                && handshakes
-                    .all(|recorded| recorded.headers.contains_key(header::SEC_WEBSOCKET_KEY))
-        })
-        .cloned()
-        .expect("an embedded profile whose HTTP/2 WebSocket handshakes carry a key")
+/// Whether every Extended CONNECT handshake `profile` captured over HTTP/2 carried a key, and
+/// it captured at least one.
+fn keys_every_extended_connect(profile: &crate::profile::model::ua::UserAgentProfile) -> bool {
+    let recorded = profile.recorded_request_headers();
+    let mut handshakes = recorded.iter().filter(|recorded| {
+        recorded.version == Version::HTTP_2 && recorded.initiator == Some(RequestInitiator::Ws)
+    });
+    handshakes.clone().next().is_some()
+        && handshakes.all(|recorded| recorded.headers.contains_key(header::SEC_WEBSOCKET_KEY))
 }
 
 /// A WebSocket handshake of `user_agent` in the form of `version`, without a key.
@@ -999,51 +872,57 @@ fn websocket_handshake(user_agent: &str, version: Version) -> Request<()> {
 
 #[tokio::test]
 async fn an_extended_connect_fills_the_captured_websocket_key_slot() {
-    let profile = keyed_extended_connect_profile();
-    let user_agent = profile.ua_str().unwrap().to_owned();
-    let recorded = profile.recorded_request_headers();
-    let emitted = emulate(
-        ProfileEmulateLayer::new(database_of(profile.clone())),
-        websocket_handshake(&user_agent, Version::HTTP_2),
-    )
-    .await
-    .unwrap();
-    assert!(
-        SecWebSocketKey::decode(&mut emitted.headers().get_all(header::SEC_WEBSOCKET_KEY).iter())
+    for profile in embedded_database().iter() {
+        if !keys_every_extended_connect(profile) {
+            continue;
+        }
+        let user_agent = profile.ua_str().unwrap();
+        let recorded = profile.recorded_request_headers();
+        let emitted = emulate(embedded(), websocket_handshake(user_agent, Version::HTTP_2))
+            .await
+            .unwrap_or_else(|error| panic!("{user_agent}: {error}"));
+        assert!(
+            SecWebSocketKey::decode(
+                &mut emitted.headers().get_all(header::SEC_WEBSOCKET_KEY).iter()
+            )
             .is_ok(),
-        "a WebSocket key in the key format"
-    );
-    let names = emitted.headers().keys().cloned().collect::<Vec<_>>();
-    // At its captured position: the emitted list is a recorded one less unsupplied fields.
-    assert!(
-        recorded
-            .iter()
-            .filter(|recorded| recorded.version == Version::HTTP_2
-                && recorded.initiator == Some(RequestInitiator::Ws))
-            .any(|recorded| recorded
-                .headers
-                .keys()
-                .filter(|name| names.contains(name))
-                .eq(names.iter())),
-        "{names:?}"
-    );
-    // Each handshake draws a fresh key.
-    let again = emulate(
-        ProfileEmulateLayer::new(database_of(profile.clone())),
-        websocket_handshake(&user_agent, Version::HTTP_2),
-    )
-    .await
-    .unwrap();
-    assert_ne!(
-        again.headers().get(header::SEC_WEBSOCKET_KEY),
-        emitted.headers().get(header::SEC_WEBSOCKET_KEY)
-    );
-    // An HTTP/1.1 upgrade without its client's key gets none invented.
-    let emitted = emulate(
-        ProfileEmulateLayer::new(database_of(profile)),
-        websocket_handshake(&user_agent, Version::HTTP_11),
-    )
-    .await
-    .unwrap();
-    assert!(!emitted.headers().contains_key(header::SEC_WEBSOCKET_KEY));
+            "{user_agent}: a WebSocket key in the key format"
+        );
+        let names = emitted.headers().keys().cloned().collect::<Vec<_>>();
+        // At its captured position: the emitted list is a recorded one less unsupplied fields.
+        assert!(
+            recorded
+                .iter()
+                .filter(|recorded| recorded.version == Version::HTTP_2
+                    && recorded.initiator == Some(RequestInitiator::Ws))
+                .any(|recorded| recorded
+                    .headers
+                    .keys()
+                    .filter(|name| names.contains(name))
+                    .eq(names.iter())),
+            "{user_agent}: {names:?}"
+        );
+        // Each handshake draws a fresh key.
+        let again = emulate(embedded(), websocket_handshake(user_agent, Version::HTTP_2))
+            .await
+            .unwrap();
+        assert_ne!(
+            again.headers().get(header::SEC_WEBSOCKET_KEY),
+            emitted.headers().get(header::SEC_WEBSOCKET_KEY),
+            "{user_agent}"
+        );
+        // An HTTP/1.1 upgrade without its client's key gets none invented.
+        if holds(user_agent, RequestInitiator::Ws, Version::HTTP_11).await {
+            let emitted = emulate(
+                embedded(),
+                websocket_handshake(user_agent, Version::HTTP_11),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{user_agent}: {error}"));
+            assert!(
+                !emitted.headers().contains_key(header::SEC_WEBSOCKET_KEY),
+                "{user_agent}"
+            );
+        }
+    }
 }

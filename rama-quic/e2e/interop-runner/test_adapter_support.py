@@ -64,7 +64,10 @@ class AdapterTests(unittest.TestCase):
             policy = unsupported_policy("server", backend, ["ngtcp2"])
             self.assertNotIn(("ngtcp2", "chacha20"), policy)
             self.assertNotIn(("ngtcp2", "v2"), policy)
-            self.assertNotIn(("ngtcp2", "chacha20"), unsupported_policy("client", backend, ["ngtcp2"]))
+        self.assertNotIn(("ngtcp2", "chacha20"), unsupported_policy("client", "boring", ["ngtcp2"]))
+        for backend in ("rustls-ring", "rustls-aws-lc"):
+            policy = unsupported_policy("client", backend, ["ngtcp2"])
+            self.assertEqual(policy[("ngtcp2", "chacha20")], {"client"})
 
 
 class HandshakeCountTests(unittest.TestCase):

@@ -52,9 +52,7 @@ pub fn int_encoded_len(value: u64, prefix_bits: u8) -> usize {
         1
     } else {
         let remainder = value - mask;
-        1 + ((64 - remainder.leading_zeros()) as usize)
-            .div_ceil(7)
-            .max(1)
+        1 + (remainder.bit_width() as usize).div_ceil(7).max(1)
     }
 }
 

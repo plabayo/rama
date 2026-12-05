@@ -199,6 +199,10 @@ async fn rustls_enforces_platform_trust_and_chain_policies() {
     #[cfg(feature = "aws-lc")]
     let crypto = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     #[cfg(not(feature = "aws-lc"))]
+    #[expect(
+        deprecated,
+        reason = "the ring backend has no post-quantum key exchange"
+    )]
     let crypto = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let provider = RustlsTlsProvider::new(crypto);
     assert_trust_matrix(&provider, &provider).await;

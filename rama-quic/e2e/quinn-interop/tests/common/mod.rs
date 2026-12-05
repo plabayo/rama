@@ -173,19 +173,26 @@ pub fn rama_client_config_with_alpn(anchor: CertificateDer<'static>, alpn: &[u8]
         .expect("the client config is built")
 }
 
+/// quinn's own rustls stack runs on ring.
+#[expect(
+    deprecated,
+    reason = "the ring backend has no post-quantum key exchange"
+)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub fn quinn_server_config(auth: &ServerAuthData) -> quinn::ServerConfig {
     quinn_server_config_with_alpn(auth, ALPN)
 }
 
 pub fn quinn_server_config_with_alpn(auth: &ServerAuthData, alpn: &[u8]) -> quinn::ServerConfig {
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3 is supported")
-    .with_no_client_auth()
-    .with_single_cert(auth.cert_chain.clone(), auth.private_key.clone_key())
-    .expect("the identity is accepted");
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 is supported")
+        .with_no_client_auth()
+        .with_single_cert(auth.cert_chain.clone(), auth.private_key.clone_key())
+        .expect("the identity is accepted");
     tls.alpn_protocols = vec![alpn.to_vec()];
     quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("a QUIC server config"),
@@ -202,13 +209,11 @@ pub fn quinn_client_config_with_alpn(
 ) -> quinn::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(anchor).expect("the anchor is accepted");
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3 is supported")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 is supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     tls.alpn_protocols = vec![alpn.to_vec()];
     quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("a QUIC client config"),

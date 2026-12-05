@@ -126,7 +126,7 @@ just qa
 
 Before you can do this you do require the following to be installed:
 
-* `Rust`, version 1.96 or beyond: <https://rust-lang.org/tools/install/>
+* `Rust`, version 1.97 or beyond: <https://rust-lang.org/tools/install/>
 * `just` (to run _just_ (config) files): <https://just.systems/man/en/packages.html>
 
 What you will also need to have installed is:

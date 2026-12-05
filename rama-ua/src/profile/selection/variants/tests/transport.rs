@@ -294,3 +294,90 @@ fn flow_versions_skip_scopes_recorded_on_another_transport() {
     assert_eq!(held(Transport::QuicTls), (false, true, true));
     assert_eq!(held(Transport::Quic), (false, true, false));
 }
+
+/// A navigation in the form `version` sends it, without Fetch metadata.
+fn navigation(version: Version) -> FlowKey {
+    FlowKey::Http {
+        version,
+        method: Method::GET,
+        initiator: Some(RequestInitiator::Navigate),
+        fetch: None,
+        connection: ConnectionContext::default(),
+    }
+}
+
+#[test]
+fn flow_versions_hold_each_kind_only_under_the_versions_that_captured_it() {
+    let analysis = analysis_with(&[
+        websocket(Version::HTTP_11, true, None),
+        navigation(Version::HTTP_2),
+    ]);
+    let versions = FlowVersions::of(&analysis);
+    let held = |flow: &FlowKey| {
+        let versions = versions.of_flow(flow, Transport::TlsTcp).unwrap();
+        (versions.h1, versions.h2, versions.h3)
+    };
+    assert_eq!(held(&navigation(Version::HTTP_11)), (false, true, false));
+    assert_eq!(
+        held(&websocket(Version::HTTP_2, true, None)),
+        (true, false, false)
+    );
+}
+
+#[test]
+fn a_tcp_offer_narrows_to_the_one_version_holding_a_flow_of_the_request_kind() {
+    let tcp = CapabilitySet {
+        h1: true,
+        h2: true,
+        tls_tcp: true,
+        ..CapabilitySet::default()
+    };
+    let websocket_over_h1 = websocket(Version::HTTP_11, true, None);
+    for (flows, requested, expected) in [
+        (
+            vec![websocket_over_h1.clone(), navigation(Version::HTTP_2)],
+            navigation(Version::HTTP_2),
+            Some(Version::HTTP_2),
+        ),
+        (
+            vec![websocket_over_h1.clone(), navigation(Version::HTTP_2)],
+            websocket_over_h1,
+            Some(Version::HTTP_11),
+        ),
+        (
+            vec![navigation(Version::HTTP_11), navigation(Version::HTTP_2)],
+            navigation(Version::HTTP_2),
+            None,
+        ),
+    ] {
+        let database: UserAgentDatabase = [UserAgentProfile::from_captured(analysis_with(&flows))]
+            .into_iter()
+            .collect();
+        let selected = database
+            .select(
+                &SelectionRequest {
+                    client: ProfileSelector::default(),
+                    required: tcp,
+                    flow: requested.clone(),
+                    pins: VariantPins::default(),
+                },
+                ProfileSeed([1; 32]),
+                DrawKey([2; 32]),
+            )
+            .unwrap_or_else(|error| panic!("{requested:?}: {error}"));
+        let narrowed = selected.for_flow_version();
+        assert_eq!(
+            narrowed.as_ref().map(|(version, _)| *version),
+            expected,
+            "{requested:?}"
+        );
+        if let Some((version, narrowed)) = narrowed {
+            let required = narrowed.required();
+            assert_eq!(
+                (required.h1, required.h2),
+                (version == Version::HTTP_11, version == Version::HTTP_2)
+            );
+            assert!(required.tls_tcp);
+        }
+    }
+}

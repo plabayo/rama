@@ -78,9 +78,6 @@ impl QuicClientConfig {
         options: TlsOptions,
         verification: Option<&RustlsServerVerification>,
     ) -> Result<Self, TlsConfigError> {
-        // Initial packets always use AES-128-GCM, independently of the TLS cipher
-        // suites an application's native hook chooses to offer.
-        let fallback_initial = super::initial_suite_from_provider(&provider);
         let mut resolved_keylog = None;
         let mut pieces = RustlsTlsConnectorConfig::from_extensions(config.as_extensions());
         // Resolved once, so the native configuration logs to the sink its sessions lease.
@@ -111,6 +108,10 @@ impl QuicClientConfig {
         if native.enable_early_data && !options.early_data {
             return Err(TlsConfigError::EarlyDataNotEnabled);
         }
+        // Rustls protects initial packets with the AES-128-GCM suite the hook's
+        // provider offers, so a provider without it cannot carry QUIC.
+        let initial = super::initial_suite_from_provider(native.crypto_provider())
+            .ok_or(super::NoInitialCipherSuite { specific: false })?;
         // Validate the final hook result through Rustls's actual QUIC constructor.
         // Never consume tickets from the application's resumption cache in a probe.
         let mut probe = native.clone();
@@ -123,9 +124,6 @@ impl QuicClientConfig {
             Vec::new(),
         )
         .map_err(invalid_configuration)?;
-        let initial = super::initial_suite_from_provider(native.crypto_provider())
-            .or(fallback_initial)
-            .ok_or(super::NoInitialCipherSuite { specific: false })?;
         let mut config = Self::with_initial(Arc::new(native), initial)?;
         config.alpn_policy = options.alpn;
         config.client_sessions = options.client_sessions;
@@ -203,7 +201,10 @@ impl QuicServerConfig {
             return Err(TlsConfigError::EarlyDataNotEnabled);
         }
         let mut config = Self::try_from(Arc::new(native))?;
-        config.inner.check_quic().map_err(invalid_configuration)?;
+        config
+            .inner
+            .quic_initial_suite()
+            .map_err(invalid_configuration)?;
         config.alpn_policy = options.alpn;
         // Disabling 0-RTT must not discard an explicitly retained ticket
         // compatibility context: ordinary resumption can still use it.
@@ -1087,15 +1088,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chacha_only_hook_has_no_initial_cipher() {
+        let (mut client_tls, _) = configs();
+        let policy = client_tls.clone();
+        client_tls.set_modify_rustls_config(move |_| {
+            let mut provider = (*configured_provider()).clone();
+            provider.cipher_suites.retain(|suite| {
+                suite.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            });
+            RustlsTlsConnectorConfig::from_extensions(policy.as_extensions())
+                .try_into_client_config_with_provider(Arc::new(provider))
+        });
+        assert!(matches!(
+            QuicClientConfig::from_rama(&client_tls, configured_provider(), TlsOptions::default()),
+            Err(TlsConfigError::NoInitialCipherSuite(_))
+        ));
+    }
+
     #[tokio::test]
-    async fn chacha_only_hook_preserves_initial_encryption_and_negotiates_chacha() {
+    async fn chacha_first_hook_negotiates_chacha_with_aes_initial() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (mut client_tls, server_tls) = configs();
             let policy = client_tls.clone();
             client_tls.set_modify_rustls_config(move |_| {
                 let mut provider = (*configured_provider()).clone();
                 provider.cipher_suites.retain(|suite| {
-                    suite.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                    matches!(
+                        suite.suite(),
+                        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                            | rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                    )
+                });
+                provider.cipher_suites.sort_by_key(|suite| {
+                    suite.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
                 });
                 RustlsTlsConnectorConfig::from_extensions(policy.as_extensions())
                     .try_into_client_config_with_provider(Arc::new(provider))

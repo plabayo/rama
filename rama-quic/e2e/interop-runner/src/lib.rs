@@ -133,9 +133,11 @@ impl TestCase {
     }
 
     /// Whether this build's client can run the case. Offering a compatible version needs a TLS
-    /// backend that changes version mid-handshake, which only Boring does.
+    /// backend that changes version mid-handshake, and offering only ChaCha20 one that keeps
+    /// AES-128 for Initial packets outside the offer; only Boring does both.
     pub fn client_supported(self) -> bool {
-        !matches!(self, Self::ConnectionMigration) && (self != Self::V2 || cfg!(feature = "boring"))
+        self != Self::ConnectionMigration
+            && (!matches!(self, Self::V2 | Self::ChaCha20) || cfg!(feature = "boring"))
     }
 
     pub fn server_supported(self) -> bool {
