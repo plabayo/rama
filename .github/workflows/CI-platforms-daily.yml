@@ -4,7 +4,7 @@ name: CI (daily platforms)
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: stable
-  RUST_TOOLCHAIN_MSRV: 1.96.0
+  RUST_TOOLCHAIN_MSRV: 1.97.0
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
@@ -99,7 +99,7 @@ jobs:
       fail-fast: false
       matrix:
         toolchain:
-          - 1.96.0 # MSRV
+          - 1.97.0 # MSRV
         os:
           - macos-latest
           - windows-latest

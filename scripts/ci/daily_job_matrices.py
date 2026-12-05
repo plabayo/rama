@@ -32,15 +32,15 @@ QUIC_SLOTS = {
     ("macos-15", "stable", "boring"): "rama-macos-slot-4",
     ("macos-15", "stable", "rustls-ring"): "rama-macos-slot-0",
     ("macos-15", "stable", "rustls-aws-lc"): "rama-macos-slot-0",
-    ("macos-15", "1.96.0", "boring"): "rama-macos-slot-5",
-    ("macos-15", "1.96.0", "rustls-ring"): "rama-macos-slot-11",
-    ("macos-15", "1.96.0", "rustls-aws-lc"): "rama-macos-slot-11",
+    ("macos-15", "1.97.0", "boring"): "rama-macos-slot-5",
+    ("macos-15", "1.97.0", "rustls-ring"): "rama-macos-slot-11",
+    ("macos-15", "1.97.0", "rustls-aws-lc"): "rama-macos-slot-11",
     ("windows-latest", "stable", "boring"): "rama-windows-slot-6",
     ("windows-latest", "stable", "rustls-ring"): "rama-windows-slot-7",
     ("windows-latest", "stable", "rustls-aws-lc"): "rama-windows-slot-3",
-    ("windows-latest", "1.96.0", "boring"): "rama-windows-slot-2",
-    ("windows-latest", "1.96.0", "rustls-ring"): "rama-windows-slot-3",
-    ("windows-latest", "1.96.0", "rustls-aws-lc"): "rama-windows-slot-7",
+    ("windows-latest", "1.97.0", "boring"): "rama-windows-slot-2",
+    ("windows-latest", "1.97.0", "rustls-ring"): "rama-windows-slot-3",
+    ("windows-latest", "1.97.0", "rustls-aws-lc"): "rama-windows-slot-7",
 }
 
 
