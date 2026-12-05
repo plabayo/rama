@@ -11,6 +11,10 @@ use std::sync::Arc;
 #[test]
 fn rama_aws_lc_rejects_native_ring_configs() {
     let identity = server_identity();
+    #[expect(
+        deprecated,
+        reason = "the ring backend has no post-quantum key exchange"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots

@@ -306,7 +306,7 @@ items below are the main migration points, ordered roughly by how many users
 they affect. They are not an exhaustive symbol-by-symbol inventory; users with
 a broad public-API footprint should also inspect the `rama-0.4.0..rama-0.5.0`
 diff once the release tag is published. The minimum supported Rust version
-stays at 1.96 and the edition at 2024.
+is now 1.97 (was 1.96) and the edition stays at 2024.
 
 * **Graceful scopes replace `Executor`**: `rama::rt::Executor` and the
   `tokio-graceful` re-exports in `rama::graceful` (`Shutdown`, `ShutdownGuard`)
@@ -688,7 +688,9 @@ stays at 1.96 and the edition at 2024.
   re-exports rama-boring 0.9, a breaking release with soundness fixes and an
   updated BoringSSL.
 * **Network and CLI defaults**: `TCP_NODELAY` is on for TCP sockets Rama
-  creates (set `tcp_no_delay` in `SocketOptions` to change it). The proxy
+  creates (set `tcp_no_delay` in `SocketOptions` to change it), and on Linux,
+  Android and Apple platforms `TCP_NOTSENT_LOWAT` is 128 KiB
+  (`tcp_notsent_lowat`). The proxy
   started by `rama serve proxy` serves HTTP and SOCKS5 on `--bind` by default
   and no longer limits a connection's lifetime (`--timeout` defaults to `0`,
   was 8 s); pass `--protocol http` and `--timeout 8` for behaviour close to
@@ -956,7 +958,9 @@ as a compiled, compressed binary, so loading it only decodes.
     recovery of UDP forwarding after a network change (`DatagramRecovery`)
     (#1345, #1355).
   * Added binding a socket to an interface by index
-    (`SocketOptions::interface_index`) (#1355).
+    (`SocketOptions::interface_index`) (#1355), and `TcpInfo` to read a TCP
+    socket's RTT, windows and byte counters on Linux, Android, Apple
+    platforms and Windows.
   * Added `PostedRecv` (`rama_tcp::posted_recv`) to keep data a peer sent right
     before a TCP reset on Windows, and bounded lingering close for HTTP/1
     servers and `IoForwardService` (#1212).
@@ -1039,7 +1043,10 @@ as a compiled, compressed binary, so loading it only decodes.
   * The echo and fp services report HTTP/3 SETTINGS, QPACK and pseudo-header
     order, the QUIC first flight and transport parameters, TLS over QUIC, ECH
     acceptance, and how JA3, JA4 and PeetPrint compare with the recorded
-    profile for that user agent (#1258, #1281, #1286, #1354). With
+    profile for that user agent (#1258, #1281, #1286, #1354). The fp report
+    is grouped by layer, compares the offered and negotiated TLS parameters,
+    shows the HTTP/2 and HTTP/3 settings of both peers, and shows each
+    geolocation source in a popover (#1396). With
     `rama serve echo --ws`, WebSocket handshake responses carry the
     `x-rama-fingerprint-*` headers on HTTP/1.1, HTTP/2 and HTTP/3, and
     `--alt-svc-h2-bind` advertises an extra HTTP/2 listener through Alt-Svc.
@@ -1163,7 +1170,8 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added `CauseExt` (typed cause lookup, root cause, context fields),
     `ErrorList`, `CollectErrors`, caller locations on error context, and a
     runtime-independent `TimeoutError`; address races and DNS chains now keep
-    every failure (#1305, #1347).
+    every failure, and an `ErrorList` shows identical failures once with their
+    count (#1305, #1347).
   * Added `#[derive(ExtensionsRef)]`, applied across Rama's wrapper types, and
     `ExtensionsRef` for `RequestWriterService` and `ResponseWriterService` (#1307,
     by Maarten Deprez).
@@ -1219,6 +1227,11 @@ as a compiled, compressed binary, so loading it only decodes.
   By default only fields whose definitions allow trailers are sent;
   `ForbiddenTrailers` can allow more, as the MITM relays do by default, while
   framing, routing and connection fields are never sent (#1232).
+* SSE, JSON and WebSocket text use SIMD UTF-8 validation and a vectorized JSON
+  string scanner, and HTTP/1, HTML attributes, FastCGI and ICAP search bytes
+  instead of scanning them one by one (#1395).
+* An HTTP CONNECT proxy answers `403 Forbidden` when its own policy rejects the
+  target, `504` on a timeout and `502` otherwise.
 * Peeking no longer depends on timers: scopes and the other side of a bridge
   end a waiting peek, and `SniRouter`, the TLS, HTTP and SOCKS5 peek routers and
   the HAProxy layer accept a bridge as input (#1324, #1331, #1355).
@@ -1422,7 +1435,8 @@ as a compiled, compressed binary, so loading it only decodes.
   (#1359).
 * Fixed OpenTelemetry HTTP metrics leaking the active-request gauge on cancelled
   requests (#1194, by Brecht Stamper).
-* Updated wasmtime for RUSTSEC-2026-0325..0327, and rustls-webpki and
+* Updated wasmtime for RUSTSEC-2026-0325..0327 and RUSTSEC-2026-0633..0648
+  (wasmtime 51, hence MSRV 1.97), and rustls-webpki and
   webpki-roots for RUSTSEC-2026-0381, among other advisory updates; cargo-deny
   advisories now run daily.
 

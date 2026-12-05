@@ -72,8 +72,9 @@ Its output directory must be new.
 
 ## Results and limits
 
-- Rustls clients cannot perform the `v2` case's mid-handshake version switch.
-  Boring clients and all servers support it.
+- Rustls clients cannot perform the `v2` case's mid-handshake version switch, nor
+  offer only ChaCha20 in `chacha20`: Rustls requires the AES-128 suite of Initial
+  packets in the offer. Boring clients and all servers support both.
 - Pinned quic-go rejects `v2` and `ecn` in both roles, and `connectionmigration`
   as server. Unsupported cases require exit 127 from the declared endpoint.
 - The pinned migration checker rejects valid response-first probing; the quic-go

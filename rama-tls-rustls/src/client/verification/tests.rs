@@ -115,10 +115,13 @@ fn cold_default_is_offloaded_and_custom_verification_skips_it() {
             cache.server_verification(config.as_extensions()).unwrap(),
             None
         );
+        #[expect(
+            deprecated,
+            reason = "the ring backend has no post-quantum key exchange"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
         RustlsTlsConnectorConfig::from_extensions(config.as_extensions())
-            .try_into_client_config_with_provider(
-                Arc::new(rustls::crypto::ring::default_provider()),
-            )
+            .try_into_client_config_with_provider(Arc::new(provider))
             .unwrap();
         assert!(LazyLock::get(&NATIVE).is_none());
 

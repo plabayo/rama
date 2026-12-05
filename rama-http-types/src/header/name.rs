@@ -1262,8 +1262,8 @@ impl StandardName {
         let original = &mut buf[..lower.len()];
         original.copy_from_slice(lower);
         let mut upper = self.case.0;
-        while upper != 0 {
-            original[upper.trailing_zeros() as usize].make_ascii_uppercase();
+        while let Some(i) = upper.lowest_one() {
+            original[i as usize].make_ascii_uppercase();
             upper &= upper - 1;
         }
         original
@@ -1276,8 +1276,8 @@ impl StandardName {
 
         let mut value = String::from(self.as_str());
         let mut upper = self.case.0;
-        while upper != 0 {
-            let i = upper.trailing_zeros() as usize;
+        while let Some(i) = upper.lowest_one() {
+            let i = i as usize;
             value[i..=i].make_ascii_uppercase();
             upper &= upper - 1;
         }

@@ -1133,6 +1133,10 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(all(feature = "aws-lc", not(feature = "ring")))]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     #[cfg(feature = "ring")]
+    #[expect(
+        deprecated,
+        reason = "the ring backend has no post-quantum key exchange"
+    )]
     let provider = rustls::crypto::ring::default_provider();
     Arc::new(provider)
 }

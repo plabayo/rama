@@ -383,8 +383,8 @@ fn eval_selector(
     // Which prefixes complete at this element (bit 0 = empty prefix).
     let mut completed = 1u64;
     let mut pending = ready;
-    while pending != 0 {
-        let i = pending.trailing_zeros() as usize;
+    while let Some(i) = pending.lowest_one() {
+        let i = i as usize;
         pending &= pending - 1;
         if complex
             .parts

@@ -92,6 +92,13 @@ impl Provider {
             ),
             #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
             Self::Rustls => {
+                #[cfg_attr(
+                    not(feature = "aws-lc"),
+                    expect(
+                        deprecated,
+                        reason = "the ring backend has no post-quantum key exchange"
+                    )
+                )]
                 let provider = RustlsTlsProvider::new(Arc::new(rustls_crypto::default_provider()));
                 (
                     provider.client_config(client, options).unwrap(),

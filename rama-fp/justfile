@@ -51,9 +51,28 @@ device-firefox-android OUTPUT +VERSIONS:
     latest="$(curl -fsS https://product-details.mozilla.org/1.0/mobile_versions.json | jq -r .version)"
     downloads="$(mktemp -d)"
     trap 'rm -rf "$downloads"' EXIT
+    # An emulator can boot, or drop, without a working network; every cell then fails as the
+    # browser's offline page. Android validates the default network itself; toggling airplane
+    # mode makes it reconnect.
+    wait_for_network() {
+      for attempt in $(seq 1 24); do
+        if adb shell dumpsys connectivity | grep -Eq '(Capabilities: |&)VALIDATED([& ]|$)'; then
+          return 0
+        fi
+        if (( attempt % 6 == 0 )); then
+          adb shell cmd connectivity airplane-mode enable
+          sleep 2
+          adb shell cmd connectivity airplane-mode disable
+        fi
+        sleep 5
+      done
+      echo "the emulator has no validated network" >&2
+      return 1
+    }
     result=0
     receipts=()
     for version in {{VERSIONS}}; do
+      wait_for_network
       case "$version" in
         latest) version="$latest" ;;
         latest-*) version="$(( ${latest%%.*} - ${version#latest-} )).0" ;;

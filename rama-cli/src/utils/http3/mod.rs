@@ -232,16 +232,12 @@ impl HttpListeners {
 
 /// Bind QUIC on `addr` for HTTP/3, presenting the identity of `tls` and offering only `h3`.
 ///
+/// Connections start from `transport`, such as the room and idle timeout a MASQUE proxy's
+/// connections need; HTTP/3 limits are applied on top.
 /// Certificates issued per ClientHello are supported, sharing the issuer cache with `tls`;
 /// a client asking for one the cache lacks first proves its address with a Retry.
 /// The endpoint stays outside graceful shutdown, so HTTP/3 can drain its connections first;
 /// serve it with [`Http3Endpoints::serve`].
-pub async fn bind_http3(addr: SocketAddress, tls: &TlsServerConfig) -> Result<Endpoint, BoxError> {
-    bind_http3_with_capture(addr, tls, None, None, ServerSessionPolicy::Resume, false).await
-}
-
-/// [`bind_http3`] with connections starting from `transport`, such as the room and idle
-/// timeout a MASQUE proxy's connections need; HTTP/3 limits are applied on top.
 pub async fn bind_http3_with_transport(
     addr: SocketAddress,
     tls: &TlsServerConfig,
@@ -738,7 +734,9 @@ mod tests {
     /// their idle timeout.
     #[tokio::test]
     async fn shutting_served_endpoints_down_closes_their_connections() {
-        let endpoint = bind_http3(localhost(), &tls()).await.unwrap();
+        let endpoint = bind_http3_with_transport(localhost(), &tls(), TransportConfig::default())
+            .await
+            .unwrap();
         let addr = endpoint.local_addr().unwrap();
         let served = Http3Endpoints::default();
         served

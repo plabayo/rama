@@ -27,6 +27,10 @@ async fn runner_file_transfer_retry_and_http3() {
         "ecn",
         "connectionmigration",
     ] {
+        // Rustls clients cannot offer only ChaCha20; endpoint_contract covers their refusal.
+        if testcase == "chacha20" && !cfg!(feature = "boring") {
+            continue;
+        }
         let directory = TempDir::with_prefix("rama-runner-smoke-").await.unwrap();
         let root = directory.path();
         let www = root.join("www");
