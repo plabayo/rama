@@ -49,14 +49,12 @@ fn quinn_resuming_server_config(
     sessions: Arc<RecordingSessions>,
     early_data: bool,
 ) -> quinn::ServerConfig {
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3 is supported")
-    .with_no_client_auth()
-    .with_single_cert(auth.cert_chain.clone(), auth.private_key.clone_key())
-    .expect("the identity is accepted");
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(common::ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 is supported")
+        .with_no_client_auth()
+        .with_single_cert(auth.cert_chain.clone(), auth.private_key.clone_key())
+        .expect("the identity is accepted");
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.session_storage = sessions;
     tls.send_tls13_tickets = 1;
@@ -424,13 +422,11 @@ fn quinn_client_config_for(
 ) -> quinn::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(anchor).expect("the anchor is accepted");
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3 is supported")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(common::ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 is supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = scenario.offers_early_data;
     quinn::ClientConfig::new(Arc::new(
