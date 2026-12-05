@@ -487,30 +487,39 @@ async fn embedded_request_without_context_replays_a_navigation() {
     }
 }
 
-/// An embedded User-Agent whose only HTTP/1.1 captures are WebSocket handshakes, beside
+/// An embedded profile narrowed so its only HTTP/1.1 flows are WebSocket handshakes, beside
 /// HTTP/2 navigations.
-fn http2_only_page_profile() -> String {
-    let database = embedded_database();
-    database
+fn http2_only_page_profile() -> crate::profile::model::ua::UserAgentProfile {
+    let mut profile = embedded_database()
         .iter()
-        .find_map(|profile| {
-            let recorded = profile.recorded_request_headers();
-            let http1 = recorded
-                .iter()
-                .filter(|recorded| recorded.version == Version::HTTP_11);
-            let only_ws = http1.clone().count() > 0
-                && http1
-                    .clone()
-                    .all(|recorded| recorded.initiator == Some(RequestInitiator::Ws));
-            let navigates = recorded.iter().any(|recorded| {
-                recorded.version == Version::HTTP_2
-                    && recorded.initiator == Some(RequestInitiator::Navigate)
-            });
-            (only_ws && navigates)
-                .then(|| profile.ua_str().map(str::to_owned))
-                .flatten()
+        .find(|profile| {
+            let components = &profile.captured.as_ref().unwrap().components;
+            components.h2.is_some()
+                && components.tls_tcp.is_some()
+                && websocket_captured(profile, Version::HTTP_11)
         })
-        .expect("an embedded profile with only WebSocket captures over HTTP/1.1")
+        .cloned()
+        .expect("an embedded profile with an HTTP/1.1 WebSocket and HTTP/2 components");
+    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
+    let websocket: Box<[usize]> = analysis
+        .components
+        .h1
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&index| {
+            matches!(
+                analysis.scopes[index].flow,
+                Some(FlowKey::Http {
+                    initiator: Some(RequestInitiator::Ws),
+                    ..
+                })
+            )
+        })
+        .collect();
+    assert!(!websocket.is_empty());
+    analysis.components.h1 = Some(websocket);
+    profile
 }
 
 fn untargeted_navigation(user_agent: &str) -> Request<()> {
@@ -527,9 +536,11 @@ fn untargeted_navigation(user_agent: &str) -> Request<()> {
 
 #[tokio::test]
 async fn an_untargeted_request_selects_its_profile_for_the_version_it_negotiates() {
-    let user_agent = http2_only_page_profile();
+    let profile = http2_only_page_profile();
+    let user_agent = profile.ua_str().unwrap().to_owned();
+    let database = database_of(profile);
     let emitted = emulate_negotiated(
-        embedded(),
+        ProfileEmulateLayer::new(database.clone()),
         untargeted_navigation(&user_agent),
         Version::HTTP_2,
     )
@@ -549,18 +560,19 @@ async fn an_untargeted_request_selects_its_profile_for_the_version_it_negotiates
 
 #[tokio::test]
 async fn an_untargeted_page_request_offers_only_the_version_holding_page_flows() {
-    let user_agent = http2_only_page_profile();
+    let profile = http2_only_page_profile();
+    let user_agent = profile.ua_str().unwrap().to_owned();
+    let database = database_of(profile);
     // Only WebSocket handshakes were captured over HTTP/1.1: the offer holds HTTP/2 alone.
-    let (target, selected) =
-        selected_target(embedded_database(), untargeted_navigation(&user_agent))
-            .await
-            .unwrap();
+    let (target, selected) = selected_target(database.clone(), untargeted_navigation(&user_agent))
+        .await
+        .unwrap();
     assert_eq!(target, Some(Version::HTTP_2));
     assert_eq!(selected.as_deref(), Some(user_agent.as_str()));
     // A peer that picks HTTP/1.1 anyway is refused at the handshake, before any request
     // is drawn or sent, and never as a missing flow.
     let error = emulate_negotiated(
-        embedded(),
+        ProfileEmulateLayer::new(database.clone()),
         untargeted_navigation(&user_agent),
         Version::HTTP_11,
     )
@@ -574,7 +586,7 @@ async fn an_untargeted_page_request_offers_only_the_version_holding_page_flows()
     );
     // A discovered HTTP/1.1 alternative does not widen the selection either.
     let error = emulate_alternative(
-        embedded(),
+        ProfileEmulateLayer::new(database.clone()),
         untargeted_navigation(&user_agent),
         Version::HTTP_11,
     )
@@ -590,18 +602,22 @@ async fn an_untargeted_page_request_offers_only_the_version_holding_page_flows()
 
 #[tokio::test]
 async fn a_caller_target_or_alpn_is_not_narrowed_to_the_page_flow_version() {
-    let user_agent = http2_only_page_profile();
+    let profile = http2_only_page_profile();
+    let user_agent = profile.ua_str().unwrap().to_owned();
+    let database = database_of(profile);
     // An HTTP/1.1 target fails before connecting instead of drawing another profile.
     let request = untargeted_navigation(&user_agent);
     request
         .extensions()
         .insert(TargetHttpVersion(Version::HTTP_11));
-    let error = emulate(embedded(), request).await.unwrap_err();
+    let error = emulate(ProfileEmulateLayer::new(database.clone()), request)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("flow"), "{error}");
     // A caller offer of both versions stays as offered.
     let request = untargeted_navigation(&user_agent);
     request.extensions().insert(TlsAlpn::http_auto());
-    let (target, _) = selected_target(embedded_database(), request).await.unwrap();
+    let (target, _) = selected_target(database.clone(), request).await.unwrap();
     assert_eq!(target, None);
 }
 

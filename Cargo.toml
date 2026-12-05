@@ -244,7 +244,7 @@ regex = { version = "1.13", default-features = false }
 regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "meta", "perf", "std"] }
 ring = "0.17"
 rustc-hash = "2"
-rustls = { version = "0.23.47", default-features = false, features = ["logging", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "^1"
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std"] }
 rustversion = "1.0"
@@ -290,7 +290,7 @@ unicode-normalization = "0.1"
 uuid = "1.29"
 venndb = "0.7"
 want = "0.3.2"
-wasmtime = { version = "49.0.7", default-features = false }
+wasmtime = { version = "51.0.1", default-features = false }
 webpki-root-certs = "1.0"
 webpki-roots = "1.0.12"
 wildcard = "0.3"
