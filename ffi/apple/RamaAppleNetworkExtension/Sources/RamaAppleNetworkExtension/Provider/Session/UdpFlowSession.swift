@@ -179,7 +179,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
         self.flowId = ObjectIdentifier(flow)
         self.flowQueue = DispatchQueue(
             label: "rama.tproxy.udp.flow.\(UInt(bitPattern: ObjectIdentifier(flow)))",
-            qos: .utility)
+            qos: .default)
         self.ctx = UdpFlowContext()
         self.ctx.flowQueue = self.flowQueue
         self.flowQueue.setSpecific(key: self.flowQueueKey, value: 1)
@@ -837,16 +837,27 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 return
             }
 
+            let resolvePeer = { (endpoint: NWEndpoint) -> RamaUdpPeer? in
+                if let cached = ctx.lastReadPeer,
+                    cached.endpoint === endpoint || cached.endpoint.isEqual(endpoint)
+                {
+                    return cached.peer
+                }
+                let peer = ramaUdpPeer(from: endpoint)
+                ctx.lastReadPeer = (endpoint, peer)
+                return peer
+            }
             #if DEBUG || RAMA_TESTING
                 let mismatch = staged.forward(
                     to: session,
+                    resolvePeer: resolvePeer,
                     onMatchedEndpoint: { endpoint in
                         // Explicit test observation seam for strict endpoint
                         // pairing. Production Release omits this cache mutation.
                         ctx.writer?.setSentByEndpoint(endpoint)
                     })
             #else
-                let mismatch = staged.forward(to: session)
+                let mismatch = staged.forward(to: session, resolvePeer: resolvePeer)
             #endif
             if let mismatch, !ctx.endpointMismatchLogged {
                 ctx.endpointMismatchLogged = true

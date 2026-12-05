@@ -200,6 +200,22 @@ final class UdpClientWritePump: @unchecked Sendable {
     private let shared = Locked(UdpWriterSharedState())
     /// Serializes close with kernel submission without blocking Rust admission.
     private let writeSubmissionGate = Locked(())
+    /// Admitted replies waiting for one shared hop onto `queue`. Appended
+    /// under the admission lock, so drain order is admission order.
+    private struct Inbox {
+        var items: [PendingDatagram] = []
+        var drainScheduled = false
+    }
+    private let inbox = Locked(Inbox())
+    /// Replies of one flow nearly always share a peer: reuse its endpoint
+    /// instead of building strings and an NWHostEndpoint per datagram.
+    private struct PeerEndpointCache {
+        var host: [UInt8] = []
+        var port: UInt16 = 0
+        var scopeId: UInt32 = 0
+        var endpoint: NWEndpoint?
+    }
+    private let peerEndpointCache = Locked(PeerEndpointCache())
     /// Each pending entry pairs a reply datagram with the
     /// `sentBy` endpoint to use for `flow.writeDatagrams`. Capturing
     /// the endpoint AT ENQUEUE TIME (instead of reading the latest
@@ -360,10 +376,7 @@ final class UdpClientWritePump: @unchecked Sendable {
             allowsFallback: false,
             activityRecordedAtEntry: true
         ) {
-            (
-                dataFromView(view),
-                peerFromView(peerView)?.toNetworkExtensionEndpoint()
-            )
+            (dataFromView(view), cachedEndpoint(peerView))
         }
     }
 
@@ -455,8 +468,14 @@ final class UdpClientWritePump: @unchecked Sendable {
             // therefore reach the serial queue in the same order in which
             // their capacity slots were reserved. Constructing the lifetime
             // owner first means this block captures no raw `Data` alias.
-            queue.async {
-                self.acceptLocked(datagram)
+            let schedule = inbox.withLock { inbox -> Bool in
+                inbox.items.append(datagram)
+                guard !inbox.drainScheduled else { return false }
+                inbox.drainScheduled = true
+                return true
+            }
+            if schedule {
+                queue.async { self.drainInbox() }
             }
             return .accepted
         }
@@ -490,7 +509,41 @@ final class UdpClientWritePump: @unchecked Sendable {
         }
     }
 
-    private func acceptLocked(_ datagram: PendingDatagram) {
+    private func cachedEndpoint(_ view: RamaUdpPeerView) -> NWEndpoint? {
+        guard view.present, let ptr = view.host_utf8, view.host_utf8_len > 0 else {
+            return nil
+        }
+        let host = UnsafeBufferPointer(start: ptr, count: Int(view.host_utf8_len))
+        return peerEndpointCache.withLock { cache -> NWEndpoint? in
+            if let endpoint = cache.endpoint, cache.port == view.port,
+                cache.scopeId == view.scope_id, cache.host.elementsEqual(host)
+            {
+                return endpoint
+            }
+            guard let endpoint = peerFromView(view)?.toNetworkExtensionEndpoint() else {
+                return nil
+            }
+            cache = PeerEndpointCache(
+                host: Array(host), port: view.port, scopeId: view.scope_id,
+                endpoint: endpoint)
+            return endpoint
+        }
+    }
+
+    private func drainInbox() {
+        let items = inbox.withLock { inbox -> [PendingDatagram] in
+            inbox.drainScheduled = false
+            let items = inbox.items
+            inbox.items = []
+            return items
+        }
+        for datagram in items {
+            acceptLocked(datagram, flush: false)
+        }
+        flushLocked()
+    }
+
+    private func acceptLocked(_ datagram: PendingDatagram, flush: Bool = true) {
         guard phase != .closed,
             !shared.withLock({ $0.closed })
         else {
@@ -521,7 +574,7 @@ final class UdpClientWritePump: @unchecked Sendable {
                 )
             }
         }
-        flushLocked()
+        if flush { flushLocked() }
     }
 
     /// Stops new admission synchronously. Accepted dispatch blocks and queued

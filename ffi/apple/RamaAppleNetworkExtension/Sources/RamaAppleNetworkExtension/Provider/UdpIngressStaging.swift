@@ -383,7 +383,7 @@ final class UdpIngressGenerationStagingBudget: @unchecked Sendable {
         }
     #endif
     private let coordinatorQueue = DispatchQueue(
-        label: "rama.tproxy.udp.ingress-staging.coordinator", qos: .utility)
+        label: "rama.tproxy.udp.ingress-staging.coordinator", qos: .default)
     private let leaseTimer: DispatchSourceTimer
     private let automaticScheduling: Bool
     /// Datagrams each staging decision dropped, per cause.
@@ -1906,6 +1906,7 @@ final class UdpIngressStagedBatch: @unchecked Sendable {
     /// this nonescaping scope.
     func forward(
         to session: RamaUdpSessionHandle,
+        resolvePeer: (NWEndpoint) -> RamaUdpPeer? = ramaUdpPeer(from:),
         onMatchedEndpoint: ((NWEndpoint) -> Void)? = nil
     ) -> (datagrams: Int, endpoints: Int)? {
         withExtendedLifetime(self) {
@@ -1924,7 +1925,7 @@ final class UdpIngressStagedBatch: @unchecked Sendable {
                 let endpoint = payload.endpoints.flatMap { endpoints in
                     index < endpoints.count ? endpoints[index] : nil
                 }
-                let peer = endpoint.flatMap(ramaUdpPeer(from:))
+                let peer = endpoint.flatMap(resolvePeer)
                 #if DEBUG || RAMA_TESTING
                     if peer != nil, let endpoint {
                         onMatchedEndpoint?(endpoint)

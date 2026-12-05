@@ -144,4 +144,7 @@ final class UdpFlowContext: @unchecked Sendable {
     /// take the strict-paired-only code path (surplus datagrams
     /// get `peer = nil`).
     var endpointMismatchLogged: Bool = false
+    /// Last read endpoint and its parsed peer: parsing the
+    /// endpoint strings per datagram is a hot-path cost.
+    var lastReadPeer: (endpoint: NSObject, peer: RamaUdpPeer?)?
 }

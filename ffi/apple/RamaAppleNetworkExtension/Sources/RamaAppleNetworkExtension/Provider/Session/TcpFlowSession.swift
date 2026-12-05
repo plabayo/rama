@@ -114,7 +114,7 @@ final class TcpFlowSession<F: TcpFlowLike>: TcpFlowSessionAnchor, @unchecked Sen
         self.flowId = ObjectIdentifier(flow)
         self.flowQueue = DispatchQueue(
             label: "rama.tproxy.tcp.flow.\(UInt(bitPattern: ObjectIdentifier(flow)))",
-            qos: .utility)
+            qos: .default)
         self.ctx = TcpFlowContext()
         self.ctx.flowQueue = self.flowQueue
         // The context owns its own teardown (folded in from the former

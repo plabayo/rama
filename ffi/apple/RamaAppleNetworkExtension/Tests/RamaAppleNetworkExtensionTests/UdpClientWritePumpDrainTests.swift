@@ -184,6 +184,7 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
         pump.markOpened()
 
         pump.enqueue(tag(1), sentBy: ep())
+        queue.sync {}
         pump.enqueue(tag(2), sentBy: ep())
         queue.sync {}
         XCTAssertEqual(flow.writtenBatches.count, 1, "only the first write is in flight")
@@ -338,6 +339,8 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
             flow: flow, queue: queue, logger: { _ in }, onTerminalError: { _ in })
         pump.markOpened()
         pump.enqueue(tag(1), sentBy: ep())
+        queue.sync {}
+        // Admitted after the first write is in flight, so it waits.
         pump.enqueue(tag(2), sentBy: ep())
         queue.sync {}
 
@@ -953,9 +956,9 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
         }
         queue.sync {}
 
-        XCTAssertEqual(String(describing: flow.writtenBatches[0].sentBy[0]), String(describing: first))
-        XCTAssertTrue(flow.completePendingWrite(error: nil))
-        queue.sync {}
-        XCTAssertEqual(String(describing: flow.writtenBatches[0].sentBy[0]), String(describing: second))
+        // One coalesced write keeps each datagram's own endpoint.
+        XCTAssertEqual(
+            flow.writtenBatches[0].sentBy.map { String(describing: $0) },
+            [String(describing: first), String(describing: second)])
     }
 }
