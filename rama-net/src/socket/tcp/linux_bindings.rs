@@ -558,6 +558,14 @@ pub struct tcp_info {
     pub tcpi_total_rto: __u16,
     pub tcpi_total_rto_recoveries: __u16,
     pub tcpi_total_rto_time: __u32,
+    pub tcpi_received_ce: __u32,
+    pub tcpi_delivered_e1_bytes: __u32,
+    pub tcpi_delivered_e0_bytes: __u32,
+    pub tcpi_delivered_ce_bytes: __u32,
+    pub tcpi_received_e1_bytes: __u32,
+    pub tcpi_received_e0_bytes: __u32,
+    pub tcpi_received_ce_bytes: __u32,
+    pub _bitfield_2: __BindgenBitfieldUnit<[u8; 4usize]>,
 }
 impl tcp_info {
     #[inline]
@@ -726,6 +734,174 @@ impl tcp_info {
             let tcpi_fastopen_client_fail: u8 =
                 unsafe { ::core::mem::transmute(tcpi_fastopen_client_fail) };
             tcpi_fastopen_client_fail as u64
+        });
+        __bindgen_bitfield_unit
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn tcpi_ecn_mode(&self) -> __u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_2.get_const::<0usize, 2u8>() as u32) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_tcpi_ecn_mode(&mut self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_2.set_const::<0usize, 2u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn tcpi_ecn_mode_raw(this: *const Self) -> __u32 {
+        unsafe {
+            ::core::mem::transmute(
+                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 2u8>(
+                    ::core::ptr::addr_of!((*this)._bitfield_2),
+                ) as u32,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_tcpi_ecn_mode_raw(this: *mut Self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 2u8>(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_2),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn tcpi_accecn_opt_seen(&self) -> __u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_2.get_const::<2usize, 2u8>() as u32) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_tcpi_accecn_opt_seen(&mut self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_2.set_const::<2usize, 2u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn tcpi_accecn_opt_seen_raw(this: *const Self) -> __u32 {
+        unsafe {
+            ::core::mem::transmute(
+                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<2usize, 2u8>(
+                    ::core::ptr::addr_of!((*this)._bitfield_2),
+                ) as u32,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_tcpi_accecn_opt_seen_raw(this: *mut Self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<2usize, 2u8>(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_2),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn tcpi_accecn_fail_mode(&self) -> __u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_2.get_const::<4usize, 4u8>() as u32) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_tcpi_accecn_fail_mode(&mut self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_2.set_const::<4usize, 4u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn tcpi_accecn_fail_mode_raw(this: *const Self) -> __u32 {
+        unsafe {
+            ::core::mem::transmute(
+                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<4usize, 4u8>(
+                    ::core::ptr::addr_of!((*this)._bitfield_2),
+                ) as u32,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_tcpi_accecn_fail_mode_raw(this: *mut Self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<4usize, 4u8>(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_2),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn tcpi_options2(&self) -> __u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_2.get_const::<8usize, 24u8>() as u32) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_tcpi_options2(&mut self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_2.set_const::<8usize, 24u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn tcpi_options2_raw(this: *const Self) -> __u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<
+                8usize,
+                24u8,
+            >(::core::ptr::addr_of!((*this)._bitfield_2))
+                as u32)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_tcpi_options2_raw(this: *mut Self, val: __u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<8usize, 24u8>(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_2),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_2(
+        tcpi_ecn_mode: __u32,
+        tcpi_accecn_opt_seen: __u32,
+        tcpi_accecn_fail_mode: __u32,
+        tcpi_options2: __u32,
+    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit.set_const::<0usize, 2u8>({
+            let tcpi_ecn_mode: u32 = unsafe { ::core::mem::transmute(tcpi_ecn_mode) };
+            tcpi_ecn_mode as u64
+        });
+        __bindgen_bitfield_unit.set_const::<2usize, 2u8>({
+            let tcpi_accecn_opt_seen: u32 = unsafe { ::core::mem::transmute(tcpi_accecn_opt_seen) };
+            tcpi_accecn_opt_seen as u64
+        });
+        __bindgen_bitfield_unit.set_const::<4usize, 4u8>({
+            let tcpi_accecn_fail_mode: u32 =
+                unsafe { ::core::mem::transmute(tcpi_accecn_fail_mode) };
+            tcpi_accecn_fail_mode as u64
+        });
+        __bindgen_bitfield_unit.set_const::<8usize, 24u8>({
+            let tcpi_options2: u32 = unsafe { ::core::mem::transmute(tcpi_options2) };
+            tcpi_options2 as u64
         });
         __bindgen_bitfield_unit
     }
