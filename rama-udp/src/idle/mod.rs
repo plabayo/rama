@@ -51,12 +51,13 @@ impl From<Duration> for DatagramIdleTimeout {
 }
 
 impl DatagramIdleTimeout {
-    /// Set the bidirectional interval, clamped to at least the initial interval.
-    #[must_use]
-    #[inline(always)]
-    pub fn with_reply_timeout(mut self, timeout: Duration) -> Self {
-        self.replied = timeout.max(self.initial);
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Set the bidirectional interval, clamped to at least the initial interval.
+        #[inline(always)]
+        pub fn reply_timeout(mut self, timeout: Duration) -> Self {
+            self.replied = timeout.max(self.initial);
+            self
+        }
     }
 }
 

@@ -57,19 +57,20 @@ impl fmt::Debug for SharedPortEgressConfig {
 }
 
 impl SharedPortEgressConfig {
-    /// Allow replies from unregistered peers to `app` while a relay is active.
-    ///
-    /// The filter runs on the shared receive path and must return immediately.
-    /// The default denies all unmatched replies.
-    #[must_use]
-    #[inline(always)]
-    pub fn with_reply_filter(
-        mut self,
-        app: SocketAddress,
-        filter: impl Fn(&DatagramMetadata) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        self.unmatched = Some((app.into_canonical_ip_addr(), Box::new(filter)));
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Allow replies from unregistered peers to `app` while a relay is active.
+        ///
+        /// The filter runs on the shared receive path and must return immediately.
+        /// The default denies all unmatched replies.
+        #[inline(always)]
+        pub fn reply_filter(
+            mut self,
+            app: SocketAddress,
+            filter: impl Fn(&DatagramMetadata) -> bool + Send + Sync + 'static,
+        ) -> Self {
+            self.unmatched = Some((app.into_canonical_ip_addr(), Box::new(filter)));
+            self
+        }
     }
 
     /// Opt in to at most `limit` connected sockets on this port on Apple platforms.

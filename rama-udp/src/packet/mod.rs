@@ -196,26 +196,27 @@ impl<'a> SendDatagram<'a> {
         })
     }
 
-    /// Select the source IP, port and IPv6 zone from one socket address.
-    ///
-    /// IPv4-mapped IPv6 addresses are canonicalized to IPv4. An address
-    /// without a zone clears any previously selected source interface.
-    #[must_use]
-    #[inline(always)]
-    pub fn with_source_addr(mut self, address: SocketAddr) -> Self {
-        let address = address.into_canonical_ip_addr();
-        self.source_ip = Some(address.ip());
-        self.source_port = Some(address.port());
-        self.source_interface = match address {
-            SocketAddr::V6(v6) => NonZeroU32::new(v6.scope_id()).map(NonZeroU32::get),
-            SocketAddr::V4(_) => None,
-        };
-        self.options.set(SendDatagramOptions::SOURCE_ENDPOINT, true);
-        self.options.set(
-            SendDatagramOptions::SOURCE_INTERFACE,
-            self.source_interface.is_some(),
-        );
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Select the source IP, port and IPv6 zone from one socket address.
+        ///
+        /// IPv4-mapped IPv6 addresses are canonicalized to IPv4. An address
+        /// without a zone clears any previously selected source interface.
+        #[inline(always)]
+        pub fn source_addr(mut self, address: SocketAddr) -> Self {
+            let address = address.into_canonical_ip_addr();
+            self.source_ip = Some(address.ip());
+            self.source_port = Some(address.port());
+            self.source_interface = match address {
+                SocketAddr::V6(v6) => NonZeroU32::new(v6.scope_id()).map(NonZeroU32::get),
+                SocketAddr::V4(_) => None,
+            };
+            self.options.set(SendDatagramOptions::SOURCE_ENDPOINT, true);
+            self.options.set(
+                SendDatagramOptions::SOURCE_INTERFACE,
+                self.source_interface.is_some(),
+            );
+            self
+        }
     }
 
     /// Configured segment size.
