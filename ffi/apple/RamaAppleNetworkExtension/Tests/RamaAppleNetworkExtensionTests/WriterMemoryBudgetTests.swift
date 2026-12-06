@@ -706,11 +706,17 @@ final class WriterMemoryBudgetTests: XCTestCase {
                 udpPressureReserveItems: 2))
         XCTAssertTrue(budget.tryReserve(bytes: 768, items: 1))
         XCTAssertTrue(budget.tryReserve(bytes: 1, items: 1))
+        let initialCoordinatorTurn = DispatchSemaphore(value: 0)
+        budget.testAfterCoordinatorTurn = { initialCoordinatorTurn.signal() }
         let tcpGranted = expectation(description: "TCP eventually granted")
         let grantBox = Locked<WriterMemoryGrant?>(nil)
         let waiter = budget.waitForTcpCapacity(bytes: 256) { grant in
             grantBox.withLock { $0 = grant }
             tcpGranted.fulfill()
+        }
+        // The initial wake can otherwise contend with the try-only UDP setup.
+        guard initialCoordinatorTurn.wait(timeout: .now() + 3) == .success else {
+            return XCTFail("the coordinator did not inspect the initial TCP waiter")
         }
 
         let subcharged = DispatchSemaphore(value: 0)
@@ -730,7 +736,10 @@ final class WriterMemoryBudgetTests: XCTestCase {
             udpResult.withLock { $0 = admission }
             udpDone.fulfill()
         }
-        XCTAssertEqual(subcharged.wait(timeout: .now() + 3), .success)
+        guard subcharged.wait(timeout: .now() + 3) == .success else {
+            allowAggregate.signal()
+            return XCTFail("UDP did not acquire the initial pressure subcharge")
+        }
         XCTAssertNil(
             budget.tryReserveUdp(bytes: 1),
             "a contended coordinator must deny UDP admission immediately")

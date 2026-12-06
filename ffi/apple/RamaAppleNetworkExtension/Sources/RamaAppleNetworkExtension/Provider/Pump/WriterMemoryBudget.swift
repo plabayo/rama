@@ -893,6 +893,7 @@ final class WriterMemoryBudget: @unchecked Sendable {
         var testAfterRegularUdpReservation: (() -> Void)?
         var testAfterSettingReconfigurationGate: (() -> Void)?
         var testAfterReleaseBeforeCoordinatorKick: (() -> Void)?
+        var testAfterCoordinatorTurn: (() -> Void)?
         var testBeforePressureEventEnqueue: (() -> Void)?
         var testTcpTransitSnapshot: WriterMemorySnapshot {
             Self.unpack(rama_writer_budget_atomic_load(tcpTransitAtomic))
@@ -961,6 +962,9 @@ final class WriterMemoryBudget: @unchecked Sendable {
 
     private func runCoordinatorTurn() {
         let result = coordinator.withLock { driveLocked(&$0) }
+        #if DEBUG || RAMA_TESTING
+            testAfterCoordinatorTurn?()
+        #endif
         for (record, grant) in result.deliveries {
             record.onGrant(grant)
         }

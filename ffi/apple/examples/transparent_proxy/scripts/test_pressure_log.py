@@ -483,9 +483,15 @@ class PressureLogTests(unittest.TestCase):
         baseline = summarize_pressure_rows([(101, tick)], baseline_end_epoch=100)
         self.assertEqual(set(baseline["periodic_udp_drops"].values()), {0})
 
+        legacy = tick.replace(" writerContention=8", "")
+        self.assertIsNone(pressure_telemetry_issue(legacy))
+        legacy_summary = summarize_pressure_rows([(101, legacy)])
+        self.assertEqual(legacy_summary["periodic_udp_drops"]["writerContention"], 0)
+
         for malformed in (
             tick.replace("writerItems=1", "writerItems=x"),
-            tick.replace("rustEgressClosed=19", "rustEgressClosed=-1"),
+            tick.replace("writerContention=8", "writerContention=-1"),
+            tick.replace(f"rustEgressClosed={len(UDP_DROP_KEYS)}", "rustEgressClosed=-1"),
             tick.replace("writerBytes=2 ", ""),
             tick + f" udpDrops[{drops}]",
         ):
