@@ -218,6 +218,11 @@ fn shared_port_relay<const DIRECT: bool>(bencher: divan::Bencher, scenario: (usi
     reply_rounds(bencher, scenario, DIRECT, false, false);
 }
 
+#[divan::bench(consts = [false, true])]
+fn shared_port_single_peer<const DIRECT: bool>(bencher: divan::Bencher) {
+    reply_rounds(bencher, (1, 1200, false), DIRECT, false, false);
+}
+
 #[divan::bench]
 fn shared_port_ingress(bencher: divan::Bencher) {
     use rama::{

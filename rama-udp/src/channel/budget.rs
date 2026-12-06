@@ -73,31 +73,133 @@ impl Counter {
         }
     }
 
+    #[inline]
     pub(crate) fn take(&self, amount: usize) -> bool {
         if amount == 0 {
             return true;
         }
+        let Some(max_used) = self.limit.checked_sub(amount) else {
+            return false;
+        };
         let mut used = self.used.load(Ordering::Relaxed);
         loop {
-            let Some(total) = used
-                .checked_add(amount)
-                .filter(|total| *total <= self.limit)
-            else {
+            if used > max_used {
                 return false;
-            };
-            match self
-                .used
-                .compare_exchange_weak(used, total, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            }
+            match self.used.compare_exchange_weak(
+                used,
+                used + amount,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => return true,
                 Err(current) => used = current,
             }
         }
     }
 
+    #[inline]
     pub(crate) fn release(&self, amount: usize) {
         if amount != 0 {
             self.used.fetch_sub(amount, Ordering::Relaxed);
+        }
+    }
+}
+
+// Pack the local counts when both configured limits fit. One CAS reserves both
+// dimensions, and a receive releases both with one subtraction. Unusually large
+// limits keep the full usize range through the separate counters.
+pub(super) enum LocalBudget {
+    Packed {
+        used: AtomicUsize,
+        entry_bits: u32,
+        entry_mask: usize,
+        entry_limit: usize,
+        byte_limit: usize,
+    },
+    Split {
+        entries: Counter,
+        bytes: Counter,
+    },
+}
+
+impl LocalBudget {
+    pub(super) fn new(entries: NonZeroUsize, bytes: NonZeroUsize) -> Self {
+        let entry_bits = entries.bit_width().get();
+        if entry_bits <= bytes.leading_zeros() {
+            Self::Packed {
+                used: AtomicUsize::new(0),
+                entry_bits,
+                entry_mask: (1 << entry_bits) - 1,
+                entry_limit: entries.get(),
+                byte_limit: bytes.get(),
+            }
+        } else {
+            Self::Split {
+                entries: Counter::new(entries.get()),
+                bytes: Counter::new(bytes.get()),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn reserve(&self, len: usize) -> Result<(), AdmissionError> {
+        match self {
+            Self::Packed {
+                used,
+                entry_bits,
+                entry_mask,
+                entry_limit,
+                byte_limit,
+            } => {
+                let mut current = used.load(Ordering::Relaxed);
+                loop {
+                    if current & entry_mask >= *entry_limit {
+                        return Err(AdmissionError::Full);
+                    }
+                    if len > byte_limit - (current >> entry_bits) {
+                        return Err(AdmissionError::AssociationBytes);
+                    }
+                    let next = current + (len << entry_bits) + 1;
+                    match used.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(value) => current = value,
+                    }
+                }
+            }
+            Self::Split { entries, bytes } => {
+                if !entries.take(1) {
+                    return Err(AdmissionError::Full);
+                }
+                if !bytes.take(len) {
+                    entries.release(1);
+                    return Err(AdmissionError::AssociationBytes);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn release(&self, entries: usize, bytes: usize) {
+        match self {
+            Self::Packed {
+                used, entry_bits, ..
+            } => {
+                used.fetch_sub((bytes << entry_bits) + entries, Ordering::Relaxed);
+            }
+            Self::Split {
+                entries: entry_counter,
+                bytes: byte_counter,
+            } => {
+                byte_counter.release(bytes);
+                entry_counter.release(entries);
+            }
         }
     }
 }
@@ -114,8 +216,21 @@ pub(crate) enum AdmissionError {
 
 #[derive(Debug, Default)]
 pub(crate) struct Charge {
-    _demux: Option<QueueBudgetReservation>,
-    _shared: Option<QueueBudgetReservation>,
+    demux: Option<Arc<Counter>>,
+    shared: Option<Arc<Counter>>,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(counter) = &self.demux {
+            counter.release(self.bytes);
+        }
+        if let Some(counter) = &self.shared {
+            counter.release(self.bytes);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,18 +240,24 @@ pub(crate) struct QueueBudgets {
 }
 
 impl QueueBudgets {
+    #[inline]
     pub(crate) fn reserve(&self, len: usize) -> Result<Charge, AdmissionError> {
-        let demux = match &self.demux {
-            Some(budget) => Some(budget.try_reserve(len).ok_or(AdmissionError::DemuxBytes)?),
-            None => None,
-        };
-        let shared = match &self.shared {
-            Some(budget) => Some(budget.try_reserve(len).ok_or(AdmissionError::SharedBytes)?),
-            None => None,
-        };
-        Ok(Charge {
-            _demux: demux,
-            _shared: shared,
-        })
+        let mut charge = Charge::default();
+        if len != 0 {
+            charge.bytes = len;
+            if let Some(budget) = &self.demux {
+                if !budget.0.take(len) {
+                    return Err(AdmissionError::DemuxBytes);
+                }
+                charge.demux = Some(budget.0.clone());
+            }
+            if let Some(budget) = &self.shared {
+                if !budget.0.take(len) {
+                    return Err(AdmissionError::SharedBytes);
+                }
+                charge.shared = Some(budget.0.clone());
+            }
+        }
+        Ok(charge)
     }
 }

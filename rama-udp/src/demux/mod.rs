@@ -37,10 +37,8 @@ use crate::{
     DatagramCapabilities, DatagramChannelConfig, DatagramChannelSocket, DatagramError,
     DatagramIngress, DatagramMetadata, DatagramSender, DatagramSocket, RetainedDatagram,
     SendDatagram, SharedQueueBudget,
-    channel::{
-        budget::{Charge, QueueBudgets},
-        validate_slots,
-    },
+    channel::budget::{Charge, QueueBudgets},
+    meta::validate_slots,
 };
 
 mod budget;

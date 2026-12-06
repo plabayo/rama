@@ -24,6 +24,16 @@ pub const MAX_UDP_PAYLOAD_IPV4: usize = 65_507;
 /// This is an implementation ceiling, not a path MTU.
 pub const MAX_UDP_PAYLOAD_IPV6: usize = 65_527;
 
+pub(crate) fn validate_slots(buffers: usize, metadata: usize) -> Result<(), DatagramError> {
+    if buffers != metadata {
+        return Err(DatagramError::ReceiveSlotMismatch { buffers, metadata });
+    }
+    if buffers == 0 {
+        return Err(DatagramError::EmptyReceiveBatch);
+    }
+    Ok(())
+}
+
 /// Receive time together with the clock domain used by its producer.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 #[non_exhaustive]
@@ -147,6 +157,7 @@ impl DatagramMetadata {
     /// Every consumer that inspects, segments or forwards a receive uses this one check, so
     /// they agree on which entries are usable. Receives report a segment size only for a
     /// coalesced group, so one of at least `len` is invalid, as for a segmented send.
+    #[inline]
     pub fn validate(&self, capacity: usize) -> Result<(), InvalidDatagramMetadata> {
         if self.truncated {
             return Err(InvalidDatagramMetadata::Truncated);

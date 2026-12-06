@@ -119,6 +119,20 @@ fn reservations_cover_usize_and_release_across_threads() {
 }
 
 #[test]
+fn local_reservations_support_full_width_limits() {
+    let budget = LocalBudget::new(n(2), NonZeroUsize::MAX);
+    budget.reserve(usize::MAX).unwrap();
+    assert!(matches!(
+        budget.reserve(1),
+        Err(AdmissionError::AssociationBytes)
+    ));
+    budget.reserve(0).unwrap();
+    assert!(matches!(budget.reserve(0), Err(AdmissionError::Full)));
+    budget.release(2, usize::MAX);
+    budget.reserve(usize::MAX).unwrap();
+}
+
+#[test]
 fn in_flight_payload_does_not_hold_up_other_producers_or_the_consumer() {
     let budget = SharedQueueBudget::new(n(4));
     let (mut socket, ingress) =

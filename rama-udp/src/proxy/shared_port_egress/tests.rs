@@ -92,6 +92,63 @@ fn app_send(produce: &DatagramIngress, app: SocketAddress, payload: &[u8]) {
 }
 
 #[tokio::test]
+async fn unmatched_replies_expose_metadata_only_to_the_filter() {
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let bound = origin.local_addr().unwrap();
+    let registered = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = registered.local_addr().unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other_address = other.local_addr().unwrap();
+    let app = SocketAddress::local_ipv4(23);
+    let (replies, mut rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let (observed, mut metadata) = mpsc::unbounded_channel();
+    let egress = Arc::new(
+        SharedPortEgress::new(
+            origin,
+            sender.clone(),
+            WeakScope::detached(),
+            SharedPortEgressConfig::default().with_reply_filter(app, move |packet| {
+                observed.send(*packet).unwrap();
+                packet.peer == other_address
+            }),
+        )
+        .unwrap(),
+    );
+    let (ingress, relay) = association(&egress, peer, app, sender);
+    app_send(&ingress, app, b"open");
+    timeout(Duration::from_secs(3), async {
+        registered.recv_from(&mut [0; 4]).await.unwrap();
+        registered
+            .send_to(b"known", SocketAddr::from(bound))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), (app, peer, b"known".to_vec()));
+        assert_matches!(metadata.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        other
+            .send_to(b"other", SocketAddr::from(bound))
+            .await
+            .unwrap();
+        let packet = metadata.recv().await.unwrap();
+        assert_eq!(packet.local, bound);
+        assert_eq!(packet.peer, other_address);
+        assert_eq!((packet.len, packet.original_len), (5, 5));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            (app, other_address, b"other".to_vec())
+        );
+        drop(ingress);
+        relay.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn ingress_prefix_from_another_app_is_not_forwarded() {
     use crate::{PrefixedDatagramSocket, RetainedDatagram};
     use rama_core::bytes::Bytes;
@@ -241,20 +298,16 @@ fn scoped_registration_churn_and_filter_are_generation_safe() {
         original_len: 1,
         ..DatagramMetadata::empty()
     };
+    let unmatched = || {
+        let (app, filter) = filter.as_ref()?;
+        filter(&metadata).then_some(*app)
+    };
     let first = Registration::new(&routes, v4, app, None);
     let second = Registration::new(&routes, v4, app, None);
     assert!(first.replaced.is_cancelled());
     let old = first.generation;
     drop(first);
-    dispatch(
-        &routes,
-        filter.as_ref(),
-        &mut sender,
-        v4,
-        Some(old),
-        &metadata,
-        b"x",
-    );
+    dispatch(&routes, unmatched, &mut sender, v4, Some(old), None, b"x");
     assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
     for i in 1..128 {
@@ -270,48 +323,24 @@ fn scoped_registration_churn_and_filter_are_generation_safe() {
         let registration = Registration::new(&routes, zone, app, None);
         dispatch(
             &routes,
-            None,
+            || None,
             &mut sender,
             zone,
             Some(registration.generation),
-            &metadata,
+            None,
             b"x",
         );
         assert_eq!(rx.try_recv().unwrap(), (app, zone, b"x".to_vec()));
     }
 
     let guard = routes.lock();
-    dispatch(
-        &routes,
-        filter.as_ref(),
-        &mut sender,
-        v4,
-        None,
-        &metadata,
-        b"x",
-    );
+    dispatch(&routes, unmatched, &mut sender, v4, None, None, b"x");
     drop(guard);
     assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    dispatch(
-        &routes,
-        filter.as_ref(),
-        &mut sender,
-        global,
-        None,
-        &metadata,
-        b"x",
-    );
+    dispatch(&routes, unmatched, &mut sender, global, None, None, b"x");
     assert_eq!(rx.try_recv().unwrap(), (app, global, b"x".to_vec()));
     drop(second);
-    dispatch(
-        &routes,
-        filter.as_ref(),
-        &mut sender,
-        global,
-        None,
-        &metadata,
-        b"x",
-    );
+    dispatch(&routes, unmatched, &mut sender, global, None, None, b"x");
     assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 }
 
@@ -361,14 +390,14 @@ async fn shared_segments_keep_empty_datagrams_and_short_tails() {
         &mut RejectSegmentation(sender.clone()),
         app,
         peer.into(),
-        &metadata,
+        metadata.segment_size,
         b"abcdefg"
     ));
     assert!(send_to_app(
         &mut sender.clone(),
         app,
         peer.into(),
-        &DatagramMetadata::empty(),
+        None,
         b""
     ));
     timeout(Duration::from_secs(3), async {
@@ -454,14 +483,14 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
             let mut bytes = [0; 1];
             poll_fn(|cx| {
                 let mut delivered = false;
-                let progressed = readers.poll(cx, |peer, generation, metadata, payload| {
+                let progressed = readers.poll(cx, |peer, generation, stride, payload| {
                     dispatch(
                         &routes,
-                        None,
+                        || None,
                         &mut sender.clone(),
                         peer,
                         Some(generation),
-                        metadata,
+                        stride,
                         payload,
                     );
                     delivered = true;

@@ -153,6 +153,10 @@ fn measure(
         .unwrap();
     if std::env::var_os("RAMA_UDP_PACKET_LATENCY").is_some() {
         const SAMPLES: usize = 20_000;
+        for _ in 0..1024 {
+            let input = inputs();
+            runtime.block_on(async { run(input) });
+        }
         let mut samples = Vec::with_capacity(SAMPLES);
         for _ in 0..SAMPLES {
             let input = inputs();

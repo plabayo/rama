@@ -29,8 +29,9 @@ use rama_net::{
 
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    IcmpErrorReceiver, ReceiveTimestamp, SendDatagram, UdpSocket, meta::MAX_UDP_PAYLOAD_IPV4,
-    meta::MAX_UDP_PAYLOAD_IPV6, sys,
+    IcmpErrorReceiver, ReceiveTimestamp, SendDatagram, UdpSocket,
+    meta::{MAX_UDP_PAYLOAD_IPV4, MAX_UDP_PAYLOAD_IPV6, validate_slots},
+    sys,
 };
 
 /// Packet-oriented Tokio UDP socket with portable ancillary metadata.
@@ -156,15 +157,26 @@ impl UdpPacketSocket {
         }
     }
 
-    pub(crate) fn poll_recv_from(
+    pub(crate) fn poll_recv_raw(
         &self,
         cx: &mut Context<'_>,
         buffers: &mut [IoSliceMut<'_>],
-        metadata: &mut [DatagramMetadata],
-        peers: &mut [SocketAddr],
+        metadata: &mut [sys::RecvMeta],
     ) -> Poll<Result<usize, DatagramError>> {
-        self.primary
-            .poll_recv_impl(cx, buffers, metadata, |index, peer| peers[index] = peer)
+        debug_assert_eq!(buffers.len(), metadata.len());
+        debug_assert!(!buffers.is_empty());
+        self.primary.poll_recv_raw(cx, buffers, metadata)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn poll_recv_from_plain(
+        &self,
+        cx: &mut Context<'_>,
+        payload: &mut [u8],
+    ) -> Poll<Result<(usize, SocketAddr), DatagramError>> {
+        let mut buffer = tokio::io::ReadBuf::new(payload);
+        let peer = ready!(self.primary.io.poll_recv_from(cx, &mut buffer))?;
+        Poll::Ready(Ok((buffer.filled().len(), peer)))
     }
 
     #[cfg(target_vendor = "apple")]
@@ -483,66 +495,20 @@ impl PacketSocket {
         }
     }
 
-    fn poll_recv_impl(
+    #[inline]
+    fn poll_recv_raw(
         &self,
         cx: &mut Context<'_>,
         buffers: &mut [IoSliceMut<'_>],
-        metadata: &mut [DatagramMetadata],
-        mut record_peer: impl FnMut(usize, SocketAddr),
+        metadata: &mut [sys::RecvMeta],
     ) -> Poll<Result<usize, DatagramError>> {
-        if buffers.len() != metadata.len() {
-            return Poll::Ready(Err(DatagramError::ReceiveSlotMismatch {
-                buffers: buffers.len(),
-                metadata: metadata.len(),
-            }));
-        }
-        if buffers.is_empty() {
-            return Poll::Ready(Err(DatagramError::EmptyReceiveBatch));
-        }
-
-        let count = buffers.len().min(sys::BATCH_SIZE);
-        let mut raw_metadata = [sys::RecvMeta::default(); sys::BATCH_SIZE];
         loop {
-            if let Err(error) = ready!(self.io.poll_recv_ready(cx)) {
-                return Poll::Ready(Err(error.into()));
-            }
-
-            let result = self.io.try_io(Interest::READABLE, || {
-                self.io
-                    .recv(&mut buffers[..count], &mut raw_metadata[..count])
-            });
+            ready!(self.io.poll_recv_ready(cx))?;
+            let result = self
+                .io
+                .try_io(Interest::READABLE, || self.io.recv(buffers, metadata));
             match result {
-                Ok(received) => {
-                    let bound = match self.receive_bound_address() {
-                        Ok(address) => address,
-                        Err(error) => return Poll::Ready(Err(error.into())),
-                    };
-                    for index in 0..received {
-                        let raw = raw_metadata[index];
-                        record_peer(index, raw.addr);
-                        let local = receive_local_address(bound, raw.dst_ip);
-                        let segment_size = receive_segment_size(raw);
-                        metadata[index] = DatagramMetadata {
-                            len: raw.len,
-                            original_len: raw.original_len,
-                            segment_size,
-                            peer: raw.addr.into_canonical_ip_addr().into(),
-                            local,
-                            original_destination: raw
-                                .original_destination
-                                .map(|address| address.into_canonical_ip_addr().into()),
-                            interface_index: raw.interface_index,
-                            #[cfg(target_os = "linux")]
-                            mark: raw.mark,
-                            #[cfg(not(target_os = "linux"))]
-                            mark: None,
-                            ecn: raw.ecn,
-                            timestamp: raw.timestamp.map(ReceiveTimestamp::UnixEpoch),
-                            truncated: raw.truncated,
-                        };
-                    }
-                    return Poll::Ready(Ok(received));
-                }
+                Ok(received) => return Poll::Ready(Ok(received)),
                 Err(error) if is_would_block(&error) => {}
                 // A burst of absorbed ICMP errors: try again after other tasks ran.
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -573,7 +539,15 @@ impl DatagramSocket for PacketSocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        self.poll_recv_impl(cx, buffers, metadata, |_, _| {})
+        validate_slots(buffers.len(), metadata.len())?;
+        let count = buffers.len().min(sys::BATCH_SIZE);
+        let mut raw = [sys::RecvMeta::default(); sys::BATCH_SIZE];
+        let received = ready!(self.poll_recv_raw(cx, &mut buffers[..count], &mut raw[..count]))?;
+        let bound = self.receive_bound_address()?;
+        for (metadata, raw) in metadata.iter_mut().zip(&raw[..received]) {
+            *metadata = receive_metadata(bound, raw);
+        }
+        Poll::Ready(Ok(received))
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -911,10 +885,25 @@ fn receive_local_address(bound: SocketAddr, destination_ip: Option<IpAddr>) -> S
         .into()
 }
 
-fn receive_segment_size(metadata: sys::RecvMeta) -> Option<NonZeroUsize> {
-    (metadata.stride < metadata.original_len)
-        .then(|| NonZeroUsize::new(metadata.stride))
-        .flatten()
+pub(crate) fn receive_metadata(bound: SocketAddr, raw: &sys::RecvMeta) -> DatagramMetadata {
+    DatagramMetadata {
+        len: raw.len,
+        original_len: raw.original_len,
+        segment_size: raw.segment_size(),
+        peer: raw.addr.into_canonical_ip_addr().into(),
+        local: receive_local_address(bound, raw.dst_ip),
+        original_destination: raw
+            .original_destination
+            .map(|address| address.into_canonical_ip_addr().into()),
+        interface_index: raw.interface_index,
+        #[cfg(target_os = "linux")]
+        mark: raw.mark,
+        #[cfg(not(target_os = "linux"))]
+        mark: None,
+        ecn: raw.ecn,
+        timestamp: raw.timestamp.map(ReceiveTimestamp::UnixEpoch),
+        truncated: raw.truncated,
+    }
 }
 
 // Keep platform error classification in the socket backend. A shared capability decrease
@@ -1519,7 +1508,7 @@ mod tests {
             truncated: true,
             ..sys::RecvMeta::default()
         };
-        assert_eq!(receive_segment_size(truncated), None);
+        assert_eq!(truncated.segment_size(), None);
 
         let coalesced = sys::RecvMeta {
             len: 8,
@@ -1527,7 +1516,7 @@ mod tests {
             stride: 3,
             ..sys::RecvMeta::default()
         };
-        assert_eq!(receive_segment_size(coalesced), NonZeroUsize::new(3));
+        assert_eq!(coalesced.segment_size(), NonZeroUsize::new(3));
     }
 
     #[tokio::test]

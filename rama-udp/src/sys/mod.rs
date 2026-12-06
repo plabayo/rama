@@ -9,6 +9,7 @@
 
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     time::Duration,
 };
 
@@ -96,6 +97,14 @@ pub(crate) struct RecvMeta {
     pub(crate) original_destination: Option<SocketAddr>,
     pub(crate) timestamp: Option<Duration>,
     pub(crate) truncated: bool,
+}
+
+impl RecvMeta {
+    pub(crate) fn segment_size(&self) -> Option<NonZeroUsize> {
+        (self.stride < self.original_len)
+            .then(|| NonZeroUsize::new(self.stride))
+            .flatten()
+    }
 }
 
 impl Default for RecvMeta {

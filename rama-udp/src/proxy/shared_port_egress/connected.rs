@@ -171,7 +171,7 @@ impl Readers {
     pub(super) fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        mut dispatch: impl FnMut(SocketAddr, u64, &DatagramMetadata, &[u8]),
+        mut dispatch: impl FnMut(SocketAddr, u64, Option<NonZeroUsize>, &[u8]),
     ) -> bool {
         let installed = if let Poll::Ready(Some(reader)) = self.queue.poll_recv(cx) {
             let generation = reader.ready.generation;
@@ -195,25 +195,19 @@ impl Readers {
         }
 
         let retire = with_scratch(1, |scratch| {
-            let mut metadata = [DatagramMetadata::empty()];
-            let mut peer = [reader.peer];
-            match reader.socket.poll_recv_from(
+            let mut metadata = [sys::RecvMeta::default()];
+            match reader.socket.poll_recv_raw(
                 &mut cx,
                 &mut [IoSliceMut::new(scratch)],
                 &mut metadata,
-                &mut peer,
             ) {
                 Poll::Pending => false,
                 Poll::Ready(Ok(1)) => {
-                    if metadata[0].validate(scratch.len()).is_ok()
-                        && scoped_peer(peer[0], metadata[0].interface_index) == reader.peer
+                    let raw = &metadata[0];
+                    if let Some(payload) = complete_payload(scratch, raw)
+                        && scoped_peer(raw.addr, raw.interface_index) == reader.peer
                     {
-                        dispatch(
-                            reader.peer,
-                            ready.generation,
-                            &metadata[0],
-                            &scratch[..metadata[0].len],
-                        );
+                        dispatch(reader.peer, ready.generation, raw.segment_size(), payload);
                     }
                     // More packets can already be queued. Give other ready legs a turn first.
                     ready.wake_by_ref();

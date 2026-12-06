@@ -372,9 +372,14 @@ impl UdpSocketState {
         meta: &mut [RecvMeta],
     ) -> io::Result<usize> {
         let _ = self.gro_segments;
+        let recv = if bufs.len() == 1 {
+            recv_single
+        } else {
+            recv_via_recvmmsg
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         for _ in 0..errqueue::ABSORBED_PER_RECEIVE {
-            match recv_via_recvmmsg(&socket.0, bufs, meta) {
+            match recv(&socket.0, bufs, meta) {
                 // The queued report carries this error: receive the datagrams behind it.
                 Err(error) if self.icmp_reports.active() && errqueue::is_queued_error(&error) => {}
                 result => return result,
@@ -383,7 +388,7 @@ impl UdpSocketState {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         return Err(io::ErrorKind::Interrupted.into());
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        recv_via_recvmmsg(&socket.0, bufs, meta)
+        recv(&socket.0, bufs, meta)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -875,19 +880,7 @@ unsafe fn recv_via_recvmmsg_with(
     Ok(msg_count as usize)
 }
 
-#[cfg(any(
-    test,
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    target_os = "fuchsia",
-    target_os = "redox",
-    target_os = "hurd",
-    target_os = "solaris",
-    target_os = "illumos",
-    target_vendor = "apple"
-))]
-pub(crate) fn recv_single(
+fn recv_single(
     io: &SockRef<'_>,
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [RecvMeta],
@@ -907,18 +900,6 @@ pub(crate) fn recv_single(
     unsafe { recv_single_with(bufs, meta, receive) }
 }
 
-#[cfg(any(
-    test,
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    target_os = "fuchsia",
-    target_os = "redox",
-    target_os = "hurd",
-    target_os = "solaris",
-    target_os = "illumos",
-    target_vendor = "apple"
-))]
 /// Receive one datagram through `receive`, retrying on `EINTR`, and decode what it reports.
 ///
 /// # Safety

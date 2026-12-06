@@ -725,7 +725,11 @@ fn report_rtt(label: &str, transfer: &mut impl FnMut()) {
         *round = start.elapsed();
     }
     rounds.sort_unstable();
-    eprintln!("{label} batch p99 {:?}", rounds[2027]);
+    eprintln!(
+        "{label} p50={}ns p99={}ns",
+        rounds[rounds.len() / 2].as_nanos(),
+        rounds[rounds.len() * 99 / 100].as_nanos(),
+    );
 }
 
 fn demux_config(associations: usize) -> DemuxConfig {

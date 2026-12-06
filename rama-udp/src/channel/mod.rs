@@ -5,6 +5,7 @@ use std::{
     fmt,
     future::Future as _,
     io::{self, IoSliceMut},
+    net::IpAddr,
     num::{NonZeroU8, NonZeroUsize},
     pin::Pin,
     sync::{Arc, Weak},
@@ -23,12 +24,12 @@ use rama_net::{
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) mod budget;
-use budget::{AdmissionError, Charge, Counter, QueueBudgets};
+use budget::{AdmissionError, Charge, LocalBudget, QueueBudgets};
 pub use budget::{QueueBudgetReservation, SharedQueueBudget};
 
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    RetainedDatagram,
+    EcnCodepoint, ReceiveTimestamp, meta::validate_slots,
 };
 
 /// Entry and payload limits and the receive profile of a [`DatagramChannelSocket`].
@@ -125,23 +126,98 @@ impl From<AdmissionError> for DatagramIngressError {
 
 struct Queued {
     _charge: Charge,
-    datagram: RetainedDatagram,
+    payload: Bytes,
+    metadata: QueuedMetadata,
+}
+
+#[derive(Clone, Copy)]
+struct QueuedMetadata {
+    original_len: usize,
+    segment_size: Option<NonZeroUsize>,
+    local: SocketAddress,
+    original_destination: Option<SocketAddress>,
+    interface_index: Option<u32>,
+    mark: Option<u32>,
+    ecn: Option<EcnCodepoint>,
+    timestamp: Option<ReceiveTimestamp>,
+    truncated: bool,
+    mapped_peer: bool,
+}
+
+impl QueuedMetadata {
+    #[inline]
+    fn new(metadata: DatagramMetadata, channel_peer: SocketAddress) -> Self {
+        let DatagramMetadata {
+            len: _,
+            original_len,
+            segment_size,
+            peer,
+            local,
+            original_destination,
+            interface_index,
+            mark,
+            ecn,
+            timestamp,
+            truncated,
+        } = metadata;
+        debug_assert!(peer == channel_peer || metadata.is_from(channel_peer));
+        Self {
+            original_len,
+            segment_size,
+            local,
+            original_destination,
+            interface_index,
+            mark,
+            ecn,
+            timestamp,
+            truncated,
+            mapped_peer: peer != channel_peer,
+        }
+    }
+
+    #[inline]
+    fn restore(&self, len: usize, mut peer: SocketAddress) -> DatagramMetadata {
+        // Admission accepts either representation of an IPv4 peer. Preserve the
+        // caller's representation so mapped and unmapped packets still group separately.
+        if self.mapped_peer
+            && let IpAddr::V4(ip) = peer.ip_addr
+        {
+            peer.ip_addr = ip.to_ipv6_mapped().into();
+        }
+        DatagramMetadata {
+            len,
+            original_len: self.original_len,
+            segment_size: self.segment_size,
+            peer,
+            local: self.local,
+            original_destination: self.original_destination,
+            interface_index: self.interface_index,
+            mark: self.mark,
+            ecn: self.ecn,
+            timestamp: self.timestamp,
+            truncated: self.truncated,
+        }
+    }
+
+    #[inline]
+    fn can_coalesce(&self, next: &Self) -> bool {
+        next.segment_size.is_none()
+            && self.mapped_peer == next.mapped_peer
+            && self.local == next.local
+            && self.original_destination == next.original_destination
+            && self.interface_index == next.interface_index
+            && self.mark == next.mark
+            && self.ecn == next.ecn
+            && self.timestamp == next.timestamp
+            && self.truncated == next.truncated
+    }
 }
 
 struct Queue {
-    // The counters also cover producers in flight and the receiver's lookahead.
     tx: mpsc::UnboundedSender<Queued>,
-    entries: Counter,
-    bytes: Counter,
+    // This also covers producers in flight and the receiver's lookahead.
+    local: LocalBudget,
     budgets: QueueBudgets,
-}
-
-impl Queue {
-    #[inline]
-    fn release(&self, entries: usize, bytes: usize) {
-        self.bytes.release(bytes);
-        self.entries.release(entries);
-    }
 }
 
 struct Producer {
@@ -220,18 +296,12 @@ impl DatagramIngress {
         if metadata.segment_size.is_some() && metadata.segment_count() > self.0.max_segments {
             return Err(AdmissionError::Invalid);
         }
-        if !queue.entries.take(1) {
-            return Err(AdmissionError::Full);
-        }
+        queue.local.reserve(metadata.len)?;
         let mut local = LocalReservation {
-            queue: Some(&queue),
+            budget: Some(&queue.local),
             entries: 1,
-            bytes: 0,
+            bytes: metadata.len,
         };
-        if !queue.bytes.take(metadata.len) {
-            return Err(AdmissionError::AssociationBytes);
-        }
-        local.bytes = metadata.len;
         let charge = match charge {
             Some(charge) => charge,
             None => queue.budgets.reserve(metadata.len)?,
@@ -241,13 +311,14 @@ impl DatagramIngress {
             return Err(AdmissionError::Invalid);
         }
         let queued = Queued {
-            datagram: RetainedDatagram { metadata, payload },
             _charge: charge,
+            payload,
+            metadata: QueuedMetadata::new(metadata, self.0.peer),
         };
         // Publication can wake the receiver before send returns.
-        local.queue = None;
+        local.budget = None;
         if let Err(undelivered) = queue.tx.send(queued) {
-            queue.release(1, metadata.len);
+            queue.local.release(1, metadata.len);
             drop(undelivered);
         }
         Ok(())
@@ -255,15 +326,15 @@ impl DatagramIngress {
 }
 
 struct LocalReservation<'a> {
-    queue: Option<&'a Queue>,
+    budget: Option<&'a LocalBudget>,
     entries: usize,
     bytes: usize,
 }
 
 impl Drop for LocalReservation<'_> {
     fn drop(&mut self) {
-        if let Some(queue) = self.queue {
-            queue.release(self.entries, self.bytes);
+        if let Some(budget) = self.budget {
+            budget.release(self.entries, self.bytes);
         }
     }
 }
@@ -278,7 +349,7 @@ struct ReceiveQueue {
 impl ReceiveQueue {
     #[inline]
     fn release(&self, entries: usize, bytes: usize) {
-        self.queue.release(entries, bytes);
+        self.queue.local.release(entries, bytes);
     }
 
     #[inline]
@@ -336,8 +407,7 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
         let (last_tx, last) = oneshot::channel();
         let queue = Arc::new(Queue {
             tx,
-            entries: Counter::new(config.entries.get()),
-            bytes: Counter::new(config.bytes.get()),
+            local: LocalBudget::new(config.entries, config.bytes),
             budgets: config.budgets,
         });
         let peer = peer.into_canonical_ip_addr();
@@ -395,19 +465,19 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
                 Poll::Pending if count == 0 => return Poll::Pending,
                 _ => break,
             };
-            if self.reject_truncated && entry.datagram.payload.len() > buffer.len() {
+            if self.reject_truncated && entry.payload.len() > buffer.len() {
                 if count != 0 {
                     queue.lookahead = Some(entry);
                     break;
                 }
-                let len = entry.datagram.payload.len();
+                let len = entry.payload.len();
                 queue.release(1, len);
                 return Poll::Ready(Err(DatagramError::PayloadTooLarge {
                     len,
                     max: buffer.len(),
                 }));
             }
-            *output = receive(queue, cx, buffer, entry, self.coalesce);
+            *output = receive(queue, cx, buffer, entry, self.coalesce, self.peer);
             count += 1;
         }
         Poll::Ready(Ok(count))
@@ -430,16 +500,6 @@ impl<S: Send + 'static> Socket for DatagramChannelSocket<S> {
     fn peer_addr(&self) -> io::Result<SocketAddress> {
         Ok(self.peer)
     }
-}
-
-pub(crate) fn validate_slots(buffers: usize, metadata: usize) -> Result<(), DatagramError> {
-    if buffers != metadata {
-        return Err(DatagramError::ReceiveSlotMismatch { buffers, metadata });
-    }
-    if buffers == 0 {
-        return Err(DatagramError::EmptyReceiveBatch);
-    }
-    Ok(())
 }
 
 impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
@@ -473,7 +533,7 @@ impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
         while count < limit.get() {
             match queue.poll_entry(cx) {
                 Poll::Ready(Some(entry)) => {
-                    queue.release(1, entry.datagram.payload.len());
+                    queue.release(1, entry.payload.len());
                     count += 1;
                 }
                 Poll::Ready(None) if count == 0 => return Poll::Ready(Err(DatagramError::Closed)),
@@ -508,23 +568,22 @@ fn receive(
     buffer: &mut [u8],
     entry: Queued,
     max_segments: u8,
+    peer: SocketAddress,
 ) -> DatagramMetadata {
-    let mut metadata = entry.datagram.metadata;
-    let len = metadata.len.min(buffer.len());
-    if len == metadata.len
+    let payload_len = entry.payload.len();
+    let len = payload_len.min(buffer.len());
+    if len == payload_len
         && max_segments > 1
-        && metadata.segment_size.is_none()
+        && entry.metadata.segment_size.is_none()
         && let Some(stride) = NonZeroUsize::new(len)
     {
-        return coalesce(queue, cx, buffer, entry, stride, max_segments);
+        return coalesce(queue, cx, buffer, entry, stride, max_segments, peer);
     }
 
-    queue.release(1, metadata.len);
-    buffer[..len].copy_from_slice(&entry.datagram.payload[..len]);
-    if len != metadata.len {
-        metadata.len = len;
-        metadata.truncated = true;
-    }
+    queue.release(1, payload_len);
+    buffer[..len].copy_from_slice(&entry.payload[..len]);
+    let mut metadata = entry.metadata.restore(len, peer);
+    metadata.truncated |= len != payload_len;
     metadata
 }
 
@@ -536,14 +595,15 @@ fn coalesce(
     first: Queued,
     stride: NonZeroUsize,
     max_segments: u8,
+    peer: SocketAddress,
 ) -> DatagramMetadata {
     let mut consumed = LocalReservation {
-        queue: Some(&queue.queue),
+        budget: Some(&queue.queue.local),
         entries: 1,
         bytes: stride.get(),
     };
-    let mut metadata = first.datagram.metadata;
-    buffer[..consumed.bytes].copy_from_slice(&first.datagram.payload);
+    let first_metadata = first.metadata;
+    buffer[..consumed.bytes].copy_from_slice(&first.payload);
     drop(first);
     while consumed.entries < usize::from(max_segments) && consumed.bytes < buffer.len() {
         // The first entry consumed any lookahead. Closure or a temporarily
@@ -551,11 +611,11 @@ fn coalesce(
         let Poll::Ready(Some(next)) = queue.rx.poll_recv(cx) else {
             break;
         };
-        let len = next.datagram.metadata.len;
+        let len = next.payload.len();
         if len == 0
             || len > stride.get()
             || len > buffer.len() - consumed.bytes
-            || !same_metadata(&metadata, &next.datagram.metadata)
+            || !first_metadata.can_coalesce(&next.metadata)
         {
             queue.lookahead = Some(next);
             break;
@@ -563,42 +623,17 @@ fn coalesce(
         let start = consumed.bytes;
         consumed.bytes += len;
         consumed.entries += 1;
-        buffer[start..consumed.bytes].copy_from_slice(&next.datagram.payload);
+        buffer[start..consumed.bytes].copy_from_slice(&next.payload);
         if len < stride.get() {
             break;
         }
     }
+    let mut metadata = first_metadata.restore(consumed.bytes, peer);
     if consumed.entries > 1 {
-        metadata.len = consumed.bytes;
         metadata.original_len = consumed.bytes;
         metadata.segment_size = Some(stride);
     }
     metadata
-}
-
-fn same_metadata(a: &DatagramMetadata, b: &DatagramMetadata) -> bool {
-    let DatagramMetadata {
-        len: _,
-        original_len: _,
-        segment_size,
-        peer,
-        local,
-        original_destination,
-        interface_index,
-        mark,
-        ecn,
-        timestamp,
-        truncated,
-    } = a;
-    *segment_size == b.segment_size
-        && *peer == b.peer
-        && *local == b.local
-        && *original_destination == b.original_destination
-        && *interface_index == b.interface_index
-        && *mark == b.mark
-        && *ecn == b.ecn
-        && *timestamp == b.timestamp
-        && *truncated == b.truncated
 }
 
 #[cfg(test)]

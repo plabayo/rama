@@ -19,7 +19,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::{
     DatagramActivity, DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender,
     DatagramSocket, SendDatagram, SendFailure, UdpPacketSender, UdpPacketSocket, UdpSocketConfig,
-    demux::needs_zone, is_datagram_too_large, sys,
+    demux::needs_zone, is_datagram_too_large, packet_socket::receive_metadata, sys,
 };
 
 #[cfg(target_vendor = "apple")]
@@ -115,13 +115,12 @@ impl SharedPortEgress {
     /// `Pending` or send failure and continues reading. Dropping this handle or cancelling
     /// the scope closes the pump and its origin socket.
     pub fn new(
-        mut socket: UdpPacketSocket,
+        socket: UdpPacketSocket,
         to_app: impl DatagramSender,
         scope: WeakScope,
         config: SharedPortEgressConfig,
     ) -> Result<Self, DatagramError> {
         let local = socket.shared_port_addr()?;
-        socket.cache_bound_address()?;
         let hold = scope.into_scope().ok_or(DatagramError::Closed)?;
         let origin = Arc::new(socket.create_sender());
         let routes = Arc::new(Mutex::new(Routes::default()));
@@ -138,7 +137,7 @@ impl SharedPortEgress {
             unmatched: config.unmatched,
             slots: 1,
             full: false,
-            ipv4: local.is_ipv4(),
+            local,
             #[cfg(target_vendor = "apple")]
             connected: readers,
             _origin: origin,
@@ -352,7 +351,7 @@ struct ReplyPump<S> {
     unmatched: Option<(SocketAddress, Box<ReplyFilter>)>,
     slots: usize,
     full: bool,
-    ipv4: bool,
+    local: SocketAddr,
     #[cfg(target_vendor = "apple")]
     connected: Option<connected::Readers>,
     _origin: Arc<UdpPacketSender>,
@@ -361,9 +360,73 @@ struct ReplyPump<S> {
 
 impl<S: DatagramSender> ReplyPump<S> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), DatagramError>> {
-        let primary = with_scratch(self.slots, |scratch| {
+        let primary = self.poll_primary(cx);
+        #[cfg(target_vendor = "apple")]
+        if let Some(readers) = &mut self.connected
+            && !matches!(primary, Poll::Ready(Err(_)))
+            && readers.poll(cx, |peer, generation, stride, payload| {
+                dispatch(
+                    &self.routes,
+                    || None,
+                    &mut self.to_app,
+                    peer,
+                    Some(generation),
+                    stride,
+                    payload,
+                );
+            })
+        {
+            return Poll::Ready(Ok(()));
+        }
+        primary
+    }
+
+    fn poll_primary(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), DatagramError>> {
+        #[cfg(target_vendor = "apple")]
+        if self.local.is_ipv4() && self.unmatched.is_none() {
+            return self.poll_primary_ipv4(cx);
+        }
+        if self.slots == 1 {
+            self.poll_primary_slots::<1>(cx)
+        } else {
+            self.poll_primary_slots::<{ sys::BATCH_SIZE }>(cx)
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn poll_primary_ipv4(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), DatagramError>> {
+        // Darwin delivers one packet per slot. The full-size IPv4 buffer cannot
+        // truncate, and registered IPv4 routes need neither a zone nor ancillary data.
+        with_scratch(1, |scratch| {
+            match ready!(self.socket.poll_recv_from_plain(cx, scratch)) {
+                Ok((len, peer @ SocketAddr::V4(_))) => {
+                    dispatch(
+                        &self.routes,
+                        || None,
+                        &mut self.to_app,
+                        peer,
+                        None,
+                        None,
+                        &scratch[..len],
+                    );
+                }
+                Ok(_) => {}
+                Err(DatagramError::Io(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if sys::is_datagram_receive_error(&error) => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+            Poll::Ready(Ok(()))
+        })
+    }
+
+    fn poll_primary_slots<const SLOTS: usize>(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), DatagramError>> {
+        let count = self.slots.min(SLOTS);
+        with_scratch(count, |scratch| {
             let mut chunks = scratch.as_chunks_mut::<SLOT_BYTES>().0.iter_mut();
-            let mut buffers: [IoSliceMut<'_>; sys::BATCH_SIZE] = std::array::from_fn(|_| {
+            let mut buffers: [IoSliceMut<'_>; SLOTS] = std::array::from_fn(|_| {
                 IoSliceMut::new(
                     chunks
                         .next()
@@ -371,15 +434,11 @@ impl<S: DatagramSender> ReplyPump<S> {
                         .unwrap_or_default(),
                 )
             });
-            let mut metadata = [DatagramMetadata::empty(); sys::BATCH_SIZE];
-            let mut peers = [SocketAddr::from(([0, 0, 0, 0], 0)); sys::BATCH_SIZE];
-            let count = self.slots;
+            let mut metadata = [sys::RecvMeta::default(); SLOTS];
             let buffers = &mut buffers[..count];
             let metadata = &mut metadata[..count];
 
-            let receive = self
-                .socket
-                .poll_recv_from(cx, buffers, metadata, &mut peers);
+            let receive = self.socket.poll_recv_raw(cx, buffers, metadata);
 
             let result = match receive {
                 Poll::Pending => {
@@ -399,45 +458,37 @@ impl<S: DatagramSender> ReplyPump<S> {
             }
             self.full = received == count;
 
-            for ((buffer, metadata), peer) in buffers.iter().zip(metadata).zip(peers).take(received)
-            {
-                if metadata.validate(buffer.len()).is_ok() {
-                    let peer = scoped_peer(peer, metadata.interface_index);
-                    if peer.is_ipv4() != self.ipv4 {
-                        continue;
-                    }
-                    dispatch(
-                        &self.routes,
-                        self.unmatched.as_ref(),
-                        &mut self.to_app,
-                        peer,
-                        None,
-                        metadata,
-                        &buffer[..metadata.len],
-                    );
+            for (buffer, raw) in buffers.iter().zip(&metadata[..received]) {
+                let Some(payload) = complete_payload(buffer, raw) else {
+                    continue;
+                };
+                let peer = scoped_peer(raw.addr, raw.interface_index);
+                if peer.is_ipv4() != self.local.is_ipv4() {
+                    continue;
                 }
-            }
-            Poll::Ready(Ok(()))
-        });
-        #[cfg(target_vendor = "apple")]
-        if let Some(readers) = &mut self.connected
-            && !matches!(primary, Poll::Ready(Err(_)))
-            && readers.poll(cx, |peer, generation, metadata, payload| {
                 dispatch(
                     &self.routes,
-                    self.unmatched.as_ref(),
+                    || {
+                        let (app, filter) = self.unmatched.as_ref()?;
+                        filter(&receive_metadata(self.local, raw)).then_some(*app)
+                    },
                     &mut self.to_app,
                     peer,
-                    Some(generation),
-                    metadata,
+                    None,
+                    raw.segment_size(),
                     payload,
                 );
-            })
-        {
-            return Poll::Ready(Ok(()));
-        }
-        primary
+            }
+            Poll::Ready(Ok(()))
+        })
     }
+}
+
+fn complete_payload<'a>(buffer: &'a [u8], raw: &sys::RecvMeta) -> Option<&'a [u8]> {
+    if raw.truncated || raw.len != raw.original_len {
+        return None;
+    }
+    buffer.get(..raw.len)
 }
 
 fn scoped_peer(address: SocketAddr, interface: Option<u32>) -> SocketAddr {
@@ -476,11 +527,11 @@ fn with_scratch<T>(slots: usize, use_bytes: impl FnOnce(&mut [u8]) -> T) -> T {
 
 fn dispatch(
     routes: &Mutex<Routes>,
-    unmatched: Option<&(SocketAddress, Box<ReplyFilter>)>,
+    unmatched: impl FnOnce() -> Option<SocketAddress>,
     to_app: &mut impl DatagramSender,
     peer: SocketAddr,
     generation: Option<u64>,
-    metadata: &DatagramMetadata,
+    stride: Option<NonZeroUsize>,
     payload: &[u8],
 ) {
     let Some(registry) = routes.try_lock() else {
@@ -492,18 +543,15 @@ fn dispatch(
         }
         None if generation.is_none() && !registry.peers.is_empty() => {
             drop(registry);
-            let Some((app, filter)) = unmatched else {
-                return;
-            };
-            if filter(metadata) {
-                send_to_app(to_app, *app, peer, metadata, payload);
+            if let Some(app) = unmatched() {
+                send_to_app(to_app, app, peer, stride, payload);
             }
             return;
         }
         _ => return,
     };
     drop(registry);
-    if send_to_app(to_app, app, peer, metadata, payload)
+    if send_to_app(to_app, app, peer, stride, payload)
         && let Some(activity) = activity
     {
         activity.record_reply();
@@ -514,7 +562,7 @@ fn send_to_app(
     to_app: &mut impl DatagramSender,
     app: SocketAddress,
     peer: SocketAddr,
-    metadata: &DatagramMetadata,
+    stride: Option<NonZeroUsize>,
     payload: &[u8],
 ) -> bool {
     let zone = match peer {
@@ -528,9 +576,13 @@ fn send_to_app(
             .maybe_with_source_interface(zone)
     };
     let mut cx = Context::from_waker(Waker::noop());
-    if let Some(stride) = metadata.segment_size
-        && can_segment(to_app.capabilities(), app, metadata, stride)
-    {
+    let Some(stride) = stride else {
+        return matches!(
+            to_app.poll_send(&mut cx, &packet(payload)),
+            Poll::Ready(Ok(()))
+        );
+    };
+    if can_segment(to_app.capabilities(), app, payload.len(), stride) {
         match to_app.poll_send(&mut cx, &packet(payload).with_segment_size(stride)) {
             Poll::Ready(Ok(())) => return true,
             Poll::Ready(Err(error)) if can_split(&error) => {}
@@ -538,7 +590,7 @@ fn send_to_app(
         }
     }
     let mut accepted = false;
-    for segment in metadata.segments(payload) {
+    for segment in payload.chunks(stride.get()) {
         accepted |= matches!(
             to_app.poll_send(&mut cx, &packet(segment)),
             Poll::Ready(Ok(()))
@@ -555,7 +607,7 @@ fn send_to_origin(
 ) -> Result<(), DatagramError> {
     let destination = peer.into();
     if let Some(stride) = metadata.segment_size {
-        if can_segment(origin.capabilities(), destination, metadata, stride) {
+        if can_segment(origin.capabilities(), destination, payload.len(), stride) {
             let packet = SendDatagram::new(destination, payload).with_segment_size(stride);
             match origin.try_send_to(&packet, peer) {
                 Ok(()) => return Ok(()),
@@ -612,10 +664,10 @@ fn ignore_packet_error(error: DatagramError) -> Result<(), DatagramError> {
 fn can_segment(
     caps: DatagramCapabilities,
     destination: SocketAddress,
-    metadata: &DatagramMetadata,
+    len: usize,
     stride: NonZeroUsize,
 ) -> bool {
-    metadata.segment_count() <= caps.max_send_segments
+    len.div_ceil(stride.get()) <= caps.max_send_segments
         && stride.get() <= caps.max_payload_for(destination)
 }
 
