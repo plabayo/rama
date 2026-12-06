@@ -401,7 +401,7 @@ final class WriterMemoryBudget: @unchecked Sendable {
     private let onPressureEvent: @Sendable (WriterMemoryPressureEvent) -> Void
     private let coordinator = Locked(CoordinatorState())
     private let coordinatorQueue = DispatchQueue(
-        label: "rama.tproxy.writer-memory.coordinator", qos: .utility)
+        label: "rama.tproxy.writer-memory.coordinator", qos: .default)
 
     init(
         policy: WriterMemoryPolicy = .default,

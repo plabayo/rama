@@ -70,6 +70,7 @@ final class UdpFlowSessionTests: XCTestCase {
         fx.session.ctx.writer?.markOpened()
         let endpoint = NWHostEndpoint(hostname: "127.0.0.1", port: "53")
         fx.session.ctx.writer?.enqueue(Data("one".utf8), sentBy: endpoint)
+        fx.session.flowQueue.sync {}
         fx.session.ctx.writer?.enqueue(Data("two".utf8), sentBy: endpoint)
         fx.session.flowQueue.sync {}
 
