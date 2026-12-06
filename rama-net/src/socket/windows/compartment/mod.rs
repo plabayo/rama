@@ -8,10 +8,13 @@ use windows_sys::Win32::{
 
 use crate::socket::{
     SocketOptions,
-    compartment::{Start, Workers},
+    compartment::{Start, Workers, contain_panic},
     core::Socket,
     opts::Domain,
 };
+
+mod impersonation;
+pub(in crate::socket) use impersonation::Impersonation;
 
 static WORKERS: Workers<16> = Workers::new(Duration::from_secs(30), enter, launch);
 
@@ -62,9 +65,11 @@ fn launch(start: Start) -> io::Result<()> {
     /// The callback owns `context`, a pointer from `Box::into_raw` for one `Start`.
     /// The pool must call this callback exactly once for that pointer.
     unsafe extern "system" fn spawn(_: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
-        // SAFETY: on success the pool transfers this Box to exactly one callback.
-        let start = unsafe { Box::from_raw(context.cast::<Start>()) };
-        start.spawn_or_fail();
+        contain_panic(|| {
+            // SAFETY: on success the pool transfers this Box to exactly one callback.
+            let start = unsafe { Box::from_raw(context.cast::<Start>()) };
+            start.spawn_or_fail();
+        });
     }
 
     // Only the dedicated thread enters the compartment. The system callback

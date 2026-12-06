@@ -5,6 +5,7 @@ use std::{
     fmt,
     io::{self, IoSliceMut},
     num::NonZeroUsize,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -15,7 +16,10 @@ use rama_core::{
 };
 use rama_net::{address::SocketAddress, stream::Socket};
 
-use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSocket};
+use crate::{
+    DatagramActivity, DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSocket,
+    IdleDatagramSocket,
+};
 
 /// A datagram read before its socket was handed on, kept with its receive metadata.
 #[derive(Debug, Clone)]
@@ -61,6 +65,15 @@ impl<S: fmt::Debug> fmt::Debug for PrefixedDatagramSocket<S> {
             .field("inner", &self.inner)
             .field("retained", &self.prefix.len())
             .finish()
+    }
+}
+
+impl<S> PrefixedDatagramSocket<IdleDatagramSocket<S>> {
+    /// Borrow the association's activity handle for a separate reply path.
+    #[must_use]
+    #[inline(always)]
+    pub fn activity(&self) -> &Arc<DatagramActivity> {
+        self.inner.activity()
     }
 }
 

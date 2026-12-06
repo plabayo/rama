@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     io, mem,
     num::NonZeroU32,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicU32, Ordering},
     thread,
     time::Duration,
@@ -11,12 +12,43 @@ use crate::socket::{SocketOptions, core::Socket, opts::Domain};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 
+#[cfg(windows)]
+use super::windows::compartment::Impersonation;
+
 const QUEUE_LIMIT: usize = 8;
 
 struct Job {
     options: SocketOptions,
     domain: Domain,
     reply: oneshot::Sender<io::Result<Socket>>,
+    #[cfg(windows)]
+    impersonation: Option<Impersonation>,
+}
+
+impl Job {
+    fn open(&self) -> io::Result<Socket> {
+        #[cfg(windows)]
+        let _impersonation = self
+            .impersonation
+            .as_ref()
+            .map(Impersonation::apply)
+            .transpose()?;
+        self.options.build_socket_here(self.domain)
+    }
+
+    #[inline(always)]
+    fn notify(self, result: io::Result<Socket>) {
+        contain_panic(|| drop(self.reply.send(result)));
+    }
+}
+
+/// A caller's waker can panic, and dropping its panic payload can panic again.
+#[inline(always)]
+#[expect(clippy::mem_forget, reason = "a panic payload can panic when dropped")]
+pub(super) fn contain_panic(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        mem::forget(payload);
+    }
 }
 
 pub(super) struct Workers<const N: usize> {
@@ -48,17 +80,31 @@ impl<const N: usize> Workers<N> {
         options: &SocketOptions,
         domain: Domain,
     ) -> io::Result<oneshot::Receiver<io::Result<Socket>>> {
-        if let Some(slot) = self.find(id)
-            && let Some(result) = slot.submit(id, options, domain)?
-        {
-            return Ok(result);
+        // Capture the submitting thread's context before publishing the job or
+        // acquiring a queue lock.
+        #[cfg(windows)]
+        let impersonation = Impersonation::capture()?;
+        let (reply, result) = oneshot::channel();
+        let mut job = Job {
+            options: options.clone(),
+            domain,
+            reply,
+            #[cfg(windows)]
+            impersonation,
+        };
+        if let Some(slot) = self.find(id) {
+            let Some(rejected) = slot.submit(id, job)? else {
+                return Ok(result);
+            };
+            job = rejected;
         }
 
         let start = self.start.lock();
-        if let Some(slot) = self.find(id)
-            && let Some(result) = slot.submit(id, options, domain)?
-        {
-            return Ok(result);
+        if let Some(slot) = self.find(id) {
+            let Some(rejected) = slot.submit(id, job)? else {
+                return Ok(result);
+            };
+            job = rejected;
         }
 
         let slot = self
@@ -68,7 +114,7 @@ impl<const N: usize> Workers<N> {
             .ok_or_else(busy)?;
         let mut jobs = slot.jobs.lock();
         jobs.reserve_exact(QUEUE_LIMIT);
-        let result = enqueue(&mut jobs, options, domain);
+        jobs.push_back(job);
         slot.id.store(id.get(), Ordering::Relaxed);
         drop(jobs);
         drop(start);
@@ -100,20 +146,6 @@ fn busy() -> io::Error {
     io::Error::from(io::ErrorKind::WouldBlock)
 }
 
-fn enqueue(
-    jobs: &mut VecDeque<Job>,
-    options: &SocketOptions,
-    domain: Domain,
-) -> oneshot::Receiver<io::Result<Socket>> {
-    let (reply, result) = oneshot::channel();
-    jobs.push_back(Job {
-        options: options.clone(),
-        domain,
-        reply,
-    });
-    result
-}
-
 pub(in crate::socket) struct Slot {
     id: AtomicU32,
     jobs: Mutex<VecDeque<Job>>,
@@ -129,27 +161,23 @@ impl Slot {
         }
     }
 
-    fn submit(
-        &self,
-        id: NonZeroU32,
-        options: &SocketOptions,
-        domain: Domain,
-    ) -> io::Result<Option<oneshot::Receiver<io::Result<Socket>>>> {
+    /// Return the job to its submitter if this slot no longer serves its compartment.
+    fn submit(&self, id: NonZeroU32, job: Job) -> io::Result<Option<Job>> {
         let mut jobs = self.jobs.lock();
         // Recheck the ID under the queue lock in case this slot has retired or been reused.
         if self.id.load(Ordering::Relaxed) != id.get() {
-            return Ok(None);
+            return Ok(Some(job));
         }
         if jobs.len() == QUEUE_LIMIT {
             return Err(busy());
         }
         let was_empty = jobs.is_empty();
-        let result = enqueue(&mut jobs, options, domain);
+        jobs.push_back(job);
         drop(jobs);
         if was_empty {
             self.ready.notify_one();
         }
-        Ok(Some(result))
+        Ok(None)
     }
 
     #[inline(always)]
@@ -169,7 +197,7 @@ impl Slot {
                 || io::Error::new(error.kind(), error.to_string()),
                 io::Error::from_raw_os_error,
             );
-            drop(job.reply.send(Err(error)));
+            job.notify(Err(error));
         }
     }
 }
@@ -229,7 +257,9 @@ impl Worker<'_> {
             };
             drop(jobs);
             if !job.reply.is_closed() {
-                drop(job.reply.send(job.options.build_socket_here(job.domain)));
+                // End impersonation before invoking a caller's waker.
+                let result = job.open();
+                job.notify(result);
             }
         }
     }
@@ -238,7 +268,7 @@ impl Worker<'_> {
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot {
-            // Also detach a queue if a worker unwinds while waking a caller.
+            // Also detach the queue if the worker unwinds.
             drop(slot.remove());
         }
     }

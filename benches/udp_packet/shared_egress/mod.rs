@@ -20,22 +20,41 @@ use tokio::sync::{Notify, mpsc};
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 #[divan::bench(consts = [false, true], args = [64, 1200])]
 fn immediate_send<const IMMEDIATE: bool>(bencher: divan::Bencher, len: usize) {
-    send_rounds(bencher, len, IMMEDIATE, false);
+    send_rounds(bencher, len, IMMEDIATE, false, false);
 }
 
 #[divan::bench(args = [64, 1200])]
 fn fresh_poll_send(bencher: divan::Bencher, len: usize) {
-    send_rounds(bencher, len, false, true);
+    send_rounds(bencher, len, false, true, false);
 }
 
-fn send_rounds(bencher: divan::Bencher, len: usize, immediate: bool, fresh: bool) {
+#[divan::bench(args = [64, 1200])]
+fn connected_send(bencher: divan::Bencher, len: usize) {
+    send_rounds(bencher, len, true, false, true);
+}
+
+fn send_rounds(bencher: divan::Bencher, len: usize, immediate: bool, fresh: bool, connected: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let mut pair = runtime.block_on(NativePair::new(1, len));
+    let mut pair = runtime.block_on(async {
+        let mut pair = NativePair::new(1, len).await;
+        if connected {
+            let socket = UdpConnector::new()
+                .serve(ConnectRequest::new(pair.destination.into()))
+                .await
+                .unwrap()
+                .conn;
+            pair.senders[0] = socket.create_sender();
+        }
+        pair
+    });
     let packet = SendDatagram::new(pair.destination, &pair.payload);
     let record_latency = std::env::var_os("RAMA_UDP_PACKET_LATENCY").is_some();
     let mut single = || {
@@ -58,7 +77,7 @@ fn send_rounds(bencher: divan::Bencher, len: usize, immediate: bool, fresh: bool
     single();
     if record_latency {
         latency(
-            &format!("immediate={immediate} fresh={fresh} bytes={len} send"),
+            &format!("connected={connected} immediate={immediate} fresh={fresh} bytes={len} send"),
             &mut single,
         );
     }

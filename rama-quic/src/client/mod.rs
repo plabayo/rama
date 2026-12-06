@@ -452,7 +452,7 @@ impl<E> QuicConnector<E> {
                                         QuicConnectionError::LocallyClosed
                                     })
                             }
-                            Err(error) => Err(error),
+                            Err(error) => Err(error.into_connection_error()),
                         };
                         if result.is_ok() {
                             verifying

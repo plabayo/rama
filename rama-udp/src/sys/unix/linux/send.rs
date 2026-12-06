@@ -4,12 +4,13 @@ pub(in super::super) fn send_plain(
     state: &UdpSocketState,
     io: &SockRef<'_>,
     transmit: &Transmit<'_>,
-    dst_addr: &SockAddr,
 ) -> io::Result<()> {
+    let dst_addr;
     let (addr, addr_len) =
         if crate::sys::is_connected_peer(state.connected_peer, transmit.destination) {
             (ptr::null(), 0)
         } else {
+            dst_addr = SockAddr::from(transmit.destination);
             (dst_addr.as_ptr(), dst_addr.len())
         };
     // SAFETY: the live socket, payload and optional address are borrowed for the call.
@@ -68,18 +69,10 @@ impl UdpSocketState {
         // SAFETY: every header in the prepared prefix was initialized above.
         let headers =
             unsafe { std::slice::from_raw_parts_mut(headers.as_mut_ptr().cast(), prepared) };
-        self.send_prepared_batch(socket, first, headers)
-    }
-
-    fn send_prepared_batch(
-        &self,
-        socket: &UdpSockRef<'_>,
-        first: &Transmit<'_>,
-        headers: &mut [libc::mmsghdr],
-    ) -> io::Result<usize> {
         loop {
-            // SAFETY: prepare_msg initialized all these headers. They refer to storage
-            // and payloads that stay live for the call, as does the borrowed socket.
+            // SAFETY: prepare_msg initialized these headers. None of the backing
+            // addresses, iovecs or control buffers have moved, and they, the borrowed
+            // payloads and the socket stay live through the call and any EINTR retries.
             let sent = unsafe {
                 libc::sendmmsg(
                     socket.0.as_raw_fd(),

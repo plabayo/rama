@@ -194,6 +194,7 @@ impl SharedPortEgress {
     /// The caller authorizes the peer and owns ingress admission and idle policy. A new
     /// registration for the same scoped peer supersedes the older relay. Replies already
     /// on the network for an identical tuple can reach the new registration.
+    /// IPv6 peers with interface-local or link-local scope require a nonzero zone.
     pub async fn relay(
         &self,
         mut ingress: impl DatagramSocket,
@@ -204,6 +205,16 @@ impl SharedPortEgress {
             return Err(DatagramError::Closed);
         }
         let peer = scoped_peer(peer, None);
+        if let SocketAddr::V6(peer) = peer
+            && peer.scope_id() == 0
+            && has_interface_zone((*peer.ip()).into())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared UDP egress requires an IPv6 zone for this peer",
+            )
+            .into());
+        }
         if peer.is_ipv4() != self.local.is_ipv4() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -590,11 +601,19 @@ fn send_to_app(
         }
     }
     let mut accepted = false;
-    for segment in payload.chunks(stride.get()) {
-        accepted |= matches!(
-            to_app.poll_send(&mut cx, &packet(segment)),
-            Poll::Ready(Ok(()))
-        );
+    let mut segments = payload.chunks(stride.get());
+    while let Some(segment) = segments.next() {
+        match to_app.poll_send(&mut cx, &packet(segment)) {
+            Poll::Ready(Ok(())) => accepted = true,
+            Poll::Ready(Err(error)) if !is_would_block(&error) => {}
+            _ => {
+                rama_core::telemetry::tracing::trace!(
+                    dropped = segments.len() + 1,
+                    "shared UDP reply dropped under backpressure",
+                );
+                break;
+            }
+        }
     }
     accepted
 }

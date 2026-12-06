@@ -53,8 +53,10 @@ pub(crate) struct UdpSocketState {
     receive_timestamp: bool,
     send_dscp_v4: u8,
     send_dscp_v6: u8,
-    /// The peer a connected socket is fixed to, read when it was wrapped.
+    /// The peer whose address may be omitted on send. Linux requires a Rama-owned connection.
     connected_peer: Option<SocketAddr>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    has_default_gso: bool,
 
     /// Cached `SO_SNDBUF`.
     #[cfg(target_vendor = "apple")]
@@ -231,8 +233,12 @@ impl UdpSocketState {
         #[cfg(not(target_os = "linux"))]
         let (receive_mark, send_mark) = (false, false);
 
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (max_gso_segments, has_default_gso) = gso::probe(&*io);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let max_gso_segments = gso::max_gso_segments(&*io)?;
         Ok(Self {
-            max_gso_segments: AtomicUsize::new(gso::max_gso_segments(&*io)?),
+            max_gso_segments: AtomicUsize::new(max_gso_segments),
             gro_segments,
             may_fragment,
             send_ecn: cfg!(not(any(
@@ -259,7 +265,12 @@ impl UdpSocketState {
             receive_timestamp: timestamp,
             send_dscp_v4,
             send_dscp_v6,
+            #[cfg(target_os = "linux")]
+            connected_peer: _setup.fixed_peer,
+            #[cfg(not(target_os = "linux"))]
             connected_peer: io.peer_addr().ok().and_then(|address| address.as_socket()),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            has_default_gso,
             #[cfg(target_vendor = "apple")]
             send_buffer_size: AtomicUsize::new(io.send_buffer_size().unwrap_or(usize::MAX)),
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -400,12 +411,12 @@ fn send(state: &UdpSocketState, io: &SockRef<'_>, transmit: &Transmit<'_>) -> io
     #[cfg(not(target_os = "freebsd"))]
     let encode_src_ip = true;
 
-    let dst_addr = SockAddr::from(transmit.destination);
     #[cfg(target_os = "linux")]
-    if !transmit.needs_control_message() {
-        return linux::send::send_plain(state, io, transmit, &dst_addr);
+    if !(transmit.needs_control_message() | state.has_default_gso) {
+        return linux::send::send_plain(state, io, transmit);
     }
 
+    let dst_addr = SockAddr::from(transmit.destination);
     // SAFETY: `mem::zeroed` needs all-zero bytes to be a valid `msghdr`: its fields are
     // integers and raw pointers (null), plus padding.
     let mut msg_hdr: libc::msghdr = unsafe { mem::zeroed() };
@@ -500,8 +511,8 @@ fn recv_via_recvmmsg(
         // name, payload and control buffers each describes, for the lengths it gives. `count`
         // is within `hdrs`. By `recv_via_recvmmsg_with`'s `# Safety` each of those headers was
         // just set up by `prepare_recv`, whose safety-usable invariant points it at live,
-        // exclusively borrowed storage of those lengths. A null timeout waits for nothing.
-        // The descriptor is borrowed from `io` for the call.
+        // exclusively borrowed storage of those lengths. A null timeout supplies no deadline.
+        // The borrowed descriptor is nonblocking, so the syscall does not wait for datagrams.
         unsafe {
             libc::recvmmsg(
                 io.as_raw_fd(),
@@ -535,10 +546,11 @@ fn recv_via_recvmmsg(
 ///
 /// # Safety
 ///
-/// The caller must ensure that whenever `receive(hdrs, count)` returns `n >= 0`, `n` is at
-/// most `count` and each of the first `n` headers is left as a successful `recvmmsg(2)`
-/// leaves it: its control pointer unchanged, `msg_controllen` at most its prepared value,
-/// and nothing but initialized bytes written through `msg_name` or the control pointer.
+/// Every call, including one returning an error, must preserve initialization of the
+/// backing buffers, access only the supplied storage within its bounds, and finish using
+/// it before returning. A successful call must report at most `count` and leave each
+/// reported header as `recvmmsg(2)` does, with its control pointer unchanged and
+/// `msg_controllen` at most its prepared value.
 ///
 /// Each call of `receive` gets `count <= BATCH_SIZE`, and the first `count` headers, with
 /// `msg_len` zeroed, are set up by [`prepare_recv`] for the buffer of the same index right
@@ -619,10 +631,10 @@ fn recv_single(
 ///
 /// # Safety
 ///
-/// The caller must ensure that whenever `receive(hdr)` returns `n >= 0`, `hdr` is left as a
-/// successful `recvmsg(2)` leaves it: its control pointer unchanged, `msg_controllen` at most
-/// its prepared value, and nothing but initialized bytes written through `msg_name` or the
-/// control pointer.
+/// Every call, including one returning an error, must preserve initialization of the
+/// backing buffers, access only the supplied storage within its bounds, and finish using
+/// it before returning. A successful call must leave the header as `recvmsg(2)` does,
+/// with its control pointer unchanged and `msg_controllen` at most its prepared value.
 ///
 /// Each call of `receive` gets a header set up by [`prepare_recv`] for `bufs[0]` right
 /// before it.
@@ -727,7 +739,11 @@ fn prepare_msg(
         linux::marks::encode(&mut encoder, mark)?;
     }
 
-    if let Some(segment_size) = transmit.effective_segment_size() {
+    let segment_size = transmit.effective_segment_size();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // A per-message zero preserves datagram boundaries even with inherited socket GSO.
+    let segment_size = segment_size.or(state.has_default_gso.then_some(0));
+    if let Some(segment_size) = segment_size {
         gso::set_segment_size(&mut encoder, segment_size as u16)?;
     }
 

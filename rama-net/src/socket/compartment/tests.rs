@@ -126,6 +126,48 @@ async fn startup_failure_is_shared_and_releases_capacity() {
         .unwrap();
 }
 
+#[test]
+fn failed_start_continues_notifying_after_a_caller_waker_panics() {
+    use std::{
+        sync::Arc,
+        task::{Context, Wake, Waker},
+    };
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("panic payload destructor");
+        }
+    }
+
+    struct PanicWaker;
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            std::panic::panic_any(PanicOnDrop);
+        }
+    }
+
+    static POOL: Workers<1> = Workers::new(Duration::ZERO, |_| Ok(()), |_| Ok(()));
+    let mut first = admit(&POOL, A);
+    let mut second = admit(&POOL, A);
+    let waker = Waker::from(Arc::new(PanicWaker));
+    assert!(
+        std::pin::Pin::new(&mut first)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    POOL.find(A).unwrap().fail(&io::Error::from_raw_os_error(5));
+    assert_eq!(
+        first.try_recv().unwrap().unwrap_err().raw_os_error(),
+        Some(5)
+    );
+    assert_eq!(
+        second.try_recv().unwrap().unwrap_err().raw_os_error(),
+        Some(5)
+    );
+    assert!(POOL.find(A).is_none());
+}
+
 #[tokio::test]
 async fn cold_start_releases_both_locks_and_owns_only_one_launch() {
     static LAUNCH: Mutex<Option<Start>> = Mutex::new(None);

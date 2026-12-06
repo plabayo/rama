@@ -98,13 +98,22 @@ impl<'a> RelayErrors<'a> {
                     {
                         ClientAuth
                     }
-                    Ingress if is_trust && !(identity_installed && protected_peer_close) => {
+                    Egress
+                        if protected_peer_close
+                            && client_auth
+                            && alert.is_some_and(credential_alert) =>
+                    {
+                        ClientAuth
+                    }
+                    _ if is_trust
+                        && !(protected_peer_close
+                            && (direction == Egress || identity_installed)) =>
+                    {
                         Handshake {
                             direction,
                             classification: TlsProtocol,
                         }
                     }
-                    Egress if client_auth && alert.is_some_and(credential_alert) => ClientAuth,
                     _ => Handshake {
                         direction,
                         classification,

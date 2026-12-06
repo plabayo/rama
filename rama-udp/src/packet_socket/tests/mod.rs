@@ -195,10 +195,8 @@ async fn wrapped_socket_alias_updates_receive_address_fallback() {
     }
 }
 
-/// The segmentation probe sets a socket-wide segment size before undoing
-/// it. A datagram larger than that probe size must still leave as one
-/// datagram: a receive that coalesces would otherwise reassemble the
-/// pieces and only the missing segment size would tell.
+/// A fresh socket supports ordinary sends even when it also supports segmentation.
+/// Check the receive stride so coalescing cannot hide unexpected segmentation.
 #[tokio::test]
 async fn gso_probe_preserves_ordinary_datagrams() {
     let (mut receiver, sender_socket) = bind_pair(false).await;

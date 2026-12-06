@@ -53,6 +53,9 @@ pub(crate) const BATCH_SIZE: usize = imp::BATCH_SIZE;
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SocketSetup {
+    /// Only set when Rama created and connected a socket it exclusively controls.
+    #[cfg(target_os = "linux")]
+    pub(crate) fixed_peer: Option<SocketAddr>,
     pub(crate) receive_original_destination: bool,
     pub(crate) receive_mark: bool,
     pub(crate) send_mark: bool,
@@ -62,6 +65,8 @@ pub(crate) struct SocketSetup {
 impl Default for SocketSetup {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            fixed_peer: None,
             receive_original_destination: false,
             receive_mark: false,
             send_mark: false,
@@ -204,6 +209,7 @@ where
 
 /// Whether `destination` is the peer a connected socket is fixed to. Such a send names no
 /// destination: some platforms refuse an explicit one on a connected socket.
+#[inline(always)]
 pub(crate) fn is_connected_peer(connected: Option<SocketAddr>, destination: SocketAddr) -> bool {
     let canonical = |address: SocketAddr| match address {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {

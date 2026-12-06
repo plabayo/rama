@@ -21,6 +21,7 @@ use {
 use super::egress::{
     server_name as relay_server_name, tls_client_config as egress_tls_client_config,
 };
+use super::handshake::EgressConfig;
 use crate::{
     TlsStream,
     client::TlsConnectorData,
@@ -249,7 +250,7 @@ impl<Issuer, Inner> TlsMitmRelayService<Issuer, Inner> {
 
         let tls_input = self
             .relay
-            .handshake(input, Some(connector_data))
+            .handshake_with_config(input, EgressConfig::Relay(connector_data))
             .await
             .map_err(|err| {
                 let err = err.maybe_with_connector_target(connector_target);
@@ -352,8 +353,8 @@ mod tests {
         CipherSuite, KeyLogIntent, ProtocolVersion, TlsKeyLog,
         client::{
             ClientHelloExtension, DistrustedServerKeys, DynTlsServerCertChainPolicy,
-            ServerTrustSource, ServerVerifyMode, TlsServerCertPins, TlsServerTrust,
-            TlsServerVerify,
+            ServerTrustSource, ServerVerifyMode, TlsServerAuthentication, TlsServerCertPins,
+            TlsServerTrust, TlsServerVerify,
         },
         fingerprint::Ja4S,
         server::{
@@ -693,9 +694,9 @@ mod tests {
             let egress_data = TlsConnectorData::try_from(&egress_tls).unwrap();
             let ingress_data = TlsConnectorData::try_from(&client_tls).unwrap();
             let (bridge, client) = tokio::join!(
-                relay.handshake(
+                relay.handshake_with_config(
                     Bridge::io(ServiceInput::new(ingress_io), ServiceInput::new(egress_io)),
-                    Some(egress_data)
+                    EgressConfig::Relay(egress_data)
                 ),
                 tls_connect(ServiceInput::new(client_io), Some(ingress_data)),
             );
@@ -832,9 +833,75 @@ mod tests {
 
         let bridged = relay_result
             .expect("direct relay handshake applies its trusted egress authentication policy");
+        assert_eq!(
+            bridged
+                .egress
+                .extensions()
+                .get_ref::<TlsServerAuthentication>()
+                .unwrap()
+                .0,
+            Some(ServerName::from(Domain::tld_localhost()))
+        );
         let ingress_tls = ingress_result.expect("ingress TLS handshake succeeds");
         drop(bridged);
         drop(ingress_tls);
+        drop(upstream_handle.await);
+    }
+
+    #[tokio::test]
+    async fn caller_supplied_chain_only_verification_does_not_authenticate_the_wrong_name() {
+        let auth = ServerAuthData::new_generated(GeneratedServerAuthConfig::default()).unwrap();
+        let trust_anchor = auth.cert_chain.last().unwrap().clone();
+        let upstream = TlsAcceptorLayer::new(TlsServerConfig::new().with_single_cert(auth))
+            .into_layer(EchoService::new());
+        let mut data = TlsConnectorData::try_from(
+            &TlsClientConfig::new()
+                .with_server_name(Domain::from_static("wrong.example"))
+                .with_server_verify(ServerVerifyMode::Auto)
+                .with_keylog(KeyLogIntent::Disabled)
+                .try_with_server_trust_anchors([trust_anchor])
+                .unwrap(),
+        )
+        .unwrap();
+        data.config.set_verify_hostname(false);
+        assert!(data.config.verify_mode().contains(SslVerifyMode::PEER));
+
+        let relay = TlsMitmRelay::try_new_with_self_signed_issuer(&SelfSignedCaConfig::default())
+            .unwrap()
+            .with_keylog_intent(KeyLogIntent::Disabled);
+        let (client_io, relay_ingress) = duplex(kib(64));
+        let (relay_egress, upstream_io) = duplex(kib(64));
+        let upstream_handle =
+            tokio::spawn(async move { upstream.serve(ServiceInput::new(upstream_io)).await });
+        let ingress_config = TlsConnectorData::try_from(
+            &TlsClientConfig::new()
+                .with_server_verify(ServerVerifyMode::Disable)
+                .with_keylog(KeyLogIntent::Disabled),
+        )
+        .unwrap();
+
+        let (bridged, ingress) = tokio::join!(
+            relay.handshake(
+                Bridge::io(
+                    ServiceInput::new(relay_ingress),
+                    ServiceInput::new(relay_egress)
+                ),
+                Some(data),
+            ),
+            tls_connect(ServiceInput::new(client_io), Some(ingress_config)),
+        );
+        let bridged = bridged.unwrap();
+        bridged.egress.ssl_ref().verify_result().unwrap();
+        assert_eq!(
+            bridged
+                .egress
+                .extensions()
+                .get_ref::<TlsServerAuthentication>()
+                .unwrap()
+                .0,
+            None
+        );
+        drop((bridged, ingress.unwrap()));
         drop(upstream_handle.await);
     }
 

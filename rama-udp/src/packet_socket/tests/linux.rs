@@ -3,6 +3,65 @@ use std::os::fd::AsRawFd as _;
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn wrapped_connected_socket_sends_to_the_explicit_peer_after_reconnect() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let retained = socket.try_clone().unwrap();
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    second.set_nonblocking(true).unwrap();
+    let destination = first.local_addr().unwrap();
+    socket.connect(destination).unwrap();
+    let socket = crate::UdpSocketConfig::new().wrap_std(socket).unwrap();
+    retained.connect(second.local_addr().unwrap()).unwrap();
+
+    let mut sender = socket.create_sender();
+    let packet = |payload| SendDatagram::new(destination, payload);
+    sender.send(packet(b"plain")).await.unwrap();
+    let batch = [packet(b"one"), packet(b"two")];
+    assert_eq!(sender.send_batch(&batch).await.unwrap(), batch.len());
+
+    let mut buffer = [0; 8];
+    assert_matches!(second.recv_from(&mut buffer), Err(err) if err.kind() == io::ErrorKind::WouldBlock);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for expected in [b"plain".as_slice(), b"one", b"two"] {
+            let len = first.recv(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..len], expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wrapping_preserves_the_callers_default_gso_and_plain_rama_sends() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let retained = socket.try_clone().unwrap();
+    let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = receiver.local_addr().unwrap();
+    let segment = 100;
+    sys::set_socket_option(&socket, libc::SOL_UDP, libc::UDP_SEGMENT, segment).unwrap();
+    let socket = crate::UdpSocketConfig::new().wrap_std(socket).unwrap();
+    let payload = [0xa5; 250];
+    let mut sender = socket.create_sender();
+    sender
+        .send(SendDatagram::new(destination, &payload))
+        .await
+        .unwrap();
+    let mut buffer = [0; 250];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(receiver.recv(&mut buffer).await.unwrap(), payload.len());
+        assert_eq!(buffer, payload);
+        retained.send_to(&payload, destination).unwrap();
+        for len in [100, 100, 50] {
+            assert_eq!(receiver.recv(&mut buffer).await.unwrap(), len);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn batch_descriptor_errors_leave_the_suffix_unsent() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let (mut receiver, source) = bind_pair(false).await;

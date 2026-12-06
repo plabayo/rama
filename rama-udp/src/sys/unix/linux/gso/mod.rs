@@ -1,6 +1,6 @@
 use std::{ffi::CStr, io, mem, os::fd::AsFd, str::FromStr, sync::OnceLock};
 
-use crate::sys::{cmsg, imp::set_socket_option};
+use crate::sys::{cmsg, imp::get_socket_option};
 
 // Support for UDP GSO has been added to linux kernel in version 4.18
 // https://github.com/torvalds/linux/commit/cb586c63e3fc5b227c51fd8c4cb40b34d3750645
@@ -9,41 +9,26 @@ const SUPPORTED_SINCE: KernelVersion = KernelVersion {
     major_revision: 18,
 };
 
-/// Checks whether GSO support is available
-///
-/// Checks the kernel version followed by setting the UDP_SEGMENT option on a socket.
-///
-/// Fails when the probe cannot be undone, since the socket would then
-/// segment every datagram larger than the probe size.
-pub(crate) fn max_gso_segments(socket: &impl AsFd) -> io::Result<usize> {
-    const GSO_SIZE: libc::c_int = 1500;
-
+/// Return the supported segment count and whether the socket has a default segment size.
+pub(crate) fn probe(socket: &impl AsFd) -> (usize, bool) {
     if !SUPPORTED_BY_CURRENT_KERNEL.get_or_init(supported_by_current_kernel) {
-        return Ok(1);
+        return (1, false);
     }
 
-    // As defined in linux/udp.h
-    // #define UDP_MAX_SEGMENTS        (1 << 6UL)
-    match set_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, GSO_SIZE) {
-        Ok(()) => {
-            // Disable GSO again globally to ensure we can selectively enable it via cmsg.
-            // See:
-            // - https://github.com/quinn-rs/quinn/issues/2575
-            // - https://man7.org/linux/man-pages/man7/udp.7.html
-            set_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, 0)?;
-
-            Ok(64)
-        }
+    // UDP_SEGMENT's getter appeared with the setter in Linux 4.18. Reading it leaves
+    // the socket-wide segment size alone for anyone holding a duplicate descriptor.
+    match get_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT) {
+        Ok(default) => (64, default != 0),
         Err(_e) => {
             crate::log::debug!(
-                "failed to set `UDP_SEGMENT` socket option ({_e}); setting `max_gso_segments = 1`"
+                "failed to read `UDP_SEGMENT` socket option ({_e}); setting `max_gso_segments = 1`"
             );
-
-            Ok(1)
+            (1, false)
         }
     }
 }
 
+#[inline(always)]
 pub(crate) fn set_segment_size(
     encoder: &mut cmsg::Encoder<'_, libc::msghdr>,
     segment_size: u16,

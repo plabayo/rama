@@ -87,46 +87,56 @@ fn ingress_trust_requires_protected_close_and_installed_identity() {
 }
 
 #[test]
-fn origin_credential_alert_requires_a_credential_request() {
+fn origin_trust_and_credential_alerts_require_protected_close() {
     let errors = RelayErrors::new(None, None);
-    for (code, credential_requested, kind) in [
-        (TransportErrorCode::crypto(116), true, ClientAuth),
-        (
-            TransportErrorCode::crypto(116),
-            false,
-            Handshake {
-                direction: Egress,
-                classification: TlsProtocol,
-            },
-        ),
-        (
-            TransportErrorCode::crypto(120),
-            true,
-            Handshake {
-                direction: Egress,
-                classification: TlsProtocol,
-            },
-        ),
-        (
-            TransportErrorCode::NO_ERROR,
-            true,
-            Handshake {
-                direction: Egress,
-                classification: Transport,
-            },
-        ),
-    ] {
-        let error = errors.connection(
-            HandshakePhase::Egress {
-                credential_requested,
-            },
-            ConnectionError::ConnectionClosed(ConnectionClose {
-                error_code: code,
-                frame_type: None,
-                reason: Default::default(),
-            })
-            .into(),
-        );
-        assert_eq!(error.kind(), kind, "origin close {code:?}");
+    for alert in 0..=u8::MAX {
+        for protected_peer_close in [false, true] {
+            for credential_requested in [false, true] {
+                let error = errors.connection(
+                    HandshakePhase::Egress {
+                        credential_requested,
+                    },
+                    HandshakeFailure {
+                        error: ConnectionError::ConnectionClosed(ConnectionClose {
+                            error_code: TransportErrorCode::crypto(alert),
+                            frame_type: None,
+                            reason: Default::default(),
+                        }),
+                        protected_peer_close,
+                    },
+                );
+                let kind = match (protected_peer_close, credential_requested, alert) {
+                    (true, true, 42..=46 | 48 | 49 | 116) => ClientAuth,
+                    (true, false, 44..=46 | 48) => Handshake {
+                        direction: Egress,
+                        classification: CertTrust,
+                    },
+                    _ => Handshake {
+                        direction: Egress,
+                        classification: TlsProtocol,
+                    },
+                };
+                assert_eq!(error.kind(), kind, "origin alert {alert}");
+            }
+        }
     }
+
+    let error = errors.connection(
+        HandshakePhase::Egress {
+            credential_requested: true,
+        },
+        ConnectionError::ConnectionClosed(ConnectionClose {
+            error_code: TransportErrorCode::NO_ERROR,
+            frame_type: None,
+            reason: Default::default(),
+        })
+        .into(),
+    );
+    assert_eq!(
+        error.kind(),
+        Handshake {
+            direction: Egress,
+            classification: Transport
+        }
+    );
 }

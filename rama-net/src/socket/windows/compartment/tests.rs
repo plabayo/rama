@@ -1,5 +1,6 @@
 //! Native fixtures use `RAMA_TEST_WIN_COMPARTMENT` (nonzero ID) and
 //! `RAMA_TEST_WIN_FOREIGN_IP` (IPv4 or non-link-local IPv6, exclusive to that compartment).
+//! Qualify a Windows build with `foreign_compartment_worker_round_trip --ignored --nocapture`.
 //! Set `RAMA_TEST_WIN_DIRECT_OK` to assert the direct option's expected round-trip result.
 //! To check live removal, run the removal test alone with `RAMA_TEST_WIN_REMOVE_COMPARTMENT=true`
 //! and remove the fixture externally when prompted. Use `--ignored --nocapture`.
@@ -26,6 +27,34 @@ fn options() -> SocketOptions {
     let mut options = SocketOptions::default_udp();
     options.address = Some(([127, 0, 0, 1], 0).into());
     options
+}
+
+#[test]
+fn captured_thread_impersonation_is_scoped_to_the_worker_open() {
+    use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
+
+    let impersonation = std::thread::spawn(|| {
+        // SAFETY: this test impersonates the process identity on an isolated thread.
+        assert_ne!(unsafe { ImpersonateSelf(SecurityImpersonation) }, 0);
+        let captured = Impersonation::capture();
+        // SAFETY: only the current thread is reverted.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        assert!(Impersonation::capture().unwrap().is_none());
+        captured.unwrap().unwrap()
+    })
+    .join()
+    .unwrap();
+    std::thread::spawn(move || {
+        assert!(Impersonation::capture().unwrap().is_none());
+        {
+            let _guard = impersonation.apply().unwrap();
+            assert!(Impersonation::capture().unwrap().is_some());
+            options().try_build_socket(Domain::IPv4).unwrap();
+        }
+        assert!(Impersonation::capture().unwrap().is_none());
+    })
+    .join()
+    .unwrap();
 }
 
 #[tokio::test]
@@ -211,9 +240,8 @@ async fn tcp_round_trip(id: NonZeroU32, address: SocketAddr, direct: bool) -> io
 #[tokio::test]
 #[ignore = "requires a foreign Windows compartment and an exclusive IP"]
 async fn foreign_compartment_worker_round_trip() {
-    let Some((id, address)) = foreign_fixture() else {
-        return;
-    };
+    let (id, address) =
+        foreign_fixture().expect("Windows compartment qualification needs the fixture");
     let original = current();
     let (receiver, sender) = timeout(LIMIT, udp_round_trip(id, address, false))
         .await

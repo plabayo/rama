@@ -85,6 +85,101 @@ fn app_send(produce: &DatagramIngress, app: SocketAddress, payload: &[u8]) {
 }
 
 #[tokio::test]
+async fn scoped_ipv6_peer_requires_a_zone_before_registration() {
+    let origin = UdpPacketSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let app = SocketAddress::local_ipv4(23);
+    let (replies, _rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let peer = "[fe80::1]:90".parse().unwrap();
+    let (ingress, _produce) = DatagramChannelSocket::new(
+        SocketAddress::from(peer),
+        app,
+        sender.clone(),
+        DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+    );
+    let egress = SharedPortEgress::new(
+        origin,
+        sender,
+        WeakScope::detached(),
+        SharedPortEgressConfig::default(),
+    )
+    .unwrap();
+    assert_matches!(
+        egress.relay(ingress, peer, None).await,
+        Err(DatagramError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+    );
+    assert!(egress.routes.lock().peers.is_empty());
+}
+
+#[test]
+fn gro_backpressure_drops_the_suffix_and_continues_to_the_next_peer() {
+    #[derive(Debug)]
+    struct Backpressured {
+        blocked: SocketAddr,
+        would_block: bool,
+        polls: Vec<SocketAddr>,
+        delivered: Vec<Vec<u8>>,
+    }
+
+    impl DatagramSender for Backpressured {
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            packet: &SendDatagram<'_>,
+        ) -> Poll<Result<(), DatagramError>> {
+            let source = packet.source_addr().unwrap();
+            self.polls.push(source);
+            if source == self.blocked && self.polls.len() > 1 {
+                return if self.would_block {
+                    Poll::Ready(Err(DatagramError::Io(io::ErrorKind::WouldBlock.into())))
+                } else {
+                    Poll::Pending
+                };
+            }
+            self.delivered.push(packet.payload().to_vec());
+            Poll::Ready(Ok(()))
+        }
+
+        fn capabilities(&self) -> DatagramCapabilities {
+            DatagramCapabilities::portable()
+        }
+    }
+
+    let routes = Mutex::new(Routes::default());
+    let app = SocketAddress::local_ipv4(23);
+    let blocked = SocketAddress::local_ipv4(90).into();
+    let ready = SocketAddress::local_ipv4(91).into();
+    let _blocked = Registration::new(&routes, blocked, app, None);
+    let _ready = Registration::new(&routes, ready, app, None);
+    for would_block in [false, true] {
+        let mut sender = Backpressured {
+            blocked,
+            would_block,
+            polls: Vec::new(),
+            delivered: Vec::new(),
+        };
+        let payload = [b'a'; 128];
+        dispatch(
+            &routes,
+            || None,
+            &mut sender,
+            blocked,
+            None,
+            NonZeroUsize::new(2),
+            &payload,
+        );
+        dispatch(&routes, || None, &mut sender, ready, None, None, b"ready");
+        assert_eq!(sender.polls, [blocked, blocked, ready]);
+        assert_eq!(sender.delivered, [b"aa".to_vec(), b"ready".to_vec()]);
+    }
+}
+
+#[tokio::test]
 async fn unmatched_replies_expose_metadata_only_to_the_filter() {
     let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
     let bound = origin.local_addr().unwrap();

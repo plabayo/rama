@@ -67,7 +67,7 @@ impl UdpSocketConfig {
         options.protocol = Some(Protocol::UDP);
         let socket = options.try_build_socket_async(Domain::from(peer)).await?;
         socket.connect(&peer.into())?;
-        self.prepare_socket(socket, &options)
+        self.prepare_socket(socket, &options, Some(peer))
     }
 
     #[cfg(target_vendor = "apple")]
@@ -84,13 +84,14 @@ impl UdpSocketConfig {
         let socket = options.try_build_socket_async(Domain::from(peer)).await?;
         socket.bind(&local.into())?;
         socket.connect(&peer.into())?;
-        self.prepare_socket(socket, &options)
+        self.prepare_socket(socket, &options, Some(peer))
     }
 
     pub(crate) fn prepare_socket(
         &self,
         socket: Socket,
         options: &SocketOptions,
+        _fixed_peer: Option<SocketAddr>,
     ) -> Result<UdpPacketSocket, DatagramError> {
         if let Some(wanted) = self.min_buffer_size {
             if options.recv_buffer_size.is_none() {
@@ -100,7 +101,15 @@ impl UdpSocketConfig {
                 grow_buffer(&socket, Buffer::Send, wanted);
             }
         }
-        let mut socket = self.wrap_core(socket)?;
+        #[cfg(target_os = "linux")]
+        let setup = crate::sys::SocketSetup {
+            fixed_peer: _fixed_peer,
+            ..self.setup
+        };
+        #[cfg(not(target_os = "linux"))]
+        let setup = self.setup;
+        let mut socket = UdpPacketSocket::from_std(socket.into(), setup)?;
+        self.validate_capabilities(socket.capabilities())?;
         socket.cache_bound_address()?;
         Ok(socket)
     }
@@ -379,7 +388,7 @@ impl UdpSocketFactory {
             }
             socket.bind(&SocketAddr::from(address).into())?;
         }
-        self.config.prepare_socket(socket, &options)
+        self.config.prepare_socket(socket, &options, None)
     }
 }
 

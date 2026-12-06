@@ -25,13 +25,13 @@ impl UdpPacketSender {
 }
 
 impl PacketSender {
-    fn prepare_batch<'a>(
+    fn prepare_batch<'a, 'slots>(
         datagrams: &[SendDatagram<'a>],
         destination: impl Fn(&SendDatagram<'a>) -> SocketAddr,
         socket_is_ipv6: bool,
         capabilities: &DatagramCapabilities,
-        transmits: &mut [std::mem::MaybeUninit<sys::Transmit<'a>>; sys::BATCH_SIZE],
-    ) -> Result<usize, DatagramError> {
+        transmits: &'slots mut [std::mem::MaybeUninit<sys::Transmit<'a>>; sys::BATCH_SIZE],
+    ) -> Result<&'slots [sys::Transmit<'a>], DatagramError> {
         let mut count = 0;
         for (slot, datagram) in transmits.iter_mut().zip(datagrams) {
             match Self::prepare_transmit(
@@ -48,7 +48,9 @@ impl PacketSender {
                 Err(_) => break,
             }
         }
-        Ok(count)
+        // SAFETY: count is bounded by the zipped slots, and each slot in the prefix
+        // was written with a valid Transmit before incrementing count.
+        Ok(unsafe { transmits[..count].assume_init_ref() })
     }
 
     #[inline(always)]
@@ -69,15 +71,13 @@ impl PacketSender {
         destination: impl Fn(&SendDatagram<'_>) -> SocketAddr,
     ) -> Result<usize, DatagramError> {
         let mut slots = [const { std::mem::MaybeUninit::uninit() }; sys::BATCH_SIZE];
-        let count = Self::prepare_batch(
+        let transmits = Self::prepare_batch(
             datagrams,
             destination,
             self.socket_is_ipv6,
             &self.capabilities(),
             &mut slots,
         )?;
-        // SAFETY: prepare_batch initialized every slot in the returned prefix.
-        let transmits = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), count) };
         Self::transmit_batch(&self.io, transmits).map_err(|error| {
             Self::send_error(
                 &self.io,
@@ -95,15 +95,13 @@ impl PacketSender {
         datagrams: &[SendDatagram<'_>],
     ) -> Poll<Result<usize, DatagramError>> {
         let mut slots = [const { std::mem::MaybeUninit::uninit() }; sys::BATCH_SIZE];
-        let count = Self::prepare_batch(
+        let transmits = Self::prepare_batch(
             datagrams,
             |d| d.destination().into(),
             self.socket_is_ipv6,
             &self.capabilities(),
             &mut slots,
         )?;
-        // SAFETY: prepare_batch initialized every slot in the returned prefix.
-        let transmits = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), count) };
         let result = ready!(self.poll_transmit(cx, |io| Self::transmit_batch(io, transmits)));
         Poll::Ready(result.map_err(|error| {
             Self::send_error(&self.io, datagrams[0].segment_size().is_some(), error)

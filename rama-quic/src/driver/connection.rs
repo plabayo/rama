@@ -434,14 +434,7 @@ impl Connecting {
     /// Like awaiting this future, call this only until it returns a result.
     pub async fn establish(&mut self) -> Result<Connection, HandshakeFailure> {
         std::future::poll_fn(|cx| {
-            self.poll_establishment(cx, |conn, error| {
-                let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
-                    && conn.state.lock().inner.protected_peer_close;
-                HandshakeFailure {
-                    error,
-                    protected_peer_close,
-                }
-            })
+            self.poll_establishment(cx, |conn, error| conn.state.lock().handshake_failure(error))
         })
         .await
     }
@@ -1361,16 +1354,23 @@ impl<P> Connection<P> {
     /// At this point, the server has either accepted our authentication,
     /// or, if client authentication is not required, accepted our lack of authentication.
     pub async fn handshake_confirmed(&self) -> Result<(), ConnectionError> {
+        self.handshake_confirmed_with_failure()
+            .await
+            .map_err(HandshakeFailure::into_connection_error)
+    }
+
+    /// Wait for confirmation and preserve the protection of a peer transport close.
+    pub(crate) async fn handshake_confirmed_with_failure(&self) -> Result<(), HandshakeFailure> {
         self.handshake_confirmed_inner().await?;
         if let Some(verification) = self.extensions().get_arc::<ConnectorVerification>() {
             loop {
                 let completed = verification.completed.notified();
                 if let Some(result) = verification.result.lock().clone() {
-                    return result;
+                    return result.map_err(HandshakeFailure::from);
                 }
                 tokio::select! {
                     () = completed => (),
-                    error = self.closed() => return Err(error),
+                    error = self.closed() => return Err(self.0.state.lock().handshake_failure(error)),
                 }
             }
         }
@@ -1794,11 +1794,11 @@ impl<P> Connection<P> {
             .map(|cid| cid.to_vec())
     }
 
-    pub(crate) async fn handshake_confirmed_inner(&self) -> Result<(), ConnectionError> {
+    pub(crate) async fn handshake_confirmed_inner(&self) -> Result<(), HandshakeFailure> {
         {
             let conn = self.0.state.lock();
             if let Some(error) = conn.error.as_ref() {
-                return Err(error.clone());
+                return Err(conn.handshake_failure(error.clone()));
             }
             if conn.handshake_confirmed {
                 return Ok(());
@@ -1809,8 +1809,9 @@ impl<P> Connection<P> {
             self.0.shared.handshake_confirmed.notified()
         }
         .await;
-        if let Some(error) = self.0.state.lock().error.as_ref() {
-            Err(error.clone())
+        let conn = self.0.state.lock();
+        if let Some(error) = conn.error.as_ref() {
+            Err(conn.handshake_failure(error.clone()))
         } else {
             Ok(())
         }
@@ -3240,6 +3241,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[inline(always)]
+    fn handshake_failure(&self, error: ConnectionError) -> HandshakeFailure {
+        let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
+            && self.inner.protected_peer_close;
+        HandshakeFailure {
+            error,
+            protected_peer_close,
+        }
+    }
+
     /// Record the connection at its first terminal outcome: `reason`, or the error it ended
     /// with, if any.
     #[cfg(feature = "opentelemetry")]

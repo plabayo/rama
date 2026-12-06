@@ -17,6 +17,15 @@ fn pair() -> (MemoryDatagramSocket, MemoryDatagramSocket) {
     MemoryDatagramSocket::pair(address(1), address(2), NonZeroUsize::new(8).unwrap())
 }
 
+#[test]
+fn prefixed_idle_socket_exposes_the_same_activity_handle() {
+    let (socket, _) = pair();
+    let socket = socket.with_idle_timeout(std::time::Duration::from_secs(5));
+    let activity = socket.activity().clone();
+    let prefixed = PrefixedDatagramSocket::new(socket, [retained(b"first", None)]);
+    assert!(Arc::ptr_eq(prefixed.activity(), &activity));
+}
+
 fn retained(payload: &'static [u8], segment_size: Option<usize>) -> RetainedDatagram {
     let mut metadata = DatagramMetadata::empty();
     metadata.len = payload.len();

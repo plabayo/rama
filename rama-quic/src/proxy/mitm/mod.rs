@@ -728,14 +728,14 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
                 .map_err(|error| errors.make(ClientAuth, error))?;
         }
         egress_connection
-            .handshake_confirmed()
+            .handshake_confirmed_with_failure()
             .await
             .map_err(|error| {
                 egress_errors.connection(
                     HandshakePhase::Egress {
                         credential_requested: requested_credential,
                     },
-                    error.into(),
+                    error,
                 )
             })?;
         egress_connection
