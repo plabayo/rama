@@ -265,7 +265,13 @@ async fn run(version: QuicVersion, port: u16, case: Case) -> Outcome {
                 QuicIo<Connection<crate::ClientPath>>,
             >| {
                 // The origin completes its handshake only with the client's last flight.
-                egress.handshake_confirmed().await?;
+                assert!(egress.is_handshake_confirmed());
+                assert_eq!(
+                    egress
+                        .extensions()
+                        .self_get_ref::<TlsServerAuthentication>(),
+                    Some(&TlsServerAuthentication(Some("localhost".parse().unwrap())))
+                );
                 ingress.close(VarInt::from_u32(0), b"checked");
                 egress.close(VarInt::from_u32(0), b"checked");
                 Ok::<_, BoxError>(())
@@ -354,7 +360,12 @@ async fn an_origin_certificate_request_fails_without_a_policy() {
                     },
                 )
                 .await;
-                outcome.relay.unwrap_err();
+                let error = outcome
+                    .relay
+                    .unwrap_err()
+                    .downcast::<TlsMitmRelayError>()
+                    .unwrap();
+                assert_eq!(error.kind(), ClientAuth);
                 assert_eq!(
                     outcome.origin,
                     OriginOutcome::Failed,
@@ -569,6 +580,41 @@ async fn a_flow_policy_overrides_the_relays() {
                 outcome.origin,
                 OriginOutcome::Established(Some(material().mapped.der()))
             );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn origin_credential_rejection_remains_a_handshake_failure_before_handover() {
+    timeout(LIMIT, async {
+        for version in VERSIONS {
+            let outcome = run(
+                version,
+                24765,
+                Case {
+                    policy: Some(TlsMitmClientAuthPolicy::fixed(
+                        material().stranger.credential(),
+                    )),
+                    origin_verify: Some(required()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let failure = outcome
+                .relay
+                .unwrap_err()
+                .downcast::<TlsMitmRelayError>()
+                .unwrap();
+            assert_eq!(failure.kind(), ClientAuth);
+            assert!(matches!(
+                std::error::Error::source(&*failure)
+                    .unwrap()
+                    .downcast_ref::<ConnectionError>(),
+                Some(ConnectionError::ConnectionClosed(_)),
+            ));
+            assert_eq!(outcome.origin, OriginOutcome::Failed);
         }
     })
     .await

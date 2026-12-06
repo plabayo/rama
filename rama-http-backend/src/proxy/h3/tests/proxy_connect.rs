@@ -3,6 +3,7 @@ use rama_http::layer::upgrade::{
     HttpProxyConnectRelayServiceRequestMatcher, mitm::HttpUpgradeMitmRelayLayer,
 };
 use rama_net::client::ConnectorTarget;
+use rama_tls::client::TlsServerAuthentication;
 
 use super::*;
 
@@ -32,6 +33,11 @@ fn extended(uri: &str) -> Request {
 
 #[tokio::test(start_paused = true)]
 async fn bound_proxy_connect_keeps_the_fixed_upstream_and_web_authority() {
+    proxy_connect_authority(false).await;
+    proxy_connect_authority(true).await;
+}
+
+async fn proxy_connect_authority(derive_authority: bool) {
     timeout(LIMIT, async {
         let (browser_endpoint, ingress_endpoint, browser, ingress) = hop().await;
         let (egress_endpoint, origin_endpoint, egress, origin) = hop().await;
@@ -109,45 +115,52 @@ async fn bound_proxy_connect_keeps_the_fixed_upstream_and_web_authority() {
                 }
             }
         });
-        let relay = Http3MitmRelay::new(scope.clone())
-            .with_bound_authority(
-                BoundAuthority::https(
-                    "localhost:443".parse().unwrap(),
-                    match_fn(|request: &Request| {
-                        request.uri().authority().unwrap().host().to_string() != "denied.invalid"
-                    }),
-                )
-                .with_proxy_connect(),
-            )
-            .with_http_middleware((
-                HttpUpgradeMitmRelayLayer::new(
-                    scope.clone(),
-                    HttpProxyConnectRelayServiceRequestMatcher::new(selected),
-                ),
-                MapInputLayer::new(move |mut request: Request| {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    request
-                        .headers_mut()
-                        .insert("x-relay", HeaderValue::from_static("checked"));
-                    match request.headers().get("x-action").map(HeaderValue::as_bytes) {
-                        Some(b"retarget") => {
-                            *request.uri_mut() =
-                                Uri::parse_authority_form("moved.invalid:443").unwrap()
-                        }
-                        Some(b"to-web") => {
-                            *request.method_mut() = Method::GET;
-                            *request.uri_mut() = "https://localhost/".parse().unwrap();
-                        }
-                        Some(b"to-tunnel") => {
-                            *request.method_mut() = Method::CONNECT;
-                            *request.uri_mut() =
-                                Uri::parse_authority_form("moved.invalid:443").unwrap();
-                        }
-                        _ => {}
-                    }
-                    request
-                }),
+        let policy = match_fn(|request: &Request| {
+            request.uri().authority().unwrap().host().to_string() != "denied.invalid"
+        });
+        let relay = Http3MitmRelay::new(scope.clone());
+        let relay = if derive_authority {
+            egress
+                .extensions()
+                .insert(TlsServerAuthentication(Some("localhost".parse().unwrap())));
+            egress.extensions().insert(ConnectorTarget(
+                "physical-route.invalid:443".parse().unwrap(),
             ));
+            relay.with_egress_bound_authority(policy, true)
+        } else {
+            relay.with_bound_authority(
+                BoundAuthority::https("localhost:443".parse().unwrap(), policy)
+                    .with_proxy_connect(),
+            )
+        };
+        let relay = relay.with_http_middleware((
+            HttpUpgradeMitmRelayLayer::new(
+                scope.clone(),
+                HttpProxyConnectRelayServiceRequestMatcher::new(selected),
+            ),
+            MapInputLayer::new(move |mut request: Request| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                request
+                    .headers_mut()
+                    .insert("x-relay", HeaderValue::from_static("checked"));
+                match request.headers().get("x-action").map(HeaderValue::as_bytes) {
+                    Some(b"retarget") => {
+                        *request.uri_mut() = Uri::parse_authority_form("moved.invalid:443").unwrap()
+                    }
+                    Some(b"to-web") => {
+                        *request.method_mut() = Method::GET;
+                        *request.uri_mut() = "https://localhost/".parse().unwrap();
+                    }
+                    Some(b"to-tunnel") => {
+                        *request.method_mut() = Method::CONNECT;
+                        *request.uri_mut() =
+                            Uri::parse_authority_form("moved.invalid:443").unwrap();
+                    }
+                    _ => {}
+                }
+                request
+            }),
+        ));
         let relay_task = spawn(async move { relay.serve(Bridge::quic(ingress, egress)).await });
         let (mut browser, browser_driver) =
             client::handshake::<Body, _>(browser, config, scope).unwrap();
@@ -168,6 +181,7 @@ async fn bound_proxy_connect_keeps_the_fixed_upstream_and_web_authority() {
         for request in [
             connect("denied.invalid:443"),
             get("https://elsewhere.invalid/"),
+            get("https://localhost:8443/"),
             extended("https://elsewhere.invalid/chat"),
             retargeted,
             to_web,

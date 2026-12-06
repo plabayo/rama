@@ -659,6 +659,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_publishes_the_authenticated_egress_identity_without_sni() {
+        use rama_tls::client::{TlsClientSni, TlsServerAuthentication};
+
+        for mode in [ServerVerifyMode::Auto, ServerVerifyMode::Disable] {
+            let (cert_chain, private_key) =
+                generate_server_auth(GeneratedServerAuthConfig::default())
+                    .expect("generate private upstream identity");
+            let trust_anchor = cert_chain.last().unwrap().clone();
+            let origin = TlsAcceptorLayer::new(
+                TlsServerConfig::new()
+                    .with_single_cert(ServerAuthData::new(cert_chain, private_key)),
+            )
+            .into_layer(EchoService::new());
+            let relay =
+                TlsMitmRelay::try_new_with_self_signed_issuer(&SelfSignedCaConfig::default())
+                    .unwrap()
+                    .with_keylog_intent(KeyLogIntent::Disabled);
+            let name = ServerName::from(Domain::tld_localhost());
+            let client_tls = TlsClientConfig::new()
+                .with_server_name(name.clone())
+                .with_server_verify(ServerVerifyMode::Disable);
+            let egress_tls = client_tls
+                .clone()
+                .with_server_verify(mode)
+                .with_sni_policy(TlsClientSni::Disabled)
+                .try_with_server_trust_anchors([trust_anchor])
+                .unwrap();
+            let (client_io, ingress_io) = tokio::io::duplex(usize::MAX);
+            let (egress_io, origin_io) = tokio::io::duplex(usize::MAX);
+            let serving =
+                tokio::spawn(async move { origin.serve(ServiceInput::new(origin_io)).await });
+            let egress_data = TlsConnectorData::try_from(&egress_tls).unwrap();
+            let ingress_data = TlsConnectorData::try_from(&client_tls).unwrap();
+            let (bridge, client) = tokio::join!(
+                relay.handshake(
+                    Bridge::io(ServiceInput::new(ingress_io), ServiceInput::new(egress_io)),
+                    Some(egress_data)
+                ),
+                tls_connect(ServiceInput::new(client_io), Some(ingress_data)),
+            );
+            let bridge = bridge.unwrap();
+            assert_eq!(
+                bridge
+                    .egress
+                    .extensions()
+                    .self_get_ref::<TlsServerAuthentication>(),
+                Some(&TlsServerAuthentication(
+                    (mode == ServerVerifyMode::Auto).then_some(name)
+                )),
+            );
+            drop(bridge);
+            drop(client.unwrap());
+            drop(serving.await);
+        }
+    }
+
+    #[tokio::test]
     async fn chain_policy_rejection_is_an_egress_trust_failure() {
         let (cert_chain, private_key) = generate_server_auth(GeneratedServerAuthConfig::default())
             .expect("generate private upstream identity");

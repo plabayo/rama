@@ -39,7 +39,9 @@
 
 mod connection;
 #[cfg(feature = "boring")]
-pub(crate) use connection::WeakConnection;
+pub(crate) use connection::{HandshakeFailure, WeakConnection};
+#[cfg(feature = "boring")]
+pub(crate) use incoming::{AcceptFailure, unreadable_client_hello};
 mod endpoint;
 mod gate;
 mod incoming;

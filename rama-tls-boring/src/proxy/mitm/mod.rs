@@ -27,7 +27,7 @@ use rama_tls::{
     keylog::{KeyLogSink, open_intent_sink},
     server::SelfSignedCaConfig,
 };
-use rama_utils::str::any_submatch_ignore_ascii_case;
+mod classification;
 
 use crate::{
     certificate_compression::add_certificate_compressors,
@@ -384,22 +384,30 @@ pub struct TlsMitmRelayError {
 }
 
 impl TlsMitmRelayError {
+    /// Construct a relay failure with its cause and available handshake context.
+    pub fn new(
+        kind: TlsMitmRelayErrorKind,
+        source: impl Into<BoxError>,
+        connector_target: Option<HostWithPort>,
+        sni: Option<ServerName>,
+    ) -> Self {
+        Self {
+            kind,
+            connector_target,
+            sni,
+            inner: source.into(),
+        }
+    }
+
     #[inline(always)]
     /// Construct an error caused by TLS configuration.
     fn config(error: impl Into<BoxError>) -> Self {
-        Self {
-            kind: TlsMitmRelayErrorKind::Config,
-            connector_target: None,
-            sni: None,
-            inner: error.into(),
-        }
+        Self::new(TlsMitmRelayErrorKind::Config, error, None, None)
     }
 
     /// Construct an error caused by client authentication.
     fn client_auth(error: impl Into<BoxError>) -> Self {
-        let mut error = Self::config(error);
-        error.kind = TlsMitmRelayErrorKind::ClientAuth;
-        error
+        Self::new(TlsMitmRelayErrorKind::ClientAuth, error, None, None)
     }
 
     #[inline(always)]
@@ -419,56 +427,53 @@ impl TlsMitmRelayError {
             _ => HandshakeRelayClassification::Unclassified,
         };
 
-        Self {
-            kind: TlsMitmRelayErrorKind::Handshake {
+        Self::new(
+            TlsMitmRelayErrorKind::Handshake {
                 direction,
                 classification,
             },
-            connector_target: None,
-            sni: None,
-            inner: error.into(),
-        }
+            error,
+            None,
+            None,
+        )
     }
 
     #[inline(always)]
     /// Construct an error from handshake I/O.
     fn handshake_io(direction: TlsMitmRelayErrorDirection, error: impl Into<BoxError>) -> Self {
-        Self {
-            kind: TlsMitmRelayErrorKind::Handshake {
+        Self::new(
+            TlsMitmRelayErrorKind::Handshake {
                 direction,
                 classification: HandshakeRelayClassification::Transport,
             },
-            connector_target: None,
-            sni: None,
-            inner: error.into(),
-        }
+            error,
+            None,
+            None,
+        )
     }
 
     #[inline(always)]
     /// Construct an error from a native TLS handshake failure.
     fn handshake_ssl(direction: TlsMitmRelayErrorDirection, err: SslErrorStack) -> Self {
-        let classification = classify_handshake_reasons(err.iter().filter_map(|e| e.reason()));
+        let classification = HandshakeRelayClassification::from_boring_reasons(
+            err.iter().filter_map(|e| e.reason()),
+        );
 
-        Self {
-            kind: TlsMitmRelayErrorKind::Handshake {
+        Self::new(
+            TlsMitmRelayErrorKind::Handshake {
                 direction,
                 classification,
             },
-            connector_target: None,
-            sni: None,
-            inner: BoxError::from(err).context("tls mitm relay: tls accept ssl error"),
-        }
+            BoxError::from(err).context("tls mitm relay: tls accept ssl error"),
+            None,
+            None,
+        )
     }
 
     #[inline(always)]
     /// Construct an error from serving the secured stream.
     fn tls_serve(error: impl Into<BoxError>) -> Self {
-        Self {
-            kind: TlsMitmRelayErrorKind::TlsServe,
-            connector_target: None,
-            sni: None,
-            inner: error.into(),
-        }
+        Self::new(TlsMitmRelayErrorKind::TlsServe, error, None, None)
     }
 
     #[inline(always)]
@@ -631,56 +636,6 @@ pub enum HandshakeRelayClassification {
     CertTrust,
 }
 
-/// Classify a handshake-time SSL error stack from its reason strings.
-///
-/// Intended to be called with the reasons of a non-empty BoringSSL
-/// error stack (the [`TlsMitmRelayError::handshake_ssl`] path). For an
-/// empty input — which shouldn't happen via the production callers —
-/// defaults to [`HandshakeRelayClassification::TlsProtocol`] (we know
-/// we came from an SSL error path, we just have no readable reason).
-#[inline]
-fn classify_handshake_reasons<'a, I>(reasons: I) -> HandshakeRelayClassification
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    for reason in reasons {
-        if reason_is_cert_trust_signal(reason) {
-            return HandshakeRelayClassification::CertTrust;
-        }
-    }
-    HandshakeRelayClassification::TlsProtocol
-}
-
-/// Substrings that mark a BoringSSL reason as a trust-outcome failure.
-///
-/// Kept narrow on purpose: only reasons that mean "the cert chain
-/// failed trust validation". Cert-format / cert-protocol / cert-config
-/// errors (`CERT_LENGTH_MISMATCH`, `BAD_ECC_CERT`,
-/// `CERTIFICATE_AND_PRIVATE_KEY_MISMATCH`, `UNSUPPORTED_CERTIFICATE`,
-/// `CERTIFICATE_REQUIRED`, ...) are *not* trust outcomes — they fall
-/// through to [`HandshakeRelayClassification::TlsProtocol`].
-///
-/// Substrings are matched case-insensitively against BoringSSL reason
-/// strings from `ERR_reason_error_string` (e.g. `TLSV1_ALERT_UNKNOWN_CA`,
-/// `CERTIFICATE_VERIFY_FAILED`).
-const CERT_TRUST_REASON_SUBSTRINGS: &[&str] = &[
-    // Peer alerts that are trust-validation outcomes:
-    "unknown_ca",          // TLSV1_ALERT_UNKNOWN_CA
-    "certificate_expired", // *_ALERT_CERTIFICATE_EXPIRED
-    "certificate_revoked", // *_ALERT_CERTIFICATE_REVOKED
-    "certificate_unknown", // *_ALERT_CERTIFICATE_UNKNOWN (generic trust reject)
-    // Library validation outcomes (our verifier failed the chain):
-    "certificate_verify_failed", // CERTIFICATE_VERIFY_FAILED
-    "no_matching_issuer",        // NO_MATCHING_ISSUER
-    // Defensive OpenSSL cross-compat (not in current BoringSSL set):
-    "untrusted",
-];
-
-#[inline]
-fn reason_is_cert_trust_signal(reason: &str) -> bool {
-    any_submatch_ignore_ascii_case(reason, CERT_TRUST_REASON_SUBSTRINGS)
-}
-
 impl<Issuer> TlsMitmRelay<Issuer>
 where
     Issuer: self::issuer::BoringMitmCertIssuer<Error: Into<BoxError>>,
@@ -831,7 +786,7 @@ mod tests {
 
     use super::{
         HandshakeRelayClassification, TlsMitmRelayError, TlsMitmRelayErrorDirection,
-        TlsMitmRelayErrorKind, classify_handshake_reasons, reason_is_cert_trust_signal,
+        TlsMitmRelayErrorKind, classification::reason_is_cert_trust_signal,
     };
 
     // The plaintext TLS Alert helpers (`encode_plain_alert`,
@@ -997,7 +952,7 @@ mod tests {
             &["CERTIFICATE_VERIFY_FAILED", "WRONG_VERSION_NUMBER"][..],
         ] {
             assert_eq!(
-                classify_handshake_reasons(reasons.iter().copied()),
+                HandshakeRelayClassification::from_boring_reasons(reasons.iter().copied()),
                 HandshakeRelayClassification::CertTrust,
                 "expected {reasons:?} to classify as CertTrust",
             );
@@ -1026,7 +981,7 @@ mod tests {
             ][..],
         ] {
             assert_eq!(
-                classify_handshake_reasons(reasons.iter().copied()),
+                HandshakeRelayClassification::from_boring_reasons(reasons.iter().copied()),
                 HandshakeRelayClassification::TlsProtocol,
                 "expected {reasons:?} to classify as TlsProtocol",
             );
@@ -1037,7 +992,7 @@ mod tests {
         // here we know an SSL error stack existed, even if all
         // reasons were `None`).
         assert_eq!(
-            classify_handshake_reasons(std::iter::empty::<&str>()),
+            HandshakeRelayClassification::from_boring_reasons(std::iter::empty::<&str>()),
             HandshakeRelayClassification::TlsProtocol,
         );
     }

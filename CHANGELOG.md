@@ -529,6 +529,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   client certificate and no client-auth policy is set, applies a 30 s handshake
   deadline (`without_handshake_timeout()` to opt out), and
   `TlsMitmRelayErrorKind` gained `ClientAuth` and `Timeout`.
+  QUIC MITM relays return the same `TlsMitmRelayError`, built with
+  `TlsMitmRelayError::new` and classified with
+  `HandshakeRelayClassification::from_tls_alert` or `from_boring_reasons`.
   `parse_client_hello_handshake` rejects trailing bytes (#1209, #1234, #1303,
   #1313).
 * **TLS keylog sinks**: `KeyLogSink` has two new required methods, `acquire`
@@ -965,6 +968,10 @@ as a compiled, compressed binary, so loading it only decodes.
     before a TCP reset on Windows, and bounded lingering close for HTTP/1
     servers and `IoForwardService` (#1212).
 * **TLS, ECH and trust**:
+  * QUIC MITM confirms the upstream handshake before handover, and QUIC and
+    BoringSSL TCP MITM publish `TlsServerAuthentication` on egress. HTTP/3
+    relays can bind to that verified origin with
+    `Http3MitmRelay::with_egress_bound_authority`.
   * Added Encrypted Client Hello on BoringSSL, over TCP and QUIC. Clients take
     configurations from HTTPS discovery, `TargetEchConfigLayer` or
     preknowledge, choose opportunistic or required use with `EchRequirement`,

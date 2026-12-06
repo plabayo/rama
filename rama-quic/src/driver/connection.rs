@@ -419,7 +419,32 @@ impl Connecting {
 
 impl Future for Connecting {
     type Output = Result<Connection, ConnectionError>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_establishment(cx, |_, error| error)
+    }
+}
+
+impl Connecting {
+    #[cfg(feature = "boring")]
+    pub(crate) async fn establish(&mut self) -> Result<Connection, HandshakeFailure> {
+        std::future::poll_fn(|cx| {
+            self.poll_establishment(cx, |conn, error| {
+                let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
+                    && conn.state.lock().inner.protected_peer_close;
+                HandshakeFailure {
+                    error,
+                    protected_peer_close,
+                }
+            })
+        })
+        .await
+    }
+
+    fn poll_establishment<E>(
+        &mut self,
+        cx: &mut Context<'_>,
+        failure: impl FnOnce(&ConnectionRef, ConnectionError) -> E,
+    ) -> Poll<Result<Connection, E>> {
         loop {
             let result = match Pin::new(&mut self.connected).poll(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -447,15 +472,29 @@ impl Future for Connecting {
                 }
                 Err(ConnectionError::VersionMismatch { offered }) => {
                     if let Err(error) = self.restart_after_version_negotiation(offered) {
-                        self.take_connection();
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(failure(&self.take_connection(), error)));
                     }
                 }
                 Err(error) => {
-                    self.take_connection();
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(failure(&self.take_connection(), error)));
                 }
             }
+        }
+    }
+}
+
+#[cfg(feature = "boring")]
+pub(crate) struct HandshakeFailure {
+    pub(crate) error: ConnectionError,
+    pub(crate) protected_peer_close: bool,
+}
+
+#[cfg(feature = "boring")]
+impl From<ConnectionError> for HandshakeFailure {
+    fn from(error: ConnectionError) -> Self {
+        Self {
+            error,
+            protected_peer_close: false,
         }
     }
 }
@@ -1234,6 +1273,16 @@ impl<P> Connection<P> {
     pub fn close_lease(&self) -> CloseLease {
         self.0.shared.close_leases.fetch_add(1, Ordering::AcqRel);
         CloseLease(self.0.0.clone())
+    }
+
+    #[cfg(feature = "boring")]
+    pub(crate) fn establishment_failure(&self, error: ConnectionError) -> HandshakeFailure {
+        let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
+            && self.0.state.lock().inner.protected_peer_close;
+        HandshakeFailure {
+            error,
+            protected_peer_close,
+        }
     }
 
     /// If the connection is closed, the reason why.
