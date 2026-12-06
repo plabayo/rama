@@ -135,7 +135,8 @@ impl UdpSocketState {
                         socket.0.as_raw_fd(),
                         headers.as_mut_ptr(),
                         limit.min(headers.len()) as _,
-                        libc::MSG_TRUNC,
+                        // musl takes the flags as `c_uint`, glibc as `c_int`.
+                        libc::MSG_TRUNC as _,
                         ptr::null_mut(),
                     ) as isize
                 }
