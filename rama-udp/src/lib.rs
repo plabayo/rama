@@ -36,11 +36,13 @@ pub use group::{
 
 mod batch;
 mod connected;
+mod idle;
 pub use batch::{DatagramSender, DatagramSenderExt, DatagramSocket, DatagramSocketExt};
 pub use connected::{
     BoxedConnectedDatagrams, ConnectedDatagramSender, ConnectedDatagrams, DatagramTransport,
     PrefixedConnectedDatagrams,
 };
+pub use idle::{DatagramActivity, DatagramIdleTimeout, IdleDatagramSender, IdleDatagramSocket};
 
 mod meta;
 pub use meta::{

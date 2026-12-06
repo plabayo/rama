@@ -9,6 +9,8 @@
 use std::{error::Error, fmt, io::ErrorKind, net::IpAddr, num::NonZeroUsize, time::Duration};
 
 mod connected;
+mod drain;
+pub use drain::drain_until_idle;
 mod recovery;
 pub use recovery::{DatagramRecovery, DatagramRecoveryConfig, DatagramRecoveryFailureAction};
 

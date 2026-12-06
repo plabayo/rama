@@ -362,6 +362,35 @@ impl UdpSocketState {
         recv_via_recvmmsg(&socket.0, bufs, meta)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn discard(&self, socket: &UdpSockRef<'_>, limit: usize) -> io::Result<usize> {
+        let discard = || {
+            retry_if_interrupted(|| {
+                // SAFETY: all fields allow zero, including null pointers for unused storage.
+                let mut headers: [libc::mmsghdr; BATCH_SIZE] = unsafe { mem::zeroed() };
+                // SAFETY: `recvmmsg` borrows the open descriptor and up to `headers.len()`
+                // writable headers. Zero lengths request no address, payload or control data.
+                unsafe {
+                    libc::recvmmsg(
+                        socket.0.as_raw_fd(),
+                        headers.as_mut_ptr(),
+                        limit.min(headers.len()) as _,
+                        libc::MSG_TRUNC,
+                        ptr::null_mut(),
+                    ) as isize
+                }
+            })
+            .map(|count| count as usize)
+        };
+        for _ in 0..errqueue::ABSORBED_PER_RECEIVE {
+            match discard() {
+                Err(error) if self.icmp_reports.active() && errqueue::is_queued_error(&error) => {}
+                result => return result,
+            }
+        }
+        Err(io::ErrorKind::Interrupted.into())
+    }
+
     /// The error queue of the socket this state was created for.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn icmp_reports(&self) -> &IcmpReports {
@@ -1265,6 +1294,17 @@ pub(crate) fn get_socket_option(
 }
 
 const OPTION_ON: libc::c_int = 1;
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn discard(socket: &UdpSockRef<'_>) -> io::Result<usize> {
+    // Darwin can report a zero-length receive as successful on an empty queue.
+    let mut byte = 0_u8;
+    retry_if_interrupted(|| {
+        // SAFETY: the descriptor is live and the buffer is writable for one byte.
+        unsafe { libc::recv(socket.0.as_raw_fd(), (&raw mut byte).cast(), 1, 0) }
+    })?;
+    Ok(1)
+}
 
 // Linux returns the full datagram length when MSG_TRUNC is supplied. BSD
 // implementations instead use the output flag to report truncation and can

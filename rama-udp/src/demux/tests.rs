@@ -335,6 +335,38 @@ async fn an_idle_association_closes_and_releases_its_peer() {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn discard_releases_queue_charges_and_keeps_receive_side_idle_policy() {
+    let (_client, listener) = listener();
+    for payload in [b"".as_slice(), &[7; 1200], &[8; 250]] {
+        inject(&listener, peer(1), payload);
+    }
+    let held = gauge();
+    let mut sockets =
+        serve_demux(DatagramDemux::new(listener, config()).with_shared_budget(held.clone()));
+    let mut socket = sockets.recv().await.unwrap();
+    assert_eq!(held.queued(), 1450);
+    let mut cx = Context::from_waker(Waker::noop());
+    let limit = NonZeroUsize::new(2).unwrap();
+    advance(Duration::from_secs(20)).await;
+    assert!(matches!(
+        socket.poll_discard(&mut cx, limit),
+        Poll::Ready(Ok(2))
+    ));
+    assert_eq!(held.queued(), 250);
+    advance(Duration::from_secs(20)).await;
+    assert!(matches!(
+        socket.poll_discard(&mut cx, limit),
+        Poll::Ready(Ok(1))
+    ));
+    assert_eq!(held.queued(), 0);
+    advance(Duration::from_secs(31)).await;
+    assert!(matches!(
+        socket.poll_discard(&mut cx, limit),
+        Poll::Ready(Err(DatagramError::Closed))
+    ));
+}
+
 #[tokio::test]
 async fn replies_go_to_the_associations_peer_only() {
     timeout(LIMIT, async {

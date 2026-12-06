@@ -36,6 +36,22 @@ impl PairedSocket {
         &self.state
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn discard(&self, limit: usize) -> io::Result<usize> {
+        self.state.discard(&(&self.io).into(), limit)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn discard(&self, _limit: usize) -> io::Result<usize> {
+        super::imp::discard(&(&self.io).into())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn discard(&self, _limit: usize) -> io::Result<usize> {
+        // SAFETY: this is the open socket the state was created for, by the field invariant.
+        unsafe { self.state.discard(&(&self.io).into()) }
+    }
+
     #[cfg(not(windows))]
     pub(crate) fn recv(
         &self,

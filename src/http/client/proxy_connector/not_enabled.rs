@@ -124,6 +124,14 @@ impl crate::udp::DatagramSocket for NoProxyConnection {
         match *self {}
     }
 
+    fn poll_discard(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+        _: std::num::NonZeroUsize,
+    ) -> std::task::Poll<Result<usize, crate::udp::DatagramError>> {
+        match *self {}
+    }
+
     fn capabilities(&self) -> crate::udp::DatagramCapabilities {
         match *self {}
     }

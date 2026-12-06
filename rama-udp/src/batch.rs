@@ -1,15 +1,27 @@
 //! Runtime-neutral packet-oriented datagram traits.
 
 use std::{
+    cell::RefCell,
     fmt::Debug,
     future::{Future, poll_fn},
     io::IoSliceMut,
+    num::NonZeroUsize,
     task::{Context, Poll},
 };
 
 use rama_core::io::DatagramIo;
 
-use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, SendDatagram};
+use crate::{
+    DatagramCapabilities, DatagramError, DatagramIdleTimeout, DatagramMetadata, IdleDatagramSocket,
+    SendDatagram,
+};
+
+pub(crate) const DISCARD_BATCH: usize = 32;
+const MAX_DISCARD_SCRATCH: usize = 64 * 1024;
+
+thread_local! {
+    static DISCARD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Receive side of an asynchronous packet-oriented datagram socket.
 ///
@@ -54,6 +66,61 @@ pub trait DatagramSocket: rama_net::stream::Socket + Debug {
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>>;
 
+    /// Consume and discard up to `limit` receive entries, or register for readiness.
+    ///
+    /// A successful call consumes at least one entry. Empty and truncated datagrams each
+    /// count as one entry, as does a coalesced group. A pending call consumes nothing.
+    /// The default uses small receive buffers and borrows larger scratch space for
+    /// advertised retained input, up to 64 KiB. Socket implementations with an owned
+    /// queue or a different truncation contract should override this method.
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        let caps = self.capabilities();
+        let required = caps.min_receive_buffer_size;
+        if required > 1 {
+            if required > MAX_DISCARD_SCRATCH {
+                return Poll::Ready(Err(DatagramError::PayloadTooLarge {
+                    len: required,
+                    max: MAX_DISCARD_SCRATCH,
+                }));
+            }
+            let mut receive = |scratch: &mut Vec<u8>| {
+                if scratch.len() < required {
+                    scratch.reserve_exact(required - scratch.len());
+                    scratch.resize(required, 0);
+                }
+                self.poll_recv(
+                    cx,
+                    &mut [IoSliceMut::new(scratch)],
+                    &mut [DatagramMetadata::empty()],
+                )
+            };
+            return DISCARD_SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
+                Ok(mut scratch) => receive(&mut scratch),
+                Err(_) => receive(&mut Vec::new()),
+            });
+        }
+
+        let count = limit
+            .get()
+            .min(caps.max_receive_batch.max(1))
+            .min(DISCARD_BATCH);
+        if count == 1 {
+            return self.poll_recv(
+                cx,
+                &mut [IoSliceMut::new(&mut [0])],
+                &mut [DatagramMetadata::empty()],
+            );
+        }
+        let mut bytes = [[0]; DISCARD_BATCH];
+        let mut slots = bytes.each_mut().map(|byte| IoSliceMut::new(byte));
+        let mut metadata = [DatagramMetadata::empty(); DISCARD_BATCH];
+        self.poll_recv(cx, &mut slots[..count], &mut metadata[..count])
+    }
+
     /// Current runtime-detected capabilities.
     fn capabilities(&self) -> DatagramCapabilities;
 }
@@ -83,6 +150,15 @@ impl<S: DatagramSocket> DatagramSocket for DatagramIo<S> {
     #[inline]
     fn capabilities(&self) -> DatagramCapabilities {
         (**self).capabilities()
+    }
+
+    #[inline]
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        (**self).poll_discard(cx, limit)
     }
 }
 
@@ -175,6 +251,16 @@ impl<T> DatagramSenderExt for T where T: DatagramSender + ?Sized {}
 
 /// Async convenience methods for [`DatagramSocket`].
 pub trait DatagramSocketExt: DatagramSocket + private::DatagramSocketExtSealed {
+    /// Close the receive side of this dedicated association after inactivity.
+    ///
+    /// Successful receives and accepted replies both refresh the deadline.
+    fn with_idle_timeout(self, timeout: impl Into<DatagramIdleTimeout>) -> IdleDatagramSocket<Self>
+    where
+        Self: Sized,
+    {
+        IdleDatagramSocket::new(self, timeout.into())
+    }
+
     /// Receive one datagram into `buffer`.
     fn recv<'a>(
         &'a mut self,
