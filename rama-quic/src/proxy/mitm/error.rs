@@ -13,7 +13,10 @@ use rama_tls_boring::proxy::{
     TlsMitmRelayErrorKind::{self, ClientAuth, Handshake, Timeout},
 };
 
-use crate::{ConnectionError, driver::HandshakeFailure};
+use crate::{
+    ConnectionError,
+    driver::{HandshakeDriverStopped, HandshakeFailure},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum HandshakePhase {
@@ -143,12 +146,7 @@ impl<'a> RelayErrors<'a> {
                         (_, Some(classification), _, _) => classification,
                         (_, _, Some(QuicError::Tls(_)), _) | (_, _, _, Some(_)) => TlsProtocol,
                         (_, _, Some(_), _) => Unclassified,
-                        (_, _, _, _)
-                            if error.reason()
-                                == "QUIC handshake driver stopped without a result" =>
-                        {
-                            Unclassified
-                        }
+                        (_, _, _, _) if error.has_cause::<HandshakeDriverStopped>() => Unclassified,
                         _ => Transport,
                     };
                     Handshake {
@@ -236,6 +234,29 @@ mod tests {
     use rama_quic_proto::{TransportError, TransportErrorCode, frame::ConnectionClose};
 
     use super::*;
+
+    #[test]
+    fn handshake_driver_shutdown_uses_the_local_cause() {
+        let errors = RelayErrors::new(None, None);
+        let transport =
+            TransportError::INTERNAL_ERROR("QUIC handshake driver stopped without a result");
+        for (error, classification) in [
+            (transport.clone(), Transport),
+            (transport.with_cause(HandshakeDriverStopped), Unclassified),
+        ] {
+            let relay = errors.connection(
+                HandshakePhase::IngressSetup,
+                ConnectionError::from(error).into(),
+            );
+            assert_eq!(
+                relay.kind(),
+                Handshake {
+                    direction: Ingress,
+                    classification
+                }
+            );
+        }
+    }
 
     #[test]
     fn ingress_trust_requires_protected_close_and_installed_identity() {

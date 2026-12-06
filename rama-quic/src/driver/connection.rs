@@ -514,11 +514,25 @@ impl Future for ZeroRttAccepted {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct HandshakeDriverStopped;
+
+impl HandshakeDriverStopped {
+    const REASON: &str = "QUIC handshake driver stopped without a result";
+}
+
+impl fmt::Display for HandshakeDriverStopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Self::REASON)
+    }
+}
+
+impl std::error::Error for HandshakeDriverStopped {}
+
 fn handshake_driver_stopped() -> ConnectionError {
-    rama_quic_proto::TransportError::INTERNAL_ERROR(
-        "QUIC handshake driver stopped without a result",
-    )
-    .into()
+    rama_quic_proto::TransportError::INTERNAL_ERROR(HandshakeDriverStopped::REASON)
+        .with_cause(HandshakeDriverStopped)
+        .into()
 }
 
 /// The endpoint side of a connection's control path.

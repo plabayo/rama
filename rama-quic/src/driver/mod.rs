@@ -39,7 +39,7 @@
 
 mod connection;
 #[cfg(feature = "boring")]
-pub(crate) use connection::{HandshakeFailure, WeakConnection};
+pub(crate) use connection::{HandshakeDriverStopped, HandshakeFailure, WeakConnection};
 #[cfg(feature = "boring")]
 pub(crate) use incoming::{AcceptFailure, unreadable_client_hello};
 mod endpoint;
