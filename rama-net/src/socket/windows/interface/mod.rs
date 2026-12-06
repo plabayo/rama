@@ -5,16 +5,36 @@ use windows_sys::Win32::Networking::WinSock::{
     setsockopt,
 };
 
-use crate::socket::{core::Socket, opts::Domain};
+use crate::socket::{SocketOptions, core::Socket, opts::Domain};
 
 pub(in crate::socket) struct UnicastInterface {
     level: i32,
     option: i32,
     value: u32,
+    check_v6_only: bool,
 }
 
 impl UnicastInterface {
-    pub(in crate::socket) fn new(domain: Domain, index: NonZeroU32) -> io::Result<Self> {
+    pub(in crate::socket) fn for_options(
+        options: &SocketOptions,
+        domain: Domain,
+    ) -> io::Result<Option<Self>> {
+        let Some(index) = options.interface_index else {
+            return Ok(None);
+        };
+        let mut interface = Self::new(domain, index)?;
+        if domain == Domain::IPv6 {
+            if options.only_v6 == Some(false) {
+                return Err(dual_stack_error());
+            }
+            // Winsock defaults to IPv6-only. A best-effort request may be refused.
+            interface.check_v6_only =
+                options.only_v6.is_none() && options.only_v6_best_effort == Some(false);
+        }
+        Ok(Some(interface))
+    }
+
+    fn new(domain: Domain, index: NonZeroU32) -> io::Result<Self> {
         let index = index.get();
         let (level, option, value) = match domain {
             Domain::IPv4 if index <= 0x00ff_ffff => (IPPROTO_IP, IP_UNICAST_IF, index.to_be()),
@@ -36,10 +56,14 @@ impl UnicastInterface {
             level,
             option,
             value,
+            check_v6_only: false,
         })
     }
 
     pub(in crate::socket) fn apply(&self, socket: &Socket) -> io::Result<()> {
+        if self.check_v6_only && !socket.only_v6()? {
+            return Err(dual_stack_error());
+        }
         // SAFETY: socket is borrowed and both options read an initialized DWORD.
         if unsafe {
             setsockopt(
@@ -56,6 +80,14 @@ impl UnicastInterface {
         }
         Ok(())
     }
+}
+
+#[inline(always)]
+fn dual_stack_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "interface index binding is unsupported for dual-stack Windows sockets",
+    )
 }
 
 #[inline(always)]

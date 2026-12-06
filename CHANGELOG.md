@@ -962,8 +962,8 @@ as a compiled, compressed binary, so loading it only decodes.
   * Windows `SocketOptions::interface_index` selects the outbound unicast
     interface and scopes link-local IPv6 binds. `SocketOptions::compartment`
     with `try_build_socket` opens IP sockets in another network compartment by
-    briefly switching the calling thread. The UDP packet socket factory and
-    the configured TCP and UDP connectors also support this option.
+    switching the calling thread only for socket creation. The UDP packet
+    socket factory and configured TCP and UDP connectors support this option.
   * Linux UDP packet sockets can opt into `DatagramMetadata::mark` with
     `UdpSocketConfig::with_receive_mark(true)` and probe per-datagram send
     marks with `with_send_mark(true)`. Use `SendDatagram::with_mark` for one

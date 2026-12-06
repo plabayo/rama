@@ -25,7 +25,7 @@ use rama_core::telemetry::tracing;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Networking::WinSock::{
-    SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, setsockopt,
+    SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
 };
 
 use super::core::{
@@ -506,10 +506,9 @@ pub struct SocketOptions {
     /// Create the IP socket in this Windows network compartment.
     ///
     /// `None` uses the calling thread's compartment. For a different compartment,
-    /// [`Self::try_build_socket`] briefly switches the calling thread to create,
-    /// configure and optionally bind the socket.
-    /// The backend uses Windows' reserved `GetCurrentThreadCompartmentId` and
-    /// `SetCurrentThreadCompartmentId` APIs, following [Microsoft's ctsTraffic](https://github.com/microsoft/ctsTraffic/blob/4468b8085b6ac58c531596216f10e812287174ea/ctsTraffic/ctsConfig.cpp#L5591-L5633).
+    /// [`Self::try_build_socket`] switches the calling thread only for socket
+    /// creation via Windows' reserved `SetCurrentThreadCompartmentId`, as in
+    /// [Microsoft's ctsTraffic](https://github.com/microsoft/ctsTraffic/blob/4468b8085b6ac58c531596216f10e812287174ea/ctsTraffic/ctsConfig.cpp#L5590-L5636).
     pub compartment: Option<NonZeroU32>,
 
     /// Set the value of the `SO_BROADCAST` option for this [`Socket`].
@@ -1186,43 +1185,37 @@ impl SocketOptions {
     ///
     /// If restoring a Windows network compartment fails, the build returns an error.
     /// Later calls on that thread retry the restore before building a socket.
+    /// Until then, direct std, Tokio or Winsock opens on that thread can still
+    /// land in the foreign compartment.
     #[inline]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
+        let socket_domain = domain.into();
+        let socket_type = self.r#type.into();
+        let protocol = self.protocol.map(Into::into);
+        let open = || Socket::new(socket_domain, socket_type, protocol);
         #[cfg(target_os = "windows")]
-        {
-            // A tracing subscriber can run application code. Report the refusal after restoring.
-            let mut refusal = None;
-            let result = compartment::build(self.compartment, domain, || {
-                self.build_socket_here(domain, |value, error| refusal = Some((value, error)))
-            })?;
-            if let Some((value, error)) = refusal {
-                trace_only_v6_refusal(value, &error);
-            }
-            result
-        }
+        let (socket, unicast_interface) = compartment::create(
+            self.compartment,
+            domain,
+            || interface::UnicastInterface::for_options(self, domain),
+            open,
+        )?;
         #[cfg(not(target_os = "windows"))]
-        {
-            self.build_socket_here(domain, |value, error| trace_only_v6_refusal(value, &error))
-        }
+        let socket = open()?;
+        self.configure_socket(
+            socket,
+            domain,
+            #[cfg(target_os = "windows")]
+            unicast_interface,
+        )
     }
 
-    fn build_socket_here(
+    fn configure_socket(
         &self,
+        socket: Socket,
         domain: Domain,
-        on_only_v6_refusal: impl FnOnce(bool, io::Error),
+        #[cfg(target_os = "windows")] unicast_interface: Option<interface::UnicastInterface>,
     ) -> io::Result<Socket> {
-        #[cfg(target_os = "windows")]
-        let unicast_interface = self
-            .interface_index
-            .map(|index| interface::UnicastInterface::new(domain, index))
-            .transpose()?;
-
-        let socket = Socket::new(
-            domain.into(),
-            self.r#type.into(),
-            self.protocol.map(Into::into),
-        )?;
-
         if let Some(broadcast) = self.broadcast {
             socket.set_broadcast(broadcast)?;
         }
@@ -1365,7 +1358,11 @@ impl SocketOptions {
             && let Some(only_v6) = self.only_v6_best_effort
             && let Err(error) = set_only_v6(&socket, only_v6)
         {
-            on_only_v6_refusal(only_v6, error);
+            tracing::debug!(
+                %error,
+                only_v6,
+                "the platform refused the requested IPV6_V6ONLY value; keeping the socket as it is"
+            );
         }
 
         #[cfg(not(any(
@@ -1526,19 +1523,6 @@ impl SocketOptions {
         }
         #[cfg(target_os = "windows")]
         if let Some(interface) = unicast_interface {
-            // Winsock starts in IPv6-only mode. Only a best-effort attempt to
-            // disable it leaves the effective setting uncertain.
-            if domain == Domain::IPv6
-                && match self.only_v6 {
-                    Some(only_v6) => !only_v6,
-                    None => self.only_v6_best_effort == Some(false) && !socket.only_v6()?,
-                }
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "interface index binding is unsupported for dual-stack Windows sockets",
-                ));
-            }
             interface.apply(&socket)?;
         }
 
@@ -1557,14 +1541,6 @@ impl SocketOptions {
 
         Ok(socket)
     }
-}
-
-fn trace_only_v6_refusal(only_v6: bool, error: &io::Error) {
-    tracing::debug!(
-        %error,
-        only_v6,
-        "the platform refused the requested IPV6_V6ONLY value; keeping the socket as it is"
-    );
 }
 
 #[cfg(any(
@@ -1616,7 +1592,8 @@ fn set_exclusive_address_use(socket: &Socket, exclusive: bool) -> io::Result<()>
         )
     };
     if result == SOCKET_ERROR {
-        Err(io::Error::last_os_error())
+        // SAFETY: this takes no arguments and reads the preceding Winsock error on this thread.
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
     } else {
         Ok(())
     }

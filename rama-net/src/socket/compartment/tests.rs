@@ -2,33 +2,47 @@ use std::panic::catch_unwind;
 
 use super::*;
 
-const HOME: NonZeroU32 = NonZeroU32::MIN;
+const HOME: NonZeroU32 = NonZeroU32::new(23).unwrap();
 const FOREIGN: NonZeroU32 = HOME.saturating_add(1);
 
 thread_local! {
     static CURRENT: Cell<u32> = const { Cell::new(HOME.get()) };
     static FAIL_SET: Cell<Option<u32>> = const { Cell::new(None) };
+    static REENTER_ON_SET: Cell<bool> = const { Cell::new(false) };
     static GETS: Cell<u32> = const { Cell::new(0) };
     static SETS: Cell<u32> = const { Cell::new(0) };
 }
 
 fn build<T>(target: Option<NonZeroU32>, open: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     with_compartment(
-        || Ok(target),
+        || Ok((target, ())),
         || {
             GETS.set(GETS.get() + 1);
             CURRENT.get()
         },
-        |id| {
-            SETS.set(SETS.get() + 1);
-            if FAIL_SET.get() == Some(id) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            CURRENT.set(id);
-            Ok(())
-        },
+        set,
+        set,
         open,
-    )?
+    )
+    .map(|(socket, ())| socket)
+}
+
+fn set(id: u32) -> io::Result<()> {
+    SETS.set(SETS.get() + 1);
+    if REENTER_ON_SET.get() {
+        assert_nested_open_busy(None);
+    }
+    if FAIL_SET.get() == Some(id) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    CURRENT.set(id);
+    Ok(())
+}
+
+fn assert_nested_open_busy(target: Option<NonZeroU32>) {
+    let error = build::<()>(target, || panic!("nested socket open")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+    assert!(error.get_ref().is_none());
 }
 
 #[test]
@@ -47,7 +61,22 @@ fn failed_switch_skips_build_and_restore() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(CURRENT.get(), HOME.get());
     assert_eq!(SETS.get(), 1);
-    assert_eq!(OWED_HOME.get(), None);
+    assert_eq!(STATE.get(), State::Idle);
+}
+
+#[test]
+fn nested_opens_fail_during_entry_creation_and_restore() {
+    REENTER_ON_SET.set(true);
+    build(Some(FOREIGN), || {
+        assert_eq!(CURRENT.get(), FOREIGN.get());
+        assert_nested_open_busy(None);
+        assert_nested_open_busy(Some(FOREIGN.saturating_add(1)));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(build(None, || Ok(CURRENT.get())).unwrap(), HOME.get());
+    assert_eq!(GETS.get(), 1);
+    assert_eq!(SETS.get(), 2);
 }
 
 #[test]
@@ -66,6 +95,17 @@ fn foreign_build_restores_on_success_and_error() {
     assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
     assert_eq!(CURRENT.get(), HOME.get());
     assert_eq!(SETS.get(), 4);
+
+    FAIL_SET.set(Some(HOME.get()));
+    let error = build::<()>(
+        Some(FOREIGN),
+        || Err(io::ErrorKind::AddrNotAvailable.into()),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(STATE.get(), State::Owed(HOME.get()));
+    FAIL_SET.set(None);
+    assert_eq!(build(None, || Ok(CURRENT.get())).unwrap(), HOME.get());
 }
 
 #[test]
@@ -95,7 +135,7 @@ fn failed_restore_drops_socket_and_retries_before_native_build() {
         let error = build::<()>(target, || panic!("build before restoring home")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(CURRENT.get(), FOREIGN.get());
-        assert_eq!(OWED_HOME.get(), Some(HOME.get()));
+        assert_eq!(STATE.get(), State::Owed(HOME.get()));
     }
     assert_eq!(GETS.get(), 1);
     assert_eq!(SETS.get(), 4);
@@ -108,8 +148,9 @@ fn failed_restore_drops_socket_and_retries_before_native_build() {
     .unwrap();
 
     FAIL_SET.set(None);
+    REENTER_ON_SET.set(true);
     assert_eq!(build(None, || Ok(CURRENT.get())).unwrap(), HOME.get());
-    assert_eq!(OWED_HOME.get(), None);
+    assert_eq!(STATE.get(), State::Idle);
     assert_eq!(SETS.get(), 5);
     build(None, || Ok(())).unwrap();
     assert_eq!(SETS.get(), 5);
@@ -130,11 +171,11 @@ fn unwind_restores_or_records_debt() {
 
         if fail_restore {
             assert_eq!(CURRENT.get(), FOREIGN.get());
-            assert_eq!(OWED_HOME.get(), Some(HOME.get()));
+            assert_eq!(STATE.get(), State::Owed(HOME.get()));
             FAIL_SET.set(None);
             assert_eq!(build(None, || Ok(CURRENT.get())).unwrap(), HOME.get());
         }
         assert_eq!(CURRENT.get(), HOME.get());
-        assert_eq!(OWED_HOME.get(), None);
+        assert_eq!(STATE.get(), State::Idle);
     }
 }
