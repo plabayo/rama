@@ -724,9 +724,9 @@ final class WriterMemoryBudget: @unchecked Sendable {
             // with the same coordinator that grants TCP waiters and publishes
             // reconfiguration. TCP can therefore never consume capacity after
             // seeing a UDP subcharge that has not yet reached the aggregate.
-            return coordinator.withLock { _ in
+            return coordinator.tryWithLock { _ in
                 tryReserveUdpWhileGated(bytes: bytes, items: items, epoch: epoch)
-            }
+            } ?? nil
         }
     }
 

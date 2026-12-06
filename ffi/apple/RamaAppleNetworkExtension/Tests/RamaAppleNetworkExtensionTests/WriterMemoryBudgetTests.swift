@@ -696,6 +696,9 @@ final class WriterMemoryBudgetTests: XCTestCase {
             udpDone.fulfill()
         }
         XCTAssertEqual(subcharged.wait(timeout: .now() + 3), .success)
+        XCTAssertNil(
+            budget.tryReserveUdp(bytes: 1),
+            "a contended coordinator must deny UDP admission immediately")
 
         // Make the TCP head appear eligible if it incorrectly treats UDP's
         // unpublished subcharge as already present in aggregate usage.

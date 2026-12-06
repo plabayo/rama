@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use rama_core::{bytes::Bytes, extensions::ExtensionsRef, telemetry::tracing};
+use rama_core::{extensions::ExtensionsRef, telemetry::tracing};
 use rama_net::{
     address::{Host, SocketAddress, ip::IntoCanonicalIpAddr as _},
     stream::Socket,
@@ -19,7 +19,7 @@ use rama_udp::{
     MAX_UDP_PAYLOAD_IPV4, MAX_UDP_PAYLOAD_IPV6, SendDatagram,
 };
 
-use super::{Datagram, UdpFlow};
+use super::UdpFlow;
 use crate::tproxy::TransparentProxyFlowMeta;
 
 /// A [`UdpFlow`] as a rama-udp [`DatagramSocket`], so a datagram demux can split it into one
@@ -156,9 +156,12 @@ impl DatagramSocket for UdpFlowSocket {
 }
 
 /// Writes replies to a [`UdpFlowSocket`]'s app, each as sent by the source it names.
+///
+/// A contended callback gate returns `WouldBlock`. Successful sends hand off to
+/// the reply callback, whose downstream writer controls admission.
 #[derive(Clone)]
 pub struct UdpFlowSender {
-    outgoing: Arc<dyn Fn(Datagram) + Send + Sync + 'static>,
+    outgoing: super::UdpReplySink,
     app: SocketAddress,
 }
 
@@ -226,11 +229,10 @@ impl DatagramSender for UdpFlowSender {
             _ => SocketAddr::new(ip, port),
         };
         // Validation admits no segmented descriptor: one datagram, one write.
-        (self.outgoing)(Datagram::new(
-            Bytes::copy_from_slice(datagram.payload()),
+        Poll::Ready((self.outgoing)(super::UdpReply::Borrowed(
+            datagram.payload(),
             sent_by,
-        ));
-        Poll::Ready(Ok(()))
+        )))
     }
 
     fn capabilities(&self) -> DatagramCapabilities {

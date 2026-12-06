@@ -32,4 +32,10 @@ final class Locked<T>: @unchecked Sendable {
         defer { lock.unlock() }
         return try body(&value)
     }
+
+    func tryWithLock<R>(_ body: (inout T) throws -> R) rethrows -> R? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        return try body(&value)
+    }
 }

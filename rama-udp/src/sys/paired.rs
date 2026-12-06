@@ -66,6 +66,11 @@ impl PairedSocket {
         self.state.try_send(&(&self.io).into(), transmit)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_send_batch(&self, transmits: &[Transmit<'_>]) -> io::Result<usize> {
+        self.state.try_send_batch(&(&self.io).into(), transmits)
+    }
+
     #[cfg(windows)]
     pub(crate) fn recv(
         &self,

@@ -602,6 +602,73 @@ fn send(state: &UdpSocketState, io: &SockRef<'_>, transmit: &Transmit<'_>) -> io
     }
 }
 
+#[cfg(target_os = "linux")]
+impl UdpSocketState {
+    pub(crate) fn try_send_batch(
+        &self,
+        socket: &UdpSockRef<'_>,
+        transmits: &[Transmit<'_>],
+    ) -> io::Result<usize> {
+        let count = transmits.len().min(BATCH_SIZE);
+        // SAFETY: all-zero is valid for these C structs of integers and pointers.
+        let mut headers: [libc::mmsghdr; BATCH_SIZE] = unsafe { mem::zeroed() };
+        let mut iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; BATCH_SIZE];
+        let mut controls = [cmsg::Aligned([0u8; cmsg::LEN]); BATCH_SIZE];
+        let mut addresses = [const { MaybeUninit::uninit() }; BATCH_SIZE];
+        for (index, transmit) in transmits[..count].iter().enumerate() {
+            let address = addresses[index].write(SockAddr::from(transmit.destination));
+            if let Err(error) = prepare_msg(
+                self,
+                transmit,
+                address,
+                &mut headers[index].msg_hdr,
+                &mut iovecs[index],
+                &mut controls[index],
+                true,
+            ) {
+                if index == 0 {
+                    return Err(error);
+                }
+                return self.send_prepared_batch(socket, &transmits[0], &mut headers[..index]);
+            }
+        }
+        self.send_prepared_batch(socket, &transmits[0], &mut headers[..count])
+    }
+
+    fn send_prepared_batch(
+        &self,
+        socket: &UdpSockRef<'_>,
+        first: &Transmit<'_>,
+        headers: &mut [libc::mmsghdr],
+    ) -> io::Result<usize> {
+        loop {
+            // SAFETY: prepare_msg initialized all these headers. They refer to storage
+            // and payloads that stay live for the call, as does the borrowed socket.
+            let sent = unsafe {
+                libc::sendmmsg(
+                    socket.0.as_raw_fd(),
+                    headers.as_mut_ptr(),
+                    headers.len() as _,
+                    0,
+                )
+            };
+            if sent >= 0 {
+                return Ok(sent as usize);
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => return Err(error),
+                // None were accepted. Reuse the single-send ICMP and GSO handling.
+                _ => return self.try_send(socket, first).map(|()| 1),
+            }
+        }
+    }
+}
+
 // NOTE: Apple provides private `sendmsg_x` and `recvmsg_x` batching APIs.
 // We leave them disabled because their private ABI can change; revisit if
 // they can be used with acceptable compatibility risk.

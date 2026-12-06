@@ -76,22 +76,25 @@ impl<const N: usize> Workers<N> {
         options: &SocketOptions,
         domain: Domain,
     ) -> io::Result<oneshot::Receiver<io::Result<Socket>>> {
-        if let Some(slot) = self.find(id) {
-            return slot.submit(id, options, domain);
+        if let Some(slot) = self.find(id)
+            && let Some(result) = slot.submit(id, options, domain)?
+        {
+            return Ok(result);
         }
 
-        let start = self.start.try_lock().ok_or_else(busy)?;
-        if let Some(slot) = self.find(id) {
-            drop(start);
-            return slot.submit(id, options, domain);
+        let start = self.start.lock();
+        if let Some(slot) = self.find(id)
+            && let Some(result) = slot.submit(id, options, domain)?
+        {
+            return Ok(result);
         }
 
-        let (slot, mut jobs) = self
+        let slot = self
             .slots
             .iter()
-            .filter(|slot| slot.id.load(Ordering::Relaxed) == 0)
-            .find_map(|slot| slot.jobs.try_lock().map(|jobs| (slot, jobs)))
+            .find(|slot| slot.id.load(Ordering::Relaxed) == 0)
             .ok_or_else(busy)?;
+        let mut jobs = slot.jobs.lock();
         jobs.reserve_exact(QUEUE_LIMIT);
         let result = enqueue(&mut jobs, options, domain);
         slot.id.store(id.get(), Ordering::Relaxed);
@@ -152,10 +155,13 @@ impl Slot {
         id: NonZeroU32,
         options: &SocketOptions,
         domain: Domain,
-    ) -> io::Result<oneshot::Receiver<io::Result<Socket>>> {
-        let mut jobs = self.jobs.try_lock().ok_or_else(busy)?;
+    ) -> io::Result<Option<oneshot::Receiver<io::Result<Socket>>>> {
+        let mut jobs = self.jobs.lock();
         // Recheck the ID under the queue lock in case this slot has retired or been reused.
-        if self.id.load(Ordering::Relaxed) != id.get() || jobs.len() == QUEUE_LIMIT {
+        if self.id.load(Ordering::Relaxed) != id.get() {
+            return Ok(None);
+        }
+        if jobs.len() == QUEUE_LIMIT {
             return Err(busy());
         }
         let was_empty = jobs.is_empty();
@@ -164,7 +170,7 @@ impl Slot {
         if was_empty {
             self.ready.notify_one();
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn detach(&self, jobs: &mut VecDeque<Job>) -> VecDeque<Job> {

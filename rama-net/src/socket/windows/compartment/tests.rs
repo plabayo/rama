@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
 const A: NonZeroU32 = NonZeroU32::MIN;
 const B: NonZeroU32 = A.saturating_add(1);
@@ -23,23 +23,11 @@ async fn until(mut condition: impl FnMut() -> bool) {
     .unwrap();
 }
 
-async fn admit<const N: usize>(
+fn admit<const N: usize>(
     pool: &'static Workers<N>,
     id: NonZeroU32,
 ) -> oneshot::Receiver<io::Result<Socket>> {
-    let deadline = Instant::now() + LIMIT;
-    let options = options();
-    loop {
-        match pool.submit(id, &options, Domain::IPv4) {
-            Ok(reply) => return reply,
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
-                sleep(Duration::from_millis(1)).await;
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
+    pool.submit(id, &options(), Domain::IPv4).unwrap()
 }
 
 #[tokio::test]
@@ -55,38 +43,25 @@ async fn compartment_worker_admission_and_isolation() {
     static STARTED: AtomicUsize = AtomicUsize::new(0);
     static GATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-    let first = admit(&POOL, A).await;
+    let first = admit(&POOL, A);
     until(|| STARTED.load(Ordering::Relaxed) == 1).await;
     let mut waiting = Vec::new();
     for _ in 1..QUEUE_LIMIT {
-        waiting.push(admit(&POOL, A).await);
+        waiting.push(admit(&POOL, A));
     }
     assert_eq!(
         POOL.submit(A, &options(), Domain::IPv4).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
 
-    let second = admit(&POOL, B).await;
+    let second = admit(&POOL, B);
     let socket = timeout(LIMIT, second).await.unwrap().unwrap().unwrap();
     let held_a = POOL.find(A).unwrap().jobs.lock();
-    assert_eq!(
-        POOL.submit(A, &options(), Domain::IPv4).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
     assert_eq!(
         POOL.submit(C, &options(), Domain::IPv4).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
-    let start = Instant::now();
-    let next = loop {
-        match POOL.submit(B, &options(), Domain::IPv4) {
-            Ok(next) => break next,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && start.elapsed() < LIMIT => {
-                thread::yield_now();
-            }
-            Err(error) => panic!("{error}"),
-        }
-    };
+    let next = admit(&POOL, B);
     drop(held_a);
     timeout(LIMIT, next).await.unwrap().unwrap().unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -126,15 +101,15 @@ async fn startup_failure_is_shared_and_releases_capacity() {
         Ok(())
     });
     static GATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-    let first = admit(&POOL, A).await;
-    let second = admit(&POOL, A).await;
+    let first = admit(&POOL, A);
+    let second = admit(&POOL, A);
     *GATE.0.lock() = true;
     GATE.1.notify_one();
     for reply in [first, second] {
         let error = timeout(LIMIT, reply).await.unwrap().unwrap().unwrap_err();
         assert_eq!(error.raw_os_error(), Some(5));
     }
-    timeout(LIMIT, admit(&POOL, B).await)
+    timeout(LIMIT, admit(&POOL, B))
         .await
         .unwrap()
         .unwrap()
@@ -148,7 +123,7 @@ async fn admitted_opens_survive_retirement_races_and_concurrent_startup() {
     for _ in 0..8 {
         callers.spawn(async {
             for _ in 0..80 {
-                let reply = admit(&POOL, A).await;
+                let reply = admit(&POOL, A);
                 timeout(LIMIT, reply).await.unwrap().unwrap().unwrap();
                 sleep(Duration::from_millis(2)).await;
             }
@@ -158,7 +133,7 @@ async fn admitted_opens_survive_retirement_races_and_concurrent_startup() {
         result.unwrap();
     }
     until(|| POOL.find(A).is_none()).await;
-    timeout(LIMIT, admit(&POOL, B).await)
+    timeout(LIMIT, admit(&POOL, B))
         .await
         .unwrap()
         .unwrap()

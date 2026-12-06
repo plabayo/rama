@@ -2156,23 +2156,24 @@ fn udp_server_datagram_after_callback_close_is_dropped_and_counted() {
     let delivered = Arc::new(AtomicUsize::new(0));
     let delivered_for_sink = delivered.clone();
     let active = Arc::new(Mutex::new(true));
-    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let dropped = Arc::new(AtomicU64::new(0));
     let sink = guarded_datagram_sink(
         active.clone(),
-        Arc::new(move |_| {
+        move |_| {
             delivered_for_sink.fetch_add(1, Ordering::Relaxed);
-        }),
+        },
         dropped.clone(),
     );
+    let reply = |payload| {
+        UdpReply::Owned(crate::Datagram::without_peer(
+            rama_core::bytes::Bytes::from_static(payload),
+        ))
+    };
 
-    sink(crate::Datagram::without_peer(
-        rama_core::bytes::Bytes::from_static(b"open"),
-    ));
+    sink(reply(b"open")).unwrap();
     *active.lock() = false;
-    sink(crate::Datagram::without_peer(
-        rama_core::bytes::Bytes::from_static(b"closed"),
-    ));
-    sink(crate::Datagram::without_peer(rama_core::bytes::Bytes::new()));
+    assert_matches!(sink(reply(b"closed")), Err(rama_udp::DatagramError::Closed));
+    assert_matches!(sink(reply(b"")), Err(rama_udp::DatagramError::Closed));
 
     assert_eq!(delivered.load(Ordering::Relaxed), 1);
     assert_eq!(dropped.load(Ordering::Relaxed), 2);
@@ -2503,4 +2504,35 @@ fn udp_service_panic_releases_retained_ingress_and_closes_demand() {
     assert_eq!(demand_count.load(Ordering::Relaxed), demand_after_close);
     session.on_client_close();
     engine.stop(0);
+}
+
+#[test]
+fn udp_reply_admission_drops_on_gate_contention_and_borrows_on_success() {
+    let active = Arc::new(parking_lot::Mutex::new(true));
+    let closed = Arc::new(AtomicU64::new(0));
+    let address: std::net::SocketAddr = "127.0.0.1:53".parse().unwrap();
+    let payload: &'static [u8] = b"borrowed";
+    let reply = || UdpReply::Borrowed(payload, address);
+    let sink = guarded_datagram_sink(
+        active.clone(),
+        move |reply| {
+            let (received, peer) = reply.parts();
+            assert!(std::ptr::eq(received, payload));
+            assert_eq!(peer, Some(address));
+        },
+        closed.clone(),
+    );
+    let guard = active.lock();
+    assert!(matches!(
+        sink(reply()),
+        Err(rama_udp::DatagramError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    drop(guard);
+    assert_matches!(sink(reply()), Ok(()));
+    *active.lock() = false;
+    assert!(matches!(
+        sink(reply()),
+        Err(rama_udp::DatagramError::Closed)
+    ));
+    assert_eq!(closed.load(Ordering::Relaxed), 1);
 }

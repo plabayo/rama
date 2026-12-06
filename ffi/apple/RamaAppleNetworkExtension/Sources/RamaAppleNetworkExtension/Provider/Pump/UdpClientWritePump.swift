@@ -74,11 +74,22 @@ private func saturatingIncrement(_ value: inout UInt64, by amount: UInt64 = 1) {
     value = overflow ? .max : next
 }
 
+// The common single-peer flow can reuse the endpoint across replies.
+private struct PeerEndpointCache {
+    var host: [UInt8] = []
+    var port: UInt16 = 0
+    var scopeId: UInt32 = 0
+    var endpoint: NWEndpoint?
+}
+
 private struct UdpWriterSharedState {
     var closed = false
     /// False once natural server completion has stopped admission. Existing
     /// accepted work may still drain until `closed` becomes true.
     var accepting = true
+    var inbox: [UdpClientWritePump.PendingDatagram] = []
+    var drainScheduled = false
+    var peerEndpointCache = PeerEndpointCache()
     /// Accepted datagrams not yet handed to `writeDatagrams`. This covers
     /// both dispatch blocks waiting for the flow queue and `pending` entries.
     var waiting = 0
@@ -135,7 +146,7 @@ private struct UdpWriterSharedState {
 }
 
 final class UdpClientWritePump: @unchecked Sendable {
-    private final class PendingDatagram: @unchecked Sendable {
+    fileprivate final class PendingDatagram: @unchecked Sendable {
         private var dataStorage: Data?
         let sentBy: NWEndpoint?
         /// Native Swift enqueue calls may use an explicitly populated
@@ -200,22 +211,6 @@ final class UdpClientWritePump: @unchecked Sendable {
     private let shared = Locked(UdpWriterSharedState())
     /// Serializes close with kernel submission without blocking Rust admission.
     private let writeSubmissionGate = Locked(())
-    /// Admitted replies waiting for one shared hop onto `queue`. Appended
-    /// under the admission lock, so drain order is admission order.
-    private struct Inbox {
-        var items: [PendingDatagram] = []
-        var drainScheduled = false
-    }
-    private let inbox = Locked(Inbox())
-    /// Replies of one flow nearly always share a peer: reuse its endpoint
-    /// instead of building strings and an NWHostEndpoint per datagram.
-    private struct PeerEndpointCache {
-        var host: [UInt8] = []
-        var port: UInt16 = 0
-        var scopeId: UInt32 = 0
-        var endpoint: NWEndpoint?
-    }
-    private let peerEndpointCache = Locked(PeerEndpointCache())
     /// Each pending entry pairs a reply datagram with the
     /// `sentBy` endpoint to use for `flow.writeDatagrams`. Capturing
     /// the endpoint AT ENQUEUE TIME (instead of reading the latest
@@ -275,6 +270,10 @@ final class UdpClientWritePump: @unchecked Sendable {
         /// Test-only ordering hook after callback-entry activity is recorded
         /// but before borrowed FFI views are materialized.
         var testBeforeBorrowedMaterialize: (() -> Void)?
+
+        func testWithAdmissionLock(_ body: () -> Void) {
+            shared.withLock { _ in body() }
+        }
         internal private(set) var testPendingHwmLogCount: Int = 0
     #endif
 
@@ -356,7 +355,7 @@ final class UdpClientWritePump: @unchecked Sendable {
     /// fallback captured via `setSentByEndpoint`. Rust callbacks use
     /// `enqueueBorrowed` and never opt into that cache.
     func enqueue(_ data: Data, sentBy: NWEndpoint? = nil) {
-        enqueue(byteCount: data.count, allowsFallback: true) { (data, sentBy) }
+        enqueue(byteCount: data.count, allowsFallback: true) { _ in (data, sentBy) }
     }
 
     /// Rust-backed counterpart. The borrowed FFI views are materialized only
@@ -376,7 +375,7 @@ final class UdpClientWritePump: @unchecked Sendable {
             allowsFallback: false,
             activityRecordedAtEntry: true
         ) {
-            (dataFromView(view), cachedEndpoint(peerView))
+            cache in (dataFromView(view), cachedEndpoint(peerView, cache: &cache))
         }
     }
 
@@ -385,7 +384,7 @@ final class UdpClientWritePump: @unchecked Sendable {
         borrowed: Bool = false,
         allowsFallback: Bool,
         activityRecordedAtEntry: Bool = false,
-        materialize: () -> (Data, NWEndpoint?)
+        materialize: (inout PeerEndpointCache) -> (Data, NWEndpoint?)
     ) {
         enum Admission {
             case accepted
@@ -397,7 +396,7 @@ final class UdpClientWritePump: @unchecked Sendable {
         let maxPendingBytes = policy.maxPendingBytes
         // Each rejected reply is counted under the first bound it fails, in
         // this order: closed, empty, oversized, items, bytes, aggregate.
-        let admission = shared.withLock { state -> Admission in
+        func admit(_ state: inout UdpWriterSharedState) -> Admission {
             guard !state.closed, state.accepting else {
                 saturatingIncrement(&state.drops.closed)
                 return .closed
@@ -422,7 +421,7 @@ final class UdpClientWritePump: @unchecked Sendable {
                     .aggregate, state.recordDrop(bytes: byteCount, cause: .aggregate))
             }
 
-            let (data, explicitEndpoint) = materialize()
+            let (data, explicitEndpoint) = materialize(&state.peerEndpointCache)
             let endpoint = explicitEndpoint ?? (allowsFallback ? state.fallbackEndpoint : nil)
             state.waiting += 1
             state.retainedBytes += byteCount
@@ -464,20 +463,24 @@ final class UdpClientWritePump: @unchecked Sendable {
                         pressureBytes: pressureAdmission ? byteCount : 0,
                         pressureItems: pressureAdmission ? 1 : 0)
                 })
-            // Submit while holding the admission lock. Two concurrent callers
-            // therefore reach the serial queue in the same order in which
-            // their capacity slots were reserved. Constructing the lifetime
-            // owner first means this block captures no raw `Data` alias.
-            let schedule = inbox.withLock { inbox -> Bool in
-                inbox.items.append(datagram)
-                guard !inbox.drainScheduled else { return false }
-                inbox.drainScheduled = true
-                return true
-            }
-            if schedule {
+            // Publish and schedule under the same lock as stopAcceptingForDrain.
+            state.inbox.append(datagram)
+            if !state.drainScheduled {
+                state.drainScheduled = true
                 queue.async { self.drainInbox() }
             }
             return .accepted
+        }
+
+        let admission: Admission
+        if borrowed {
+            guard let result = shared.tryWithLock({ admit(&$0) }) else {
+                dropCounters.record(.writerContention)
+                return
+            }
+            admission = result
+        } else {
+            admission = shared.withLock { admit(&$0) }
         }
 
         switch admission {
@@ -494,7 +497,7 @@ final class UdpClientWritePump: @unchecked Sendable {
                     + "cumulative_dropped_items=\(sample.droppedItems) "
                     + "cumulative_dropped_bytes=\(sample.droppedBytes) "
                     + "aggregate_dropped_items=\(sample.aggregateDroppedItems)"
-                logger(FlowLogMessage(level: .info, text: text, publicText: text))
+                logDrop(text, asynchronous: borrowed)
             }
         case .empty(let sample):
             dropCounters.record(.writerEmpty)
@@ -502,39 +505,46 @@ final class UdpClientWritePump: @unchecked Sendable {
             if let sample {
                 let text = "UDP client writer dropped datagrams "
                     + "reason=empty_datagram cumulative_dropped_items=\(sample)"
-                logger(FlowLogMessage(level: .info, text: text, publicText: text))
+                logDrop(text, asynchronous: borrowed)
             }
         case .closed:
             dropCounters.record(.writerClosed)
         }
     }
 
-    private func cachedEndpoint(_ view: RamaUdpPeerView) -> NWEndpoint? {
+    private func logDrop(_ text: String, asynchronous: Bool) {
+        let message = FlowLogMessage(level: .info, text: text, publicText: text)
+        if asynchronous {
+            queue.async { self.logger(message) }
+        } else {
+            logger(message)
+        }
+    }
+
+    private func cachedEndpoint(_ view: RamaUdpPeerView, cache: inout PeerEndpointCache) -> NWEndpoint? {
         guard view.present, let ptr = view.host_utf8, view.host_utf8_len > 0 else {
             return nil
         }
         let host = UnsafeBufferPointer(start: ptr, count: Int(view.host_utf8_len))
-        return peerEndpointCache.withLock { cache -> NWEndpoint? in
-            if let endpoint = cache.endpoint, cache.port == view.port,
-                cache.scopeId == view.scope_id, cache.host.elementsEqual(host)
-            {
-                return endpoint
-            }
-            guard let endpoint = peerFromView(view)?.toNetworkExtensionEndpoint() else {
-                return nil
-            }
-            cache = PeerEndpointCache(
-                host: Array(host), port: view.port, scopeId: view.scope_id,
-                endpoint: endpoint)
+        if let endpoint = cache.endpoint, cache.port == view.port,
+            cache.scopeId == view.scope_id, cache.host.elementsEqual(host)
+        {
             return endpoint
         }
+        guard let endpoint = peerFromView(view)?.toNetworkExtensionEndpoint() else {
+            return nil
+        }
+        cache = PeerEndpointCache(
+            host: Array(host), port: view.port, scopeId: view.scope_id,
+            endpoint: endpoint)
+        return endpoint
     }
 
     private func drainInbox() {
-        let items = inbox.withLock { inbox -> [PendingDatagram] in
-            inbox.drainScheduled = false
-            let items = inbox.items
-            inbox.items = []
+        let items = shared.withLock { state -> [PendingDatagram] in
+            state.drainScheduled = false
+            let items = state.inbox
+            state.inbox = []
             return items
         }
         for datagram in items {

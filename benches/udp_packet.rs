@@ -35,6 +35,9 @@ mod bench_alloc;
 #[path = "udp_packet/packet_batch.rs"]
 mod packet_batch;
 
+#[path = "udp_packet/shared_egress.rs"]
+mod shared_egress;
+
 #[path = "socket_open/mod.rs"]
 mod socket_open;
 

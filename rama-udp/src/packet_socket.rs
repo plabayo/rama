@@ -132,6 +132,48 @@ impl UdpPacketSocket {
         self
     }
 
+    pub(crate) fn shared_port_addr(&self) -> Result<SocketAddr, DatagramError> {
+        let address = self.primary.receive_bound_address()?;
+        #[cfg(target_vendor = "apple")]
+        if self.ipv4.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected one UDP origin socket",
+            )
+            .into());
+        }
+        match self.primary.io.peer_addr() {
+            Err(error) if error.kind() == io::ErrorKind::NotConnected && address.port() != 0 => {
+                Ok(address)
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotConnected => Err(error.into()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a bound, unconnected UDP origin socket",
+            )
+            .into()),
+        }
+    }
+
+    pub(crate) fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        peers: &mut [SocketAddr],
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.primary
+            .poll_recv_impl(cx, buffers, metadata, |index, peer| peers[index] = peer)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn connected_sender(&self) -> WeakPacketSender {
+        WeakPacketSender {
+            io: Arc::downgrade(&self.primary.io),
+            socket_is_ipv6: self.primary.socket_is_ipv6,
+        }
+    }
+
     #[inline]
     fn poll_receive_from_families(
         &mut self,
@@ -211,6 +253,25 @@ impl Socket for UdpPacketSocket {
     }
 }
 
+/// A connected leg stops intercepting packets when its receive owner goes away.
+#[cfg(target_vendor = "apple")]
+pub(crate) struct WeakPacketSender {
+    io: std::sync::Weak<sys::PairedSocket>,
+    socket_is_ipv6: bool,
+}
+
+#[cfg(target_vendor = "apple")]
+impl WeakPacketSender {
+    pub(crate) fn try_send(
+        &self,
+        datagram: &SendDatagram<'_>,
+        destination: SocketAddr,
+    ) -> Result<(), DatagramError> {
+        let io = self.io.upgrade().ok_or(DatagramError::Closed)?;
+        PacketSender::try_transmit(&io, self.socket_is_ipv6, datagram, destination)
+    }
+}
+
 /// Send handle for a [`UdpPacketSocket`].
 #[derive(Debug)]
 /// Cloning gives another handle with its own readiness registration.
@@ -219,6 +280,39 @@ pub struct UdpPacketSender {
     primary: PacketSender,
     #[cfg(target_vendor = "apple")]
     ipv4: Option<PacketSender>,
+}
+
+impl UdpPacketSender {
+    /// Attempt to send a datagram immediately, without registering for write readiness.
+    ///
+    /// An `Io` error of kind `WouldBlock` means the socket could not accept it.
+    /// The caller can drop the datagram or use [`DatagramSender::poll_send`] to wait.
+    pub fn try_send(&self, datagram: &SendDatagram<'_>) -> Result<(), DatagramError> {
+        #[cfg(target_vendor = "apple")]
+        if datagram.destination().ip_addr.is_ipv4()
+            && let Some(ipv4) = &self.ipv4
+        {
+            return ipv4.try_send(datagram, datagram.destination().into());
+        }
+        self.try_send_to(datagram, datagram.destination().into())
+    }
+
+    pub(crate) fn try_send_to(
+        &self,
+        datagram: &SendDatagram<'_>,
+        destination: SocketAddr,
+    ) -> Result<(), DatagramError> {
+        self.primary.try_send(datagram, destination)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_send_batch_to(
+        &self,
+        datagrams: &[SendDatagram<'_>],
+        destination: SocketAddr,
+    ) -> Result<usize, DatagramError> {
+        self.primary.try_send_batch(datagrams, |_| destination)
+    }
 }
 
 impl DatagramSender for UdpPacketSender {
@@ -234,6 +328,19 @@ impl DatagramSender for UdpPacketSender {
             return ipv4.poll_send(cx, datagram);
         }
         self.primary.poll_send(cx, datagram)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_send_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        datagrams: &[SendDatagram<'_>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        match datagrams {
+            [] => Poll::Ready(Ok(0)),
+            [datagram] => self.poll_send(cx, datagram).map_ok(|()| 1),
+            _ => self.primary.poll_send_batch(cx, datagrams),
+        }
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -374,25 +481,13 @@ impl PacketSocket {
             }
         }
     }
-}
 
-impl DatagramSocket for PacketSocket {
-    type Sender = PacketSender;
-
-    fn create_sender(&self) -> Self::Sender {
-        PacketSender {
-            io: self.io.clone(),
-            socket_is_ipv6: self.socket_is_ipv6,
-            writable: None,
-            closed_retry: ClosedRetry::Unused,
-        }
-    }
-
-    fn poll_recv(
-        &mut self,
+    fn poll_recv_impl(
+        &self,
         cx: &mut Context<'_>,
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
+        mut record_peer: impl FnMut(usize, SocketAddr),
     ) -> Poll<Result<usize, DatagramError>> {
         if buffers.len() != metadata.len() {
             return Poll::Ready(Err(DatagramError::ReceiveSlotMismatch {
@@ -423,6 +518,7 @@ impl DatagramSocket for PacketSocket {
                     };
                     for index in 0..received {
                         let raw = raw_metadata[index];
+                        record_peer(index, raw.addr);
                         let local = receive_local_address(bound, raw.dst_ip);
                         let segment_size = receive_segment_size(raw);
                         metadata[index] = DatagramMetadata {
@@ -455,6 +551,28 @@ impl DatagramSocket for PacketSocket {
                 Err(error) => return Poll::Ready(Err(error.into())),
             }
         }
+    }
+}
+
+impl DatagramSocket for PacketSocket {
+    type Sender = PacketSender;
+
+    fn create_sender(&self) -> Self::Sender {
+        PacketSender {
+            io: self.io.clone(),
+            socket_is_ipv6: self.socket_is_ipv6,
+            writable: None,
+            closed_retry: ClosedRetry::Unused,
+        }
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.poll_recv_impl(cx, buffers, metadata, |_, _| {})
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -571,11 +689,11 @@ impl std::fmt::Debug for PacketSender {
 
 impl PacketSender {
     /// Wait for send readiness and `send` once the socket takes it.
-    fn poll_transmit(
+    fn poll_transmit<T>(
         &mut self,
         cx: &mut Context<'_>,
-        mut send: impl FnMut(&sys::PairedSocket) -> io::Result<()>,
-    ) -> Poll<io::Result<()>> {
+        mut send: impl FnMut(&sys::PairedSocket) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
         loop {
             ready!(self.closed_retry.poll_elapsed(cx));
             let writable = self
@@ -590,7 +708,7 @@ impl PacketSender {
             // `try_io` must observe `WouldBlock` from the syscall so Tokio can
             // clear its cached WRITABLE readiness before we wait again.
             match self.io.try_io(Interest::WRITABLE, || send(&self.io)) {
-                Ok(()) => return Poll::Ready(Ok(())),
+                Ok(sent) => return Poll::Ready(Ok(sent)),
                 // Tokio keeps an ICMP-errored UDP socket write-closed: wait on a timer instead.
                 Err(error) if is_would_block(&error) && readiness == WriteReadiness::Closed => {
                     self.closed_retry.arm();
@@ -600,6 +718,145 @@ impl PacketSender {
             }
         }
     }
+
+    fn prepare_transmit<'a>(
+        datagram: &SendDatagram<'a>,
+        destination: SocketAddr,
+        socket_is_ipv6: bool,
+        capabilities: &DatagramCapabilities,
+    ) -> Result<sys::Transmit<'a>, DatagramError> {
+        datagram.validate_with_source_ip(capabilities, datagram.source_ip())?;
+        Ok(sys::Transmit {
+            destination: sys_destination(destination, socket_is_ipv6),
+            ecn: datagram.ecn(),
+            #[cfg(target_os = "linux")]
+            mark: datagram.mark(),
+            contents: datagram.payload(),
+            segment_size: datagram.segment_size().map(NonZeroUsize::get),
+            src_ip: datagram.source_ip(),
+            src_interface: datagram.source_interface(),
+        })
+    }
+
+    fn send_error(io: &sys::PairedSocket, segmented: bool, error: io::Error) -> DatagramError {
+        if segmented && io.state().max_gso_segments() == 1 && is_segmentation_rejection(&error) {
+            DatagramError::SegmentationRejected(error)
+        } else {
+            error.into()
+        }
+    }
+
+    fn try_send(
+        &self,
+        datagram: &SendDatagram<'_>,
+        destination: SocketAddr,
+    ) -> Result<(), DatagramError> {
+        Self::try_transmit(&self.io, self.socket_is_ipv6, datagram, destination)
+    }
+
+    fn try_transmit(
+        io: &sys::PairedSocket,
+        socket_is_ipv6: bool,
+        datagram: &SendDatagram<'_>,
+        destination: SocketAddr,
+    ) -> Result<(), DatagramError> {
+        let transmit = Self::prepare_transmit(
+            datagram,
+            destination,
+            socket_is_ipv6,
+            &capabilities(io.state()),
+        )?;
+        io.try_send(&transmit)
+            .map_err(|error| Self::send_error(io, transmit.segment_size.is_some(), error))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_batch<'a>(
+        datagrams: &[SendDatagram<'a>],
+        destination: impl Fn(&SendDatagram<'a>) -> SocketAddr,
+        socket_is_ipv6: bool,
+        capabilities: &DatagramCapabilities,
+        transmits: &mut [std::mem::MaybeUninit<sys::Transmit<'a>>; sys::BATCH_SIZE],
+    ) -> Result<usize, DatagramError> {
+        let mut count = 0;
+        for (slot, datagram) in transmits.iter_mut().zip(datagrams) {
+            match Self::prepare_transmit(
+                datagram,
+                destination(datagram),
+                socket_is_ipv6,
+                capabilities,
+            ) {
+                Ok(transmit) => {
+                    slot.write(transmit);
+                    count += 1;
+                }
+                Err(error) if count == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(count)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn transmit_batch(
+        io: &sys::PairedSocket,
+        transmits: &[sys::Transmit<'_>],
+    ) -> io::Result<usize> {
+        match transmits {
+            [] => Ok(0),
+            [transmit] => io.try_send(transmit).map(|()| 1),
+            _ => io.try_send_batch(transmits),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_send_batch(
+        &self,
+        datagrams: &[SendDatagram<'_>],
+        destination: impl Fn(&SendDatagram<'_>) -> SocketAddr,
+    ) -> Result<usize, DatagramError> {
+        let mut slots = [const { std::mem::MaybeUninit::uninit() }; sys::BATCH_SIZE];
+        let count = Self::prepare_batch(
+            datagrams,
+            destination,
+            self.socket_is_ipv6,
+            &self.capabilities(),
+            &mut slots,
+        )?;
+        // SAFETY: prepare_batch initialized every slot in the returned prefix.
+        let transmits = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), count) };
+        Self::transmit_batch(&self.io, transmits).map_err(|error| {
+            Self::send_error(
+                &self.io,
+                datagrams
+                    .first()
+                    .is_some_and(|d| d.segment_size().is_some()),
+                error,
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_send_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        datagrams: &[SendDatagram<'_>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        let mut slots = [const { std::mem::MaybeUninit::uninit() }; sys::BATCH_SIZE];
+        let count = Self::prepare_batch(
+            datagrams,
+            |d| d.destination().into(),
+            self.socket_is_ipv6,
+            &self.capabilities(),
+            &mut slots,
+        )?;
+        // SAFETY: prepare_batch initialized every slot in the returned prefix.
+        let transmits = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), count) };
+        let result = ready!(self.poll_transmit(cx, |io| Self::transmit_batch(io, transmits)));
+        Poll::Ready(result.map_err(|error| {
+            Self::send_error(&self.io, datagrams[0].segment_size().is_some(), error)
+        }))
+    }
 }
 
 impl DatagramSender for PacketSender {
@@ -608,33 +865,18 @@ impl DatagramSender for PacketSender {
         cx: &mut Context<'_>,
         datagram: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
-        let capabilities = capabilities(self.io.state());
-        if let Err(error) = datagram.validate_with_source_ip(&capabilities, datagram.source_ip()) {
-            return Poll::Ready(Err(error));
-        }
-        let destination = sys_destination(datagram.destination(), self.socket_is_ipv6);
-        let transmit = sys::Transmit {
-            destination,
-            ecn: datagram.ecn(),
-            #[cfg(target_os = "linux")]
-            mark: datagram.mark(),
-            contents: datagram.payload(),
-            segment_size: datagram.segment_size().map(NonZeroUsize::get),
-            src_ip: datagram.source_ip(),
-            src_interface: datagram.source_interface(),
-        };
-
-        match ready!(self.poll_transmit(cx, |io| io.try_send(&transmit))) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(error)
-                if datagram.segment_size().is_some()
-                    && self.io.state().max_gso_segments() == 1
-                    && is_segmentation_rejection(&error) =>
-            {
-                Poll::Ready(Err(DatagramError::SegmentationRejected(error)))
-            }
-            Err(error) => Poll::Ready(Err(error.into())),
-        }
+        let transmit = Self::prepare_transmit(
+            datagram,
+            datagram.destination().into(),
+            self.socket_is_ipv6,
+            &self.capabilities(),
+        )?;
+        let result = ready!(self.poll_transmit(cx, |io| io.try_send(&transmit)));
+        Poll::Ready(
+            result.map_err(|error| {
+                Self::send_error(&self.io, transmit.segment_size.is_some(), error)
+            }),
+        )
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -642,8 +884,7 @@ impl DatagramSender for PacketSender {
     }
 }
 
-fn sys_destination(destination: SocketAddress, socket_is_ipv6: bool) -> SocketAddr {
-    let destination = SocketAddr::from(destination);
+fn sys_destination(destination: SocketAddr, socket_is_ipv6: bool) -> SocketAddr {
     match (destination, socket_is_ipv6) {
         (SocketAddr::V4(destination), true) => SocketAddr::V6(SocketAddrV6::new(
             destination.ip().to_ipv6_mapped(),
@@ -702,7 +943,11 @@ fn capabilities(state: &sys::UdpSocketState) -> DatagramCapabilities {
         max_payload_ipv6: MAX_UDP_PAYLOAD_IPV6,
         max_receive_payload: None,
         max_receive_batch: sys::BATCH_SIZE,
-        max_send_batch: 1,
+        max_send_batch: if cfg!(target_os = "linux") {
+            sys::BATCH_SIZE
+        } else {
+            1
+        },
         max_send_segments: max_gso_segments,
         max_receive_segments: max_gro_segments,
         min_receive_buffer_size: 0,
@@ -1196,7 +1441,7 @@ mod tests {
         let attempts = std::cell::Cell::new(0);
         let full = |_: &sys::PairedSocket| {
             attempts.set(attempts.get() + 1);
-            Err(io::ErrorKind::WouldBlock.into())
+            Err::<(), _>(io::ErrorKind::WouldBlock.into())
         };
         let mut cx = Context::from_waker(Waker::noop());
         let primary = &mut sender.primary;

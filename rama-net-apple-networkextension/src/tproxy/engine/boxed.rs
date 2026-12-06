@@ -156,10 +156,11 @@ where
         on_client_read_demand: BoxedUdpDemandSink,
         on_server_closed: BoxedClosedSink,
     ) -> SessionFlowAction<TransparentProxyUdpSession> {
-        self.new_udp_session(
+        self.new_udp_session_with_sink(
             meta,
-            move |datagram: crate::Datagram| {
-                on_server_datagram(datagram.payload.as_ref(), datagram.peer)
+            move |reply| {
+                let (payload, peer) = reply.parts();
+                on_server_datagram(payload, peer);
             },
             move |probe_id| on_client_read_demand(probe_id),
             move || on_server_closed(),

@@ -73,6 +73,23 @@ impl UdpSocketConfig {
         self.prepare_socket(socket, &options)
     }
 
+    #[cfg(target_vendor = "apple")]
+    pub(crate) async fn connect_bound(
+        &self,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Result<UdpPacketSocket, DatagramError> {
+        let mut options = self.socket_options.clone();
+        options.address = None;
+        options.broadcast = Some(false);
+        options.r#type = Type::Datagram;
+        options.protocol = Some(Protocol::UDP);
+        let socket = options.try_build_socket_async(Domain::from(peer)).await?;
+        socket.bind(&local.into())?;
+        socket.connect(&peer.into())?;
+        self.prepare_socket(socket, &options)
+    }
+
     pub(crate) fn prepare_socket(
         &self,
         socket: Socket,

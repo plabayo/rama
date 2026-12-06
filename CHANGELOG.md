@@ -975,6 +975,11 @@ as a compiled, compressed binary, so loading it only decodes.
     errors for a socket's datagrams (`IcmpErrorReport`, on Linux and Android)
     instead of failing its receives, and on Windows an ICMP time-exceeded reply
     no longer fails a later receive with a connection reset.
+  * Added `proxy::SharedPortEgress` for opaque relays on one origin port
+    with try-only reply delivery and opt-in same-port connected legs on Apple
+    platforms. `UdpPacketSender::try_send` attempts a send without waiting for
+    readiness. Its Linux batch implementation uses `sendmmsg` and returns
+    the accepted prefix.
   * Added `DatagramChannelSocket` and `DatagramIngress` for bounded, non-waiting
     per-peer ingress with opt-in receive coalescing. `SharedQueueBudget::try_reserve`
     also accounts for receive storage kept outside a queue. `DatagramDemux` now
@@ -1300,6 +1305,9 @@ as a compiled, compressed binary, so loading it only decodes.
   Idle UDP flows are closed only under flow pressure, after idle TCP flows and
   longest idle first, since closing a UDP flow ends the app's socket. The
   crate docs describe what refusing or closing a UDP flow does to the app.
+* Apple Network Extension: UDP reply admission drops on contention in the Rust
+  callback gate and Swift writer. The boxed engine passes borrowed payloads to
+  the writer, which copies only after reserving capacity.
 * Apple Network Extension: the Swift write pumps merge queued TCP chunks into
   one transport write, and a TLS record crosses from Rust to Swift in one
   callback. A loopback measurement of intercepted TLS flows showed about 2.5

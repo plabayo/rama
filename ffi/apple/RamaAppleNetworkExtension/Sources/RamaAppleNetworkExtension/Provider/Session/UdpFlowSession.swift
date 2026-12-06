@@ -576,7 +576,12 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 ctx?.terminate?(error)
             },
             onActivity: { [weak self] in
-                self?.recordIdleActivity()
+                guard let self else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                _ = self.idleActivity.tryWithLock { state in
+                    guard !state.closed else { return }
+                    state.lastUptimeNs = max(state.lastUptimeNs ?? 0, now)
+                }
             },
             writerMemoryBudget: writerMemoryBudget,
             policy: effectiveRuntimePolicy.udpWritePump,
