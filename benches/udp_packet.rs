@@ -31,8 +31,18 @@ use std::{
 };
 
 mod bench_alloc;
+#[path = "udp_packet/packet_batch.rs"]
+mod packet_batch;
 
 fn main() {
+    if std::env::var_os("RAMA_UDP_PACKET_LATENCY").is_some() {
+        eprintln!(
+            "SendDatagram={}B DatagramMetadata={}B DatagramCapabilities={}B",
+            size_of::<SendDatagram<'_>>(),
+            size_of::<rama::udp::DatagramMetadata>(),
+            size_of::<DatagramCapabilities>(),
+        );
+    }
     divan::main();
 }
 

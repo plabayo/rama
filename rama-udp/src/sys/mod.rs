@@ -2,7 +2,7 @@
 //!
 //! This module uses Unix control messages and Winsock message APIs to exchange
 //! per-packet addresses, Explicit Congestion Notification (ECN), interface,
-//! timestamp, truncation, batching and segmentation data. RFC 768 defines the
+//! timestamp, packet marks, truncation, batching and segmentation data. RFC 768 defines the
 //! datagrams, RFC 3168 and RFC 8311 define ECN, and RFC 8085 supplies the UDP
 //! usage rules enforced by the public types. The module stays private so
 //! platform layouts and feature probes do not become part of Rama's API.
@@ -41,11 +41,32 @@ mod paired;
 pub(crate) use paired::PairedSocket;
 
 pub(crate) use imp::UdpSocketState;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imp::get_socket_option;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use imp::set_socket_option;
 #[cfg(windows)]
 pub(crate) use imp::stop_time_exceeded_reports;
 pub(crate) const BATCH_SIZE: usize = imp::BATCH_SIZE;
+
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct SocketSetup {
+    pub(crate) receive_original_destination: bool,
+    pub(crate) receive_mark: bool,
+    pub(crate) send_mark: bool,
+    pub(crate) receive_gro: bool,
+}
+
+impl Default for SocketSetup {
+    fn default() -> Self {
+        Self {
+            receive_original_destination: false,
+            receive_mark: false,
+            send_mark: false,
+            receive_gro: true,
+        }
+    }
+}
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SocketCapabilities {
@@ -55,6 +76,8 @@ pub(crate) struct SocketCapabilities {
     pub(crate) receive_local_ip: bool,
     pub(crate) receive_interface: bool,
     pub(crate) receive_original_destination: bool,
+    pub(crate) receive_mark: bool,
+    pub(crate) send_mark: bool,
     pub(crate) receive_timestamp: bool,
     pub(crate) receive_truncation: bool,
 }
@@ -68,6 +91,8 @@ pub(crate) struct RecvMeta {
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) dst_ip: Option<IpAddr>,
     pub(crate) interface_index: Option<u32>,
+    #[cfg(target_os = "linux")]
+    pub(crate) mark: Option<u32>,
     pub(crate) original_destination: Option<SocketAddr>,
     pub(crate) timestamp: Option<Duration>,
     pub(crate) truncated: bool,
@@ -83,6 +108,8 @@ impl Default for RecvMeta {
             ecn: None,
             dst_ip: None,
             interface_index: None,
+            #[cfg(target_os = "linux")]
+            mark: None,
             original_destination: None,
             timestamp: None,
             truncated: false,
@@ -94,6 +121,8 @@ impl Default for RecvMeta {
 pub(crate) struct Transmit<'a> {
     pub(crate) destination: SocketAddr,
     pub(crate) ecn: Option<EcnCodepoint>,
+    #[cfg(target_os = "linux")]
+    pub(crate) mark: Option<u32>,
     pub(crate) contents: &'a [u8],
     pub(crate) segment_size: Option<usize>,
     pub(crate) src_ip: Option<IpAddr>,

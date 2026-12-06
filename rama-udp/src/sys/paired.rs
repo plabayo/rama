@@ -26,8 +26,8 @@ pub(crate) struct PairedSocket {
 }
 
 impl PairedSocket {
-    pub(crate) fn new(io: UdpSocket, receive_original_destination: bool) -> io::Result<Self> {
-        let state = UdpSocketState::new((&io).into(), receive_original_destination)?;
+    pub(crate) fn new(io: UdpSocket, setup: super::SocketSetup) -> io::Result<Self> {
+        let state = UdpSocketState::new((&io).into(), setup)?;
         // Safety invariant: `state` was just created for `io`, and both move in together.
         Ok(Self { io, state })
     }

@@ -480,6 +480,7 @@ impl DatagramSender for MemoryDatagramSender {
                     peer: source,
                     local: datagram.destination(),
                     original_destination: None,
+                    mark: datagram.mark(),
                     interface_index: Some((peer + 1) as u32),
                     ecn: Some(datagram.ecn().unwrap_or(EcnCodepoint::NotEct)),
                     timestamp: None,
@@ -650,6 +651,8 @@ fn memory_capabilities(shared: &Shared) -> DatagramCapabilities {
         receive_local_ip: true,
         receive_interface: true,
         receive_original_destination: true,
+        receive_mark: true,
+        send_mark: true,
         receive_timestamp: true,
         receive_truncation: true,
     }

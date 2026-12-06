@@ -34,6 +34,9 @@ const IP_RECV_ORIGINAL_DESTINATION: libc::c_int = 20;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const IPV6_RECV_ORIGINAL_DESTINATION: libc::c_int = 74;
 
+#[cfg(target_os = "linux")]
+use super::linux::marks;
+
 /// Tokio-compatible UDP socket with some useful specializations
 ///
 /// Unlike a standard tokio UDP socket, this allows ECN bits to be read and written on some
@@ -49,6 +52,8 @@ pub(crate) struct UdpSocketState {
     receive_local_ip: bool,
     receive_interface: bool,
     receive_original_destination: bool,
+    receive_mark: bool,
+    send_mark: bool,
     receive_timestamp: bool,
     send_dscp_v4: u8,
     send_dscp_v6: u8,
@@ -65,10 +70,7 @@ pub(crate) struct UdpSocketState {
 }
 
 impl UdpSocketState {
-    pub(crate) fn new(
-        sock: UdpSockRef<'_>,
-        _receive_original_destination: bool,
-    ) -> io::Result<Self> {
+    pub(crate) fn new(sock: UdpSockRef<'_>, _setup: super::SocketSetup) -> io::Result<Self> {
         let io = sock.0;
         let mut cmsg_platform_space = 0;
         #[cfg(not(any(target_os = "redox", target_os = "hurd")))]
@@ -185,7 +187,13 @@ impl UdpSocketState {
                 );
             }
 
-            if set_socket_option(&*io, libc::SOL_UDP, libc::UDP_GRO, OPTION_ON).is_ok() {
+            let gro = set_socket_option(
+                &*io,
+                libc::SOL_UDP,
+                libc::UDP_GRO,
+                libc::c_int::from(_setup.receive_gro),
+            );
+            if _setup.receive_gro && gro.is_ok() {
                 // As defined in net/ipv4/udp_offload.c
                 // #define UDP_GRO_CNT_MAX 64
                 //
@@ -193,7 +201,12 @@ impl UdpSocketState {
                 // (get_max_udp_payload_size() * gro_segments()) is large enough to hold the largest GRO
                 // list the kernel might potentially produce. See
                 // https://github.com/quinn-rs/quinn/pull/1354.
-                gro_segments = 64
+                gro_segments = 64;
+            } else if !_setup.receive_gro
+                && let Err(error) = gro
+                && error.raw_os_error() != Some(libc::ENOPROTOOPT)
+            {
+                return Err(error);
             }
 
             timestamp =
@@ -263,7 +276,7 @@ impl UdpSocketState {
             !supports_ipv4
         };
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let original_destination = if _receive_original_destination {
+        let original_destination = if _setup.receive_original_destination {
             let v4 = !supports_ipv4
                 || set_socket_option(
                     &*io,
@@ -286,6 +299,15 @@ impl UdpSocketState {
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let original_destination = false;
+
+        #[cfg(target_os = "linux")]
+        let (receive_mark, send_mark) = (
+            _setup.receive_mark
+                && set_socket_option(&*io, libc::SOL_SOCKET, libc::SO_RCVMARK, OPTION_ON).is_ok(),
+            _setup.send_mark && marks::probe(&*io, &addr, supports_ipv4).is_ok(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (receive_mark, send_mark) = (false, false);
 
         Ok(Self {
             max_gso_segments: AtomicUsize::new(gso::max_gso_segments(&*io)?),
@@ -310,6 +332,8 @@ impl UdpSocketState {
             receive_local_ip: local_ip_v4 && local_ip_v6,
             receive_interface: interface_v4 && interface_v6,
             receive_original_destination: original_destination,
+            receive_mark,
+            send_mark,
             receive_timestamp: timestamp,
             send_dscp_v4,
             send_dscp_v6,
@@ -425,6 +449,8 @@ impl UdpSocketState {
             receive_local_ip: self.receive_local_ip,
             receive_interface: self.receive_interface,
             receive_original_destination: self.receive_original_destination,
+            receive_mark: self.receive_mark,
+            send_mark: self.send_mark,
             receive_timestamp: self.receive_timestamp,
             receive_truncation: true,
         }
@@ -659,16 +685,15 @@ unsafe fn recv_via_recvmmsg_with(
     meta: &mut [RecvMeta],
     mut receive: impl FnMut(&mut [libc::mmsghdr; BATCH_SIZE], usize) -> isize,
 ) -> io::Result<usize> {
-    // The kernel may initialize only the active sockaddr prefix, so zero the
-    // remaining storage before `decode_recv` reads the whole value.
-    let mut names = [MaybeUninit::<libc::sockaddr_storage>::zeroed(); BATCH_SIZE];
-    // The kernel writes each control header and its `cmsg_len` bytes but counts the alignment
-    // padding after them in `msg_controllen` without writing it, so zero that too.
-    let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::zeroed()); BATCH_SIZE];
+    let max_msg_count = bufs.len().min(BATCH_SIZE);
+    let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
+    let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
+    // The kernel can leave the sockaddr tail and control alignment padding unwritten.
+    names[..max_msg_count].fill(MaybeUninit::zeroed());
+    ctrls[..max_msg_count].fill(cmsg::Aligned(MaybeUninit::zeroed()));
     // SAFETY: `mem::zeroed` needs all-zero bytes to be a valid `[mmsghdr; BATCH_SIZE]`: each
     // `mmsghdr` holds a `msghdr` (integers and null raw pointers, plus padding) and an integer.
     let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
-    let max_msg_count = bufs.len().min(BATCH_SIZE);
     // Every attempt submits freshly prepared headers: an interrupted call may have left any
     // field, so nothing from it carries over.
     let msg_count = retry_if_interrupted(|| {
@@ -858,6 +883,11 @@ fn prepare_msg(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(mark) = transmit.mark {
+        marks::encode(&mut encoder, mark)?;
+    }
+
     if let Some(segment_size) = transmit.effective_segment_size() {
         gso::set_segment_size(&mut encoder, segment_size as u16)?;
     }
@@ -966,6 +996,8 @@ unsafe fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
         ecn_bits: None,
         dst_ip: None,
         interface_index: None,
+        #[cfg(target_os = "linux")]
+        mark: None,
         original_destination: None,
         // In the absence of an explicit UDP_GRO control message this is one
         // datagram, even when `len` is only a truncated prefix.
@@ -994,6 +1026,8 @@ unsafe fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
         ecn: ctrl.ecn_bits.map(EcnCodepoint::from_bits),
         dst_ip: ctrl.dst_ip,
         interface_index: ctrl.interface_index,
+        #[cfg(target_os = "linux")]
+        mark: ctrl.mark,
         original_destination: ctrl.original_destination,
         timestamp: ctrl.timestamp,
         truncated: control_truncated || flags & libc::MSG_TRUNC != 0 || original_len > len,
@@ -1005,6 +1039,8 @@ struct ControlMetadata {
     ecn_bits: Option<u8>,
     dst_ip: Option<IpAddr>,
     interface_index: Option<u32>,
+    #[cfg(target_os = "linux")]
+    mark: Option<u32>,
     original_destination: Option<SocketAddr>,
     stride: usize,
     timestamp: Option<Duration>,
@@ -1098,6 +1134,12 @@ impl ControlMetadata {
                     addr.sin6_flowinfo,
                     addr.sin6_scope_id,
                 )));
+            }
+            #[cfg(target_os = "linux")]
+            (libc::SOL_SOCKET, libc::SO_MARK) => {
+                // A bad mark only invalidates this field. Other batch entries are already dequeued.
+                // SAFETY: every bit pattern is a valid `u32`.
+                self.mark = unsafe { cmsg.decode::<u32>() }.ok();
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             (libc::SOL_UDP, libc::UDP_GRO) => {
@@ -1307,7 +1349,8 @@ mod tests {
     #[test]
     fn ipv4_sockets_never_fragment_in_the_kernel() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let state = UdpSocketState::new((&socket).into(), false).unwrap();
+        let state =
+            UdpSocketState::new((&socket).into(), crate::sys::SocketSetup::default()).unwrap();
         assert!(!state.may_fragment());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(
@@ -1349,7 +1392,8 @@ mod tests {
         let send = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         recv.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let state = UdpSocketState::new((&send).into(), false).unwrap();
+        let state =
+            UdpSocketState::new((&send).into(), crate::sys::SocketSetup::default()).unwrap();
         send.set_nonblocking(false).unwrap();
 
         let contents = b"hello";
@@ -1357,6 +1401,8 @@ mod tests {
             .try_send(
                 &(&send).into(),
                 &Transmit {
+                    #[cfg(target_os = "linux")]
+                    mark: None,
                     destination: recv.local_addr().unwrap(),
                     ecn: None,
                     contents,
@@ -1485,6 +1531,95 @@ mod tests {
         assert_eq!(attempts, 2);
         assert_eq!(meta[0].len, 1);
         assert!(!meta[0].truncated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mark_cmsg_round_trip_and_bounds() {
+        let marks = [0, u32::MAX]
+            .into_iter()
+            .chain((0..1024u32).map(|n| n.wrapping_mul(0x9e37_79b9)));
+        let mut control = cmsg::Aligned([0; cmsg::LEN]);
+        for mark in marks {
+            let meta = decode_with(&mut control, loopback_name(), 1, 1, |encoder| {
+                marks::encode(encoder, mark).unwrap();
+            })
+            .unwrap();
+            assert_eq!(meta.mark, Some(mark));
+        }
+
+        let truncated = decode_with_flags(
+            &mut control,
+            loopback_name(),
+            1,
+            1,
+            libc::MSG_CTRUNC,
+            |encoder| marks::encode(encoder, 42).unwrap(),
+        )
+        .unwrap();
+        assert!(truncated.truncated);
+        assert_eq!(truncated.mark, None);
+
+        let mut bytes = [[0u8; 8]; 3];
+        let mut buffers = bytes.each_mut().map(|bytes| IoSliceMut::new(bytes));
+        let mut metadata = [RecvMeta::default(); 3];
+        let receive = |hdrs: &mut [libc::mmsghdr; BATCH_SIZE], count: usize| {
+            assert_eq!(count, 3);
+            for (index, entry) in hdrs[..count].iter_mut().enumerate() {
+                let hdr = &mut entry.msg_hdr;
+                // SAFETY: the batch helper provided writable storage for each peer address.
+                unsafe {
+                    hdr.msg_name
+                        .cast::<libc::sockaddr_storage>()
+                        .write(loopback_name());
+                };
+                // SAFETY: the batch helper initialized each aligned control buffer.
+                let mut encoder = unsafe { cmsg::Encoder::new(hdr) };
+                match index {
+                    1 => encoder.push(libc::SOL_SOCKET, libc::SO_MARK, 7u16).unwrap(),
+                    2 => marks::encode(&mut encoder, 99).unwrap(),
+                    _ => {}
+                }
+                encoder.push(libc::IPPROTO_IP, libc::IP_TOS, 2u8).unwrap();
+            }
+            3
+        };
+        // SAFETY: `receive` fills the name and control data of each prepared entry and
+        // reports exactly their count.
+        let count =
+            unsafe { recv_via_recvmmsg_with(&mut buffers, &mut metadata, receive) }.unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(metadata.map(|meta| meta.ecn), [Some(EcnCodepoint::Ect0); 3]);
+        assert_eq!(metadata.map(|meta| meta.mark), [None, None, Some(99)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapped_receive_control_messages_fit_together_with_marks() {
+        use cmsg::CMsgHdr as _;
+
+        // Mapped IPv4 can report both packet-info records. Original destination and
+        // traffic class come from IPv4 alone, and timestamp, GRO and mark are socket data.
+        let size = [
+            size_of::<libc::in6_pktinfo>(),
+            size_of::<libc::in_pktinfo>(),
+            size_of::<libc::sockaddr_in>(),
+            size_of::<u8>(),
+            size_of::<libc::timespec>(),
+            size_of::<libc::c_int>(),
+            size_of::<u32>(),
+        ]
+        .into_iter()
+        .map(libc::cmsghdr::cmsg_space)
+        .sum::<usize>();
+        assert!(size <= cmsg::LEN, "mapped control data needs {size} bytes");
+        let native_v6_size = size
+            - libc::cmsghdr::cmsg_space(size_of::<libc::in_pktinfo>())
+            - libc::cmsghdr::cmsg_space(size_of::<libc::sockaddr_in>())
+            - libc::cmsghdr::cmsg_space(size_of::<u8>())
+            + libc::cmsghdr::cmsg_space(size_of::<libc::sockaddr_in6>())
+            + libc::cmsghdr::cmsg_space(size_of::<libc::c_int>());
+        assert!(native_v6_size <= cmsg::LEN);
     }
 
     #[test]

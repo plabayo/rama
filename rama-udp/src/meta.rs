@@ -75,6 +75,8 @@ pub struct DatagramMetadata {
     pub original_destination: Option<SocketAddress>,
     /// Index of the interface on which the datagram was received.
     pub interface_index: Option<u32>,
+    /// Kernel packet mark, including zero when reported. A coalesced entry carries one mark.
+    pub mark: Option<u32>,
     /// Received ECN codepoint, or `None` when the platform did not report it.
     ///
     /// `Some(EcnCodepoint::NotEct)` is deliberately distinct from unavailable.
@@ -121,6 +123,7 @@ impl DatagramMetadata {
             local: unspecified,
             original_destination: None,
             interface_index: None,
+            mark: None,
             ecn: None,
             timestamp: None,
             truncated: false,
@@ -237,6 +240,11 @@ pub struct DatagramCapabilities {
     pub receive_interface: bool,
     /// Whether transparent-proxy original destinations are reported.
     pub receive_original_destination: bool,
+    /// Whether kernel packet-mark metadata is enabled.
+    pub receive_mark: bool,
+    /// Whether explicitly marked sends are supported. Native sockets probe this at setup
+    /// under the setup credentials; the kernel checks permissions again on each send.
+    pub send_mark: bool,
     /// Whether receive timestamps are reported.
     pub receive_timestamp: bool,
     /// Whether receive truncation is detected instead of silently discarded.
@@ -265,6 +273,8 @@ impl DatagramCapabilities {
             DatagramFeature::ReceiveLocalIp => self.receive_local_ip,
             DatagramFeature::ReceiveInterface => self.receive_interface,
             DatagramFeature::ReceiveOriginalDestination => self.receive_original_destination,
+            DatagramFeature::ReceiveMark => self.receive_mark,
+            DatagramFeature::SendMark => self.send_mark,
             DatagramFeature::ReceiveTimestamp => self.receive_timestamp,
             DatagramFeature::ReceiveTruncation => self.receive_truncation,
             DatagramFeature::PreventFragmentation => !self.may_fragment,
@@ -292,6 +302,8 @@ impl DatagramCapabilities {
             receive_local_ip: false,
             receive_interface: false,
             receive_original_destination: false,
+            receive_mark: false,
+            send_mark: false,
             receive_timestamp: false,
             receive_truncation: false,
         }
@@ -322,6 +334,10 @@ pub enum DatagramFeature {
     ReceiveInterface,
     /// Receiving a transparent-proxy original destination.
     ReceiveOriginalDestination,
+    /// Receiving the kernel packet mark.
+    ReceiveMark,
+    /// Selecting a mark for one send.
+    SendMark,
     /// Receiving a packet timestamp.
     ReceiveTimestamp,
     /// Detecting truncated datagrams.
@@ -342,6 +358,8 @@ impl fmt::Display for DatagramFeature {
             Self::ReceiveLocalIp => "local destination metadata",
             Self::ReceiveInterface => "receive interface metadata",
             Self::ReceiveOriginalDestination => "original destination metadata",
+            Self::ReceiveMark => "receive packet marks",
+            Self::SendMark => "send packet marks",
             Self::ReceiveTimestamp => "receive timestamps",
             Self::ReceiveTruncation => "receive truncation detection",
             Self::PreventFragmentation => "IP fragmentation prevention",
@@ -675,6 +693,8 @@ mod tests {
             DatagramFeature::ReceiveLocalIp,
             DatagramFeature::ReceiveInterface,
             DatagramFeature::ReceiveOriginalDestination,
+            DatagramFeature::ReceiveMark,
+            DatagramFeature::SendMark,
             DatagramFeature::ReceiveTimestamp,
             DatagramFeature::ReceiveTruncation,
             DatagramFeature::PreventFragmentation,
@@ -695,6 +715,8 @@ mod tests {
             receive_local_ip: true,
             receive_interface: true,
             receive_original_destination: true,
+            receive_mark: true,
+            send_mark: true,
             receive_timestamp: true,
             receive_truncation: true,
             max_send_segments: 2,

@@ -18,6 +18,7 @@ pub struct SendDatagram<'a> {
     payload: &'a [u8],
     /// ECN codepoint to place in the IP traffic class.
     ecn: Option<EcnCodepoint>,
+    mark: Option<u32>,
     /// Source IP to select for this datagram.
     source_ip: Option<IpAddr>,
     /// Source port to select for this datagram.
@@ -39,6 +40,7 @@ impl<'a> SendDatagram<'a> {
             destination: destination.into().into_canonical_ip_addr(),
             payload,
             ecn: None,
+            mark: None,
             source_ip: None,
             source_port: None,
             source_interface: None,
@@ -62,6 +64,20 @@ impl<'a> SendDatagram<'a> {
     #[must_use]
     pub const fn ecn(&self) -> Option<EcnCodepoint> {
         self.ecn
+    }
+
+    /// Explicit outgoing mark. `None` uses the socket default.
+    #[must_use]
+    pub const fn mark(&self) -> Option<u32> {
+        self.mark
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Set or clear the outgoing packet mark, which applies to all segments of this send.
+        pub fn mark(mut self, mark: Option<u32>) -> Self {
+            self.mark = mark;
+            self
+        }
     }
 
     /// Selected source IP.
@@ -147,16 +163,28 @@ impl<'a> SendDatagram<'a> {
 
     /// Check this descriptor against what a socket with `capabilities` can send.
     pub fn validate(self, capabilities: DatagramCapabilities) -> Result<(), DatagramError> {
+        self.validate_with_source_ip(&capabilities, self.source_ip)
+    }
+
+    #[inline]
+    pub(crate) fn validate_with_source_ip(
+        &self,
+        capabilities: &DatagramCapabilities,
+        source_ip: Option<IpAddr>,
+    ) -> Result<(), DatagramError> {
+        if self.mark.is_some() && !capabilities.send_mark {
+            return Err(DatagramError::Unsupported(DatagramFeature::SendMark));
+        }
         if self.ecn.is_some() && !capabilities.send_ecn {
             return Err(DatagramError::Unsupported(DatagramFeature::SendEcn));
         }
-        if self.source_ip.is_some() && !capabilities.send_source_ip {
+        if source_ip.is_some() && !capabilities.send_source_ip {
             return Err(DatagramError::Unsupported(DatagramFeature::SendSourceIp));
         }
         if self.source_port.is_some() && !capabilities.send_source_port {
             return Err(DatagramError::Unsupported(DatagramFeature::SendSourcePort));
         }
-        if let Some(source_ip) = self.source_ip
+        if let Some(source_ip) = source_ip
             && source_ip.is_ipv4() != self.destination.ip_addr.is_ipv4()
         {
             return Err(DatagramError::SourceAddressFamilyMismatch {
@@ -204,6 +232,23 @@ impl<'a> SendDatagram<'a> {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[test]
+    fn mark_builders_preserve_zero_and_clear_explicit_marks() {
+        let mut datagram = SendDatagram::new(([127, 0, 0, 1], 443), b"");
+        assert_eq!(datagram.mark(), None);
+        assert_eq!(datagram.set_mark(0).mark(), Some(0));
+        assert_eq!(
+            datagram.maybe_set_mark(Some(u32::MAX)).mark(),
+            Some(u32::MAX)
+        );
+        assert_eq!(datagram.unset_mark().mark(), None);
+        assert_eq!(datagram.with_mark(0).mark(), Some(0));
+        assert_eq!(
+            datagram.maybe_with_mark(Some(7)).without_mark().mark(),
+            None
+        );
+    }
 
     #[test]
     fn validates_family_payload_limits() {
