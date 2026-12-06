@@ -164,15 +164,6 @@ fn ensure_default_crypto_provider() {
 #[cfg(not(all(feature = "aws-lc", feature = "ring")))]
 fn ensure_default_crypto_provider() {}
 
-pub mod types {
-    //! common tls types
-    #[doc(inline)]
-    pub use ::rama_tls::{
-        CipherSuite, CompressionAlgorithm, ECPointFormat, ExtensionId, ProtocolVersion,
-        SecureTransport, SignatureScheme, SupportedGroup, client,
-    };
-}
-
 pub mod dep {
     //! Dependencies for rama rustls modules.
     //!

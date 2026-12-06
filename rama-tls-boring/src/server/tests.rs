@@ -28,7 +28,7 @@ use rama_net::{
 #[cfg(feature = "compression")]
 use rama_tls::fingerprint::{Ja3, Ja4, PeetPrint};
 use rama_tls::{
-    CipherSuite, KeyLogIntent, SignatureScheme, SupportedGroup, TlsKeyLog,
+    CipherSuite, KeyLogIntent, SecureTransport, SignatureScheme, SupportedGroup, TlsKeyLog,
     client::{
         ClientHello, NegotiatedTlsAlgorithms, NegotiatedTlsParameters, ServerVerifyMode,
         TlsClientConfig,
@@ -54,7 +54,6 @@ use crate::{
         TlsConnectorContextBuilder,
     },
     tests::keylog::RecordingKeyLog,
-    types::SecureTransport,
 };
 
 /// Handshake `client` with a boring acceptor for `server`.

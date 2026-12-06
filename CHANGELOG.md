@@ -514,6 +514,8 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   `ServerTrustSource::native_roots()` and `platform_verifier()`, and match them
   as `Native(_)` and `Platform(_)`. The HTTP layer's `TimeoutError` became
   `rama::error::TimeoutError` (#1146, #1228, #1276, #1347, #1367).
+  The `types` modules of `rama-tls-boring` and `rama-tls-rustls` were
+  removed; import those types from `rama::tls` (or `rama_tls`).
 * **`SocketInfo`** is a shared cell that QUIC updates after connection
   migration, so it is no longer `Clone`. Copy `info.address_pair()` (a
   `SocketAddresses` value) where you cloned it before; `local_addr()` and
