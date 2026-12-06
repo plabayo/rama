@@ -3,6 +3,62 @@ use std::os::fd::AsRawFd as _;
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn batch_descriptor_errors_leave_the_suffix_unsent() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut receiver, source) = bind_pair(false).await;
+        let destination = receiver.local_addr().unwrap();
+        let mut sender = source.create_sender();
+        let prefix = SendDatagram::new(destination, b"prefix");
+        let invalid = prefix.with_source_port(destination.port);
+        let suffix = SendDatagram::new(destination, b"suffix");
+
+        assert_eq!(
+            sender.send_batch(&[prefix, invalid, suffix]).await.unwrap(),
+            1
+        );
+        assert_matches!(
+            sender.send_batch(&[invalid, suffix]).await,
+            Err(DatagramError::Unsupported(
+                crate::DatagramFeature::SendSourcePort
+            ))
+        );
+
+        let overridden = SendDatagram::new(SocketAddress::local_ipv4(0), b"override");
+        assert_eq!(
+            sender
+                .try_send_batch_to(&[overridden, invalid], destination.into())
+                .unwrap(),
+            1
+        );
+        let mut buffer = [0; 8];
+        for expected in [b"prefix".as_slice(), b"override"] {
+            let metadata = receiver.recv(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..metadata.len], expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wrapping_with_gro_disabled_clears_the_option_and_reports_one_segment() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sys::set_socket_option(&socket, libc::SOL_UDP, libc::UDP_GRO, 1).unwrap();
+
+    let receiver = crate::UdpSocketConfig::new()
+        .with_receive_gro(false)
+        .wrap_std(socket)
+        .unwrap();
+    assert_eq!(receiver.capabilities().max_receive_segments, 1);
+    assert_eq!(
+        sys::get_socket_option(&*receiver.socket_ref(), libc::SOL_UDP, libc::UDP_GRO).unwrap(),
+        0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn native_discard_respects_the_batch_limit_on_a_ready_socket() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut receiver, source) = bind_pair(false).await;

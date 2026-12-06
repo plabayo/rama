@@ -323,7 +323,10 @@ fn scoped_registration_churn_and_filter_are_generation_safe() {
 }
 
 #[derive(Debug)]
-struct RejectSegmentation(App);
+struct RejectSegmentation {
+    app: App,
+    error: fn() -> DatagramError,
+}
 
 impl DatagramSender for RejectSegmentation {
     fn poll_send(
@@ -332,15 +335,13 @@ impl DatagramSender for RejectSegmentation {
         packet: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
         if packet.segment_size().is_some() {
-            return Poll::Ready(Err(DatagramError::SegmentationRejected(
-                io::ErrorKind::InvalidInput.into(),
-            )));
+            return Poll::Ready(Err((self.error)()));
         }
-        self.0.poll_send(cx, packet)
+        self.app.poll_send(cx, packet)
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
-        let mut caps = self.0.capabilities();
+        let mut caps = self.app.capabilities();
         caps.max_send_segments = 8;
         caps
     }
@@ -364,8 +365,20 @@ async fn shared_segments_keep_empty_datagrams_and_short_tails() {
         ..DatagramMetadata::empty()
     };
     send_to_origin(&origin.create_sender(), peer.into(), &metadata, b"abcdefg").unwrap();
+    let mut reject = RejectSegmentation {
+        app: sender.clone(),
+        error: || DatagramError::Closed,
+    };
+    assert!(!send_to_app(
+        &mut reject,
+        app,
+        peer.into(),
+        metadata.segment_size,
+        b"abcdefg"
+    ));
+    reject.error = || DatagramError::SegmentationRejected(io::ErrorKind::InvalidInput.into());
     assert!(send_to_app(
-        &mut RejectSegmentation(sender.clone()),
+        &mut reject,
         app,
         peer.into(),
         metadata.segment_size,
@@ -399,6 +412,66 @@ async fn shared_segments_keep_empty_datagrams_and_short_tails() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_accepted_reply_extends_the_registered_associations_idle_timeout() {
+    let peer = SocketAddress::local_ipv4(90);
+    let app = SocketAddress::local_ipv4(23);
+    let initial = Duration::from_secs(5);
+    let replied = Duration::from_secs(10);
+    let reply_delay = Duration::from_secs(2);
+    for accepted in [false, true] {
+        let routes = Mutex::new(Routes::default());
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        let pending = if accepted { 0 } else { peer.port };
+        let mut sender = App {
+            pending: Arc::new(AtomicU16::new(pending)),
+            replies,
+        };
+        let (socket, ingress) = DatagramChannelSocket::new(
+            peer,
+            app,
+            sender.clone(),
+            DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+        );
+        let mut socket = socket.with_idle_timeout(
+            crate::DatagramIdleTimeout::from(initial).with_reply_timeout(replied),
+        );
+        let registration =
+            Registration::new(&routes, peer.into(), app, Some(socket.activity().clone()));
+        let started_at = tokio::time::Instant::now();
+        app_send(&ingress, app, b"x");
+        socket.recv(&mut [0]).await.unwrap();
+
+        tokio::time::advance(reply_delay).await;
+        dispatch(
+            &routes,
+            || panic!("a registered peer must bypass the unmatched filter"),
+            &mut sender,
+            peer.into(),
+            Some(registration.generation),
+            None,
+            b"reply",
+        );
+        if accepted {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                (app, peer.into(), b"reply".to_vec())
+            );
+        } else {
+            assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        }
+        assert_matches!(socket.recv(&mut [0]).await, Err(DatagramError::Closed));
+        assert_eq!(
+            started_at.elapsed(),
+            if accepted {
+                reply_delay + replied
+            } else {
+                initial
+            }
+        );
+    }
 }
 
 #[tokio::test]

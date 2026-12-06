@@ -282,6 +282,76 @@ fn truncation_and_batching_preserve_boundaries() {
 }
 
 #[test]
+fn invalid_receive_slots_leave_the_queue_intact() {
+    let (mut socket, ingress) = setup(DatagramChannelConfig::new(n(1), n(1)));
+    ingress.try_deliver_copy(packet(1), b"x").unwrap();
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut buffer = [0; 1];
+    assert!(matches!(
+        socket.poll_recv(&mut cx, &mut [], &mut []),
+        Poll::Ready(Err(DatagramError::EmptyReceiveBatch)),
+    ));
+    assert!(matches!(
+        socket.poll_recv(&mut cx, &mut [IoSliceMut::new(&mut buffer)], &mut []),
+        Poll::Ready(Err(DatagramError::ReceiveSlotMismatch {
+            buffers: 1,
+            metadata: 0,
+        })),
+    ));
+    assert_eq!(
+        poll(&mut socket, &mut buffer).map(Result::unwrap),
+        Poll::Ready(packet(1))
+    );
+    assert_eq!(buffer, *b"x");
+}
+
+#[test]
+fn rejecting_truncation_preserves_a_ready_prefix_and_releases_the_rejected_entry() {
+    let budget = SharedQueueBudget::new(n(3));
+    let receive = DatagramCapabilities {
+        max_receive_batch: 2,
+        ..DatagramCapabilities::portable()
+    };
+    let (mut socket, ingress) = setup(
+        DatagramChannelConfig::new(n(2), n(3))
+            .with_shared_budget(budget.clone())
+            .with_receive_capabilities(receive),
+    );
+    socket.reject_truncated();
+    ingress.try_deliver_copy(packet(1), b"a").unwrap();
+    ingress.try_deliver_copy(packet(2), b"bc").unwrap();
+
+    let mut buffer = [0; 1];
+    let mut tail = [0; 1];
+    let mut metadata = [DatagramMetadata::empty(); 2];
+    assert!(matches!(
+        socket.poll_recv(
+            &mut Context::from_waker(Waker::noop()),
+            &mut [IoSliceMut::new(&mut buffer), IoSliceMut::new(&mut tail)],
+            &mut metadata,
+        ),
+        Poll::Ready(Ok(1)),
+    ));
+    assert_eq!(buffer, *b"a");
+    assert_eq!(metadata[0], packet(1));
+    assert_eq!(budget.queued(), 2);
+
+    assert!(matches!(
+        poll(&mut socket, &mut buffer),
+        Poll::Ready(Err(DatagramError::PayloadTooLarge { len: 2, max: 1 })),
+    ));
+    assert_eq!(budget.queued(), 0);
+    ingress.try_deliver_copy(packet(3), b"new").unwrap();
+    let mut buffer = [0; 3];
+    assert_eq!(
+        poll(&mut socket, &mut buffer).map(Result::unwrap),
+        Poll::Ready(packet(3))
+    );
+    assert_eq!(buffer, *b"new");
+}
+
+#[test]
 fn discard_counts_owned_entries_and_releases_budget() {
     let budget = SharedQueueBudget::new(n(8));
     let receive = DatagramCapabilities {
@@ -357,6 +427,49 @@ fn lookahead_holds_its_slot_and_budget() {
     assert_eq!(meta.segment_size, Some(n(4)));
     assert_eq!(&buffer[..meta.len], b"nextx");
     assert_eq!(budget.queued(), 0);
+}
+
+#[test]
+fn coalescing_keeps_distinct_local_addresses_marks_timestamps_and_peer_forms() {
+    let first = packet(2);
+    for next in [
+        DatagramMetadata {
+            local: ([203, 0, 113, 2], first.local.port).into(),
+            ..first
+        },
+        DatagramMetadata {
+            mark: Some(0),
+            ..first
+        },
+        DatagramMetadata {
+            timestamp: Some(ReceiveTimestamp::UnixEpoch(std::time::Duration::from_secs(
+                1,
+            ))),
+            ..first
+        },
+        DatagramMetadata {
+            peer: "[::ffff:192.0.2.1]:8443".parse().unwrap(),
+            ..first
+        },
+    ] {
+        let (mut socket, ingress) = setup(
+            DatagramChannelConfig::new(n(2), n(4))
+                .with_receive_coalescing(NonZeroU8::new(2).unwrap()),
+        );
+        ingress.try_deliver_copy(first, b"ab").unwrap();
+        ingress.try_deliver_copy(next, b"cd").unwrap();
+        let mut buffer = [0; 4];
+        assert_eq!(
+            poll(&mut socket, &mut buffer).map(Result::unwrap),
+            Poll::Ready(first)
+        );
+        assert_eq!(&buffer[..first.len], b"ab");
+        assert_eq!(
+            poll(&mut socket, &mut buffer).map(Result::unwrap),
+            Poll::Ready(next)
+        );
+        assert_eq!(&buffer[..next.len], b"cd");
+    }
 }
 
 #[test]

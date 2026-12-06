@@ -2,6 +2,44 @@ use super::*;
 use crate::sys::unix::tests::*;
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn send_retries_one_queued_error_only_while_reports_are_active() {
+    use crate::{SendDatagram, sys::SocketSetup};
+
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let state = UdpSocketState::new((&socket).into(), SocketSetup::default()).unwrap();
+    let destination = socket.local_addr().unwrap();
+    let datagram = SendDatagram::new(destination, b"packet");
+    let transmit = Transmit::new(destination, &datagram);
+
+    for (reporting, expected_attempts) in [(false, 2), (true, 3)] {
+        if reporting {
+            state.icmp_reports().acquire(&socket).unwrap();
+        }
+        let mut attempts = 0;
+        let error = send_with_retry(&state, &transmit, || {
+            attempts += 1;
+            assert!(attempts <= expected_attempts, "unexpected send retry");
+            let errno = if attempts == 1 {
+                libc::EINTR
+            } else {
+                libc::ECONNREFUSED
+            };
+            // SAFETY: libc exposes the live errno slot of this thread.
+            let errno_slot = unsafe { libc::__errno_location() };
+            // SAFETY: errno_slot points to this thread's writable errno.
+            unsafe { *errno_slot = errno };
+            -1
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert_eq!(attempts, expected_attempts);
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn interrupted_batch_receive_restores_every_header() {
     let mut first = [0_u8; 8];

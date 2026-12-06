@@ -9,7 +9,10 @@
 use std::{collections::VecDeque, mem, net::SocketAddr, sync::Arc};
 
 use crate::proto::Duration;
-use rama_quic_proto::packet::{FixedLengthConnectionIdParser, PartialDecode};
+use rama_quic_proto::{
+    TransportError, TransportErrorCode,
+    packet::{FixedLengthConnectionIdParser, PartialDecode, SpaceId},
+};
 
 use rama_core::bytes::Bytes;
 use rama_utils::octets;
@@ -473,6 +476,86 @@ fn a_protocol_error_close_answers_on_the_pass_that_decided_it() {
             if close.error_code == crate::test_helpers::untrusted_certificate_error() => {}
         other => panic!("the peer was told why, not {other:?}"),
     }
+}
+
+#[test]
+fn peer_transport_close_records_handshake_and_one_rtt_protection() {
+    let code = TransportErrorCode::crypto(48);
+    for (space, handshaking) in [(SpaceId::Handshake, true), (SpaceId::Data, false)] {
+        let mut pair = Pair::default();
+        let (client, server) = if handshaking {
+            let client = pair.begin_connect(client_config());
+            pair.drive_client();
+            pair.drive_server();
+            pair.drive_client();
+            // Hold the client's Finished so it can only close the server's pending handshake.
+            pair.server.inbound.clear();
+            (client, pair.server.assert_accept())
+        } else {
+            pair.connect()
+        };
+        assert_eq!(pair.server_conn_mut(server).is_handshaking(), handshaking);
+        assert!(!pair.server_conn_mut(server).protected_peer_close);
+
+        let now = pair.time;
+        pair.client_conn_mut(client)
+            .close_transport(now, TransportError::new(code, ""));
+        pair.drive_client();
+        // The sender can announce the same close in several spaces. Deliver only the
+        // packet whose protection this case is testing.
+        pair.server.inbound.retain(|datagram| {
+            let (packet, _) = PartialDecode::new(
+                datagram.packet.clone(),
+                &FixedLengthConnectionIdParser::new(8),
+                DEFAULT_SUPPORTED_VERSIONS,
+                true,
+            )
+            .unwrap();
+            packet.space() == Some(space)
+        });
+        assert!(!pair.server.inbound.is_empty(), "{space:?} close was sent");
+        pair.drive_server();
+        let server = pair.server_conn_mut(server);
+        assert!(matches!(
+            server.ended_because(),
+            Some(ConnectionError::ConnectionClosed(close)) if close.error_code == code
+        ));
+        assert!(server.protected_peer_close, "{space:?}");
+    }
+}
+
+#[test]
+fn zero_rtt_transport_close_has_no_handshake_protection() {
+    let mut pair = Pair::default();
+    let config = client_config();
+    let (first, _) = pair.connect_with(config.clone());
+    let now = pair.time;
+    pair.client_conn_mut(first)
+        .close(now, VarInt::from_u32(0), Bytes::new());
+    pair.drive();
+
+    let client = pair.begin_connect(config);
+    pair.drive_client();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client);
+    assert!(conn.has_0rtt());
+    let code = TransportErrorCode::crypto(48);
+    let mut frames = Vec::new();
+    rama_quic_proto::frame::ConnectionClose::from(TransportError::new(code, ""))
+        .encode(&mut frames, usize::MAX);
+    let close = conn.encode_peer_packet_for_test(now, conn.active_rem_cid(), &frames);
+    pair.server
+        .inbound
+        .push_back(Inbound::plain(now, None, close));
+
+    pair.drive_server();
+    let server = pair.server.assert_accept();
+    let conn = pair.server_conn_mut(server);
+    assert!(matches!(
+        conn.ended_because(),
+        Some(ConnectionError::ConnectionClosed(close)) if close.error_code == code
+    ));
+    assert!(!conn.protected_peer_close);
 }
 
 /// The keys' budget still governs. A closing connection whose 1-RTT keys have reached their

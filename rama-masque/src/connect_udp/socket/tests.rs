@@ -163,13 +163,19 @@ async fn discard_drains_empty_and_nonempty_datagrams_from_a_dns_tunnel() {
         crate::connect_udp::ConnectUdpTarget::from_template_values("origin.example", "443")
             .unwrap();
     let (a, b) = tokio::io::duplex(128);
-    let tunnel = ConnectUdpSocket::from_client_session(
+    let mut tunnel = ConnectUdpSocket::from_client_session(
         &Scope::new(),
         HttpDatagramSession::with_config(ServiceInput::new(a), session_config()),
         target,
         ConnectUdpSocketConfig::default(),
     );
     let mut proxy = HttpDatagramSession::with_config(ServiceInput::new(b), session_config());
+    assert!(
+        poll!(std::future::poll_fn(
+            |cx| tunnel.poll_discard(cx, NonZeroUsize::MIN)
+        ))
+        .is_pending()
+    );
     for bytes in [b"".as_slice(), b"payload"] {
         proxy.send_datagram(context0(bytes)).await.unwrap();
     }
@@ -323,6 +329,12 @@ async fn sends_are_bound_to_the_peer_and_the_udp_limit() {
         Err(DatagramError::Unsupported(
             rama_udp::DatagramFeature::SendMark
         ))
+    ));
+    assert!(matches!(
+        sender
+            .send(SendDatagram::new(PEER, b"abcd").with_segment_size(NonZeroUsize::new(2).unwrap()))
+            .await,
+        Err(DatagramError::TooManySegments { count: 2, max: 1 })
     ));
     let too_large = vec![0; MAX_UDP_PAYLOAD + 1];
     assert!(matches!(

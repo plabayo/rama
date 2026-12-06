@@ -2213,6 +2213,41 @@ async fn demux_slow_peer_and_pending_bind() {
 }
 
 #[tokio::test]
+async fn receive_scratch_pressure_preserves_one_slot_and_batching_resumes_afterward() {
+    timeout(LIMIT, async {
+        let (_client, mut listener) = listener();
+        inject(&listener, peer(1), b"a");
+        inject(&listener, peer(2), b"bc");
+        inject(&listener, peer(3), b"def");
+        let stride = 4;
+        let scratch = SharedQueueBudget::new(NonZeroUsize::new(stride).unwrap());
+        let held = scratch.try_reserve(stride).unwrap();
+
+        let mut single = ReceiveBatch::new(stride, 2, &scratch);
+        assert_eq!(single.recv(&mut listener).await.unwrap(), 1);
+        let (metadata, slot) = single.entries(1).next().unwrap();
+        assert_eq!(metadata.peer, peer(1));
+        assert_eq!(&slot[..metadata.len], b"a");
+        drop(held);
+
+        let mut batch = ReceiveBatch::new(stride, 2, &scratch);
+        assert_eq!(scratch.queued(), stride);
+        let count = batch.recv(&mut listener).await.unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            batch
+                .entries(count)
+                .map(|(metadata, slot)| (metadata.peer, &slot[..metadata.len]))
+                .eq([(peer(2), b"bc".as_slice()), (peer(3), b"def")])
+        );
+        drop(batch);
+        assert_eq!(scratch.queued(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn reply_staging_drops_a_full_batch_without_waiting() {
     timeout(LIMIT, async {
         let local = SocketAddress::new(OTHER_IP, 8443);
@@ -2257,7 +2292,7 @@ async fn reply_staging_drops_a_full_batch_without_waiting() {
 }
 
 #[tokio::test]
-async fn host_refresh_does_not_hold_up_unrelated_associations() {
+async fn host_refresh_bounds_pending_opens_without_blocking_unrelated_associations() {
     use std::sync::atomic::AtomicBool;
     use tokio::sync::Notify;
 
@@ -2277,8 +2312,18 @@ async fn host_refresh_does_not_hold_up_unrelated_associations() {
         let (client, listener) = listener();
         let destination = SocketAddress::new(HOST_IP, 8443);
         inject_redirected(&listener, peer(1), destination, b"local");
+        inject_redirected(
+            &listener,
+            peer(2),
+            SocketAddress::new(OTHER_IP, destination.port),
+            b"excess",
+        );
         let binder = MemoryBinder::new(client.local_addr().unwrap());
-        let mut demux = DatagramDemux::new(listener, config()).with_reply_sockets(binder.clone());
+        let config = DemuxConfig {
+            associations: NonZeroUsize::MIN,
+            ..config()
+        };
+        let mut demux = DatagramDemux::new(listener, config).with_reply_sockets(binder.clone());
         demux.host = HostAddresses::with_source(slow_addresses);
         let (mut sockets, drops) = serve_counted(demux);
         ENTERED.notified().await;
@@ -2291,12 +2336,33 @@ async fn host_refresh_does_not_hold_up_unrelated_associations() {
         RELEASE.store(true, AtomicOrdering::Relaxed);
         let mut ready = ready.unwrap().unwrap();
         assert_eq!(next(&mut ready).await, b"ready");
-        settle(&drops, 1).await;
+        assert_eq!(drops.counts().reply_pending, 1);
+        settle(&drops, 2).await;
         assert_eq!(drops.counts().redirected_from_host, 1);
         assert!(binder.take().is_empty());
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_addresses_reuse_the_snapshot_until_its_refresh_deadline() {
+    let mut host = HostAddresses::with_source(host_addresses);
+    for local in ["0.0.0.0", "127.0.0.1", "::", "::1"] {
+        assert!(matches!(host.contains(local.parse().unwrap()), Ok(true)));
+    }
+
+    let first = host.contains(HOST_IP).unwrap_err();
+    assert!(first.wait(HOST_IP).await);
+    assert!(!first.wait(OTHER_IP).await);
+    advance(Duration::from_secs(4)).await;
+    assert!(matches!(host.contains(HOST_IP), Ok(true)));
+    assert!(matches!(host.contains(OTHER_IP), Ok(false)));
+
+    advance(Duration::from_secs(1)).await;
+    let refreshed = host.contains(OTHER_IP).unwrap_err();
+    assert!(!Arc::ptr_eq(&first, &refreshed));
+    assert!(!refreshed.wait(OTHER_IP).await);
 }
 
 #[tokio::test]

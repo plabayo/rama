@@ -175,6 +175,8 @@ fn source_address_round_trips_the_scope_and_clears_it_for_ipv4() {
     assert_eq!(packet.with_source_ip((*v6.ip()).into()).source_addr(), None);
 
     let packet = packet.with_source_addr(v6.into());
+    assert!(packet.options().contains(SendDatagramOptions::SOURCE_IP));
+    assert!(packet.options().contains(SendDatagramOptions::SOURCE_PORT));
     assert_eq!(
         packet.source_addr(),
         Some(SocketAddrV6::new(*v6.ip(), 443, 0, 12).into())

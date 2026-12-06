@@ -403,6 +403,11 @@ async fn ip_blocking() {
                 !failure.is_protected_peer_close(),
                 "refusal used Initial keys"
             );
+            let cause = std::error::Error::source(&failure)
+                .and_then(|error| error.downcast_ref::<crate::ConnectionError>())
+                .expect("the handshake failure exposes its connection error");
+            assert!(std::ptr::eq(cause, failure.connection_error()));
+            assert_eq!(failure.to_string(), cause.to_string());
         },
         async move {
             client_2

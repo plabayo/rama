@@ -1892,18 +1892,35 @@ async fn native_h3_mitm_lowers_early_data_and_push_instead_of_refusing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn native_h3_mitm_refuses_swapped_sides_before_any_control_output() {
+async fn native_h3_mitm_requires_the_correct_role_on_both_hops_before_control_output() {
     timeout(LIMIT, async {
-        let (_browser_endpoint, _ingress_endpoint, browser, ingress) = hop().await;
-        let (_egress_endpoint, _origin_endpoint, egress, _origin) = hop().await;
-        let error = Http3MitmRelay::new(WeakScope::detached())
-            .with_ingress_config(ordinary_config())
-            .with_egress_config(ordinary_config())
-            .serve(Bridge::quic(egress, ingress))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("server ingress"), "{error}");
-        assert!(browser.accept_uni().await.is_err(), "control output");
+        for (swap_ingress, swap_egress) in [(true, false), (false, true), (true, true)] {
+            let (_browser_endpoint, _ingress_endpoint, browser, ingress) = hop().await;
+            let (_egress_endpoint, _origin_endpoint, egress, origin) = hop().await;
+            let (ingress, browser) = if swap_ingress {
+                (browser, ingress)
+            } else {
+                (ingress, browser)
+            };
+            let (egress, origin) = if swap_egress {
+                (origin, egress)
+            } else {
+                (egress, origin)
+            };
+            let error = Http3MitmRelay::new(WeakScope::detached())
+                .with_ingress_config(ordinary_config())
+                .with_egress_config(ordinary_config())
+                .serve(Bridge::quic(ingress, egress))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("server ingress"), "{error}");
+            for peer in [browser, origin] {
+                assert!(matches!(
+                    peer.accept_uni().await,
+                    Err(ConnectionError::ApplicationClosed(_))
+                ));
+            }
+        }
     })
     .await
     .unwrap();

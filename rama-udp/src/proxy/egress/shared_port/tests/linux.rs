@@ -48,6 +48,87 @@ async fn linux_sendmmsg_reports_only_the_accepted_prefix() {
 }
 
 #[tokio::test]
+async fn a_supported_group_uses_udp_gso() {
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let sender = origin.create_sender();
+    let mut upstream = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let peer = upstream.local_addr().unwrap();
+    let payload = [1; 1201];
+    let metadata = DatagramMetadata {
+        len: payload.len(),
+        original_len: payload.len(),
+        segment_size: NonZeroUsize::new(1200),
+        ..DatagramMetadata::empty()
+    };
+
+    send_to_origin(&sender, peer.into(), &metadata, &payload).unwrap();
+    let mut buffer = [0; 1201];
+    let received = timeout(Duration::from_secs(3), upstream.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.segment_size, metadata.segment_size);
+    assert_eq!(&buffer[..received.len], &payload);
+}
+
+#[tokio::test]
+async fn splitting_an_oversized_gso_group_forwards_every_batch_and_the_short_tail() {
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let sender = origin.create_sender();
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Exceed both the GSO and sendmmsg limits.
+    let count = sender.capabilities().max_send_segments.max(sys::BATCH_SIZE) + 1;
+    let payload = (0..count)
+        .flat_map(|index| (index as u16).to_be_bytes())
+        .collect::<Vec<_>>();
+    let payload = &payload[..payload.len() - 1];
+    let metadata = DatagramMetadata {
+        len: payload.len(),
+        original_len: payload.len(),
+        segment_size: NonZeroUsize::new(2),
+        ..DatagramMetadata::empty()
+    };
+    send_to_origin(&sender, upstream.local_addr().unwrap(), &metadata, payload).unwrap();
+    let local: SocketAddr = origin.local_addr().unwrap().into();
+    timeout(Duration::from_secs(3), async {
+        let mut buffer = [0; 8];
+        for expected in payload.chunks(2) {
+            let (len, source) = upstream.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(source, local);
+            assert_eq!(&buffer[..len], expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_segment_does_not_drop_the_sendable_tail() {
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let sender = origin.create_sender();
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = upstream.local_addr().unwrap();
+    let stride = sender.capabilities().max_payload_for(peer.into()) + 1;
+    let tail = b"tail";
+    let mut payload = vec![0; stride];
+    payload.extend_from_slice(tail);
+    let metadata = DatagramMetadata {
+        len: payload.len(),
+        original_len: payload.len(),
+        segment_size: NonZeroUsize::new(stride),
+        ..DatagramMetadata::empty()
+    };
+
+    send_to_origin(&sender, peer, &metadata, &payload).unwrap();
+    let mut buffer = [0; 8];
+    let len = timeout(Duration::from_secs(3), upstream.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..len], tail);
+}
+
+#[tokio::test]
 #[ignore = "requires an echo peer across a veth pair (RAMA_SHARED_EGRESS_VETH_PEER)"]
 async fn linux_veth_opaque_round_trip() {
     let peer: SocketAddr = match std::env::var("RAMA_SHARED_EGRESS_VETH_PEER") {

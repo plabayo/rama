@@ -49,20 +49,19 @@ fn ingress_trust_requires_protected_close_and_installed_identity() {
                             protected_peer_close,
                         },
                     );
-                    let bypassable = matches!(
-                        error.kind(),
-                        Handshake {
+                    let kind = match (protected_peer_close, identity_installed, client_auth, alert)
+                    {
+                        (true, true, true, 42..=46 | 48 | 49 | 116) => ClientAuth,
+                        (true, true, false, 44..=46 | 48) => Handshake {
+                            direction: Ingress,
                             classification: CertTrust,
-                            ..
-                        }
-                    );
-                    assert_eq!(
-                        bypassable,
-                        protected_peer_close
-                            && identity_installed
-                            && !client_auth
-                            && matches!(alert, 44 | 45 | 46 | 48)
-                    );
+                        },
+                        _ => Handshake {
+                            direction: Ingress,
+                            classification: TlsProtocol,
+                        },
+                    };
+                    assert_eq!(error.kind(), kind, "ingress alert {alert}");
                     assert!(!error.to_string().contains("peer-controlled"));
                     let Some(ConnectionError::ConnectionClosed(close)) =
                         error.find_cause::<ConnectionError>()
@@ -85,4 +84,49 @@ fn ingress_trust_requires_protected_close_and_installed_identity() {
             classification: TlsProtocol
         }
     );
+}
+
+#[test]
+fn origin_credential_alert_requires_a_credential_request() {
+    let errors = RelayErrors::new(None, None);
+    for (code, credential_requested, kind) in [
+        (TransportErrorCode::crypto(116), true, ClientAuth),
+        (
+            TransportErrorCode::crypto(116),
+            false,
+            Handshake {
+                direction: Egress,
+                classification: TlsProtocol,
+            },
+        ),
+        (
+            TransportErrorCode::crypto(120),
+            true,
+            Handshake {
+                direction: Egress,
+                classification: TlsProtocol,
+            },
+        ),
+        (
+            TransportErrorCode::NO_ERROR,
+            true,
+            Handshake {
+                direction: Egress,
+                classification: Transport,
+            },
+        ),
+    ] {
+        let error = errors.connection(
+            HandshakePhase::Egress {
+                credential_requested,
+            },
+            ConnectionError::ConnectionClosed(ConnectionClose {
+                error_code: code,
+                frame_type: None,
+                reason: Default::default(),
+            })
+            .into(),
+        );
+        assert_eq!(error.kind(), kind, "origin close {code:?}");
+    }
 }

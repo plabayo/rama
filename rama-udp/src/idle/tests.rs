@@ -25,6 +25,27 @@ async fn delayed_reply_publication_cannot_move_the_deadline_back() {
     assert_eq!(latest.elapsed(), timeout);
 }
 
+#[tokio::test(start_paused = true)]
+async fn discarded_empty_datagram_enables_the_configured_reply_timeout() {
+    let (_peer, inner) = pair();
+    inner
+        .inject_received(Vec::new(), DatagramMetadata::empty())
+        .unwrap();
+    let initial = Duration::from_secs(5);
+    let replied = Duration::from_secs(10);
+    let mut socket =
+        inner.with_idle_timeout(DatagramIdleTimeout::from(initial).with_reply_timeout(replied));
+    let start = Instant::now();
+    let count = std::future::poll_fn(|cx| socket.poll_discard(cx, NonZeroUsize::MIN))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    advance(Duration::from_secs(2)).await;
+    socket.activity().record_reply();
+    assert_matches!(socket.recv(&mut [0]).await, Err(DatagramError::Closed));
+    assert_eq!(start.elapsed(), Duration::from_secs(2) + replied);
+}
+
 fn pair() -> (MemoryDatagramSocket, MemoryDatagramSocket) {
     MemoryDatagramSocket::pair(LOCAL, PEER, NonZeroUsize::new(4).unwrap())
 }
