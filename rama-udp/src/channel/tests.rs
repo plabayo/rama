@@ -403,11 +403,11 @@ fn discard_counts_owned_entries_and_releases_budget() {
 #[test]
 fn lookahead_holds_its_slot_and_budget() {
     let budget = SharedQueueBudget::new(n(10));
-    let (mut socket, ingress) = setup(
-        DatagramChannelConfig::new(n(2), n(10))
-            .with_shared_budget(budget.clone())
-            .with_receive_coalescing(NonZeroU8::new(4).unwrap()),
-    );
+    let mut config = DatagramChannelConfig::new(n(2), n(10));
+    config
+        .set_shared_budget(budget.clone())
+        .set_receive_coalescing(NonZeroU8::new(4).unwrap());
+    let (mut socket, ingress) = setup(config);
     ingress.try_deliver_copy(packet(3), b"one").unwrap();
     ingress.try_deliver_copy(packet(4), b"next").unwrap();
     let mut buffer = [0; 12];

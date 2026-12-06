@@ -188,11 +188,12 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         }
     }
 
-    /// Count the datagrams this demux drops in `drops`, which other demuxes may share.
-    #[must_use]
-    pub fn with_drops(mut self, drops: DemuxDrops) -> Self {
-        self.drops = drops;
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Count the datagrams this demux drops in `drops`, which other demuxes may share.
+        pub fn drops(mut self, drops: DemuxDrops) -> Self {
+            self.drops = drops;
+            self
+        }
     }
 
     /// The counts of the datagrams this demux drops, readable while it serves.
@@ -201,11 +202,12 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         self.drops.clone()
     }
 
-    /// Hold what this demux queues within `budget` too, which other demuxes may share.
-    #[must_use]
-    pub fn with_shared_budget(mut self, budget: SharedQueueBudget) -> Self {
-        self.shared_budget = Some(budget);
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Hold what this demux queues within `budget` too, which other demuxes may share.
+        pub fn shared_budget(mut self, budget: SharedQueueBudget) -> Self {
+            self.shared_budget = Some(budget);
+            self
+        }
     }
 
     /// Answer a redirected datagram the listening socket cannot from a socket that `bind`

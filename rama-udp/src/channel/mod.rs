@@ -56,36 +56,41 @@ impl DatagramChannelConfig {
         }
     }
 
-    /// Also charge queued payload to a budget shared across associations.
-    #[must_use]
-    #[inline(always)]
-    pub fn with_shared_budget(mut self, budget: SharedQueueBudget) -> Self {
-        self.budgets.shared = Some(budget);
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Also charge queued payload to a budget shared across associations.
+        #[inline(always)]
+        pub fn shared_budget(mut self, budget: SharedQueueBudget) -> Self {
+            self.budgets.shared = Some(budget);
+            self
+        }
     }
 
-    /// Describe the receive metadata and native segment limit the producer supplies.
-    #[must_use]
-    #[inline(always)]
-    pub fn with_receive_capabilities(mut self, capabilities: DatagramCapabilities) -> Self {
-        self.receive = capabilities;
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Describe the receive metadata and native segment limit the producer supplies.
+        #[inline(always)]
+        pub fn receive_capabilities(mut self, capabilities: DatagramCapabilities) -> Self {
+            self.receive = capabilities;
+            self
+        }
     }
 
-    /// Group up to this many compatible packets already available in the queue.
-    ///
-    /// The socket never waits to fill a group. Native coalesced entries are passed through.
-    #[must_use]
-    #[inline(always)]
-    pub fn with_receive_coalescing(mut self, max_segments: NonZeroU8) -> Self {
-        self.coalesce = max_segments.get();
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Group up to this many compatible packets already available in the queue.
+        ///
+        /// The socket never waits to fill a group. Native coalesced entries are passed through.
+        #[inline(always)]
+        pub fn receive_coalescing(mut self, max_segments: NonZeroU8) -> Self {
+            self.coalesce = max_segments.get();
+            self
+        }
     }
 
-    #[inline(always)]
-    pub(crate) fn with_budgets(mut self, budgets: QueueBudgets) -> Self {
-        self.budgets = budgets;
-        self
+    rama_utils::macros::generate_set_and_with! {
+        #[inline(always)]
+        pub(crate) fn budgets(mut self, budgets: QueueBudgets) -> Self {
+            self.budgets = budgets;
+            self
+        }
     }
 }
 
