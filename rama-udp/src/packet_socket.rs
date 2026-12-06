@@ -957,7 +957,10 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let socket = crate::UdpSocketConfig::default().connect(closed).unwrap();
+        let socket = crate::UdpSocketConfig::default()
+            .connect(closed)
+            .await
+            .unwrap();
         let mut sender = socket.create_sender();
         sender
             .send(SendDatagram::new(closed, b"void"))

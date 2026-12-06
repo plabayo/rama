@@ -10,6 +10,7 @@
     target_os = "solaris",
     target_os = "linux",
     target_os = "android",
+    target_os = "windows",
 ))]
 use core::num::NonZeroU32;
 #[cfg(target_os = "windows")]
@@ -31,6 +32,8 @@ use super::core::{
     Domain as SocketDomain, Protocol as SocketProtocol, SockAddr, Socket,
     TcpKeepalive as SocketTcpKeepAlive, Type as SocketType,
 };
+#[cfg(target_os = "windows")]
+use super::windows::{compartment, interface};
 use crate::address::SocketAddress;
 
 /// Specification of the communication domain for a [`Socket`].
@@ -469,6 +472,7 @@ pub struct SocketOptions {
         target_os = "solaris",
         target_os = "linux",
         target_os = "android",
+        target_os = "windows",
     ))]
     #[cfg_attr(
         docsrs,
@@ -482,17 +486,28 @@ pub struct SocketOptions {
             target_os = "solaris",
             target_os = "linux",
             target_os = "android",
+            target_os = "windows",
         )))
     )]
     /// Bind the [`Socket`] to the network interface with this index.
     ///
-    /// Only packets of that interface are processed by the [`Socket`],
-    /// and outgoing traffic leaves through it.
+    /// On Windows, this selects the outgoing unicast interface and supplies the
+    /// zone for a link-local IPv6 bind. Use the index for the socket's IP
+    /// family in the selected compartment. Indexed dual-stack sockets are
+    /// unsupported, and IPv4 indexes must fit in 24 bits.
     ///
-    /// Applied on Apple platforms (macOS, iOS, tvOS, watchOS, visionOS),
-    /// illumos and Solaris via `IP_BOUND_IF` / `IPV6_BOUND_IF`,
-    /// and on Linux and Android via `SO_BINDTOIFINDEX`.
+    /// On Apple platforms, illumos and Solaris, this restricts traffic in both
+    /// directions via `IP_BOUND_IF` / `IPV6_BOUND_IF`. Linux and Android use
+    /// `SO_BINDTOIFINDEX`.
     pub interface_index: Option<NonZeroU32>,
+
+    #[cfg(target_os = "windows")]
+    #[cfg_attr(docsrs, doc(cfg(target_os = "windows")))]
+    /// Create the IP socket in this Windows network compartment.
+    ///
+    /// `None` uses the calling thread's compartment. Use
+    /// [`Self::try_build_socket_async`] to open a socket in a different compartment.
+    pub compartment: Option<NonZeroU32>,
 
     /// Set the value of the `SO_BROADCAST` option for this [`Socket`].
     ///
@@ -1160,7 +1175,62 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// Create, configure and optionally bind a socket on the calling thread.
+    ///
+    /// On Windows, requesting a different compartment returns
+    /// [`io::ErrorKind::Unsupported`]. Use [`Self::try_build_socket_async`] for that case.
+    #[inline]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
+        #[cfg(target_os = "windows")]
+        if self.foreign_compartment(domain)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "use SocketOptions::try_build_socket_async for a foreign Windows compartment",
+            ));
+        }
+        self.build_socket_here(domain)
+    }
+
+    /// Create, configure and optionally bind a socket.
+    ///
+    /// The socket is built on the calling thread unless a different Windows
+    /// compartment is requested. In that case this yields while a dedicated
+    /// worker opens the socket. Admission contention or capacity exhaustion
+    /// returns [`io::ErrorKind::WouldBlock`].
+    #[inline]
+    pub async fn try_build_socket_async(&self, domain: Domain) -> io::Result<Socket> {
+        #[cfg(target_os = "windows")]
+        if let Some(compartment) = self.foreign_compartment(domain)? {
+            return compartment::submit(compartment, self, domain)?
+                .await
+                .map_err(|_closed| {
+                    io::Error::other("Windows compartment socket worker stopped")
+                })?;
+        }
+        self.build_socket_here(domain)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn foreign_compartment(&self, domain: Domain) -> io::Result<Option<NonZeroU32>> {
+        let Some(id) = self.compartment else {
+            return Ok(None);
+        };
+        if domain == Domain::Unix {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a Windows network compartment requires an IP socket",
+            ));
+        }
+        Ok((compartment::current() != id.get()).then_some(id))
+    }
+
+    pub(super) fn build_socket_here(&self, domain: Domain) -> io::Result<Socket> {
+        #[cfg(target_os = "windows")]
+        let unicast_interface = self
+            .interface_index
+            .map(|index| interface::UnicastInterface::new(domain, index))
+            .transpose()?;
+
         let socket = Socket::new(
             domain.into(),
             self.r#type.into(),
@@ -1472,9 +1542,28 @@ impl SocketOptions {
         if let Some(index) = self.interface_index {
             bind_interface_index(&socket, domain, index)?;
         }
+        #[cfg(target_os = "windows")]
+        if let Some(interface) = unicast_interface {
+            // Winsock starts in IPv6-only mode. Only a best-effort attempt to
+            // disable it leaves the effective setting uncertain.
+            if domain == Domain::IPv6
+                && match self.only_v6 {
+                    Some(only_v6) => !only_v6,
+                    None => self.only_v6_best_effort == Some(false) && !socket.only_v6()?,
+                }
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "interface index binding is unsupported for dual-stack Windows sockets",
+                ));
+            }
+            interface.apply(&socket)?;
+        }
 
         if let Some(addr) = self.address {
             let std_addr: SocketAddr = addr.into();
+            #[cfg(target_os = "windows")]
+            let std_addr = interface::scope_link_local(std_addr, self.interface_index);
             let socket_addr: SockAddr = std_addr.into();
             socket.bind(&socket_addr)?;
         }

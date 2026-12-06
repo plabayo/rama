@@ -840,6 +840,12 @@ as a compiled, compressed binary, so loading it only decodes.
 
 ### Added
 
+* **Windows sockets** (`rama-net`): `SocketOptions::interface_index` selects
+  the outbound unicast interface and scopes link-local IPv6 binds.
+  `SocketOptions::compartment` and `try_build_socket_async` support opening IP
+  sockets in a different network compartment, including through the UDP packet
+  socket factory and the configured TCP and UDP connectors.
+
 * **QUIC** (`rama-quic`, `rama-quic-proto`, feature `quic`):
   * Added a native QUIC transport for clients and servers: QUIC v1 and v2 with
     compatible version negotiation, streams and RFC 9221 datagrams, session

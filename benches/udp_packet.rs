@@ -1,5 +1,5 @@
-//! Datagram contract and native socket baselines. Native cases verify delivered payloads.
-//! Socket setup and first-use warmup are excluded; each sample drains all its sends.
+//! Datagram contract, socket-open and native transfer benchmarks.
+//! Transfer cases exclude socket setup and warmup and verify all delivered payloads.
 #![expect(
     clippy::unwrap_used,
     reason = "benchmark setup and packet delivery must succeed"
@@ -31,9 +31,15 @@ use std::{
 };
 
 mod bench_alloc;
+#[path = "socket_open/mod.rs"]
+mod socket_open;
 
 fn main() {
-    divan::main();
+    if std::env::var_os("RAMA_SOCKET_OPEN_LATENCY").is_some() {
+        socket_open::latency();
+    } else {
+        divan::main();
+    }
 }
 
 #[derive(Debug, Default)]
