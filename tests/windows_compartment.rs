@@ -1,5 +1,6 @@
 //! Run with `cargo test --locked -p rama --features udp,tcp --test windows_compartment -- --ignored --nocapture`.
-//! Set `RAMA_TEST_WIN_COMPARTMENT`, `RAMA_TEST_WIN_HOME_IP`, and `RAMA_TEST_WIN_FOREIGN_IP`.
+//! Set `RAMA_TEST_WIN_COMPARTMENT` to select this fixture, then supply
+//! `RAMA_TEST_WIN_HOME_IP` and `RAMA_TEST_WIN_FOREIGN_IP`.
 //! Supply the same-family `RAMA_TEST_WIN_ROUTE_INDEX` and `RAMA_TEST_WIN_HOME_INDEX`, with the latter
 //! assigned only in the home compartment. Set `RAMA_TEST_WIN_UDP_PEER` and `RAMA_TEST_WIN_TCP_PEER` to
 //! echo endpoints reachable only over the foreign adapter. Confirm source and egress at the peer.
@@ -75,6 +76,10 @@ async fn udp_echo(
 #[test]
 #[ignore = "requires a foreign Windows compartment and route-specific echo peers"]
 fn foreign_compartment_connectors_reach_exclusive_peers() {
+    if env::var_os("RAMA_TEST_WIN_COMPARTMENT").is_none() {
+        eprintln!("set RAMA_TEST_WIN_COMPARTMENT and the peer fixture settings to run this test");
+        return;
+    }
     let compartment = fixture::<NonZeroU32>("RAMA_TEST_WIN_COMPARTMENT");
     let home = fixture::<IpAddr>("RAMA_TEST_WIN_HOME_IP");
     let foreign = fixture::<IpAddr>("RAMA_TEST_WIN_FOREIGN_IP");
