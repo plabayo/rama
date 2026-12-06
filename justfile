@@ -61,14 +61,14 @@ fmt *ARGS:
     just rama-quic/fmt-interop {{ARGS}}
 
 fmt-crate CRATE *ARGS:
-    cargo fmt --all -p {{CRATE}} {{ARGS}}
+    cargo fmt -p {{CRATE}} {{ARGS}}
 
 fmt-check *ARGS:
     cargo fmt --all --check {{ARGS}}
     just rama-quic/fmt-interop --check {{ARGS}}
 
 fmt-check-crate CRATE *ARGS:
-    cargo fmt --all -p {{CRATE}} --check {{ARGS}}
+    cargo fmt -p {{CRATE}} --check {{ARGS}}
 
 sort:
     @just _ensure-installed cargo-sort cargo-sort

@@ -310,7 +310,7 @@ async fn bind_tcp_and_quic(
             Ok(tcp) => tcp,
             Err(error)
                 if error
-                    .downcast_ref::<std::io::Error>()
+                    .find_cause::<std::io::Error>()
                     .is_some_and(retryable) =>
             {
                 continue;
