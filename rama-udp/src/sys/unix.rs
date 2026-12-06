@@ -537,13 +537,39 @@ fn send(state: &UdpSocketState, io: &SockRef<'_>, transmit: &Transmit<'_>) -> io
     };
     #[cfg(not(target_os = "freebsd"))]
     let encode_src_ip = true;
+
+    let dst_addr = SockAddr::from(transmit.destination);
+    #[cfg(target_os = "linux")]
+    if transmit.ecn.is_none()
+        && transmit.mark.is_none()
+        && transmit.segment_size.is_none()
+        && transmit.src_ip.is_none()
+    {
+        let (addr, addr_len) =
+            if super::is_connected_peer(state.connected_peer, transmit.destination) {
+                (ptr::null(), 0)
+            } else {
+                (dst_addr.as_ptr(), dst_addr.len())
+            };
+        // SAFETY: the live socket, payload and optional address are borrowed for the call.
+        return send_with_retry(state, transmit, || unsafe {
+            libc::sendto(
+                io.as_raw_fd(),
+                transmit.contents.as_ptr().cast(),
+                transmit.contents.len(),
+                0,
+                addr.cast(),
+                addr_len,
+            )
+        });
+    }
+
     // SAFETY: `mem::zeroed` needs all-zero bytes to be a valid `msghdr`: its fields are
     // integers and raw pointers (null), plus padding.
     let mut msg_hdr: libc::msghdr = unsafe { mem::zeroed() };
     // SAFETY: as above, for `iovec`: a raw pointer and an integer.
     let mut iovec: libc::iovec = unsafe { mem::zeroed() };
     let mut cmsgs = cmsg::Aligned([0u8; cmsg::LEN]);
-    let dst_addr = SockAddr::from(transmit.destination);
     prepare_msg(
         state,
         transmit,
@@ -554,17 +580,27 @@ fn send(state: &UdpSocketState, io: &SockRef<'_>, transmit: &Transmit<'_>) -> io
         encode_src_ip,
     )?;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let mut retried = false;
-    loop {
+    send_with_retry(state, transmit, || {
         // SAFETY: `sendmsg(2)` reads the name, iovec array, payload and control bytes that
         // `msg_hdr` describes. `prepare_msg` returned `Ok`, so by its safety-usable invariant
         // each pointer refers to `dst_addr`, `iovec`, `transmit.contents` or `cmsgs` with a
         // matching length; all are live locals or borrows not written during the call. The
         // descriptor is borrowed from `io` for the call.
-        let n = unsafe { libc::sendmsg(io.as_raw_fd(), &raw const msg_hdr, 0) };
+        unsafe { libc::sendmsg(io.as_raw_fd(), &raw const msg_hdr, 0) }
+    })
+}
 
-        if n >= 0 {
+#[cfg(not(any(target_vendor = "apple", target_os = "openbsd", target_os = "netbsd")))]
+fn send_with_retry(
+    state: &UdpSocketState,
+    transmit: &Transmit<'_>,
+    mut send: impl FnMut() -> libc::ssize_t,
+) -> io::Result<()> {
+    let _ = (state, transmit);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut retried = false;
+    loop {
+        if send() >= 0 {
             return Ok(());
         }
 
@@ -610,32 +646,43 @@ impl UdpSocketState {
         transmits: &[Transmit<'_>],
     ) -> io::Result<usize> {
         let count = transmits.len().min(BATCH_SIZE);
-        // SAFETY: all-zero is valid for these C structs of integers and pointers.
-        let mut headers: [libc::mmsghdr; BATCH_SIZE] = unsafe { mem::zeroed() };
-        let mut iovecs = [libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; BATCH_SIZE];
-        let mut controls = [cmsg::Aligned([0u8; cmsg::LEN]); BATCH_SIZE];
+        let mut headers = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; BATCH_SIZE];
+        let mut iovecs = [const { MaybeUninit::uninit() }; BATCH_SIZE];
+        let mut controls = [const { MaybeUninit::uninit() }; BATCH_SIZE];
         let mut addresses = [const { MaybeUninit::uninit() }; BATCH_SIZE];
+        let mut prepared = 0;
         for (index, transmit) in transmits[..count].iter().enumerate() {
             let address = addresses[index].write(SockAddr::from(transmit.destination));
+            // SAFETY: all-zero is valid for these C structs of integers and pointers.
+            let header = headers[index].write(unsafe { mem::zeroed() });
+            let iovec = iovecs[index].write(libc::iovec {
+                iov_base: ptr::null_mut(),
+                iov_len: 0,
+            });
+            let control = controls[index].write(cmsg::Aligned([0u8; cmsg::LEN]));
             if let Err(error) = prepare_msg(
                 self,
                 transmit,
                 address,
-                &mut headers[index].msg_hdr,
-                &mut iovecs[index],
-                &mut controls[index],
+                &mut header.msg_hdr,
+                iovec,
+                control,
                 true,
             ) {
                 if index == 0 {
                     return Err(error);
                 }
-                return self.send_prepared_batch(socket, &transmits[0], &mut headers[..index]);
+                break;
             }
+            prepared += 1;
         }
-        self.send_prepared_batch(socket, &transmits[0], &mut headers[..count])
+        let Some(first) = transmits.first() else {
+            return Ok(0);
+        };
+        // SAFETY: every header in the prepared prefix was initialized above.
+        let headers =
+            unsafe { std::slice::from_raw_parts_mut(headers.as_mut_ptr().cast(), prepared) };
+        self.send_prepared_batch(socket, first, headers)
     }
 
     fn send_prepared_batch(

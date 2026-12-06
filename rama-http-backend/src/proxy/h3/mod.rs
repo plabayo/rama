@@ -144,8 +144,10 @@ impl<P: Clone> AuthorityBinding<P> {
                     .ok_or_else(|| {
                         BoxError::from_static_str("HTTP/3 relay egress has no logical target port")
                     })?;
-                let binding =
-                    BoundAuthority::https(HostWithPort::new(name.into(), port), policy.clone());
+                // The QUIC handshake publishes a clone of the verified name.
+                // Keep its shared domain storage when converting it to a host.
+                let authority = HostWithPort::new(name.clone().into(), port);
+                let binding = BoundAuthority::https(authority, policy.clone());
                 Ok(if *allow_proxy_connect {
                     binding.with_proxy_connect()
                 } else {

@@ -695,6 +695,14 @@ impl PacketSender {
         cx: &mut Context<'_>,
         mut send: impl FnMut(&sys::PairedSocket) -> io::Result<T>,
     ) -> Poll<io::Result<T>> {
+        // A writable socket needs neither a task registration nor a heap allocation.
+        if self.writable.is_none() {
+            match send(&self.io) {
+                Err(error) if is_would_block(&error) => {}
+                result => return Poll::Ready(result),
+            }
+        }
+
         loop {
             ready!(self.closed_retry.poll_elapsed(cx));
             let writable = self
@@ -1447,12 +1455,16 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let primary = &mut sender.primary;
         assert!(primary.poll_transmit(&mut cx, full).is_pending());
-        assert_eq!(attempts.get(), 1);
+        assert_eq!(
+            attempts.get(),
+            2,
+            "optimistic attempt and readiness recheck"
+        );
         assert!(primary.poll_transmit(&mut cx, full).is_pending());
-        assert_eq!(attempts.get(), 1, "no attempt before the delay");
+        assert_eq!(attempts.get(), 2, "no attempt before the delay");
         tokio::time::advance(ClosedRetry::DELAY).await;
         assert!(primary.poll_transmit(&mut cx, full).is_pending());
-        assert_eq!(attempts.get(), 2);
+        assert_eq!(attempts.get(), 3);
         tokio::time::advance(ClosedRetry::DELAY).await;
         assert_matches!(
             primary.poll_transmit(&mut cx, |_| Ok(())),
@@ -1583,18 +1595,19 @@ mod tests {
             })
             .collect();
 
-        for (payload, sender, wake) in &mut senders {
+        for (_, sender, wake) in &mut senders {
             let sender = sender.as_mut().unwrap();
             assert!(sender.primary.writable.is_none());
             let waker = Waker::from(wake.clone());
             assert!(
                 sender
-                    .poll_send(
-                        &mut Context::from_waker(&waker),
-                        &SendDatagram::new(destination, &[*payload]),
-                    )
+                    .primary
+                    .poll_transmit(&mut Context::from_waker(&waker), |_| Err::<(), _>(
+                        io::ErrorKind::WouldBlock.into()
+                    ),)
                     .is_pending()
             );
+            assert!(sender.primary.writable.is_some());
         }
         for (payload, sender, _) in &mut senders {
             if *payload % 3 == 0 {
@@ -1641,8 +1654,11 @@ mod tests {
         let replacement_wake = Arc::new(SendWake::default());
         {
             let waker = Waker::from(cancelled_wake.clone());
-            let mut cancelled =
-                std::pin::pin!(sender.send(SendDatagram::new(destination, b"cancelled")));
+            let mut cancelled = std::pin::pin!(std::future::poll_fn(|cx| {
+                sender
+                    .primary
+                    .poll_transmit(cx, |_| Err::<(), _>(io::ErrorKind::WouldBlock.into()))
+            }));
             assert!(
                 cancelled
                     .as_mut()
@@ -1686,6 +1702,21 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn writable_send_does_not_create_a_waiter() {
+        let (mut receiver, source) = bind_pair(false).await;
+        let mut sender = source.create_sender();
+        let destination = receiver.local_addr().unwrap();
+        sender
+            .send(SendDatagram::new(destination, b"ready"))
+            .await
+            .unwrap();
+        assert!(sender.primary.writable.is_none());
+        let mut buffer = [0; 5];
+        assert_eq!(receiver.recv(&mut buffer).await.unwrap().len, buffer.len());
+        assert_eq!(&buffer, b"ready");
     }
 
     async fn roundtrip_ancillary_metadata(ipv6: bool) {

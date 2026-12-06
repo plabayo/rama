@@ -22,6 +22,15 @@ use super::*;
 
 #[divan::bench(consts = [false, true], args = [64, 1200])]
 fn immediate_send<const IMMEDIATE: bool>(bencher: divan::Bencher, len: usize) {
+    send_rounds(bencher, len, IMMEDIATE, false);
+}
+
+#[divan::bench(args = [64, 1200])]
+fn fresh_poll_send(bencher: divan::Bencher, len: usize) {
+    send_rounds(bencher, len, false, true);
+}
+
+fn send_rounds(bencher: divan::Bencher, len: usize, immediate: bool, fresh: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -32,8 +41,10 @@ fn immediate_send<const IMMEDIATE: bool>(bencher: divan::Bencher, len: usize) {
     let mut single = || {
         runtime.block_on(async {
             let start = record_latency.then(Instant::now);
-            if IMMEDIATE {
+            if immediate {
                 pair.senders[0].try_send(&packet).unwrap();
+            } else if fresh {
+                pair.senders[0].clone().send(packet).await.unwrap();
             } else {
                 pair.senders[0].send(packet).await.unwrap();
             }
@@ -47,7 +58,7 @@ fn immediate_send<const IMMEDIATE: bool>(bencher: divan::Bencher, len: usize) {
     single();
     if record_latency {
         latency(
-            &format!("immediate={IMMEDIATE} bytes={len} send"),
+            &format!("immediate={immediate} fresh={fresh} bytes={len} send"),
             &mut single,
         );
     }
@@ -302,12 +313,17 @@ fn reply_rounds(
 }
 
 fn latency(label: &str, round: &mut impl FnMut() -> Duration) {
-    let mut samples = [0; 512];
+    const SAMPLES: usize = 4096;
+    let mut samples = vec![0; SAMPLES];
     for sample in &mut samples {
         *sample = round().as_nanos();
     }
     samples.sort_unstable();
-    eprintln!("{label} p50={}ns p99={}ns", samples[255], samples[505]);
+    eprintln!(
+        "{label} p50={}ns p99={}ns",
+        samples[SAMPLES / 2],
+        samples[SAMPLES * 99 / 100],
+    );
 }
 
 #[cfg(all(target_vendor = "apple", feature = "net-apple-networkextension"))]

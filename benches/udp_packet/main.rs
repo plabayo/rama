@@ -33,6 +33,7 @@ use std::{
 
 #[path = "../bench_alloc.rs"]
 mod bench_alloc;
+mod channel_admission;
 mod packet_batch;
 
 mod shared_egress;

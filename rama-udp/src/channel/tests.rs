@@ -344,6 +344,45 @@ fn lookahead_holds_its_slot_and_budget() {
 }
 
 #[test]
+fn coalescing_releases_consumed_slots_when_a_payload_owner_panics() {
+    struct Payload;
+
+    impl AsRef<[u8]> for Payload {
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            panic!("payload owner's destructor");
+        }
+    }
+
+    let budget = SharedQueueBudget::new(n(2));
+    let (mut socket, ingress) = setup(
+        DatagramChannelConfig::new(n(2), n(2))
+            .with_shared_budget(budget.clone())
+            .with_receive_coalescing(NonZeroU8::new(4).unwrap()),
+    );
+    ingress.try_deliver_copy(packet(1), b"a").unwrap();
+    ingress
+        .try_deliver(packet(1), || Bytes::from_owner(Payload))
+        .unwrap();
+    let mut buffer = [0; 4];
+    catch_unwind(AssertUnwindSafe(|| poll(&mut socket, &mut buffer))).unwrap_err();
+    assert_eq!(budget.queued(), 0);
+
+    ingress.try_deliver_copy(packet(1), b"b").unwrap();
+    ingress.try_deliver_copy(packet(1), b"c").unwrap();
+    let Poll::Ready(Ok(meta)) = poll(&mut socket, &mut buffer) else {
+        panic!("missing replacement datagrams");
+    };
+    assert_eq!(meta.segment_count(), 2);
+    assert_eq!(&buffer[..meta.len], b"bc");
+}
+
+#[test]
 fn channel_coalescing_round_trip() {
     for case in 0..128 {
         let receive = DatagramCapabilities {

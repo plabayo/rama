@@ -124,8 +124,8 @@ impl From<AdmissionError> for DatagramIngressError {
 }
 
 struct Queued {
+    _charge: Charge,
     datagram: RetainedDatagram,
-    charge: Charge,
 }
 
 struct Queue {
@@ -134,6 +134,14 @@ struct Queue {
     entries: Counter,
     bytes: Counter,
     budgets: QueueBudgets,
+}
+
+impl Queue {
+    #[inline]
+    fn release(&self, entries: usize, bytes: usize) {
+        self.bytes.release(bytes);
+        self.entries.release(entries);
+    }
 }
 
 struct Producer {
@@ -161,12 +169,16 @@ impl DatagramIngress {
     /// queue and byte capacity. The returned bytes must have exactly `metadata.len` bytes.
     ///
     /// Once the callback starts, a concurrent close may discard the admitted datagram.
+    #[inline]
     pub fn try_deliver(
         &self,
         metadata: DatagramMetadata,
         payload: impl FnOnce() -> Bytes,
     ) -> Result<(), DatagramIngressError> {
-        if !metadata.is_from(self.0.peer) || metadata.validate(metadata.len).is_err() {
+        let peer = self.0.peer;
+        if (metadata.peer != peer && !metadata.is_from(peer))
+            || metadata.validate(metadata.len).is_err()
+        {
             return Err(DatagramIngressError::Invalid);
         }
         self.deliver_validated(metadata, None, payload)
@@ -174,6 +186,7 @@ impl DatagramIngress {
     }
 
     /// Admit a packet without waiting, copying from scratch only after reserving capacity.
+    #[inline]
     pub fn try_deliver_copy(
         &self,
         metadata: DatagramMetadata,
@@ -194,6 +207,7 @@ impl DatagramIngress {
             .is_none_or(|queue| queue.tx.is_closed())
     }
 
+    #[inline]
     pub(crate) fn deliver_validated(
         &self,
         metadata: DatagramMetadata,
@@ -203,7 +217,7 @@ impl DatagramIngress {
         let Some(queue) = self.0.queue.upgrade().filter(|queue| !queue.tx.is_closed()) else {
             return Err(AdmissionError::Closed);
         };
-        if metadata.segment_count() > self.0.max_segments {
+        if metadata.segment_size.is_some() && metadata.segment_count() > self.0.max_segments {
             return Err(AdmissionError::Invalid);
         }
         if !queue.entries.take(1) {
@@ -211,6 +225,7 @@ impl DatagramIngress {
         }
         let mut local = LocalReservation {
             queue: Some(&queue),
+            entries: 1,
             bytes: 0,
         };
         if !queue.bytes.take(metadata.len) {
@@ -227,13 +242,13 @@ impl DatagramIngress {
         }
         let queued = Queued {
             datagram: RetainedDatagram { metadata, payload },
-            charge,
+            _charge: charge,
         };
         // Publication can wake the receiver before send returns.
         local.queue = None;
-        if queue.tx.send(queued).is_err() {
-            queue.bytes.release(metadata.len);
-            queue.entries.release(1);
+        if let Err(undelivered) = queue.tx.send(queued) {
+            queue.release(1, metadata.len);
+            drop(undelivered);
         }
         Ok(())
     }
@@ -241,14 +256,14 @@ impl DatagramIngress {
 
 struct LocalReservation<'a> {
     queue: Option<&'a Queue>,
+    entries: usize,
     bytes: usize,
 }
 
 impl Drop for LocalReservation<'_> {
     fn drop(&mut self) {
         if let Some(queue) = self.queue {
-            queue.bytes.release(self.bytes);
-            queue.entries.release(1);
+            queue.release(self.entries, self.bytes);
         }
     }
 }
@@ -261,9 +276,15 @@ struct ReceiveQueue {
 }
 
 impl ReceiveQueue {
+    #[inline]
+    fn release(&self, entries: usize, bytes: usize) {
+        self.queue.release(entries, bytes);
+    }
+
+    #[inline]
     fn poll_entry(&mut self, cx: &mut Context<'_>) -> Poll<Option<Queued>> {
-        if let Some(entry) = self.lookahead.take() {
-            return Poll::Ready(Some(entry));
+        if self.lookahead.is_some() {
+            return Poll::Ready(self.lookahead.take());
         }
         match self.rx.poll_recv(cx) {
             Poll::Pending => {
@@ -278,14 +299,6 @@ impl ReceiveQueue {
             }
             result @ Poll::Ready(_) => result,
         }
-    }
-
-    fn take(&self, entry: Queued) -> RetainedDatagram {
-        let Queued { datagram, charge } = entry;
-        self.queue.bytes.release(datagram.metadata.len);
-        drop(charge);
-        self.queue.entries.release(1);
-        datagram
     }
 }
 
@@ -387,7 +400,8 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
                     queue.lookahead = Some(entry);
                     break;
                 }
-                let len = queue.take(entry).payload.len();
+                let len = entry.datagram.payload.len();
+                queue.release(1, len);
                 return Poll::Ready(Err(DatagramError::PayloadTooLarge {
                     len,
                     max: buffer.len(),
@@ -459,7 +473,7 @@ impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
         while count < limit.get() {
             match queue.poll_entry(cx) {
                 Poll::Ready(Some(entry)) => {
-                    drop(queue.take(entry));
+                    queue.release(1, entry.datagram.payload.len());
                     count += 1;
                 }
                 Poll::Ready(None) if count == 0 => return Poll::Ready(Err(DatagramError::Closed)),
@@ -487,6 +501,7 @@ impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
     }
 }
 
+#[inline]
 fn receive(
     queue: &mut ReceiveQueue,
     cx: &mut Context<'_>,
@@ -494,55 +509,96 @@ fn receive(
     entry: Queued,
     max_segments: u8,
 ) -> DatagramMetadata {
-    let RetainedDatagram {
-        payload,
-        mut metadata,
-    } = queue.take(entry);
-    let len = payload.len().min(buffer.len());
-    buffer[..len].copy_from_slice(&payload[..len]);
-    if len != payload.len() {
+    let mut metadata = entry.datagram.metadata;
+    let len = metadata.len.min(buffer.len());
+    if len == metadata.len
+        && max_segments > 1
+        && metadata.segment_size.is_none()
+        && let Some(stride) = NonZeroUsize::new(len)
+    {
+        return coalesce(queue, cx, buffer, entry, stride, max_segments);
+    }
+
+    queue.release(1, metadata.len);
+    buffer[..len].copy_from_slice(&entry.datagram.payload[..len]);
+    if len != metadata.len {
         metadata.len = len;
         metadata.truncated = true;
-        return metadata;
     }
-    if max_segments == 1 || metadata.segment_size.is_some() {
-        return metadata;
-    }
-    let Some(stride) = NonZeroUsize::new(len) else {
-        return metadata;
+    metadata
+}
+
+#[inline]
+fn coalesce(
+    queue: &mut ReceiveQueue,
+    cx: &mut Context<'_>,
+    buffer: &mut [u8],
+    first: Queued,
+    stride: NonZeroUsize,
+    max_segments: u8,
+) -> DatagramMetadata {
+    let mut consumed = LocalReservation {
+        queue: Some(&queue.queue),
+        entries: 1,
+        bytes: stride.get(),
     };
-    let first = metadata;
-    for _ in 1..max_segments {
-        if metadata.len == buffer.len() {
-            break;
-        }
-        let Poll::Ready(Some(next)) = queue.poll_entry(cx) else {
+    let mut metadata = first.datagram.metadata;
+    buffer[..consumed.bytes].copy_from_slice(&first.datagram.payload);
+    drop(first);
+    while consumed.entries < usize::from(max_segments) && consumed.bytes < buffer.len() {
+        // The first entry consumed any lookahead. Closure or a temporarily
+        // empty queue simply ends this group.
+        let Poll::Ready(Some(next)) = queue.rx.poll_recv(cx) else {
             break;
         };
-        let next_meta = next.datagram.metadata;
-        let len = next_meta.len;
+        let len = next.datagram.metadata.len;
         if len == 0
             || len > stride.get()
-            || len > buffer.len() - metadata.len
-            || (DatagramMetadata {
-                len: first.len,
-                original_len: first.original_len,
-                ..next_meta
-            }) != first
+            || len > buffer.len() - consumed.bytes
+            || !same_metadata(&metadata, &next.datagram.metadata)
         {
             queue.lookahead = Some(next);
             break;
         }
-        let end = metadata.len + len;
-        buffer[metadata.len..end].copy_from_slice(&queue.take(next).payload);
-        metadata.len = end;
-        metadata.original_len = end;
-        metadata.segment_size = Some(stride);
+        let start = consumed.bytes;
+        consumed.bytes += len;
+        consumed.entries += 1;
+        buffer[start..consumed.bytes].copy_from_slice(&next.datagram.payload);
         if len < stride.get() {
             break;
         }
     }
+    if consumed.entries > 1 {
+        metadata.len = consumed.bytes;
+        metadata.original_len = consumed.bytes;
+        metadata.segment_size = Some(stride);
+    }
     metadata
+}
+
+fn same_metadata(a: &DatagramMetadata, b: &DatagramMetadata) -> bool {
+    let DatagramMetadata {
+        len: _,
+        original_len: _,
+        segment_size,
+        peer,
+        local,
+        original_destination,
+        interface_index,
+        mark,
+        ecn,
+        timestamp,
+        truncated,
+    } = a;
+    *segment_size == b.segment_size
+        && *peer == b.peer
+        && *local == b.local
+        && *original_destination == b.original_destination
+        && *interface_index == b.interface_index
+        && *mark == b.mark
+        && *ecn == b.ecn
+        && *timestamp == b.timestamp
+        && *truncated == b.truncated
 }
 
 #[cfg(test)]
