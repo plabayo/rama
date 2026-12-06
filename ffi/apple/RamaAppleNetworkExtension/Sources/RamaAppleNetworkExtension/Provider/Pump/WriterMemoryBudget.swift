@@ -363,7 +363,6 @@ final class WriterMemoryBudget: @unchecked Sendable {
         var firstWaiterId: UInt64?
         var lastWaiterId: UInt64?
         var waiters: [UInt64: WaiterRecord] = [:]
-        var scheduled = false
     }
 
     private struct DriveResult {
@@ -402,6 +401,7 @@ final class WriterMemoryBudget: @unchecked Sendable {
     private let coordinator = Locked(CoordinatorState())
     private let coordinatorQueue = DispatchQueue(
         label: "rama.tproxy.writer-memory.coordinator", qos: .default)
+    private let coordinatorWake: DispatchSourceUserDataOr
 
     init(
         policy: WriterMemoryPolicy = .default,
@@ -496,9 +496,13 @@ final class WriterMemoryBudget: @unchecked Sendable {
         self.configurationEpochAtomic = configurationEpochAtomic
         self.pressureEpisodeAtomic = pressureEpisodeAtomic
         self.onPressureEvent = onPressureEvent
+        coordinatorWake = DispatchSource.makeUserDataOrSource(queue: coordinatorQueue)
+        coordinatorWake.setEventHandler { [weak self] in self?.runCoordinatorTurn() }
+        coordinatorWake.activate()
     }
 
     deinit {
+        coordinatorWake.cancel()
         rama_writer_budget_atomic_free(pressureEpisodeAtomic)
         rama_writer_budget_atomic_free(configurationEpochAtomic)
         rama_writer_budget_atomic_free(pressureUdpLimitsAtomic)
@@ -520,6 +524,9 @@ final class WriterMemoryBudget: @unchecked Sendable {
             incrementConfigurationEpoch() // odd: update in progress
             setReconfigurationGate()
             setWaiterGate()
+            #if DEBUG || RAMA_TESTING
+                testAfterSettingReconfigurationGate?()
+            #endif
 
             let reserveBytes = min(
                 policy.udpPressureReserveBytes,
@@ -711,6 +718,9 @@ final class WriterMemoryBudget: @unchecked Sendable {
                     items: snapshot.retainedItems + items,
                     waiterGate: false)
                 if rama_writer_budget_atomic_compare_exchange(atomic, &expected, desired) {
+                    #if DEBUG || RAMA_TESTING
+                        testAfterRegularUdpReservation?()
+                    #endif
                     guard rama_writer_budget_atomic_load_seq_cst(configurationEpochAtomic) == epoch else {
                         release(bytes: bytes, items: items)
                         return nil
@@ -846,8 +856,7 @@ final class WriterMemoryBudget: @unchecked Sendable {
         onGrant: @escaping @Sendable (WriterMemoryGrant) -> Void
     ) -> WriterMemoryWaiter {
         precondition(validRequest(bytes: bytes, items: items))
-        let (id, shouldSchedule) = coordinator.withLock {
-            state -> (UInt64, Bool) in
+        let id = coordinator.withLock { state -> UInt64 in
             setWaiterGate()
             let id = state.nextWaiterId
             precondition(id != 0, "writer-memory waiter ID exhausted")
@@ -864,11 +873,9 @@ final class WriterMemoryBudget: @unchecked Sendable {
                 state.firstWaiterId = id
             }
             state.lastWaiterId = id
-            let schedule = !state.scheduled
-            if schedule { state.scheduled = true }
-            return (id, schedule)
+            return id
         }
-        if shouldSchedule { scheduleCoordinatorTurn() }
+        kickCoordinator()
         return WriterMemoryWaiter(budget: self, id: id)
     }
 
@@ -883,6 +890,8 @@ final class WriterMemoryBudget: @unchecked Sendable {
             rama_writer_budget_atomic_is_lock_free(atomic)
         }
         var testAfterPressureUdpSubcharge: (() -> Void)?
+        var testAfterRegularUdpReservation: (() -> Void)?
+        var testAfterSettingReconfigurationGate: (() -> Void)?
         var testAfterReleaseBeforeCoordinatorKick: (() -> Void)?
         var testBeforePressureEventEnqueue: (() -> Void)?
         var testTcpTransitSnapshot: WriterMemorySnapshot {
@@ -898,11 +907,9 @@ final class WriterMemoryBudget: @unchecked Sendable {
                 maybeRecordPressureRecovery()
                 return false
             }
-            let schedule = !state.scheduled
-            if schedule { state.scheduled = true }
-            return schedule
+            return true
         }
-        if shouldSchedule { scheduleCoordinatorTurn() }
+        if shouldSchedule { kickCoordinator() }
     }
 
     /// ID links keep cancellation O(1), including behind a blocked FIFO head.
@@ -946,23 +953,14 @@ final class WriterMemoryBudget: @unchecked Sendable {
     }
 
     private func kickCoordinator() {
-        let shouldSchedule = coordinator.withLock { state -> Bool in
-            guard !state.waiters.isEmpty, !state.scheduled else { return false }
-            state.scheduled = true
-            return true
-        }
-        if shouldSchedule { scheduleCoordinatorTurn() }
-    }
-
-    private func scheduleCoordinatorTurn() {
-        coordinatorQueue.async { [weak self] in self?.runCoordinatorTurn() }
+        // Refunds can race reconfiguration while the caller owns a flow's
+        // admission lock. The dispatch source merges wakes without entering
+        // the coordinator or allocating a work item per refund.
+        coordinatorWake.or(data: 1)
     }
 
     private func runCoordinatorTurn() {
-        let result = coordinator.withLock { state -> DriveResult in
-            state.scheduled = false
-            return driveLocked(&state)
-        }
+        let result = coordinator.withLock { driveLocked(&$0) }
         for (record, grant) in result.deliveries {
             record.onGrant(grant)
         }

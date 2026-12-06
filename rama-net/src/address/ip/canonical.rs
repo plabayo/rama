@@ -8,6 +8,7 @@ use crate::address::{Authority, Host, HostWithOptPort, HostWithPort, ProxyAddres
 /// - IPv4 stays IPv4.
 /// - IPv6 stays IPv6, except for IPv4-mapped addresses (`::ffff:a.b.c.d`,
 ///   [RFC 4291, Section 2.5.5.2]), which convert to the embedded IPv4 address.
+///   Native IPv6 socket addresses retain the scope ID and flow information.
 ///
 /// IPv4-mapped addresses represent IPv4 connectivity exposed through the
 /// IPv6 socket API of dual-stack hosts ([RFC 4038, Section 4.2]); they never
@@ -43,8 +44,12 @@ impl IntoCanonicalIpAddr for SocketAddress {
 impl IntoCanonicalIpAddr for SocketAddr {
     #[inline(always)]
     fn into_canonical_ip_addr(self) -> Self {
-        let ip_addr = self.ip().into_canonical_ip_addr();
-        Self::new(ip_addr, self.port())
+        if let Self::V6(v6) = self
+            && let Some(v4) = v6.ip().to_ipv4_mapped()
+        {
+            return Self::new(v4.into(), v6.port());
+        }
+        self
     }
 }
 
@@ -106,6 +111,20 @@ impl IntoCanonicalIpAddr for Authority {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[test]
+    fn native_socket_address_preserves_ipv6_scope_and_flowinfo() {
+        let scoped = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 443, 7, 12);
+        assert_eq!(
+            SocketAddr::V6(scoped).into_canonical_ip_addr(),
+            SocketAddr::V6(scoped)
+        );
+        let mapped: SocketAddr = "[::ffff:127.0.0.1%12]:443".parse().unwrap();
+        assert_eq!(
+            mapped.into_canonical_ip_addr(),
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap()
+        );
+    }
 
     #[test]
     fn ipv4_loopback_is_unchanged() {

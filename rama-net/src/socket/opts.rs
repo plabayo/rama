@@ -1195,7 +1195,7 @@ impl SocketOptions {
     ///
     /// The socket is built on the calling thread unless a different Windows
     /// compartment is requested. In that case this yields while a dedicated
-    /// worker opens the socket. Admission contention or capacity exhaustion
+    /// worker opens the socket. A full worker table or compartment queue
     /// returns [`io::ErrorKind::WouldBlock`].
     #[inline]
     pub async fn try_build_socket_async(&self, domain: Domain) -> io::Result<Socket> {

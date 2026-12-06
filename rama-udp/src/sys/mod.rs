@@ -17,7 +17,7 @@ use std::os::fd::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::AsSocket;
 
-use crate::EcnCodepoint;
+use crate::{DatagramError, EcnCodepoint, is_datagram_too_large};
 
 #[cfg(any(unix, windows))]
 mod cmsg;
@@ -172,4 +172,17 @@ pub(crate) fn is_connected_peer(connected: Option<SocketAddr>, destination: Sock
         SocketAddr::V4(_) => address,
     };
     connected.is_some_and(|peer| canonical(peer) == canonical(destination))
+}
+
+// A receive can report an asynchronous error for an earlier send. Linux sockets
+// supplied by callers can have IP_RECVERR even without Rama's ICMP receiver.
+pub(crate) fn is_datagram_receive_error(error: &DatagramError) -> bool {
+    let DatagramError::Io(io) = error else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if linux::errqueue::is_queued_error(io) {
+        return true;
+    }
+    error.is_destination_unreachable() || is_datagram_too_large(io)
 }

@@ -915,6 +915,56 @@ async fn an_attempt_other_than_the_peeked_one_is_refused_without_origin_work() {
     }
 }
 
+#[tokio::test]
+async fn a_wrong_tls_handshake_type_is_an_ingress_tls_protocol_failure() {
+    use rama_net::stream::Socket as _;
+    use rama_tls_boring::proxy::{HandshakeRelayClassification, TlsMitmRelayErrorKind};
+    use rama_udp::DatagramMetadata;
+
+    timeout(LIMIT, async {
+        let mitm_identity = identity();
+        let origin_identity = untrusted_identity();
+        let Sockets {
+            client: _client,
+            ingress,
+            egress,
+            origin,
+            ..
+        } = sockets(&origin_identity, 24590);
+        let peeked = peeked_client_hello_for("localhost", &mitm_identity).await;
+        let (reached, origin_task) = watch_origin(origin);
+        let provider = BoringTlsProvider::new();
+        // A ServerHello header in the client's first CRYPTO flight.
+        for packet in crate::test_helpers::protect_test_initials(&[2, 0, 0, 1, 0], &provider) {
+            let mut metadata = DatagramMetadata::empty();
+            metadata.peer = ingress.peer_addr().unwrap();
+            metadata.local = ingress.local_addr().unwrap();
+            ingress.inject_received(packet, metadata).unwrap();
+        }
+        let relay = relay(issuer(&mitm_identity), &origin_identity)
+            .with_validate_address(false)
+            .into_layer(QuicRelay::new(VarInt::from_u32(0x0101)));
+        let error = relay
+            .serve(InputWithQuicClientHello {
+                input: Bridge::datagrams(ingress, egress),
+                peeked,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            TlsMitmRelayErrorKind::Handshake {
+                direction: Ingress,
+                classification: HandshakeRelayClassification::TlsProtocol,
+            }
+        );
+        assert_eq!(reached.load(Ordering::Relaxed), 0);
+        origin_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
 /// `hello` also offering `protocol`, after its own.
 fn with_extra_alpn(hello: &ClientHello, protocol: &[u8]) -> ClientHello {
     let extensions = hello

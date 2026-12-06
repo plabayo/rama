@@ -92,6 +92,73 @@ fn app_send(produce: &DatagramIngress, app: SocketAddress, payload: &[u8]) {
 }
 
 #[tokio::test]
+async fn ingress_prefix_from_another_app_is_not_forwarded() {
+    use crate::{PrefixedDatagramSocket, RetainedDatagram};
+    use rama_core::bytes::Bytes;
+
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = upstream.local_addr().unwrap();
+    let app = SocketAddress::local_ipv4(23);
+    let (replies, _rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let egress = SharedPortEgress::new(
+        origin,
+        sender.clone(),
+        WeakScope::detached(),
+        SharedPortEgressConfig::default(),
+    )
+    .unwrap();
+    let (ingress, produce) = DatagramChannelSocket::new(
+        peer.into(),
+        app,
+        sender,
+        DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::new(SLOT_BYTES).unwrap()),
+    );
+    let prefix = RetainedDatagram {
+        payload: Bytes::from_static(b"foreign"),
+        metadata: DatagramMetadata {
+            peer: SocketAddress::local_ipv4(24),
+            len: 7,
+            original_len: 7,
+            ..DatagramMetadata::empty()
+        },
+    };
+    app_send(&produce, app, b"authorized");
+    drop(produce);
+    let ingress = PrefixedDatagramSocket::new(ingress, [prefix]);
+    egress.relay(ingress, peer, None).await.unwrap();
+    let mut bytes = [0; 32];
+    let len = timeout(Duration::from_secs(3), upstream.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..len], b"authorized");
+    assert_eq!(
+        upstream.try_recv(&mut bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_receive_errors_distinguish_queued_feedback_from_a_broken_socket() {
+    for code in [libc::EACCES, libc::EMSGSIZE, libc::ECONNREFUSED] {
+        assert!(sys::is_datagram_receive_error(
+            &io::Error::from_raw_os_error(code).into()
+        ));
+    }
+    for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL] {
+        assert!(!sys::is_datagram_receive_error(
+            &io::Error::from_raw_os_error(code).into()
+        ));
+    }
+}
+
+#[tokio::test]
 async fn shared_reply_pressure_keeps_draining_and_scope_releases_port() {
     timeout(Duration::from_secs(8), async {
         let scope = Scope::new();
@@ -386,7 +453,8 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
             server.send_to(b"x", source).await.unwrap();
             let mut bytes = [0; 1];
             poll_fn(|cx| {
-                if readers.poll(cx, &mut bytes, |peer, generation, metadata, payload| {
+                let mut delivered = false;
+                let progressed = readers.poll(cx, |peer, generation, metadata, payload| {
                     dispatch(
                         &routes,
                         None,
@@ -396,9 +464,14 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
                         metadata,
                         payload,
                     );
-                }) {
+                    delivered = true;
+                });
+                if delivered {
                     Poll::Ready(())
                 } else {
+                    if progressed {
+                        cx.waker().wake_by_ref();
+                    }
                     Poll::Pending
                 }
             })
@@ -406,7 +479,7 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
             assert_eq!(rx.recv().await.unwrap(), (app, peer, b"x".to_vec()));
             drop(leg);
             poll_fn(|cx| {
-                readers.poll(cx, &mut bytes, |_, _, _, _| panic!("unexpected reply"));
+                readers.poll(cx, |_, _, _, _| panic!("unexpected reply"));
                 Poll::Ready(())
             })
             .await;
@@ -471,10 +544,13 @@ async fn immediate_send_works_before_the_readiness_cache_is_populated() {
 #[tokio::test]
 #[ignore = "requires an echo peer across a veth pair (RAMA_SHARED_EGRESS_VETH_PEER)"]
 async fn linux_veth_opaque_round_trip() {
-    let peer: SocketAddr = std::env::var("RAMA_SHARED_EGRESS_VETH_PEER")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let peer: SocketAddr = match std::env::var("RAMA_SHARED_EGRESS_VETH_PEER") {
+        Ok(value) => value
+            .parse()
+            .expect("expected a veth echo peer socket address"),
+        Err(std::env::VarError::NotPresent) => return,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("expected a UTF-8 veth echo peer address"),
+    };
     let origin = UdpPacketSocket::bind(([0, 0, 0, 0], 0)).await.unwrap();
     let app = SocketAddress::from(([127, 0, 0, 1], 23));
     let (replies, mut rx) = mpsc::unbounded_channel();

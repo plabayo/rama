@@ -12,12 +12,7 @@ use rama_net::{
     client::ConnectorTarget,
     stream::Socket as _,
 };
-use rama_quic_proto::{
-    ConnectionId, Side, Version,
-    capture::{CaptureLimits, KeyProvider},
-    coding::BufMutExt as _,
-    packet::{Header, InitialHeader, PacketNumber},
-};
+use rama_quic_proto::capture::{CaptureLimits, KeyProvider};
 use rama_udp::{
     DatagramMetadata, DatagramSenderExt as _, PrefixedDatagramSocket, SendDatagram,
     UdpPacketSocket, proxy::DatagramToProxyBridge, test_utils::MemoryDatagramSocket,
@@ -705,40 +700,7 @@ fn initial_flight(server_name: Option<&str>, padding: usize) -> Vec<Vec<u8>> {
     let mut hello = vec![1]; // TLS HandshakeType client_hello.
     hello.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
     hello.extend_from_slice(&body);
-    let cid = ConnectionId::try_from_bytes(&[7; 8]).unwrap();
-    let scid = ConnectionId::try_from_bytes(&[8; 8]).unwrap();
-    let provider = keys();
-    let protection = provider
-        .initial_keys(Version::V1, &cid, Side::Server)
-        .unwrap();
-    hello
-        .chunks(1000)
-        .enumerate()
-        .map(|(index, fragment)| {
-            let mut packet = Vec::new();
-            let header = Header::Initial(InitialHeader {
-                dst_cid: cid,
-                src_cid: scid,
-                token: Bytes::new(),
-                number: PacketNumber::new_at_least(index as u64, 0, 2).unwrap(),
-                version: Version::V1.to_wire().unwrap(),
-            })
-            .encode_with_max_packet_len(&mut packet, 1252);
-            packet.push(6); // QUIC CRYPTO frame type.
-            packet.write_var((index * 1000) as u64);
-            packet.write_var(fragment.len() as u64);
-            packet.extend_from_slice(fragment);
-            packet.resize(1252, 0); // PADDING and space for the authentication tag.
-            header
-                .finish(
-                    &mut packet,
-                    &protection.header,
-                    Some((index as u64, &protection.packet)),
-                )
-                .unwrap();
-            packet
-        })
-        .collect()
+    crate::test_helpers::protect_test_initials(&hello, &keys())
 }
 
 #[tokio::test(start_paused = true)]

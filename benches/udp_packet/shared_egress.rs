@@ -215,7 +215,69 @@ async fn direct_replies(
 
 #[divan::bench(consts = [false, true], args = [(1, 64, false), (16, 1200, false), (128, 1200, false), (16, 1200, true)])]
 fn shared_port_relay<const DIRECT: bool>(bencher: divan::Bencher, scenario: (usize, usize, bool)) {
-    reply_rounds(bencher, scenario, DIRECT, false);
+    reply_rounds(bencher, scenario, DIRECT, false, false);
+}
+
+#[divan::bench]
+fn shared_port_ingress(bencher: divan::Bencher) {
+    use rama::{
+        bytes::Bytes,
+        udp::{DatagramChannelConfig, DatagramChannelSocket},
+    };
+
+    static PAYLOAD: &[u8] = &[0xa5; 64];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = SocketAddress::local_ipv4(42);
+    let (produce, upstream) = runtime.block_on(async {
+        let socket = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = upstream.local_addr().unwrap();
+        let sender = ReplySink {
+            receiver: Arc::default(),
+            payload_bytes: PAYLOAD.len(),
+            blocked: None,
+        };
+        let egress = SharedPortEgress::new(
+            socket,
+            sender.clone(),
+            WeakScope::detached(),
+            Default::default(),
+        )
+        .unwrap();
+        let (ingress, produce) = DatagramChannelSocket::new(
+            peer.into(),
+            app,
+            sender,
+            DatagramChannelConfig::new(
+                NonZeroUsize::MIN,
+                NonZeroUsize::new(PAYLOAD.len()).unwrap(),
+            ),
+        );
+        tokio::spawn(async move { egress.relay(ingress, peer, None).await.unwrap() });
+        (produce, upstream)
+    });
+    let mut metadata = DatagramMetadata::empty();
+    metadata.peer = app;
+    metadata.len = PAYLOAD.len();
+    metadata.original_len = PAYLOAD.len();
+    let mut buffer = [0; 64];
+    let mut round = || {
+        runtime.block_on(async {
+            produce
+                .try_deliver(metadata, || Bytes::from_static(PAYLOAD))
+                .unwrap();
+            let len = tokio::time::timeout(Duration::from_secs(3), upstream.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buffer[..len], PAYLOAD);
+        })
+    };
+    round();
+    bencher.bench_local(round);
 }
 
 #[cfg(target_vendor = "apple")]
@@ -224,7 +286,13 @@ fn darwin_connected_egress<const CONNECTED: bool>(
     bencher: divan::Bencher,
     scenario: (usize, usize, bool),
 ) {
-    reply_rounds(bencher, scenario, true, CONNECTED);
+    reply_rounds(bencher, scenario, true, CONNECTED, false);
+}
+
+#[cfg(target_vendor = "apple")]
+#[divan::bench(consts = [false, true])]
+fn darwin_sparse_egress<const CONNECTED: bool>(bencher: divan::Bencher) {
+    reply_rounds(bencher, (128, 64, false), true, CONNECTED, true);
 }
 
 fn reply_rounds(
@@ -232,6 +300,7 @@ fn reply_rounds(
     (count, len, pressure): (usize, usize, bool),
     direct: bool,
     connected: bool,
+    sparse: bool,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -239,7 +308,7 @@ fn reply_rounds(
         .unwrap();
     let receiver = Arc::new(Receiver::default());
     let app = SocketAddress::from(([127, 0, 0, 1], 42));
-    let (destination, peers) = runtime.block_on(async {
+    let (destination, peers, unmatched) = runtime.block_on(async {
         let mut config = UdpSocketConfig::new().with_min_buffer_size(2 * 1024 * 1024);
         #[cfg(unix)]
         if connected {
@@ -264,27 +333,51 @@ fn reply_rounds(
             payload_bytes: len,
             blocked: pressure.then(|| addresses[0].port()),
         };
+        #[cfg(target_os = "macos")]
+        let sparse_fds = sparse.then(|| std::fs::read_dir("/dev/fd").unwrap().count());
         if direct {
-            let config = if connected {
-                SharedPortEgressConfig::default()
-                    .with_connected_peers(config, NonZeroUsize::new(count).unwrap())
-            } else {
-                SharedPortEgressConfig::default()
-            };
-            direct_replies(socket, app, sender, &addresses, config).await;
+            let mut egress = SharedPortEgressConfig::default();
+            if connected {
+                egress = egress.with_connected_peers(config, NonZeroUsize::new(count).unwrap());
+            }
+            if sparse {
+                egress = egress.with_reply_filter(app, |_| true);
+            }
+            direct_replies(socket, app, sender, &addresses, egress).await;
         } else {
             queued_replies(socket, app, &sender, &addresses);
         }
-        (destination, peers)
+        #[cfg(target_os = "macos")]
+        if let Some(before) = sparse_fds {
+            let expected = before + if connected { count } else { 0 };
+            // Wait for installation before timing; a fallback must never pass
+            // this case as 128 successfully opened connected legs.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while std::fs::read_dir("/dev/fd").unwrap().count() != expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let unmatched = if sparse {
+            Some(UdpSocket::bind("127.0.0.1:0").await.unwrap())
+        } else {
+            None
+        };
+        (destination, peers, unmatched)
     });
     let payload = vec![0xa5; len];
-    let expected = count - usize::from(pressure);
+    let sources = unmatched
+        .as_ref()
+        .map_or(peers.as_slice(), std::slice::from_ref);
+    let expected = sources.len() - usize::from(pressure);
     let mut round = || {
         runtime.block_on(async {
             let started = Instant::now();
             receiver.replies.store(0, Ordering::Relaxed);
             tokio::time::timeout(Duration::from_secs(5), async {
-                for peer in &peers {
+                for peer in sources {
                     peer.send_to(&payload, destination).await.unwrap();
                 }
                 while receiver.replies.load(Ordering::Relaxed) < expected {
@@ -302,7 +395,7 @@ fn reply_rounds(
     if std::env::var_os("RAMA_UDP_PACKET_LATENCY").is_some() {
         latency(
             &format!(
-                "shared direct={direct} connected={connected} peers={count} bytes={len} pressure={pressure} round"
+                "shared direct={direct} connected={connected} peers={count} sparse={sparse} bytes={len} pressure={pressure} round"
             ),
             &mut round,
         );

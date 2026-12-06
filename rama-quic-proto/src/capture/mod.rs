@@ -89,6 +89,8 @@ pub trait KeyProvider {
 pub enum CaptureError {
     /// The bytes do not form a QUIC packet.
     Malformed(&'static str),
+    /// The TLS handshake header carries another message type or an empty ClientHello.
+    InvalidClientHelloHeader,
     /// A long header carries a version this crate does not implement.
     UnknownVersion(Version),
     /// The Initial keys could not be derived or did not open the packet.
@@ -103,6 +105,7 @@ impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Malformed(what) => write!(f, "malformed QUIC datagram: {what}"),
+            Self::InvalidClientHelloHeader => f.write_str("invalid ClientHello handshake header"),
             Self::UnknownVersion(version) => write!(f, "unknown QUIC version {version}"),
             Self::Undecryptable => f.write_str("the Initial packet did not decrypt"),
             Self::LimitExceeded(what) => write!(f, "QUIC capture limit exceeded: {what}"),

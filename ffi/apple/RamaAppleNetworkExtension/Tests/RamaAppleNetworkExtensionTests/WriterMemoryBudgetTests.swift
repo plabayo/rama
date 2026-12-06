@@ -32,6 +32,41 @@ final class WriterMemoryBudgetTests: XCTestCase {
             })
     }
 
+    func testUdpReservationRefundsWhileReconfigurationHoldsCoordinator() {
+        let budget = WriterMemoryBudget()
+        let reserved = DispatchSemaphore(value: 0)
+        let refund = DispatchSemaphore(value: 0)
+        let fenced = DispatchSemaphore(value: 0)
+        let finishReconfigure = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        let reconfigured = DispatchSemaphore(value: 0)
+        budget.testAfterRegularUdpReservation = {
+            reserved.signal()
+            XCTAssertEqual(refund.wait(timeout: .now() + 5), .success)
+        }
+        budget.testAfterSettingReconfigurationGate = {
+            fenced.signal()
+            XCTAssertEqual(finishReconfigure.wait(timeout: .now() + 5), .success)
+        }
+        DispatchQueue.global().async {
+            XCTAssertNil(budget.tryReserveUdp(bytes: 64))
+            returned.signal()
+        }
+        XCTAssertEqual(reserved.wait(timeout: .now() + 2), .success)
+        DispatchQueue.global().async {
+            budget.reconfigure(policy: .default)
+            reconfigured.signal()
+        }
+        XCTAssertEqual(fenced.wait(timeout: .now() + 2), .success)
+        refund.signal()
+        XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(budget.snapshot().retainedBytes, 0)
+        XCTAssertEqual(budget.snapshot().retainedItems, 0)
+        XCTAssertTrue(budget.snapshot().tcpWaiterGate)
+        finishReconfigure.signal()
+        XCTAssertEqual(reconfigured.wait(timeout: .now() + 2), .success)
+    }
+
     func testWriterRootDestroysPhysicalPayloadBeforeBudgetRefund() {
         let byteCount = 96 // Keep Data out of its inline representation.
         let budget = WriterMemoryBudget()

@@ -233,7 +233,9 @@ impl SharedPortEgress {
                         &mut [IoSliceMut::new(scratch)],
                         &mut metadata
                     )) {
-                        Ok(1) if metadata[0].validate(scratch.len()).is_ok() => {}
+                        Ok(1)
+                            if metadata[0].is_from(app)
+                                && metadata[0].validate(scratch.len()).is_ok() => {}
                         Ok(_) => return Poll::Ready(Ok(ControlFlow::Continue(()))),
                         Err(DatagramError::Closed) => {
                             return Poll::Ready(Ok(ControlFlow::Break(())));
@@ -388,7 +390,8 @@ impl<S: DatagramSender> ReplyPump<S> {
             };
             let received = match result {
                 Ok(received) => received,
-                Err(error) if error.is_destination_unreachable() => return Poll::Ready(Ok(())),
+                // Retry on the next pump turn, with the same cooperative budget as data.
+                Err(error) if sys::is_datagram_receive_error(&error) => return Poll::Ready(Ok(())),
                 Err(error) => return Poll::Ready(Err(error)),
             };
             if received == count && self.full {
@@ -419,18 +422,16 @@ impl<S: DatagramSender> ReplyPump<S> {
         #[cfg(target_vendor = "apple")]
         if let Some(readers) = &mut self.connected
             && !matches!(primary, Poll::Ready(Err(_)))
-            && with_scratch(1, |scratch| {
-                readers.poll(cx, scratch, |peer, generation, metadata, payload| {
-                    dispatch(
-                        &self.routes,
-                        self.unmatched.as_ref(),
-                        &mut self.to_app,
-                        peer,
-                        Some(generation),
-                        metadata,
-                        payload,
-                    );
-                })
+            && readers.poll(cx, |peer, generation, metadata, payload| {
+                dispatch(
+                    &self.routes,
+                    self.unmatched.as_ref(),
+                    &mut self.to_app,
+                    peer,
+                    Some(generation),
+                    metadata,
+                    payload,
+                );
             })
         {
             return Poll::Ready(Ok(()));
