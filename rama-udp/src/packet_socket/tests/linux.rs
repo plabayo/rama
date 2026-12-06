@@ -195,10 +195,7 @@ async fn a_write_closed_socket_with_a_full_buffer_retries_on_a_timer() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let socket = crate::UdpSocketConfig::default()
-        .connect(closed)
-        .await
-        .unwrap();
+    let socket = crate::UdpSocketConfig::default().connect(closed).unwrap();
     let mut sender = socket.create_sender();
     sender
         .send(SendDatagram::new(closed, b"void"))
