@@ -235,5 +235,4 @@ impl Drop for Worker<'_> {
 }
 
 #[cfg(test)]
-#[path = "compartment/tests.rs"]
 mod tests;

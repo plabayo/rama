@@ -1,4 +1,4 @@
-//! Datagram contract, socket-open and native transfer benchmarks.
+//! Datagram contract and native transfer benchmarks.
 //! Transfer cases exclude socket setup and warmup and verify all delivered payloads.
 #![expect(
     clippy::unwrap_used,
@@ -31,15 +31,11 @@ use std::{
     time::Duration,
 };
 
+#[path = "../bench_alloc.rs"]
 mod bench_alloc;
-#[path = "udp_packet/packet_batch.rs"]
 mod packet_batch;
 
-#[path = "udp_packet/shared_egress.rs"]
 mod shared_egress;
-
-#[path = "socket_open/mod.rs"]
-mod socket_open;
 
 fn main() {
     if std::env::var_os("RAMA_UDP_PACKET_LATENCY").is_some() {
@@ -50,9 +46,7 @@ fn main() {
             size_of::<DatagramCapabilities>(),
         );
     }
-    if std::env::var_os("RAMA_SOCKET_OPEN_LATENCY").is_some() {
-        socket_open::latency();
-    } else if std::env::var_os("RAMA_DRAIN_P99").is_some() {
+    if std::env::var_os("RAMA_DRAIN_P99").is_some() {
         drain::competing_p99();
     } else if let Ok(mode) = std::env::var("RAMA_DRAIN_RSS") {
         drain::resident_associations(&mode);

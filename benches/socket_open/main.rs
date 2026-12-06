@@ -1,3 +1,8 @@
+//! Socket open latency and allocations: raw and packet UDP binds and the
+//! configured UDP and TCP connectors.
+
+#![expect(clippy::unwrap_used, reason = "benchmark setup must succeed")]
+
 use divan::{Bencher, black_box};
 use rama::{
     net::{
@@ -8,6 +13,12 @@ use rama::{
 };
 use std::{net::SocketAddr, time::Instant};
 use tokio::runtime::Builder;
+
+#[path = "../bench_alloc.rs"]
+mod bench_alloc;
+
+#[cfg(windows)]
+mod windows;
 
 const LOOPBACK: ([u8; 4], u16) = ([127, 0, 0, 1], 0);
 
@@ -138,10 +149,25 @@ fn tcp_connect_open(bencher: Bencher) {
     tcp_connect(Some(bencher));
 }
 
-pub(super) fn latency() {
+fn latency() {
+    #[cfg(windows)]
+    if windows::foreign_latency() {
+        return;
+    }
+
     raw_bind(None);
     packet_bind(None);
     udp_connect(None);
     #[cfg(feature = "tcp")]
     tcp_connect(None);
+    #[cfg(windows)]
+    windows::inline_latency();
+}
+
+fn main() {
+    if std::env::var_os("RAMA_SOCKET_OPEN_LATENCY").is_some() {
+        latency();
+    } else {
+        divan::main();
+    }
 }
