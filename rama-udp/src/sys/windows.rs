@@ -408,6 +408,48 @@ impl UdpSocketState {
         Ok(1)
     }
 
+    /// Discard one entry, using this state's provider function.
+    ///
+    /// # Safety
+    /// `socket` must be the open socket this state was created for.
+    pub(super) unsafe fn discard(&self, socket: &UdpSockRef<'_>) -> io::Result<usize> {
+        self.debug_assert_socket(socket);
+        let wsa_recvmsg = self.wsa_recvmsg.ok_or(io::ErrorKind::Unsupported)?;
+        let mut byte = 0;
+        let mut data = WinSock::WSABUF {
+            len: 1,
+            buf: &raw mut byte,
+        };
+        let mut message = WinSock::WSAMSG {
+            name: ptr::null_mut(),
+            namelen: 0,
+            lpBuffers: &raw mut data,
+            dwBufferCount: 1,
+            Control: WinSock::WSABUF {
+                len: 0,
+                buf: ptr::null_mut(),
+            },
+            dwFlags: 0,
+        };
+        let mut received = 0;
+        // SAFETY: the provider belongs to this open socket. This synchronous call can
+        // write one byte through `data`, update `message` and write the byte count.
+        let rc = unsafe {
+            (wsa_recvmsg)(
+                socket.0.as_raw_socket() as usize,
+                &raw mut message,
+                &raw mut received,
+                ptr::null_mut(),
+                None,
+            )
+        };
+        if rc == -1 {
+            // Winsock consumes the UDP entry on WSAEMSGSIZE, including a coalesced entry.
+            receive_failure(io::Error::last_os_error())?;
+        }
+        Ok(1)
+    }
+
     /// A handle-value check of the `recv`/`try_send` contract; handle values can be reused,
     /// so it proves nothing on its own.
     fn debug_assert_socket(&self, socket: &UdpSockRef<'_>) {
@@ -796,6 +838,34 @@ mod tests {
     use std::{cell::RefCell, net::UdpSocket};
 
     use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    #[test]
+    fn discard_does_not_require_address_or_control_data_with_uro_enabled() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(address).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let source = UdpSocket::bind(address).unwrap();
+            let state = UdpSocketState::new((&socket).into(), false).unwrap();
+            set_socket_option(
+                &socket,
+                WinSock::IPPROTO_UDP,
+                WinSock::UDP_RECV_MAX_COALESCED_SIZE,
+                65_507,
+            )
+            .unwrap();
+            let destination = socket.local_addr().unwrap();
+            source.send_to(&[1; 1400], destination).unwrap();
+            // SAFETY: `state` belongs to the socket borrowed for this call.
+            let discarded = unsafe { state.discard(&(&socket).into()) }.unwrap();
+            assert_eq!(discarded, 1);
+            source.send_to(b"next", destination).unwrap();
+            let mut next = [0; 8];
+            let (len, _) = socket.recv_from(&mut next).unwrap();
+            assert_eq!(&next[..len], b"next");
+        }
+    }
 
     thread_local! {
         /// Whether each call of a fake `WSASendMsg` on this thread named a destination.

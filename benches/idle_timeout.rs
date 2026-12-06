@@ -332,3 +332,185 @@ fn connect_udp_recv_on<T: Carrier>(bencher: divan::Bencher, rt: &Runtime) {
         ends = Some(burst(rt, send, receive));
     });
 }
+
+#[divan::bench_group]
+mod idle_adapter_batch {
+    use super::*;
+    use parking_lot::Mutex;
+    use rama::{
+        net::stream::Socket,
+        udp::{
+            DatagramCapabilities, DatagramError, DatagramIdleTimeout, DatagramMetadata,
+            DatagramSender, DatagramSocket,
+        },
+    };
+    use std::{
+        io::{self, IoSliceMut},
+        task::Poll,
+    };
+
+    #[derive(Debug)]
+    struct Ready;
+
+    impl Socket for Ready {
+        fn local_addr(&self) -> io::Result<SocketAddress> {
+            Ok(LOCAL)
+        }
+        fn peer_addr(&self) -> io::Result<SocketAddress> {
+            Ok(PEER)
+        }
+    }
+
+    impl DatagramSocket for Ready {
+        type Sender = Self;
+        fn create_sender(&self) -> Self {
+            Self
+        }
+        fn poll_recv(
+            &mut self,
+            _: &mut Context<'_>,
+            buffers: &mut [IoSliceMut<'_>],
+            _: &mut [DatagramMetadata],
+        ) -> Poll<Result<usize, DatagramError>> {
+            Poll::Ready(Ok(black_box(buffers.len())))
+        }
+        fn capabilities(&self) -> DatagramCapabilities {
+            DatagramCapabilities::portable()
+        }
+    }
+
+    impl DatagramSender for Ready {
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            packet: &SendDatagram<'_>,
+        ) -> Poll<Result<(), DatagramError>> {
+            black_box(packet);
+            Poll::Ready(Ok(()))
+        }
+        fn poll_send_batch(
+            &mut self,
+            _: &mut Context<'_>,
+            packets: &[SendDatagram<'_>],
+        ) -> Poll<Result<usize, DatagramError>> {
+            Poll::Ready(Ok(black_box(packets).len()))
+        }
+        fn capabilities(&self) -> DatagramCapabilities {
+            DatagramCapabilities::portable()
+        }
+    }
+
+    fn legacy_record(activity: &Mutex<Instant>) {
+        let now = Instant::now();
+        let mut last = activity.lock();
+        *last = (*last).max(now);
+    }
+
+    #[derive(Debug)]
+    struct Legacy(std::sync::Arc<Mutex<Instant>>);
+
+    impl DatagramSender for Legacy {
+        fn poll_send(
+            &mut self,
+            cx: &mut Context<'_>,
+            packet: &SendDatagram<'_>,
+        ) -> Poll<Result<(), DatagramError>> {
+            let sent = Ready.poll_send(cx, packet);
+            if sent.is_ready() {
+                legacy_record(&self.0);
+            }
+            sent
+        }
+        fn capabilities(&self) -> DatagramCapabilities {
+            DatagramCapabilities::portable()
+        }
+    }
+
+    fn poll_bench(bencher: divan::Bencher, mut sender: impl DatagramSender, width: usize) {
+        let packets = [SendDatagram::new(PEER, b"example"); 32];
+        let mut cx = Context::from_waker(Waker::noop());
+        bencher.counter(ItemsCount::new(width)).bench_local(|| {
+            assert_matches!(sender.poll_send_batch(&mut cx, black_box(&packets[..width])), Poll::Ready(Ok(n)) if n == width);
+        });
+    }
+
+    #[divan::bench(args = [1, 8, 32])]
+    fn bare_batch(bencher: divan::Bencher, width: usize) {
+        poll_bench(bencher, Ready, width);
+    }
+
+    #[divan::bench(args = [1, 8, 32])]
+    fn legacy_batch(bencher: divan::Bencher, width: usize) {
+        let rt = runtime(false);
+        let _entered = rt.enter();
+        let last = std::sync::Arc::new(Mutex::new(Instant::now()));
+        poll_bench(bencher, Legacy(last), width);
+    }
+
+    #[divan::bench(args = [1, 8, 32])]
+    fn staged_batch(bencher: divan::Bencher, width: usize) {
+        let rt = runtime(false);
+        let _entered = rt.enter();
+        let mut socket = Ready.with_idle_timeout(DatagramIdleTimeout::default());
+        let mut slot = [0];
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_matches!(
+            socket.poll_recv(
+                &mut cx,
+                &mut [IoSliceMut::new(&mut slot)],
+                &mut [DatagramMetadata::empty()],
+            ),
+            Poll::Ready(Ok(1))
+        );
+        poll_bench(bencher, socket.create_sender(), width);
+    }
+
+    #[divan::bench(consts = [false, true], args = [1, 8, 32])]
+    fn receive<const STAGED: bool>(bencher: divan::Bencher, width: usize) {
+        let rt = runtime(false);
+        let _entered = rt.enter();
+        let mut bytes = [[0]; 32];
+        let mut buffers = bytes.each_mut().map(|one| IoSliceMut::new(one));
+        let mut metadata = [DatagramMetadata::empty(); 32];
+        let mut cx = Context::from_waker(Waker::noop());
+        let activity = IdleActivity::new();
+        let mut guard = IdleGuard::for_activity(IDLE, &activity);
+        let mut staged = Ready.with_idle_timeout(DatagramIdleTimeout::default());
+        bencher.counter(ItemsCount::new(width)).bench_local(|| {
+            let slots = &mut buffers[..width];
+            let metadata = &mut metadata[..width];
+            let result = if STAGED {
+                staged.poll_recv(&mut cx, slots, metadata)
+            } else {
+                assert!(guard.poll_expired(&mut cx, &activity).is_pending());
+                let result = Ready.poll_recv(&mut cx, slots, metadata);
+                if matches!(result, Poll::Ready(Ok(n)) if n != 0) {
+                    activity.record();
+                }
+                result
+            };
+            assert_matches!(result, Poll::Ready(Ok(n)) if n == width);
+        });
+    }
+
+    #[divan::bench(threads = [1, 4], sample_size = 4096, args = ["legacy", "staged", "core"])]
+    fn shared_reply(bencher: divan::Bencher, implementation: &str) {
+        match implementation {
+            "legacy" => {
+                let last = Mutex::new(Instant::now());
+                bencher.bench(|| legacy_record(black_box(&last)));
+            }
+            "staged" => {
+                let activity = Ready
+                    .with_idle_timeout(DatagramIdleTimeout::default())
+                    .activity()
+                    .clone();
+                bencher.bench(|| black_box(&activity).record_reply());
+            }
+            _ => {
+                let activity = IdleActivity::new();
+                bencher.bench(|| black_box(&activity).record());
+            }
+        }
+    }
+}

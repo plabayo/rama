@@ -600,6 +600,16 @@ impl<T> DemuxedSocket<T> {
     pub fn interface_index(&self) -> Option<u32> {
         self.addresses.interface
     }
+
+    #[inline]
+    fn check_idle(&mut self, cx: &mut Context<'_>) -> Result<(), DatagramError> {
+        if self.idle.poll_tick(cx).is_ready() {
+            self.release.release();
+            self.receiver.close();
+            return Err(DatagramError::Closed);
+        }
+        Ok(())
+    }
 }
 
 impl<T: Send + 'static> Socket for DemuxedSocket<T> {
@@ -644,11 +654,7 @@ impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
         let Some(buffer) = buffers.first_mut() else {
             return Poll::Ready(Err(DatagramError::EmptyReceiveBatch));
         };
-        if self.idle.poll_tick(cx).is_ready() {
-            self.release.release();
-            self.receiver.close();
-            return Poll::Ready(Err(DatagramError::Closed));
-        }
+        self.check_idle(cx)?;
         // A queued datagram is never cut: too small a buffer discards this packet.
         let Some(Queued { datagram, .. }) = ready!(self.receiver.poll_recv(cx)) else {
             return Poll::Ready(Err(DatagramError::Closed));
@@ -663,6 +669,25 @@ impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
         metadata[0] = datagram.metadata;
         self.idle.reset();
         Poll::Ready(Ok(1))
+    }
+
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.check_idle(cx)?;
+        let mut count = 0;
+        while count < limit.get() {
+            match self.receiver.poll_recv(cx) {
+                Poll::Ready(Some(_)) => count += 1,
+                Poll::Ready(None) if count == 0 => return Poll::Ready(Err(DatagramError::Closed)),
+                Poll::Pending if count == 0 => return Poll::Pending,
+                Poll::Ready(None) | Poll::Pending => break,
+            }
+        }
+        self.idle.reset();
+        Poll::Ready(Ok(count))
     }
 
     fn capabilities(&self) -> DatagramCapabilities {

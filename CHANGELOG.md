@@ -845,6 +845,11 @@ as a compiled, compressed binary, so loading it only decodes.
 
 ### Added
 
+* **UDP associations**: `DatagramSocketExt::with_idle_timeout` tracks accepted traffic in both
+  directions, with a default of 30 seconds before bidirectional activity and 120 seconds after.
+  `DatagramSocket::poll_discard` and `rama::udp::proxy::drain_until_idle` consume receive entries
+  for blocked flows, dropping queued payloads directly where supported.
+
 * **QUIC** (`rama-quic`, `rama-quic-proto`, feature `quic`):
   * Added a native QUIC transport for clients and servers: QUIC v1 and v2 with
     compatible version negotiation, streams and RFC 9221 datagrams, session

@@ -131,6 +131,28 @@ impl UdpPacketSocket {
         self.ipv4 = Some(ipv4.primary);
         self
     }
+
+    #[inline]
+    fn poll_receive_from_families(
+        &mut self,
+        mut receive: impl FnMut(&mut PacketSocket) -> Poll<Result<usize, DatagramError>>,
+    ) -> Poll<Result<usize, DatagramError>> {
+        #[cfg(target_vendor = "apple")]
+        if let Some(ipv4) = &mut self.ipv4 {
+            // Alternate priority and register both sockets if neither has input.
+            let (first, second) = if self.receive_ipv4_first {
+                (ipv4, &mut self.primary)
+            } else {
+                (&mut self.primary, ipv4)
+            };
+            self.receive_ipv4_first = !self.receive_ipv4_first;
+            if let ready @ Poll::Ready(_) = receive(first) {
+                return ready;
+            }
+            return receive(second);
+        }
+        receive(&mut self.primary)
+    }
 }
 
 impl DatagramSocket for UdpPacketSocket {
@@ -150,22 +172,23 @@ impl DatagramSocket for UdpPacketSocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        #[cfg(target_vendor = "apple")]
-        if let Some(ipv4) = &mut self.ipv4 {
-            // Alternate the first poll so a busy family cannot starve the other. If the first
-            // socket is pending, polling the second registers both with the same task waker.
-            let (first, second) = if self.receive_ipv4_first {
-                (ipv4, &mut self.primary)
-            } else {
-                (&mut self.primary, ipv4)
-            };
-            self.receive_ipv4_first = !self.receive_ipv4_first;
-            if let ready @ Poll::Ready(_) = first.poll_recv(cx, buffers, metadata) {
-                return ready;
-            }
-            return second.poll_recv(cx, buffers, metadata);
-        }
-        self.primary.poll_recv(cx, buffers, metadata)
+        self.poll_receive_from_families(|socket| socket.poll_recv(cx, buffers, metadata))
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    ))]
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.poll_receive_from_families(|socket| {
+            socket.poll_native_discard(cx, limit.get().min(sys::BATCH_SIZE))
+        })
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -321,6 +344,35 @@ impl PacketSocket {
 
     fn current_capabilities(&self) -> DatagramCapabilities {
         capabilities(self.io.state())
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    ))]
+    fn poll_native_discard(
+        &self,
+        cx: &mut Context<'_>,
+        limit: usize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        loop {
+            ready!(self.io.poll_recv_ready(cx))?;
+            match self
+                .io
+                .try_io(Interest::READABLE, || self.io.discard(limit))
+            {
+                Ok(received) => return Poll::Ready(Ok(received)),
+                Err(error) if is_would_block(&error) => {}
+                // A burst of absorbed ICMP errors: try again after other tasks ran.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Err(error) => return Poll::Ready(Err(error.into())),
+            }
+        }
     }
 }
 
@@ -698,6 +750,153 @@ mod tests {
         let receiver = UdpPacketSocket::bind(address).await.unwrap();
         let sender = UdpPacketSocket::bind(address).await.unwrap();
         (receiver, sender)
+    }
+
+    #[tokio::test]
+    async fn native_discard_consumes_empty_and_truncated_entries_and_rearms_readiness() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for ipv6 in [false, true] {
+                let (mut receiver, source) = bind_pair(ipv6).await;
+                let destination = receiver.local_addr().unwrap();
+                let mut sender = source.create_sender();
+                for payload in [b"".as_slice(), &[1; 1400]] {
+                    sender
+                        .send(SendDatagram::new(destination, payload))
+                        .await
+                        .unwrap();
+                    let discarded =
+                        std::future::poll_fn(|cx| receiver.poll_discard(cx, NonZeroUsize::MIN))
+                            .await
+                            .unwrap();
+                    assert_eq!(discarded, 1);
+                }
+
+                let mut discard = std::pin::pin!(std::future::poll_fn(|cx| {
+                    receiver.poll_discard(cx, NonZeroUsize::MIN)
+                }));
+                assert!(
+                    rama_core::futures::poll(discard.as_mut())
+                        .await
+                        .is_pending()
+                );
+                sender
+                    .send(SendDatagram::new(destination, b"next"))
+                    .await
+                    .unwrap();
+                assert_eq!(discard.await.unwrap(), 1);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_discard_respects_the_batch_limit_on_a_ready_socket() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut receiver, source) = bind_pair(false).await;
+            let destination = receiver.local_addr().unwrap();
+            let mut sender = source.create_sender();
+            for _ in 0..39 {
+                sender
+                    .send(SendDatagram::new(destination, b"packet"))
+                    .await
+                    .unwrap();
+            }
+            let limit = NonZeroUsize::new(32).unwrap();
+            for expected in [32, 7] {
+                let count = std::future::poll_fn(|cx| receiver.poll_discard(cx, limit))
+                    .await
+                    .unwrap();
+                assert_eq!(count, expected);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_discard_counts_gro_groups_as_one_receive_entry() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for ipv6 in [false, true] {
+                let (mut receiver, source) = bind_pair(ipv6).await;
+                let destination = receiver.local_addr().unwrap();
+                let mut sender = source.create_sender();
+                let payload = [0; 3600];
+                let grouped = SendDatagram::new(destination, &payload)
+                    .with_segment_size(NonZeroUsize::new(1200).unwrap());
+                sender.send(grouped).await.unwrap();
+                let meta = receiver.recv(&mut [0; 3600]).await.unwrap();
+                assert_eq!(meta.segment_count(), 3);
+
+                sender.send(grouped).await.unwrap();
+                assert_eq!(
+                    std::future::poll_fn(|cx| receiver.poll_discard(cx, NonZeroUsize::MIN))
+                        .await
+                        .unwrap(),
+                    1
+                );
+                sender
+                    .send(SendDatagram::new(destination, b"next"))
+                    .await
+                    .unwrap();
+                assert_eq!(receiver.recv(&mut [0; 4]).await.unwrap().len, 4);
+
+                sys::set_socket_option(&**receiver.primary.io, libc::SOL_UDP, libc::UDP_GRO, 0)
+                    .unwrap();
+                sender.send(grouped).await.unwrap();
+                for _ in 0..3 {
+                    assert_eq!(
+                        std::future::poll_fn(|cx| receiver.poll_discard(cx, NonZeroUsize::MIN))
+                            .await
+                            .unwrap(),
+                        1,
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn native_discard_on_connected_darwin_udp() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let connected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            source
+                .connect(connected.local_addr().unwrap())
+                .await
+                .unwrap();
+            connected
+                .connect(source.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut socket = crate::UdpSocketConfig::default()
+                .wrap_tokio(connected)
+                .unwrap();
+            source.send(&[4; 1200]).await.unwrap();
+            assert_eq!(
+                std::future::poll_fn(|cx| socket.poll_discard(cx, NonZeroUsize::MIN))
+                    .await
+                    .unwrap(),
+                1
+            );
+            let mut discard = std::pin::pin!(std::future::poll_fn(|cx| {
+                socket.poll_discard(cx, NonZeroUsize::MIN)
+            }));
+            assert!(
+                rama_core::futures::poll(discard.as_mut())
+                    .await
+                    .is_pending()
+            );
+            source.send(&[]).await.unwrap();
+            assert_eq!(discard.await.unwrap(), 1);
+        })
+        .await
+        .unwrap();
     }
 
     async fn loopback_batch(ipv6: bool) {
@@ -1367,10 +1566,22 @@ mod tests {
             socket.primary.io.readable().await.unwrap();
             ipv4.readable().await.unwrap();
             let mut buffer = [0; 8];
-            for _ in 0..4 {
+            for _ in 0..2 {
                 let first = socket.recv(&mut buffer).await.unwrap();
                 let second = socket.recv(&mut buffer).await.unwrap();
                 assert_ne!(first.peer.ip_addr.is_ipv4(), second.peer.ip_addr.is_ipv4());
+            }
+            for remaining in [1, 0] {
+                for _ in 0..2 {
+                    assert_eq!(
+                        std::future::poll_fn(|cx| socket.poll_discard(cx, NonZeroUsize::MIN))
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                }
+                assert_eq!(queued_datagrams(&socket.primary.io), remaining);
+                assert_eq!(queued_datagrams(&ipv4), remaining);
             }
         })
         .await

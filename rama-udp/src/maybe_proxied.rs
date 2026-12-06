@@ -1,5 +1,6 @@
 use std::{
     io::IoSliceMut,
+    num::NonZeroUsize,
     task::{Context, Poll},
 };
 
@@ -44,6 +45,17 @@ impl<A: DatagramSocket, B: DatagramSocket> DatagramSocket for MaybeProxied<A, B>
         match self {
             Self::Direct { conn } => conn.poll_recv(cx, buffers, metadata),
             Self::Proxied { conn } => conn.poll_recv(cx, buffers, metadata),
+        }
+    }
+
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        match self {
+            Self::Direct { conn } => conn.poll_discard(cx, limit),
+            Self::Proxied { conn } => conn.poll_discard(cx, limit),
         }
     }
 

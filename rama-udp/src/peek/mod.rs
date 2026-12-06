@@ -4,6 +4,7 @@ use std::{
     collections::VecDeque,
     fmt,
     io::{self, IoSliceMut},
+    num::NonZeroUsize,
     task::{Context, Poll},
 };
 
@@ -127,6 +128,19 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
         metadata[0] = first.metadata;
         let _replayed = self.prefix.pop_front();
         Poll::Ready(Ok(1))
+    }
+
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        let count = self.prefix.len().min(limit.get());
+        if count == 0 {
+            return self.inner.poll_discard(cx, limit);
+        }
+        drop(self.prefix.drain(..count));
+        Poll::Ready(Ok(count))
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
