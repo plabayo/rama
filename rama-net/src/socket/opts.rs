@@ -993,10 +993,14 @@ pub struct SocketOptions {
     )]
     /// Sets the value for the `SO_MARK` option on this [`Socket`].
     ///
-    /// This value sets the socket mark field for each packet sent through this [`Socket`].
+    /// This is a socket-wide default exposed at compile time where the OS supports it.
+    /// For UDP marks selected or reported per datagram at runtime, see
+    /// [`UdpSocketConfig::with_send_mark`](https://docs.rs/rama-udp/latest/rama_udp/struct.UdpSocketConfig.html#method.with_send_mark),
+    /// [`SendDatagram::with_mark`](https://docs.rs/rama-udp/latest/rama_udp/struct.SendDatagram.html#method.with_mark), and
+    /// [`DatagramMetadata::mark`](https://docs.rs/rama-udp/latest/rama_udp/struct.DatagramMetadata.html#structfield.mark).
     /// Changing the mark can be used for mark-based routing without netfilter or for packet filtering.
     ///
-    /// On Linux this function requires the CAP_NET_ADMIN capability.
+    /// On Linux this requires `CAP_NET_ADMIN` or, since Linux 5.17, `CAP_NET_RAW`.
     pub mark: Option<u32>,
 
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -1182,7 +1186,7 @@ impl SocketOptions {
     #[inline(always)]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
         #[cfg(target_os = "windows")]
-        if self.foreign_compartment(domain)?.is_some() {
+        if compartment::foreign(self.compartment, domain)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "use SocketOptions::try_build_socket_async for a foreign Windows compartment",
@@ -1200,7 +1204,7 @@ impl SocketOptions {
     #[inline]
     pub async fn try_build_socket_async(&self, domain: Domain) -> io::Result<Socket> {
         #[cfg(target_os = "windows")]
-        if let Some(compartment) = self.foreign_compartment(domain)? {
+        if let Some(compartment) = compartment::foreign(self.compartment, domain)? {
             return compartment::submit(compartment, self, domain)?
                 .await
                 .map_err(|_closed| {
@@ -1208,21 +1212,6 @@ impl SocketOptions {
                 })?;
         }
         self.build_socket_here(domain)
-    }
-
-    #[cfg(target_os = "windows")]
-    #[inline(always)]
-    fn foreign_compartment(&self, domain: Domain) -> io::Result<Option<NonZeroU32>> {
-        let Some(id) = self.compartment else {
-            return Ok(None);
-        };
-        if domain == Domain::Unix {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a Windows network compartment requires an IP socket",
-            ));
-        }
-        Ok((compartment::current() != id.get()).then_some(id))
     }
 
     pub(super) fn build_socket_here(&self, domain: Domain) -> io::Result<Socket> {

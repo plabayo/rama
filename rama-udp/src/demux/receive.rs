@@ -1,4 +1,6 @@
-use std::{io::IoSliceMut, num::NonZeroUsize};
+use std::io::IoSliceMut;
+
+use rama_utils::{macros::nonzero, octets::kib};
 
 use crate::{
     DatagramError, DatagramMetadata, DatagramSocket, DatagramSocketExt as _,
@@ -6,12 +8,12 @@ use crate::{
 };
 
 const BATCH_SIZE: usize = 8;
-const SCRATCH_BYTES: usize = 256 * 1024;
-const EXTRA_SCRATCH_BYTES: usize = 512 * 1024;
+const SCRATCH_BYTES: usize = kib(256);
+const EXTRA_SCRATCH_BYTES: usize = kib(512);
 
 #[inline(always)]
 pub(super) fn scratch_budget() -> SharedQueueBudget {
-    SharedQueueBudget::new(NonZeroUsize::new(EXTRA_SCRATCH_BYTES).unwrap_or(NonZeroUsize::MIN))
+    SharedQueueBudget::new(nonzero!(EXTRA_SCRATCH_BYTES))
 }
 
 pub(super) struct ReceiveBatch {

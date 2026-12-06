@@ -193,21 +193,6 @@ async fn ingress_prefix_from_another_app_is_not_forwarded() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn shared_receive_errors_distinguish_queued_feedback_from_a_broken_socket() {
-    for code in [libc::EACCES, libc::EMSGSIZE, libc::ECONNREFUSED] {
-        assert!(sys::is_datagram_receive_error(
-            &io::Error::from_raw_os_error(code).into()
-        ));
-    }
-    for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL] {
-        assert!(!sys::is_datagram_receive_error(
-            &io::Error::from_raw_os_error(code).into()
-        ));
-    }
-}
-
 #[tokio::test]
 async fn shared_reply_pressure_keeps_draining_and_scope_releases_port() {
     timeout(Duration::from_secs(8), async {
@@ -416,138 +401,6 @@ async fn shared_segments_keep_empty_datagrams_and_short_tails() {
     .unwrap();
 }
 
-#[cfg(target_vendor = "apple")]
-#[tokio::test]
-async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
-    use crate::UdpSocketFactory;
-    use rama_net::socket::SocketOptions;
-
-    timeout(Duration::from_secs(8), async {
-        for wildcard in ["0.0.0.0:0", "[::]:0"] {
-            let options = SocketOptions {
-                reuse_address: Some(true),
-                reuse_port: Some(true),
-                only_v6: Some(true),
-                ..SocketOptions::default_udp()
-            };
-            let config = UdpSocketConfig::new().with_socket_options(options);
-            let origin = UdpSocketFactory::new(config.clone())
-                .bind(wildcard)
-                .await
-                .unwrap();
-            let bind = if wildcard.starts_with('[') {
-                "[::1]:0"
-            } else {
-                "127.0.0.1:0"
-            };
-            let server = UdpSocket::bind(bind).await.unwrap();
-            let peer = server.local_addr().unwrap();
-            let (replies, mut rx) = mpsc::unbounded_channel();
-            let sender = App {
-                pending: Arc::default(),
-                replies,
-            };
-            let (opener, mut readers) = connected::start(
-                Some(connected::Config {
-                    socket: config.clone(),
-                    limit: NonZeroUsize::MIN,
-                }),
-                origin.shared_port_addr().unwrap(),
-            );
-            let opener = opener.unwrap();
-            let mut readers = readers.take().unwrap();
-            let routes = Mutex::new(Routes::default());
-            let app = SocketAddress::from(([127, 0, 0, 1], 23));
-            let registration = Registration::new(&routes, peer, app, None);
-            let leg = opener
-                .open(peer, &registration)
-                .await
-                .expect("same-port connected socket");
-            assert!(opener.open(peer, &registration).await.is_none());
-            let metadata = DatagramMetadata {
-                len: 1,
-                original_len: 1,
-                ..DatagramMetadata::empty()
-            };
-            assert!(leg.send(peer, &metadata, b"x"));
-            let (_, source) = server.recv_from(&mut [0; 1]).await.unwrap();
-            assert_eq!(source.port(), origin.local_addr().unwrap().port);
-            server.send_to(b"x", source).await.unwrap();
-            let mut bytes = [0; 1];
-            poll_fn(|cx| {
-                let mut delivered = false;
-                let progressed = readers.poll(cx, |peer, generation, stride, payload| {
-                    dispatch(
-                        &routes,
-                        || None,
-                        &mut sender.clone(),
-                        peer,
-                        Some(generation),
-                        stride,
-                        payload,
-                    );
-                    delivered = true;
-                });
-                if delivered {
-                    Poll::Ready(())
-                } else {
-                    if progressed {
-                        cx.waker().wake_by_ref();
-                    }
-                    Poll::Pending
-                }
-            })
-            .await;
-            assert_eq!(rx.recv().await.unwrap(), (app, peer, b"x".to_vec()));
-            drop(leg);
-            poll_fn(|cx| {
-                readers.poll(cx, |_, _, _, _| panic!("unexpected reply"));
-                Poll::Ready(())
-            })
-            .await;
-            server.send_to(b"x", source).await.unwrap();
-            let mut origin = origin;
-            assert_eq!(origin.recv(&mut bytes).await.unwrap().peer, peer);
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn linux_sendmmsg_reports_only_the_accepted_prefix() {
-    use crate::DatagramSenderExt as _;
-
-    let mut receiver = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
-    let socket = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
-    let mut sender = socket.create_sender();
-    let dest = receiver.local_addr().unwrap();
-    // Port zero passes descriptor validation, but sendmmsg stops here in the kernel.
-    let bad = SendDatagram::new(([127, 0, 0, 1], 0), b"bad");
-    let packets = [
-        SendDatagram::new(dest, b"one"),
-        SendDatagram::new(dest, b""),
-        bad,
-        SendDatagram::new(dest, b"last"),
-    ];
-    assert_eq!(sender.send_batch(&packets).await.unwrap(), 2);
-    assert_matches!(
-        sender.send_batch(&packets[2..]).await,
-        Err(DatagramError::Io(_))
-    );
-    assert_eq!(sender.send_batch(&packets[3..]).await.unwrap(), 1);
-    let mut payload = [0; 8];
-    timeout(Duration::from_secs(3), async {
-        for expected in [b"one".as_slice(), b"", b"last"] {
-            let metadata = receiver.recv(&mut payload).await.unwrap();
-            assert_eq!(&payload[..metadata.len], expected);
-        }
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test]
 async fn immediate_send_works_before_the_readiness_cache_is_populated() {
     let source = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
@@ -563,44 +416,7 @@ async fn immediate_send_works_before_the_readiness_cache_is_populated() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires an echo peer across a veth pair (RAMA_SHARED_EGRESS_VETH_PEER)"]
-async fn linux_veth_opaque_round_trip() {
-    let peer: SocketAddr = match std::env::var("RAMA_SHARED_EGRESS_VETH_PEER") {
-        Ok(value) => value
-            .parse()
-            .expect("expected a veth echo peer socket address"),
-        Err(std::env::VarError::NotPresent) => return,
-        Err(std::env::VarError::NotUnicode(_)) => panic!("expected a UTF-8 veth echo peer address"),
-    };
-    let origin = UdpPacketSocket::bind(([0, 0, 0, 0], 0)).await.unwrap();
-    let app = SocketAddress::from(([127, 0, 0, 1], 23));
-    let (replies, mut rx) = mpsc::unbounded_channel();
-    let sender = App {
-        pending: Arc::default(),
-        replies,
-    };
-    let egress = Arc::new(
-        SharedPortEgress::new(
-            origin,
-            sender.clone(),
-            WeakScope::detached(),
-            SharedPortEgressConfig::default(),
-        )
-        .unwrap(),
-    );
-    let (tx, task) = association(&egress, peer, app, sender);
-    let packets: [&[u8]; 4] = [&[1; 1200], &[2; 1200], &[3; 17], &[]];
-    for packet in packets {
-        app_send(&tx, app, packet);
-    }
-    timeout(Duration::from_secs(3), async {
-        for packet in packets {
-            assert_eq!(rx.recv().await.unwrap(), (app, peer, packet.to_vec()));
-        }
-    })
-    .await
-    .unwrap();
-    drop(tx);
-    task.await.unwrap().unwrap();
-}
+mod linux;
+
+#[cfg(target_vendor = "apple")]
+mod apple;

@@ -86,7 +86,10 @@ pub struct DatagramMetadata {
     pub original_destination: Option<SocketAddress>,
     /// Index of the interface on which the datagram was received.
     pub interface_index: Option<u32>,
-    /// Kernel packet mark, including zero when reported. A coalesced entry carries one mark.
+    /// Kernel mark reported per datagram (including zero) when [`DatagramCapabilities::receive_mark`]
+    /// is available at runtime. A coalesced entry carries one mark.
+    /// [`rama_net::socket::SocketOptions::mark`](https://docs.rs/rama-net/latest/rama_net/socket/opts/struct.SocketOptions.html#structfield.mark)
+    /// is the compile-time-gated socket-wide send default.
     pub mark: Option<u32>,
     /// Received ECN codepoint, or `None` when the platform did not report it.
     ///

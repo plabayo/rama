@@ -31,8 +31,9 @@ mod unix;
 use unix as imp;
 
 #[cfg(windows)]
-#[path = "windows.rs"]
-mod imp;
+mod windows;
+#[cfg(windows)]
+use windows as imp;
 
 #[cfg(not(any(all(target_family = "wasm", target_os = "unknown"), unix, windows)))]
 #[path = "fallback.rs"]

@@ -13,6 +13,7 @@ use rama_core::{
     graceful::{Cause, Scope},
 };
 use rama_net::{address::SocketAddress, stream::Socket};
+use rama_utils::octets::kib;
 use tokio::time::{Instant, advance};
 
 use super::*;
@@ -32,12 +33,12 @@ fn pair() -> (MemoryDatagramSocket, MemoryDatagramSocket) {
 #[tokio::test(start_paused = true)]
 async fn drain_restarts_the_quiet_interval_and_counts_owned_prefixes() {
     let (other, socket) = pair();
-    let prefix = [0, 2048, 131_072].map(|size| RetainedDatagram {
+    let prefix = [0, kib(2), kib(128)].map(|size| RetainedDatagram {
         payload: Bytes::from(vec![0; size]),
         metadata: DatagramMetadata {
             len: size,
             original_len: size,
-            segment_size: NonZeroUsize::new(1200).filter(|_| size == 2048),
+            segment_size: NonZeroUsize::new(1200).filter(|_| size == kib(2)),
             ..DatagramMetadata::empty()
         },
     });
@@ -228,11 +229,13 @@ async fn default_discard_honors_the_advertised_receive_buffer_up_to_64_kib() {
             .unwrap(),
         1
     );
+    const MAX: usize = kib(64);
+    const OVERSIZED: usize = MAX + 1;
     assert_matches!(
-        drain_until_idle(socket(65_537), TIMEOUT, &scope).await,
+        drain_until_idle(socket(OVERSIZED), TIMEOUT, &scope).await,
         Err(DatagramError::PayloadTooLarge {
-            len: 65_537,
-            max: 65_536
+            len: OVERSIZED,
+            max: MAX
         })
     );
 }

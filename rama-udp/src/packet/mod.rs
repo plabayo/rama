@@ -149,7 +149,10 @@ impl<'a> SendDatagram<'a> {
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Set or clear the outgoing packet mark, which applies to all segments of this send.
+        /// Set or clear the mark for all segments of this send when the socket reports
+        /// [`DatagramCapabilities::send_mark`] support at runtime.
+        /// [`rama_net::socket::SocketOptions::mark`](https://docs.rs/rama-net/latest/rama_net/socket/opts/struct.SocketOptions.html#structfield.mark)
+        /// is the compile-time-gated socket-wide default used when the datagram has no mark.
         #[inline(always)]
         pub fn mark(mut self, mark: Option<u32>) -> Self {
             self.options.set(SendDatagramOptions::MARK, mark.is_some());

@@ -19,8 +19,8 @@ use super::*;
 
 const PAYLOAD: &[u8] = &[0xa5; 1200];
 const ENTRIES: NonZeroUsize = NonZeroUsize::new(512).unwrap();
-const ASSOC_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
-const GROUP_BYTES: NonZeroUsize = NonZeroUsize::new(16 << 20).unwrap();
+const ASSOC_BYTES: NonZeroUsize = rama::utils::macros::nonzero!(octets::mib(1));
+const GROUP_BYTES: NonZeroUsize = rama::utils::macros::nonzero!(octets::mib(16));
 const SEGMENTS: NonZeroU8 = NonZeroU8::new(4).unwrap();
 
 type LegacyPacket = (Vec<u8>, OwnedSemaphorePermit);
@@ -47,7 +47,7 @@ fn legacy_queue(bencher: divan::Bencher, (pressure, coalesce): (bool, bool)) {
         legacy_enqueue(&stalled, &budget, || PAYLOAD.to_vec()).unwrap();
     }
     let (tx, mut rx) = mpsc::channel(ENTRIES.get());
-    let mut buffer = [0; 4800];
+    let mut buffer = [0; PAYLOAD.len() * SEGMENTS.get() as usize];
     measure(bencher, "legacy", pressure, coalesce, |input| {
         if pressure {
             assert!(legacy_enqueue(&stalled, &budget, || PAYLOAD.to_vec()).is_none());
@@ -101,7 +101,7 @@ fn channel_queue(bencher: divan::Bencher, (pressure, coalesce): (bool, bool)) {
     for _ in 0..ENTRIES.get() {
         stalled.try_deliver_copy(metadata, PAYLOAD).unwrap();
     }
-    let mut buffer = [0; 4800];
+    let mut buffer = [0; PAYLOAD.len() * SEGMENTS.get() as usize];
     measure(bencher, "channel", pressure, coalesce, |input| {
         if pressure {
             assert_eq!(

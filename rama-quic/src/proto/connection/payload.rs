@@ -436,10 +436,7 @@ impl Connection {
         self.streams.queue_max_stream_id(pending);
 
         if let Some(reason) = close {
-            #[cfg(feature = "boring")]
-            {
-                self.protected_peer_close = !packet.header.is_0rtt();
-            }
+            self.protected_peer_close = !packet.header.is_0rtt();
             self.error = Some(reason.into());
             self.state = State::Draining;
             self.close = true;

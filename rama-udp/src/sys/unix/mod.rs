@@ -1014,20 +1014,7 @@ pub(crate) const BATCH_SIZE: usize = 32;
 pub(crate) const BATCH_SIZE: usize = 1;
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-mod gso {
-    use super::*;
-
-    pub(super) fn max_gso_segments(_socket: &impl AsFd) -> io::Result<usize> {
-        Ok(1)
-    }
-
-    pub(super) fn set_segment_size(
-        _encoder: &mut cmsg::Encoder<'_, libc::msghdr>,
-        _segment_size: u16,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-}
+mod gso;
 
 #[cfg(target_os = "freebsd")]
 type IpTosTy = libc::c_uchar;

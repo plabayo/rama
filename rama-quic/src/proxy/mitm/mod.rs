@@ -76,8 +76,8 @@ use tokio::{
 use super::InputWithQuicClientHello;
 use crate::{
     ClientConfig, Connecting, Connection, ConnectionError, Endpoint, EndpointConfig,
-    IncomingOutcome, NegotiatedTlsParameters, ServerConfig, TransportConfig,
-    driver::{AcceptFailure, unreadable_client_hello},
+    NegotiatedTlsParameters, ServerConfig, TransportConfig,
+    driver::incoming::{AcceptFailure, unreadable_client_hello},
     proto::{
         ServerCrypto,
         crypto::{
@@ -625,34 +625,39 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
                     ConnectionError::LocallyClosed.into(),
                 )
             })?;
-            let result = incoming.accept_for_relay(self.validate_address).await;
-            match result.map_err(|error| match error {
-                AcceptFailure::Resolver(error) => match error.downcast::<TlsMitmRelayError>() {
-                    Ok(error) => *error,
-                    Err(error) => errors.make(Config, error),
-                },
-                AcceptFailure::ClientHello => {
-                    errors.tls_protocol(Ingress, unreadable_client_hello())
-                }
-                AcceptFailure::Pending(error) | AcceptFailure::Start(error) => {
-                    errors.connection(HandshakePhase::IngressSetup, error.into())
-                }
-                AcceptFailure::Handshake(failure) => {
-                    let authenticates = origin
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|origin| origin.client_auth.is_some());
-                    errors.connection(
-                        HandshakePhase::Ingress {
-                            client_auth: authenticates,
-                        },
-                        failure,
-                    )
-                }
-            })? {
-                IncomingOutcome::Accepted(connection) => break connection,
-                IncomingOutcome::Retried => {}
-            }
+            let connecting = incoming
+                .start(
+                    self.validate_address,
+                    std::pin::pin!(std::future::pending()),
+                )
+                .await
+                .map_err(|error| match error {
+                    AcceptFailure::Resolver(error) => match error.downcast::<TlsMitmRelayError>() {
+                        Ok(error) => *error,
+                        Err(error) => errors.make(Config, error),
+                    },
+                    AcceptFailure::ClientHello => {
+                        errors.tls_protocol(Ingress, unreadable_client_hello())
+                    }
+                    AcceptFailure::Pending(error) | AcceptFailure::Start(error) => {
+                        errors.connection(HandshakePhase::IngressSetup, error.into())
+                    }
+                })?;
+            let Some(mut connecting) = connecting else {
+                continue;
+            };
+            break connecting.establish().await.map_err(|failure| {
+                let authenticates = origin
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|origin| origin.client_auth.is_some());
+                errors.connection(
+                    HandshakePhase::Ingress {
+                        client_auth: authenticates,
+                    },
+                    failure,
+                )
+            })?;
         };
         if let Some(attempt) = &attempt {
             attempt.established(&ingress_connection);
@@ -730,7 +735,7 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
                     HandshakePhase::Egress {
                         credential_requested: requested_credential,
                     },
-                    egress_connection.establishment_failure(error),
+                    error.into(),
                 )
             })?;
         egress_connection

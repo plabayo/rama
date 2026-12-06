@@ -388,15 +388,20 @@ async fn ip_blocking() {
     });
     tokio::join!(
         async move {
-            let e = client_1
+            let failure = client_1
                 .connect(server_addr, "localhost")
                 .unwrap()
+                .establish()
                 .await
                 .expect_err("server should have blocked this");
             assert_matches!(
-                e,
+                failure.connection_error(),
                 crate::driver::ConnectionError::ConnectionClosed(_),
                 "wrong error",
+            );
+            assert!(
+                !failure.is_protected_peer_close(),
+                "refusal used Initial keys"
             );
         },
         async move {

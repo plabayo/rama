@@ -1,3 +1,5 @@
+use super::{HandshakeDriverStopped, HandshakeFailure};
+
 use std::{
     fmt,
     future::Future,
@@ -426,8 +428,11 @@ impl Future for Connecting {
 }
 
 impl Connecting {
-    #[cfg(feature = "boring")]
-    pub(crate) async fn establish(&mut self) -> Result<Connection, HandshakeFailure> {
+    /// Complete establishment, preserving whether a peer transport close was protected
+    /// by Handshake or 1-RTT keys.
+    ///
+    /// Like awaiting this future, call this only until it returns a result.
+    pub async fn establish(&mut self) -> Result<Connection, HandshakeFailure> {
         std::future::poll_fn(|cx| {
             self.poll_establishment(cx, |conn, error| {
                 let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
@@ -461,7 +466,7 @@ impl Connecting {
                         .lock()
                         .error
                         .clone()
-                        .unwrap_or_else(handshake_driver_stopped)),
+                        .unwrap_or_else(HandshakeDriverStopped::connection_error)),
                 }
             };
             match outcome {
@@ -484,23 +489,6 @@ impl Connecting {
     }
 }
 
-#[cfg(feature = "boring")]
-pub(crate) struct HandshakeFailure {
-    pub(crate) error: ConnectionError,
-    pub(crate) protected_peer_close: bool,
-}
-
-#[cfg(feature = "boring")]
-impl From<ConnectionError> for HandshakeFailure {
-    #[inline(always)]
-    fn from(error: ConnectionError) -> Self {
-        Self {
-            error,
-            protected_peer_close: false,
-        }
-    }
-}
-
 /// Future that completes when a connection is fully established
 ///
 /// On success, clients receive whether 0-RTT was accepted and servers receive `true`.
@@ -510,31 +498,10 @@ pub struct ZeroRttAccepted(oneshot::Receiver<Result<bool, ConnectionError>>);
 impl Future for ZeroRttAccepted {
     type Output = Result<bool, ConnectionError>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        Pin::new(&mut self.0)
-            .poll(cx)
-            .map(|result| result.unwrap_or_else(|_| Err(handshake_driver_stopped())))
+        Pin::new(&mut self.0).poll(cx).map(|result| {
+            result.unwrap_or_else(|_| Err(HandshakeDriverStopped::connection_error()))
+        })
     }
-}
-
-#[derive(Debug)]
-pub(crate) struct HandshakeDriverStopped;
-
-impl HandshakeDriverStopped {
-    const REASON: &str = "QUIC handshake driver stopped without a result";
-}
-
-impl fmt::Display for HandshakeDriverStopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Self::REASON)
-    }
-}
-
-impl std::error::Error for HandshakeDriverStopped {}
-
-fn handshake_driver_stopped() -> ConnectionError {
-    rama_quic_proto::TransportError::INTERNAL_ERROR(HandshakeDriverStopped::REASON)
-        .with_cause(HandshakeDriverStopped)
-        .into()
 }
 
 /// The endpoint side of a connection's control path.
@@ -1289,17 +1256,6 @@ impl<P> Connection<P> {
     pub fn close_lease(&self) -> CloseLease {
         self.0.shared.close_leases.fetch_add(1, Ordering::AcqRel);
         CloseLease(self.0.0.clone())
-    }
-
-    #[cfg(feature = "boring")]
-    #[inline(always)]
-    pub(crate) fn establishment_failure(&self, error: ConnectionError) -> HandshakeFailure {
-        let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
-            && self.0.state.lock().inner.protected_peer_close;
-        HandshakeFailure {
-            error,
-            protected_peer_close,
-        }
     }
 
     /// If the connection is closed, the reason why.

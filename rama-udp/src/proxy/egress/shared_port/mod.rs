@@ -13,19 +13,23 @@ use std::{
 use ahash::HashMap;
 use parking_lot::Mutex;
 use rama_core::graceful::WeakScope;
-use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
+use rama_net::address::{
+    SocketAddress,
+    ip::{IntoCanonicalIpAddr as _, has_interface_zone},
+};
+use rama_utils::octets::kib;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     DatagramActivity, DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender,
     DatagramSocket, SendDatagram, SendFailure, UdpPacketSender, UdpPacketSocket, UdpSocketConfig,
-    demux::needs_zone, is_datagram_too_large, packet_socket::receive_metadata, sys,
+    is_datagram_too_large, packet_socket::receive_metadata, sys,
 };
 
 #[cfg(target_vendor = "apple")]
 mod connected;
 
-const SLOT_BYTES: usize = 64 * 1024;
+const SLOT_BYTES: usize = kib(64);
 
 thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -502,7 +506,7 @@ fn scoped_peer(address: SocketAddr, interface: Option<u32>) -> SocketAddr {
     let address = address.into_canonical_ip_addr();
     match address {
         SocketAddr::V6(v6) => {
-            let zone = if !needs_zone((*v6.ip()).into()) {
+            let zone = if !has_interface_zone((*v6.ip()).into()) {
                 0
             } else if v6.scope_id() != 0 {
                 v6.scope_id()

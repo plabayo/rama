@@ -39,12 +39,13 @@
 
 mod connection;
 #[cfg(feature = "boring")]
-pub(crate) use connection::{HandshakeDriverStopped, HandshakeFailure, WeakConnection};
-#[cfg(feature = "boring")]
-pub(crate) use incoming::{AcceptFailure, unreadable_client_hello};
+pub(crate) use connection::WeakConnection;
+mod handshake;
+pub(crate) use handshake::HandshakeDriverStopped;
+pub use handshake::HandshakeFailure;
 mod endpoint;
 mod gate;
-mod incoming;
+pub(crate) mod incoming;
 mod lifecycle;
 pub(crate) mod queue;
 mod recv_stream;

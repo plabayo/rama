@@ -810,10 +810,7 @@ impl Connection {
                 // appear in Initial or Handshake packets. An application close (0x1d) falls
                 // through to the catch-all arm below.
                 Frame::Close(reason @ Close::Connection(_)) => {
-                    #[cfg(feature = "boring")]
-                    {
-                        self.protected_peer_close = packet.header.space() == SpaceId::Handshake;
-                    }
+                    self.protected_peer_close = packet.header.space() == SpaceId::Handshake;
                     self.error = Some(reason.into());
                     self.state = State::Draining;
                     return Ok(());

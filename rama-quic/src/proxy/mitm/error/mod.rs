@@ -76,10 +76,8 @@ impl<'a> RelayErrors<'a> {
                 credential_requested,
             } => (Egress, false, credential_requested),
         };
-        let HandshakeFailure {
-            mut error,
-            protected_peer_close,
-        } = failure;
+        let protected_peer_close = failure.is_protected_peer_close();
+        let mut error = failure.into_connection_error();
         if direction == Egress {
             log_origin_handshake(&error);
         }

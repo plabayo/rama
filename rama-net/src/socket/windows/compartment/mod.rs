@@ -21,6 +21,23 @@ pub(in crate::socket) fn current() -> u32 {
     unsafe { GetCurrentThreadCompartmentId() }
 }
 
+#[inline(always)]
+pub(in crate::socket) fn foreign(
+    id: Option<NonZeroU32>,
+    domain: Domain,
+) -> io::Result<Option<NonZeroU32>> {
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    if domain == Domain::Unix {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a Windows network compartment requires an IP socket",
+        ));
+    }
+    Ok((current() != id.get()).then_some(id))
+}
+
 fn enter(id: NonZeroU32) -> io::Result<()> {
     // SAFETY: the worker changes only its own thread's compartment.
     let status = unsafe { SetCurrentThreadCompartmentId(id.get()) };
@@ -41,6 +58,9 @@ pub(in crate::socket) fn submit(
 }
 
 fn launch(start: Start) -> io::Result<()> {
+    /// # Safety
+    /// The callback owns `context`, a pointer from `Box::into_raw` for one `Start`.
+    /// The pool must call this callback exactly once for that pointer.
     unsafe extern "system" fn spawn(_: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
         // SAFETY: on success the pool transfers this Box to exactly one callback.
         let start = unsafe { Box::from_raw(context.cast::<Start>()) };

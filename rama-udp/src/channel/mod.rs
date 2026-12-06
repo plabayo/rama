@@ -264,7 +264,7 @@ impl DatagramIngress {
             return Err(DatagramIngressError::Invalid);
         }
         self.deliver_validated(metadata, None, payload)
-            .map_err(Into::into)
+            .map_err(DatagramIngressError::from)
     }
 
     /// Admit a packet without waiting, copying from scratch only after reserving capacity.

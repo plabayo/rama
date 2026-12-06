@@ -179,7 +179,9 @@ impl UdpSocketConfig {
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Probe Linux per-send packet marks using disposable loopback sockets at setup.
+        /// Probe per-datagram send mark support at runtime using disposable loopback sockets on Linux.
+        /// [`SocketOptions::mark`](https://docs.rs/rama-net/latest/rama_net/socket/opts/struct.SocketOptions.html#structfield.mark)
+        /// sets a socket-wide default on supported compile targets.
         ///
         /// Defaults to `false`. Linux checks for `CAP_NET_RAW` or `CAP_NET_ADMIN` in the
         /// user namespace that owns the socket's network namespace. The probe checks the

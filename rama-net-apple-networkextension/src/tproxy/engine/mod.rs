@@ -82,13 +82,13 @@ pub use self::runtime::{
 mod decision_concurrency;
 use self::decision_concurrency::{DecisionConcurrencyGate, DecisionPermit};
 
-mod udp_ingress;
-pub use self::udp_ingress::{
+mod udp;
+pub use self::udp::{
     DEFAULT_UDP_INGRESS_GLOBAL_MAX_BYTES, DEFAULT_UDP_INGRESS_PER_FLOW_MAX_BYTES,
     DEFAULT_UDP_INGRESS_PROBE_LEASE, MAX_UDP_DATAGRAM_PAYLOAD_SIZE, MAX_UDP_INGRESS_PROBE_LEASE,
     MAX_UDP_INGRESS_QUEUED_DATAGRAMS,
 };
-use self::udp_ingress::{UdpIngressBudget, UdpIngressDropCounts, UdpIngressFlowControl};
+use self::udp::{UdpIngressBudget, UdpIngressDropCounts, UdpIngressFlowControl};
 
 mod promote;
 pub use self::promote::{Promote, PromoteError, PromoteHandle, PromoteLayer};

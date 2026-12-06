@@ -5,6 +5,8 @@ use std::{
     thread,
 };
 
+use rama_utils::octets::kib;
+
 use super::*;
 use crate::{
     DatagramSocketExt as _, EcnCodepoint,
@@ -473,7 +475,7 @@ fn slab_last_slice_and_pool_exhaustion() {
         }
     }
 
-    let bytes = vec![0x5a; 64 * 1024];
+    let bytes = vec![0x5a; kib(64)];
     let capacity = bytes.capacity();
     let backing = SharedQueueBudget::new(n(capacity));
     let slab = Bytes::from_owner(Slab {

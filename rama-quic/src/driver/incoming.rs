@@ -258,25 +258,8 @@ impl Incoming {
         }
     }
 
-    #[cfg(feature = "boring")]
-    pub(crate) async fn accept_for_relay(
-        self,
-        validate_address: bool,
-    ) -> Result<IncomingOutcome, AcceptFailure> {
-        match self
-            .start(validate_address, pin!(std::future::pending()))
-            .await?
-        {
-            Some(mut connecting) => connecting
-                .establish()
-                .await
-                .map(IncomingOutcome::Accepted)
-                .map_err(AcceptFailure::Handshake),
-            None => Ok(IncomingOutcome::Retried),
-        }
-    }
-
-    async fn start(
+    /// Resolve TLS configuration and start the handshake, or send an address-validation Retry.
+    pub(crate) async fn start(
         self,
         validate_address: bool,
         mut stop: Pin<&mut impl Future<Output = ()>>,
@@ -395,8 +378,6 @@ pub(crate) enum AcceptFailure {
     ClientHello,
     Resolver(BoxError),
     Start(ConnectionError),
-    #[cfg(feature = "boring")]
-    Handshake(super::connection::HandshakeFailure),
 }
 
 impl AcceptFailure {
@@ -405,8 +386,6 @@ impl AcceptFailure {
         match self {
             Self::Pending(error) | Self::Start(error) => error,
             Self::ClientHello => unreadable_client_hello(),
-            #[cfg(feature = "boring")]
-            Self::Handshake(failure) => failure.error,
             Self::Resolver(error) => {
                 tracing::warn!(%error, "QUIC: resolve server TLS configuration from ClientHello");
                 TransportError::CONNECTION_REFUSED("server configuration unresolved").into()

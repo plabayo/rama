@@ -7,6 +7,8 @@ use std::{
     },
 };
 
+use rama_utils::try_add_bounded;
+
 /// A byte budget shared by datagram queues or other owners of receive storage.
 #[derive(Clone)]
 pub struct SharedQueueBudget(Arc<Counter>);
@@ -83,24 +85,13 @@ impl Counter {
         if amount == 0 {
             return true;
         }
-        let Some(max_used) = self.limit.checked_sub(amount) else {
-            return false;
-        };
-        let mut used = self.used.load(Ordering::Relaxed);
-        loop {
-            if used > max_used {
-                return false;
-            }
-            match self.used.compare_exchange_weak(
-                used,
-                used + amount,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(current) => used = current,
-            }
-        }
+        try_add_bounded(
+            &self.used,
+            amount,
+            self.limit,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        )
     }
 
     #[inline(always)]

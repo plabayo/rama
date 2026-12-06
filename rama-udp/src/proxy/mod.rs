@@ -36,8 +36,8 @@ use crate::{
     SendDatagram, SendFailure,
 };
 
-mod shared_port_egress;
-pub use shared_port_egress::{SharedPortEgress, SharedPortEgressConfig};
+mod egress;
+pub use egress::{SharedPortEgress, SharedPortEgressConfig};
 
 /// ECN behavior selected before either direction starts sending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

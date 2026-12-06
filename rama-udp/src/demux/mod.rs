@@ -24,7 +24,10 @@ use rama_core::{
     telemetry::tracing,
 };
 use rama_net::{
-    address::{HostWithPort, SocketAddress, ip::IntoCanonicalIpAddr},
+    address::{
+        HostWithPort, SocketAddress,
+        ip::{IntoCanonicalIpAddr, has_interface_zone},
+    },
     client::ConnectorTarget,
     stream::Socket,
 };
@@ -85,7 +88,8 @@ impl Addresses {
         let local = local.into_canonical_ip_addr();
         let peer = peer.into_canonical_ip_addr();
         // Elsewhere the arrival interface is routing, not identity.
-        let interface = interface.filter(|_| needs_zone(local.ip_addr) || needs_zone(peer.ip_addr));
+        let interface = interface
+            .filter(|_| has_interface_zone(local.ip_addr) || has_interface_zone(peer.ip_addr));
         Self {
             local,
             peer,
@@ -97,7 +101,9 @@ impl Addresses {
     fn reply_address(self) -> ReplyAddress {
         ReplyAddress {
             local: self.local,
-            zone: self.interface.filter(|_| needs_zone(self.local.ip_addr)),
+            zone: self
+                .interface
+                .filter(|_| has_interface_zone(self.local.ip_addr)),
         }
     }
 }
@@ -106,16 +112,6 @@ impl Addresses {
 struct ReplyAddress {
     local: SocketAddress,
     zone: Option<u32>,
-}
-
-/// IPv6 link-local unicast (fe80::/10), or multicast scoped to one interface or one
-/// link (ffx1::/16, ffx2::/16), whose zone is that interface. Wider scopes can span
-/// interfaces, so arrival over one does not name their zone (RFC 4007 §6).
-#[inline(always)]
-pub(crate) fn needs_zone(ip: IpAddr) -> bool {
-    let IpAddr::V6(ip) = ip else { return false };
-    let first = ip.segments()[0];
-    first & 0xffc0 == 0xfe80 || matches!(first & 0xff0f, 0xff01 | 0xff02)
 }
 
 #[derive(Debug)]
@@ -409,7 +405,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                 }
                 Packet::Staged(packet) => packet.deliver(&ingress),
             }
-            .map_err(Into::into);
+            .map_err(DropCause::from);
         }
 
         let from_listener = full_source(context.capabilities)
@@ -525,7 +521,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             return self.open(opening, Some(lease), context);
         }
         // The reply binder takes a SocketAddress, which cannot carry an IPv6 zone.
-        if needs_zone(address.local.ip_addr) {
+        if has_interface_zone(address.local.ip_addr) {
             return Err(DropCause::NoReplySocket);
         }
         if reply.bound.len() + pending.openings.len() >= self.config.associations.get() {

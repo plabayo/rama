@@ -50,6 +50,8 @@ pub mod reactive;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod time;
 
+mod atomic;
+pub use atomic::try_add_bounded;
 pub mod byte_set;
 pub mod bytes;
 pub mod collections;
