@@ -695,7 +695,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
 * **Network and CLI defaults**: `TCP_NODELAY` is on for TCP sockets Rama
   creates (set `tcp_no_delay` in `SocketOptions` to change it), and on Linux,
   Android and Apple platforms `TCP_NOTSENT_LOWAT` is 128 KiB
-  (`tcp_notsent_lowat`). The proxy
+  (`tcp_notsent_lowat`). The default TCP connector,
+  `TcpListener::bind_address` and `bind_udp_with_address` build their sockets
+  from `SocketOptions` defaults. The proxy
   started by `rama serve proxy` serves HTTP and SOCKS5 on `--bind` by default
   and no longer limits a connection's lifetime (`--timeout` defaults to `0`,
   was 8 s); pass `--protocol http` and `--timeout 8` for behaviour close to
@@ -959,9 +961,9 @@ as a compiled, compressed binary, so loading it only decodes.
     activity handle through a peeked idle socket.
   * Windows `SocketOptions::interface_index` selects the outbound unicast
     interface and scopes link-local IPv6 binds. `SocketOptions::compartment`
-    with `try_build_socket_async` opens IP sockets in another network
-    compartment, also through the UDP packet socket factory and the
-    configured TCP and UDP connectors.
+    with `try_build_socket` opens IP sockets in another network compartment by
+    briefly switching the calling thread. The UDP packet socket factory and
+    the configured TCP and UDP connectors also support this option.
   * Linux UDP packet sockets can opt into `DatagramMetadata::mark` with
     `UdpSocketConfig::with_receive_mark(true)` and probe per-datagram send
     marks with `with_send_mark(true)`. Use `SendDatagram::with_mark` for one

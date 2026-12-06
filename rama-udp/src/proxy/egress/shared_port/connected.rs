@@ -98,16 +98,12 @@ pub(super) fn start(
 }
 
 impl Opener {
-    pub(super) async fn open(
-        &self,
-        peer: SocketAddr,
-        registration: &Registration<'_>,
-    ) -> Option<Leg> {
+    pub(super) fn open(&self, peer: SocketAddr, registration: &Registration<'_>) -> Option<Leg> {
         if peer.ip().is_multicast() || matches!(peer.ip(), IpAddr::V4(ip) if ip.is_broadcast()) {
             return None;
         }
         let permit = self.permits.clone().try_acquire_owned().ok()?;
-        let socket = self.config.connect_bound(self.local, peer).await.ok()?;
+        let socket = self.config.connect_bound(self.local, peer).ok()?;
         let sender = socket.connected_sender();
         let stop = CancellationToken::new();
         let ready = Arc::new(ReadyLeg {

@@ -44,9 +44,8 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
             let registration = Registration::new(&routes, peer, app, None);
             let leg = opener
                 .open(peer, &registration)
-                .await
                 .expect("same-port connected socket");
-            assert!(opener.open(peer, &registration).await.is_none());
+            assert!(opener.open(peer, &registration).is_none());
             let metadata = DatagramMetadata {
                 len: 1,
                 original_len: 1,

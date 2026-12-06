@@ -160,8 +160,6 @@ fn latency() {
     udp_connect(None);
     #[cfg(feature = "tcp")]
     tcp_connect(None);
-    #[cfg(windows)]
-    windows::inline_latency();
 }
 
 fn main() {

@@ -713,7 +713,6 @@ jemallocator = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 mimalloc = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [lints]
 workspace = true

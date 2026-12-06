@@ -54,7 +54,7 @@ impl UdpSocketConfig {
     /// Create a socket with these options and connect it to `peer`.
     ///
     /// Without a configured local address the socket binds the wildcard of the peer's family.
-    pub(crate) async fn connect(&self, peer: SocketAddr) -> Result<UdpPacketSocket, DatagramError> {
+    pub(crate) fn connect(&self, peer: SocketAddr) -> Result<UdpPacketSocket, DatagramError> {
         let mut options = self.socket_options.clone();
         options.address.get_or_insert_with(|| {
             if peer.is_ipv4() {
@@ -65,13 +65,13 @@ impl UdpSocketConfig {
         });
         options.r#type = Type::Datagram;
         options.protocol = Some(Protocol::UDP);
-        let socket = options.try_build_socket_async(Domain::from(peer)).await?;
+        let socket = options.try_build_socket(Domain::from(peer))?;
         socket.connect(&peer.into())?;
         self.prepare_socket(socket, &options, Some(peer))
     }
 
     #[cfg(target_vendor = "apple")]
-    pub(crate) async fn connect_bound(
+    pub(crate) fn connect_bound(
         &self,
         local: SocketAddr,
         peer: SocketAddr,
@@ -81,7 +81,7 @@ impl UdpSocketConfig {
         options.broadcast = Some(false);
         options.r#type = Type::Datagram;
         options.protocol = Some(Protocol::UDP);
-        let socket = options.try_build_socket_async(Domain::from(peer)).await?;
+        let socket = options.try_build_socket(Domain::from(peer))?;
         socket.bind(&local.into())?;
         socket.connect(&peer.into())?;
         self.prepare_socket(socket, &options, Some(peer))
@@ -366,10 +366,10 @@ impl UdpSocketFactory {
         let address = address
             .try_into()
             .map_err(|error| std::io::Error::other(error.into()))?;
-        self.bind_address(address).await
+        self.bind_address(address)
     }
 
-    async fn bind_address(&self, address: SocketAddress) -> Result<UdpPacketSocket, DatagramError> {
+    fn bind_address(&self, address: SocketAddress) -> Result<UdpPacketSocket, DatagramError> {
         let mut options = self.config.socket_options.clone();
         options.address = Some(address);
         #[cfg(target_vendor = "apple")]
@@ -378,9 +378,7 @@ impl UdpSocketFactory {
         }
         options.r#type = Type::Datagram;
         options.protocol = Some(Protocol::UDP);
-        let socket = options
-            .try_build_socket_async(Domain::from(address))
-            .await?;
+        let socket = options.try_build_socket(Domain::from(address))?;
         #[cfg(target_vendor = "apple")]
         {
             if address.ip_addr.is_ipv6() && address.ip_addr.is_unspecified() && !socket.only_v6()? {
@@ -397,7 +395,7 @@ impl Service<SocketAddress> for UdpSocketFactory {
     type Error = DatagramError;
 
     async fn serve(&self, address: SocketAddress) -> Result<Self::Output, Self::Error> {
-        self.bind_address(address).await
+        self.bind_address(address)
     }
 }
 

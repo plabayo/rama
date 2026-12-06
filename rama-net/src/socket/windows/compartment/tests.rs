@@ -1,72 +1,52 @@
 //! Native fixtures use `RAMA_TEST_WIN_COMPARTMENT` (nonzero ID) and
 //! `RAMA_TEST_WIN_FOREIGN_IP` (IPv4 or non-link-local IPv6, exclusive to that compartment).
-//! Qualify a Windows build with `foreign_compartment_worker_round_trip --ignored --nocapture`.
-//! Set `RAMA_TEST_WIN_DIRECT_OK` to assert the direct option's expected round-trip result.
-//! To check live removal, run the removal test alone with `RAMA_TEST_WIN_REMOVE_COMPARTMENT=true`
-//! and remove the fixture externally when prompted. Use `--ignored --nocapture`.
+//! Run `foreign_compartment_round_trip --ignored --nocapture` to qualify TCP and UDP.
+//! Run `foreign_compartment_restores_thread_and_next_socket --ignored --nocapture`
+//! with `RAMA_TEST_WIN_HOME_IP` set to an IP exclusive to the caller's compartment.
+//! For `foreign_compartment_removal`, also set `RAMA_TEST_WIN_REMOVE_COMPARTMENT=true`.
+//! Run it alone with `--ignored --nocapture` and remove the fixture when prompted.
 
 use super::super::fixture_var;
 use super::*;
+use crate::socket::{SocketOptions, core::Socket};
 use std::{
     net::{IpAddr, SocketAddr},
-    os::windows::io::AsRawSocket as _,
+    time::Duration,
 };
-use tokio::time::{sleep, timeout};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream, UdpSocket},
+    time::{sleep, timeout},
 };
-use windows_sys::Win32::Networking::WinSock::{
-    SO_COMPARTMENT_ID, SOCKET_ERROR, SOL_SOCKET, WSAEADDRNOTAVAIL, WSAGetLastError, getsockopt,
-    setsockopt,
-};
+use windows_sys::Win32::Networking::WinSock::WSAEADDRNOTAVAIL;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
-fn options() -> SocketOptions {
-    let mut options = SocketOptions::default_udp();
-    options.address = Some(([127, 0, 0, 1], 0).into());
-    options
-}
-
-#[tokio::test]
-async fn native_current_compartment_is_inline_and_invalid_id_fails_closed() {
-    use std::{future::poll_fn, task::Poll};
-
+#[test]
+fn current_compartment_opens_and_invalid_id_fails_closed() {
     let original = current();
-    let mut options = options();
-    options.compartment = Some(NonZeroU32::new(original).unwrap());
+    let mut options = SocketOptions {
+        compartment: Some(NonZeroU32::new(original).unwrap()),
+        address: Some(([127, 0, 0, 1], 0).into()),
+        ..SocketOptions::default_udp()
+    };
     options.try_build_socket(Domain::IPv4).unwrap();
-    let mut build = std::pin::pin!(options.try_build_socket_async(Domain::IPv4));
-    poll_fn(|cx| {
-        assert!(build.as_mut().poll(cx).is_ready());
-        Poll::Ready(())
-    })
-    .await;
+    assert_eq!(current(), original);
 
-    let mut options = options.clone();
+    let error = options.try_build_socket(Domain::Unix).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
     options.compartment = NonZeroU32::new(u32::MAX);
     let error = options.try_build_socket(Domain::IPv4).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert!(error.to_string().contains("try_build_socket_async"));
-    let error = timeout(LIMIT, options.try_build_socket_async(Domain::IPv4))
-        .await
-        .unwrap()
-        .unwrap_err();
     assert!(error.raw_os_error().is_some());
     assert_eq!(current(), original);
 }
 
-fn foreign_fixture() -> Option<(NonZeroU32, SocketAddr)> {
-    let (Some(id), Some(ip)) = (
-        fixture_var::<NonZeroU32>("RAMA_TEST_WIN_COMPARTMENT"),
-        fixture_var::<IpAddr>("RAMA_TEST_WIN_FOREIGN_IP"),
-    ) else {
-        eprintln!(
-            "skipping foreign compartment fixture: set RAMA_TEST_WIN_COMPARTMENT and RAMA_TEST_WIN_FOREIGN_IP"
-        );
-        return None;
-    };
+fn foreign_fixture() -> (NonZeroU32, SocketAddr) {
+    let id = fixture_var::<NonZeroU32>("RAMA_TEST_WIN_COMPARTMENT")
+        .expect("set RAMA_TEST_WIN_COMPARTMENT for the foreign compartment fixture");
+    let ip = fixture_var::<IpAddr>("RAMA_TEST_WIN_FOREIGN_IP")
+        .expect("set RAMA_TEST_WIN_FOREIGN_IP for the foreign compartment fixture");
     assert_ne!(
         id.get(),
         current(),
@@ -81,82 +61,30 @@ fn foreign_fixture() -> Option<(NonZeroU32, SocketAddr)> {
             "fixture address must be unavailable in the caller's compartment"
         );
     }
-    Some((id, address))
+    (id, address)
 }
 
-fn select_socket_compartment(socket: &Socket, id: NonZeroU32) -> io::Result<()> {
-    let wanted = id.get();
-    let mut observed = 0u32;
-    let mut len = size_of::<u32>() as i32;
-    // SAFETY: socket is live and the input points to an initialized DWORD.
-    let status = unsafe {
-        setsockopt(
-            socket.as_raw_socket() as _,
-            SOL_SOCKET,
-            SO_COMPARTMENT_ID as i32,
-            (&raw const wanted).cast(),
-            len,
-        )
-    };
-    let selection = if status == SOCKET_ERROR {
-        // SAFETY: this reads the error immediately after a failed Winsock call.
-        let error = unsafe { WSAGetLastError() };
-        Err(io::Error::from_raw_os_error(error))
-    } else {
-        Ok(())
-    };
-    // SAFETY: socket is live and both output buffers are writable.
-    let readback = unsafe {
-        getsockopt(
-            socket.as_raw_socket() as _,
-            SOL_SOCKET,
-            SO_COMPARTMENT_ID as i32,
-            (&raw mut observed).cast(),
-            &raw mut len,
-        )
-    };
-    if readback == SOCKET_ERROR {
-        // SAFETY: this reads the error from the preceding Winsock call.
-        let error = unsafe { WSAGetLastError() };
-        eprintln!("SO_COMPARTMENT_ID setter={selection:?}, readback Winsock error={error}");
-    } else {
-        eprintln!("SO_COMPARTMENT_ID setter={selection:?}, readback={observed} ({len} bytes)");
-    }
-    selection
-}
-
-async fn open_foreign(
+fn open_foreign(
     mut options: SocketOptions,
     id: NonZeroU32,
     address: SocketAddr,
-    direct: bool,
 ) -> io::Result<Socket> {
-    let socket = if direct {
-        let socket = options.try_build_socket(address.into())?;
-        select_socket_compartment(&socket, id)?;
-        socket.bind(&address.into())?;
-        socket
-    } else {
-        options.address = Some(address.into());
-        options.compartment = Some(id);
-        loop {
-            match options.try_build_socket_async(address.into()).await {
-                Err(error)
-                    if error.raw_os_error().is_none()
-                        && error.kind() == io::ErrorKind::WouldBlock =>
-                {
-                    sleep(Duration::from_millis(1)).await;
-                }
-                result => break result?,
-            }
-        }
-    };
+    options.address = Some(address.into());
+    options.compartment = Some(id);
+    let original = current();
+    let result = options.try_build_socket(address.into());
+    assert_eq!(current(), original);
+    let socket = result?;
     socket.set_nonblocking(true)?;
     assert_eq!(socket.local_addr()?.as_socket().unwrap().ip(), address.ip());
     Ok(socket)
 }
 
-async fn udp_echo(receiver: &UdpSocket, sender: &UdpSocket) -> io::Result<()> {
+async fn udp_round_trip(id: NonZeroU32, address: SocketAddr) -> io::Result<()> {
+    let open = || open_foreign(SocketOptions::default_udp(), id, address);
+    let receiver = UdpSocket::from_std(open()?.into())?;
+    let sender = UdpSocket::from_std(open()?.into())?;
+    sender.connect(receiver.local_addr()?).await?;
     sender.send(b"ping").await?;
     let mut data = [0; 8];
     let (len, peer) = receiver.recv_from(&mut data).await?;
@@ -168,25 +96,12 @@ async fn udp_echo(receiver: &UdpSocket, sender: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-async fn udp_round_trip(
-    id: NonZeroU32,
-    address: SocketAddr,
-    direct: bool,
-) -> io::Result<(UdpSocket, UdpSocket)> {
-    let open = || open_foreign(SocketOptions::default_udp(), id, address, direct);
-    let receiver = UdpSocket::from_std(open().await?.into())?;
-    let sender = UdpSocket::from_std(open().await?.into())?;
-    sender.connect(receiver.local_addr()?).await?;
-    udp_echo(&receiver, &sender).await?;
-    Ok((receiver, sender))
-}
-
-async fn tcp_round_trip(id: NonZeroU32, address: SocketAddr, direct: bool) -> io::Result<()> {
-    let open = || open_foreign(SocketOptions::default_tcp(), id, address, direct);
-    let listener = open().await?;
+async fn tcp_round_trip(id: NonZeroU32, address: SocketAddr) -> io::Result<()> {
+    let open = || open_foreign(SocketOptions::default_tcp(), id, address);
+    let listener = open()?;
     listener.listen(1)?;
     let listener = TcpListener::from_std(listener.into())?;
-    let socket = open().await?;
+    let socket = open()?;
     match socket.connect(&listener.local_addr()?.into()) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -211,81 +126,64 @@ async fn tcp_round_trip(id: NonZeroU32, address: SocketAddr, direct: bool) -> io
 
 #[tokio::test]
 #[ignore = "requires a foreign Windows compartment and an exclusive IP"]
-async fn foreign_compartment_worker_round_trip() {
-    let (id, address) =
-        foreign_fixture().expect("Windows compartment qualification needs the fixture");
-    let original = current();
-    let (receiver, sender) = timeout(LIMIT, udp_round_trip(id, address, false))
+async fn foreign_compartment_round_trip() {
+    let (id, address) = foreign_fixture();
+    timeout(LIMIT, udp_round_trip(id, address))
         .await
         .unwrap()
         .unwrap();
-    timeout(LIMIT, tcp_round_trip(id, address, false))
+    timeout(LIMIT, tcp_round_trip(id, address))
         .await
         .unwrap()
         .unwrap();
-    timeout(WORKERS.timeout + LIMIT, async {
-        while WORKERS.find(id).is_some() {
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("foreign compartment worker should retire");
-    timeout(LIMIT, udp_echo(&receiver, &sender))
-        .await
-        .unwrap()
-        .unwrap();
-    drop(
-        timeout(LIMIT, udp_round_trip(id, address, false))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
-    assert_eq!(current(), original);
 }
 
-#[tokio::test]
-#[ignore = "characterizes SO_COMPARTMENT_ID on a foreign Windows compartment"]
-async fn foreign_compartment_direct_round_trip() {
-    let Some((id, address)) = foreign_fixture() else {
-        return;
-    };
+#[test]
+#[ignore = "requires a foreign Windows compartment and an exclusive IP in each compartment"]
+fn foreign_compartment_restores_thread_and_next_socket() {
+    let (id, foreign) = foreign_fixture();
+    let home_ip = fixture_var::<IpAddr>("RAMA_TEST_WIN_HOME_IP")
+        .expect("set RAMA_TEST_WIN_HOME_IP to an IP exclusive to the caller's compartment");
+    let home = SocketAddr::new(home_ip, 0);
     let original = current();
-    let udp = timeout(LIMIT, udp_round_trip(id, address, true)).await;
-    let tcp = timeout(LIMIT, tcp_round_trip(id, address, true)).await;
+    assert_eq!(
+        open_foreign(SocketOptions::default_udp(), id, home)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(WSAEADDRNOTAVAIL),
+        "home IP must be unavailable in the foreign compartment"
+    );
+
+    let _foreign_socket = open_foreign(SocketOptions::default_udp(), id, foreign).unwrap();
+    let socket = SocketOptions::default_udp()
+        .try_build_socket(home.into())
+        .unwrap();
     assert_eq!(current(), original);
-    eprintln!("direct SO_COMPARTMENT_ID round trips: UDP={udp:?}, TCP={tcp:?}");
-    if let Some(expected) = fixture_var::<bool>("RAMA_TEST_WIN_DIRECT_OK") {
-        assert_eq!(
-            matches!(udp, Ok(Ok(_))) && matches!(tcp, Ok(Ok(()))),
-            expected
-        );
-    }
+    socket.bind(&home.into()).unwrap();
+    assert_eq!(
+        socket.local_addr().unwrap().as_socket().unwrap().ip(),
+        home_ip
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires external removal of a foreign Windows compartment fixture"]
-async fn foreign_compartment_worker_removal() {
+async fn foreign_compartment_removal() {
     if fixture_var("RAMA_TEST_WIN_REMOVE_COMPARTMENT") != Some(true) {
         eprintln!("skipping removal fixture: set RAMA_TEST_WIN_REMOVE_COMPARTMENT=true");
         return;
     }
-    let Some((id, address)) = foreign_fixture() else {
-        return;
-    };
-    let original = current();
-    drop(
-        timeout(LIMIT, udp_round_trip(id, address, false))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
+    let (id, address) = foreign_fixture();
+    timeout(LIMIT, udp_round_trip(id, address))
+        .await
+        .unwrap()
+        .unwrap();
+
     eprintln!("remove the foreign endpoint and compartment now (within 25 seconds)");
     timeout(Duration::from_secs(25), async {
         loop {
             sleep(Duration::from_millis(200)).await;
-            assert!(WORKERS.find(id).is_some(), "worker should still be active");
-            if let Err(error) = open_foreign(SocketOptions::default_udp(), id, address, false).await
-            {
+            if let Err(error) = open_foreign(SocketOptions::default_udp(), id, address) {
                 assert!(error.raw_os_error().is_some(), "{error}");
                 eprintln!("open after removal failed: {error}");
                 break;
@@ -294,5 +192,4 @@ async fn foreign_compartment_worker_removal() {
     })
     .await
     .expect("removal should cause a native socket error");
-    assert_eq!(current(), original);
 }

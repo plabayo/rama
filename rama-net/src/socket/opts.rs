@@ -505,12 +505,11 @@ pub struct SocketOptions {
     #[cfg_attr(docsrs, doc(cfg(target_os = "windows")))]
     /// Create the IP socket in this Windows network compartment.
     ///
-    /// `None` uses the calling thread's compartment. Use
-    /// [`Self::try_build_socket_async`] to open a socket in a different compartment.
+    /// `None` uses the calling thread's compartment. For a different compartment,
+    /// [`Self::try_build_socket`] briefly switches the calling thread to create,
+    /// configure and optionally bind the socket.
     /// The backend uses Windows' reserved `GetCurrentThreadCompartmentId` and
     /// `SetCurrentThreadCompartmentId` APIs, following [Microsoft's ctsTraffic](https://github.com/microsoft/ctsTraffic/blob/4468b8085b6ac58c531596216f10e812287174ea/ctsTraffic/ctsConfig.cpp#L5591-L5633).
-    /// A foreign-compartment open runs on a worker thread with the process
-    /// identity, not the caller's impersonation token.
     pub compartment: Option<NonZeroU32>,
 
     /// Set the value of the `SO_BROADCAST` option for this [`Socket`].
@@ -1185,40 +1184,33 @@ pub struct SocketOptions {
 impl SocketOptions {
     /// Create, configure and optionally bind a socket on the calling thread.
     ///
-    /// On Windows, requesting a different compartment returns
-    /// [`io::ErrorKind::Unsupported`]. Use [`Self::try_build_socket_async`] for that case.
-    #[inline(always)]
+    /// If restoring a Windows network compartment fails, the build returns an error.
+    /// Later calls on that thread retry the restore before building a socket.
+    #[inline]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
         #[cfg(target_os = "windows")]
-        if compartment::foreign(self.compartment, domain)?.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "use SocketOptions::try_build_socket_async for a foreign Windows compartment",
-            ));
+        {
+            // A tracing subscriber can run application code. Report the refusal after restoring.
+            let mut refusal = None;
+            let result = compartment::build(self.compartment, domain, || {
+                self.build_socket_here(domain, |value, error| refusal = Some((value, error)))
+            })?;
+            if let Some((value, error)) = refusal {
+                trace_only_v6_refusal(value, &error);
+            }
+            result
         }
-        self.build_socket_here(domain)
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.build_socket_here(domain, |value, error| trace_only_v6_refusal(value, &error))
+        }
     }
 
-    /// Create, configure and optionally bind a socket.
-    ///
-    /// The socket is built on the calling thread unless a different Windows
-    /// compartment is requested. In that case this yields while a dedicated
-    /// worker opens the socket. A full worker table or compartment queue
-    /// returns [`io::ErrorKind::WouldBlock`].
-    #[inline]
-    pub async fn try_build_socket_async(&self, domain: Domain) -> io::Result<Socket> {
-        #[cfg(target_os = "windows")]
-        if let Some(compartment) = compartment::foreign(self.compartment, domain)? {
-            return compartment::submit(compartment, self, domain)?
-                .await
-                .map_err(|_closed| {
-                    io::Error::other("Windows compartment socket worker stopped")
-                })?;
-        }
-        self.build_socket_here(domain)
-    }
-
-    pub(super) fn build_socket_here(&self, domain: Domain) -> io::Result<Socket> {
+    fn build_socket_here(
+        &self,
+        domain: Domain,
+        on_only_v6_refusal: impl FnOnce(bool, io::Error),
+    ) -> io::Result<Socket> {
         #[cfg(target_os = "windows")]
         let unicast_interface = self
             .interface_index
@@ -1373,11 +1365,7 @@ impl SocketOptions {
             && let Some(only_v6) = self.only_v6_best_effort
             && let Err(error) = set_only_v6(&socket, only_v6)
         {
-            tracing::debug!(
-                %error,
-                only_v6,
-                "the platform refused the requested IPV6_V6ONLY value; keeping the socket as it is"
-            );
+            on_only_v6_refusal(only_v6, error);
         }
 
         #[cfg(not(any(
@@ -1569,6 +1557,14 @@ impl SocketOptions {
 
         Ok(socket)
     }
+}
+
+fn trace_only_v6_refusal(only_v6: bool, error: &io::Error) {
+    tracing::debug!(
+        %error,
+        only_v6,
+        "the platform refused the requested IPV6_V6ONLY value; keeping the socket as it is"
+    );
 }
 
 #[cfg(any(

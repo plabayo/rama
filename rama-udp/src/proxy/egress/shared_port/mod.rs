@@ -233,11 +233,10 @@ impl SharedPortEgress {
         let app = ingress.peer_addr()?.into_canonical_ip_addr();
         let registration = Registration::new(&self.routes, peer, app, activity);
         #[cfg(target_vendor = "apple")]
-        let leg = if let Some(opener) = self.connected.as_ref() {
-            opener.open(peer, &registration).await
-        } else {
-            None
-        };
+        let leg = self
+            .connected
+            .as_ref()
+            .and_then(|opener| opener.open(peer, &registration));
 
         let mut stopped = std::pin::pin!(self.stopped.cancelled());
         let mut replaced = std::pin::pin!(registration.replaced.cancelled());

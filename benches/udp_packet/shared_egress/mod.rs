@@ -339,15 +339,17 @@ fn reply_rounds(
     let receiver = Arc::new(Receiver::default());
     let app = SocketAddress::from(([127, 0, 0, 1], 42));
     let (destination, peers, unmatched) = runtime.block_on(async {
-        let mut config = UdpSocketConfig::new().with_min_buffer_size(octets::mib(2));
+        let config = UdpSocketConfig::new().with_min_buffer_size(octets::mib(2));
         #[cfg(unix)]
-        if connected {
-            config.set_socket_options(SocketOptions {
+        let config = if connected {
+            config.with_socket_options(SocketOptions {
                 reuse_address: Some(true),
                 reuse_port: Some(true),
                 ..SocketOptions::default_udp()
-            });
-        }
+            })
+        } else {
+            config
+        };
         let socket = UdpSocketFactory::new(config.clone())
             .bind(([127, 0, 0, 1], 0))
             .await
