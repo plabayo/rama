@@ -290,6 +290,14 @@ async fn sends_are_bound_to_the_peer_and_the_udp_limit() {
         sender.send(SendDatagram::new(foreign, b"x")).await,
         Err(DatagramError::ForeignDestination(address)) if address == foreign
     ));
+    assert!(matches!(
+        sender
+            .send(SendDatagram::new(PEER, b"x").with_mark(0))
+            .await,
+        Err(DatagramError::Unsupported(
+            rama_udp::DatagramFeature::SendMark
+        ))
+    ));
     let too_large = vec![0; MAX_UDP_PAYLOAD + 1];
     assert!(matches!(
         sender.send(SendDatagram::new(PEER, &too_large)).await,

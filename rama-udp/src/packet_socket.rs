@@ -69,9 +69,9 @@ impl UdpPacketSocket {
 
     pub(crate) fn from_registered(
         socket: UdpSocket,
-        receive_original_destination: bool,
+        setup: sys::SocketSetup,
     ) -> Result<Self, DatagramError> {
-        PacketSocket::from_registered(socket, receive_original_destination).map(Self::single)
+        PacketSocket::from_registered(socket, setup).map(Self::single)
     }
 
     /// Wrap an existing Tokio UDP socket and enable best-effort packet metadata.
@@ -79,14 +79,14 @@ impl UdpPacketSocket {
     /// The caller retains responsibility for the bound socket's address-family coverage.
     /// ICMP reports are set up as by [`UdpSocketConfig::wrap_core`](crate::UdpSocketConfig::wrap_core).
     pub fn from_socket(socket: UdpSocket) -> Result<Self, DatagramError> {
-        Self::from_registered(socket, false)
+        Self::from_registered(socket, sys::SocketSetup::default())
     }
 
     pub(crate) fn from_std(
         socket: std::net::UdpSocket,
-        receive_original_destination: bool,
+        setup: sys::SocketSetup,
     ) -> Result<Self, DatagramError> {
-        PacketSocket::from_std(socket, receive_original_destination).map(Self::single)
+        PacketSocket::from_std(socket, setup).map(Self::single)
     }
 
     /// Cache the bound address used to build receive metadata. This saves a socket address
@@ -248,6 +248,8 @@ fn common_capabilities(a: DatagramCapabilities, b: DatagramCapabilities) -> Data
         receive_interface: a.receive_interface && b.receive_interface,
         receive_original_destination: a.receive_original_destination
             && b.receive_original_destination,
+        receive_mark: a.receive_mark && b.receive_mark,
+        send_mark: a.send_mark && b.send_mark,
         receive_timestamp: a.receive_timestamp && b.receive_timestamp,
         receive_truncation: a.receive_truncation && b.receive_truncation,
     }
@@ -269,10 +271,10 @@ impl PacketSocket {
     /// also validates the features that configuration requires.
     pub(crate) fn from_registered(
         socket: UdpSocket,
-        receive_original_destination: bool,
+        setup: sys::SocketSetup,
     ) -> Result<Self, DatagramError> {
         let socket_is_ipv6 = socket.local_addr()?.is_ipv6();
-        let io = sys::PairedSocket::new(socket, receive_original_destination)?;
+        let io = sys::PairedSocket::new(socket, setup)?;
         Ok(Self {
             io: Arc::new(io),
             socket_is_ipv6,
@@ -286,7 +288,7 @@ impl PacketSocket {
     /// also validates the features that configuration requires.
     pub(crate) fn from_std(
         socket: std::net::UdpSocket,
-        receive_original_destination: bool,
+        setup: sys::SocketSetup,
     ) -> Result<Self, DatagramError> {
         // Registration needs a runtime. Reported here, before the socket is handed to Tokio,
         // which panics instead.
@@ -297,8 +299,7 @@ impl PacketSocket {
         }
         socket.set_nonblocking(true)?;
         let socket_is_ipv6 = socket.local_addr()?.is_ipv6();
-        let io =
-            sys::PairedSocket::new(UdpSocket::from_std(socket)?, receive_original_destination)?;
+        let io = sys::PairedSocket::new(UdpSocket::from_std(socket)?, setup)?;
         Ok(Self {
             io: Arc::new(io),
             socket_is_ipv6,
@@ -382,6 +383,10 @@ impl DatagramSocket for PacketSocket {
                                 .original_destination
                                 .map(|address| address.into_canonical_ip_addr().into()),
                             interface_index: raw.interface_index,
+                            #[cfg(target_os = "linux")]
+                            mark: raw.mark,
+                            #[cfg(not(target_os = "linux"))]
+                            mark: None,
                             ecn: raw.ecn,
                             timestamp: raw.timestamp.map(ReceiveTimestamp::UnixEpoch),
                             truncated: raw.truncated,
@@ -552,13 +557,15 @@ impl DatagramSender for PacketSender {
         datagram: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
         let capabilities = capabilities(self.io.state());
-        if let Err(error) = datagram.validate(capabilities) {
+        if let Err(error) = datagram.validate_with_source_ip(&capabilities, datagram.source_ip()) {
             return Poll::Ready(Err(error));
         }
         let destination = sys_destination(datagram.destination(), self.socket_is_ipv6);
         let transmit = sys::Transmit {
             destination,
             ecn: datagram.ecn(),
+            #[cfg(target_os = "linux")]
+            mark: datagram.mark(),
             contents: datagram.payload(),
             segment_size: datagram.segment_size().map(NonZeroUsize::get),
             src_ip: datagram.source_ip(),
@@ -655,6 +662,8 @@ fn capabilities(state: &sys::UdpSocketState) -> DatagramCapabilities {
         receive_local_ip: sys.receive_local_ip,
         receive_interface: sys.receive_interface,
         receive_original_destination: sys.receive_original_destination,
+        receive_mark: sys.receive_mark,
+        send_mark: sys.send_mark,
         receive_timestamp: sys.receive_timestamp,
         receive_truncation: sys.receive_truncation,
     }
@@ -1105,12 +1114,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pending_senders_wake_independently_after_other_senders_are_dropped() {
         // Register synchronously, then poll every sender before the reactor can publish readiness.
-        let mut receiver =
-            UdpPacketSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), false)
-                .unwrap();
-        let socket =
-            UdpPacketSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), false)
-                .unwrap();
+        let mut receiver = UdpPacketSocket::from_std(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            sys::SocketSetup::default(),
+        )
+        .unwrap();
+        let socket = UdpPacketSocket::from_std(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            sys::SocketSetup::default(),
+        )
+        .unwrap();
         let destination = receiver.local_addr().unwrap();
         let mut senders: Vec<_> = (0_u8..32)
             .map(|payload| {
@@ -1164,12 +1177,16 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_pending_send_uses_replacement_payload_and_waker() {
-        let mut receiver =
-            UdpPacketSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), false)
-                .unwrap();
-        let socket =
-            UdpPacketSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), false)
-                .unwrap();
+        let mut receiver = UdpPacketSocket::from_std(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            sys::SocketSetup::default(),
+        )
+        .unwrap();
+        let socket = UdpPacketSocket::from_std(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            sys::SocketSetup::default(),
+        )
+        .unwrap();
         let destination = receiver.local_addr().unwrap();
         let mut sender = socket.create_sender();
         let cancelled_wake = Arc::new(SendWake::default());

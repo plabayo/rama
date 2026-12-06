@@ -3,6 +3,8 @@ use std::{io, os::fd::AsFd};
 use super::{cmsg, imp::set_socket_option};
 
 pub(super) mod errqueue;
+#[cfg(target_os = "linux")]
+pub(super) mod marks;
 
 pub(super) mod gso {
     use super::*;

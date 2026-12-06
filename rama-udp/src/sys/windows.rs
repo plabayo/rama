@@ -77,10 +77,7 @@ pub(crate) struct UdpSocketState {
 }
 
 impl UdpSocketState {
-    pub(crate) fn new(
-        socket: UdpSockRef<'_>,
-        _receive_original_destination: bool,
-    ) -> io::Result<Self> {
+    pub(crate) fn new(socket: UdpSockRef<'_>, _setup: super::SocketSetup) -> io::Result<Self> {
         let UdpSockRef(socket) = socket;
         if CMSG_LEN
             < WinSock::CMSGHDR::cmsg_space(size_of::<WinSock::IN6_PKTINFO>())
@@ -459,6 +456,8 @@ impl UdpSocketState {
             receive_local_ip: self.pktinfo_supported,
             receive_interface: self.pktinfo_supported,
             receive_original_destination: false,
+            receive_mark: false,
+            send_mark: false,
             receive_timestamp: false,
             receive_truncation: true,
         }
@@ -948,7 +947,8 @@ mod tests {
     #[test]
     fn an_unconnected_receive_is_not_failed_by_an_earlier_unreachable_send() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let state = UdpSocketState::new((&receiver).into(), false).unwrap();
+        let state =
+            UdpSocketState::new((&receiver).into(), crate::sys::SocketSetup::default()).unwrap();
         let closed = closed_port();
         receiver.send_to(b"void", closed).unwrap();
 
@@ -981,7 +981,8 @@ mod tests {
     fn a_connected_receive_reports_the_peer_port_closed() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(closed_port()).unwrap();
-        let state = UdpSocketState::new((&socket).into(), false).unwrap();
+        let state =
+            UdpSocketState::new((&socket).into(), crate::sys::SocketSetup::default()).unwrap();
         socket.send(b"void").unwrap();
         // SAFETY: `state` was created for `socket` above.
         let error = unsafe { receive_blocking(&state, &socket, &mut [0; 8]) }.unwrap_err();

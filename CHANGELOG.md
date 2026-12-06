@@ -944,6 +944,12 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):
+  * Linux UDP packet sockets can opt into `DatagramMetadata::mark` with
+    `UdpSocketConfig::with_receive_mark(true)` and probe per-datagram send
+    marks with `with_send_mark(true)`. Use `SendDatagram::with_mark` for one
+    send and all its GSO segments, including an explicit mark of zero.
+    `UdpSocketConfig::with_receive_gro(false)` disables receive coalescing on
+    Linux and Android, including on wrapped sockets.
   * Added packet-oriented datagram sockets (`DatagramSocket`,
     `UdpPacketSocket`) with ECN, packet info, batching and segmentation,
     adapted from quinn-udp, plus forwarding, demultiplexing, peeking and bounded

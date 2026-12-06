@@ -583,6 +583,11 @@ impl DatagramSender for ConnectUdpSender {
                 datagram.destination(),
             )));
         }
+        if datagram.mark().is_some() {
+            return Poll::Ready(Err(DatagramError::Unsupported(
+                rama_udp::DatagramFeature::SendMark,
+            )));
+        }
         if datagram.segment_size().is_some() {
             return Poll::Ready(Err(DatagramError::TooManySegments { count: 2, max: 1 }));
         }

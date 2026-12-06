@@ -570,10 +570,14 @@ impl DatagramSender for DatagramGroupSender {
             .into()));
         }
 
-        if let Err(error) = datagram
-            .maybe_with_source_ip(None)
-            .validate(self.capabilities())
-        {
+        let segmented_capabilities;
+        let capabilities = if datagram.segment_size().is_some() {
+            segmented_capabilities = self.capabilities();
+            &segmented_capabilities
+        } else {
+            &self.shared.capabilities
+        };
+        if let Err(error) = datagram.validate_with_source_ip(capabilities, None) {
             return Poll::Ready(Err(error));
         }
 
@@ -595,9 +599,10 @@ impl DatagramSender for DatagramGroupSender {
         };
 
         let caps = sender.capabilities();
-        let outgoing = datagram
-            .maybe_with_source_ip(caps.send_source_ip.then_some(self.shared.local.ip_addr))
-            .maybe_with_source_port(caps.send_source_port.then_some(self.shared.local.port));
+        let mut outgoing = *datagram;
+        outgoing
+            .maybe_set_source_ip(caps.send_source_ip.then_some(self.shared.local.ip_addr))
+            .maybe_set_source_port(caps.send_source_port.then_some(self.shared.local.port));
 
         match sender.poll_send(cx, &outgoing) {
             Poll::Ready(Err(DatagramError::Closed)) => Poll::Ready(Ok(())),
@@ -659,6 +664,8 @@ fn supports_profile(actual: DatagramCapabilities, required: DatagramCapabilities
         && (!required.receive_ecn || actual.receive_ecn)
         && (!required.receive_interface || actual.receive_interface)
         && (!required.receive_original_destination || actual.receive_original_destination)
+        && (!required.receive_mark || actual.receive_mark)
+        && (!required.send_mark || actual.send_mark)
         && (!required.receive_timestamp || actual.receive_timestamp)
         && (!required.receive_truncation || actual.receive_truncation)
 }
@@ -1209,13 +1216,15 @@ mod tests {
         let mut sender = socket.create_sender();
         let segmented = SendDatagram::new(peer, b"abcdef")
             .with_segment_size(n(3))
-            .with_ecn(crate::EcnCodepoint::Ce);
+            .with_ecn(crate::EcnCodepoint::Ce)
+            .with_mark(42);
         sender.send(segmented).await.unwrap();
         let mut buffer = [0; 64];
         for expected in [b"abc", b"def"] {
             let metadata = client.recv(&mut buffer).await.unwrap();
             assert_eq!(&buffer[..metadata.len], expected);
             assert_eq!(metadata.ecn, Some(crate::EcnCodepoint::Ce));
+            assert_eq!(metadata.mark, Some(42));
         }
 
         let mut client_sender = client.create_sender();
@@ -1250,6 +1259,13 @@ mod tests {
         )
         .await
         .unwrap_err();
+        sender
+            .send(SendDatagram::new(peer, b"ordinary").with_mark(0))
+            .await
+            .unwrap();
+        let metadata = client.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..metadata.len], b"ordinary");
+        assert_eq!(metadata.mark, Some(0));
     }
 
     #[tokio::test]
