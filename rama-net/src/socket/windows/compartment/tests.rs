@@ -3,6 +3,8 @@
 //! Run `foreign_compartment_round_trip --ignored --nocapture`; optionally set
 //! `RAMA_TEST_WIN_ROUTE_INDEX` to qualify an indexed TCP and UDP bind. For
 //! an IPv6 link-local fixture, the foreign IPv6 index is required.
+//! Set `RAMA_TEST_WIN_UDP_PEER` for an external UDP echo endpoint, including
+//! its foreign scope ID when it is IPv6 link-local. Confirm egress at the peer.
 //! Run `foreign_compartment_restores_thread_and_next_socket --ignored --nocapture`
 //! with `RAMA_TEST_WIN_HOME_IP` set to a non-link-local IP exclusive to the caller's
 //! compartment. It verifies restoration with each compartment as the caller's starting point.
@@ -200,6 +202,22 @@ async fn foreign_compartment_round_trip() {
     .await
     .unwrap()
     .unwrap();
+    if let Some(peer) = fixture_var::<SocketAddr>("RAMA_TEST_WIN_UDP_PEER") {
+        assert_eq!(peer.is_ipv4(), address.is_ipv4());
+        timeout(LIMIT, async {
+            let socket = UdpSocket::from_std(open(SocketOptions::default_udp())?.into())?;
+            socket.connect(peer).await?;
+            assert_eq!(socket.local_addr()?.ip(), address.ip());
+            socket.send(b"ping").await?;
+            let mut data = [0; 8];
+            let len = socket.recv(&mut data).await?;
+            assert_eq!(&data[..len], b"ping");
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
 }
 
 #[test]
