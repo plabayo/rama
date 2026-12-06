@@ -1,4 +1,10 @@
-use std::{future::Future as _, net::IpAddr, pin::Pin};
+use std::{
+    future::Future as _,
+    net::IpAddr,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Wake, Waker},
+};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::WaitForCancellationFutureOwned;
@@ -17,6 +23,7 @@ pub(super) struct Opener {
     local: SocketAddr,
     config: UdpSocketConfig,
     queue: mpsc::Sender<Reader>,
+    ready: mpsc::UnboundedSender<Arc<ReadyLeg>>,
     permits: Arc<Semaphore>,
 }
 
@@ -28,15 +35,38 @@ pub(super) struct Leg {
 struct Reader {
     socket: UdpPacketSocket,
     peer: SocketAddr,
-    generation: u64,
+    ready: Arc<ReadyLeg>,
+    waker: Waker,
     stop: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+struct ReadyLeg {
+    generation: u64,
+    queued: AtomicBool,
+    queue: mpsc::WeakUnboundedSender<Arc<Self>>,
+    // A queued wake keeps its slot reserved even after the socket has retired.
     _permit: OwnedSemaphorePermit,
+}
+
+impl Wake for ReadyLeg {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.queued.swap(true, Ordering::AcqRel)
+            && let Some(queue) = self.queue.upgrade()
+        {
+            // The permit and queued flag bound this queue to one entry per leg.
+            let _queued = queue.send(self.clone());
+        }
+    }
 }
 
 pub(super) struct Readers {
     queue: mpsc::Receiver<Reader>,
-    legs: Vec<Reader>,
-    next: usize,
+    ready: mpsc::UnboundedReceiver<Arc<ReadyLeg>>,
+    legs: HashMap<u64, Reader>,
 }
 
 pub(super) fn start(
@@ -48,17 +78,19 @@ pub(super) fn start(
     };
     let limit = limit.get().min(Semaphore::MAX_PERMITS);
     let (tx, rx) = mpsc::channel(limit);
+    let (ready, pending) = mpsc::unbounded_channel();
     (
         Some(Opener {
             local,
             config: socket,
             queue: tx,
+            ready,
             permits: Arc::new(Semaphore::new(limit)),
         }),
         Some(Readers {
             queue: rx,
-            legs: Vec::new(),
-            next: 0,
+            ready: pending,
+            legs: HashMap::default(),
         }),
     )
 }
@@ -76,13 +108,19 @@ impl Opener {
         let socket = self.config.connect_bound(self.local, peer).await.ok()?;
         let sender = socket.connected_sender();
         let stop = CancellationToken::new();
+        let ready = Arc::new(ReadyLeg {
+            generation: registration.generation,
+            queued: AtomicBool::new(false),
+            queue: self.ready.downgrade(),
+            _permit: permit,
+        });
         self.queue
             .try_send(Reader {
                 socket,
                 peer,
-                generation: registration.generation,
+                waker: Waker::from(ready.clone()),
+                ready,
                 stop: Box::pin(stop.clone().cancelled_owned()),
-                _permit: permit,
             })
             .ok()?;
         Some(Leg { sender, stop })
@@ -133,53 +171,65 @@ impl Readers {
     pub(super) fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        scratch: &mut [u8],
         mut dispatch: impl FnMut(SocketAddr, u64, &DatagramMetadata, &[u8]),
     ) -> bool {
-        if let Poll::Ready(Some(reader)) = self.queue.poll_recv(cx) {
-            self.legs.push(reader);
-            // Register for queued setup while some sockets may stay idle.
-            cx.waker().wake_by_ref();
+        let installed = if let Poll::Ready(Some(reader)) = self.queue.poll_recv(cx) {
+            let generation = reader.ready.generation;
+            reader.ready.wake_by_ref();
+            self.legs.insert(generation, reader);
+            true
+        } else {
+            false
+        };
+        let Poll::Ready(Some(ready)) = self.ready.poll_recv(cx) else {
+            return installed;
+        };
+        ready.queued.store(false, Ordering::Release);
+        let Some(reader) = self.legs.get_mut(&ready.generation) else {
+            return true;
+        };
+        let mut cx = Context::from_waker(&reader.waker);
+        if reader.stop.as_mut().poll(&mut cx).is_ready() {
+            self.legs.remove(&ready.generation);
+            return true;
         }
-        let mut remaining = self.legs.len();
-        while remaining != 0 {
-            remaining -= 1;
-            self.next %= self.legs.len();
-            let reader = &mut self.legs[self.next];
-            if reader.stop.as_mut().poll(cx).is_ready() {
-                self.legs.swap_remove(self.next);
-                continue;
-            }
 
+        let retire = with_scratch(1, |scratch| {
             let mut metadata = [DatagramMetadata::empty()];
             let mut peer = [reader.peer];
             match reader.socket.poll_recv_from(
-                cx,
+                &mut cx,
                 &mut [IoSliceMut::new(scratch)],
                 &mut metadata,
                 &mut peer,
             ) {
-                Poll::Pending => self.next += 1,
-                Poll::Ready(Ok(_)) => {
+                Poll::Pending => false,
+                Poll::Ready(Ok(1)) => {
                     if metadata[0].validate(scratch.len()).is_ok()
                         && scoped_peer(peer[0], metadata[0].interface_index) == reader.peer
                     {
                         dispatch(
                             reader.peer,
-                            reader.generation,
+                            ready.generation,
                             &metadata[0],
                             &scratch[..metadata[0].len],
                         );
                     }
-                    self.next += 1;
-                    return true;
+                    // More packets can already be queued. Give other ready legs a turn first.
+                    ready.wake_by_ref();
+                    false
                 }
-                Poll::Ready(Err(_)) => {
-                    self.legs.swap_remove(self.next);
-                    // The weak sender falls back as soon as the reader releases the socket.
+                Poll::Ready(Err(error)) if sys::is_datagram_receive_error(&error) => {
+                    ready.wake_by_ref();
+                    false
                 }
+                Poll::Ready(_) => true,
             }
+        });
+        if retire {
+            // The weak sender falls back as soon as the reader releases the socket.
+            self.legs.remove(&ready.generation);
         }
-        false
+        true
     }
 }

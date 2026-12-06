@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import RamaAppleNEFFI
 import XCTest
 
 @testable import RamaAppleNetworkExtension
@@ -253,6 +254,67 @@ final class UdpFlowSessionIdleWatchdogTests: XCTestCase {
 
         XCTAssertEqual(fx.session.ctx.readState, .closed)
         XCTAssertEqual(fx.core.udpFlowCount, 0)
+    }
+
+    func testBorrowedReplyWinsAtIdleTimerAndPressureCommit() {
+        for pressure in [false, true] {
+            let fx = Fixture(idleTimeoutMs: 100_000)
+            let session = fx.session
+            let ready = DispatchSemaphore(value: 0)
+            let admitted = DispatchSemaphore(value: 0)
+            let checked = expectation(description: "idle decision reconciled")
+            let now = DispatchTime.now().uptimeNanoseconds
+            // Start the flow at a synthetic timestamp just past its deadline.
+            let expired = min(now, udpIdleTimeoutNanoseconds(session.idleTimeoutMs) + 1_000_000)
+            session.flowQueue.async {
+                let prior = max(1, now - expired)
+                session.installTerminate()
+                session.buildClientWritePump()
+                session.ctx.writer?.markOpened()
+                session.testMarkOpened(lastActivityNs: prior)
+                let waitForReply = {
+                    ready.signal()
+                    XCTAssertEqual(admitted.wait(timeout: .now() + 2), .success)
+                }
+                if pressure {
+                    let result = session.decidePressureEviction(nowNs: now, floorMs: 0) { close in
+                        waitForReply()
+                        return close() ? .committed : .spare
+                    }
+                    XCTAssertEqual(result, .spare)
+                } else {
+                    let fireAt = prior + udpIdleTimeoutNanoseconds(session.idleTimeoutMs)
+                    // Even when system uptime is shorter than the configured timeout,
+                    // the explicit fire timestamp drives the old activity to its deadline.
+                    session.testBeforeIdleTimerClose = waitForReply
+                    session.handleIdleTimerFire(nowUptimeNs: fireAt)
+                    session.testBeforeIdleTimerClose = nil
+                    XCTAssertNotNil(session.idleWork)
+                }
+                XCTAssertFalse(session.testIdleActivitySnapshot.closed)
+                XCTAssertGreaterThan(session.pressureLastActivityNs() ?? 0, prior)
+                checked.fulfill()
+            }
+            XCTAssertEqual(ready.wait(timeout: .now() + 2), .success)
+            let writer = fx.session.ctx.writer
+            let payload: [UInt8] = [42]
+            let host = Array("127.0.0.1".utf8)
+            payload.withUnsafeBufferPointer { bytes in
+                host.withUnsafeBufferPointer { name in
+                    writer?.enqueueBorrowed(
+                        RamaBytesView(ptr: bytes.baseAddress, len: bytes.count),
+                        peerView: RamaUdpPeerView(
+                            present: true, host_utf8: name.baseAddress, host_utf8_len: name.count,
+                            port: 53, scope_id: 0))
+                }
+            }
+            admitted.signal()
+            wait(for: [checked], timeout: 3)
+            fx.drainFlowQueue()
+            XCTAssertEqual(fx.flow.writtenBatches.count, 1)
+            session.ctx.terminate?(nil)
+            fx.drainFlowQueue()
+        }
     }
 
     func testReadCallbackRecordsActivityBeforeFlowQueueDispatch() {

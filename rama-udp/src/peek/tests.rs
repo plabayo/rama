@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::num::NonZeroUsize;
 
 use rama_core::{bytes::Bytes, io::Bridge};
@@ -72,6 +73,27 @@ async fn a_retained_datagram_larger_than_the_buffer_stays_queued() {
     let metadata = socket.recv(&mut large).await.unwrap();
     assert_eq!(&large[..metadata.len], b"twelve bytes");
     assert_eq!(socket.capabilities().min_receive_buffer_size, 0);
+}
+
+#[tokio::test]
+async fn retained_lengths_are_checked_against_owned_bytes_before_replay() {
+    let (socket, _peer) = pair();
+    let mut invalid = retained(b"short", None);
+    invalid.metadata.len = 10;
+    invalid.metadata.original_len = 10;
+    let mut truncated = retained(b"partial", None);
+    truncated.metadata.truncated = true;
+    truncated.metadata.original_len = 200;
+    let mut socket = PrefixedDatagramSocket::new(socket, [invalid, truncated.clone()]);
+    let mut buffer = [0xa5; 16];
+    let error = socket.recv(&mut buffer).await.unwrap_err();
+    assert_matches!(error, DatagramError::Io(error) if error.kind() == io::ErrorKind::InvalidData);
+    assert_eq!(buffer, [0xa5; 16]);
+
+    let metadata = socket.recv(&mut buffer).await.unwrap();
+    assert_eq!(metadata, truncated.metadata);
+    assert_eq!(&buffer[..metadata.len], truncated.payload.as_ref());
+    assert_eq!(buffer[metadata.len], 0xa5);
 }
 
 #[tokio::test]

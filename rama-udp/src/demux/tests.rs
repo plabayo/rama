@@ -1030,6 +1030,42 @@ fn inject_redirected(
         .unwrap();
 }
 
+#[tokio::test]
+async fn scoped_reply_destinations_are_distinct_and_cannot_use_an_unscoped_binder() {
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let local: SocketAddress = "[fe80::abcd]:8443".parse().unwrap();
+        let peer = client.local_addr().unwrap();
+        let mut keys = HashSet::default();
+        for index in [1, 2] {
+            let metadata = DatagramMetadata {
+                peer,
+                local,
+                original_destination: Some(local),
+                interface_index: Some(index),
+                ..DatagramMetadata::empty()
+            };
+            assert!(
+                keys.insert(Addresses::new(local, peer, metadata.interface_index).reply_address())
+            );
+            listener.inject_received(Vec::new(), metadata).unwrap();
+        }
+        let binder = MemoryBinder::new(peer);
+        let mut demux = DatagramDemux::new(listener, config()).with_reply_sockets(binder.clone());
+        demux.host = HostAddresses::with_source(|| Ok(Vec::new()));
+        let (mut sockets, drops) = serve_counted(demux);
+        settle(&drops, 2).await;
+        assert_eq!(drops.counts().no_reply_socket, 2);
+        assert!(binder.take().is_empty());
+        assert_eq!(
+            sockets.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty
+        );
+    })
+    .await
+    .unwrap();
+}
+
 /// A redirected datagram the listener cannot answer is answered from a socket bound at its
 /// destination, and what that socket receives joins the association.
 #[tokio::test]
@@ -2200,7 +2236,8 @@ async fn reply_staging_drops_a_full_batch_without_waiting() {
         socket.inject_received(b"staged".to_vec(), metadata).unwrap();
         metadata.segment_size = NonZeroUsize::new(2);
         socket.inject_received(b"group".to_vec(), metadata).unwrap();
-        let lease = replies.install(local, socket, &Scope::detached());
+        let address = ReplyAddress { local, zone: None };
+        let lease = replies.install(address, socket, &Scope::detached());
         let mut sender = far.create_sender();
         settle(&replies.reader.drops, 3).await;
         assert_eq!(replies.reader.drops.counts().reply_queue, 3);
@@ -2215,7 +2252,7 @@ async fn reply_staging_drops_a_full_batch_without_waiting() {
         assert!(matches!(incoming_rx.recv().await, Some(ReplyEvent::Datagram(..))));
         assert_eq!(held.queued(), 0);
         drop(lease);
-        assert!(matches!(incoming_rx.recv().await, Some(ReplyEvent::Retired(address)) if address == local));
+        assert!(matches!(incoming_rx.recv().await, Some(ReplyEvent::Retired(retired)) if retired == address));
     }).await.unwrap();
 }
 

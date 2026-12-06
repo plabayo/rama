@@ -94,6 +94,19 @@ impl Addresses {
             interface,
         }
     }
+
+    fn reply_address(self) -> ReplyAddress {
+        ReplyAddress {
+            local: self.local,
+            zone: self.interface.filter(|_| needs_zone(self.local.ip_addr)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplyAddress {
+    local: SocketAddress,
+    zone: Option<u32>,
 }
 
 /// IPv6 link-local unicast (fe80::/10), or multicast scoped to one interface or one
@@ -206,7 +219,8 @@ impl<S: DatagramSocket> DatagramDemux<S> {
     /// Associations addressed to one destination share its socket, which closes with the
     /// last of them and is read too, since redirection may deliver to it. The first
     /// datagram waits for a new bind and later datagrams to that destination are dropped
-    /// while the bind is pending. On Linux, a
+    /// while the bind is pending. Destinations that require an IPv6 zone cannot
+    /// be opened by this binder. On Linux, a
     /// [`UdpSocketFactory`](crate::UdpSocketFactory) binds such sockets when its
     /// [`SocketOptions`](rama_net::socket::SocketOptions) set `ip_transparent`,
     /// `ip_transparent_v6` and `reuse_address`.
@@ -424,7 +438,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             false
         };
 
-        if pending.destinations.contains(&addresses.local) {
+        if pending.destinations.contains(&addresses.reply_address()) {
             return Err(DropCause::ReplyPending);
         }
         let host = if needs_host {
@@ -478,13 +492,13 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                 self.open_or_bind(opening, reply.as_deref(), pending, context)
             }
             JobResult::Bound(result) => {
-                let local = opening.addresses.local;
+                let address = opening.addresses.reply_address();
                 let socket = result.map_err(|error| {
-                    tracing::debug!(%error, %local, "no datagram reply socket at destination");
+                    tracing::debug!(%error, local = %address.local, "no datagram reply socket at destination");
                     DropCause::NoReplySocket
                 })?;
                 let reply = reply.ok_or(DropCause::Unanswerable)?;
-                let lease = reply.install(local, socket, &context.scope);
+                let lease = reply.install(address, socket, &context.scope);
                 self.open(opening, Some(lease), context)
             }
         }
@@ -504,20 +518,23 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         if !opening.via_reply {
             return self.open(opening, None, context);
         }
-        let local = opening.addresses.local;
+        let address = opening.addresses.reply_address();
         let reply = reply.ok_or(DropCause::Unanswerable)?;
-        if let Some(bound) = reply.bound.get(&local) {
+        if let Some(bound) = reply.bound.get(&address) {
             let lease = bound.upgrade().ok_or(DropCause::ReplyPending)?;
             return self.open(opening, Some(lease), context);
+        }
+        // The reply binder takes a SocketAddress, which cannot carry an IPv6 zone.
+        if needs_zone(address.local.ip_addr) {
+            return Err(DropCause::NoReplySocket);
         }
         if reply.bound.len() + pending.openings.len() >= self.config.associations.get() {
             return Err(DropCause::ReplyPending);
         }
         let bind = reply.bind.clone();
-        pending.start(
-            opening,
-            async move { JobResult::Bound(bind.serve(local).await) },
-        )
+        pending.start(opening, async move {
+            JobResult::Bound(bind.serve(address.local).await)
+        })
     }
 
     fn open<Svc>(
@@ -679,7 +696,7 @@ enum JobResult<S> {
 
 struct Pending<S> {
     limit: usize,
-    destinations: HashSet<SocketAddress>,
+    destinations: HashSet<ReplyAddress>,
     openings: HashMap<Id, Opening>,
     jobs: JoinSet<JobResult<S>>,
 }
@@ -707,14 +724,14 @@ impl<S: Send + 'static> Pending<S> {
             return Err(DropCause::ReplyPending);
         }
         let task = self.jobs.spawn(job);
-        self.destinations.insert(opening.addresses.local);
+        self.destinations.insert(opening.addresses.reply_address());
         self.openings.insert(task.id(), opening);
         Ok(())
     }
 
     fn take(&mut self, id: Id) -> Option<Opening> {
         let opening = self.openings.remove(&id)?;
-        self.destinations.remove(&opening.addresses.local);
+        self.destinations.remove(&opening.addresses.reply_address());
         Some(opening)
     }
 }

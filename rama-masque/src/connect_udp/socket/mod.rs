@@ -710,6 +710,14 @@ where
         Poll::Ready(Ok(1))
     }
 
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        _limit: std::num::NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.poll_payload(cx).map_ok(|_| 1)
+    }
+
     fn capabilities(&self) -> DatagramCapabilities {
         tunnel_capabilities(self.shared.native.as_ref(), self.shared.proxy_packet_size)
     }

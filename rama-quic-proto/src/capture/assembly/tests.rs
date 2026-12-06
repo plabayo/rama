@@ -101,7 +101,7 @@ fn only_a_client_hello_is_assembled() {
     not_hello[0] = 0x02;
     assert_matches!(
         assemble(&[(0, &not_hello)], &CaptureLimits::default()),
-        Err(CaptureError::Malformed("expected ClientHello"))
+        Err(CaptureError::InvalidClientHelloHeader)
     );
 }
 
@@ -209,7 +209,7 @@ fn header_split_across_sparse_crypto_fragments_enforces_shared_limits() {
     ));
     assert!(matches!(
         assemble(&[(0, &[1, 0, 0, 0])], &relaxed),
-        Err(CaptureError::Malformed("expected ClientHello"))
+        Err(CaptureError::InvalidClientHelloHeader)
     ));
 }
 

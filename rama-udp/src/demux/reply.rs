@@ -10,7 +10,7 @@ use rama_core::{
 use rama_net::address::SocketAddress;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{DemuxDrops, DropCause, OpeningPacket, ReceiveBatch};
+use super::{DemuxDrops, DropCause, OpeningPacket, ReceiveBatch, ReplyAddress};
 use crate::{
     DatagramCapabilities, DatagramSocket, QueueBudgetReservation, RetainedDatagram,
     SharedQueueBudget, channel::budget::QueueBudgets,
@@ -27,20 +27,13 @@ pub(super) type ReplyLease<T> = Arc<Bound<T>>;
 pub(super) struct ReplySockets<S: DatagramSocket> {
     pub(super) bind: BoxService<SocketAddress, S, BoxError>,
     // Only the listener writes the table. The reader retires its entry after closing.
-    pub(super) bound: HashMap<SocketAddress, Weak<Bound<S::Sender>>>,
+    pub(super) bound: HashMap<ReplyAddress, Weak<Bound<S::Sender>>>,
     pub(super) reader: Reader,
 }
 
-#[cfg_attr(
-    target_pointer_width = "64",
-    expect(
-        clippy::large_enum_variant,
-        reason = "keep the bounded datagram event inline to avoid a per-packet allocation"
-    )
-)]
 pub(super) enum ReplyEvent {
     Datagram(OpeningPacket, QueueBudgetReservation),
-    Retired(SocketAddress),
+    Retired(ReplyAddress),
 }
 
 #[derive(Clone)]
@@ -56,7 +49,7 @@ pub(super) struct Reader {
 impl<S: DatagramSocket> ReplySockets<S> {
     pub(super) fn install(
         &mut self,
-        local: SocketAddress,
+        address: ReplyAddress,
         socket: S,
         scope: &Scope,
     ) -> ReplyLease<S::Sender> {
@@ -66,11 +59,11 @@ impl<S: DatagramSocket> ReplySockets<S> {
             receive: socket.capabilities(),
             _stop: stop,
         });
-        self.bound.insert(local, Arc::downgrade(&lease));
+        self.bound.insert(address, Arc::downgrade(&lease));
         let reader = self.reader.clone();
         scope.spawn_task(async move {
-            read(socket, local, &reader, &mut stopped).await;
-            let _retired = reader.incoming.send(ReplyEvent::Retired(local));
+            read(socket, address, &reader, &mut stopped).await;
+            let _retired = reader.incoming.send(ReplyEvent::Retired(address));
         });
         lease
     }
@@ -78,10 +71,11 @@ impl<S: DatagramSocket> ReplySockets<S> {
 
 async fn read<S: DatagramSocket>(
     mut socket: S,
-    local: SocketAddress,
+    address: ReplyAddress,
     reader: &Reader,
     stopped: &mut oneshot::Receiver<()>,
 ) {
+    let local = address.local;
     let mut buffer = ReceiveBatch::new(
         reader.receive_bytes,
         socket.capabilities().max_receive_batch,
@@ -129,6 +123,7 @@ async fn read<S: DatagramSocket>(
                 }
             };
             metadata.local = local;
+            metadata.interface_index = address.zone.or(metadata.interface_index);
             metadata.original_destination = Some(local);
             let packet = OpeningPacket {
                 datagram: RetainedDatagram {

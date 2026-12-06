@@ -42,6 +42,5 @@ pub mod linux;
 #[cfg_attr(docsrs, doc(cfg(target_os = "windows")))]
 pub mod windows;
 
-#[cfg(all(test, unix))]
-#[path = "windows/compartment/mod.rs"]
-mod compartment_worker_tests;
+#[cfg(any(windows, all(test, unix)))]
+mod compartment;

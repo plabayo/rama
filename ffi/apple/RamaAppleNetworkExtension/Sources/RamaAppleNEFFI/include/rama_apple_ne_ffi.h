@@ -78,6 +78,16 @@ uint64_t rama_writer_budget_atomic_fetch_add_relaxed(
     uint64_t value
 );
 
+// UDP idle activity packs the flow state and uptime in one lock-free word.
+#define RAMA_UDP_IDLE_ACTIVITY_OPENED 0x4000000000000000ULL
+#define RAMA_UDP_IDLE_ACTIVITY_CLOSED 0x8000000000000000ULL
+bool rama_udp_idle_activity_record(
+    RamaWriterBudgetAtomic* atomic,
+    uint64_t uptime_ns,
+    bool mark_open
+);
+void rama_udp_idle_activity_record_now(RamaWriterBudgetAtomic* atomic);
+
 /// Borrowed byte view.
 ///
 /// Ownership is retained by the caller. `ptr` may be NULL only if `len == 0`.
