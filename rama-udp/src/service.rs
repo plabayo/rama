@@ -57,7 +57,7 @@ impl UdpSocketConfig {
     /// Create a socket with these options and connect it to `peer`.
     ///
     /// Without a configured local address the socket binds the wildcard of the peer's family.
-    pub(crate) fn connect(&self, peer: SocketAddr) -> Result<UdpPacketSocket, DatagramError> {
+    pub(crate) async fn connect(&self, peer: SocketAddr) -> Result<UdpPacketSocket, DatagramError> {
         let mut options = self.socket_options.clone();
         options.address.get_or_insert_with(|| {
             if peer.is_ipv4() {
@@ -68,7 +68,7 @@ impl UdpSocketConfig {
         });
         options.r#type = Type::Datagram;
         options.protocol = Some(Protocol::UDP);
-        let socket = options.try_build_socket(Domain::from(peer))?;
+        let socket = options.try_build_socket_async(Domain::from(peer)).await?;
         socket.connect(&peer.into())?;
         self.prepare_socket(socket, &options)
     }
@@ -346,7 +346,9 @@ impl UdpSocketFactory {
         }
         options.r#type = Type::Datagram;
         options.protocol = Some(Protocol::UDP);
-        let socket = options.try_build_socket(Domain::from(address))?;
+        let socket = options
+            .try_build_socket_async(Domain::from(address))
+            .await?;
         #[cfg(target_vendor = "apple")]
         {
             if address.ip_addr.is_ipv6() && address.ip_addr.is_unspecified() && !socket.only_v6()? {

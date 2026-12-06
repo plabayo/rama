@@ -56,6 +56,7 @@ impl Service<ConnectRequest> for UdpConnector {
         let conn = self
             .config
             .connect(peer)
+            .await
             .context("udp connector socket")
             .context_field("peer", peer)?;
         tracing::trace!("udp connector connected to IP address: {peer}");

@@ -134,3 +134,7 @@ tokio-test = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "windows_compartment_probe"
+required-features = ["std"]

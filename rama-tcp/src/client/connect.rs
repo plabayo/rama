@@ -8,7 +8,10 @@ use rama_net::mode::ConnectIpMode;
 use rama_net::socket::tcp::{DEFAULT_NOTSENT_LOWAT, set_tcp_notsent_lowat};
 use rama_net::{address::SocketAddress, socket::SocketOptions};
 use rama_utils::macros::error::static_str_error;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{SocketAddr, SocketAddrV4},
+    sync::Arc,
+};
 use tokio::net::{TcpSocket, TcpStream as TokioTcpStream};
 
 use crate::TcpStream;
@@ -133,10 +136,10 @@ async fn tcp_connect_with_socket_opts_async(
     opts: &SocketOptions,
     addr: SocketAddr,
 ) -> Result<TcpStream, BoxError> {
-    // dial canonical (RFC 4291, Section 2.5.5.2) — the socket family derives from it
-    let addr = addr.into_canonical_ip_addr();
+    let addr = canonical_socket_target(addr);
     let socket = opts
-        .try_build_socket(addr.into())
+        .try_build_socket_async(addr.into())
+        .await
         .context("try to build TCP socket's underlying OS socket")?;
     socket
         .set_nonblocking(true)
@@ -156,6 +159,16 @@ async fn tcp_connect_with_socket_opts_async(
     refuse_self_connect(&stream.stream).context("connect to the provided socket addr")?;
 
     Ok(stream)
+}
+
+fn canonical_socket_target(addr: SocketAddr) -> SocketAddr {
+    // Keep the scope of native IPv6 targets, especially on an explicitly routed socket.
+    if let SocketAddr::V6(v6) = addr
+        && let Some(v4) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddrV4::new(v4, v6.port()).into();
+    }
+    addr
 }
 
 /// A dial to a local port without a listener can be given that port as its source and
@@ -584,5 +597,15 @@ mod unix_windows_tests {
             .nodelay()
             .unwrap();
         assert_eq!(connected_nodelay(with(None)).await, os_default);
+    }
+
+    #[test]
+    fn configured_tcp_target_preserves_ipv6_scope() {
+        let target = "[fe80::1%12]:443".parse().unwrap();
+        assert_eq!(canonical_socket_target(target), target);
+        assert_eq!(
+            canonical_socket_target("[::ffff:127.0.0.1%12]:443".parse().unwrap()),
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap()
+        );
     }
 }

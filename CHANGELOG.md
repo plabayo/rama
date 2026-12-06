@@ -845,11 +845,6 @@ as a compiled, compressed binary, so loading it only decodes.
 
 ### Added
 
-* **UDP associations**: `DatagramSocketExt::with_idle_timeout` tracks accepted traffic in both
-  directions, with a default of 30 seconds before bidirectional activity and 120 seconds after.
-  `DatagramSocket::poll_discard` and `rama::udp::proxy::drain_until_idle` consume receive entries
-  for blocked flows, dropping queued payloads directly where supported.
-
 * **QUIC** (`rama-quic`, `rama-quic-proto`, feature `quic`):
   * Added a native QUIC transport for clients and servers: QUIC v1 and v2 with
     compatible version negotiation, streams and RFC 9221 datagrams, session
@@ -954,6 +949,16 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):
+  * `DatagramSocketExt::with_idle_timeout` tracks accepted traffic in both
+    directions: 30 s until both directions made progress, 120 s after.
+    `DatagramSocket::poll_discard` and `proxy::drain_until_idle` consume
+    receive entries of blocked flows, dropping queued payloads directly
+    where supported.
+  * Windows `SocketOptions::interface_index` selects the outbound unicast
+    interface and scopes link-local IPv6 binds. `SocketOptions::compartment`
+    with `try_build_socket_async` opens IP sockets in another network
+    compartment, also through the UDP packet socket factory and the
+    configured TCP and UDP connectors.
   * Linux UDP packet sockets can opt into `DatagramMetadata::mark` with
     `UdpSocketConfig::with_receive_mark(true)` and probe per-datagram send
     marks with `with_send_mark(true)`. Use `SendDatagram::with_mark` for one
