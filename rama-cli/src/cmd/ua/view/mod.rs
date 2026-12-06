@@ -39,17 +39,16 @@ pub(super) struct ViewCommand {
 
 pub(super) async fn run(command: ViewCommand) -> Result<(), BoxError> {
     if command.json {
-        let bytes = if command.embedded {
-            tokio::task::spawn_blocking(source::embedded_json).await??
-        } else {
-            let path = command.path.ok_or_else(|| {
-                BoxError::from_static_str("JSON inspection requires a file or --embedded")
-            })?;
-            tokio::task::spawn_blocking(move || {
-                inspect::archive_json(&source::read_profile_file(path)?, command.authorized)
-            })
-            .await??
-        };
+        if command.embedded {
+            return tokio::task::spawn_blocking(|| source::embedded_json(io::stdout())).await?;
+        }
+        let path = command.path.ok_or_else(|| {
+            BoxError::from_static_str("JSON inspection requires a file or --embedded")
+        })?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            inspect::archive_json(&source::read_profile_file(path)?, command.authorized)
+        })
+        .await??;
         io::stdout().lock().write_all(&bytes)?;
         return Ok(());
     }

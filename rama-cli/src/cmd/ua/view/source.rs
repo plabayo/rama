@@ -17,8 +17,14 @@ use rama::{
         },
         model::ua::UserAgentProfile,
     },
+    utils::fs::TempDir,
 };
-use std::{fmt::Write as _, fs::File, io::Read as _, path::PathBuf};
+use std::{
+    fmt::Write as _,
+    fs::File,
+    io::{self, BufWriter, Read as _, Seek as _, Write},
+    path::PathBuf,
+};
 
 /// Loaded summaries and the description of their file or database partition.
 pub(super) struct Overview {
@@ -92,11 +98,25 @@ pub(super) async fn load(
 }
 
 /// Decoded captures of the profiles compiled into this build.
-pub(super) fn embedded_json() -> Result<Vec<u8>, BoxError> {
-    let profiles: Vec<_> = try_load_embedded_profiles()?
-        .filter_map(|profile| profile.captured)
-        .collect();
-    super::inspect::profiles_json(profiles.iter().map(|profile| &**profile))
+pub(super) fn embedded_json(mut output: impl Write) -> Result<(), BoxError> {
+    // The full built-in set can exceed the in-memory inspection budget.
+    // Stage it privately so a serialization error leaves stdout untouched.
+    let directory = TempDir::new_sync()?;
+    let mut file = directory.anonymous_file_sync()?;
+    {
+        let profiles: Vec<_> = try_load_embedded_profiles()?
+            .filter_map(|profile| profile.captured)
+            .collect();
+        let mut buffer = BufWriter::new(&mut file);
+        super::inspect::write_profiles_json(
+            &mut buffer,
+            profiles.iter().map(|profile| &**profile),
+        )?;
+        buffer.flush()?;
+    }
+    file.rewind()?;
+    io::copy(&mut file, &mut output)?;
+    Ok(())
 }
 
 /// The profiles compiled into this build, as `rama send --emulate` uses them by default.
@@ -154,7 +174,7 @@ fn file_rows(path: PathBuf, authorized: bool) -> Result<Vec<Row>, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rama::{ua::profile::format::input::UserAgentProfileInput, utils::fs::TempDir};
+    use rama::ua::profile::format::input::UserAgentProfileInput;
     #[test]
     fn viewer_loads_partial_profiles_and_escapes_terminal_controls() {
         let directory = TempDir::new_sync().unwrap();
