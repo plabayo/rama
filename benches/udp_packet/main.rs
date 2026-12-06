@@ -350,7 +350,6 @@ fn forwarding_recovery_idle(bencher: divan::Bencher, enabled: bool) {
     let _cancelled = runtime.block_on(forwarding);
 }
 
-#[divan::bench_group]
 mod drain;
 
 fn report_rtt(label: &str, transfer: &mut impl FnMut()) {
