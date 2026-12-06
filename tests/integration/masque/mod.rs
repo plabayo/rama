@@ -1480,7 +1480,7 @@ async fn quic_mitm_with(
         async move {
             let name = input.peeked.client_hello.ext_server_domain().cloned();
             if name.is_some_and(|name| name.as_str() == "localhost") {
-                terminate.serve(input).await
+                terminate.serve(input).await.map_err(BoxError::from)
             } else {
                 forward.serve(input.input).await.map_err(BoxError::from)
             }

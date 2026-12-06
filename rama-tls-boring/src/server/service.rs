@@ -16,6 +16,7 @@ use rama_net::{
     tls::{ApplicationProtocol, ServerName},
 };
 use rama_tls::{
+    SecureTransport,
     client::NegotiatedTlsParameters,
     keylog::KeyLogLease,
     server::{CertificateIdentity, TlsServerConfig, publish_server_client_hellos},
@@ -27,10 +28,7 @@ use super::{
     acceptor_data::{ConnectionState, bind_connection, prepare_server_cert_issuer},
     config::{BoringServerEchKeys, BoringTlsAcceptorConfig, BoringTlsAuth},
 };
-use crate::{
-    TlsStream, handshake_error::io_error_cause, type_conversion::peer_certificate_chain,
-    types::SecureTransport,
-};
+use crate::{TlsStream, handshake_error::io_error_cause, type_conversion::peer_certificate_chain};
 
 /// A [`Service`] which accepts TLS connections and delegates the underlying transport
 /// stream to the given service.

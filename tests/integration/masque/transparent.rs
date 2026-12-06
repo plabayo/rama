@@ -54,7 +54,7 @@ pub(crate) async fn transparent(proxy: SocketAddress, intercepted: bool) -> (Soc
         let quic = quic.clone();
         async move {
             if intercepted {
-                quic.serve(input).await
+                quic.serve(input).await.map_err(BoxError::from)
             } else {
                 forward.serve(input.input).await.map_err(BoxError::from)
             }

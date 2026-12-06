@@ -132,11 +132,8 @@ where
         match self.handshake_timeout {
             Some(deadline) => tokio::time::timeout(deadline, handshake)
                 .await
-                .map_err(|error| TlsMitmRelayError {
-                    kind: TlsMitmRelayErrorKind::Timeout,
-                    connector_target: None,
-                    sni: None,
-                    inner: error.into(),
+                .map_err(|error| {
+                    TlsMitmRelayError::new(TlsMitmRelayErrorKind::Timeout, error, None, None)
                 })?,
             None => handshake.await,
         }
@@ -260,6 +257,8 @@ where
                 "tls mitm client auth: preselected egress sessions can bypass authentication",
             )));
         }
+        let authenticates_server =
+            data.server_verify_mode != rama_tls::client::ServerVerifyMode::Disable;
         let server_name = data.server_name.clone();
         let store_chain = data.store_server_certificate_chain;
         // The ingress answers its client as the origin answers the egress.
@@ -354,7 +353,7 @@ where
                     .serve(TlsMitmClientAuthInput {
                         request,
                         extensions,
-                        server_name,
+                        server_name: server_name.clone(),
                         server_certificate: snapshot.cert.clone(),
                     })
                     .await
@@ -486,6 +485,11 @@ where
             }
             egress.extensions().insert(params);
         }
+        egress
+            .extensions()
+            .insert(rama_tls::client::TlsServerAuthentication(
+                authenticates_server.then_some(server_name).flatten(),
+            ));
         let ingress = TlsStream::new(ingress);
         ingress.extensions().insert(ingress_params);
         for extensions in [ingress.extensions(), egress.extensions()] {

@@ -170,24 +170,27 @@ impl Incoming {
         self.client_hello_message()
             .await
             .map(ClientHelloMessage::into_client_hello)
+            .map_err(AcceptFailure::into_connection_error)
     }
 
-    async fn client_hello_message(&self) -> Result<ClientHelloMessage, ConnectionError> {
+    async fn client_hello_message(&self) -> Result<ClientHelloMessage, AcceptFailure> {
         let state = self.state();
         let deadline = tokio::time::Instant::from_std(state.inner.deadline());
         loop {
             if state.inner.is_expired() {
-                return Err(ConnectionError::TimedOut);
+                return Err(AcceptFailure::Pending(ConnectionError::TimedOut));
             }
-            let (peek, seen) = state.endpoint.client_hello_progress(&state.inner)?;
+            let (peek, seen) = state
+                .endpoint
+                .client_hello_progress(&state.inner)
+                .map_err(AcceptFailure::Pending)?;
             match peek {
                 ClientHelloPeek::Complete(message) => return Ok(message),
                 ClientHelloPeek::Incomplete => {}
                 ClientHelloPeek::Invalid => {
-                    return Err(ConnectionError::TransportError(
-                        TransportError::PROTOCOL_VIOLATION("unreadable ClientHello"),
-                    ));
+                    return Err(AcceptFailure::Pending(unreadable_client_hello()));
                 }
+                ClientHelloPeek::InvalidTls => return Err(AcceptFailure::ClientHello),
             }
             let progress = state.inner.progress();
             let progressed = std::future::poll_fn(|cx| {
@@ -199,7 +202,7 @@ impl Incoming {
                 }
             });
             if tokio::time::timeout_at(deadline, progressed).await.is_err() {
-                return Err(ConnectionError::TimedOut);
+                return Err(AcceptFailure::Pending(ConnectionError::TimedOut));
             }
         }
     }
@@ -242,50 +245,66 @@ impl Incoming {
         stop: impl Future<Output = ()>,
     ) -> Result<IncomingOutcome, ConnectionError> {
         let mut stop = pin!(stop);
-        let Some(admitted) = self.state().inner.resolving().cloned() else {
-            return connect_unless(self.accept()?, stop)
+        match self
+            .start(true, stop.as_mut())
+            .await
+            .map_err(AcceptFailure::into_connection_error)?
+        {
+            Some(connecting) => connect_unless(connecting, stop)
                 .await
-                .map(IncomingOutcome::Accepted);
+                .map(IncomingOutcome::Accepted),
+            None => Ok(IncomingOutcome::Retried),
+        }
+    }
+
+    #[cfg(feature = "boring")]
+    pub(crate) async fn accept_for_relay(
+        self,
+        validate_address: bool,
+    ) -> Result<IncomingOutcome, AcceptFailure> {
+        match self
+            .start(validate_address, pin!(std::future::pending()))
+            .await?
+        {
+            Some(mut connecting) => connecting
+                .establish()
+                .await
+                .map(IncomingOutcome::Accepted)
+                .map_err(AcceptFailure::Handshake),
+            None => Ok(IncomingOutcome::Retried),
+        }
+    }
+
+    async fn start(
+        self,
+        validate_address: bool,
+        mut stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Option<Connecting>, AcceptFailure> {
+        let Some(admitted) = self.state().inner.resolving().cloned() else {
+            return self.accept().map(Some).map_err(AcceptFailure::Start);
         };
         let ServerCrypto::Resolver(resolver) = &admitted.crypto else {
-            return connect_unless(self.accept_with(admitted)?, stop)
-                .await
-                .map(IncomingOutcome::Accepted);
+            return self
+                .accept_with(admitted)
+                .map(Some)
+                .map_err(AcceptFailure::Start);
         };
-        // Dropping this attempt before it is accepted refuses it.
-        let looked_up = tokio::select! {
-            biased;
-            () = stop.as_mut() => return Err(ConnectionError::LocallyClosed),
-            looked_up = self.look_up(resolver) => looked_up,
-        };
-        let resolved = match looked_up? {
-            ServerConfigResolution::Ready(config) => config,
-            ServerConfigResolution::Pending(work) => {
-                if !self.remote_address_validated() {
-                    // The work is dropped unpolled: none of it runs for an unproven address.
-                    return match self.retry() {
-                        Ok(()) => Ok(IncomingOutcome::Retried),
-                        Err(error) => {
-                            tracing::warn!(%error, "QUIC: unvalidated attempt dropped");
-                            error.into_incoming().ignore();
-                            Err(ConnectionError::TransportError(
-                                TransportError::CONNECTION_REFUSED("client address unvalidated"),
-                            ))
-                        }
-                    };
+        let resolved = self
+            .resolve(resolver, validate_address, stop.as_mut())
+            .await?;
+        let Some(resolved) = resolved else {
+            return match self.retry() {
+                Ok(()) => Ok(None),
+                Err(error) => {
+                    tracing::warn!(%error, "QUIC: unvalidated attempt dropped");
+                    error.into_incoming().ignore();
+                    Err(AcceptFailure::Pending(
+                        TransportError::CONNECTION_REFUSED("client address unvalidated").into(),
+                    ))
                 }
-                tokio::select! {
-                    biased;
-                    () = stop.as_mut() => return Err(ConnectionError::LocallyClosed),
-                    resolved = self.until_retired(work) => resolved?,
-                }
-            }
+            };
         };
-        let mut config = (*admitted).clone();
-        config.crypto = ServerCrypto::Fixed(resolved);
-        connect_unless(self.accept_with(Arc::new(config))?, stop)
-            .await
-            .map(IncomingOutcome::Accepted)
+        self.accept_resolved(&admitted, resolved).map(Some)
     }
 
     async fn resolve_and_accept(
@@ -295,52 +314,105 @@ impl Incoming {
         let ServerCrypto::Resolver(resolver) = &admitted.crypto else {
             return self.accept_with(admitted)?.await;
         };
-        let resolved = match self.look_up(resolver).await? {
-            ServerConfigResolution::Ready(config) => config,
-            ServerConfigResolution::Pending(work) => self.until_retired(work).await?,
+        let Some(resolved) = self
+            .resolve(resolver, false, pin!(std::future::pending()))
+            .await
+            .map_err(AcceptFailure::into_connection_error)?
+        else {
+            return Err(
+                TransportError::CONNECTION_REFUSED("server configuration unresolved").into(),
+            );
         };
-        self.accept_resolved(&admitted, resolved).await
+        self.accept_resolved(&admitted, resolved)
+            .map_err(AcceptFailure::into_connection_error)?
+            .await
     }
 
-    /// Look up this attempt's TLS configuration from its whole ClientHello.
+    async fn resolve(
+        &self,
+        resolver: &Arc<dyn ServerConfigResolver>,
+        validate_address: bool,
+        mut stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Option<Arc<dyn crypto::ServerConfig>>, AcceptFailure> {
+        let looked_up = tokio::select! {
+            biased;
+            () = stop.as_mut() => return Err(AcceptFailure::Pending(ConnectionError::LocallyClosed)),
+            resolved = self.look_up(resolver) => resolved?,
+        };
+        match looked_up {
+            ServerConfigResolution::Ready(config) => Ok(Some(config)),
+            ServerConfigResolution::Pending(_)
+                if validate_address && !self.remote_address_validated() =>
+            {
+                Ok(None)
+            }
+            ServerConfigResolution::Pending(work) => tokio::select! {
+                biased;
+                () = stop.as_mut() => Err(AcceptFailure::Pending(ConnectionError::LocallyClosed)),
+                resolved = self.until_retired(work) => resolved.map(Some),
+            },
+        }
+    }
+
     async fn look_up(
         &self,
         resolver: &Arc<dyn ServerConfigResolver>,
-    ) -> Result<ServerConfigResolution, ConnectionError> {
+    ) -> Result<ServerConfigResolution, AcceptFailure> {
         let client_hello = self.client_hello_message().await?;
         self.until_retired(resolver.clone().resolve(client_hello))
             .await
     }
 
-    /// Run `resolving` until it settles, or this attempt expires or its endpoint closes: a
-    /// stalled issuer must not hold the attempt, nor the endpoint's shutdown.
-    ///
-    /// A failure drops the attempt, which refuses it.
+    /// The attempt is refused on drop, including during cancellation.
     async fn until_retired<T>(
         &self,
         resolving: impl Future<Output = Result<T, BoxError>>,
-    ) -> Result<T, ConnectionError> {
+    ) -> Result<T, AcceptFailure> {
         tokio::select! {
             biased;
-            error = self.retirement() => Err(error),
-            resolved = resolving => resolved.map_err(|error| {
-                tracing::warn!(%error, "QUIC: resolve server TLS configuration from ClientHello");
-                ConnectionError::TransportError(TransportError::CONNECTION_REFUSED(
-                    "server configuration unresolved",
-                ))
-            }),
+            error = self.retirement() => Err(AcceptFailure::Pending(error)),
+            resolved = resolving => resolved.map_err(AcceptFailure::Resolver),
         }
     }
 
-    async fn accept_resolved(
+    fn accept_resolved(
         self,
         admitted: &ServerConfig,
         resolved: Arc<dyn crypto::ServerConfig>,
-    ) -> Result<Connection, ConnectionError> {
+    ) -> Result<Connecting, AcceptFailure> {
         let mut config = admitted.clone();
         config.crypto = ServerCrypto::Fixed(resolved);
-        self.accept_with(Arc::new(config))?.await
+        self.accept_with(Arc::new(config))
+            .map_err(AcceptFailure::Start)
     }
+}
+
+pub(crate) enum AcceptFailure {
+    Pending(ConnectionError),
+    ClientHello,
+    Resolver(BoxError),
+    Start(ConnectionError),
+    #[cfg(feature = "boring")]
+    Handshake(super::connection::HandshakeFailure),
+}
+
+impl AcceptFailure {
+    fn into_connection_error(self) -> ConnectionError {
+        match self {
+            Self::Pending(error) | Self::Start(error) => error,
+            Self::ClientHello => unreadable_client_hello(),
+            #[cfg(feature = "boring")]
+            Self::Handshake(failure) => failure.error,
+            Self::Resolver(error) => {
+                tracing::warn!(%error, "QUIC: resolve server TLS configuration from ClientHello");
+                TransportError::CONNECTION_REFUSED("server configuration unresolved").into()
+            }
+        }
+    }
+}
+
+pub(crate) fn unreadable_client_hello() -> ConnectionError {
+    TransportError::PROTOCOL_VIOLATION("unreadable ClientHello").into()
 }
 
 /// Await `connecting`, refusing it once `stop` completes.

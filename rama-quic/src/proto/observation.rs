@@ -246,7 +246,7 @@ impl ServerObservation {
             return;
         }
         let peek = self.hello.peek();
-        if matches!(peek, ClientHelloPeek::Invalid) {
+        if matches!(peek, ClientHelloPeek::Invalid | ClientHelloPeek::InvalidTls) {
             self.done = true;
         }
         if let ClientHelloPeek::Complete(message) = peek {

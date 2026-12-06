@@ -1,3 +1,4 @@
+mod egress_authority;
 mod proxy_connect;
 mod spin;
 

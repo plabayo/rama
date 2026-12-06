@@ -29,6 +29,8 @@ pub(crate) enum ClientHelloPeek {
     /// Bytes that cannot become a ClientHello within the assembly's configured limit, or that
     /// contradict each other.
     Invalid,
+    /// The assembled TLS handshake message is not a ClientHello.
+    InvalidTls,
 }
 
 /// The start of a pending attempt's CRYPTO stream, taken in packet by packet.
@@ -86,7 +88,7 @@ impl HelloAssembly {
                 ClientHelloMessage::new(Bytes::copy_from_slice(message), hello),
             ),
             ClientHelloHandshakePrefix::Incomplete | ClientHelloHandshakePrefix::Invalid => {
-                ClientHelloPeek::Invalid
+                ClientHelloPeek::InvalidTls
             }
         }
     }
@@ -177,7 +179,7 @@ mod tests {
         match assembly.peek() {
             ClientHelloPeek::Complete(message) => message.message().to_vec(),
             ClientHelloPeek::Incomplete => panic!("incomplete"),
-            ClientHelloPeek::Invalid => panic!("invalid"),
+            ClientHelloPeek::Invalid | ClientHelloPeek::InvalidTls => panic!("invalid"),
         }
     }
 

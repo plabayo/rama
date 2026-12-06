@@ -514,6 +514,8 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   `ServerTrustSource::native_roots()` and `platform_verifier()`, and match them
   as `Native(_)` and `Platform(_)`. The HTTP layer's `TimeoutError` became
   `rama::error::TimeoutError` (#1146, #1228, #1276, #1347, #1367).
+  The `types` modules of `rama-tls-boring` and `rama-tls-rustls` were
+  removed; import those types from `rama::tls` (or `rama_tls`).
 * **`SocketInfo`** is a shared cell that QUIC updates after connection
   migration, so it is no longer `Clone`. Copy `info.address_pair()` (a
   `SocketAddresses` value) where you cloned it before; `local_addr()` and
@@ -529,6 +531,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   client certificate and no client-auth policy is set, applies a 30 s handshake
   deadline (`without_handshake_timeout()` to opt out), and
   `TlsMitmRelayErrorKind` gained `ClientAuth` and `Timeout`.
+  QUIC MITM relays return the same `TlsMitmRelayError`, built with
+  `TlsMitmRelayError::new` and classified with
+  `HandshakeRelayClassification::from_tls_alert` or `from_boring_reasons`.
   `parse_client_hello_handshake` rejects trailing bytes (#1209, #1234, #1303,
   #1313).
 * **TLS keylog sinks**: `KeyLogSink` has two new required methods, `acquire`
@@ -971,6 +976,10 @@ as a compiled, compressed binary, so loading it only decodes.
     before a TCP reset on Windows, and bounded lingering close for HTTP/1
     servers and `IoForwardService` (#1212).
 * **TLS, ECH and trust**:
+  * QUIC MITM confirms the upstream handshake before handover, and QUIC and
+    BoringSSL TCP MITM publish `TlsServerAuthentication` on egress. HTTP/3
+    relays can bind to that verified origin with
+    `Http3MitmRelay::with_egress_bound_authority`.
   * Added Encrypted Client Hello on BoringSSL, over TCP and QUIC. Clients take
     configurations from HTTPS discovery, `TargetEchConfigLayer` or
     preknowledge, choose opportunistic or required use with `EchRequirement`,
