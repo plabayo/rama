@@ -152,7 +152,7 @@ impl<S: DatagramSocket> DatagramSocket for DatagramIo<S> {
         (**self).capabilities()
     }
 
-    #[inline]
+    #[inline(always)]
     fn poll_discard(
         &mut self,
         cx: &mut Context<'_>,
@@ -254,6 +254,7 @@ pub trait DatagramSocketExt: DatagramSocket + private::DatagramSocketExtSealed {
     /// Close the receive side of this dedicated association after inactivity.
     ///
     /// Successful receives and accepted replies both refresh the deadline.
+    #[inline(always)]
     fn with_idle_timeout(self, timeout: impl Into<DatagramIdleTimeout>) -> IdleDatagramSocket<Self>
     where
         Self: Sized,

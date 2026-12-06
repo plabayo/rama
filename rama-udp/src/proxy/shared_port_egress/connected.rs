@@ -49,10 +49,12 @@ struct ReadyLeg {
 }
 
 impl Wake for ReadyLeg {
+    #[inline(always)]
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
+    #[inline(always)]
     fn wake_by_ref(self: &Arc<Self>) {
         if !self.queued.swap(true, Ordering::AcqRel)
             && let Some(queue) = self.queue.upgrade()
@@ -162,6 +164,7 @@ impl Leg {
 }
 
 impl Drop for Leg {
+    #[inline(always)]
     fn drop(&mut self) {
         self.stop.cancel();
     }

@@ -4,10 +4,10 @@ use std::{
     os::fd::{AsFd, AsRawFd},
 };
 
-use rama_net::socket::core::{Domain, Protocol, SockAddr, Socket, Type};
+use rama_net::socket::core::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 
-use super::cmsg;
-use crate::sys::imp::retry_if_interrupted;
+use crate::sys::cmsg;
+use crate::sys::unix::{OPTION_ON, retry_if_interrupted, set_socket_option};
 
 pub(in super::super) fn probe(socket: &impl AsFd, local: &SockAddr, ipv4: bool) -> io::Result<()> {
     let domain = local.domain();
@@ -102,9 +102,23 @@ fn send_zero_mark(socket: &Socket, destination: SocketAddr) -> io::Result<()> {
     Ok(())
 }
 
+#[inline(always)]
 pub(in super::super) fn encode(
     encoder: &mut cmsg::Encoder<'_, libc::msghdr>,
     mark: u32,
 ) -> io::Result<()> {
     encoder.push(libc::SOL_SOCKET, libc::SO_MARK, mark)
+}
+
+pub(in super::super) fn configure(
+    io: &SockRef<'_>,
+    setup: crate::sys::SocketSetup,
+    addr: &SockAddr,
+    supports_ipv4: bool,
+) -> (bool, bool) {
+    (
+        setup.receive_mark
+            && set_socket_option(&**io, libc::SOL_SOCKET, libc::SO_RCVMARK, OPTION_ON).is_ok(),
+        setup.send_mark && probe(&**io, addr, supports_ipv4).is_ok(),
+    )
 }

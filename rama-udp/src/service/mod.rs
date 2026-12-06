@@ -17,9 +17,6 @@ use crate::{DatagramError, DatagramFeature, DatagramSocket as _, UdpPacketSocket
 #[cfg(target_vendor = "apple")]
 mod dual_stack;
 
-#[cfg(all(test, target_os = "linux"))]
-mod marks_tests;
-
 /// Configuration shared by UDP packet-socket factories.
 #[derive(Debug, Clone)]
 pub struct UdpSocketConfig {
@@ -132,6 +129,7 @@ impl UdpSocketConfig {
     }
 
     /// The same for a standard socket. See [`wrap_core`](Self::wrap_core).
+    #[inline(always)]
     pub fn wrap_std(&self, socket: std::net::UdpSocket) -> Result<UdpPacketSocket, DatagramError> {
         let socket = UdpPacketSocket::from_std(socket, self.setup)?;
         self.validate_capabilities(socket.capabilities())?;
@@ -143,6 +141,7 @@ impl UdpSocketConfig {
     /// The socket is already registered with the runtime by its owner, which is also who put it in
     /// non-blocking mode: `tokio::net::UdpSocket::from_std` requires that of its caller and does
     /// not do it. Only the metadata setup happens here.
+    #[inline(always)]
     pub fn wrap_tokio(&self, socket: UdpSocket) -> Result<UdpPacketSocket, DatagramError> {
         let socket = UdpPacketSocket::from_registered(socket, self.setup)?;
         self.validate_capabilities(socket.capabilities())?;
@@ -163,6 +162,7 @@ impl UdpSocketConfig {
 
     rama_utils::macros::generate_set_and_with! {
         /// Enable transparent-proxy original-destination metadata when supported.
+        #[inline(always)]
         pub fn receive_original_destination(mut self, enabled: bool) -> Self {
             self.setup.receive_original_destination = enabled;
             self
@@ -171,6 +171,7 @@ impl UdpSocketConfig {
 
     rama_utils::macros::generate_set_and_with! {
         /// Request Linux kernel packet-mark metadata when available. Defaults to `false`.
+        #[inline(always)]
         pub fn receive_mark(mut self, enabled: bool) -> Self {
             self.setup.receive_mark = enabled;
             self
@@ -183,6 +184,7 @@ impl UdpSocketConfig {
         /// Defaults to `false`. Linux checks for `CAP_NET_RAW` or `CAP_NET_ADMIN` in the
         /// user namespace that owns the socket's network namespace. The probe checks the
         /// setup credentials, and each send remains subject to kernel checks.
+        #[inline(always)]
         pub fn send_mark(mut self, enabled: bool) -> Self {
             self.setup.send_mark = enabled;
             self
@@ -193,6 +195,7 @@ impl UdpSocketConfig {
         /// Control Linux and Android UDP receive coalescing, including on wrapped sockets.
         ///
         /// Defaults to `true`. Disable it when each receive must carry its own packet metadata.
+        #[inline(always)]
         pub fn receive_gro(mut self, enabled: bool) -> Self {
             self.setup.receive_gro = enabled;
             self
@@ -221,6 +224,7 @@ impl UdpSocketConfig {
 
     rama_utils::macros::generate_set_and_with! {
         /// Require `feature`, failing socket creation when it is unavailable.
+        #[inline(always)]
         pub fn required_feature(mut self, feature: DatagramFeature) -> Self {
             if !self.required_features.contains(&feature) {
                 self.required_features.push(feature);
@@ -387,144 +391,4 @@ impl Service<SocketAddress> for UdpSocketFactory {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::assert_matches;
-
-    #[tokio::test]
-    async fn packet_marks_are_off_by_default() {
-        use crate::{DatagramSenderExt as _, DatagramSocketExt as _, SendDatagram};
-        use rama_net::stream::Socket as _;
-
-        let mut receiver = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
-        let sender = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
-        let mut sender = sender.create_sender();
-        let packet = SendDatagram::new(receiver.local_addr().unwrap(), b"payload");
-        assert!(!receiver.capabilities().receive_mark);
-        assert!(!receiver.capabilities().send_mark);
-        assert_matches!(
-            sender.send(packet.with_mark(0)).await,
-            Err(DatagramError::Unsupported(DatagramFeature::SendMark))
-        );
-        sender.send(packet).await.unwrap();
-        let metadata = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            receiver.recv(&mut [0; 8]),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(metadata.mark, None);
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[tokio::test]
-    async fn required_marks_are_refused_by_name() {
-        for feature in [DatagramFeature::ReceiveMark, DatagramFeature::SendMark] {
-            let factory =
-                UdpSocketFactory::new(UdpSocketConfig::new().with_required_feature(feature));
-            assert_matches!(
-                factory.bind(([127, 0, 0, 1], 0)).await,
-                Err(DatagramError::Unsupported(missing)) if missing == feature
-            );
-        }
-    }
-
-    #[test]
-    fn config_builders_preserve_options_and_deduplicate_requirements() {
-        let mut options = SocketOptions::default_udp();
-        options.broadcast = Some(true);
-        let mut config = UdpSocketConfig::new()
-            .with_socket_options(options)
-            .with_required_feature(DatagramFeature::SendEcn)
-            .with_required_feature(DatagramFeature::SendEcn);
-
-        assert_eq!(config.socket_options().broadcast, Some(true));
-        assert_eq!(config.required_features(), &[DatagramFeature::SendEcn]);
-        assert!(!config.setup.receive_original_destination);
-
-        config.set_required_feature(DatagramFeature::ReceiveOriginalDestination);
-        assert_eq!(
-            config.required_features(),
-            &[
-                DatagramFeature::SendEcn,
-                DatagramFeature::ReceiveOriginalDestination,
-            ]
-        );
-        assert!(config.setup.receive_original_destination);
-
-        assert_matches!(
-            config.validate_capabilities(crate::DatagramCapabilities::portable()),
-            Err(DatagramError::Unsupported(DatagramFeature::SendEcn)),
-        );
-        let capabilities = crate::DatagramCapabilities {
-            send_ecn: true,
-            receive_original_destination: true,
-            ..crate::DatagramCapabilities::portable()
-        };
-        config.validate_capabilities(capabilities).unwrap();
-    }
-
-    /// A buffer floor never shrinks a socket's buffers, grows them as far as the platform allows
-    /// and leaves an explicitly sized buffer alone.
-    #[tokio::test]
-    async fn a_buffer_floor_grows_the_kernel_buffers_best_effort() {
-        let socket = Socket::new(Domain::IPv4.into(), Type::Datagram.into(), None).unwrap();
-        let before = socket.recv_buffer_size().unwrap();
-        grow_buffer(&socket, Buffer::Receive, before * 2);
-        assert!(socket.recv_buffer_size().unwrap() >= before);
-        grow_buffer(&socket, Buffer::Send, 1);
-        assert!(
-            socket.send_buffer_size().unwrap() > 1,
-            "a floor below the size changes nothing"
-        );
-
-        let address: SocketAddress = "127.0.0.1:0".parse().unwrap();
-        let mut options = SocketOptions::default_udp();
-        options.recv_buffer_size = Some(before);
-        let config = UdpSocketConfig::default()
-            .with_socket_options(options)
-            .with_min_buffer_size(before * 4);
-        assert_eq!(config.min_buffer_size(), Some(before * 4));
-        UdpSocketFactory::new(config).bind(address).await.unwrap();
-    }
-
-    /// Wrapping a socket the caller bound sets up the metadata the configuration asks for and
-    /// validates what it requires, through both entries. Where the platform provides
-    /// transparent-proxy original destinations the feature is reported; where it does not, the
-    /// requirement is refused by name.
-    #[tokio::test]
-    async fn wrapping_requests_the_configured_metadata() {
-        let feature = DatagramFeature::ReceiveOriginalDestination;
-        let config = UdpSocketConfig::default().with_required_feature(feature);
-
-        let bound = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        check_wrapped(feature, config.wrap_std(bound));
-
-        let bound = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        bound.set_nonblocking(true).unwrap();
-        let registered = crate::UdpSocket::from_std(bound).unwrap();
-        check_wrapped(feature, config.wrap_tokio(registered));
-    }
-
-    fn check_wrapped(feature: DatagramFeature, wrapped: Result<UdpPacketSocket, DatagramError>) {
-        match wrapped {
-            Ok(socket) => {
-                assert!(
-                    socket.capabilities().supports(feature),
-                    "a socket that satisfied the requirement reports the feature"
-                );
-            }
-            Err(DatagramError::Unsupported(refused)) => {
-                assert_eq!(refused, feature, "the refusal names the feature");
-                #[cfg(any(target_os = "android", target_os = "linux"))]
-                panic!("this platform sets the original-destination options when asked");
-            }
-            Err(other) => panic!(
-                "an unexpected error: the metadata setup turns a refused socket option into a \
-                 capability the socket does not have, so a required feature is refused by name \
-                 rather than as an error: {other:?}"
-            ),
-        }
-    }
-}
+mod tests;

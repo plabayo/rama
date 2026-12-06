@@ -93,6 +93,7 @@ impl Addresses {
         }
     }
 
+    #[inline(always)]
     fn reply_address(self) -> ReplyAddress {
         ReplyAddress {
             local: self.local,
@@ -110,6 +111,7 @@ struct ReplyAddress {
 /// IPv6 link-local unicast (fe80::/10), or multicast scoped to one interface or one
 /// link (ffx1::/16, ffx2::/16), whose zone is that interface. Wider scopes can span
 /// interfaces, so arrival over one does not name their zone (RFC 4007 §6).
+#[inline(always)]
 pub(crate) fn needs_zone(ip: IpAddr) -> bool {
     let IpAddr::V6(ip) = ip else { return false };
     let first = ip.segments()[0];
@@ -644,6 +646,7 @@ enum Packet<'a> {
 }
 
 impl Packet<'_> {
+    #[inline(always)]
     fn metadata(&self) -> DatagramMetadata {
         match self {
             Self::Borrowed(metadata, _) => *metadata,
@@ -671,6 +674,7 @@ struct OpeningPacket {
 }
 
 impl OpeningPacket {
+    #[inline(always)]
     fn deliver(
         self,
         ingress: &DatagramIngress,
@@ -709,6 +713,7 @@ impl<S: Send + 'static> Pending<S> {
         }
     }
 
+    #[inline(always)]
     fn is_full(&self) -> bool {
         self.openings.len() == self.limit
     }
@@ -727,6 +732,7 @@ impl<S: Send + 'static> Pending<S> {
         Ok(())
     }
 
+    #[inline(always)]
     fn take(&mut self, id: Id) -> Option<Opening> {
         let opening = self.openings.remove(&id)?;
         self.destinations.remove(&opening.addresses.reply_address());
@@ -789,12 +795,14 @@ impl<T> DemuxedSocket<T> {
     /// The zone of this association's link-local address, if it has one: what an egress
     /// to its destination must scope it with.
     #[must_use]
+    #[inline(always)]
     pub fn interface_index(&self) -> Option<u32> {
         self.interface
     }
 }
 
 impl<T> ExtensionsRef for DemuxedSocket<T> {
+    #[inline(always)]
     fn extensions(&self) -> &Extensions {
         self.channel.extensions()
     }
@@ -813,10 +821,12 @@ impl<T: DatagramSender + Clone> DemuxedSocket<T> {
 }
 
 impl<T: Send + 'static> Socket for DemuxedSocket<T> {
+    #[inline(always)]
     fn local_addr(&self) -> io::Result<SocketAddress> {
         self.channel.local_addr()
     }
 
+    #[inline(always)]
     fn peer_addr(&self) -> io::Result<SocketAddress> {
         self.channel.peer_addr()
     }
@@ -825,10 +835,12 @@ impl<T: Send + 'static> Socket for DemuxedSocket<T> {
 impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
     type Sender = DemuxedSender<T>;
 
+    #[inline(always)]
     fn create_sender(&self) -> Self::Sender {
         self.channel.create_sender()
     }
 
+    #[inline(always)]
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
@@ -842,6 +854,7 @@ impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
         Poll::Ready(Ok(count))
     }
 
+    #[inline(always)]
     fn poll_discard(
         &mut self,
         cx: &mut Context<'_>,
@@ -853,6 +866,7 @@ impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
         Poll::Ready(Ok(count))
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         self.channel.capabilities()
     }

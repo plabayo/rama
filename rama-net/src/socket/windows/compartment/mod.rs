@@ -15,6 +15,7 @@ use crate::socket::{
 
 static WORKERS: Workers<16> = Workers::new(Duration::from_secs(30), enter, launch);
 
+#[inline(always)]
 pub(in crate::socket) fn current() -> u32 {
     // SAFETY: this reads the calling thread's compartment ID.
     unsafe { GetCurrentThreadCompartmentId() }
@@ -30,6 +31,7 @@ fn enter(id: NonZeroU32) -> io::Result<()> {
     }
 }
 
+#[inline(always)]
 pub(in crate::socket) fn submit(
     id: NonZeroU32,
     options: &SocketOptions,

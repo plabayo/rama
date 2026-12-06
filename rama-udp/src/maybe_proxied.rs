@@ -48,6 +48,7 @@ impl<A: DatagramSocket, B: DatagramSocket> DatagramSocket for MaybeProxied<A, B>
         }
     }
 
+    #[inline(always)]
     fn poll_discard(
         &mut self,
         cx: &mut Context<'_>,

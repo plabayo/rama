@@ -1331,7 +1331,7 @@ async fn migration_ingress_survives_repeated_client_port_migration() {
                                         peeked: input.peeked,
                                     })
                                     .await
-                                    .map_err(Into::into)
+                                    .into_box_error()
                             })
                             .await
                     }

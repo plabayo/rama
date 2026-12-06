@@ -23,18 +23,21 @@ impl fmt::Debug for SharedQueueBudget {
 impl SharedQueueBudget {
     /// A budget of `limit` bytes.
     #[must_use]
+    #[inline(always)]
     pub fn new(limit: NonZeroUsize) -> Self {
         Self(Arc::new(Counter::new(limit.get())))
     }
 
     /// Bytes currently reserved, including reservations held outside a queue.
     #[must_use]
+    #[inline(always)]
     pub fn queued(&self) -> usize {
         self.0.used.load(Ordering::Relaxed)
     }
 
     /// Reserve bytes immediately if they fit. Dropping the reservation releases them.
     #[must_use]
+    #[inline(always)]
     pub fn try_reserve(&self, bytes: usize) -> Option<QueueBudgetReservation> {
         self.0.take(bytes).then(|| QueueBudgetReservation {
             counter: (bytes != 0).then(|| self.0.clone()),
@@ -52,6 +55,7 @@ pub struct QueueBudgetReservation {
 }
 
 impl Drop for QueueBudgetReservation {
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(counter) = &self.counter {
             counter.release(self.bytes);
@@ -66,6 +70,7 @@ pub(crate) struct Counter {
 }
 
 impl Counter {
+    #[inline(always)]
     pub(crate) const fn new(limit: usize) -> Self {
         Self {
             used: AtomicUsize::new(0),
@@ -98,7 +103,7 @@ impl Counter {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn release(&self, amount: usize) {
         if amount != 0 {
             self.used.fetch_sub(amount, Ordering::Relaxed);
@@ -222,7 +227,7 @@ pub(crate) struct Charge {
 }
 
 impl Drop for Charge {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(counter) = &self.demux {
             counter.release(self.bytes);

@@ -115,6 +115,7 @@ impl crate::udp::DatagramSocket for NoProxyConnection {
         match *self {}
     }
 
+    #[inline(always)]
     fn poll_recv(
         &mut self,
         _: &mut std::task::Context<'_>,
@@ -124,6 +125,7 @@ impl crate::udp::DatagramSocket for NoProxyConnection {
         match *self {}
     }
 
+    #[inline(always)]
     fn poll_discard(
         &mut self,
         _: &mut std::task::Context<'_>,

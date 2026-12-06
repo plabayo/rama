@@ -74,6 +74,7 @@ impl UdpSocketState {
         true
     }
 
+    #[inline(always)]
     pub(crate) fn capabilities(&self) -> SocketCapabilities {
         SocketCapabilities {
             send_ecn: false,

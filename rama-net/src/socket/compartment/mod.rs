@@ -87,6 +87,7 @@ impl<const N: usize> Workers<N> {
         Ok(result)
     }
 
+    #[inline(always)]
     pub(in crate::socket) fn find(&self, id: NonZeroU32) -> Option<&Slot> {
         self.slots
             .iter()
@@ -94,6 +95,7 @@ impl<const N: usize> Workers<N> {
     }
 }
 
+#[inline(always)]
 fn busy() -> io::Error {
     io::Error::from(io::ErrorKind::WouldBlock)
 }
@@ -150,11 +152,13 @@ impl Slot {
         Ok(Some(result))
     }
 
+    #[inline(always)]
     fn detach(&self, jobs: &mut VecDeque<Job>) -> VecDeque<Job> {
         self.id.store(0, Ordering::Relaxed);
         mem::take(jobs)
     }
 
+    #[inline(always)]
     fn remove(&self) -> VecDeque<Job> {
         self.detach(&mut self.jobs.lock())
     }

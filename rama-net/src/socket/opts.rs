@@ -1179,7 +1179,7 @@ impl SocketOptions {
     ///
     /// On Windows, requesting a different compartment returns
     /// [`io::ErrorKind::Unsupported`]. Use [`Self::try_build_socket_async`] for that case.
-    #[inline]
+    #[inline(always)]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
         #[cfg(target_os = "windows")]
         if self.foreign_compartment(domain)?.is_some() {
@@ -1211,6 +1211,7 @@ impl SocketOptions {
     }
 
     #[cfg(target_os = "windows")]
+    #[inline(always)]
     fn foreign_compartment(&self, domain: Domain) -> io::Result<Option<NonZeroU32>> {
         let Some(id) = self.compartment else {
             return Ok(None);

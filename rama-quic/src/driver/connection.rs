@@ -419,6 +419,7 @@ impl Connecting {
 
 impl Future for Connecting {
     type Output = Result<Connection, ConnectionError>;
+    #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.poll_establishment(cx, |_, error| error)
     }
@@ -491,6 +492,7 @@ pub(crate) struct HandshakeFailure {
 
 #[cfg(feature = "boring")]
 impl From<ConnectionError> for HandshakeFailure {
+    #[inline(always)]
     fn from(error: ConnectionError) -> Self {
         Self {
             error,
@@ -1290,6 +1292,7 @@ impl<P> Connection<P> {
     }
 
     #[cfg(feature = "boring")]
+    #[inline(always)]
     pub(crate) fn establishment_failure(&self, error: ConnectionError) -> HandshakeFailure {
         let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
             && self.0.state.lock().inner.protected_peer_close;

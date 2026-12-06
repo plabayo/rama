@@ -95,6 +95,7 @@ impl DatagramSender for ReplySink {
         Poll::Ready(Ok(()))
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         let mut caps = DatagramCapabilities::portable();
         caps.send_source_port = true;
@@ -107,10 +108,12 @@ impl DatagramSender for ReplySink {
 struct ParkedIngress(SocketAddress, ReplySink);
 
 impl Socket for ParkedIngress {
+    #[inline(always)]
     fn local_addr(&self) -> io::Result<SocketAddress> {
         Ok(self.0)
     }
 
+    #[inline(always)]
     fn peer_addr(&self) -> io::Result<SocketAddress> {
         Ok(self.0)
     }
@@ -119,10 +122,12 @@ impl Socket for ParkedIngress {
 impl DatagramSocket for ParkedIngress {
     type Sender = ReplySink;
 
+    #[inline(always)]
     fn create_sender(&self) -> ReplySink {
         self.1.clone()
     }
 
+    #[inline(always)]
     fn poll_recv(
         &mut self,
         _cx: &mut Context<'_>,
@@ -132,6 +137,7 @@ impl DatagramSocket for ParkedIngress {
         Poll::Pending
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         DatagramCapabilities::portable()
     }

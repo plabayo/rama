@@ -63,6 +63,7 @@ impl Default for HelloAssembly {
 }
 
 impl HelloAssembly {
+    #[inline(always)]
     pub(crate) fn with_limits(limits: &CaptureLimits) -> Self {
         Self {
             started: false,

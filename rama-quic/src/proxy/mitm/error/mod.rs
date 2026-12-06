@@ -32,6 +32,7 @@ pub(super) struct RelayErrors<'a> {
 }
 
 impl<'a> RelayErrors<'a> {
+    #[inline(always)]
     pub(super) fn new(target: Option<&'a ConnectorTarget>, sni: Option<&'a ServerName>) -> Self {
         Self { target, sni }
     }
@@ -171,11 +172,13 @@ impl<'a> RelayErrors<'a> {
     }
 }
 
+#[inline(always)]
 fn tls_alert(code: u64) -> Option<u8> {
     code.checked_sub(0x100)
         .and_then(|alert| u8::try_from(alert).ok())
 }
 
+#[inline(always)]
 fn credential_alert(alert: u8) -> bool {
     matches!(alert, 42..=46 | 48 | 49 | 116)
 }

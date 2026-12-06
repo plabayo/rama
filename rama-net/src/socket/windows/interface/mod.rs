@@ -58,6 +58,7 @@ impl UnicastInterface {
     }
 }
 
+#[inline(always)]
 pub(in crate::socket) fn scope_link_local(
     address: SocketAddr,
     index: Option<NonZeroU32>,

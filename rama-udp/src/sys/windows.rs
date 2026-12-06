@@ -489,6 +489,7 @@ impl UdpSocketState {
         self.may_fragment
     }
 
+    #[inline(always)]
     pub(crate) fn capabilities(&self) -> SocketCapabilities {
         let ecn = self.ecn_v4_supported && self.ecn_v6_supported;
         SocketCapabilities {

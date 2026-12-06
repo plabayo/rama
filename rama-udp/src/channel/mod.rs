@@ -45,6 +45,7 @@ pub struct DatagramChannelConfig {
 impl DatagramChannelConfig {
     /// Set the maximum queued entries and payload bytes for one association.
     #[must_use]
+    #[inline(always)]
     pub fn new(queue: NonZeroUsize, bytes: NonZeroUsize) -> Self {
         Self {
             entries: queue,
@@ -57,6 +58,7 @@ impl DatagramChannelConfig {
 
     /// Also charge queued payload to a budget shared across associations.
     #[must_use]
+    #[inline(always)]
     pub fn with_shared_budget(mut self, budget: SharedQueueBudget) -> Self {
         self.budgets.shared = Some(budget);
         self
@@ -64,6 +66,7 @@ impl DatagramChannelConfig {
 
     /// Describe the receive metadata and native segment limit the producer supplies.
     #[must_use]
+    #[inline(always)]
     pub fn with_receive_capabilities(mut self, capabilities: DatagramCapabilities) -> Self {
         self.receive = capabilities;
         self
@@ -73,11 +76,13 @@ impl DatagramChannelConfig {
     ///
     /// The socket never waits to fill a group. Native coalesced entries are passed through.
     #[must_use]
+    #[inline(always)]
     pub fn with_receive_coalescing(mut self, max_segments: NonZeroU8) -> Self {
         self.coalesce = max_segments.get();
         self
     }
 
+    #[inline(always)]
     pub(crate) fn with_budgets(mut self, budgets: QueueBudgets) -> Self {
         self.budgets = budgets;
         self
@@ -112,6 +117,7 @@ impl fmt::Display for DatagramIngressError {
 impl Error for DatagramIngressError {}
 
 impl From<AdmissionError> for DatagramIngressError {
+    #[inline(always)]
     fn from(error: AdmissionError) -> Self {
         match error {
             AdmissionError::Full => Self::Full,
@@ -199,7 +205,7 @@ impl QueuedMetadata {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn can_coalesce(&self, next: &Self) -> bool {
         next.segment_size.is_none()
             && self.mapped_peer == next.mapped_peer
@@ -245,7 +251,7 @@ impl DatagramIngress {
     /// queue and byte capacity. The returned bytes must have exactly `metadata.len` bytes.
     ///
     /// Once the callback starts, a concurrent close may discard the admitted datagram.
-    #[inline]
+    #[inline(always)]
     pub fn try_deliver(
         &self,
         metadata: DatagramMetadata,
@@ -262,7 +268,7 @@ impl DatagramIngress {
     }
 
     /// Admit a packet without waiting, copying from scratch only after reserving capacity.
-    #[inline]
+    #[inline(always)]
     pub fn try_deliver_copy(
         &self,
         metadata: DatagramMetadata,
@@ -276,6 +282,7 @@ impl DatagramIngress {
 
     /// Whether the receiving socket has closed.
     #[must_use]
+    #[inline(always)]
     pub fn is_closed(&self) -> bool {
         self.0
             .queue
@@ -332,6 +339,7 @@ struct LocalReservation<'a> {
 }
 
 impl Drop for LocalReservation<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(budget) = self.budget {
             budget.release(self.entries, self.bytes);
@@ -347,7 +355,7 @@ struct ReceiveQueue {
 }
 
 impl ReceiveQueue {
-    #[inline]
+    #[inline(always)]
     fn release(&self, entries: usize, bytes: usize) {
         self.queue.local.release(entries, bytes);
     }
@@ -483,20 +491,24 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
         Poll::Ready(Ok(count))
     }
 
+    #[inline(always)]
     pub(crate) fn reject_truncated(&mut self) {
         self.reject_truncated = true;
     }
 
+    #[inline(always)]
     pub(crate) fn close(&mut self) {
         drop(self.queue.take());
     }
 }
 
 impl<S: Send + 'static> Socket for DatagramChannelSocket<S> {
+    #[inline(always)]
     fn local_addr(&self) -> io::Result<SocketAddress> {
         Ok(self.local)
     }
 
+    #[inline(always)]
     fn peer_addr(&self) -> io::Result<SocketAddress> {
         Ok(self.peer)
     }
@@ -505,10 +517,12 @@ impl<S: Send + 'static> Socket for DatagramChannelSocket<S> {
 impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
     type Sender = S;
 
+    #[inline(always)]
     fn create_sender(&self) -> Self::Sender {
         self.sender.lock().clone()
     }
 
+    #[inline(always)]
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,

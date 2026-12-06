@@ -78,6 +78,7 @@ pub(crate) enum UdpReply<'a> {
 }
 
 impl UdpReply<'_> {
+    #[inline(always)]
     pub(crate) fn parts(&self) -> (&[u8], Option<SocketAddr>) {
         match self {
             Self::Owned(datagram) => (&datagram.payload, datagram.peer),
@@ -85,6 +86,7 @@ impl UdpReply<'_> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn into_owned(self) -> Datagram {
         match self {
             Self::Owned(datagram) => datagram,
@@ -180,6 +182,7 @@ impl UdpFlow {
     /// datagram's `peer` is the source the reply came from; the
     /// kernel uses it as the `sentBy` endpoint when writing to
     /// `NEAppProxyUDPFlow`. Contended or closed reply admission drops the datagram.
+    #[inline(always)]
     pub fn send(&self, datagram: Datagram) {
         drop((self.outgoing)(UdpReply::Owned(datagram)));
     }

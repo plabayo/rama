@@ -35,6 +35,7 @@ use std::{
 mod bench_alloc;
 mod channel_admission;
 mod packet_batch;
+mod send_options;
 
 mod shared_egress;
 
@@ -62,6 +63,7 @@ struct ReadySender {
 }
 
 impl DatagramSender for ReadySender {
+    #[inline(always)]
     fn poll_send(
         &mut self,
         _: &mut Context<'_>,
@@ -71,6 +73,7 @@ impl DatagramSender for ReadySender {
         Poll::Ready(Ok(()))
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         DatagramCapabilities::portable()
     }
@@ -202,10 +205,12 @@ fn grouped_ready_senders(bencher: divan::Bencher, paths: usize) {
     }
 
     impl rama::net::stream::Socket for ReadySocket {
+        #[inline(always)]
         fn local_addr(&self) -> io::Result<SocketAddress> {
             Ok(([127, 0, 0, 1], 443).into())
         }
 
+        #[inline(always)]
         fn peer_addr(&self) -> io::Result<SocketAddress> {
             Ok(self.peer)
         }
@@ -213,14 +218,17 @@ fn grouped_ready_senders(bencher: divan::Bencher, paths: usize) {
 
     impl DatagramSocket for ReadySocket {
         type Sender = ReadySender;
+        #[inline(always)]
         fn create_sender(&self) -> ReadySender {
             ReadySender::default()
         }
 
+        #[inline(always)]
         fn capabilities(&self) -> DatagramCapabilities {
             DatagramCapabilities::portable()
         }
 
+        #[inline(always)]
         fn poll_recv(
             &mut self,
             _: &mut Context<'_>,
@@ -399,9 +407,11 @@ mod drain {
     }
 
     impl rama::net::stream::Socket for Queue {
+        #[inline(always)]
         fn local_addr(&self) -> io::Result<SocketAddress> {
             Ok(SocketAddress::local_ipv4(4433))
         }
+        #[inline(always)]
         fn peer_addr(&self) -> io::Result<SocketAddress> {
             Ok(SocketAddress::local_ipv4(443))
         }
@@ -409,9 +419,11 @@ mod drain {
 
     impl DatagramSocket for Queue {
         type Sender = ReadySender;
+        #[inline(always)]
         fn create_sender(&self) -> Self::Sender {
             ReadySender::default()
         }
+        #[inline(always)]
         fn capabilities(&self) -> DatagramCapabilities {
             DatagramCapabilities::portable()
         }
@@ -842,10 +854,12 @@ fn demux_reply_ingress(bencher: divan::Bencher, count: usize) {
     }
 
     impl Socket for Redirected {
+        #[inline(always)]
         fn local_addr(&self) -> io::Result<SocketAddress> {
             self.socket.local_addr()
         }
 
+        #[inline(always)]
         fn peer_addr(&self) -> io::Result<SocketAddress> {
             self.socket.peer_addr()
         }
@@ -854,10 +868,12 @@ fn demux_reply_ingress(bencher: divan::Bencher, count: usize) {
     impl DatagramSocket for Redirected {
         type Sender = UdpPacketSender;
 
+        #[inline(always)]
         fn create_sender(&self) -> Self::Sender {
             self.socket.create_sender()
         }
 
+        #[inline(always)]
         fn poll_recv(
             &mut self,
             cx: &mut Context<'_>,
@@ -871,6 +887,7 @@ fn demux_reply_ingress(bencher: divan::Bencher, count: usize) {
             Poll::Ready(Ok(count))
         }
 
+        #[inline(always)]
         fn capabilities(&self) -> DatagramCapabilities {
             self.socket.capabilities()
         }

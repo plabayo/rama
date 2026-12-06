@@ -406,6 +406,7 @@ impl TlsMitmRelayError {
     }
 
     /// Construct an error caused by client authentication.
+    #[inline(always)]
     fn client_auth(error: impl Into<BoxError>) -> Self {
         Self::new(TlsMitmRelayErrorKind::ClientAuth, error, None, None)
     }
@@ -464,7 +465,7 @@ impl TlsMitmRelayError {
                 direction,
                 classification,
             },
-            BoxError::from(err).context("tls mitm relay: tls accept ssl error"),
+            err.context("tls mitm relay: tls accept ssl error"),
             None,
             None,
         )

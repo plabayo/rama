@@ -24,6 +24,7 @@ pub const MAX_UDP_PAYLOAD_IPV4: usize = 65_507;
 /// This is an implementation ceiling, not a path MTU.
 pub const MAX_UDP_PAYLOAD_IPV6: usize = 65_527;
 
+#[inline(always)]
 pub(crate) fn validate_slots(buffers: usize, metadata: usize) -> Result<(), DatagramError> {
     if buffers != metadata {
         return Err(DatagramError::ReceiveSlotMismatch { buffers, metadata });
@@ -275,6 +276,7 @@ impl DatagramCapabilities {
 
     /// Whether this snapshot provides `feature`.
     #[must_use]
+    #[inline(always)]
     pub const fn supports(self, feature: DatagramFeature) -> bool {
         match feature {
             DatagramFeature::SendEcn => self.send_ecn,

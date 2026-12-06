@@ -20,6 +20,7 @@ pub(super) struct HostAddresses {
 }
 
 impl HostAddresses {
+    #[inline(always)]
     pub(super) fn new() -> Self {
         Self {
             source: || local_addresses(IpScopes::all()),
@@ -28,6 +29,7 @@ impl HostAddresses {
     }
 
     #[cfg(test)]
+    #[inline(always)]
     pub(super) fn with_source(source: fn() -> io::Result<Vec<IpAddr>>) -> Self {
         Self {
             source,
@@ -90,6 +92,7 @@ impl Snapshot {
         snapshot
     }
 
+    #[inline(always)]
     fn contains(&self, ip: IpAddr) -> Option<bool> {
         self.addresses
             .get()

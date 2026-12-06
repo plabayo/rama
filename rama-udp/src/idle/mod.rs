@@ -41,6 +41,7 @@ impl Default for DatagramIdleTimeout {
 
 impl From<Duration> for DatagramIdleTimeout {
     /// Use the same interval throughout the association.
+    #[inline(always)]
     fn from(timeout: Duration) -> Self {
         Self {
             initial: timeout,
@@ -52,6 +53,7 @@ impl From<Duration> for DatagramIdleTimeout {
 impl DatagramIdleTimeout {
     /// Set the bidirectional interval, clamped to at least the initial interval.
     #[must_use]
+    #[inline(always)]
     pub fn with_reply_timeout(mut self, timeout: Duration) -> Self {
         self.replied = timeout.max(self.initial);
         self
@@ -70,12 +72,12 @@ pub struct DatagramActivity {
 
 impl DatagramActivity {
     /// Record a reply accepted through a separate send path.
-    #[inline]
+    #[inline(always)]
     pub fn record_reply(&self) {
         self.record_reply_at(Instant::now());
     }
 
-    #[inline]
+    #[inline(always)]
     fn record_reply_at(&self, now: Instant) {
         // Zero marks an association that has never accepted a reply.
         let nanos = now.saturating_duration_since(self.epoch).as_nanos() + 1;
@@ -83,6 +85,7 @@ impl DatagramActivity {
         self.reply_nanos.fetch_max(stamp, Ordering::Relaxed);
     }
 
+    #[inline(always)]
     fn last_reply(&self) -> Option<Instant> {
         NonZeroU64::new(self.reply_nanos.load(Ordering::Relaxed))
             .map(|stamp| self.epoch + Duration::from_nanos(stamp.get() - 1))
@@ -133,7 +136,7 @@ impl IdleReceive {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn receive<T>(
         &mut self,
         poll: Poll<Result<T, DatagramError>>,
@@ -181,16 +184,19 @@ impl<S> IdleDatagramSocket<S> {
 
     /// Borrow the association's activity handle for a separate reply path.
     #[must_use]
+    #[inline(always)]
     pub fn activity(&self) -> &Arc<DatagramActivity> {
         &self.idle.activity
     }
 }
 
 impl<S: Socket> Socket for IdleDatagramSocket<S> {
+    #[inline(always)]
     fn local_addr(&self) -> io::Result<SocketAddress> {
         self.inner.local_addr()
     }
 
+    #[inline(always)]
     fn peer_addr(&self) -> io::Result<SocketAddress> {
         self.inner.peer_addr()
     }
@@ -212,6 +218,7 @@ impl<S: DatagramSocket> DatagramSocket for IdleDatagramSocket<S> {
         }
     }
 
+    #[inline(always)]
     fn create_sender(&self) -> Self::Sender {
         IdleDatagramSender {
             inner: self.inner.create_sender(),
@@ -219,6 +226,7 @@ impl<S: DatagramSocket> DatagramSocket for IdleDatagramSocket<S> {
         }
     }
 
+    #[inline(always)]
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
@@ -230,6 +238,7 @@ impl<S: DatagramSocket> DatagramSocket for IdleDatagramSocket<S> {
             .receive(self.inner.poll_recv(cx, buffers, metadata), |&n| n != 0)
     }
 
+    #[inline(always)]
     fn poll_discard(
         &mut self,
         cx: &mut Context<'_>,
@@ -240,6 +249,7 @@ impl<S: DatagramSocket> DatagramSocket for IdleDatagramSocket<S> {
             .receive(self.inner.poll_discard(cx, limit), |&n| n != 0)
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         self.inner.capabilities()
     }
@@ -248,6 +258,7 @@ impl<S: DatagramSocket> DatagramSocket for IdleDatagramSocket<S> {
 impl<S: ConnectedDatagrams> ConnectedDatagrams for IdleDatagramSocket<S> {
     type Sender = IdleDatagramSender<S::Sender>;
 
+    #[inline(always)]
     fn payload_sender(&self) -> Self::Sender {
         IdleDatagramSender {
             inner: self.inner.payload_sender(),
@@ -255,11 +266,13 @@ impl<S: ConnectedDatagrams> ConnectedDatagrams for IdleDatagramSocket<S> {
         }
     }
 
+    #[inline(always)]
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, DatagramError>> {
         self.idle.check(cx)?;
         self.idle.receive(self.inner.poll_recv(cx), |_| true)
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         self.inner.capabilities()
     }
@@ -273,6 +286,7 @@ pub struct IdleDatagramSender<S> {
 }
 
 impl<S: DatagramSender> DatagramSender for IdleDatagramSender<S> {
+    #[inline(always)]
     fn poll_send(
         &mut self,
         cx: &mut Context<'_>,
@@ -285,6 +299,7 @@ impl<S: DatagramSender> DatagramSender for IdleDatagramSender<S> {
         result
     }
 
+    #[inline(always)]
     fn poll_send_batch(
         &mut self,
         cx: &mut Context<'_>,
@@ -297,12 +312,14 @@ impl<S: DatagramSender> DatagramSender for IdleDatagramSender<S> {
         result
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         self.inner.capabilities()
     }
 }
 
 impl<S: ConnectedDatagramSender> ConnectedDatagramSender for IdleDatagramSender<S> {
+    #[inline(always)]
     fn poll_send(
         &mut self,
         cx: &mut Context<'_>,

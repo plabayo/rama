@@ -18,17 +18,17 @@ use std::os::fd::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::AsSocket;
 
-use crate::{DatagramError, EcnCodepoint, is_datagram_too_large};
+#[cfg(target_os = "linux")]
+use crate::SendDatagramOptions;
+use crate::{DatagramError, EcnCodepoint, SendDatagram, is_datagram_too_large};
 
 #[cfg(any(unix, windows))]
 mod cmsg;
 
 #[cfg(unix)]
-#[path = "unix.rs"]
-mod imp;
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod linux;
+mod unix;
+#[cfg(unix)]
+use unix as imp;
 
 #[cfg(windows)]
 #[path = "windows.rs"]
@@ -100,6 +100,7 @@ pub(crate) struct RecvMeta {
 }
 
 impl RecvMeta {
+    #[inline(always)]
     pub(crate) fn segment_size(&self) -> Option<NonZeroUsize> {
         (self.stride < self.original_len)
             .then(|| NonZeroUsize::new(self.stride))
@@ -137,9 +138,39 @@ pub(crate) struct Transmit<'a> {
     pub(crate) src_ip: Option<IpAddr>,
     /// The IPv6 zone of `src_ip`, as the outgoing interface.
     pub(crate) src_interface: Option<u32>,
+    #[cfg(target_os = "linux")]
+    options: SendDatagramOptions,
 }
 
-impl Transmit<'_> {
+impl<'a> Transmit<'a> {
+    #[inline(always)]
+    pub(crate) fn new(destination: SocketAddr, datagram: &SendDatagram<'a>) -> Self {
+        Self {
+            destination,
+            ecn: datagram.ecn(),
+            #[cfg(target_os = "linux")]
+            mark: datagram.mark(),
+            contents: datagram.payload(),
+            segment_size: datagram.segment_size().map(NonZeroUsize::get),
+            src_ip: datagram.source_ip(),
+            src_interface: datagram.source_interface(),
+            #[cfg(target_os = "linux")]
+            options: datagram.options(),
+        }
+    }
+
+    /// Only a selected source IP can produce a source-address control message.
+    /// Source port selection has already been resolved against the bound socket.
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    fn needs_control_message(&self) -> bool {
+        !self
+            .options
+            .without(SendDatagramOptions::SOURCE_PORT)
+            .without(SendDatagramOptions::SOURCE_INTERFACE)
+            .is_empty()
+    }
+
     fn effective_segment_size(&self) -> Option<usize> {
         match self.segment_size? {
             size if size >= self.contents.len() => None,
@@ -185,12 +216,13 @@ pub(crate) fn is_connected_peer(connected: Option<SocketAddr>, destination: Sock
 
 // A receive can report an asynchronous error for an earlier send. Linux sockets
 // supplied by callers can have IP_RECVERR even without Rama's ICMP receiver.
+#[inline(always)]
 pub(crate) fn is_datagram_receive_error(error: &DatagramError) -> bool {
     let DatagramError::Io(io) = error else {
         return false;
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if linux::errqueue::is_queued_error(io) {
+    if unix::linux::errqueue::is_queued_error(io) {
         return true;
     }
     error.is_destination_unreachable() || is_datagram_too_large(io)

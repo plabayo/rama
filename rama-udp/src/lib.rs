@@ -73,7 +73,7 @@ mod peek;
 pub use peek::{DatagramPeekInput, PrefixedDatagramSocket, RetainedDatagram};
 
 mod packet;
-pub use packet::SendDatagram;
+pub use packet::{SendDatagram, SendDatagramOptions};
 
 mod maybe_proxied;
 

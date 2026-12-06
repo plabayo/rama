@@ -353,9 +353,11 @@ mod idle_adapter_batch {
     struct Ready;
 
     impl Socket for Ready {
+        #[inline(always)]
         fn local_addr(&self) -> io::Result<SocketAddress> {
             Ok(LOCAL)
         }
+        #[inline(always)]
         fn peer_addr(&self) -> io::Result<SocketAddress> {
             Ok(PEER)
         }
@@ -363,9 +365,11 @@ mod idle_adapter_batch {
 
     impl DatagramSocket for Ready {
         type Sender = Self;
+        #[inline(always)]
         fn create_sender(&self) -> Self {
             Self
         }
+        #[inline(always)]
         fn poll_recv(
             &mut self,
             _: &mut Context<'_>,
@@ -374,12 +378,14 @@ mod idle_adapter_batch {
         ) -> Poll<Result<usize, DatagramError>> {
             Poll::Ready(Ok(black_box(buffers.len())))
         }
+        #[inline(always)]
         fn capabilities(&self) -> DatagramCapabilities {
             DatagramCapabilities::portable()
         }
     }
 
     impl DatagramSender for Ready {
+        #[inline(always)]
         fn poll_send(
             &mut self,
             _: &mut Context<'_>,
@@ -388,6 +394,7 @@ mod idle_adapter_batch {
             black_box(packet);
             Poll::Ready(Ok(()))
         }
+        #[inline(always)]
         fn poll_send_batch(
             &mut self,
             _: &mut Context<'_>,
@@ -395,11 +402,13 @@ mod idle_adapter_batch {
         ) -> Poll<Result<usize, DatagramError>> {
             Poll::Ready(Ok(black_box(packets).len()))
         }
+        #[inline(always)]
         fn capabilities(&self) -> DatagramCapabilities {
             DatagramCapabilities::portable()
         }
     }
 
+    #[inline(always)]
     fn legacy_record(activity: &Mutex<Instant>) {
         let now = Instant::now();
         let mut last = activity.lock();
@@ -410,6 +419,7 @@ mod idle_adapter_batch {
     struct Legacy(std::sync::Arc<Mutex<Instant>>);
 
     impl DatagramSender for Legacy {
+        #[inline(always)]
         fn poll_send(
             &mut self,
             cx: &mut Context<'_>,
@@ -421,6 +431,7 @@ mod idle_adapter_batch {
             }
             sent
         }
+        #[inline(always)]
         fn capabilities(&self) -> DatagramCapabilities {
             DatagramCapabilities::portable()
         }

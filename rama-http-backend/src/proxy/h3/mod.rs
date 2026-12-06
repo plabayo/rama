@@ -248,6 +248,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
     /// Mismatches return 421 without opening an upstream request stream. When
     /// the authenticated peer is a forward proxy, [`BoundAuthority::with_proxy_connect`]
     /// admits ordinary CONNECT for a separate tunnel destination over that peer.
+    #[inline(always)]
     pub fn with_bound_authority<Q>(self, authority: BoundAuthority<Q>) -> Http3MitmRelay<M, Q, D> {
         self.with_authority_binding(AuthorityBinding::Explicit(authority))
     }
@@ -259,6 +260,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
     /// that can admit ordinary CONNECT to a separate destination. This replaces
     /// any authority binding previously configured on this relay.
     #[must_use]
+    #[inline(always)]
     pub fn with_egress_bound_authority<Q>(
         self,
         policy: Q,
@@ -270,6 +272,7 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
         })
     }
 
+    #[inline(always)]
     fn with_authority_binding<Q>(self, authority: AuthorityBinding<Q>) -> Http3MitmRelay<M, Q, D> {
         Http3MitmRelay {
             middleware: self.middleware,

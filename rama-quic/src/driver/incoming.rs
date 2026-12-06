@@ -166,6 +166,7 @@ impl Incoming {
     /// A ClientHello can span several Initial packets; this waits for the rest until the
     /// attempt expires or the endpoint closes. One larger than 16 KiB is refused. Use it to
     /// choose a configuration for [`Self::accept_with`].
+    #[inline(always)]
     pub async fn client_hello(&mut self) -> Result<ClientHello, ConnectionError> {
         self.client_hello_message()
             .await
@@ -354,6 +355,7 @@ impl Incoming {
         }
     }
 
+    #[inline(always)]
     async fn look_up(
         &self,
         resolver: &Arc<dyn ServerConfigResolver>,
@@ -375,6 +377,7 @@ impl Incoming {
         }
     }
 
+    #[inline(always)]
     fn accept_resolved(
         self,
         admitted: &ServerConfig,
@@ -397,6 +400,7 @@ pub(crate) enum AcceptFailure {
 }
 
 impl AcceptFailure {
+    #[inline(always)]
     fn into_connection_error(self) -> ConnectionError {
         match self {
             Self::Pending(error) | Self::Start(error) => error,

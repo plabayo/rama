@@ -1,9 +1,62 @@
 //! Outgoing datagram descriptors.
 
-use std::{net::IpAddr, num::NonZeroUsize};
+use std::{
+    net::{IpAddr, SocketAddr, SocketAddrV6},
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 use crate::{DatagramCapabilities, DatagramError, DatagramFeature, EcnCodepoint};
 use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
+
+/// Per-packet options explicitly set on a [`SendDatagram`].
+///
+/// An option is present even when its value is zero or a socket would ignore it.
+/// For example, a source interface can be set without selecting a source IP.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct SendDatagramOptions(u8);
+
+impl SendDatagramOptions {
+    /// An ECN codepoint is set.
+    pub const ECN: Self = Self(1 << 0);
+    /// A packet mark is set.
+    pub const MARK: Self = Self(1 << 1);
+    /// A source IP is set.
+    pub const SOURCE_IP: Self = Self(1 << 2);
+    /// A source port is set.
+    pub const SOURCE_PORT: Self = Self(1 << 3);
+    /// A source interface is set.
+    pub const SOURCE_INTERFACE: Self = Self(1 << 4);
+    /// The payload describes a segmented send.
+    pub const SEGMENTATION: Self = Self(1 << 5);
+
+    const SOURCE_ENDPOINT: Self = Self(Self::SOURCE_IP.0 | Self::SOURCE_PORT.0);
+
+    /// Whether there are no options in the set.
+    #[must_use]
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether all of `options` are in the set.
+    #[must_use]
+    #[inline(always)]
+    pub const fn contains(self, options: Self) -> bool {
+        self.0 & options.0 == options.0
+    }
+
+    /// Remove `options` from the set.
+    #[must_use]
+    #[inline(always)]
+    pub const fn without(self, options: Self) -> Self {
+        Self(self.0 & !options.0)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, option: Self, enabled: bool) {
+        self.0 = self.without(option).0 | if enabled { option.0 } else { 0 };
+    }
+}
 
 /// Borrowed description of one outgoing datagram or segmented datagram group.
 ///
@@ -16,6 +69,7 @@ pub struct SendDatagram<'a> {
     destination: SocketAddress,
     /// Datagram bytes, or concatenated bytes when `segment_size` is set.
     payload: &'a [u8],
+    options: SendDatagramOptions,
     /// ECN codepoint to place in the IP traffic class.
     ecn: Option<EcnCodepoint>,
     mark: Option<u32>,
@@ -35,10 +89,12 @@ pub struct SendDatagram<'a> {
 impl<'a> SendDatagram<'a> {
     /// Construct an ordinary unsegmented datagram.
     #[must_use]
+    #[inline(always)]
     pub fn new(destination: impl Into<SocketAddress>, payload: &'a [u8]) -> Self {
         Self {
             destination: destination.into().into_canonical_ip_addr(),
             payload,
+            options: SendDatagramOptions::default(),
             ecn: None,
             mark: None,
             source_ip: None,
@@ -48,33 +104,55 @@ impl<'a> SendDatagram<'a> {
         }
     }
 
+    /// Options explicitly set on this descriptor. An empty set is a plain datagram.
+    ///
+    /// Use [`Self::validate`] to check payload limits and socket capabilities.
+    #[must_use]
+    #[inline(always)]
+    pub const fn options(&self) -> SendDatagramOptions {
+        self.options
+    }
+
+    /// Whether this descriptor has no per-packet send options.
+    #[must_use]
+    #[inline(always)]
+    pub const fn is_plain(&self) -> bool {
+        self.options.is_empty()
+    }
+
     /// Destination address.
     #[must_use]
+    #[inline(always)]
     pub const fn destination(&self) -> SocketAddress {
         self.destination
     }
 
     /// Datagram bytes, or concatenated segmented bytes.
     #[must_use]
+    #[inline(always)]
     pub const fn payload(&self) -> &'a [u8] {
         self.payload
     }
 
     /// Selected ECN codepoint.
     #[must_use]
+    #[inline(always)]
     pub const fn ecn(&self) -> Option<EcnCodepoint> {
         self.ecn
     }
 
     /// Explicit outgoing mark. `None` uses the socket default.
     #[must_use]
+    #[inline(always)]
     pub const fn mark(&self) -> Option<u32> {
         self.mark
     }
 
     rama_utils::macros::generate_set_and_with! {
         /// Set or clear the outgoing packet mark, which applies to all segments of this send.
+        #[inline(always)]
         pub fn mark(mut self, mark: Option<u32>) -> Self {
+            self.options.set(SendDatagramOptions::MARK, mark.is_some());
             self.mark = mark;
             self
         }
@@ -82,31 +160,73 @@ impl<'a> SendDatagram<'a> {
 
     /// Selected source IP.
     #[must_use]
+    #[inline(always)]
     pub const fn source_ip(&self) -> Option<IpAddr> {
         self.source_ip
     }
 
     /// Selected source port.
     #[must_use]
+    #[inline(always)]
     pub const fn source_port(&self) -> Option<u16> {
         self.source_port
     }
 
     /// Interface of the selected source.
     #[must_use]
+    #[inline(always)]
     pub const fn source_interface(&self) -> Option<u32> {
         self.source_interface
     }
 
+    /// The selected source endpoint when both its IP and port are set.
+    ///
+    /// An IPv6 endpoint includes the source interface as its scope ID, if set.
+    #[must_use]
+    #[inline(always)]
+    pub fn source_addr(&self) -> Option<SocketAddr> {
+        let ip = self.source_ip?;
+        let port = self.source_port?;
+        Some(match (ip, self.source_interface) {
+            (IpAddr::V6(ip), Some(scope)) => SocketAddrV6::new(ip, port, 0, scope).into(),
+            _ => SocketAddr::new(ip, port),
+        })
+    }
+
+    /// Select the source IP, port and IPv6 zone from one socket address.
+    ///
+    /// IPv4-mapped IPv6 addresses are canonicalized to IPv4. An address
+    /// without a zone clears any previously selected source interface.
+    #[must_use]
+    #[inline(always)]
+    pub fn with_source_addr(mut self, address: SocketAddr) -> Self {
+        let address = address.into_canonical_ip_addr();
+        self.source_ip = Some(address.ip());
+        self.source_port = Some(address.port());
+        self.source_interface = match address {
+            SocketAddr::V6(v6) => NonZeroU32::new(v6.scope_id()).map(NonZeroU32::get),
+            SocketAddr::V4(_) => None,
+        };
+        self.options.set(SendDatagramOptions::SOURCE_ENDPOINT, true);
+        self.options.set(
+            SendDatagramOptions::SOURCE_INTERFACE,
+            self.source_interface.is_some(),
+        );
+        self
+    }
+
     /// Configured segment size.
     #[must_use]
+    #[inline(always)]
     pub const fn segment_size(&self) -> Option<NonZeroUsize> {
         self.segment_size
     }
 
     rama_utils::macros::generate_set_and_with! {
         /// Set the ECN codepoint, or clear it to retain the socket default.
+        #[inline(always)]
         pub fn ecn(mut self, ecn: Option<EcnCodepoint>) -> Self {
+            self.options.set(SendDatagramOptions::ECN, ecn.is_some());
             self.ecn = ecn;
             self
         }
@@ -114,7 +234,9 @@ impl<'a> SendDatagram<'a> {
 
     rama_utils::macros::generate_set_and_with! {
         /// Select the outgoing source IP.
+        #[inline(always)]
         pub fn source_ip(mut self, source_ip: Option<IpAddr>) -> Self {
+            self.options.set(SendDatagramOptions::SOURCE_IP, source_ip.is_some());
             self.source_ip = source_ip.map(|ip| ip.into_canonical_ip_addr());
             self
         }
@@ -122,7 +244,9 @@ impl<'a> SendDatagram<'a> {
 
     rama_utils::macros::generate_set_and_with! {
         /// Select the outgoing source port.
+        #[inline(always)]
         pub fn source_port(mut self, source_port: Option<u16>) -> Self {
+            self.options.set(SendDatagramOptions::SOURCE_PORT, source_port.is_some());
             self.source_port = source_port;
             self
         }
@@ -136,7 +260,9 @@ impl<'a> SendDatagram<'a> {
         /// It rides along with the source IP, so without one it is dropped
         /// silently: to reach a link-local destination over a chosen
         /// interface, also select the source IP on it.
+        #[inline(always)]
         pub fn source_interface(mut self, source_interface: Option<u32>) -> Self {
+            self.options.set(SendDatagramOptions::SOURCE_INTERFACE, source_interface.is_some());
             self.source_interface = source_interface;
             self
         }
@@ -148,7 +274,9 @@ impl<'a> SendDatagram<'a> {
         /// The size must be smaller than the payload length. Callers adapting
         /// descriptors from another API must omit a one-segment value equal to
         /// the payload length.
+        #[inline(always)]
         pub fn segment_size(mut self, segment_size: Option<NonZeroUsize>) -> Self {
+            self.options.set(SendDatagramOptions::SEGMENTATION, segment_size.is_some());
             self.segment_size = segment_size;
             self
         }
@@ -156,12 +284,14 @@ impl<'a> SendDatagram<'a> {
 
     /// Number of UDP datagrams represented by this descriptor.
     #[must_use]
+    #[inline(always)]
     pub fn segment_count(self) -> usize {
         self.segment_size
             .map_or(1, |size| self.payload.len().div_ceil(size.get()).max(1))
     }
 
     /// Check this descriptor against what a socket with `capabilities` can send.
+    #[inline(always)]
     pub fn validate(self, capabilities: DatagramCapabilities) -> Result<(), DatagramError> {
         self.validate_with_source_ip(&capabilities, self.source_ip)
     }
@@ -229,127 +359,4 @@ impl<'a> SendDatagram<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::assert_matches;
-
-    #[test]
-    fn mark_builders_preserve_zero_and_clear_explicit_marks() {
-        let mut datagram = SendDatagram::new(([127, 0, 0, 1], 443), b"");
-        assert_eq!(datagram.mark(), None);
-        assert_eq!(datagram.set_mark(0).mark(), Some(0));
-        assert_eq!(
-            datagram.maybe_set_mark(Some(u32::MAX)).mark(),
-            Some(u32::MAX)
-        );
-        assert_eq!(datagram.unset_mark().mark(), None);
-        assert_eq!(datagram.with_mark(0).mark(), Some(0));
-        assert_eq!(
-            datagram.maybe_with_mark(Some(7)).without_mark().mark(),
-            None
-        );
-    }
-
-    #[test]
-    fn validates_family_payload_limits() {
-        let capabilities = DatagramCapabilities::portable();
-        let maximum = vec![0; crate::MAX_UDP_PAYLOAD_IPV4];
-        let datagram = SendDatagram::new(([127, 0, 0, 1], 443), &maximum);
-        datagram.validate(capabilities).unwrap();
-
-        let payload = vec![0; crate::MAX_UDP_PAYLOAD_IPV4 + 1];
-        let datagram = SendDatagram::new(([127, 0, 0, 1], 443), &payload);
-
-        assert_matches!(
-            datagram.validate(capabilities),
-            Err(DatagramError::PayloadTooLarge { .. }),
-        );
-    }
-
-    #[test]
-    fn rejects_mismatched_source_family() {
-        let mut capabilities = DatagramCapabilities::portable();
-        capabilities.send_source_ip = true;
-        let datagram = SendDatagram::new(([127, 0, 0, 1], 443), b"packet")
-            .with_source_ip(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-
-        assert_matches!(
-            datagram.validate(capabilities),
-            Err(DatagramError::SourceAddressFamilyMismatch { .. }),
-        );
-    }
-
-    #[test]
-    fn rejects_a_source_port_a_socket_cannot_select() {
-        let datagram = SendDatagram::new(([127, 0, 0, 1], 443), b"packet").with_source_port(8443);
-        assert_matches!(
-            datagram.validate(DatagramCapabilities::portable()),
-            Err(DatagramError::Unsupported(DatagramFeature::SendSourcePort)),
-        );
-        let mut capabilities = DatagramCapabilities::portable();
-        capabilities.send_source_port = true;
-        datagram.validate(capabilities).unwrap();
-    }
-
-    #[test]
-    fn rejects_invalid_segmentation_and_unsupported_metadata() {
-        let destination = SocketAddress::from(([127, 0, 0, 1], 443));
-        assert_matches!(
-            SendDatagram::new(destination, b"abc")
-                .with_segment_size(NonZeroUsize::new(3).unwrap())
-                .validate(DatagramCapabilities::portable()),
-            Err(DatagramError::InvalidSegmentSize { .. }),
-        );
-        assert_matches!(
-            SendDatagram::new(destination, b"abc")
-                .with_ecn(EcnCodepoint::Ect0)
-                .validate(DatagramCapabilities::portable()),
-            Err(DatagramError::Unsupported(DatagramFeature::SendEcn)),
-        );
-    }
-
-    #[test]
-    fn canonicalizes_ipv4_mapped_addresses() {
-        let mapped: SocketAddress = "[::ffff:127.0.0.1]:443".parse().unwrap();
-        let datagram = SendDatagram::new(mapped, b"packet")
-            .with_source_ip("::ffff:127.0.0.2".parse().unwrap());
-
-        assert_eq!(
-            datagram.destination(),
-            SocketAddress::from(([127, 0, 0, 1], 443))
-        );
-        assert_eq!(datagram.source_ip(), Some([127, 0, 0, 2].into()));
-    }
-
-    #[test]
-    fn enforces_the_segment_count_limit() {
-        let mut capabilities = DatagramCapabilities::portable();
-        capabilities.max_payload_ipv4 = 2;
-        capabilities.max_send_segments = 2;
-        let segment_size = NonZeroUsize::new(2).unwrap();
-
-        let accepted =
-            SendDatagram::new(([127, 0, 0, 1], 443), b"abcd").with_segment_size(segment_size);
-        assert_eq!(accepted.segment_size(), Some(segment_size));
-        assert_eq!(accepted.segment_count(), 2);
-        accepted.validate(capabilities).unwrap();
-
-        let rejected =
-            SendDatagram::new(([127, 0, 0, 1], 443), b"abcde").with_segment_size(segment_size);
-        assert_eq!(rejected.segment_count(), 3);
-        assert_matches!(
-            rejected.validate(capabilities),
-            Err(DatagramError::TooManySegments { count: 3, max: 2 }),
-        );
-
-        let oversized_segment = SendDatagram::new(([127, 0, 0, 1], 443), b"abcd")
-            .with_segment_size(NonZeroUsize::new(3).unwrap());
-        assert_matches!(
-            oversized_segment.validate(capabilities),
-            Err(DatagramError::InvalidSegmentSize {
-                payload_len: 4,
-                segment_size: 3,
-            }),
-        );
-    }
-}
+mod tests;

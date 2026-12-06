@@ -58,6 +58,7 @@ impl SharedPortEgressConfig {
     /// The filter runs on the shared receive path and must return immediately.
     /// The default denies all unmatched replies.
     #[must_use]
+    #[inline(always)]
     pub fn with_reply_filter(
         mut self,
         app: SocketAddress,
@@ -172,12 +173,14 @@ impl SharedPortEgress {
 
     /// The bound origin address.
     #[must_use]
+    #[inline(always)]
     pub fn local_addr(&self) -> SocketAddress {
         self.local.into()
     }
 
     /// Whether the shared receive path is still running.
     #[must_use]
+    #[inline(always)]
     pub fn is_live(&self) -> bool {
         !self.stopped.is_cancelled()
     }
@@ -274,6 +277,7 @@ impl SharedPortEgress {
 }
 
 impl Drop for SharedPortEgress {
+    #[inline(always)]
     fn drop(&mut self) {
         self.stopped.cancel();
     }
@@ -334,6 +338,7 @@ impl<'a> Registration<'a> {
 }
 
 impl Drop for Registration<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         let mut registry = self.routes.lock();
         if let std::collections::hash_map::Entry::Occupied(entry) = registry.peers.entry(self.peer)
@@ -381,6 +386,7 @@ impl<S: DatagramSender> ReplyPump<S> {
         primary
     }
 
+    #[inline(always)]
     fn poll_primary(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), DatagramError>> {
         #[cfg(target_vendor = "apple")]
         if self.local.is_ipv4() && self.unmatched.is_none() {
@@ -484,6 +490,7 @@ impl<S: DatagramSender> ReplyPump<S> {
     }
 }
 
+#[inline(always)]
 fn complete_payload<'a>(buffer: &'a [u8], raw: &sys::RecvMeta) -> Option<&'a [u8]> {
     if raw.truncated || raw.len != raw.original_len {
         return None;
@@ -492,11 +499,9 @@ fn complete_payload<'a>(buffer: &'a [u8], raw: &sys::RecvMeta) -> Option<&'a [u8
 }
 
 fn scoped_peer(address: SocketAddr, interface: Option<u32>) -> SocketAddr {
+    let address = address.into_canonical_ip_addr();
     match address {
         SocketAddr::V6(v6) => {
-            if let Some(ip) = v6.ip().to_ipv4_mapped() {
-                return SocketAddr::new(ip.into(), v6.port());
-            }
             let zone = if !needs_zone((*v6.ip()).into()) {
                 0
             } else if v6.scope_id() != 0 {
@@ -565,16 +570,7 @@ fn send_to_app(
     stride: Option<NonZeroUsize>,
     payload: &[u8],
 ) -> bool {
-    let zone = match peer {
-        SocketAddr::V6(peer) if peer.scope_id() != 0 => Some(peer.scope_id()),
-        _ => None,
-    };
-    let packet = |payload| {
-        SendDatagram::new(app, payload)
-            .with_source_ip(peer.ip())
-            .with_source_port(peer.port())
-            .maybe_with_source_interface(zone)
-    };
+    let packet = |payload| SendDatagram::new(app, payload).with_source_addr(peer);
     let mut cx = Context::from_waker(Waker::noop());
     let Some(stride) = stride else {
         return matches!(
@@ -653,6 +649,7 @@ fn send_to_origin(
     Ok(())
 }
 
+#[inline(always)]
 fn ignore_packet_error(error: DatagramError) -> Result<(), DatagramError> {
     if error.send_failure() == SendFailure::Socket {
         Err(error)
@@ -661,6 +658,7 @@ fn ignore_packet_error(error: DatagramError) -> Result<(), DatagramError> {
     }
 }
 
+#[inline(always)]
 fn can_segment(
     caps: DatagramCapabilities,
     destination: SocketAddress,
@@ -671,6 +669,7 @@ fn can_segment(
         && stride.get() <= caps.max_payload_for(destination)
 }
 
+#[inline(always)]
 fn can_split(error: &DatagramError) -> bool {
     matches!(
         error,
@@ -680,6 +679,7 @@ fn can_split(error: &DatagramError) -> bool {
     ) || error.send_failure() == SendFailure::TooLarge
 }
 
+#[inline(always)]
 fn is_would_block(error: &DatagramError) -> bool {
     matches!(error, DatagramError::Io(error) if error.kind() == io::ErrorKind::WouldBlock)
 }

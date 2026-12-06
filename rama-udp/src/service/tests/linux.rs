@@ -11,7 +11,7 @@ use rama_net::{
     stream::Socket as _,
 };
 
-use super::{UdpSocketConfig, UdpSocketFactory};
+use crate::service::{UdpSocketConfig, UdpSocketFactory};
 use crate::{
     DatagramError, DatagramFeature, DatagramMetadata, DatagramSender as _, DatagramSenderExt as _,
     DatagramSocket as _, DatagramSocketExt as _, EcnCodepoint, SendDatagram, UdpPacketSocket,
@@ -279,7 +279,6 @@ async fn marked_gso_carries_the_mark_on_a_short_tail_and_after_runtime_downgrade
     }
 }
 
-#[expect(clippy::unwrap_used, reason = "assert the test datagram arrives")]
 async fn receive_marked(receiver: &mut UdpPacketSocket, payload: &[u8], stride: Option<usize>) {
     let mut buffer = [0; 32];
     let meta = tokio::time::timeout(WAIT, receiver.recv(&mut buffer))

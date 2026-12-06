@@ -356,6 +356,7 @@ where
     type Output = S::Output;
     type Error = TlsMitmRelayError;
 
+    #[inline(always)]
     fn serve(
         &self,
         input: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
@@ -382,6 +383,7 @@ where
     type Output = S::Output;
     type Error = TlsMitmRelayError;
 
+    #[inline(always)]
     fn serve(
         &self,
         input: InputWithQuicClientHello<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>,
@@ -1106,7 +1108,8 @@ where
             on_handshake_completed(ssl, move |ssl| {
                 *identity.lock() = TlsMitmClientIdentity::from_completed_handshake(ssl);
             })
-            .map_err(|error| ClientAuthFailure(error).into())
+            .map_err(ClientAuthFailure)
+            .into_box_error()
         })));
 
         let issued = self
@@ -1197,7 +1200,7 @@ where
                 );
             }
             Ok(crypto::ServerConfigResolution::Pending(Box::pin(
-                async move { self.reach_origin().await.map_err(Into::into) },
+                async move { self.reach_origin().await.into_box_error() },
             )))
         })
     }

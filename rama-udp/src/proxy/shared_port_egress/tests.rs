@@ -25,17 +25,10 @@ impl DatagramSender for App {
         _: &mut Context<'_>,
         packet: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
-        let ip = packet.source_ip().unwrap();
-        let port = packet.source_port().unwrap();
-        if self.pending.load(Ordering::Relaxed) == port {
+        let source = packet.source_addr().unwrap();
+        if self.pending.load(Ordering::Relaxed) == source.port() {
             return Poll::Pending;
         }
-        let source = match ip {
-            std::net::IpAddr::V6(ip) => {
-                SocketAddrV6::new(ip, port, 0, packet.source_interface().unwrap_or(0)).into()
-            }
-            std::net::IpAddr::V4(_) => SocketAddr::new(ip, port),
-        };
         self.replies
             .send((packet.destination(), source, packet.payload().to_vec()))
             .unwrap();

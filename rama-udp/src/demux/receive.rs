@@ -9,6 +9,7 @@ const BATCH_SIZE: usize = 8;
 const SCRATCH_BYTES: usize = 256 * 1024;
 const EXTRA_SCRATCH_BYTES: usize = 512 * 1024;
 
+#[inline(always)]
 pub(super) fn scratch_budget() -> SharedQueueBudget {
     SharedQueueBudget::new(NonZeroUsize::new(EXTRA_SCRATCH_BYTES).unwrap_or(NonZeroUsize::MIN))
 }
@@ -67,6 +68,7 @@ impl ReceiveBatch {
             .await
     }
 
+    #[inline(always)]
     pub(super) fn entries(&self, count: usize) -> impl Iterator<Item = (DatagramMetadata, &[u8])> {
         self.metadata[..count]
             .iter()

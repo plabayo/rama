@@ -949,6 +949,8 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):
+  * `SendDatagram::is_plain()` checks for per-packet send options.
+    `SendDatagram::options()` also lets callers exclude options they handle.
   * `DatagramSocketExt::with_idle_timeout` tracks accepted traffic in both
     directions: 30 s until both directions made progress, 120 s after.
     `DatagramSocket::poll_discard` and `proxy::drain_until_idle` consume

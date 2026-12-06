@@ -19,6 +19,7 @@ impl HandshakeRelayClassification {
     /// Classify a TLS alert description carried by a handshake failure.
     ///
     /// Callers must also establish the alert's provenance before using it for policy.
+    #[inline(always)]
     pub fn from_tls_alert(alert: u8) -> Self {
         if PEER_TRUST_ALERTS.iter().any(|&(code, _)| code == alert) {
             Self::CertTrust
@@ -28,6 +29,7 @@ impl HandshakeRelayClassification {
     }
 
     /// Classify the native reason strings from a BoringSSL handshake error stack.
+    #[inline(always)]
     pub fn from_boring_reasons<'a>(reasons: impl IntoIterator<Item = &'a str>) -> Self {
         if reasons.into_iter().any(reason_is_cert_trust_signal) {
             Self::CertTrust
@@ -37,6 +39,7 @@ impl HandshakeRelayClassification {
     }
 }
 
+#[inline(always)]
 pub(super) fn reason_is_cert_trust_signal(reason: &str) -> bool {
     any_submatch_ignore_ascii_case(reason, LOCAL_TRUST_REASONS)
         || PEER_TRUST_ALERTS

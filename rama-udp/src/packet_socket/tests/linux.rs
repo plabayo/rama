@@ -1,0 +1,235 @@
+use super::*;
+use std::os::fd::AsRawFd as _;
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_discard_respects_the_batch_limit_on_a_ready_socket() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut receiver, source) = bind_pair(false).await;
+        let destination = receiver.local_addr().unwrap();
+        let mut sender = source.create_sender();
+        for _ in 0..39 {
+            sender
+                .send(SendDatagram::new(destination, b"packet"))
+                .await
+                .unwrap();
+        }
+        let limit = NonZeroUsize::new(32).unwrap();
+        for expected in [32, 7] {
+            let count = std::future::poll_fn(|cx| receiver.poll_discard(cx, limit))
+                .await
+                .unwrap();
+            assert_eq!(count, expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_discard_counts_gro_groups_as_one_receive_entry() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for ipv6 in [false, true] {
+            let (mut receiver, source) = bind_pair(ipv6).await;
+            let destination = receiver.local_addr().unwrap();
+            let mut sender = source.create_sender();
+            let payload = [0; 3600];
+            let grouped = SendDatagram::new(destination, &payload)
+                .with_segment_size(NonZeroUsize::new(1200).unwrap());
+            sender.send(grouped).await.unwrap();
+            let meta = receiver.recv(&mut [0; 3600]).await.unwrap();
+            assert_eq!(meta.segment_count(), 3);
+
+            sender.send(grouped).await.unwrap();
+            assert_eq!(
+                std::future::poll_fn(|cx| receiver.poll_discard(cx, NonZeroUsize::MIN))
+                    .await
+                    .unwrap(),
+                1
+            );
+            sender
+                .send(SendDatagram::new(destination, b"next"))
+                .await
+                .unwrap();
+            assert_eq!(receiver.recv(&mut [0; 4]).await.unwrap().len, 4);
+
+            sys::set_socket_option(&**receiver.primary.io, libc::SOL_UDP, libc::UDP_GRO, 0)
+                .unwrap();
+            sender.send(grouped).await.unwrap();
+            for _ in 0..3 {
+                assert_eq!(
+                    std::future::poll_fn(|cx| receiver.poll_discard(cx, NonZeroUsize::MIN))
+                        .await
+                        .unwrap(),
+                    1,
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A socket Tokio holds write-closed after an ICMP error, with a full send buffer, tries
+/// again once per retry delay instead of on every poll. The full buffer is simulated: no
+/// unprivileged loopback setup keeps a UDP send buffer full.
+#[tokio::test(start_paused = true)]
+async fn a_write_closed_socket_with_a_full_buffer_retries_on_a_timer() {
+    let closed: SocketAddr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let socket = crate::UdpSocketConfig::default()
+        .connect(closed)
+        .await
+        .unwrap();
+    let mut sender = socket.create_sender();
+    sender
+        .send(SendDatagram::new(closed, b"void"))
+        .await
+        .unwrap();
+    let mut poll = libc::pollfd {
+        fd: socket.socket_ref().as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `poll(2)` reads and writes the one live `pollfd` it is given.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, 5_000) };
+    assert_eq!(ready, 1, "the ICMP error");
+    let mut observed = false;
+    for _ in 0..10_000 {
+        let ready = socket.primary.io.ready(Interest::WRITABLE).await.unwrap();
+        if ready.is_write_closed() {
+            observed = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(observed, "Tokio reports the errored socket write-closed");
+
+    let attempts = std::cell::Cell::new(0);
+    let full = |_: &sys::PairedSocket| {
+        attempts.set(attempts.get() + 1);
+        Err::<(), _>(io::ErrorKind::WouldBlock.into())
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let primary = &mut sender.primary;
+    assert!(primary.poll_transmit(&mut cx, full).is_pending());
+    assert_eq!(
+        attempts.get(),
+        2,
+        "optimistic attempt and readiness recheck"
+    );
+    assert!(primary.poll_transmit(&mut cx, full).is_pending());
+    assert_eq!(attempts.get(), 2, "no attempt before the delay");
+    tokio::time::advance(ClosedRetry::DELAY).await;
+    assert!(primary.poll_transmit(&mut cx, full).is_pending());
+    assert_eq!(attempts.get(), 3);
+    tokio::time::advance(ClosedRetry::DELAY).await;
+    assert_matches!(
+        primary.poll_transmit(&mut cx, |_| Ok(())),
+        Poll::Ready(Ok(()))
+    );
+}
+
+/// The transparent-proxy option is requested with a numeric constant this
+/// crate defines itself rather than one `libc` exposes, so only a running
+/// kernel can confirm it is the right one. Enabling it has to be accepted,
+/// reported as a capability, and deliver the address the datagram was
+/// actually addressed to.
+#[tokio::test]
+async fn original_destination_metadata_arrives_from_the_kernel() {
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let config = crate::UdpSocketConfig::new().with_receive_original_destination(true);
+        let mut receiver = crate::UdpSocketFactory::new(config)
+            .bind(address)
+            .await
+            .unwrap();
+        assert!(
+            receiver.capabilities().receive_original_destination,
+            "the kernel accepted the option for {address}"
+        );
+
+        let destination = receiver.local_addr().unwrap();
+        let sender_socket = UdpPacketSocket::bind(address).await.unwrap();
+        let mut sender = sender_socket.create_sender();
+        sender
+            .send(SendDatagram::new(destination, b"origdst"))
+            .await
+            .unwrap();
+
+        let mut buffer = [0; 8];
+        let metadata = receiver.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..metadata.len], b"origdst", "{address}");
+        assert_eq!(
+            metadata.original_destination,
+            Some(destination),
+            "{address}"
+        );
+    }
+}
+
+/// Linux turns on `SO_TIMESTAMPNS` for every packet socket, so each receive
+/// carries a kernel receive time on the Unix-epoch timeline. A control
+/// message decoded on the wrong timeline, or with its seconds and
+/// nanoseconds swapped, lands far outside the interval around the send.
+#[tokio::test]
+async fn a_kernel_receive_timestamp_accompanies_each_datagram() {
+    let (mut receiver, sender_socket) = bind_pair(false).await;
+    assert!(receiver.capabilities().receive_timestamp);
+
+    let epoch = std::time::UNIX_EPOCH;
+    let before = std::time::SystemTime::now().duration_since(epoch).unwrap();
+    let destination = receiver.local_addr().unwrap();
+    let mut sender = sender_socket.create_sender();
+    sender
+        .send(SendDatagram::new(destination, b"stamped"))
+        .await
+        .unwrap();
+
+    let mut buffer = [0; 8];
+    let metadata = receiver.recv(&mut buffer).await.unwrap();
+    let after = std::time::SystemTime::now().duration_since(epoch).unwrap();
+
+    let Some(ReceiveTimestamp::UnixEpoch(stamp)) = metadata.timestamp else {
+        panic!(
+            "a Linux receive reports a Unix-epoch timestamp, got {:?}",
+            metadata.timestamp
+        );
+    };
+    assert!(
+        (before..=after).contains(&stamp),
+        "{stamp:?} is outside {before:?}..={after:?}"
+    );
+}
+
+/// Linux is the platform whose offload and path-MTU controls Rama actually
+/// turns on, and each one reaches callers only through this snapshot. A
+/// kernel that quietly refuses one degrades every segmented send or
+/// coalesced receive to the portable fallback, and nothing else in the
+/// suite would notice: the loopback tests pass either way.
+#[tokio::test]
+async fn the_offload_capabilities_linux_enables_are_all_reported() {
+    let socket = UdpPacketSocket::bind("127.0.0.1:0").await.unwrap();
+    let capabilities = socket.capabilities();
+
+    assert!(
+        capabilities.max_send_segments > 1,
+        "UDP_SEGMENT has been available since kernel 4.18, got {}",
+        capabilities.max_send_segments
+    );
+    assert!(
+        capabilities.max_receive_segments > 1,
+        "UDP_GRO has been available since kernel 5.0, got {}",
+        capabilities.max_receive_segments
+    );
+    assert!(
+        !capabilities.may_fragment,
+        "IP_MTU_DISCOVER forbids fragmenting an outgoing datagram on Linux"
+    );
+    assert!(capabilities.receive_ecn, "IP_RECVTOS");
+    assert!(capabilities.receive_local_ip, "IP_PKTINFO");
+    assert!(capabilities.receive_interface, "IP_PKTINFO");
+    assert!(capabilities.receive_timestamp, "SO_TIMESTAMPNS");
+}

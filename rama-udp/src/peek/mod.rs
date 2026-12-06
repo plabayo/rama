@@ -154,6 +154,7 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
         Poll::Ready(Ok(count))
     }
 
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         let mut capabilities = self.inner.capabilities();
         capabilities.min_receive_buffer_size = capabilities.min_receive_buffer_size.max(

@@ -78,6 +78,7 @@ pub(super) enum DropCause {
 const CAUSES: usize = DropCause::RegistryBusy as usize + 1;
 
 impl From<crate::channel::budget::AdmissionError> for DropCause {
+    #[inline(always)]
     fn from(error: crate::channel::budget::AdmissionError) -> Self {
         use crate::channel::budget::AdmissionError;
         match error {

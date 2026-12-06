@@ -12,7 +12,7 @@ use rama::{
     Layer as _, Service,
     crypto::cert::boring::generate_certificate_authority_x509,
     dns::client::DnsConnector,
-    error::{BoxError, error_chain, extra::OpaqueError},
+    error::{BoxError, ErrorContext as _, error_chain, extra::OpaqueError},
     extensions::ExtensionsRef,
     graceful::WeakScope,
     http::{
@@ -1480,9 +1480,9 @@ async fn quic_mitm_with(
         async move {
             let name = input.peeked.client_hello.ext_server_domain().cloned();
             if name.is_some_and(|name| name.as_str() == "localhost") {
-                terminate.serve(input).await.map_err(BoxError::from)
+                terminate.serve(input).await.into_box_error()
             } else {
-                forward.serve(input.input).await.map_err(BoxError::from)
+                forward.serve(input.input).await.into_box_error()
             }
         }
     });
