@@ -847,7 +847,8 @@ mod tests {
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .unwrap();
             let source = UdpSocket::bind(address).unwrap();
-            let state = UdpSocketState::new((&socket).into(), false).unwrap();
+            let state =
+                UdpSocketState::new((&socket).into(), crate::sys::SocketSetup::default()).unwrap();
             set_socket_option(
                 &socket,
                 WinSock::IPPROTO_UDP,

@@ -970,6 +970,11 @@ as a compiled, compressed binary, so loading it only decodes.
     errors for a socket's datagrams (`IcmpErrorReport`, on Linux and Android)
     instead of failing its receives, and on Windows an ICMP time-exceeded reply
     no longer fails a later receive with a connection reset.
+  * Added `DatagramChannelSocket` and `DatagramIngress` for bounded, non-waiting
+    per-peer ingress with opt-in receive coalescing. `SharedQueueBudget::try_reserve`
+    also accounts for receive storage kept outside a queue. `DatagramDemux` now
+    uses the channel and reports drops from reply staging, pending destination
+    opens and registry contention.
   * Added network availability tracking (`rama::net::availability`) and opt-in
     recovery of UDP forwarding after a network change (`DatagramRecovery`)
     (#1345, #1355).

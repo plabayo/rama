@@ -1,173 +1,149 @@
-//! Sockets bound at original destinations, so that a redirected association's replies leave
-//! from where its client sent to.
-//!
-//! One socket per destination is shared by every association addressed there, lives as long as
-//! the last of them, and is read as well: a host whose redirection matches local sockets
-//! delivers the client's next datagrams to it rather than to the listener.
+//! Reply sockets bound at original destinations and shared by associations.
 
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::{Arc, Weak};
 
 use ahash::HashMap;
 use parking_lot::Mutex;
 use rama_core::{
-    Service, bytes::Bytes, error::BoxError, graceful::Scope, service::BoxService,
-    telemetry::tracing,
+    bytes::Bytes, error::BoxError, graceful::Scope, service::BoxService, telemetry::tracing,
 };
 use rama_net::address::SocketAddress;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Charge, DemuxDrops, DropCause, Queued, SharedQueueBudget};
-use crate::{DatagramSocket, DatagramSocketExt as _, RetainedDatagram};
+use super::{DemuxDrops, DropCause, OpeningPacket, ReceiveBatch};
+use crate::{
+    DatagramCapabilities, DatagramSocket, QueueBudgetReservation, RetainedDatagram,
+    SharedQueueBudget, channel::budget::QueueBudgets,
+};
 
-struct Bound<T> {
-    sender: T,
-    users: usize,
-    /// Dropped with the entry, which ends the socket's reader.
+pub(super) struct Bound<T> {
+    pub(super) sender: Mutex<T>,
+    pub(super) receive: DatagramCapabilities,
     _stop: oneshot::Sender<()>,
 }
 
-type BoundSockets<T> = Arc<Mutex<HashMap<SocketAddress, Bound<T>>>>;
+pub(super) type ReplyLease<T> = Arc<Bound<T>>;
 
 pub(super) struct ReplySockets<S: DatagramSocket> {
-    bind: BoxService<SocketAddress, S, BoxError>,
-    bound: BoundSockets<S::Sender>,
-    reader: Reader,
+    pub(super) bind: BoxService<SocketAddress, S, BoxError>,
+    // Only the listener writes the table. The reader retires its entry after closing.
+    pub(super) bound: HashMap<SocketAddress, Weak<Bound<S::Sender>>>,
+    pub(super) reader: Reader,
 }
 
-/// What a reply socket's reader needs to hand its datagrams to the demux.
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "keep the bounded datagram event inline to avoid a per-packet allocation"
+    )
+)]
+pub(super) enum ReplyEvent {
+    Datagram(OpeningPacket, QueueBudgetReservation),
+    Retired(SocketAddress),
+}
+
 #[derive(Clone)]
 pub(super) struct Reader {
-    pub(super) incoming: mpsc::Sender<Queued>,
-    /// The demux's queued bytes, within `queued_bytes`.
-    pub(super) queued: Arc<AtomicUsize>,
-    pub(super) shared: Option<SharedQueueBudget>,
+    pub(super) incoming: mpsc::UnboundedSender<ReplyEvent>,
+    pub(super) budgets: QueueBudgets,
+    pub(super) slots: SharedQueueBudget,
     pub(super) drops: DemuxDrops,
-    pub(super) queued_bytes: usize,
     pub(super) receive_bytes: usize,
+    pub(super) scratch: SharedQueueBudget,
 }
 
-impl<S> ReplySockets<S>
-where
-    S: DatagramSocket<Sender: Clone> + Send + 'static,
-{
-    pub(super) fn new(bind: BoxService<SocketAddress, S, BoxError>, reader: Reader) -> Self {
-        Self {
-            bind,
-            bound: Arc::default(),
-            reader,
-        }
-    }
-
-    /// A sender bound at `local` and the lease that keeps it, binding a socket there when no
-    /// association holds one yet.
-    pub(super) async fn lease(
-        &self,
+impl<S: DatagramSocket> ReplySockets<S> {
+    pub(super) fn install(
+        &mut self,
         local: SocketAddress,
+        socket: S,
         scope: &Scope,
-    ) -> Result<(S::Sender, ReplyLease<S::Sender>), BoxError> {
-        let lease = ReplyLease {
-            bound: self.bound.clone(),
-            local,
-        };
-        if let Some(bound) = self.bound.lock().get_mut(&local) {
-            bound.users += 1;
-            return Ok((bound.sender.clone(), lease));
-        }
-        let socket = self.bind.serve(local).await?;
-        let sender = socket.create_sender();
-        let (stop, stopped) = oneshot::channel();
-        scope.spawn_task(read(socket, local, self.reader.clone(), stopped));
-        self.bound.lock().insert(
-            local,
-            Bound {
-                sender: sender.clone(),
-                users: 1,
-                _stop: stop,
-            },
-        );
-        Ok((sender, lease))
+    ) -> ReplyLease<S::Sender> {
+        let (stop, mut stopped) = oneshot::channel();
+        let lease = Arc::new(Bound {
+            sender: Mutex::new(socket.create_sender()),
+            receive: socket.capabilities(),
+            _stop: stop,
+        });
+        self.bound.insert(local, Arc::downgrade(&lease));
+        let reader = self.reader.clone();
+        scope.spawn_task(async move {
+            read(socket, local, &reader, &mut stopped).await;
+            let _retired = reader.incoming.send(ReplyEvent::Retired(local));
+        });
+        lease
     }
 }
 
-/// One association's use of the reply socket at `local`: the socket closes with its last lease.
-pub(super) struct ReplyLease<T> {
-    bound: BoundSockets<T>,
-    local: SocketAddress,
-}
-
-impl<T> Drop for ReplyLease<T> {
-    fn drop(&mut self) {
-        let mut bound = self.bound.lock();
-        if let Some(entry) = bound.get_mut(&self.local) {
-            entry.users -= 1;
-            if entry.users == 0 {
-                bound.remove(&self.local);
-            }
-        }
-    }
-}
-
-/// Hand what the socket at `local` receives to the demux, as sent to `local`, until its last
-/// lease ends, the demux stops, or the socket fails.
 async fn read<S: DatagramSocket>(
     mut socket: S,
     local: SocketAddress,
-    reader: Reader,
-    mut stopped: oneshot::Receiver<()>,
+    reader: &Reader,
+    stopped: &mut oneshot::Receiver<()>,
 ) {
-    let mut buffer = vec![0; reader.receive_bytes];
+    let mut buffer = ReceiveBatch::new(
+        reader.receive_bytes,
+        socket.capabilities().max_receive_batch,
+        &reader.scratch,
+    );
     loop {
         let received = tokio::select! {
-            received = socket.recv(&mut buffer) => received,
-            _ = &mut stopped => return,
+            received = buffer.recv(&mut socket) => received,
+            _ = &mut *stopped => return,
+            () = reader.incoming.closed() => return,
         };
-        let mut metadata = match received {
-            Ok(metadata) => metadata,
-            // An earlier reply's unreachable peer, reported on this shared socket (Winsock).
+        let count = match received {
+            Ok(count) => count,
             Err(error) if error.is_destination_unreachable() => {
                 tracing::trace!(%error, %local, "ignored unreachable peer of an earlier reply");
                 continue;
             }
             Err(error) => {
                 tracing::debug!(%error, %local, "datagram reply socket stopped reading");
+                drop(socket);
+                tokio::select! {
+                    _ = &mut *stopped => {},
+                    () = reader.incoming.closed() => {},
+                }
                 return;
             }
         };
-        if let Err(error) = metadata.validate(buffer.len()) {
-            tracing::trace!(%error, %local, peer = %metadata.peer, "dropped invalid datagram");
-            reader.drops.record(DropCause::Invalid, 1);
-            continue;
-        }
-        let charge = match Charge::try_new(
-            &reader.queued,
-            reader.shared.as_ref(),
-            metadata.len,
-            reader.queued_bytes,
-        ) {
-            Ok(charge) => charge,
-            Err(full) => {
-                tracing::trace!(
-                    %local,
-                    peer = %metadata.peer,
-                    len = metadata.len,
-                    ?full,
-                    "dropped datagram: queued bytes budget full"
-                );
-                reader.drops.record(full.cause(), metadata.segment_count());
+        for (mut metadata, payload) in buffer.entries(count) {
+            if let Err(error) = metadata.validate(payload.len()) {
+                tracing::trace!(%error, %local, peer = %metadata.peer, "dropped invalid datagram");
+                reader.drops.record(DropCause::Invalid, 1);
                 continue;
             }
-        };
-        metadata.local = local;
-        metadata.original_destination = Some(local);
-        let datagram = Queued {
-            datagram: RetainedDatagram {
-                payload: Bytes::copy_from_slice(&buffer[..metadata.len]),
-                metadata,
-            },
-            charge,
-        };
-        if reader.incoming.send(datagram).await.is_err() {
-            return;
+            let Some(slot) = reader.slots.try_reserve(1) else {
+                reader
+                    .drops
+                    .record(DropCause::ReplyQueue, metadata.segment_count());
+                continue;
+            };
+            let charge = match reader.budgets.reserve(metadata.len) {
+                Ok(charge) => charge,
+                Err(error) => {
+                    reader.drops.record(error.into(), metadata.segment_count());
+                    continue;
+                }
+            };
+            metadata.local = local;
+            metadata.original_destination = Some(local);
+            let packet = OpeningPacket {
+                datagram: RetainedDatagram {
+                    payload: Bytes::copy_from_slice(&payload[..metadata.len]),
+                    metadata,
+                },
+                charge,
+            };
+            if reader
+                .incoming
+                .send(ReplyEvent::Datagram(packet, slot))
+                .is_err()
+            {
+                return;
+            }
         }
     }
 }
