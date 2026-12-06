@@ -151,9 +151,7 @@ fn tcp_connect_open(bencher: Bencher) {
 
 fn latency() {
     #[cfg(windows)]
-    if windows::foreign_latency() {
-        return;
-    }
+    windows::latency();
 
     raw_bind(None);
     packet_bind(None);

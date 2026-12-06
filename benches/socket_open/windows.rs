@@ -1,6 +1,7 @@
-//! Set `RAMA_SOCKET_OPEN_LATENCY=1`, `RAMA_TEST_WIN_COMPARTMENT` and
-//! `RAMA_TEST_WIN_FOREIGN_IP` to compare UDP opens across compartments.
-//! Set `RAMA_SOCKET_OPEN_WIN_INDEX` to the foreign IP's family-specific interface index.
+//! Set `RAMA_SOCKET_OPEN_LATENCY=1` to measure native UDP opens and scheduler latency.
+//! Set `RAMA_TEST_WIN_COMPARTMENT` and `RAMA_TEST_WIN_FOREIGN_IP` to add switched opens.
+//! Set `RAMA_TEST_WIN_HOME_IP` to use a same-family home IP in place of loopback.
+//! Set `RAMA_SOCKET_OPEN_WIN_INDEX` to also measure indexed foreign binds.
 
 #![expect(clippy::expect_used, reason = "invalid benchmark setup must fail")]
 
@@ -19,10 +20,8 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval_at},
 };
 
-pub(super) fn foreign_latency() -> bool {
-    let Some(id) = env::var_os("RAMA_TEST_WIN_COMPARTMENT") else {
-        return false;
-    };
+fn foreign_fixture() -> Option<(NonZeroU32, SocketAddr)> {
+    let id = env::var_os("RAMA_TEST_WIN_COMPARTMENT")?;
     let id: NonZeroU32 = id
         .to_str()
         .and_then(|value| value.parse().ok())
@@ -31,72 +30,103 @@ pub(super) fn foreign_latency() -> bool {
         .ok()
         .and_then(|value| value.parse().ok())
         .expect("set RAMA_TEST_WIN_FOREIGN_IP to an IP exclusive to the foreign compartment");
-    let address = SocketAddr::new(ip, 0);
-    let domain = Domain::from(address);
+    Some((id, SocketAddr::new(ip, 0)))
+}
 
+pub(super) fn latency() {
+    let fixture = foreign_fixture();
+    let configured_home = env::var_os("RAMA_TEST_WIN_HOME_IP").map(|ip| {
+        ip.to_str()
+            .and_then(|value| value.parse().ok())
+            .expect("invalid RAMA_TEST_WIN_HOME_IP")
+    });
+    let fixture_ip = fixture.map(|(_, address)| address.ip()).or(configured_home);
+    let (domain, loopback) = if fixture_ip.is_some_and(|ip| ip.is_ipv6()) {
+        (Domain::IPv6, IpAddr::V6(Ipv6Addr::LOCALHOST))
+    } else {
+        (Domain::IPv4, IpAddr::V4(Ipv4Addr::LOCALHOST))
+    };
     let native = SocketOptions::default_udp();
-    let switched = SocketOptions {
-        compartment: Some(id),
+    let home_ip = configured_home.unwrap_or(loopback);
+    assert_eq!(home_ip.is_ipv6(), domain == Domain::IPv6);
+    let home = SocketOptions {
+        address: Some(SocketAddr::new(home_ip, 0).into()),
         ..SocketOptions::default_udp()
     };
-    assert_eq!(
-        native
-            .try_build_socket(domain)
-            .unwrap()
-            .bind(&address.into())
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::AddrNotAvailable,
-        "fixture address must be unavailable in the caller's compartment"
+    drop(
+        home.try_build_socket(domain)
+            .expect("native bind preflight"),
     );
-    switched
-        .try_build_socket(domain)
-        .unwrap()
-        .bind(&address.into())
-        .unwrap();
+    let foreign = fixture.map(|(id, address)| {
+        assert_eq!(
+            native
+                .try_build_socket(domain)
+                .unwrap()
+                .bind(&address.into())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrNotAvailable,
+            "fixture address must be unavailable in the caller's compartment"
+        );
+        let switched = SocketOptions {
+            compartment: Some(id),
+            ..SocketOptions::default_udp()
+        };
+        let bound = SocketOptions {
+            address: Some(address.into()),
+            ..switched.clone()
+        };
+        drop(
+            bound
+                .try_build_socket(domain)
+                .expect("foreign bind preflight"),
+        );
+        (switched, bound)
+    });
+    let indexed = foreign.as_ref().and_then(|(_, bound)| {
+        let index = env::var_os("RAMA_SOCKET_OPEN_WIN_INDEX")?;
+        let index = index
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .expect("invalid RAMA_SOCKET_OPEN_WIN_INDEX");
+        let indexed = SocketOptions {
+            interface_index: Some(index),
+            ..bound.clone()
+        };
+        drop(
+            indexed
+                .try_build_socket(domain)
+                .expect("indexed foreign bind preflight"),
+        );
+        Some(indexed)
+    });
 
-    // Leave out bind to compare the cost of switching with the same socket options.
-    for (name, options) in [("native_open", native), ("switched_open", switched)] {
+    let mut opens = vec![("native_open", &native)];
+    let mut binds = vec![("native bind", [&home, &home])];
+    if let Some((switched, bound)) = &foreign {
+        opens.push(("switched_open", switched));
+        binds.extend([
+            ("switched bind", [bound, bound]),
+            ("mixed bind", [&home, bound]),
+        ]);
+    } else {
+        eprintln!("switched opens require RAMA_TEST_WIN_COMPARTMENT and RAMA_TEST_WIN_FOREIGN_IP");
+    }
+    if let Some(indexed) = &indexed {
+        binds.push(("mixed indexed bind", [&home, indexed]));
+    }
+
+    for (name, options) in opens {
         socket_open(
             || {
                 drop(black_box(
-                    black_box(&options).try_build_socket(domain).unwrap(),
+                    black_box(options).try_build_socket(domain).unwrap(),
                 ))
             },
             None,
             name,
         );
     }
-
-    let home_ip = if address.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else {
-        IpAddr::V6(Ipv6Addr::LOCALHOST)
-    };
-    let home = SocketOptions {
-        address: Some(SocketAddr::new(home_ip, 0).into()),
-        ..SocketOptions::default_udp()
-    };
-    let foreign = SocketOptions {
-        compartment: Some(id),
-        address: Some(address.into()),
-        interface_index: env::var_os("RAMA_SOCKET_OPEN_WIN_INDEX").map(|index| {
-            index
-                .to_str()
-                .and_then(|value| value.parse().ok())
-                .expect("invalid RAMA_SOCKET_OPEN_WIN_INDEX")
-        }),
-        ..SocketOptions::default_udp()
-    };
-    drop(
-        foreign
-            .try_build_socket(domain)
-            .expect("foreign bind preflight"),
-    );
-    eprintln!(
-        "concurrent workload foreign interface index: {:?}",
-        foreign.interface_index
-    );
     for (name, runtime) in [
         (
             "current-thread",
@@ -107,19 +137,19 @@ pub(super) fn foreign_latency() -> bool {
             Builder::new_multi_thread().enable_all().build().unwrap(),
         ),
     ] {
+        concurrent_binds(&runtime, &format!("{name} idle"), 0, domain, [&home, &home]);
         for callers in [1, 8, 32] {
-            for (workload, second) in [("home", &home), ("mixed", &foreign)] {
+            for (workload, options) in &binds {
                 concurrent_binds(
                     &runtime,
                     &format!("{name} {workload}"),
                     callers,
                     domain,
-                    [&home, second],
+                    *options,
                 );
             }
         }
     }
-    true
 }
 
 fn concurrent_binds(
@@ -135,13 +165,14 @@ fn concurrent_binds(
         let deadline = started + Duration::from_secs(1);
         let heartbeat = tokio::spawn(async move {
             let mut ticks = interval_at(started + HEARTBEAT, HEARTBEAT);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            // Count every scheduled tick so a stall contributes all of its missed deadlines.
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Burst);
             let mut samples = Vec::new();
             loop {
                 let tick = ticks.tick().await;
                 let now = Instant::now();
                 samples.push(now.saturating_duration_since(tick).as_nanos());
-                if now >= deadline {
+                if tick >= deadline {
                     return samples;
                 }
             }

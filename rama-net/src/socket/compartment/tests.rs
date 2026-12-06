@@ -131,8 +131,15 @@ fn failed_restore_drops_socket_and_retries_before_native_build() {
     );
     assert_eq!(SETS.get(), 2);
 
-    for target in [None, Some(FOREIGN)] {
-        let error = build::<()>(target, || panic!("build before restoring home")).unwrap_err();
+    for _ in 0..2 {
+        let error = with_compartment::<(), ()>(
+            || panic!("validate before restoring home"),
+            || panic!("read current compartment before restoring home"),
+            |_| panic!("enter another compartment before restoring home"),
+            set,
+            || panic!("build before restoring home"),
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(CURRENT.get(), FOREIGN.get());
         assert_eq!(STATE.get(), State::Owed(HOME.get()));

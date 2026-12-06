@@ -1,15 +1,17 @@
 //! Native fixtures use `RAMA_TEST_WIN_COMPARTMENT` (nonzero ID) and
-//! `RAMA_TEST_WIN_FOREIGN_IP` (IPv4 or non-link-local IPv6, exclusive to that compartment).
+//! `RAMA_TEST_WIN_FOREIGN_IP` (IPv4 or IPv6, exclusive to that compartment).
 //! Run `foreign_compartment_round_trip --ignored --nocapture`; optionally set
-//! `RAMA_TEST_WIN_ROUTE_INDEX` to qualify an indexed TCP and UDP bind.
+//! `RAMA_TEST_WIN_ROUTE_INDEX` to qualify an indexed TCP and UDP bind. For
+//! an IPv6 link-local fixture, the foreign IPv6 index is required.
 //! Run `foreign_compartment_restores_thread_and_next_socket --ignored --nocapture`
-//! with `RAMA_TEST_WIN_HOME_IP` set to an IP exclusive to the caller's compartment.
+//! with `RAMA_TEST_WIN_HOME_IP` set to a non-link-local IP exclusive to the caller's
+//! compartment. It verifies restoration with each compartment as the caller's starting point.
 //! For `foreign_compartment_removal`, set `RAMA_TEST_WIN_REMOVE_COMPARTMENT=true`,
 //! or `RAMA_TEST_WIN_REMOVE_ENDPOINT_ONLY=true`; remove the requested fixture when prompted.
 //! Run `foreign_compartment_direct_round_trip --ignored --nocapture` to probe
 //! `SO_COMPARTMENT_ID`; optionally set `RAMA_TEST_WIN_DIRECT_OK` to assert the outcome.
 
-use super::super::fixture_var;
+use super::super::{fixture_var, interface::scope_link_local};
 use super::*;
 use crate::socket::{SocketOptions, core::Socket};
 use std::{
@@ -34,20 +36,27 @@ const LIMIT: Duration = Duration::from_secs(5);
 #[test]
 fn current_compartment_opens_and_invalid_id_fails_closed() {
     let original = current();
+    let id = NonZeroU32::new(original).unwrap();
+    for (domain, address) in [(Domain::IPv4, "127.0.0.1:0"), (Domain::IPv6, "[::1]:0")] {
+        for mut options in [SocketOptions::default_tcp(), SocketOptions::default_udp()] {
+            options.compartment = Some(id);
+            options.address = Some(address.parse().unwrap());
+            options.try_build_socket(domain).unwrap();
+            assert_eq!(current(), original);
+
+            options.compartment = NonZeroU32::new(u32::MAX);
+            let error = options.try_build_socket(domain).unwrap_err();
+            assert!(error.raw_os_error().is_some());
+            assert_eq!(current(), original);
+        }
+    }
+
     let mut options = SocketOptions {
-        compartment: Some(NonZeroU32::new(original).unwrap()),
-        address: Some(([127, 0, 0, 1], 0).into()),
+        compartment: NonZeroU32::new(u32::MAX),
         ..SocketOptions::default_udp()
     };
-    options.try_build_socket(Domain::IPv4).unwrap();
-    assert_eq!(current(), original);
-
     let error = options.try_build_socket(Domain::Unix).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-
-    options.compartment = NonZeroU32::new(u32::MAX);
-    let error = options.try_build_socket(Domain::IPv4).unwrap_err();
-    assert!(error.raw_os_error().is_some());
 
     options.interface_index = options.compartment;
     let error = options.try_build_socket(Domain::IPv4).unwrap_err();
@@ -73,13 +82,21 @@ fn foreign_fixture() -> Option<(NonZeroU32, SocketAddr)> {
         "fixture must be in a foreign compartment"
     );
     let address = SocketAddr::new(ip, 0);
+    let scoped = matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+    let address = if scoped {
+        let index = fixture_var("RAMA_TEST_WIN_ROUTE_INDEX")
+            .expect("set RAMA_TEST_WIN_ROUTE_INDEX to the foreign IPv6 interface index");
+        scope_link_local(address, Some(index))
+    } else {
+        address
+    };
     for options in [SocketOptions::default_udp(), SocketOptions::default_tcp()] {
         let socket = options.try_build_socket(address.into()).unwrap();
-        assert_eq!(
-            socket.bind(&address.into()).unwrap_err().raw_os_error(),
-            Some(WSAEADDRNOTAVAIL),
-            "fixture address must be unavailable in the caller's compartment"
-        );
+        let error = socket.bind(&address.into()).unwrap_err();
+        if !scoped {
+            assert_eq!(error.raw_os_error(), Some(WSAEADDRNOTAVAIL));
+        }
+        eprintln!("home bind to foreign fixture {address} failed: {error}");
     }
     Some((id, address))
 }
@@ -91,6 +108,11 @@ fn open_foreign(
 ) -> io::Result<Socket> {
     options.address = Some(address.into());
     options.compartment = Some(id);
+    if let SocketAddr::V6(address) = address {
+        options.interface_index = options
+            .interface_index
+            .or_else(|| NonZeroU32::new(address.scope_id()));
+    }
     let original = current();
     let result = options.try_build_socket(address.into());
     assert_eq!(current(), original);
@@ -100,27 +122,37 @@ fn open_foreign(
     Ok(socket)
 }
 
-async fn udp_round_trip(open: impl Fn() -> io::Result<Socket>) -> io::Result<()> {
+async fn udp_round_trip(
+    mut address: SocketAddr,
+    open: impl Fn() -> io::Result<Socket>,
+) -> io::Result<()> {
     let receiver = UdpSocket::from_std(open()?.into())?;
     let sender = UdpSocket::from_std(open()?.into())?;
-    sender.connect(receiver.local_addr()?).await?;
+    address.set_port(receiver.local_addr()?.port());
+    sender.connect(address).await?;
     sender.send(b"ping").await?;
     let mut data = [0; 8];
     let (len, peer) = receiver.recv_from(&mut data).await?;
-    assert_eq!(peer, sender.local_addr()?);
+    assert_eq!(peer.ip(), address.ip());
+    assert_eq!(peer.port(), sender.local_addr()?.port());
     assert_eq!(&data[..len], b"ping");
-    receiver.send_to(b"pong", peer).await?;
+    address.set_port(peer.port());
+    receiver.send_to(b"pong", address).await?;
     let len = sender.recv(&mut data).await?;
     assert_eq!(&data[..len], b"pong");
     Ok(())
 }
 
-async fn tcp_round_trip(open: impl Fn() -> io::Result<Socket>) -> io::Result<()> {
+async fn tcp_round_trip(
+    mut address: SocketAddr,
+    open: impl Fn() -> io::Result<Socket>,
+) -> io::Result<()> {
     let listener = open()?;
     listener.listen(1)?;
     let listener = TcpListener::from_std(listener.into())?;
     let socket = open()?;
-    match socket.connect(&listener.local_addr()?.into()) {
+    address.set_port(listener.local_addr()?.port());
+    match socket.connect(&address.into()) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
         Err(error) => return Err(error),
@@ -131,7 +163,8 @@ async fn tcp_round_trip(open: impl Fn() -> io::Result<Socket>) -> io::Result<()>
         return Err(error);
     }
     let (mut server, peer) = listener.accept().await?;
-    assert_eq!(peer, client.local_addr()?);
+    assert_eq!(peer.ip(), client.local_addr()?.ip());
+    assert_eq!(peer.port(), client.local_addr()?.port());
     let mut byte = [0];
     client.write_all(b"a").await?;
     server.read_exact(&mut byte).await?;
@@ -153,14 +186,20 @@ async fn foreign_compartment_round_trip() {
         options.interface_index = index;
         open_foreign(options, id, address)
     };
-    timeout(LIMIT, udp_round_trip(|| open(SocketOptions::default_udp())))
-        .await
-        .unwrap()
-        .unwrap();
-    timeout(LIMIT, tcp_round_trip(|| open(SocketOptions::default_tcp())))
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(
+        LIMIT,
+        udp_round_trip(address, || open(SocketOptions::default_udp())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(
+        LIMIT,
+        tcp_round_trip(address, || open(SocketOptions::default_tcp())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }
 
 #[test]
@@ -191,6 +230,25 @@ fn foreign_compartment_restores_thread_and_next_socket() {
         socket.local_addr().unwrap().as_socket().unwrap().ip(),
         home_ip
     );
+
+    set(id.get()).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        assert_eq!(current(), id.get());
+        open_foreign(
+            SocketOptions::default_udp(),
+            NonZeroU32::new(original).unwrap(),
+            home,
+        )
+        .unwrap();
+        assert_eq!(current(), id.get());
+        let next = SocketOptions::default_udp()
+            .try_build_socket(foreign.into())
+            .unwrap();
+        next.bind(&foreign.into()).unwrap();
+        assert_eq!(current(), id.get());
+    });
+    set(original).unwrap();
+    result.unwrap();
 }
 
 fn open_direct(options: &SocketOptions, id: NonZeroU32, address: SocketAddr) -> io::Result<Socket> {
@@ -235,6 +293,9 @@ fn open_direct(options: &SocketOptions, id: NonZeroU32, address: SocketAddr) -> 
         "SO_COMPARTMENT_ID setter={selection:?}, readback (ID, bytes)={readback:?}, bind={bind:?}"
     );
     selection?;
+    if readback? != (id, size_of::<u32>() as i32) {
+        return Err(io::Error::other("unexpected SO_COMPARTMENT_ID readback"));
+    }
     bind?;
     socket.set_nonblocking(true)?;
     Ok(socket)
@@ -250,13 +311,17 @@ async fn foreign_compartment_direct_round_trip() {
     eprintln!("UDP direct option");
     let udp = timeout(
         LIMIT,
-        udp_round_trip(|| open_direct(&SocketOptions::default_udp(), id, address)),
+        udp_round_trip(address, || {
+            open_direct(&SocketOptions::default_udp(), id, address)
+        }),
     )
     .await;
     eprintln!("TCP direct option");
     let tcp = timeout(
         LIMIT,
-        tcp_round_trip(|| open_direct(&SocketOptions::default_tcp(), id, address)),
+        tcp_round_trip(address, || {
+            open_direct(&SocketOptions::default_tcp(), id, address)
+        }),
     )
     .await;
     assert_eq!(current(), original);
