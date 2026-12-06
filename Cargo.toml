@@ -151,7 +151,7 @@ ipnet = { version = "2.12", default-features = false }
 iri-string = "0.7"
 itertools = { version = "0.15", default-features = false }
 itoa = "1"
-jemallocator = { package = "tikv-jemallocator", version = "0.7" }
+jemallocator = { package = "tikv-jemallocator", version = "0.8" }
 jiff = { version = "1.1.0", default-features = false, features = ["std", "serde", "perf-inline"] }
 jni = "0.22"
 libc = "0.2"
