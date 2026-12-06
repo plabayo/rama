@@ -120,6 +120,7 @@ impl UdpPacketSocket {
             target_os = "solaris",
             target_os = "linux",
             target_os = "android",
+            windows,
         )
     ))]
     pub(crate) fn socket_ref(&self) -> rama_net::socket::core::SockRef<'_> {

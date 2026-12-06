@@ -4747,6 +4747,7 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
  "turmoil",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

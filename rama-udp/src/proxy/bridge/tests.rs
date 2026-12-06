@@ -334,3 +334,76 @@ async fn the_udp_connector_applies_configured_socket_options() {
         origin.local_addr().unwrap()
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_packet_factory_and_connector_apply_interface_index() {
+    use std::{net::SocketAddr, num::NonZeroU32, os::windows::io::AsRawSocket as _};
+    use tokio::net::UdpSocket;
+    use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, getsockopt};
+
+    let index = rama_net::socket::interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|iface| {
+            iface
+                .flags()
+                .contains(rama_net::socket::InterfaceFlags::LOOPBACK)
+        })
+        .and_then(|iface| iface.index())
+        .and_then(NonZeroU32::new)
+        .unwrap();
+    let source = SocketAddress::local_ipv4(0);
+    let peer = UdpSocket::bind(SocketAddr::from(source)).await.unwrap();
+    let target: SocketAddress = peer.local_addr().unwrap().into();
+    let mut options = rama_net::socket::SocketOptions::default_udp();
+    options.address = Some(source);
+    options.interface_index = Some(index);
+    let config = UdpSocketConfig::new().with_socket_options(options);
+    let factory = crate::UdpSocketFactory::new(config.clone());
+    let connector = UdpConnector::new().with_config(config);
+
+    timeout(LIMIT, async {
+        let sockets = [
+            factory.bind(source).await.unwrap(),
+            connector
+                .serve(ConnectRequest::new(target.into()))
+                .await
+                .unwrap()
+                .conn,
+        ];
+        for mut socket in sockets {
+            let mut observed = 0u32;
+            let mut len = size_of::<u32>() as i32;
+            // SAFETY: the socket is live and both output buffers are writable.
+            let status = unsafe {
+                getsockopt(
+                    socket.socket_ref().as_raw_socket() as _,
+                    IPPROTO_IP,
+                    IP_UNICAST_IF,
+                    (&raw mut observed).cast(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(status, 0);
+            assert_eq!(len as usize, size_of::<u32>());
+            assert_eq!(observed, index.get());
+
+            socket
+                .create_sender()
+                .send(SendDatagram::new(target, b"ping"))
+                .await
+                .unwrap();
+            let mut bytes = [0; 8];
+            let (len, sender) = peer.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(sender, SocketAddr::from(socket.local_addr().unwrap()));
+            assert_eq!(&bytes[..len], b"ping");
+            peer.send_to(b"pong", sender).await.unwrap();
+            let metadata = socket.recv(&mut bytes).await.unwrap();
+            assert_eq!(metadata.peer, target);
+            assert_eq!(&bytes[..metadata.len], b"pong");
+        }
+    })
+    .await
+    .unwrap();
+}

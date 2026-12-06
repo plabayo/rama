@@ -713,6 +713,7 @@ jemallocator = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 mimalloc = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [lints]
 workspace = true
@@ -839,6 +840,11 @@ harness = false
 
 [[bench]]
 name = "udp_packet"
+required-features = ["udp"]
+harness = false
+
+[[bench]]
+name = "socket_open"
 required-features = ["udp"]
 harness = false
 
