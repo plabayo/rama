@@ -13,9 +13,6 @@ use crate::socket::{
     opts::Domain,
 };
 
-mod impersonation;
-pub(in crate::socket) use impersonation::Impersonation;
-
 static WORKERS: Workers<16> = Workers::new(Duration::from_secs(30), enter, launch);
 
 #[inline(always)]

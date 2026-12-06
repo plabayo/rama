@@ -29,34 +29,6 @@ fn options() -> SocketOptions {
     options
 }
 
-#[test]
-fn captured_thread_impersonation_is_scoped_to_the_worker_open() {
-    use windows_sys::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityImpersonation};
-
-    let impersonation = std::thread::spawn(|| {
-        // SAFETY: this test impersonates the process identity on an isolated thread.
-        assert_ne!(unsafe { ImpersonateSelf(SecurityImpersonation) }, 0);
-        let captured = Impersonation::capture();
-        // SAFETY: only the current thread is reverted.
-        assert_ne!(unsafe { RevertToSelf() }, 0);
-        assert!(Impersonation::capture().unwrap().is_none());
-        captured.unwrap().unwrap()
-    })
-    .join()
-    .unwrap();
-    std::thread::spawn(move || {
-        assert!(Impersonation::capture().unwrap().is_none());
-        {
-            let _guard = impersonation.apply().unwrap();
-            assert!(Impersonation::capture().unwrap().is_some());
-            options().try_build_socket(Domain::IPv4).unwrap();
-        }
-        assert!(Impersonation::capture().unwrap().is_none());
-    })
-    .join()
-    .unwrap();
-}
-
 #[tokio::test]
 async fn native_current_compartment_is_inline_and_invalid_id_fails_closed() {
     use std::{future::poll_fn, task::Poll};

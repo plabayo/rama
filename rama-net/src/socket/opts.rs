@@ -509,6 +509,8 @@ pub struct SocketOptions {
     /// [`Self::try_build_socket_async`] to open a socket in a different compartment.
     /// The backend uses Windows' reserved `GetCurrentThreadCompartmentId` and
     /// `SetCurrentThreadCompartmentId` APIs, following [Microsoft's ctsTraffic](https://github.com/microsoft/ctsTraffic/blob/4468b8085b6ac58c531596216f10e812287174ea/ctsTraffic/ctsConfig.cpp#L5591-L5633).
+    /// A foreign-compartment open runs on a worker thread with the process
+    /// identity, not the caller's impersonation token.
     pub compartment: Option<NonZeroU32>,
 
     /// Set the value of the `SO_BROADCAST` option for this [`Socket`].

@@ -12,27 +12,16 @@ use crate::socket::{SocketOptions, core::Socket, opts::Domain};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 
-#[cfg(windows)]
-use super::windows::compartment::Impersonation;
-
 const QUEUE_LIMIT: usize = 8;
 
 struct Job {
     options: SocketOptions,
     domain: Domain,
     reply: oneshot::Sender<io::Result<Socket>>,
-    #[cfg(windows)]
-    impersonation: Option<Impersonation>,
 }
 
 impl Job {
     fn open(&self) -> io::Result<Socket> {
-        #[cfg(windows)]
-        let _impersonation = self
-            .impersonation
-            .as_ref()
-            .map(Impersonation::apply)
-            .transpose()?;
         self.options.build_socket_here(self.domain)
     }
 
@@ -80,17 +69,11 @@ impl<const N: usize> Workers<N> {
         options: &SocketOptions,
         domain: Domain,
     ) -> io::Result<oneshot::Receiver<io::Result<Socket>>> {
-        // Capture the submitting thread's context before publishing the job or
-        // acquiring a queue lock.
-        #[cfg(windows)]
-        let impersonation = Impersonation::capture()?;
         let (reply, result) = oneshot::channel();
         let mut job = Job {
             options: options.clone(),
             domain,
             reply,
-            #[cfg(windows)]
-            impersonation,
         };
         if let Some(slot) = self.find(id) {
             let Some(rejected) = slot.submit(id, job)? else {
@@ -257,7 +240,6 @@ impl Worker<'_> {
             };
             drop(jobs);
             if !job.reply.is_closed() {
-                // End impersonation before invoking a caller's waker.
                 let result = job.open();
                 job.notify(result);
             }
