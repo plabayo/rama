@@ -70,9 +70,26 @@ pub(super) enum DropCause {
     Unanswerable,
     RedirectedFromHost,
     NoReplySocket,
+    ReplyQueue,
+    ReplyPending,
+    RegistryBusy,
 }
 
-const CAUSES: usize = DropCause::NoReplySocket as usize + 1;
+const CAUSES: usize = DropCause::RegistryBusy as usize + 1;
+
+impl From<crate::channel::budget::AdmissionError> for DropCause {
+    fn from(error: crate::channel::budget::AdmissionError) -> Self {
+        use crate::channel::budget::AdmissionError;
+        match error {
+            AdmissionError::Full => Self::AssociationQueue,
+            AdmissionError::AssociationBytes => Self::AssociationBytes,
+            AdmissionError::DemuxBytes => Self::QueuedBytes,
+            AdmissionError::SharedBytes => Self::SharedBudget,
+            AdmissionError::Closed => Self::AssociationClosed,
+            AdmissionError::Invalid => Self::Invalid,
+        }
+    }
+}
 
 /// Counts of the datagrams one or more [`DatagramDemux`](super::DatagramDemux)es dropped, per
 /// cause, each datagram of a coalesced receive counted; clones count together.
@@ -126,6 +143,9 @@ impl DemuxDrops {
             unanswerable: count(DropCause::Unanswerable),
             redirected_from_host: count(DropCause::RedirectedFromHost),
             no_reply_socket: count(DropCause::NoReplySocket),
+            reply_queue: count(DropCause::ReplyQueue),
+            reply_pending: count(DropCause::ReplyPending),
+            registry_busy: count(DropCause::RegistryBusy),
         }
     }
 
@@ -147,6 +167,9 @@ impl DemuxDrops {
                 unanswerable = counts.unanswerable,
                 redirected_from_host = counts.redirected_from_host,
                 no_reply_socket = counts.no_reply_socket,
+                reply_queue = counts.reply_queue,
+                reply_pending = counts.reply_pending,
+                registry_busy = counts.registry_busy,
                 all_demuxes_since_last_summary,
                 "datagram demux dropped datagrams: per cause by this demux in total, and by all demuxes since the last summary"
             );
@@ -181,6 +204,12 @@ pub struct DemuxDropCounts {
     pub redirected_from_host: u64,
     /// No reply socket could be bound at the original destination.
     pub no_reply_socket: u64,
+    /// The queue staging receives from reply sockets was full.
+    pub reply_queue: u64,
+    /// A cold destination check or reply bind was pending, or all such jobs were in use.
+    pub reply_pending: u64,
+    /// The association registry was busy.
+    pub registry_busy: u64,
 }
 
 impl DemuxDropCounts {
@@ -198,6 +227,9 @@ impl DemuxDropCounts {
             self.unanswerable,
             self.redirected_from_host,
             self.no_reply_socket,
+            self.reply_queue,
+            self.reply_pending,
+            self.registry_busy,
         ]
         .into_iter()
         .fold(0, u64::saturating_add)

@@ -9,6 +9,7 @@ use divan::{black_box, counter::ItemsCount};
 use rama::{
     Service,
     error::BoxError,
+    graceful::WeakScope,
     io::Bridge,
     net::client::ConnectRequest,
     net::{availability::NetworkChanges, socket::SocketOptions, stream::Socket as _},
@@ -18,9 +19,9 @@ use rama::{
         DatagramRecoveryFailureAction, EcnPolicy, Peer, UdpConnector,
     },
     udp::{
-        DatagramCapabilities, DatagramError, DatagramSender, DatagramSenderExt as _,
-        DatagramSocket, DatagramSocketExt as _, SendDatagram, UdpPacketSender, UdpPacketSocket,
-        UdpSocketConfig, UdpSocketFactory,
+        DatagramCapabilities, DatagramDemux, DatagramError, DatagramSender, DatagramSenderExt as _,
+        DatagramSocket, DatagramSocketExt as _, DemuxBytes, DemuxConfig, DemuxedSocket,
+        SendDatagram, UdpPacketSender, UdpPacketSocket, UdpSocketConfig, UdpSocketFactory,
     },
     utils::octets,
 };
@@ -36,7 +37,7 @@ fn main() {
     divan::main();
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ReadySender {
     bytes: usize,
 }
@@ -318,4 +319,264 @@ fn forwarding_recovery_idle(bencher: divan::Bencher, enabled: bool) {
         .bench_local(|| runtime.block_on(pair.transfer()));
     forwarding.abort();
     let _cancelled = runtime.block_on(forwarding);
+}
+
+fn report_rtt(label: &str, transfer: &mut impl FnMut()) {
+    if std::env::var_os("RAMA_UDP_BENCH_P99").is_none() {
+        return;
+    }
+    let mut rounds = [Duration::ZERO; 2048];
+    for round in &mut rounds {
+        let start = std::time::Instant::now();
+        transfer();
+        *round = start.elapsed();
+    }
+    rounds.sort_unstable();
+    eprintln!("{label} batch p99 {:?}", rounds[2027]);
+}
+
+fn demux_config(associations: usize) -> DemuxConfig {
+    use std::num::NonZeroUsize;
+
+    let n = |value| NonZeroUsize::new(value).unwrap();
+    DemuxConfig {
+        associations: n(associations),
+        queue: n(64),
+        idle_timeout: Duration::from_secs(60),
+        bytes: DemuxBytes::new(n(65536), n(128 * 1024), n(256 * 1024)).unwrap(),
+    }
+}
+
+async fn echo<S>(mut socket: DemuxedSocket<S>) -> Result<(), BoxError>
+where
+    S: DatagramSender + Clone,
+{
+    let peer = socket.peer_addr()?;
+    let mut sender = socket.create_sender();
+    let mut buffer = vec![0; 65536];
+    loop {
+        let metadata = socket.recv(&mut buffer).await?;
+        for payload in metadata.segments(&buffer[..metadata.len]) {
+            sender.send(SendDatagram::new(peer, payload)).await?;
+        }
+    }
+}
+
+/// Loopback echo with an optional saturated association or sparse fan-out.
+#[divan::bench(args = [(64, 1, false, 1), (1200, 16, false, 1), (1200, 16, true, 1), (1200, 1, false, 64)])]
+fn demux_ingress(
+    bencher: divan::Bencher,
+    (bytes, count, stalled, peers): (usize, usize, bool, usize),
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut pairs, mut slow) = runtime.block_on(async {
+        let listener = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let slow = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+        let slow_peer = slow.local_addr().unwrap();
+        tokio::spawn(DatagramDemux::new(listener, demux_config(peers + 1)).serve(
+            WeakScope::detached(),
+            service_fn(move |socket: DemuxedSocket<UdpPacketSender>| async move {
+                if socket.peer_addr()? == slow_peer {
+                    return std::future::pending::<Result<(), BoxError>>().await;
+                }
+                echo(socket).await
+            }),
+        ));
+        let mut pairs = Vec::with_capacity(peers);
+        for _ in 0..peers {
+            let mut pair = NativePair::new(count, bytes).await;
+            pair.destination = destination;
+            pair.senders = (0..count).map(|_| pair.receiver.create_sender()).collect();
+            pair.transfer().await;
+            if stalled {
+                for _ in 0..(64 / count + 1) {
+                    for _ in 0..count {
+                        slow.create_sender()
+                            .send(SendDatagram::new(pair.destination, &pair.payload))
+                            .await
+                            .unwrap();
+                    }
+                    pair.transfer().await;
+                }
+            }
+            pairs.push(pair);
+        }
+        (pairs, slow.create_sender())
+    });
+    let mut next = 0;
+    let mut transfer = || {
+        let pair = &mut pairs[next];
+        next = (next + 1) % peers;
+        runtime.block_on(async {
+            if stalled {
+                for _ in 0..count {
+                    slow.send(SendDatagram::new(pair.destination, &pair.payload))
+                        .await
+                        .unwrap();
+                }
+            }
+            pair.transfer().await;
+        })
+    };
+    report_rtt(
+        &format!("demux_ingress ({bytes}, {count}, {stalled}, {peers})"),
+        &mut transfer,
+    );
+    bencher
+        .counter(ItemsCount::new(count))
+        .bench_local(&mut transfer);
+}
+
+#[divan::bench(args = [1, 16])]
+fn demux_reply_ingress(bencher: divan::Bencher, count: usize) {
+    use parking_lot::Mutex;
+    use rama::net::{address::SocketAddress, stream::Socket};
+    use rama::udp::DatagramMetadata;
+    use std::io::{self, IoSliceMut};
+
+    #[derive(Debug)]
+    struct Redirected {
+        socket: UdpPacketSocket,
+        original_destination: Option<SocketAddress>,
+    }
+
+    impl Socket for Redirected {
+        fn local_addr(&self) -> io::Result<SocketAddress> {
+            self.socket.local_addr()
+        }
+
+        fn peer_addr(&self) -> io::Result<SocketAddress> {
+            self.socket.peer_addr()
+        }
+    }
+
+    impl DatagramSocket for Redirected {
+        type Sender = UdpPacketSender;
+
+        fn create_sender(&self) -> Self::Sender {
+            self.socket.create_sender()
+        }
+
+        fn poll_recv(
+            &mut self,
+            cx: &mut Context<'_>,
+            buffers: &mut [IoSliceMut<'_>],
+            metadata: &mut [DatagramMetadata],
+        ) -> Poll<Result<usize, DatagramError>> {
+            let count = std::task::ready!(self.socket.poll_recv(cx, buffers, metadata))?;
+            for entry in &mut metadata[..count] {
+                entry.original_destination = self.original_destination;
+            }
+            Poll::Ready(Ok(count))
+        }
+
+        fn capabilities(&self) -> DatagramCapabilities {
+            self.socket.capabilities()
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut pair = runtime.block_on(async {
+        let listener = Redirected {
+            socket: UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap(),
+            original_destination: Some(([192, 0, 2, 1], 443).into()),
+        };
+        let reply = Redirected {
+            socket: UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap(),
+            original_destination: None,
+        };
+        let mut pair = NativePair::new(count, 1200).await;
+        pair.senders = (0..count).map(|_| pair.receiver.create_sender()).collect();
+        pair.destination = listener.local_addr().unwrap();
+        let reply_addr = reply.local_addr().unwrap();
+        let bind = Mutex::new(Some(reply));
+        tokio::spawn(
+            DatagramDemux::new(listener, demux_config(1))
+                .with_reply_sockets(service_fn(move |_| {
+                    let reply = bind.lock().take().unwrap();
+                    async move { Ok::<_, BoxError>(reply) }
+                }))
+                .serve(WeakScope::detached(), service_fn(echo)),
+        );
+        pair.senders[0]
+            .send(SendDatagram::new(pair.destination, &pair.payload))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pair.receiver.recv(&mut pair.received),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        pair.destination = reply_addr;
+        pair
+    });
+    let mut transfer = || runtime.block_on(pair.transfer());
+    report_rtt(&format!("demux_reply_ingress {count}"), &mut transfer);
+    bencher
+        .counter(ItemsCount::new(count))
+        .bench_local(&mut transfer);
+}
+
+#[divan::bench(args = [(64, 1, false, 1), (1200, 16, false, 1), (1200, 16, true, 1), (1200, 16, true, 4)])]
+fn udp_channel_ingress(
+    bencher: divan::Bencher,
+    (bytes, count, owned, coalesce): (usize, usize, bool, u8),
+) {
+    use rama::{
+        bytes::Bytes,
+        udp::{DatagramChannelConfig, DatagramChannelSocket, DatagramMetadata, SharedQueueBudget},
+    };
+    use std::{
+        io::IoSliceMut,
+        num::{NonZeroU8, NonZeroUsize},
+    };
+
+    static PAYLOAD: [u8; 1200] = [0xa5; 1200];
+    let payload = &PAYLOAD[..bytes];
+    let peer = ([192, 0, 2, 1], 5000).into();
+    let local = ([127, 0, 0, 1], 443).into();
+    let mut metadata = DatagramMetadata::empty();
+    metadata.peer = peer;
+    metadata.local = local;
+    metadata.len = bytes;
+    metadata.original_len = bytes;
+    let n = |value| NonZeroUsize::new(value).unwrap();
+    let config = DatagramChannelConfig::new(n(64), n(128 * 1024))
+        .with_shared_budget(SharedQueueBudget::new(n(256 * 1024)))
+        .with_receive_coalescing(NonZeroU8::new(coalesce).unwrap());
+    let (mut socket, ingress) =
+        DatagramChannelSocket::new(local, peer, ReadySender::default(), config);
+    let mut buffer = [0; 4800];
+    let mut slot = [DatagramMetadata::empty()];
+    let mut cx = Context::from_waker(Waker::noop());
+    bencher.counter(ItemsCount::new(count)).bench_local(|| {
+        for _ in 0..count {
+            if owned {
+                ingress
+                    .try_deliver(metadata, || Bytes::from_static(black_box(payload)))
+                    .unwrap();
+            } else {
+                ingress
+                    .try_deliver_copy(metadata, black_box(payload))
+                    .unwrap();
+            }
+        }
+        let mut received = 0;
+        while received < count {
+            let result = socket.poll_recv(&mut cx, &mut [IoSliceMut::new(&mut buffer)], &mut slot);
+            assert_matches!(result, Poll::Ready(Ok(1)));
+            black_box(&buffer[..slot[0].len]);
+            received += slot[0].segment_count();
+        }
+        assert_eq!(received, count);
+    });
 }

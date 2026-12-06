@@ -1,0 +1,523 @@
+//! Bounded ingress for a single peer.
+
+use std::{
+    error::Error,
+    fmt,
+    future::Future as _,
+    io::{self, IoSliceMut},
+    num::{NonZeroU8, NonZeroUsize},
+    pin::Pin,
+    sync::{Arc, Weak},
+    task::{Context, Poll},
+};
+
+use parking_lot::Mutex;
+use rama_core::{
+    bytes::Bytes,
+    extensions::{Extensions, ExtensionsRef},
+};
+use rama_net::{
+    address::{SocketAddress, ip::IntoCanonicalIpAddr as _},
+    stream::Socket,
+};
+use tokio::sync::{mpsc, oneshot};
+
+pub(crate) mod budget;
+use budget::{AdmissionError, Charge, Counter, QueueBudgets};
+pub use budget::{QueueBudgetReservation, SharedQueueBudget};
+
+use crate::{
+    DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
+    RetainedDatagram,
+};
+
+/// Entry and payload limits and the receive profile of a [`DatagramChannelSocket`].
+#[derive(Debug, Clone)]
+pub struct DatagramChannelConfig {
+    entries: NonZeroUsize,
+    bytes: NonZeroUsize,
+    budgets: QueueBudgets,
+    receive: DatagramCapabilities,
+    coalesce: u8,
+}
+
+impl DatagramChannelConfig {
+    /// Set the maximum queued entries and payload bytes for one association.
+    #[must_use]
+    pub fn new(queue: NonZeroUsize, bytes: NonZeroUsize) -> Self {
+        Self {
+            entries: queue,
+            bytes,
+            budgets: QueueBudgets::default(),
+            receive: DatagramCapabilities::portable(),
+            coalesce: 1,
+        }
+    }
+
+    /// Also charge queued payload to a budget shared across associations.
+    #[must_use]
+    pub fn with_shared_budget(mut self, budget: SharedQueueBudget) -> Self {
+        self.budgets.shared = Some(budget);
+        self
+    }
+
+    /// Describe the receive metadata and native segment limit the producer supplies.
+    #[must_use]
+    pub fn with_receive_capabilities(mut self, capabilities: DatagramCapabilities) -> Self {
+        self.receive = capabilities;
+        self
+    }
+
+    /// Group up to this many compatible packets already available in the queue.
+    ///
+    /// The socket never waits to fill a group. Native coalesced entries are passed through.
+    #[must_use]
+    pub fn with_receive_coalescing(mut self, max_segments: NonZeroU8) -> Self {
+        self.coalesce = max_segments.get();
+        self
+    }
+
+    pub(crate) fn with_budgets(mut self, budgets: QueueBudgets) -> Self {
+        self.budgets = budgets;
+        self
+    }
+}
+
+/// Why ingress discarded a datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DatagramIngressError {
+    /// The channel's entry limit was reached.
+    Full,
+    /// The channel or a shared byte budget was exhausted.
+    Budget,
+    /// The receiving socket closed.
+    Closed,
+    /// The metadata, peer, native segment count or payload length was invalid.
+    Invalid,
+}
+
+impl fmt::Display for DatagramIngressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full => "datagram ingress queue full",
+            Self::Budget => "datagram ingress byte budget exhausted",
+            Self::Closed => "datagram ingress closed",
+            Self::Invalid => "invalid datagram ingress packet",
+        })
+    }
+}
+
+impl Error for DatagramIngressError {}
+
+impl From<AdmissionError> for DatagramIngressError {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::Full => Self::Full,
+            AdmissionError::AssociationBytes
+            | AdmissionError::DemuxBytes
+            | AdmissionError::SharedBytes => Self::Budget,
+            AdmissionError::Closed => Self::Closed,
+            AdmissionError::Invalid => Self::Invalid,
+        }
+    }
+}
+
+struct Queued {
+    datagram: RetainedDatagram,
+    charge: Charge,
+}
+
+struct Queue {
+    // The counters also cover producers in flight and the receiver's lookahead.
+    tx: mpsc::UnboundedSender<Queued>,
+    entries: Counter,
+    bytes: Counter,
+    budgets: QueueBudgets,
+}
+
+struct Producer {
+    queue: Weak<Queue>,
+    peer: SocketAddress,
+    max_segments: usize,
+    _last: oneshot::Sender<()>,
+}
+
+/// A cloneable producer for one datagram channel. Retaining ingress handles does not
+/// keep the queue alive after its socket is dropped.
+#[derive(Clone)]
+pub struct DatagramIngress(Arc<Producer>);
+
+impl fmt::Debug for DatagramIngress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatagramIngress")
+            .field("peer", &self.0.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DatagramIngress {
+    /// Admit a packet without waiting, constructing its owned payload only after reserving
+    /// queue and byte capacity. The returned bytes must have exactly `metadata.len` bytes.
+    ///
+    /// Once the callback starts, a concurrent close may discard the admitted datagram.
+    pub fn try_deliver(
+        &self,
+        metadata: DatagramMetadata,
+        payload: impl FnOnce() -> Bytes,
+    ) -> Result<(), DatagramIngressError> {
+        if !metadata.is_from(self.0.peer) || metadata.validate(metadata.len).is_err() {
+            return Err(DatagramIngressError::Invalid);
+        }
+        self.deliver_validated(metadata, None, payload)
+            .map_err(Into::into)
+    }
+
+    /// Admit a packet without waiting, copying from scratch only after reserving capacity.
+    pub fn try_deliver_copy(
+        &self,
+        metadata: DatagramMetadata,
+        payload: &[u8],
+    ) -> Result<(), DatagramIngressError> {
+        if metadata.len != payload.len() {
+            return Err(DatagramIngressError::Invalid);
+        }
+        self.try_deliver(metadata, || Bytes::copy_from_slice(payload))
+    }
+
+    /// Whether the receiving socket has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.0
+            .queue
+            .upgrade()
+            .is_none_or(|queue| queue.tx.is_closed())
+    }
+
+    pub(crate) fn deliver_validated(
+        &self,
+        metadata: DatagramMetadata,
+        charge: Option<Charge>,
+        payload: impl FnOnce() -> Bytes,
+    ) -> Result<(), AdmissionError> {
+        let Some(queue) = self.0.queue.upgrade().filter(|queue| !queue.tx.is_closed()) else {
+            return Err(AdmissionError::Closed);
+        };
+        if metadata.segment_count() > self.0.max_segments {
+            return Err(AdmissionError::Invalid);
+        }
+        if !queue.entries.take(1) {
+            return Err(AdmissionError::Full);
+        }
+        let mut local = LocalReservation {
+            queue: Some(&queue),
+            bytes: 0,
+        };
+        if !queue.bytes.take(metadata.len) {
+            return Err(AdmissionError::AssociationBytes);
+        }
+        local.bytes = metadata.len;
+        let charge = match charge {
+            Some(charge) => charge,
+            None => queue.budgets.reserve(metadata.len)?,
+        };
+        let payload = payload();
+        if metadata.len != payload.len() {
+            return Err(AdmissionError::Invalid);
+        }
+        let queued = Queued {
+            datagram: RetainedDatagram { metadata, payload },
+            charge,
+        };
+        // Publication can wake the receiver before send returns.
+        local.queue = None;
+        if queue.tx.send(queued).is_err() {
+            queue.bytes.release(metadata.len);
+            queue.entries.release(1);
+        }
+        Ok(())
+    }
+}
+
+struct LocalReservation<'a> {
+    queue: Option<&'a Queue>,
+    bytes: usize,
+}
+
+impl Drop for LocalReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue {
+            queue.bytes.release(self.bytes);
+            queue.entries.release(1);
+        }
+    }
+}
+
+struct ReceiveQueue {
+    queue: Arc<Queue>,
+    rx: mpsc::UnboundedReceiver<Queued>,
+    last: Option<oneshot::Receiver<()>>,
+    lookahead: Option<Queued>,
+}
+
+impl ReceiveQueue {
+    fn poll_entry(&mut self, cx: &mut Context<'_>) -> Poll<Option<Queued>> {
+        if let Some(entry) = self.lookahead.take() {
+            return Poll::Ready(Some(entry));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => {
+                if let Some(last) = &mut self.last
+                    && Pin::new(last).poll(cx).is_ready()
+                {
+                    self.last = None;
+                    self.rx.close();
+                    return self.rx.poll_recv(cx);
+                }
+                Poll::Pending
+            }
+            result @ Poll::Ready(_) => result,
+        }
+    }
+
+    fn take(&self, entry: Queued) -> RetainedDatagram {
+        let Queued { datagram, charge } = entry;
+        self.queue.bytes.release(datagram.metadata.len);
+        drop(charge);
+        self.queue.entries.release(1);
+        datagram
+    }
+}
+
+/// A bounded receive queue paired with a caller-provided reply sender.
+#[derive(ExtensionsRef)]
+pub struct DatagramChannelSocket<S> {
+    local: SocketAddress,
+    peer: SocketAddress,
+    sender: Mutex<S>,
+    receive: DatagramCapabilities,
+    queue: Option<ReceiveQueue>,
+    coalesce: u8,
+    reject_truncated: bool,
+    extensions: Extensions,
+}
+
+impl<S> fmt::Debug for DatagramChannelSocket<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatagramChannelSocket")
+            .field("local", &self.local)
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
+    /// Create a socket and its producer using a peer-bound, independently cloneable sender.
+    pub fn new(
+        local: SocketAddress,
+        peer: SocketAddress,
+        sender: S,
+        config: DatagramChannelConfig,
+    ) -> (Self, DatagramIngress) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (last_tx, last) = oneshot::channel();
+        let queue = Arc::new(Queue {
+            tx,
+            entries: Counter::new(config.entries.get()),
+            bytes: Counter::new(config.bytes.get()),
+            budgets: config.budgets,
+        });
+        let peer = peer.into_canonical_ip_addr();
+        let ingress = DatagramIngress(Arc::new(Producer {
+            queue: Arc::downgrade(&queue),
+            peer,
+            max_segments: config.receive.max_receive_segments.max(1),
+            _last: last_tx,
+        }));
+        let receive = DatagramCapabilities {
+            max_receive_batch: config
+                .entries
+                .get()
+                .min(config.receive.max_receive_batch.max(1)),
+            max_receive_segments: ingress.0.max_segments.max(usize::from(config.coalesce)),
+            receive_truncation: true,
+            ..config.receive
+        };
+        let socket = Self {
+            local,
+            peer,
+            sender: Mutex::new(sender),
+            receive,
+            queue: Some(ReceiveQueue {
+                queue,
+                rx,
+                last: Some(last),
+                lookahead: None,
+            }),
+            coalesce: config.coalesce,
+            reject_truncated: false,
+            extensions: Extensions::new(),
+        };
+        (socket, ingress)
+    }
+
+    pub(crate) fn poll_receive(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+    ) -> Poll<Result<usize, DatagramError>> {
+        let Some(queue) = &mut self.queue else {
+            return Poll::Ready(Err(DatagramError::Closed));
+        };
+        let mut count = 0;
+        for (buffer, output) in buffers
+            .iter_mut()
+            .zip(metadata)
+            .take(self.receive.max_receive_batch)
+        {
+            let entry = match queue.poll_entry(cx) {
+                Poll::Ready(Some(entry)) => entry,
+                Poll::Ready(None) if count == 0 => return Poll::Ready(Err(DatagramError::Closed)),
+                Poll::Pending if count == 0 => return Poll::Pending,
+                _ => break,
+            };
+            if self.reject_truncated && entry.datagram.payload.len() > buffer.len() {
+                if count != 0 {
+                    queue.lookahead = Some(entry);
+                    break;
+                }
+                let len = queue.take(entry).payload.len();
+                return Poll::Ready(Err(DatagramError::PayloadTooLarge {
+                    len,
+                    max: buffer.len(),
+                }));
+            }
+            *output = receive(queue, cx, buffer, entry, self.coalesce);
+            count += 1;
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    pub(crate) fn reject_truncated(&mut self) {
+        self.reject_truncated = true;
+    }
+
+    pub(crate) fn close(&mut self) {
+        drop(self.queue.take());
+    }
+}
+
+impl<S: Send + 'static> Socket for DatagramChannelSocket<S> {
+    fn local_addr(&self) -> io::Result<SocketAddress> {
+        Ok(self.local)
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddress> {
+        Ok(self.peer)
+    }
+}
+
+pub(crate) fn validate_slots(buffers: usize, metadata: usize) -> Result<(), DatagramError> {
+    if buffers != metadata {
+        return Err(DatagramError::ReceiveSlotMismatch { buffers, metadata });
+    }
+    if buffers == 0 {
+        return Err(DatagramError::EmptyReceiveBatch);
+    }
+    Ok(())
+}
+
+impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
+    type Sender = S;
+
+    fn create_sender(&self) -> Self::Sender {
+        self.sender.lock().clone()
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+    ) -> Poll<Result<usize, DatagramError>> {
+        validate_slots(buffers.len(), metadata.len())?;
+        self.poll_receive(cx, buffers, metadata)
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        let mut capabilities = self.sender.lock().capabilities();
+        capabilities.max_receive_payload = self.receive.max_receive_payload;
+        capabilities.min_receive_buffer_size = self.receive.min_receive_buffer_size;
+        capabilities.max_receive_batch = self.receive.max_receive_batch;
+        capabilities.max_receive_segments = self.receive.max_receive_segments;
+        capabilities.receive_ecn = self.receive.receive_ecn;
+        capabilities.receive_local_ip = self.receive.receive_local_ip;
+        capabilities.receive_interface = self.receive.receive_interface;
+        capabilities.receive_original_destination = self.receive.receive_original_destination;
+        capabilities.receive_timestamp = self.receive.receive_timestamp;
+        capabilities.receive_truncation = self.receive.receive_truncation;
+        capabilities
+    }
+}
+
+fn receive(
+    queue: &mut ReceiveQueue,
+    cx: &mut Context<'_>,
+    buffer: &mut [u8],
+    entry: Queued,
+    max_segments: u8,
+) -> DatagramMetadata {
+    let RetainedDatagram {
+        payload,
+        mut metadata,
+    } = queue.take(entry);
+    let len = payload.len().min(buffer.len());
+    buffer[..len].copy_from_slice(&payload[..len]);
+    if len != payload.len() {
+        metadata.len = len;
+        metadata.truncated = true;
+        return metadata;
+    }
+    if max_segments == 1 || metadata.segment_size.is_some() {
+        return metadata;
+    }
+    let Some(stride) = NonZeroUsize::new(len) else {
+        return metadata;
+    };
+    let first = metadata;
+    for _ in 1..max_segments {
+        if metadata.len == buffer.len() {
+            break;
+        }
+        let Poll::Ready(Some(next)) = queue.poll_entry(cx) else {
+            break;
+        };
+        let next_meta = next.datagram.metadata;
+        let len = next_meta.len;
+        if len == 0
+            || len > stride.get()
+            || len > buffer.len() - metadata.len
+            || (DatagramMetadata {
+                len: first.len,
+                original_len: first.original_len,
+                ..next_meta
+            }) != first
+        {
+            queue.lookahead = Some(next);
+            break;
+        }
+        let end = metadata.len + len;
+        buffer[metadata.len..end].copy_from_slice(&queue.take(next).payload);
+        metadata.len = end;
+        metadata.original_len = end;
+        metadata.segment_size = Some(stride);
+        if len < stride.get() {
+            break;
+        }
+    }
+    metadata
+}
+
+#[cfg(test)]
+mod tests;

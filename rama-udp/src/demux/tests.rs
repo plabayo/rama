@@ -21,7 +21,7 @@ use rama_net::{address::HostWithPort, client::ConnectorTarget, stream::Socket};
 use rama_utils::octets::kib;
 use tokio::{
     sync::{mpsc::UnboundedReceiver, oneshot},
-    time::{advance, timeout},
+    time::{Instant, advance, timeout},
 };
 #[cfg(target_os = "linux")]
 use {
@@ -34,7 +34,7 @@ use super::{
     *,
 };
 use crate::{
-    DatagramSenderExt as _, UdpPacketSender, UdpPacketSocket,
+    DatagramSenderExt as _, DatagramSocketExt as _, UdpPacketSender, UdpPacketSocket,
     proxy::{DatagramForwardService, DatagramToProxyBridge, EcnPolicy},
     test_utils::{MemoryDatagramSender, MemoryDatagramSocket},
 };
@@ -742,10 +742,7 @@ async fn target_for(
         .inject_received(b"hello".to_vec(), metadata)
         .unwrap();
     let mut demux = DatagramDemux::new(listener, config());
-    demux.host = HostAddresses {
-        source: host,
-        cached: None,
-    };
+    demux.host = HostAddresses::with_source(host);
     let mut sockets = serve_demux(demux);
     let association = sockets.recv().await.unwrap();
     association
@@ -1037,10 +1034,7 @@ async fn associations_share_their_destinations_reply_socket_until_the_last_ends(
         let (client, listener) = listener();
         let client_address = client.local_addr().unwrap();
         let first = SocketAddress::new(OTHER_IP, 443);
-        let second = SocketAddress::new(OTHER_IP, 8443);
         inject_redirected(&listener, peer(1), first, b"one");
-        inject_redirected(&listener, peer(2), first, b"two");
-        inject_redirected(&listener, peer(1), second, b"three");
         let binder = MemoryBinder::new(client_address);
         let mut sockets = serve_demux(
             DatagramDemux::new(
@@ -1052,13 +1046,10 @@ async fn associations_share_their_destinations_reply_socket_until_the_last_ends(
             )
             .with_reply_sockets(binder.clone()),
         );
-        let mut associations = Vec::new();
-        for _ in 0..3 {
-            associations.push(sockets.recv().await.unwrap());
-        }
+        let initial = sockets.recv().await.unwrap();
         let bound = binder.take();
         let bound_at: Vec<_> = bound.iter().map(|(local, _)| *local).collect();
-        assert_eq!(bound_at, [first, second], "one socket per destination");
+        assert_eq!(bound_at, [first], "one socket per destination");
         let (_, far_first) = &bound[0];
         far_first
             .create_sender()
@@ -1078,11 +1069,7 @@ async fn associations_share_their_destinations_reply_socket_until_the_last_ends(
         );
 
         // One sharer ending leaves the socket to the others.
-        let ended = associations
-            .iter()
-            .position(|association| association.local_addr().unwrap() == first)
-            .unwrap();
-        drop(associations.remove(ended));
+        drop(initial);
         // Long enough for a wrongly released socket's reader to have stopped.
         tokio::time::sleep(Duration::from_millis(50)).await;
         far_first
@@ -1092,7 +1079,6 @@ async fn associations_share_their_destinations_reply_socket_until_the_last_ends(
             .unwrap();
         assert_eq!(next(&mut joined).await, b"still");
 
-        associations.retain(|association| association.local_addr().unwrap() != first);
         drop(joined);
         let mut buffer = [0; 64];
         let (_, mut far_first) = bound.into_iter().next().unwrap();
@@ -1130,6 +1116,7 @@ async fn a_destination_without_a_reply_socket_is_dropped() {
         assert_eq!(direct.local_addr().unwrap(), SocketAddress::local_ipv4(443));
         assert_eq!(next(&mut direct).await, b"direct");
         sockets.try_recv().unwrap_err();
+        settle(&drops, 1).await;
         let counts = drops.counts();
         assert_eq!((counts.no_reply_socket, counts.total()), (1, 1));
     })
@@ -1219,10 +1206,7 @@ async fn a_redirect_from_this_host_gets_no_reply_socket() {
         inject_redirected(&listener, client_address, elsewhere, b"elsewhere");
         let binder = MemoryBinder::new(client_address);
         let mut demux = DatagramDemux::new(listener, config()).with_reply_sockets(binder.clone());
-        demux.host = HostAddresses {
-            source: host_addresses,
-            cached: None,
-        };
+        demux.host = HostAddresses::with_source(host_addresses);
         let (mut sockets, drops) = serve_counted(demux);
         // Those from this host, queued first, opened no association.
         let mut association = sockets.recv().await.unwrap();
@@ -2054,4 +2038,218 @@ async fn a_served_association_ends_at_the_hard_phase() {
     timeout(LIMIT, weak.drained())
         .await
         .expect("the served task ends at the hard phase");
+}
+
+#[tokio::test]
+async fn demux_slow_peer_and_pending_bind() {
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let healthy = client.local_addr().unwrap();
+        let stalled = peer(2);
+        let cold = peer(3);
+        let destination = SocketAddress::new(OTHER_IP, 8443);
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let (stopped_tx, mut stopped) = mpsc::unbounded_channel();
+        let binder = service_fn(move |local| {
+            let tx = started_tx.clone();
+            let stopped = stopped_tx.clone();
+            async move {
+                struct NotifyOnDrop(mpsc::UnboundedSender<()>);
+                impl Drop for NotifyOnDrop {
+                    fn drop(&mut self) {
+                        let _stopped = self.0.send(());
+                    }
+                }
+                let _stop = NotifyOnDrop(stopped);
+                tx.send(local).unwrap();
+                std::future::pending::<Result<MemoryDatagramSocket, BoxError>>().await
+            }
+        });
+        for _ in 0..5 {
+            inject(&listener, stalled, b"slow");
+        }
+        inject_redirected(&listener, cold, destination, b"opening");
+        inject_redirected(&listener, peer(4), destination, b"pending");
+        let queued = gauge();
+        let demux = DatagramDemux::new(listener, config())
+            .with_shared_budget(queued.clone())
+            .with_reply_sockets(binder);
+        let drops = demux.drops();
+        let (shutdown, cancelled) = oneshot::channel::<()>();
+        let scope = Scope::new().with_signal(async move {
+            let _cancelled = cancelled.await;
+        });
+        let (accepted, mut sockets) = mpsc::unbounded_channel();
+        let serving = tokio::spawn(demux.serve(
+            scope.clone_weak(),
+            service_fn(move |socket| {
+                let accepted = accepted.clone();
+                async move {
+                    accepted.send(socket).unwrap();
+                    Ok::<_, BoxError>(())
+                }
+            }),
+        ));
+        let slow = sockets.recv().await.unwrap();
+        assert_eq!(slow.peer_addr().unwrap(), stalled);
+        assert_eq!(started.recv().await.unwrap(), destination);
+        let mut sender = client.create_sender();
+        sender
+            .send(SendDatagram::new(
+                SocketAddress::local_ipv4(443),
+                b"healthy",
+            ))
+            .await
+            .unwrap();
+        let mut open = sockets.recv().await.unwrap();
+        assert_eq!(open.peer_addr().unwrap(), healthy);
+        assert_eq!(next(&mut open).await, b"healthy");
+        settle(&drops, 2).await;
+        assert_eq!(drops.counts().association_queue, 1);
+        assert_eq!(drops.counts().reply_pending, 1);
+        assert_eq!(queued.queued(), 4 * b"slow".len() + b"opening".len());
+        assert_eq!(
+            started.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty
+        );
+
+        drop(shutdown);
+        serving.await.unwrap().unwrap();
+        stopped.recv().await.unwrap();
+        assert_eq!(queued.queued(), 4 * b"slow".len());
+        assert!(matches!(
+            open.recv(&mut [0; 8]).await,
+            Err(DatagramError::Closed)
+        ));
+        drop(slow);
+        assert_eq!(queued.queued(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reply_staging_drops_a_full_batch_without_waiting() {
+    timeout(LIMIT, async {
+        let local = SocketAddress::new(OTHER_IP, 8443);
+        let (socket, far) = MemoryDatagramSocket::pair(local, peer(1), config().queue);
+        let (incoming, mut incoming_rx) = mpsc::unbounded_channel();
+        let held = gauge();
+        let reader = Reader {
+            incoming,
+            budgets: QueueBudgets { demux: None, shared: Some(held.clone()) },
+            slots: SharedQueueBudget::new(NonZeroUsize::MIN),
+            drops: DemuxDrops::new(),
+            receive_bytes: 64,
+            scratch: scratch_budget(),
+        };
+        let reply = DatagramDemux::new(listener().1, config())
+            .with_reply_sockets(MemoryBinder::new(peer(1))).reply_sockets.take().unwrap();
+        let mut replies = ReplySockets { bind: reply, bound: HashMap::default(), reader };
+        let mut metadata = DatagramMetadata::empty();
+        metadata.peer = peer(1);
+        metadata.local = local;
+        socket.inject_received(b"staged".to_vec(), metadata).unwrap();
+        metadata.segment_size = NonZeroUsize::new(2);
+        socket.inject_received(b"group".to_vec(), metadata).unwrap();
+        let lease = replies.install(local, socket, &Scope::detached());
+        let mut sender = far.create_sender();
+        settle(&replies.reader.drops, 3).await;
+        assert_eq!(replies.reader.drops.counts().reply_queue, 3);
+        assert_eq!(held.queued(), 6);
+
+        let Some(ReplyEvent::Datagram(packet, slot)) = incoming_rx.recv().await else {
+            panic!("missing staged reply");
+        };
+        assert_eq!(&packet.datagram.payload[..], b"staged");
+        drop((packet, slot));
+        sender.send(SendDatagram::new(local, b"next")).await.unwrap();
+        assert!(matches!(incoming_rx.recv().await, Some(ReplyEvent::Datagram(..))));
+        assert_eq!(held.queued(), 0);
+        drop(lease);
+        assert!(matches!(incoming_rx.recv().await, Some(ReplyEvent::Retired(address)) if address == local));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn host_refresh_does_not_hold_up_unrelated_associations() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    static ENTERED: Notify = Notify::const_new();
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    fn slow_addresses() -> io::Result<Vec<IpAddr>> {
+        ENTERED.notify_one();
+        let start = std::time::Instant::now();
+        while !RELEASE.load(AtomicOrdering::Relaxed) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(vec![HOST_IP])
+    }
+
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let destination = SocketAddress::new(HOST_IP, 8443);
+        inject_redirected(&listener, peer(1), destination, b"local");
+        let binder = MemoryBinder::new(client.local_addr().unwrap());
+        let mut demux = DatagramDemux::new(listener, config()).with_reply_sockets(binder.clone());
+        demux.host = HostAddresses::with_source(slow_addresses);
+        let (mut sockets, drops) = serve_counted(demux);
+        ENTERED.notified().await;
+        client
+            .create_sender()
+            .send(SendDatagram::new(SocketAddress::local_ipv4(443), b"ready"))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(1), sockets.recv()).await;
+        RELEASE.store(true, AtomicOrdering::Relaxed);
+        let mut ready = ready.unwrap().unwrap();
+        assert_eq!(next(&mut ready).await, b"ready");
+        settle(&drops, 1).await;
+        assert_eq!(drops.counts().redirected_from_host, 1);
+        assert!(binder.take().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_busy_registry_drops_without_waiting() {
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let budget = gauge();
+        let demux = DatagramDemux::new(listener, config()).with_shared_budget(budget.clone());
+        let registry = demux.registry.clone();
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _registry = registry.lock();
+            entered.send(()).unwrap();
+            release_rx.blocking_recv().unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let local = SocketAddress::local_ipv4(443);
+        let mut sender = client.create_sender();
+        let (mut sockets, drops) = serve_counted(demux);
+        sender
+            .send(SendDatagram::new(local, b"busy"))
+            .await
+            .unwrap();
+        settle(&drops, 1).await;
+        assert_eq!(drops.counts().registry_busy, 1);
+        assert_eq!(budget.queued(), 0);
+
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        sender
+            .send(SendDatagram::new(local, b"ready"))
+            .await
+            .unwrap();
+        let mut socket = sockets.recv().await.unwrap();
+        assert_eq!(next(&mut socket).await, b"ready");
+    })
+    .await
+    .unwrap();
 }

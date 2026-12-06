@@ -55,10 +55,16 @@ pub mod test_utils;
 
 pub mod proxy;
 
+mod channel;
+pub use channel::{
+    DatagramChannelConfig, DatagramChannelSocket, DatagramIngress, DatagramIngressError,
+    QueueBudgetReservation, SharedQueueBudget,
+};
+
 mod demux;
 pub use demux::{
     DatagramDemux, DemuxBytes, DemuxConfig, DemuxDropCounts, DemuxDrops, DemuxedSender,
-    DemuxedSocket, InvalidDemuxBytes, SharedQueueBudget,
+    DemuxedSocket, InvalidDemuxBytes,
 };
 
 mod peek;
