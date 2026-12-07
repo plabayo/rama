@@ -1263,6 +1263,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn conn_timer_reuses_sleep_between_request_heads() {
+        let mut timer = ConnTimer::new(None, Some(HeaderReadTimeout::DEFAULT));
+        assert!(
+            poll_fn(|cx| Poll::Ready(timer.poll(cx, head(1))))
+                .await
+                .is_pending()
+        );
+        let sleep = ptr::from_ref(timer.sleep.as_deref().unwrap());
+        let first_deadline = timer.deadlines.head_deadline(1).unwrap();
+
+        timer.request_received();
+        assert_eq!(timer.sleep.as_deref().map(ptr::from_ref), Some(sleep));
+        advance(SEC).await;
+
+        assert!(
+            poll_fn(|cx| Poll::Ready(timer.poll(cx, head(1))))
+                .await
+                .is_pending()
+        );
+        assert_eq!(timer.sleep.as_deref().map(ptr::from_ref), Some(sleep));
+        let second_deadline = timer.deadlines.head_deadline(1).unwrap();
+        advance(first_deadline - Instant::now()).await;
+        assert!(
+            poll_fn(|cx| Poll::Ready(timer.poll(cx, head(1))))
+                .await
+                .is_pending()
+        );
+        assert_eq!(poll_fn(|cx| timer.poll(cx, head(1))).await, Expired::Head);
+        assert!(Instant::now() >= second_deadline);
+        assert_eq!(timer.sleep.as_deref().map(ptr::from_ref), Some(sleep));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn conn_timer_busy_never_expires() {
         let mut timer =
             ConnTimer::new(Some(IdleTimeout::DEFAULT), Some(HeaderReadTimeout::DEFAULT));

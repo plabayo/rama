@@ -375,20 +375,12 @@ impl Builder {
         /// Set whether HTTP/1 connections will accept spaces between header names
         /// and the colon that follow them in responses.
         ///
-        /// You probably don't need this, here is what [RFC 7230 Section 3.2.4.] has
-        /// to say about it:
-        ///
-        /// > No whitespace is allowed between the header field-name and colon. In
-        /// > the past, differences in the handling of such whitespace have led to
-        /// > security vulnerabilities in request routing and response handling. A
-        /// > server MUST reject any received request message that contains
-        /// > whitespace between a header field-name and colon with a response code
-        /// > of 400 (Bad Request). A proxy MUST remove any such whitespace from a
-        /// > response message before forwarding the message downstream.
+        /// [RFC 9112 §5.1] forbids this whitespace. Servers must reject such
+        /// requests with 400, and proxies must remove it before forwarding responses.
         ///
         /// Default is `false`.
         ///
-        /// [RFC 7230 Section 3.2.4.]: https://tools.ietf.org/html/rfc7230#section-3.2.4
+        /// [RFC 9112 §5.1]: https://www.rfc-editor.org/rfc/rfc9112.html#section-5.1
         pub fn allow_spaces_after_header_name_in_responses(mut self, enabled: bool) -> Self {
             self.h1_parser_config
                 .allow_spaces_after_header_name_in_responses(enabled);
@@ -403,32 +395,13 @@ impl Builder {
         /// Newline codepoints (`\r` and `\n`) will be transformed to spaces when
         /// parsing.
         ///
-        /// You probably don't need this, here is what [RFC 7230 Section 3.2.4.] has
-        /// to say about it:
-        ///
-        /// > A server that receives an obs-fold in a request message that is not
-        /// > within a message/http container MUST either reject the message by
-        /// > sending a 400 (Bad Request), preferably with a representation
-        /// > explaining that obsolete line folding is unacceptable, or replace
-        /// > each received obs-fold with one or more SP octets prior to
-        /// > interpreting the field value or forwarding the message downstream.
-        ///
-        /// > A proxy or gateway that receives an obs-fold in a response message
-        /// > that is not within a message/http container MUST either discard the
-        /// > message and replace it with a 502 (Bad Gateway) response, preferably
-        /// > with a representation explaining that unacceptable line folding was
-        /// > received, or replace each received obs-fold with one or more SP
-        /// > octets prior to interpreting the field value or forwarding the
-        /// > message downstream.
-        ///
-        /// > A user agent that receives an obs-fold in a response message that is
-        /// > not within a message/http container MUST replace each received
-        /// > obs-fold with one or more SP octets prior to interpreting the field
-        /// > value.
+        /// Outside a `message/http` container, [RFC 9112 §5.2] requires clients
+        /// to unfold response fields before interpreting them. Proxies and
+        /// gateways may instead replace the response with 502.
         ///
         /// Default is `false`.
         ///
-        /// [RFC 7230 Section 3.2.4.]: https://tools.ietf.org/html/rfc7230#section-3.2.4
+        /// [RFC 9112 §5.2]: https://www.rfc-editor.org/rfc/rfc9112.html#section-5.2
         pub fn allow_obsolete_multiline_headers_in_responses(mut self, enabled: bool) -> Self {
             self.h1_parser_config
                 .allow_obsolete_multiline_headers_in_responses(enabled);

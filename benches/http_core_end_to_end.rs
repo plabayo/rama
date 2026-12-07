@@ -10,13 +10,18 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 
-use rama::ServiceInput;
-use rama::futures::future::join_all;
-use rama::graceful::WeakScope;
-use rama::http::body::util::BodyExt;
-use rama::http::{Method, Request, Response};
-use rama::utils::octets::mib;
-use tokio::sync::Mutex;
+use rama::{
+    ServiceInput,
+    futures::future::join_all,
+    graceful::WeakScope,
+    http::{
+        Body, Method, Request, Response, body::util::BodyExt, core::service::RamaHttpService,
+        service::web::response::IntoResponse,
+    },
+    service::service_fn,
+    utils::octets::mib,
+};
+use tokio::{net::TcpListener, sync::Mutex};
 
 mod bench_alloc;
 
@@ -391,8 +396,15 @@ impl Opts {
                     tx.send_request(req).await.expect("client wait h2")
                 }
             };
+            assert!(
+                res.status().is_success(),
+                "server returned {}",
+                res.status()
+            );
             let mut body = res.into_body();
-            while let Some(_chunk) = body.frame().await {}
+            while let Some(frame) = body.frame().await {
+                frame.expect("read response body frame");
+            }
         };
 
         let bytes_per_iter = (req_len + self.response_body.len() as u64) * self.parallel_cnt as u64;
@@ -417,8 +429,6 @@ impl Opts {
 }
 
 fn spawn_server(rt: &tokio::runtime::Runtime, opts: &Opts) -> SocketAddr {
-    use rama::service::service_fn;
-    use tokio::net::TcpListener;
     let addr = "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap();
 
     let listener = rt.block_on(async { TcpListener::bind(&addr).await.unwrap() });
@@ -430,6 +440,15 @@ fn spawn_server(rt: &tokio::runtime::Runtime, opts: &Opts) -> SocketAddr {
         _ = &opts;
         while let Ok((sock, _)) = listener.accept().await {
             let sock = ServiceInput::new(sock);
+            let service = RamaHttpService::new(service_fn(move |req: Request| async move {
+                let mut req_body = req.into_body();
+                while let Some(frame) = req_body.frame().await {
+                    if let Err(err) = frame {
+                        return Ok::<_, Infallible>(err.into_response());
+                    }
+                }
+                Ok(Response::new(Body::from(body)))
+            }));
             if opts.http2 {
                 tokio::spawn({
                     let mut builder =
@@ -441,33 +460,12 @@ fn spawn_server(rt: &tokio::runtime::Runtime, opts: &Opts) -> SocketAddr {
                     if let Some(http2_conn_window) = opts.http2_conn_window {
                         builder.set_initial_connection_window_size(http2_conn_window);
                     }
-                    builder.serve_connection(
-                        sock,
-                        rama::http::core::service::RamaHttpService::new(service_fn(
-                            move |req: Request| async move {
-                                let mut req_body = req.into_body();
-                                while let Some(_chunk) = req_body.frame().await {}
-                                Ok::<_, std::convert::Infallible>(Response::new(
-                                    rama::http::Body::from(body),
-                                ))
-                            },
-                        )),
-                    )
+                    builder.serve_connection(sock, service)
                 });
             } else {
                 tokio::spawn(
-                    rama::http::core::server::conn::http1::Builder::new().serve_connection(
-                        sock,
-                        rama::http::core::service::RamaHttpService::new(service_fn(
-                            move |req: Request| async move {
-                                let mut req_body = req.into_body();
-                                while let Some(_chunk) = req_body.frame().await {}
-                                Ok::<_, std::convert::Infallible>(Response::new(
-                                    rama::http::Body::from(body),
-                                ))
-                            },
-                        )),
-                    ),
+                    rama::http::core::server::conn::http1::Builder::new()
+                        .serve_connection(sock, service),
                 );
             }
         }
