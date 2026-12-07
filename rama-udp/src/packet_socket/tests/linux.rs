@@ -316,6 +316,52 @@ async fn a_kernel_receive_timestamp_accompanies_each_datagram() {
     );
 }
 
+#[tokio::test]
+async fn gro_receives_preserve_ecn_and_timestamps() {
+    const SEGMENT_SIZE: usize = 128;
+    const PAYLOAD_LEN: usize = 3 * SEGMENT_SIZE;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for ipv6 in [false, true] {
+            let (mut receiver, source) = bind_pair(ipv6).await;
+            let destination = receiver.local_addr().unwrap();
+            let peer = source.local_addr().unwrap();
+            let mut sender = source.create_sender();
+            let segment_size = NonZeroUsize::new(SEGMENT_SIZE).unwrap();
+            let payload = [0xab; PAYLOAD_LEN];
+            let datagram = SendDatagram::new(destination, &payload)
+                .with_segment_size(segment_size)
+                .with_ecn(EcnCodepoint::Ect0);
+
+            for count in [1, 2] {
+                sender.send(datagram).await.unwrap();
+                let mut bytes = [[0; PAYLOAD_LEN]; 2];
+                let mut buffers = bytes.each_mut().map(|bytes| IoSliceMut::new(bytes));
+                let mut metadata = [DatagramMetadata::empty(); 2];
+                let received = receiver
+                    .recv_batch(&mut buffers[..count], &mut metadata[..count])
+                    .await
+                    .unwrap();
+                assert_eq!(received, 1);
+                let meta = metadata[0];
+                assert!(!meta.truncated);
+                assert_eq!(meta.segment_size, Some(segment_size));
+                assert_eq!(meta.ecn, Some(EcnCodepoint::Ect0));
+                assert!(matches!(
+                    meta.timestamp,
+                    Some(ReceiveTimestamp::UnixEpoch(_))
+                ));
+                assert_eq!(meta.local, destination);
+                assert!(meta.interface_index.is_some());
+                assert_eq!(meta.peer, peer);
+                assert_eq!(&bytes[0][..meta.len], &payload);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// Linux is the platform whose offload and path-MTU controls Rama actually
 /// turns on, and each one reaches callers only through this snapshot. A
 /// kernel that quietly refuses one degrades every segmented send or

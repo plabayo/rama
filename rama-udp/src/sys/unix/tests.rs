@@ -236,20 +236,14 @@ pub(super) fn decode_with_flags(
         push(&mut encoder);
     }
     let name = MaybeUninit::new(name);
-    // SAFETY: `decode_recv` needs `name` initialized and `hdr`'s control buffer to meet
-    // `cmsg::Iter::new`'s contract. `name` is a zeroed `sockaddr_storage` with fields
-    // written, and libc declares every one of its bytes as a field, so the copies kept
-    // them all. The control pointer is `control`: `cmsg::Aligned`, all `cmsg::LEN` bytes
-    // initialized, and not written during the call.
+    // SAFETY: the fixture initializes the family and matching address, and `control` is aligned, initialized and stable.
     unsafe { decode_recv(&name, &hdr, len, original_len, flags) }
 }
 
 /// Decode `storage`, built by [`storage_v4`] or [`storage_v6`] or zeroed.
 fn decode_storage(storage: libc::sockaddr_storage) -> io::Result<SocketAddr> {
     let storage = MaybeUninit::new(storage);
-    // SAFETY: `decode_socket_addr` needs every byte initialized: the storage started
-    // zeroed, only fields were written, and libc declares every byte of it as a field,
-    // so the copies kept them all.
+    // SAFETY: the fixture initializes the family and any matching IP address.
     unsafe { decode_socket_addr(&storage) }
 }
 
@@ -300,6 +294,23 @@ fn the_peer_address_decodes_from_native_v4_storage() {
         addr,
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 0x1234))
     );
+}
+
+#[test]
+fn peer_address_decoding_needs_only_the_native_prefix() {
+    let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234));
+    let native = SockAddr::from(peer);
+    let mut storage = MaybeUninit::<libc::sockaddr_storage>::uninit();
+    // SAFETY: the separate storages hold at least `native.len()` bytes, the IPv4 address length.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            native.as_ptr().cast::<u8>(),
+            storage.as_mut_ptr().cast::<u8>(),
+            native.len() as usize,
+        );
+    }
+    // SAFETY: the copy initializes the family and native IPv4 address at the start of storage.
+    assert_eq!(unsafe { decode_socket_addr(&storage) }.unwrap(), peer);
 }
 
 /// The v6 form carries two more fields, and a scope identifier is what makes

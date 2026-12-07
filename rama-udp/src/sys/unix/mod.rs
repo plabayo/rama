@@ -563,8 +563,7 @@ unsafe fn recv_via_recvmmsg_with(
     let max_msg_count = bufs.len().min(BATCH_SIZE);
     let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
     let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
-    // The kernel can leave the sockaddr tail and control alignment padding unwritten.
-    names[..max_msg_count].fill(MaybeUninit::zeroed());
+    // The kernel can leave control alignment padding unwritten.
     ctrls[..max_msg_count].fill(cmsg::Aligned(MaybeUninit::zeroed()));
     // SAFETY: `mem::zeroed` needs all-zero bytes to be a valid `[mmsghdr; BATCH_SIZE]`: each
     // `mmsghdr` holds a `msghdr` (integers and null raw pointers, plus padding) and an integer.
@@ -588,12 +587,8 @@ unsafe fn recv_via_recvmmsg_with(
         let copied_len = original_len.min(bufs[i].len());
         // `recvmmsg` has already consumed the whole batch. If kernel metadata
         // is malformed, fail the call instead of silently returning a prefix.
-        // SAFETY: `decode_recv` needs `names[i]` initialized and the control buffer of
-        // `hdrs[i]` to meet `cmsg::Iter::new`'s contract. `names[i]` and `ctrls[i]` started
-        // zeroed and, by this function's contract, `receive` wrote only initialized bytes into
-        // them, so all their bytes are initialized. The control pointer is still `ctrls[i]`
-        // (aligned for `cmsghdr`: `cmsg::Aligned`) and `msg_controllen <= cmsg::LEN` by the
-        // same contract; `ctrls[i]` is a live local that nothing writes during the call.
+        // SAFETY: the name and control buffer start zeroed, so padding the kernel leaves unwritten
+        // is initialized, and `receive` keeps the live, aligned control bounds.
         meta[i] = unsafe {
             decode_recv(
                 &names[i],
@@ -643,8 +638,7 @@ unsafe fn recv_single_with(
     meta: &mut [RecvMeta],
     mut receive: impl FnMut(&mut libc::msghdr) -> isize,
 ) -> io::Result<usize> {
-    // The kernel may initialize only the active sockaddr prefix.
-    let mut name = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut name = MaybeUninit::uninit();
     // Zeroed: `msg_controllen` also counts alignment padding the kernel does not write.
     let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::zeroed());
     // SAFETY: `mem::zeroed` needs all-zero bytes to be a valid `msghdr`: its fields are
@@ -655,12 +649,8 @@ unsafe fn recv_single_with(
         receive(&mut hdr)
     })?;
     let original_len = n as usize;
-    // SAFETY: `decode_recv` needs `name` initialized and `hdr`'s control buffer to meet
-    // `cmsg::Iter::new`'s contract. `name` and `ctrl` started zeroed and, by this function's
-    // contract, `receive` wrote only initialized bytes into them, so all their bytes are
-    // initialized. The control pointer is still `ctrl` (aligned for `cmsghdr`:
-    // `cmsg::Aligned`) and `msg_controllen <= cmsg::LEN` by the same contract; `ctrl` is a
-    // live local that nothing writes during the call.
+    // SAFETY: the name and control buffer start zeroed, so padding the kernel leaves unwritten
+    // is initialized, and `receive` keeps the live, aligned control bounds.
     meta[0] = unsafe {
         decode_recv(
             &name,
@@ -808,6 +798,11 @@ fn prepare_msg(
     Ok(())
 }
 
+fn zero_recv_name(name: &mut MaybeUninit<libc::sockaddr_storage>) {
+    // SAFETY: the exclusive borrow permits writing every byte of the storage, including padding.
+    unsafe { name.as_mut_ptr().write_bytes(0, 1) };
+}
+
 /// Point `hdr` at the storage one receive fills.
 ///
 /// # Safety-usable invariant
@@ -822,6 +817,7 @@ fn prepare_recv(
     ctrl: &mut cmsg::Aligned<MaybeUninit<[u8; cmsg::LEN]>>,
     hdr: &mut libc::msghdr,
 ) {
+    zero_recv_name(name);
     hdr.msg_name = name.as_mut_ptr().cast();
     hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
     hdr.msg_iov = ptr::from_mut(buf).cast::<libc::iovec>();
@@ -835,8 +831,8 @@ fn prepare_recv(
 ///
 /// # Safety
 ///
-/// The caller must ensure that every byte of `name` is initialized, and that `hdr`'s control
-/// buffer meets the [`cmsg::Iter::new`] contract for the duration of this call.
+/// The caller must meet [`decode_socket_addr`]'s contract for `name` and
+/// [`cmsg::Iter::new`]'s contract for the control buffer.
 unsafe fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
     name: &MaybeUninit<libc::sockaddr_storage>,
     hdr: &M,
@@ -869,8 +865,7 @@ unsafe fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
         }
     }
 
-    // SAFETY: `decode_socket_addr` needs every byte of `name` initialized, as this
-    // function's contract requires.
+    // SAFETY: this function's contract requires an initialized family and matching address.
     let addr = unsafe { decode_socket_addr(name) }?;
 
     Ok(RecvMeta {
@@ -983,22 +978,17 @@ const _: () = assert!(
 ///
 /// # Safety
 ///
-/// The caller must ensure that every byte of `name` is initialized. (libc declares the
-/// storage's filler fields as possibly uninitialized, so a valid value does not imply this.)
+/// The family field must be initialized. For an IP family, the corresponding native
+/// address at the start of `name` must be initialized.
 pub(crate) unsafe fn decode_socket_addr(
     name: &MaybeUninit<libc::sockaddr_storage>,
 ) -> io::Result<SocketAddr> {
     let storage = name.as_ptr();
-    // SAFETY: the place read `(*storage).ss_family` needs `storage` aligned and dereferenceable
-    // for the field, and the field initialized: `storage` comes from the reference `name`,
-    // and this function's contract makes its bytes initialized.
+    // SAFETY: `name` provides aligned storage and the caller initializes the family field.
     let family = unsafe { (*storage).ss_family };
     match libc::c_int::from(family) {
         libc::AF_INET => {
-            // SAFETY: `read` needs `storage` aligned for and valid for reads of a `sockaddr_in`
-            // whose bytes form a valid value. The assertion above puts one inside the storage
-            // at its alignment; this function's contract makes those bytes initialized, and a
-            // `sockaddr_in` holds only integer fields.
+            // SAFETY: the layout assertion guarantees space and alignment, and the caller initializes the IPv4 address.
             let addr = unsafe { storage.cast::<libc::sockaddr_in>().read() };
             Ok(SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
@@ -1006,8 +996,7 @@ pub(crate) unsafe fn decode_socket_addr(
             )))
         }
         libc::AF_INET6 => {
-            // SAFETY: as above, for `sockaddr_in6`, whose fields are integers and the
-            // byte array of `in6_addr`.
+            // SAFETY: the layout assertion guarantees space and alignment, and the caller initializes the IPv6 address.
             let addr = unsafe { storage.cast::<libc::sockaddr_in6>().read() };
             Ok(SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::from(addr.sin6_addr.s6_addr),
