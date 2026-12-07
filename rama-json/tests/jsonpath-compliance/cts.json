@@ -35,6 +35,11 @@
       ]
     },
     {
+      "name": "basic, empty query",
+      "selector": "",
+      "invalid_selector": true
+    },
+    {
       "name": "basic, name shorthand",
       "selector": "$.a",
       "document": {
@@ -1006,6 +1011,34 @@
       "name": "basic, root node identifier in brackets without filter selector",
       "selector": "$[$.a]",
       "invalid_selector": true
+    },
+    {
+      "name": "basic, root identifier followed by number",
+      "selector": "$1",
+      "invalid_selector": true
+    },
+    {
+      "name": "basic, wildcard shorthand without dot",
+      "selector": "$*",
+      "invalid_selector": true
+    },
+    {
+      "name": "basic, repeated root identifier",
+      "selector": "$$",
+      "invalid_selector": true
+    },
+    {
+      "name": "basic, unclosed bracketed selection",
+      "selector": "$[*",
+      "invalid_selector": true
+    },
+    {
+      "name": "basic, function call outside filter selector",
+      "selector": "$.a.length()",
+      "invalid_selector": true,
+      "tags": [
+        "function"
+      ]
     },
     {
       "name": "filter, existence, without segments",
@@ -4720,6 +4753,26 @@
       ]
     },
     {
+      "name": "filter, unclosed filter selector, no expression",
+      "selector": "$[?",
+      "invalid_selector": true
+    },
+    {
+      "name": "filter, unclosed filter selector",
+      "selector": "$[?@.a==1",
+      "invalid_selector": true
+    },
+    {
+      "name": "filter, empty filter expression",
+      "selector": "$[?]",
+      "invalid_selector": true
+    },
+    {
+      "name": "filter, unclosed parenthesized expression",
+      "selector": "$[?(@.a==1]",
+      "invalid_selector": true
+    },
+    {
       "name": "filter, true, incorrectly capitalized",
       "selector": "$[?@==True]",
       "invalid_selector": true,
@@ -4898,6 +4951,21 @@
       "tags": [
         "case"
       ]
+    },
+    {
+      "name": "filter, parenthesized expression is not comparable, left",
+      "selector": "$[?(@.a)==1]",
+      "invalid_selector": true
+    },
+    {
+      "name": "filter, parenthesized expression is not comparable, right",
+      "selector": "$[?1==(@.a)]",
+      "invalid_selector": true
+    },
+    {
+      "name": "filter, not not exists",
+      "selector": "$[?!!@.a]",
+      "invalid_selector": true
     },
     {
       "name": "index selector, first element",
@@ -8546,6 +8614,15 @@
       ]
     },
     {
+      "name": "functions, match, missing closing parenthesis",
+      "selector": "$[?match(@.a, 'a.*']",
+      "invalid_selector": true,
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
       "name": "functions, match, arg is a function expression",
       "selector": "$.values[?match(@.a, value($..['regex']))]",
       "document": {
@@ -8668,6 +8745,151 @@
       "result_paths": [
         "$[1]",
         "$[3]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, anchored at the start",
+      "selector": "$[?match(@, 'bc')]",
+      "document": [
+        "abc",
+        "bc"
+      ],
+      "result": [
+        "bc"
+      ],
+      "result_paths": [
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, anchored at the end",
+      "selector": "$[?match(@, 'ab')]",
+      "document": [
+        "abc",
+        "ab"
+      ],
+      "result": [
+        "ab"
+      ],
+      "result_paths": [
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, not matched before a trailing newline",
+      "selector": "$[?match(@, 'ab')]",
+      "document": [
+        "ab\n",
+        "ab"
+      ],
+      "result": [
+        "ab"
+      ],
+      "result_paths": [
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, alternation",
+      "selector": "$[?match(@, 'ab|cd')]",
+      "document": [
+        "ab",
+        "cd",
+        "ac",
+        "abcd"
+      ],
+      "result": [
+        "ab",
+        "cd"
+      ],
+      "result_paths": [
+        "$[0]",
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, alternation, anchored at the start",
+      "selector": "$[?match(@, 'ab|cd')]",
+      "document": [
+        "xcd",
+        "ab"
+      ],
+      "result": [
+        "ab"
+      ],
+      "result_paths": [
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, alternation, anchored at the end",
+      "selector": "$[?match(@, 'ab|cd')]",
+      "document": [
+        "abx",
+        "cd"
+      ],
+      "result": [
+        "cd"
+      ],
+      "result_paths": [
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, single-char escapes in character class",
+      "selector": "$[?match(@, '[\\\\n\\\\r\\\\t\\\\-\\\\^]')]",
+      "document": [
+        "\n",
+        "\r",
+        "\t",
+        "-",
+        "^",
+        "n",
+        "r",
+        "t",
+        "\\"
+      ],
+      "result": [
+        "\n",
+        "\r",
+        "\t",
+        "-",
+        "^"
+      ],
+      "result_paths": [
+        "$[0]",
+        "$[1]",
+        "$[2]",
+        "$[3]",
+        "$[4]"
       ],
       "tags": [
         "function",
@@ -9189,6 +9411,58 @@
       "result_paths": [
         "$[1]",
         "$[3]"
+      ],
+      "tags": [
+        "function",
+        "search"
+      ]
+    },
+    {
+      "name": "functions, search, alternation",
+      "selector": "$[?search(@, 'ab|cd')]",
+      "document": [
+        "xabx",
+        "xcdx",
+        "xacx"
+      ],
+      "result": [
+        "xabx",
+        "xcdx"
+      ],
+      "result_paths": [
+        "$[0]",
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "search"
+      ]
+    },
+    {
+      "name": "functions, search, single-char escapes in character class",
+      "selector": "$[?search(@, '[\\\\n\\\\r\\\\t\\\\-\\\\^]')]",
+      "document": [
+        "a\nb",
+        "a\rb",
+        "a\tb",
+        "a-b",
+        "a^b",
+        "anrtb",
+        "a\\b"
+      ],
+      "result": [
+        "a\nb",
+        "a\rb",
+        "a\tb",
+        "a-b",
+        "a^b"
+      ],
+      "result_paths": [
+        "$[0]",
+        "$[1]",
+        "$[2]",
+        "$[3]",
+        "$[4]"
       ],
       "tags": [
         "function",
