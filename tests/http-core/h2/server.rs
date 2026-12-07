@@ -1449,6 +1449,40 @@ fn raw_frame(kind: u8, flags: u8, stream_id: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+#[tokio::test]
+async fn terminal_hpack_errors_send_compression_goaway() {
+    for wire in [
+        raw_frame(1, 0x05, 1, b"\x82\x20"),
+        [
+            raw_frame(1, 0x01, 1, b"\x82"),
+            raw_frame(9, 0x04, 1, b"\x20"),
+        ]
+        .concat(),
+        raw_frame(1, 0x05, 1, b"\x00"),
+        [
+            raw_frame(1, 0x01, 1, b"\x82\x00"),
+            raw_frame(9, 0x04, 1, b""),
+        ]
+        .concat(),
+    ] {
+        let (io, mut client) = mock::new();
+        let client = async move {
+            client.assert_server_handshake().await;
+            client.send_bytes(&wire).await;
+            client
+                .recv_frame(frames::go_away(0).reason(Reason::COMPRESSION_ERROR))
+                .await;
+        };
+        let srv = async move {
+            let mut srv = server::handshake(io).await.expect("handshake");
+            let err = srv.next().await.unwrap().expect_err("server");
+            assert!(err.is_go_away());
+            assert_eq!(err.reason(), Some(Reason::COMPRESSION_ERROR));
+        };
+        join(client, srv).await;
+    }
+}
+
 /// Each kind of malformed request is answered with 400 before its stream ends, also when
 /// the field block spans CONTINUATION frames, whose HPACK updates still apply.
 #[tokio::test]

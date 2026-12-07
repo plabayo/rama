@@ -299,8 +299,12 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                     ));
                 },
                 Err(e) => {
-                    proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    proto_err!(conn: "failed to decode header block; err={:?}", e);
+                    let reason = match e {
+                        frame::Error::Hpack(_) => Reason::COMPRESSION_ERROR,
+                        _ => Reason::PROTOCOL_ERROR,
+                    };
+                    return Err(Error::library_go_away(reason));
                 }
             }
 
@@ -510,8 +514,12 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                     ));
                 }
                 Err(e) => {
-                    proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    proto_err!(conn: "failed to decode header block; err={:?}", e);
+                    let reason = match e {
+                        frame::Error::Hpack(_) => Reason::COMPRESSION_ERROR,
+                        _ => Reason::PROTOCOL_ERROR,
+                    };
+                    return Err(Error::library_go_away(reason));
                 }
             }
 
