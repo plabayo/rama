@@ -20,12 +20,12 @@ pub struct ClientOptions {
     /// Default: 256 KiB.
     pub max_stderr_bytes: usize,
 
-    /// Optional idle timeout between FastCGI records on the read side.
+    /// Optional idle timeout while reading from the backend.
     ///
     /// Default: `Some(30s)`. Set to `None` to disable.
     pub read_timeout: Option<Duration>,
 
-    /// Optional write timeout per record on the write side.
+    /// Optional idle timeout while writing to the backend or reading the request body.
     ///
     /// Default: `Some(30s)`. Set to `None` to disable.
     pub write_timeout: Option<Duration>,
@@ -74,7 +74,7 @@ impl ClientOptions {
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Optional write timeout enforced at the IO layer.
+        /// Optional idle timeout while writing to the backend or reading the request body.
         pub fn write_timeout(mut self, d: Option<Duration>) -> Self {
             self.write_timeout = d;
             self

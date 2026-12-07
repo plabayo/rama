@@ -139,10 +139,32 @@ fn a_frame_is_delivered_when_there_is_room_for_it() {
     assert!(taken, "the reader is woken");
     assert_eq!(state.incoming.queue.len(), 1, "and it is queued");
     assert_eq!(
-        state.incoming.queue[0].datagram.data.len(),
+        state.incoming.queue[0].datagram.payload.len(),
         payload,
         "with the payload that arrived"
     );
+}
+
+#[test]
+fn a_wire_valid_datagram_dropped_for_space_still_advances_the_receive_sequence() {
+    let mut state = DatagramState::default();
+    let window = Some(128);
+    state
+        .received_alone(parse(8, Length::Of(1)), window)
+        .unwrap();
+    assert!(
+        !state
+            .received_alone(parse(120, Length::Of(2)), window)
+            .unwrap()
+    );
+    state
+        .received_alone(parse(16, Length::Of(1)), window)
+        .unwrap();
+    let first = state.recv().unwrap();
+    let last = state.recv().unwrap();
+    assert_eq!(first.payload.len(), 8);
+    assert_eq!(last.payload.len(), 16);
+    assert_eq!(last.sequence, first.sequence + 2);
 }
 
 #[test]
@@ -234,7 +256,7 @@ fn a_frame_too_large_for_an_empty_queue_leaves_what_is_queued() {
         "the readable datagram was kept"
     );
     assert_eq!(
-        state.incoming.queue[0].datagram.data.len(),
+        state.incoming.queue[0].datagram.payload.len(),
         16,
         "and it is the one that arrived first"
     );
@@ -256,7 +278,19 @@ fn a_zero_length_datagram_is_taken_and_is_not_disabled_support() {
 #[test]
 fn a_queued_datagram_is_charged_what_it_keeps_allocated() {
     const WIRE_LEN: usize = 1200;
-    let overhead = size_of::<Datagram>();
+    let overhead = size_of::<QueuedDatagram>();
+    let mut state = DatagramState::default();
+    let payload = 8;
+    for (window, readable) in [(payload + overhead - 1, false), (payload + overhead, true)] {
+        state
+            .received_alone(parse(payload, Length::Of(1)), Some(window))
+            .unwrap();
+        assert_eq!(
+            state.recv().map(|datagram| datagram.payload.len()),
+            readable.then_some(payload)
+        );
+    }
+
     for (payload, charge) in [
         (1, 1),
         (64, 64),
@@ -330,7 +364,7 @@ fn profile_datagram_frame_limit_is_independent_of_retention() {
     assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
     assert!(state.recv().is_none());
     assert!(state.received(parse(6, Length::Of(1)), 8, &config).unwrap());
-    assert_eq!(state.recv().unwrap().len(), 6);
+    assert_eq!(state.recv().unwrap().payload.len(), 6);
 
     // A larger wire limit permits frames that cannot be retained. Dropping them
     // is allowed; reporting a peer protocol violation is not.

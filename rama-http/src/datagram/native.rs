@@ -75,9 +75,7 @@ impl std::error::Error for NativeRecvError {}
 
 /// How peer violations of HTTP Datagram rules that do not affect framing are handled.
 ///
-/// Rama is proxy-first: by default it drops and counts the offending item, so traffic
-/// between peers that tolerate each other keeps flowing. [`Reject`](Self::Reject) applies
-/// the RFC 9297 reaction instead.
+/// [`Ignore`](Self::Ignore) is the enum default. HTTP/3 connections default to [`Reject`](Self::Reject).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ViolationPolicy {

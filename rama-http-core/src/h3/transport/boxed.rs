@@ -5,7 +5,7 @@ use super::{
     ReserveBiStreams, SendDatagramError, SendStream, StoppedError, StreamHandle, WriteError,
 };
 use rama_core::{bytes::Bytes, extensions::ExtensionsRef};
-use rama_quic::qlog::ConnectionQlogControl;
+use rama_quic::{ReceivedDatagram, qlog::ConnectionQlogControl};
 use rama_quic_proto::{ConnectionError, Dir, Side, StreamId, VarInt};
 use rama_utils::reactive::ChangeListener;
 use std::{
@@ -113,7 +113,9 @@ impl Connection for BoxedConnection {
         self.0.qlog_control()
     }
 
-    fn read_datagram(&self) -> impl Future<Output = Result<Bytes, ConnectionError>> + Send {
+    fn read_datagram(
+        &self,
+    ) -> impl Future<Output = Result<ReceivedDatagram, ConnectionError>> + Send {
         self.0.read_datagram()
     }
 
@@ -127,6 +129,10 @@ impl Connection for BoxedConnection {
 
     fn received_datagrams(&self) -> usize {
         self.0.received_datagrams()
+    }
+
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        self.0.next_received_datagram_sequence()
     }
 
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
@@ -172,10 +178,11 @@ trait DynConnection: ExtensionsRef + fmt::Debug + Send + Sync + 'static {
     fn early_data(&self) -> EarlyData;
     fn early_data_context_matches(&self, context: &[u8]) -> bool;
     fn qlog_control(&self) -> Option<ConnectionQlogControl>;
-    fn read_datagram(&self) -> BoxFuture<'_, Result<Bytes, ConnectionError>>;
+    fn read_datagram(&self) -> BoxFuture<'_, Result<ReceivedDatagram, ConnectionError>>;
     fn max_datagram_size(&self) -> Option<usize>;
     fn datagram_receive_enabled(&self) -> bool;
     fn received_datagrams(&self) -> usize;
+    fn next_received_datagram_sequence(&self) -> Option<u64>;
     fn datagram_send_ready(&self) -> BoxFuture<'static, ()>;
     fn close_lease(&self) -> Box<dyn Send + Sync>;
     fn rtt(&self) -> Duration;
@@ -260,7 +267,7 @@ impl<C: ReserveBiStreams> DynConnection for C {
         Connection::qlog_control(self)
     }
 
-    fn read_datagram(&self) -> BoxFuture<'_, Result<Bytes, ConnectionError>> {
+    fn read_datagram(&self) -> BoxFuture<'_, Result<ReceivedDatagram, ConnectionError>> {
         Box::pin(Connection::read_datagram(self))
     }
 
@@ -274,6 +281,10 @@ impl<C: ReserveBiStreams> DynConnection for C {
 
     fn received_datagrams(&self) -> usize {
         Connection::received_datagrams(self)
+    }
+
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        Connection::next_received_datagram_sequence(self)
     }
 
     fn datagram_send_ready(&self) -> BoxFuture<'static, ()> {

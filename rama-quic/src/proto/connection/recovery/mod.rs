@@ -35,6 +35,11 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let mut ranges = Vec::new();
+        for range in ack.iter() {
+            self.packet_number_filter.check_ack(space, range.clone())?;
+            ranges.push(range);
+        }
         let largest_on_current_path = self.spaces[space]
             .sent_packets
             .get(&ack.largest)
@@ -58,11 +63,6 @@ impl Connection {
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks. The
         // ranges are disjoint and arrive largest first, so walking them backwards lists the
         // newly acknowledged packets in order, in time linear in what the frame carries.
-        let mut ranges = Vec::new();
-        for range in ack.iter() {
-            self.packet_number_filter.check_ack(space, range.clone())?;
-            ranges.push(range);
-        }
         // Before anything else: an acknowledgement of nothing but packets declared lost counts.
         let pto = self.pto(SpaceId::Data);
         self.path.lost.on_ack(
@@ -478,7 +478,12 @@ impl Connection {
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
-                self.spaces[pn_space].pending |= info.retransmits;
+                if let Err(error) = self.spaces[pn_space]
+                    .pending
+                    .recover(info.retransmits, self.rem_cids.limit())
+                {
+                    self.defer_error(error);
+                }
                 if info.path_generation == generation && pn_space == SpaceId::Data {
                     self.path.mtud.on_non_probe_lost(packet, info.size);
                 }

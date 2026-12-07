@@ -279,6 +279,14 @@ where
         loop {
             let next = match &mut me.state {
                 State::Handshaking { hs, ping_config } => {
+                    if hs
+                        .preface_progress()
+                        .is_some_and(|bytes| me.timer.head_elapsed(bytes))
+                    {
+                        debug!("client preface deadline elapsed");
+                        return Poll::Ready(Err(crate::Error::new_header_timeout()));
+                    }
+
                     let mut conn =
                         match Pin::new(&mut *hs).poll(cx).map_err(crate::Error::new_h2)? {
                             Poll::Ready(conn) => conn,

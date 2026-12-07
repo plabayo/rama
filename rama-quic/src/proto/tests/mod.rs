@@ -20,7 +20,14 @@ use rama_quic_proto::{
     frame::{ApplicationClose, ConnectionClose, Datagram, Frame, FrameStruct},
     packet::{Header, InitialHeader, PacketNumber},
     transport_parameters::TransportParameters,
+    version::LongKind::ZeroRtt,
 };
+#[cfg(feature = "boring")]
+use rama_tls::{SupportedGroup, client::TlsClientConfig, server::TlsServerConfig};
+#[cfg(feature = "boring")]
+use rama_tls_boring::{client::BoringClientConfigExt, server::BoringServerConfigExt};
+#[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
+use rama_tls_rustls::dep::rustls::NamedGroup;
 use rama_utils::octets;
 use rand::Rng;
 use rustc_hash::FxHashMap;
@@ -33,6 +40,8 @@ use crate::proto::{
     shared::{ConnectionEventInner, EndpointEvent, EndpointEventInner},
     token::reset_token,
 };
+#[cfg(feature = "boring")]
+use crate::test_helpers;
 pub(crate) mod util;
 pub(crate) use util::Pair;
 use util::*;
@@ -65,8 +74,6 @@ mod validation;
 mod version;
 mod zero_cid_routes;
 
-#[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
-use rama_tls_rustls::dep::rustls::NamedGroup;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -1747,6 +1754,200 @@ fn server_reports_negotiated_alpn_after_hello_retry() {
         }
     }
     assert!(ready);
+}
+
+#[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
+#[test]
+fn hello_retry_request_stops_early_transmission_before_handshake_completes() {
+    let provider = crypto::rustls::configured_provider();
+    let mut first = (*provider).clone();
+    first
+        .kx_groups
+        .retain(|group| group.name() == NamedGroup::X25519);
+    let mut second = (*provider).clone();
+    second
+        .kx_groups
+        .retain(|group| group.name() == NamedGroup::secp256r1);
+    let mut client = (*provider).clone();
+    client
+        .kx_groups
+        .retain(|group| matches!(group.name(), NamedGroup::X25519 | NamedGroup::secp256r1));
+    client
+        .kx_groups
+        .sort_by_key(|group| group.name() != NamedGroup::X25519);
+
+    let first = ServerConfig::with_crypto(Arc::new(server_crypto_with_provider(
+        Arc::new(first),
+        None,
+        None,
+    )));
+    let second = ServerConfig::with_crypto(Arc::new(server_crypto_with_provider(
+        Arc::new(second),
+        None,
+        None,
+    )));
+    let client = ClientConfig::new(Arc::new(client_crypto_with_provider(
+        Arc::new(client),
+        None,
+        None,
+    )));
+    check_hello_retry_stops_early_transmission(first, second, client);
+}
+
+#[cfg(feature = "boring")]
+#[test]
+fn hello_retry_request_stops_early_transmission_after_group_change() {
+    let alpn = || [b"rama-quic-test".as_slice().into()].into_iter().collect();
+    let server = |group| {
+        let tls = TlsServerConfig::new()
+            .with_server_auth(CERTIFIED_KEY.clone())
+            .with_alpn(alpn())
+            .with_supported_groups(vec![group]);
+        ServerConfig::with_crypto(Arc::new(
+            crypto::boring::QuicServerConfig::from_rama(&tls, test_helpers::options()).unwrap(),
+        ))
+    };
+    let tls = TlsClientConfig::new()
+        .try_with_server_trust_anchors([CERTIFIED_KEY.cert_chain[0].clone()])
+        .unwrap()
+        .with_alpn(alpn())
+        .with_key_shares(vec![SupportedGroup::X25519])
+        .with_supported_groups(vec![SupportedGroup::X25519, SupportedGroup::SECP256R1]);
+    let client = ClientConfig::new(Arc::new(
+        crypto::boring::QuicClientConfig::from_rama(&tls, test_helpers::options()).unwrap(),
+    ));
+    check_hello_retry_stops_early_transmission(
+        server(SupportedGroup::X25519),
+        server(SupportedGroup::SECP256R1),
+        client,
+    );
+}
+
+fn check_hello_retry_stops_early_transmission(
+    first: ServerConfig,
+    second: ServerConfig,
+    mut config: ClientConfig,
+) {
+    let mut pair = Pair::new(
+        Arc::new(EndpointConfig::try_with_rand_key().unwrap()),
+        first,
+    );
+    let original = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(original)
+        .close(now, 0u32.into(), Bytes::new());
+    pair.drive();
+
+    pair.server
+        .endpoint
+        .set_server_config(Some(Arc::new(second)));
+    let capture = qlog::Capture::default();
+    config.set_transport_config(capture.transport(pair.time));
+    let client = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client).has_0rtt());
+    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    pair.client_send(client, stream).write(b"first").unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    let packets_before_retry = pair.client_sent.len();
+    pair.client_send(client, stream).write(b"second").unwrap();
+    pair.drive_client();
+    assert!(pair.client_conn_mut(client).is_handshaking());
+    assert!(
+        pair.client_sent[..packets_before_retry]
+            .iter()
+            .flat_map(|datagram| &datagram.packets)
+            .any(|packet| matches!(packet.long_kind(), Some(ZeroRtt)))
+    );
+    assert!(
+        !pair.client_sent[packets_before_retry..]
+            .iter()
+            .flat_map(|datagram| &datagram.packets)
+            .any(|packet| matches!(packet.long_kind(), Some(ZeroRtt)))
+    );
+    pair.drive();
+    assert!(!pair.client_conn_mut(client).accepted_0rtt());
+    assert!(pair.client_conn_mut(client).handshake_confirmed());
+    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    pair.client_send(client, stream)
+        .write(b"established")
+        .unwrap();
+    pair.drive();
+    let sent = capture.events("quic:packet_sent");
+    let numbers = |kind| {
+        sent.iter().filter_map(move |event| {
+            let header = &event["data"]["header"];
+            (header["packet_type"] == kind).then(|| header["packet_number"].as_u64().unwrap())
+        })
+    };
+    let largest_early = numbers("0RTT").max().unwrap();
+    let first_established = numbers("1RTT").next().unwrap();
+    assert!(first_established > largest_early);
+}
+
+#[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
+#[test]
+fn split_server_flight_keeps_datagrams_only_if_resumption_can_succeed() {
+    for accept in [false, true] {
+        let mut pair = Pair::default();
+        let config = client_config();
+        let (original, _) = pair.connect_with(config.clone());
+        let now = pair.time;
+        pair.client_conn_mut(original)
+            .close(now, 0u32.into(), Bytes::new());
+        pair.drive();
+
+        if !accept {
+            let mut reject = server_config();
+            reject.set_transport_config(Arc::new(
+                TransportConfig::default().maybe_with_datagram_receive_buffer_size(None),
+            ));
+            pair.server
+                .endpoint
+                .set_server_config(Some(Arc::new(reject)));
+        }
+        let client = pair.begin_connect(config);
+        assert!(pair.client_conn_mut(client).has_0rtt());
+        pair.drive_client();
+        pair.drive_server();
+        let server = pair.server.assert_accept();
+        let queued = Bytes::from_static(b"queued before ServerHello");
+        pair.client_datagrams(client)
+            .send(queued.clone(), false)
+            .unwrap();
+        let held = handshake_deadline::initial_only(&mut pair);
+        assert!(pair.client_conn_mut(client).is_handshaking());
+        let between = Bytes::from_static(b"queued before EncryptedExtensions");
+        let send = pair.client_datagrams(client).send(between.clone(), false);
+        if accept {
+            send.unwrap();
+        } else {
+            assert_eq!(send, Err(SendDatagramError::UnsupportedByPeer));
+            assert!(pair.client_datagrams(client).max_size().is_none());
+            assert_eq!(pair.client_conn_mut(client).stats().frame_tx.datagram, 0);
+        }
+        pair.drive_client();
+        pair.client.inbound.extend(held);
+        pair.drive();
+        let conn = pair.client_conn_mut(client);
+        assert_eq!(conn.accepted_0rtt(), accept);
+        assert!(conn.handshake_confirmed());
+        assert_eq!(conn.stats().frame_tx.datagram, if accept { 2 } else { 0 });
+        assert_eq!(
+            pair.server_datagrams(server)
+                .recv()
+                .map(|datagram| datagram.payload),
+            accept.then_some(queued)
+        );
+        assert_eq!(
+            pair.server_datagrams(server)
+                .recv()
+                .map(|datagram| datagram.payload),
+            accept.then_some(between)
+        );
+    }
 }
 
 #[test]
@@ -3979,7 +4180,10 @@ fn datagram_send_recv() {
             panic!("assertion failed: `{other:?}` does not match `Some(Event::DatagramReceived)`")
         }
     }
-    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA);
+    assert_eq!(
+        pair.server_datagrams(server_ch).recv().unwrap().payload,
+        DATA
+    );
     match pair.server_datagrams(server_ch).recv() {
         None => {}
         other => panic!("assertion failed: `{other:?}` does not match `None`"),
@@ -3989,12 +4193,11 @@ fn datagram_send_recv() {
 #[test]
 fn datagram_recv_buffer_overflow() {
     let _guard = subscribe();
-    const PAYLOAD_WINDOW: usize = 100;
-    const METADATA_WINDOW: usize = 2 * size_of::<Datagram>();
-    const WINDOW: usize = PAYLOAD_WINDOW + METADATA_WINDOW;
+    const WINDOW: usize = 256;
+    const PAYLOAD_LEN: usize = 64;
     let server = ServerConfig {
         transport: Arc::new(TransportConfig {
-            // Account for exactly two datagrams of metadata space
+            // Leave room for only two datagrams with their metadata.
             datagram_receive_buffer_size: Some(WINDOW),
             ..TransportConfig::default()
         }),
@@ -4014,9 +4217,9 @@ fn datagram_recv_buffer_overflow() {
         Some(WINDOW - Datagram::SIZE_BOUND)
     );
 
-    const DATA1: &[u8] = &[0xAB; (PAYLOAD_WINDOW / 3) + 1];
-    const DATA2: &[u8] = &[0xBC; (PAYLOAD_WINDOW / 3) + 1];
-    const DATA3: &[u8] = &[0xCD; (PAYLOAD_WINDOW / 3) + 1];
+    const DATA1: &[u8] = &[0xAB; PAYLOAD_LEN];
+    const DATA2: &[u8] = &[0xBC; PAYLOAD_LEN];
+    const DATA3: &[u8] = &[0xCD; PAYLOAD_LEN];
     pair.client_datagrams(client_ch)
         .send(DATA1.into(), true)
         .unwrap();
@@ -4033,8 +4236,14 @@ fn datagram_recv_buffer_overflow() {
             panic!("assertion failed: `{other:?}` does not match `Some(Event::DatagramReceived)`")
         }
     }
-    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA2);
-    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA3);
+    assert_eq!(
+        pair.server_datagrams(server_ch).recv().unwrap().payload,
+        DATA2
+    );
+    assert_eq!(
+        pair.server_datagrams(server_ch).recv().unwrap().payload,
+        DATA3
+    );
     match pair.server_datagrams(server_ch).recv() {
         None => {}
         other => panic!("assertion failed: `{other:?}` does not match `None`"),
@@ -4044,7 +4253,10 @@ fn datagram_recv_buffer_overflow() {
         .send(DATA1.into(), true)
         .unwrap();
     pair.drive();
-    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA1);
+    assert_eq!(
+        pair.server_datagrams(server_ch).recv().unwrap().payload,
+        DATA1
+    );
     match pair.server_datagrams(server_ch).recv() {
         None => {}
         other => panic!("assertion failed: `{other:?}` does not match `None`"),
@@ -4090,7 +4302,7 @@ fn datagram_send_buffer_overflow() {
     // The budget holds two entries including their metadata.
     for i in 8..10u8 {
         assert_eq!(
-            pair.server_datagrams(server_ch).recv().unwrap(),
+            pair.server_datagrams(server_ch).recv().unwrap().payload,
             vec![i; LEN]
         );
     }
@@ -5412,7 +5624,10 @@ fn pure_sender_voluntarily_acks() {
             .send(Bytes::from_static(MSG), true)
             .unwrap();
         pair.drive();
-        assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), MSG);
+        assert_eq!(
+            pair.server_datagrams(server_ch).recv().unwrap().payload,
+            MSG
+        );
     }
 
     let receiver_acks_final = pair.server_conn_mut(server_ch).stats().frame_rx.acks;
@@ -5605,7 +5820,11 @@ fn tiny_ack_packet_leaves_large_datagrams_for_the_next_gso_batch() {
     pair.drive();
     for byte in [0xaa, 0xbb] {
         assert_eq!(
-            pair.server_datagrams(server).recv().unwrap().as_ref(),
+            pair.server_datagrams(server)
+                .recv()
+                .unwrap()
+                .payload
+                .as_ref(),
             vec![byte; size]
         );
     }
@@ -5637,6 +5856,7 @@ fn gso_truncation() {
             pair.server_datagrams(server_ch)
                 .recv()
                 .expect("datagram lost")
+                .payload
                 .len(),
             len
         );
@@ -5697,6 +5917,7 @@ fn pad_to_mtu() {
         pair.server_datagrams(server_ch)
             .recv()
             .expect("datagram lost")
+            .payload
             .len(),
         LEN_1
     );
@@ -5704,6 +5925,7 @@ fn pad_to_mtu() {
         pair.server_datagrams(server_ch)
             .recv()
             .expect("datagram lost")
+            .payload
             .len(),
         LEN_2
     );
@@ -5734,7 +5956,10 @@ fn large_datagram_with_acks() {
     let initial_datagrams = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
     pair.drive();
     let final_datagrams = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
-    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), msg);
+    assert_eq!(
+        pair.server_datagrams(server_ch).recv().unwrap().payload,
+        msg
+    );
     assert_eq!(final_datagrams - initial_datagrams, 2);
 }
 

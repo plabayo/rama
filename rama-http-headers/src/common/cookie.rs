@@ -44,18 +44,17 @@ impl Cookie {
     /// ```
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.iter()
-            .find(|&(key, _)| key == name)
-            .map(|(_, val)| val)
+        self.0.iter().find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key.trim() == name).then(|| value.trim())
+        })
     }
 
     /// Iterator the key-value pairs of this `Cookie` header.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0.iter().filter_map(|kv| {
-            let mut iter = kv.splitn(2, '=');
-            let key = iter.next()?.trim();
-            let val = iter.next()?.trim();
-            Some((key, val))
+            let (key, value) = kv.split_once('=')?;
+            Some((key.trim(), value.trim()))
         })
     }
 }

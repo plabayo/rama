@@ -1,11 +1,21 @@
 //! Connection-level FastCGI framing: reading requests and writing responses.
 
-use rama_core::bytes::{Bytes, BytesMut};
-use rama_core::io::discard;
-use rama_core::telemetry::tracing;
-use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
-use tokio::sync::mpsc;
+use std::{
+    error::Error as StdError,
+    fmt::{self, Write as _},
+    io,
+    sync::Arc,
+};
+
+use rama_core::{
+    bytes::{Bytes, BytesMut},
+    io::discard,
+    telemetry::tracing,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf},
+    sync::{mpsc, oneshot},
+};
 
 use crate::proto::{
     BeginRequestBody, EndRequestBody, FCGI_MAX_CONTENT_LEN, FCGI_NULL_REQUEST_ID, ProtocolError,
@@ -262,40 +272,55 @@ pub(super) async fn read_body_records<IO>(
     stdin_tx: mpsc::Sender<Result<Bytes, io::Error>>,
     data_tx: Option<mpsc::Sender<Result<Bytes, io::Error>>>,
     options: ServerOptions,
-) -> io::Result<(ReadHalf<IO>, bool)>
-where
+    reader_return_tx: oneshot::Sender<io::Result<(ReadHalf<IO>, bool)>>,
+) where
     IO: AsyncRead,
 {
-    let aborted = read_stream_records(
-        &mut reader,
-        request_id,
-        RecordType::Stdin,
-        &stdin_tx,
-        options.max_stdin_bytes,
-    )
-    .await?;
-    drop(stdin_tx);
-
-    if aborted {
-        return Ok((reader, true));
+    let mut streams = [
+        (RecordType::Stdin, Some(stdin_tx), options.max_stdin_bytes),
+        (RecordType::Data, data_tx, options.max_data_bytes),
+    ];
+    let result: io::Result<bool> = async {
+        for (record_type, tx, max_bytes) in &mut streams {
+            if let Some(sender) = tx
+                && read_stream_records(&mut reader, request_id, *record_type, sender, *max_bytes)
+                    .await?
+            {
+                return Ok(true);
+            }
+            *tx = None;
+        }
+        Ok(false)
     }
+    .await;
 
-    if let Some(ref dtx) = data_tx {
-        let aborted = read_stream_records(
-            &mut reader,
-            request_id,
-            RecordType::Data,
-            dtx,
-            options.max_data_bytes,
-        )
-        .await?;
-        drop(data_tx);
-        if aborted {
-            return Ok((reader, true));
+    match result {
+        Ok(aborted) => {
+            drop(reader_return_tx.send(Ok((reader, aborted))));
+        }
+        Err(error) => {
+            let error = Arc::new(error);
+            // Publish the failure before waking the handler through either body.
+            drop(reader_return_tx.send(Err(io::Error::new(error.kind(), error.clone()))));
+            let [(_, stdin_tx, _), (_, data_tx, _)] = streams;
+            tokio::join!(
+                send_body_error(stdin_tx, &error),
+                send_body_error(data_tx, &error),
+            );
         }
     }
+}
 
-    Ok((reader, false))
+async fn send_body_error(
+    tx: Option<mpsc::Sender<Result<Bytes, io::Error>>>,
+    error: &Arc<io::Error>,
+) {
+    if let Some(tx) = tx {
+        drop(
+            tx.send(Err(io::Error::new(error.kind(), error.clone())))
+                .await,
+        );
+    }
 }
 
 async fn read_stream_records<R>(
@@ -312,7 +337,10 @@ where
     loop {
         let hdr = RecordHeader::read_from(reader)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            .map_err(|err| match err {
+                ProtocolError::IO(err) => err,
+                err => io::Error::new(io::ErrorKind::InvalidData, err),
+            })?;
 
         if hdr.request_id != request_id && hdr.request_id != FCGI_NULL_REQUEST_ID {
             drain_record_body(reader, &hdr).await?;
@@ -328,18 +356,6 @@ where
                 if let Some(cap) = max_bytes
                     && received.saturating_add(hdr.content_length as u64) > cap
                 {
-                    if tx
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "fastcgi: stdin/data exceeds configured cap",
-                        )))
-                        .await
-                        .is_err()
-                    {
-                        tracing::debug!(
-                            "fastcgi server: body channel closed before cap error could be reported"
-                        );
-                    }
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "fastcgi: stdin/data exceeds configured cap",
@@ -386,16 +402,15 @@ where
 // Phase 4: write the response
 // ---------------------------------------------------------------------------
 
-/// Write a complete FastCGI response, streaming `response.stderr` then
+/// Write the FastCGI response streams, streaming `response.stderr` then
 /// `response.stdout`.
 ///
 /// The spec allows STDERR and STDOUT to be interleaved; writing all STDERR
 /// up front keeps the writer single-pass and matches typical CGI usage.
-pub(super) async fn write_response<W>(
+pub(super) async fn write_response_streams<W>(
     w: &mut W,
     request_id: u16,
     response: FastCgiResponse,
-    _options: &ServerOptions,
 ) -> Result<(), io::Error>
 where
     W: AsyncWrite + Unpin,
@@ -435,17 +450,7 @@ where
     }
 
     let hdr = RecordHeader::new(RecordType::Stdout, request_id, 0);
-    hdr.write_to(w).await?;
-
-    write_end_request(
-        w,
-        request_id,
-        EndRequestBody {
-            app_status: response.app_status,
-            protocol_status: ProtocolStatus::RequestComplete,
-        },
-    )
-    .await
+    hdr.write_to(w).await
 }
 
 pub(super) async fn write_abort_end_request<W>(w: &mut W, request_id: u16) -> Result<(), io::Error>
@@ -463,37 +468,32 @@ where
     .await
 }
 
-/// Inform the peer that the inner service failed before producing a response.
-///
-/// Emits an empty `FCGI_STDOUT` terminator (so the peer knows the stdout
-/// stream is complete) followed by `FCGI_END_REQUEST{app_status=1,
-/// RequestComplete}`. `app_status` is non-zero per CGI convention so the web
-/// server treats this as an application-level failure (it's free to retry or
-/// surface a 5xx).
-pub(super) async fn write_service_failure_end_request<W>(
-    w: &mut W,
-    request_id: u16,
-) -> Result<(), io::Error>
-where
-    W: AsyncWrite + Unpin,
-{
-    // Empty STDOUT terminator: the spec requires every stream we *started*
-    // to be terminated with an empty record. We never wrote any STDOUT, but
-    // some peers expect the terminator anyway — it's a free signal.
-    let hdr = RecordHeader::new(RecordType::Stdout, request_id, 0);
-    hdr.write_to(w).await?;
-    write_end_request(
-        w,
-        request_id,
-        EndRequestBody {
-            app_status: 1,
-            protocol_status: ProtocolStatus::RequestComplete,
-        },
-    )
-    .await
+pub(super) fn service_failure_response(error: &dyn StdError) -> FastCgiResponse {
+    const MAX_DIAGNOSTIC_BYTES: usize = 1024;
+
+    struct Diagnostic(String);
+
+    impl fmt::Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = MAX_DIAGNOSTIC_BYTES - self.0.len();
+            if text.len() > remaining {
+                self.0
+                    .push_str(&text[..text.floor_char_boundary(remaining)]);
+                return Err(fmt::Error);
+            }
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut diagnostic = Diagnostic(String::with_capacity(MAX_DIAGNOSTIC_BYTES));
+    let _stopped_writing = write!(diagnostic, "{error}");
+    let mut response = FastCgiResponse::new(Bytes::new()).with_stderr(Bytes::from(diagnostic.0));
+    response.app_status = 1;
+    response
 }
 
-async fn write_end_request<W>(
+pub(super) async fn write_end_request<W>(
     w: &mut W,
     request_id: u16,
     body: EndRequestBody,
@@ -503,7 +503,8 @@ where
 {
     let hdr = RecordHeader::new(RecordType::EndRequest, request_id, 8);
     hdr.write_to(w).await?;
-    body.write_to(w).await
+    body.write_to(w).await?;
+    w.flush().await
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +564,7 @@ where
         hdr.write_to(writer).await.map_err(Error::io)?;
         body.write_to(writer).await.map_err(Error::io)?;
     }
-    Ok(())
+    writer.flush().await.map_err(Error::io)
 }
 
 // ---------------------------------------------------------------------------
@@ -606,22 +607,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::params::NvPair;
+    use crate::{
+        proto::params::NvPair,
+        server::{FastCgiRequest, FastCgiServer},
+    };
+    use rama_core::{error::CauseExt, service::service_fn};
     use rama_utils::octets::kib;
+    use std::{
+        convert::Infallible,
+        future::ready,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{BufWriter, duplex, join};
 
     /// Encode a complete client-side BEGIN+PARAMS+STDIN(EOF) request into a buffer.
-    async fn write_request(role: Role, params: &[(&[u8], &[u8])], stdin: &[u8]) -> Vec<u8> {
+    async fn write_request(
+        role: Role,
+        params: &[(&[u8], &[u8])],
+        stdin: &[u8],
+        keep_conn: bool,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         // BEGIN_REQUEST
         let hdr = RecordHeader::new(RecordType::BeginRequest, 1, 8);
         hdr.write_to(&mut out).await.unwrap();
-        BeginRequestBody {
-            role,
-            keep_conn: false,
-        }
-        .write_to(&mut out)
-        .await
-        .unwrap();
+        BeginRequestBody { role, keep_conn }
+            .write_to(&mut out)
+            .await
+            .unwrap();
         // PARAMS
         let mut pbuf = Vec::new();
         for (n, v) in params {
@@ -657,6 +671,7 @@ mod tests {
             Role::Responder,
             &[(b"REQUEST_METHOD", b"GET"), (b"SCRIPT_NAME", b"/index")],
             b"",
+            false,
         )
         .await;
         let mut reader = std::io::Cursor::new(bytes);
@@ -680,7 +695,7 @@ mod tests {
     async fn test_max_params_bytes_enforced() {
         // 16 KiB of params at default cap (1 MiB) → OK.
         let huge_value: Vec<u8> = vec![b'x'; kib(16)];
-        let bytes = write_request(Role::Responder, &[(b"BIG", &huge_value)], b"").await;
+        let bytes = write_request(Role::Responder, &[(b"BIG", &huge_value)], b"", false).await;
         let mut reader = std::io::Cursor::new(bytes);
         let mut writer = Vec::new();
         let opts = ServerOptions {
@@ -745,17 +760,18 @@ mod tests {
         hdr.write_to(&mut out).await.unwrap();
         out.extend_from_slice(&qbuf);
         // Then a BEGIN to terminate the loop with a real request.
-        let rest = write_request(Role::Responder, &[(b"REQUEST_METHOD", b"GET")], b"").await;
+        let rest = write_request(Role::Responder, &[(b"REQUEST_METHOD", b"GET")], b"", false).await;
         out.extend_from_slice(&rest);
 
         let mut reader = std::io::Cursor::new(out);
-        let mut writer: Vec<u8> = Vec::new();
+        let mut writer = BufWriter::new(Vec::new());
         let opts = ServerOptions::default();
         let begin = read_begin_and_params(&mut reader, &mut writer, &opts)
             .await
             .unwrap()
             .expect("got begin");
         assert_eq!(begin.request_id, 1);
+        let writer = writer.into_inner();
         // The writer should have a GET_VALUES_RESULT record reporting MPXS=0.
         assert!(
             !writer.is_empty(),
@@ -817,12 +833,13 @@ mod tests {
         hdr.write_to(&mut out).await.unwrap();
 
         let mut reader = std::io::Cursor::new(out);
-        let mut writer: Vec<u8> = Vec::new();
+        let mut writer = BufWriter::new(Vec::new());
         let opts = ServerOptions::default();
         let res = read_begin_and_params(&mut reader, &mut writer, &opts)
             .await
             .unwrap();
         assert!(res.is_none(), "abort returns None");
+        let writer = writer.into_inner();
         // Server should have written an END_REQUEST record.
         assert!(!writer.is_empty());
         assert_eq!(writer[1], u8::from(RecordType::EndRequest));
@@ -861,55 +878,204 @@ mod tests {
         assert_eq!(aborted_err.kind(), io::ErrorKind::ConnectionAborted);
     }
 
-    /// Regression: when the inner service errors out before producing a
-    /// response, the server must still send an `FCGI_END_REQUEST` record so
-    /// the peer doesn't sit on a half-written stream. `app_status` is
-    /// non-zero to signal application-level failure per CGI convention.
-    #[tokio::test]
-    async fn test_service_failure_writes_end_request() {
-        let mut buf = Vec::new();
-        write_service_failure_end_request(&mut buf, 7)
+    async fn write_truncated_request(keep_conn: bool) -> Vec<u8> {
+        let mut request = write_request(Role::Responder, &[], b"complete", keep_conn).await;
+        request.truncate(request.len() - 8);
+        RecordHeader::new(RecordType::Stdin, 1, 4)
+            .write_to(&mut request)
             .await
             .unwrap();
+        request.extend_from_slice(b"ab");
+        request
+    }
 
-        // Expect: STDOUT(empty)  +  END_REQUEST{app_status=1, RequestComplete}
-        // Each record is 8 bytes header + (0 or 8) body.
-        assert!(
-            buf.len() >= 8 + 8 + 8,
-            "got {} bytes: {:x?}",
-            buf.len(),
-            buf
-        );
+    #[tokio::test]
+    async fn truncated_stdin_reaches_handler_and_connection_result() {
+        let server = FastCgiServer::new(service_fn(async |request: FastCgiRequest| {
+            let error = request.stdin.collect().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            Ok::<_, Infallible>(FastCgiResponse::new(Bytes::new()))
+        }))
+        .with_options(ServerOptions::default().with_max_requests_per_connection(1));
+        for keep_conn in [false, true] {
+            let (mut client_io, server_io) = duplex(1024);
+            client_io
+                .write_all(&write_truncated_request(keep_conn).await)
+                .await
+                .unwrap();
+            client_io.shutdown().await.unwrap();
 
-        // First record: empty STDOUT terminator.
-        assert_eq!(buf[1], u8::from(RecordType::Stdout));
-        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]), 7); // request_id
-        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 0); // content_length
+            let error = server.serve_connection(server_io).await.unwrap_err();
+            let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+            let stdout = RecordHeader::read_from(&mut client_io).await.unwrap();
+            assert_eq!(stdout.record_type, RecordType::Stdout);
+            assert_eq!(stdout.content_length, 0);
+            let end = RecordHeader::read_from(&mut client_io).await.unwrap();
+            assert_eq!(end.record_type, RecordType::EndRequest);
+        }
+    }
 
-        // Second record: END_REQUEST.
-        let end_hdr_off = 8;
-        assert_eq!(buf[end_hdr_off + 1], u8::from(RecordType::EndRequest));
-        assert_eq!(
-            u16::from_be_bytes([buf[end_hdr_off + 2], buf[end_hdr_off + 3]]),
-            7
-        );
-        assert_eq!(
-            u16::from_be_bytes([buf[end_hdr_off + 4], buf[end_hdr_off + 5]]),
-            8
-        );
+    #[tokio::test]
+    async fn service_error_retains_truncated_upload_on_keep_alive() {
+        let server = FastCgiServer::new(service_fn(async |request: FastCgiRequest| {
+            assert!(request.keep_conn);
+            let error = request.stdin.collect().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            Err::<FastCgiResponse, _>(io::Error::from(io::ErrorKind::InvalidInput))
+        }));
+        let (mut client_io, server_io) = duplex(1024);
+        client_io
+            .write_all(&write_truncated_request(true).await)
+            .await
+            .unwrap();
+        client_io.shutdown().await.unwrap();
 
-        // EndRequestBody: 4 bytes app_status (BE), 1 byte protocol_status, 3 reserved.
-        let body_off = end_hdr_off + 8;
-        let app_status = u32::from_be_bytes([
-            buf[body_off],
-            buf[body_off + 1],
-            buf[body_off + 2],
-            buf[body_off + 3],
-        ]);
-        assert_eq!(
-            app_status, 1,
-            "app_status must be non-zero on service failure"
-        );
-        assert_eq!(buf[body_off + 4], u8::from(ProtocolStatus::RequestComplete));
+        let error = server.serve_connection(server_io).await.unwrap_err();
+        assert_eq!(error.to_string(), "fastcgi server: inner service error");
+        let application = error.root_cause().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(application.kind(), io::ErrorKind::InvalidInput);
+        let upload = error.context_value::<io::Error>("upload_error").unwrap();
+        assert_eq!(upload.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn invalid_data_record_reaches_filter_handler() {
+        let server = FastCgiServer::new(service_fn(async |request: FastCgiRequest| {
+            assert!(request.stdin.collect().await.unwrap().is_empty());
+            let error = request.data.collect().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            Ok::<_, Infallible>(FastCgiResponse::new(Bytes::new()))
+        }));
+        let mut request = write_request(Role::Filter, &[], b"", false).await;
+        let data_header_start = request.len();
+        RecordHeader::new(RecordType::Data, 1, 0)
+            .write_to(&mut request)
+            .await
+            .unwrap();
+        request[data_header_start] = 0;
+
+        let server_io = join(io::Cursor::new(request), tokio::io::sink());
+        let error = server.serve_connection(server_io).await.unwrap_err();
+        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+    }
+
+    enum FailResponse {
+        Write,
+        Flush,
+    }
+
+    impl AsyncWrite for FailResponse {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(match *self {
+                Self::Write => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                Self::Flush => Ok(buf.len()),
+            })
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn response_flush_errors_reach_connection_result() {
+        for service_fails in [false, true] {
+            let server = FastCgiServer::new(service_fn(move || {
+                ready(if service_fails {
+                    Err(io::Error::other("service error"))
+                } else {
+                    Ok(FastCgiResponse::new(Bytes::new()))
+                })
+            }));
+            let request = write_request(Role::Responder, &[], b"", false).await;
+            let server_io = join(io::Cursor::new(request), FailResponse::Flush);
+            let error = server.serve_connection(server_io).await.unwrap_err();
+            let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_io_failure_retains_truncated_upload() {
+        for service_fails in [false, true] {
+            let server =
+                FastCgiServer::new(service_fn(move |request: FastCgiRequest| async move {
+                    let error = request.stdin.collect().await.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                    if service_fails {
+                        Err(io::Error::from(io::ErrorKind::InvalidInput))
+                    } else {
+                        Ok(FastCgiResponse::new(Bytes::new()))
+                    }
+                }));
+            for failure in [FailResponse::Write, FailResponse::Flush] {
+                let request = write_truncated_request(true).await;
+                let server_io = join(io::Cursor::new(request), failure);
+                let error = server.serve_connection(server_io).await.unwrap_err();
+                let upload = error.context_value::<io::Error>("upload_error").unwrap();
+                assert_eq!(upload.kind(), io::ErrorKind::UnexpectedEof);
+                let write_error = if service_fails {
+                    let application = error.root_cause().downcast_ref::<io::Error>().unwrap();
+                    assert_eq!(application.kind(), io::ErrorKind::InvalidInput);
+                    error.context_value::<io::Error>("response_error").unwrap()
+                } else {
+                    error.root_cause().downcast_ref::<io::Error>().unwrap()
+                };
+                assert_eq!(write_error.kind(), io::ErrorKind::BrokenPipe);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn service_failure_writes_bounded_stderr_before_end_request() {
+        let message = Box::<str>::from("x".to_owned() + &"é".repeat(600));
+        let server = FastCgiServer::new(service_fn(move || {
+            ready(Err::<FastCgiResponse, _>(io::Error::other(
+                message.to_string(),
+            )))
+        }));
+        let (mut client_io, server_io) = duplex(2048);
+        client_io
+            .write_all(&write_request(Role::Responder, &[], b"", false).await)
+            .await
+            .unwrap();
+        server
+            .serve_connection(BufWriter::new(server_io))
+            .await
+            .unwrap_err();
+
+        for (record_type, len) in [
+            (RecordType::Stderr, 1023),
+            (RecordType::Stderr, 0),
+            (RecordType::Stdout, 0),
+            (RecordType::EndRequest, 8),
+        ] {
+            let header = RecordHeader::read_from(&mut client_io).await.unwrap();
+            assert_eq!(header.request_id, 1);
+            assert_eq!(header.record_type, record_type);
+            assert_eq!(header.content_length, len);
+            assert_eq!(header.padding_length, 0);
+            if record_type == RecordType::Stderr && len != 0 {
+                let mut stderr = vec![0; usize::from(len)];
+                client_io.read_exact(&mut stderr).await.unwrap();
+                assert_eq!(
+                    str::from_utf8(&stderr).unwrap(),
+                    "x".to_owned() + &"é".repeat(511)
+                );
+            }
+        }
+        let end = EndRequestBody::read_from(&mut client_io).await.unwrap();
+        assert_eq!(end.app_status, 1);
+        assert_eq!(end.protocol_status, ProtocolStatus::RequestComplete);
     }
 }

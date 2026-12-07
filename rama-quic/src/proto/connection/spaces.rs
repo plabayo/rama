@@ -4,10 +4,11 @@ use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
     mem,
-    ops::{Bound, Index, IndexMut, Range},
+    ops::{BitOrAssign, Bound, Index, IndexMut, Range},
 };
 
 use rama_core::telemetry::tracing::trace;
+use rama_utils::collections::smallvec::SmallVec;
 use rand::{Rng, RngExt};
 use rustc_hash::FxHashSet;
 
@@ -16,7 +17,9 @@ use crate::proto::{
     Duration, Instant, SocketAddr, connection::StreamsState, crypto::Keys, shared::IssuedCid,
 };
 use rama_quic_proto::{
-    Dir, StreamId, TransportError, VarInt, frame, packet::SpaceId, range_set::ArrayRangeSet,
+    Dir, StreamId, TransportError, VarInt, frame,
+    packet::{MAX_PACKET_NUMBER, SpaceId},
+    range_set::ArrayRangeSet,
 };
 
 // Only a later acknowledgement retires these, so a peer that acknowledges nothing would
@@ -225,9 +228,10 @@ impl PacketSpace {
         request_immediate_ack: bool,
         stream_data_space: bool,
         streams: &mut StreamsState,
-    ) {
+        retirement_limit: usize,
+    ) -> Result<(), TransportError> {
         if self.loss_probes == 0 {
-            return;
+            return Ok(());
         }
 
         if request_immediate_ack {
@@ -238,7 +242,7 @@ impl PacketSpace {
 
         if self.has_probe_data(stream_data_space, streams) {
             // There's real data to send here, no need to make something up
-            return;
+            return Ok(());
         }
 
         // Find the oldest in-flight packets with useful retransmittable data.
@@ -249,7 +253,8 @@ impl PacketSpace {
         for (&number, packet) in self.sent_packets.range_mut((start, Bound::Unbounded)) {
             self.probe_packet = Some(number);
             if !packet.retransmits.is_empty(streams) || !packet.stream_frames.is_empty() {
-                self.pending |= packet.retransmits.take_for_probe();
+                self.pending
+                    .recover(packet.retransmits.take_for_probe(), retirement_limit)?;
                 // Tail data should recover even when every returning ACK is
                 // lost. Keep the original metadata: an ACK of either copy must
                 // still settle the stream without declaring the original lost.
@@ -270,7 +275,7 @@ impl PacketSpace {
         }
         self.probe_crypto = self.filter_crypto(covered);
         if self.has_probe_data(stream_data_space, streams) {
-            return;
+            return Ok(());
         }
 
         // Diversity comes first, but a second copy of outstanding data is more
@@ -303,7 +308,7 @@ impl PacketSpace {
         }
         self.deduplicate_crypto();
         if self.has_probe_data(stream_data_space, streams) {
-            return;
+            return Ok(());
         }
 
         // Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
@@ -312,6 +317,7 @@ impl PacketSpace {
         if !self.immediate_ack_pending {
             self.ping_pending = true;
         }
+        Ok(())
     }
 
     fn has_probe_data(&self, stream_data_space: bool, streams: &StreamsState) -> bool {
@@ -334,8 +340,6 @@ impl PacketSpace {
     /// catch a peer acknowledging what it never received (RFC 9000 §21.4). It costs a number,
     /// not a use of the keys.
     pub(super) fn skip_tx_number(&mut self) -> u64 {
-        // TODO: Handle packet number overflow gracefully
-        assert!(self.next_packet_number < 2u64.pow(62));
         let x = self.next_packet_number;
         self.next_packet_number += 1;
         x
@@ -524,12 +528,6 @@ pub struct Retransmits {
     /// - If a token is lost, a new randomly generated token is re-transmitted, rather than the
     ///   original. This is so that if both transmissions are received, the client won't risk
     ///   sending the same token twice. That is why this field does _not_ store any actual token.
-    ///
-    /// It is true that a QUIC endpoint will only want to effectively have NEW_TOKEN frames
-    /// enqueued for its current path at a given point in time. Based on that, we could conceivably
-    /// change this from a vector to an `Option<(SocketAddr, usize)>` or just a `usize` or
-    /// something. However, due to the architecture of this engine, it is considerably simpler to not do
-    /// that; consider what such a change would mean for implementing `BitOrAssign` on Self.
     pub(super) new_tokens: Vec<SocketAddr>,
 }
 
@@ -573,6 +571,26 @@ impl Retransmits {
         Ok(())
     }
 
+    pub(super) fn recover(
+        &mut self,
+        frames: ThinRetransmits,
+        limit: usize,
+    ) -> Result<(), TransportError> {
+        let Some(mut frames) = frames.retransmits else {
+            return Ok(());
+        };
+        frames
+            .retire_cids
+            .retain(|sequence| !self.retire_cids.contains(sequence));
+        if self.retire_cids.len() + frames.retire_cids.len() > limit * 10 {
+            return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
+                "queued too many retired CIDs",
+            ));
+        }
+        *self |= *frames;
+        Ok(())
+    }
+
     pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
         !self.max_data
             && !self.max_stream_id.into_iter().any(|x| x)
@@ -598,7 +616,7 @@ impl Retransmits {
     const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::INLINE_LIMIT as u64 * 10;
 }
 
-impl ::std::ops::BitOrAssign for Retransmits {
+impl BitOrAssign for Retransmits {
     fn bitor_assign(&mut self, rhs: Self) {
         // We reduce in-stream head-of-line blocking by queueing retransmits before other data for
         // STREAM and CRYPTO frames.
@@ -621,15 +639,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
     }
 }
 
-impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
-    fn bitor_assign(&mut self, rhs: ThinRetransmits) {
-        if let Some(retransmits) = rhs.retransmits {
-            self.bitor_assign(*retransmits)
-        }
-    }
-}
-
-impl ::std::iter::FromIterator<Self> for Retransmits {
+impl FromIterator<Self> for Retransmits {
     fn from_iter<T>(iter: T) -> Self
     where
         T: IntoIterator<Item = Self>,
@@ -1073,8 +1083,7 @@ impl PendingAcks {
 pub(super) struct PacketNumberFilter {
     /// Next outgoing packet number to skip
     next_skipped_packet_number: u64,
-    /// Most recently skipped packet number
-    prev_skipped_packet_number: Option<u64>,
+    skipped_packet_numbers: SmallVec<[u64; 8]>,
     /// Next packet number to skip is randomly selected from 2^n..2^n+1
     exponent: u32,
 }
@@ -1085,7 +1094,7 @@ impl PacketNumberFilter {
         let exponent = 6;
         Self {
             next_skipped_packet_number: rng.random_range(0..2u64.saturating_pow(exponent)),
-            prev_skipped_packet_number: None,
+            skipped_packet_numbers: SmallVec::new(),
             exponent,
         }
     }
@@ -1099,21 +1108,21 @@ impl PacketNumberFilter {
     /// Tests: the number most recently passed over without protecting a packet.
     #[cfg(test)]
     pub(super) fn last_skipped(&self) -> Option<u64> {
-        self.prev_skipped_packet_number
+        self.skipped_packet_numbers.last().copied()
     }
 
     #[cfg(test)]
     pub(super) fn disabled() -> Self {
         Self {
             next_skipped_packet_number: u64::MAX,
-            prev_skipped_packet_number: None,
+            skipped_packet_numbers: SmallVec::new(),
             exponent: u32::MAX,
         }
     }
 
     pub(super) fn peek(&self, space: &PacketSpace) -> u64 {
         let n = space.next_packet_number;
-        if n != self.next_skipped_packet_number {
+        if n != self.next_skipped_packet_number || n >= MAX_PACKET_NUMBER {
             return n;
         }
         n + 1
@@ -1124,16 +1133,20 @@ impl PacketNumberFilter {
         rng: &mut (impl Rng + ?Sized),
         space: &mut PacketSpace,
     ) -> u64 {
-        if space.next_packet_number == self.next_skipped_packet_number {
+        if space.next_packet_number < MAX_PACKET_NUMBER
+            && space.next_packet_number == self.next_skipped_packet_number
+        {
             let skipped = space.skip_tx_number();
             trace!("skipping pn {skipped}");
             // Skip this packet number, and choose the next one to skip
-            self.prev_skipped_packet_number = Some(skipped);
-            let next_exponent = self.exponent.saturating_add(1);
-            self.next_skipped_packet_number = rng.random_range(
-                2u64.saturating_pow(self.exponent)..2u64.saturating_pow(next_exponent),
-            );
-            self.exponent = next_exponent;
+            self.skipped_packet_numbers.push(skipped);
+            self.next_skipped_packet_number = if self.exponent <= MAX_PACKET_NUMBER.ilog2() {
+                let start = 1u64 << self.exponent;
+                self.exponent += 1;
+                rng.random_range(start..start * 2)
+            } else {
+                u64::MAX
+            };
         }
 
         space.get_tx_number()
@@ -1144,10 +1157,14 @@ impl PacketNumberFilter {
         space_id: SpaceId,
         range: std::ops::RangeInclusive<u64>,
     ) -> Result<(), TransportError> {
+        let position = self
+            .skipped_packet_numbers
+            .partition_point(|&number| number < *range.start());
         if space_id == SpaceId::Data
             && self
-                .prev_skipped_packet_number
-                .is_some_and(|x| range.contains(&x))
+                .skipped_packet_numbers
+                .get(position)
+                .is_some_and(|number| range.contains(number))
         {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
@@ -1162,6 +1179,8 @@ const MAX_ACK_BLOCKS: usize = 64;
 mod test {
     use super::*;
     use rama_core::bytes::Bytes;
+    use rama_quic_proto::TransportErrorCode;
+    use rand::rng;
 
     fn sent_packet(now: Instant, ack_eliciting: bool) -> SentPacket {
         SentPacket {
@@ -1175,6 +1194,61 @@ mod test {
             retransmits: ThinRetransmits::default(),
             stream_frames: frame::StreamMetaVec::new(),
         }
+    }
+
+    #[test]
+    fn recovering_retirements_keeps_the_pending_queue_bounded() {
+        let cap = Retransmits::MAX_PENDING_RETIRED_CIDS;
+        let mut pending = Retransmits::default();
+        pending.retire_cids(0..cap - 1).unwrap();
+        let mut recovered = ThinRetransmits::default();
+        recovered.get_or_create().retire_cids = vec![cap - 2, cap - 1];
+        pending
+            .recover(recovered.clone(), CidQueue::INLINE_LIMIT)
+            .unwrap();
+        pending
+            .recover(recovered.clone(), CidQueue::INLINE_LIMIT)
+            .unwrap();
+        assert_eq!(pending.retire_cids, (0..cap).collect::<Vec<_>>());
+
+        recovered.get_or_create().retire_cids = vec![cap - 1, cap];
+        let error = pending
+            .recover(recovered.clone(), CidQueue::INLINE_LIMIT)
+            .unwrap_err();
+        assert_eq!(error.code, TransportErrorCode::CONNECTION_ID_LIMIT_ERROR);
+        assert_eq!(pending.retire_cids.pop(), Some(cap - 1));
+        recovered.get_or_create().retire_cids = vec![cap];
+        pending.recover(recovered, CidQueue::INLINE_LIMIT).unwrap();
+        assert_eq!(pending.retire_cids.last(), Some(&cap));
+        assert_eq!(pending.retire_cids.len() as u64, cap);
+    }
+
+    #[test]
+    fn an_ack_cannot_cover_a_previous_packet_number_skip() {
+        let mut space = PacketSpace::new(Instant::now());
+        let mut rng = rng();
+        let mut filter = PacketNumberFilter::new(&mut rng);
+        filter.skip_next(0);
+        assert_eq!(filter.allocate(&mut rng, &mut space), 1);
+        filter.skip_next(2);
+        assert_eq!(filter.allocate(&mut rng, &mut space), 3);
+
+        filter.check_ack(SpaceId::Data, 0..=1).unwrap_err();
+        filter.check_ack(SpaceId::Data, 1..=1).unwrap();
+        filter.check_ack(SpaceId::Handshake, 0..=1).unwrap();
+    }
+
+    #[test]
+    fn evicting_ack_ranges_leaves_duplicate_suppression_in_place() {
+        let now = Instant::now();
+        let mut space = PacketSpace::new(now);
+        for packet in (0..=MAX_ACK_BLOCKS as u64).map(|range| 2 * range) {
+            assert!(!space.dedup.insert(packet));
+            space.pending_acks.insert_one(packet, now);
+        }
+        assert!(!space.pending_acks.ranges().contains(0));
+        assert!(space.pending_acks.ranges().contains(2));
+        assert!(space.dedup.insert(0));
     }
 
     #[test]
@@ -1203,7 +1277,9 @@ mod test {
             4096u32.into(),
         );
         space.loss_probes = 2;
-        space.maybe_queue_probe(false, false, &mut streams);
+        space
+            .maybe_queue_probe(false, false, &mut streams, CidQueue::INLINE_LIMIT)
+            .unwrap();
         let ranges = |space: &PacketSpace| {
             space
                 .pending
@@ -1217,7 +1293,9 @@ mod test {
         probe.retransmits.get_or_create().crypto = mem::take(&mut space.pending.crypto);
         space.sent_packets.insert(2, probe);
         space.loss_probes = 1;
-        space.maybe_queue_probe(false, false, &mut streams);
+        space
+            .maybe_queue_probe(false, false, &mut streams, CidQueue::INLINE_LIMIT)
+            .unwrap();
         assert_eq!(
             ranges(&space),
             std::iter::once(0..8).collect::<Vec<_>>(),
@@ -1229,7 +1307,10 @@ mod test {
         let original = space.take(0).unwrap();
         space.acknowledge_crypto(&original);
         let lost_probe = space.take(2).unwrap();
-        space.pending |= lost_probe.retransmits;
+        space
+            .pending
+            .recover(lost_probe.retransmits, CidQueue::INLINE_LIMIT)
+            .unwrap();
         space.deduplicate_crypto();
         assert_eq!(
             ranges(&space),

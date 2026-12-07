@@ -555,6 +555,8 @@ impl Send {
         // track the negative flow-control window and MUST NOT send new
         // flow-controlled frames until it receives WINDOW_UPDATE frames that
         // cause the flow-control window to become positive.
+        // Each change walks every stream in the store to adjust its send window (RFC 9113
+        // §6.9.2). A SETTINGS frame rate cap or lazy window accounting would bound that work.
         if let Some(val) = settings.config.initial_window_size {
             let old_val = self.init_window_sz;
             self.init_window_sz = val;

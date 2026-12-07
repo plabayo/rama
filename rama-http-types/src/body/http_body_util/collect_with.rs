@@ -142,6 +142,8 @@ where
 
             match frame {
                 Some(Ok(frame)) => {
+                    // The cap counts payload bytes; each non-empty data frame keeps its own buffer,
+                    // so per-frame overhead is extra. Coalescing or a frame-count cap would bound it.
                     let data_len = frame.data_ref().map(Buf::remaining);
                     match (data_len, *this.max_size) {
                         (Some(len), Some(max)) if *this.read_len + len > max => {

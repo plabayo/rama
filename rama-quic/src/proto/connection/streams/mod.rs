@@ -6,7 +6,10 @@ use std::{
 use rama_core::{bytes::Bytes, telemetry::tracing::trace};
 use rama_quic_proto::{Dir, StreamId, VarInt, frame};
 
-use super::spaces::{Retransmits, ThinRetransmits};
+use super::{
+    DatagramReceiveFin,
+    spaces::{Retransmits, ThinRetransmits},
+};
 use crate::proto::connection::streams::state::{get_or_insert_recv, get_or_insert_send};
 
 mod recv;
@@ -217,6 +220,31 @@ impl RecvStream<'_> {
             .and_then(Option::as_ref)
             .and_then(state::StreamRecv::as_open_recv)
             .is_some_and(|recv| recv.received_early)
+    }
+
+    pub(crate) fn record_datagram_cutoff(&mut self, sequence: u64, reset: Option<VarInt>) {
+        if let Some(recv) = self
+            .state
+            .recv
+            .get_mut(&self.id)
+            .and_then(Option::as_mut)
+            .and_then(state::StreamRecv::as_open_recv_mut)
+            .filter(|recv| !recv.stopped)
+        {
+            recv.record_datagram_cutoff(sequence, reset);
+        }
+    }
+
+    pub(crate) fn track_datagram_fin(&mut self, fin: DatagramReceiveFin) {
+        let window = self.state.receive_window_for(self.id);
+        if let Some(recv) = self
+            .state
+            .recv
+            .get_mut(&self.id)
+            .map(get_or_insert_recv(window))
+        {
+            recv.track_datagram_fin(fin);
+        }
     }
 
     /// Read from the given recv stream

@@ -505,6 +505,8 @@ impl StreamsState {
             return Ok(());
         };
 
+        // RFC 9000 §3.5 requires a RESET_STREAM in reply while still sending. The stream's owner
+        // sends it after observing `Stopped` and picks the error code; the transport does not.
         if stream.try_stop(error_code) {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });

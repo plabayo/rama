@@ -19,11 +19,13 @@ use rama_quic_proto::{
     transport_parameters::TransportParameters,
 };
 use rama_tls::{
+    ExtensionId,
     client::{
         DEFAULT_CLIENT_HELLO_MAX_SIZE, NegotiatedTlsAlgorithms, client_hello_message_size,
         parse_client_hello,
     },
     keylog::{KeyLogLease, KeyLogSink},
+    server::ServerHello,
 };
 #[cfg(all(test, feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
 use rama_tls_rustls::dep::rustls::{
@@ -84,6 +86,8 @@ pub(crate) struct TlsSession {
     got_handshake_data: bool,
     server_name: Option<rama_net::tls::ServerName>,
     client_hello: Option<Vec<u8>>,
+    early_server_hello: Option<Vec<u8>>,
+    early_data_rejected: bool,
     next_secrets: Option<Secrets>,
     write_level: SpaceId,
     output: std::collections::VecDeque<HandshakeEvent>,
@@ -232,8 +236,14 @@ impl crypto::Session for TlsSession {
 
     fn early_data_accepted(&self) -> Option<bool> {
         match self.inner {
-            Connection::Client(ref session) => Some(session.is_early_data_accepted()),
-            Connection::Server(_) => None,
+            Connection::Client(ref session)
+                if self.early_data_rejected
+                    || session.handshake_kind().is_some()
+                    || !session.is_handshaking() =>
+            {
+                Some(session.is_early_data_accepted())
+            }
+            _ => None,
         }
     }
 
@@ -279,6 +289,25 @@ impl crypto::Session for TlsSession {
         })?;
         // Drain each TLS transition before processing bytes from the next encryption level.
         self.collect_output();
+        if level == SpaceId::Initial
+            && let Some(mut hello) = self.early_server_hello.take()
+        {
+            // TLS bounds the session ID and extension vector independently.
+            const MAX_SERVER_HELLO: usize = 4 + 2 + 32 + 1 + 32 + 2 + 1 + 2 + u16::MAX as usize;
+            if buf.len() <= MAX_SERVER_HELLO - hello.len() {
+                hello.extend_from_slice(buf);
+                if self.write_level == SpaceId::Handshake {
+                    self.early_data_rejected =
+                        ServerHello::parse_quic_handshake(&hello).is_ok_and(|hello| {
+                            !hello.extensions().contains(&ExtensionId::PRE_SHARED_KEY)
+                        });
+                } else if self.inner.handshake_kind()
+                    != Some(HandshakeKind::FullWithHelloRetryRequest)
+                {
+                    self.early_server_hello = Some(hello);
+                }
+            }
+        }
         if !self.inner.is_handshaking()
             && self.alpn_policy == AlpnPolicy::Require
             && self.inner.alpn_protocol().is_none()
@@ -579,6 +608,17 @@ impl crypto::ClientConfig for QuicClientConfig {
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let quic_version = version;
         let version = interpret_version(version)?;
+        let config = self.config_for(quic_version);
+        let early_data_enabled = config.enable_early_data;
+        let inner = rustls::quic::ClientConnection::new(
+            config,
+            version,
+            server_name_of(server_name)?,
+            to_vec(params),
+        )
+        .map_err(|error| ConnectError::Crypto(session_error(error)))?;
+        let early_server_hello =
+            (early_data_enabled && inner.quic_transport_parameters().is_some()).then(Vec::new);
         Ok(Box::new(TlsSession {
             early_data_context: None,
             alpn_policy: self.alpn_policy,
@@ -587,18 +627,12 @@ impl crypto::ClientConfig for QuicClientConfig {
             got_handshake_data: false,
             server_name: None,
             client_hello: None,
+            early_server_hello,
+            early_data_rejected: false,
             next_secrets: None,
             write_level: SpaceId::Initial,
             output: Default::default(),
-            inner: rustls::quic::Connection::Client(
-                rustls::quic::ClientConnection::new(
-                    self.config_for(quic_version),
-                    version,
-                    server_name_of(server_name)?,
-                    to_vec(params),
-                )
-                .map_err(|error| ConnectError::Crypto(session_error(error)))?,
-            ),
+            inner: Connection::Client(inner),
             suite: self.initial,
             _keylog: self.keylog.clone().map(KeyLogLease::new),
         }))
@@ -898,6 +932,8 @@ impl QuicServerConfig {
             got_handshake_data: false,
             server_name: None,
             client_hello: Some(Vec::new()),
+            early_server_hello: None,
+            early_data_rejected: false,
             next_secrets: None,
             write_level: SpaceId::Initial,
             output: Default::default(),

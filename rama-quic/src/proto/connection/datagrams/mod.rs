@@ -1,18 +1,99 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    mem,
+    sync::{Arc, OnceLock},
+    task::Waker,
+};
 
-use rama_core::bytes::Bytes;
-use rama_core::telemetry::tracing::{debug, trace};
+use rama_core::{
+    bytes::Bytes,
+    futures::task::AtomicWaker,
+    telemetry::tracing::{debug, trace},
+};
 use rama_quic_proto::{
-    TransportError,
+    TransportError, VarInt,
     frame::{ArrivedDatagram, Datagram, FrameStruct},
 };
 
 use crate::proto::config::TransportConfig;
 
 use super::{
-    Connection,
+    Connection, Event,
     retained::{Retained, retain},
 };
+
+/// A QUIC DATAGRAM and its position in receive frame order on this connection.
+#[derive(Debug)]
+pub struct ReceivedDatagram {
+    /// Connection-wide sequence assigned when QUIC accepts the frame.
+    pub sequence: u64,
+    /// The frame payload.
+    pub payload: Bytes,
+}
+
+/// A completed peer receive end and its datagram cutoff.
+#[derive(Clone, Copy, Debug)]
+pub struct DatagramReceiveEnd {
+    /// The next datagram sequence at the first accepted STREAM FIN or `RESET_STREAM`.
+    pub sequence: u64,
+    /// The peer's wire error code for `RESET_STREAM`, or `None` for a clean end.
+    pub reset: Option<VarInt>,
+}
+
+/// Tracks the datagram cutoff and wakes the consumer when the peer receive end is known.
+#[derive(Clone, Debug, Default)]
+pub struct DatagramReceiveFin(Arc<ReceiveFinState>);
+
+#[derive(Debug, Default)]
+struct ReceiveFinState {
+    cutoff: OnceLock<u64>,
+    end: OnceLock<DatagramReceiveEnd>,
+    waker: AtomicWaker,
+}
+
+impl DatagramReceiveFin {
+    /// The next datagram sequence at the first accepted FIN or `RESET_STREAM`.
+    #[inline]
+    pub fn sequence(&self) -> Option<u64> {
+        self.0.cutoff.get().copied()
+    }
+
+    /// The peer receive end, if known.
+    pub fn end(&self) -> Option<DatagramReceiveEnd> {
+        self.0.end.get().copied()
+    }
+
+    /// Read the peer receive end or register the datagram consumer for a wakeup.
+    pub fn end_or_wake(&self, waker: &Waker) -> Option<DatagramReceiveEnd> {
+        if let Some(end) = self.end() {
+            return Some(end);
+        }
+        self.0.waker.register(waker);
+        let end = self.end();
+        if end.is_some() {
+            _ = self.0.waker.take();
+        }
+        end
+    }
+
+    /// Release the registered waker once the consumer stops waiting for a peer end.
+    pub fn clear_waker(&self) {
+        _ = self.0.waker.take();
+    }
+
+    /// Record the first cutoff even when a FIN arrives before all stream bytes.
+    pub fn record_cutoff(&self, sequence: u64) {
+        _ = self.0.cutoff.set(sequence);
+    }
+
+    /// Publish the completed peer receive end and wake the datagram consumer.
+    pub fn record(&self, mut end: DatagramReceiveEnd) {
+        end.sequence = *self.0.cutoff.get_or_init(|| end.sequence);
+        if self.0.end.set(end).is_ok() {
+            self.0.waker.wake();
+        }
+    }
+}
 
 /// API to control datagram traffic
 pub(crate) struct Datagrams<'a> {
@@ -118,14 +199,23 @@ impl Datagrams<'_> {
         self.conn.config.datagram_receive_enabled()
     }
 
-    /// Receive an unreliable, unordered datagram
-    pub(crate) fn recv(&mut self) -> Option<Bytes> {
+    /// Dequeue a datagram in local frame acceptance order.
+    pub(crate) fn recv(&mut self) -> Option<ReceivedDatagram> {
         self.conn.datagrams.recv()
     }
 
     /// Received datagrams not yet taken by [`recv`](Self::recv).
     pub(crate) fn received_len(&self) -> usize {
         self.conn.datagrams.incoming.len()
+    }
+
+    pub(crate) fn next_received_sequence(&self) -> Option<u64> {
+        self.conn
+            .datagrams
+            .incoming
+            .queue
+            .front()
+            .map(|entry| entry.datagram.sequence)
     }
 
     /// Payload bytes available for one more datagram in the outgoing buffer
@@ -148,6 +238,17 @@ pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
     pub(super) outgoing: OutgoingDatagrams,
     pub(super) send_blocked: bool,
+    pub(super) next_receive_sequence: u64,
+}
+
+impl Connection {
+    pub(super) fn reject_early_datagrams(&mut self) {
+        self.peer_params.max_datagram_frame_size = None;
+        self.datagrams.outgoing.clear();
+        if mem::take(&mut self.datagrams.send_blocked) {
+            self.events.push_back(Event::DatagramsUnblocked);
+        }
+    }
 }
 
 impl DatagramState {
@@ -171,11 +272,17 @@ impl DatagramState {
             return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
         }
 
+        let sequence = self.next_receive_sequence;
+        self.next_receive_sequence = sequence
+            .checked_add(1)
+            .filter(|&next| next != u64::MAX)
+            .ok_or_else(|| TransportError::INTERNAL_ERROR("datagram receive sequence exhausted"))?;
+
         // Storage is a separate matter. A frame that is valid on the wire but will not fit
         // is dropped, which RFC 9221 §5.3 allows; it is not the peer's protocol error.
         let window = config.datagram_receive_buffer_size.unwrap_or(0);
         let Retained { bytes, charge } = retain(datagram.data, allocated);
-        let stored = charge + size_of::<Datagram>();
+        let stored = charge + size_of::<QueuedDatagram>();
         // Nothing is given up for a frame that would not fit an empty queue: discarding
         // readable datagrams could not make room for it.
         if stored > window {
@@ -188,8 +295,13 @@ impl DatagramState {
             self.recv();
         }
 
-        self.incoming
-            .push_back_charged(Datagram { data: bytes }, charge);
+        self.incoming.push_back_charged(
+            ReceivedDatagram {
+                sequence,
+                payload: bytes,
+            },
+            charge,
+        );
         Ok(was_empty)
     }
 
@@ -241,9 +353,8 @@ impl DatagramState {
         true
     }
 
-    pub(super) fn recv(&mut self) -> Option<Bytes> {
-        let x = self.incoming.pop_front()?.data;
-        Some(x)
+    pub(super) fn recv(&mut self) -> Option<ReceivedDatagram> {
+        self.incoming.pop_front()
     }
 }
 
@@ -255,17 +366,17 @@ pub(super) struct DatagramBuffer {
 }
 
 struct QueuedDatagram {
-    datagram: Datagram,
+    datagram: ReceivedDatagram,
     charge: usize,
 }
 
 impl DatagramBuffer {
-    fn push_back_charged(&mut self, datagram: Datagram, charge: usize) {
+    fn push_back_charged(&mut self, datagram: ReceivedDatagram, charge: usize) {
         self.payload_bytes += charge;
         self.queue.push_back(QueuedDatagram { datagram, charge });
     }
 
-    fn pop_front(&mut self) -> Option<Datagram> {
+    fn pop_front(&mut self) -> Option<ReceivedDatagram> {
         let QueuedDatagram { datagram, charge } = self.queue.pop_front()?;
         self.payload_bytes -= charge;
         Some(datagram)
@@ -273,7 +384,7 @@ impl DatagramBuffer {
 
     fn memory_used(&self) -> usize {
         self.payload_bytes
-            .saturating_add(self.queue.len() * size_of::<Datagram>())
+            .saturating_add(self.queue.len() * size_of::<QueuedDatagram>())
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -309,6 +420,11 @@ struct OutgoingDatagram {
 }
 
 impl OutgoingDatagrams {
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.payload_bytes = 0;
+    }
+
     fn push_back(&mut self, datagram: Datagram) {
         self.payload_bytes += datagram.data.len();
         self.queue.push_back(OutgoingDatagram {

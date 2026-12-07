@@ -4,7 +4,9 @@ use std::ops::Range;
 
 use rama_core::bytes::BytesMut;
 
-use rama_quic_proto::{ConnectionId, EcnCodepoint, ResetToken, packet::PartialDecode};
+use rama_quic_proto::{
+    ConnectionId, EcnCodepoint, ResetToken, TransportError, packet::PartialDecode,
+};
 
 use crate::proto::Instant;
 
@@ -13,15 +15,12 @@ use crate::proto::Instant;
 pub(crate) struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "`Datagram` is the common receive-path event and carries the datagram inline; boxing it would add a heap allocation for every received datagram"
-)]
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
     Datagram(DatagramConnectionEvent),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
+    IdentifierIssuanceFailed(Instant, TransportError),
     /// The route a stateless reset for this identifier at this address would arrive by is now
     /// installed, so a datagram carrying that identifier may go to that address. The last field
     /// names the installation, and an acknowledgement naming any other one is stale.

@@ -1010,8 +1010,8 @@ impl PacketNumber {
         }
     }
 
-    /// The shortest encoding of `n`, or `None` when it is more than
-    /// [`MAX_PACKET_NUMBER_DISTANCE`] past `largest_acked`.
+    /// The shortest encoding of `n`, or `None` when it exceeds [`MAX_PACKET_NUMBER`]
+    /// or is more than [`MAX_PACKET_NUMBER_DISTANCE`] past `largest_acked`.
     pub fn new(n: u64, largest_acked: u64) -> Option<Self> {
         Self::new_at_least(n, largest_acked, 1)
     }
@@ -1020,7 +1020,7 @@ impl PacketNumber {
     /// may ask for.
     pub fn new_at_least(n: u64, largest_acked: u64, min_len: u8) -> Option<Self> {
         let distance = n.saturating_sub(largest_acked);
-        if distance > MAX_PACKET_NUMBER_DISTANCE {
+        if n > MAX_PACKET_NUMBER || distance > MAX_PACKET_NUMBER_DISTANCE {
             return None;
         }
         let range = distance * 2;
@@ -1598,6 +1598,8 @@ mod tests {
         check_pn(PacketNumber::new(0x10, 0).unwrap(), &[0x10]);
         check_pn(PacketNumber::new(0x100, 0).unwrap(), &[0x01, 0x00]);
         check_pn(PacketNumber::new(0x10000, 0).unwrap(), &[0x01, 0x00, 0x00]);
+        assert!(PacketNumber::new(MAX_PACKET_NUMBER, MAX_PACKET_NUMBER - 1).is_some());
+        assert!(PacketNumber::new(MAX_PACKET_NUMBER + 1, MAX_PACKET_NUMBER).is_none());
     }
 
     #[test]

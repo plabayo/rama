@@ -241,7 +241,7 @@ async fn reversed_rama_serves_quinn_sends() -> Pair<Reversed<rq::Connection>, Re
 
 /// Every scenario over every pairing, each on a fresh connection pair.
 macro_rules! scenarios {
-    ($($pairing:ident),* $(,)?) => {$(
+    ($($pairing:ident => $carrier:ident),* $(,)?) => {$(
         mod $pairing {
             #[tokio::test]
             async fn requests() {
@@ -286,9 +286,12 @@ macro_rules! scenarios {
             #[tokio::test]
             async fn datagrams() {
                 let pair = super::$pairing().await;
-                super::timeout(3 * super::LIMIT, super::datagrams(pair.served, pair.sending))
-                    .await
-                    .expect("the scenario ends after its steps");
+                super::timeout(
+                    3 * super::LIMIT,
+                    super::datagrams(pair.served, pair.sending, super::DatagramTransport::$carrier),
+                )
+                .await
+                .expect("the scenario ends after its steps");
             }
 
             #[tokio::test]
@@ -311,11 +314,11 @@ macro_rules! scenarios {
 }
 
 scenarios!(
-    rama_and_rama,
-    rama_serves_quinn_sends,
-    quinn_serves_rama_sends,
-    reversed_quinn_serves_rama_sends,
-    reversed_rama_serves_quinn_sends,
+    rama_and_rama => Native,
+    rama_serves_quinn_sends => Capsule,
+    quinn_serves_rama_sends => Capsule,
+    reversed_quinn_serves_rama_sends => Capsule,
+    reversed_rama_serves_quinn_sends => Capsule,
 );
 
 fn start<S: Connection, C: Connection>(
@@ -535,7 +538,7 @@ async fn connect_tunnel(served: impl Connection, sending: impl Connection) {
     drop(step("serve", serve).await.expect("the server task"));
 }
 
-async fn datagrams(served: impl Connection, sending: impl Connection) {
+async fn datagrams(served: impl Connection, sending: impl Connection, carrier: DatagramTransport) {
     let server_config = Config {
         extended_connect: true,
         datagrams: Some(Default::default()),
@@ -579,46 +582,54 @@ async fn datagrams(served: impl Connection, sending: impl Connection) {
         .expect("the client tunnel");
     let mut client_session = HttpDatagramSession::new(client_io);
     let mut server_session = HttpDatagramSession::new(server_io);
-    step("native ready", async {
-        for session in [&client_session, &server_session] {
-            while session
-                .native()
-                .and_then(|native| native.channel().max_payload_size())
-                .is_none()
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+    if carrier == DatagramTransport::Native {
+        step("native ready", async {
+            for session in [&client_session, &server_session] {
+                while session
+                    .native()
+                    .and_then(|native| native.channel().max_payload_size())
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
-        }
-    })
-    .await;
-    step(
-        "client datagram sent",
-        client_session.send_datagram(Bytes::from_static(b"ping")),
-    )
-    .await
-    .expect("a datagram sent");
+        })
+        .await;
+    }
+    assert_eq!(
+        step(
+            "client datagram sent",
+            client_session.send_datagram(Bytes::from_static(b"ping")),
+        )
+        .await
+        .expect("a datagram sent"),
+        carrier
+    );
     assert_eq!(
         step("server datagram", server_session.recv())
             .await
             .expect("a datagram"),
         Some(SessionEvent::Datagram {
             payload: Bytes::from_static(b"ping"),
-            transport: DatagramTransport::Native,
+            transport: carrier,
         })
     );
-    step(
-        "server datagram sent",
-        server_session.send_datagram(Bytes::from_static(b"pong")),
-    )
-    .await
-    .expect("a datagram sent");
+    assert_eq!(
+        step(
+            "server datagram sent",
+            server_session.send_datagram(Bytes::from_static(b"pong")),
+        )
+        .await
+        .expect("a datagram sent"),
+        carrier
+    );
     assert_eq!(
         step("client datagram", client_session.recv())
             .await
             .expect("a datagram"),
         Some(SessionEvent::Datagram {
             payload: Bytes::from_static(b"pong"),
-            transport: DatagramTransport::Native,
+            transport: carrier,
         })
     );
 }

@@ -444,7 +444,9 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::v2::{AddressFamily, Command, IPv4, IPv6, Protocol, Type, Unix, Version};
+    use crate::protocol::v2::{
+        AddressFamily, Command, Header, IPv4, IPv6, Protocol, Type, Unix, Version,
+    };
 
     #[test]
     fn build_length_too_small() {
@@ -474,6 +476,29 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn inferred_length_includes_addresses_and_all_tlvs() {
+        let addresses = IPv4::new([127, 0, 0, 1], [127, 0, 0, 1], 1234, 443);
+        let value_len =
+            usize::from(u16::MAX) - Addresses::from(addresses).len() - 2 * MINIMUM_TLV_LENGTH - 4;
+        let value = vec![0u8; value_len + 1];
+        let builder = |value: &[u8]| {
+            Builder::with_addresses(Version::Two | Command::Proxy, Protocol::Stream, addresses)
+                .with_crc32c(true)
+                .write_tlv(Type::NoOp, value)
+                .unwrap()
+        };
+
+        let bytes = builder(&value[..value_len]).build().unwrap();
+        let header = Header::try_from(bytes.as_slice()).unwrap();
+        assert_eq!(header.length(), usize::from(u16::MAX));
+        assert_eq!(header.as_bytes(), bytes);
+        assert_eq!(
+            builder(&value).build().unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
     }
 
     #[test]

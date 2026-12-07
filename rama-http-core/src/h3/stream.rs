@@ -22,6 +22,7 @@ use super::{
     Error,
     client::ClientLifetime,
     connection::Shared,
+    datagram::ReceiveEnd,
     frame::{FrameDecoder, FrameEvent},
     headers, qlog,
     quic::RecvStream,
@@ -138,6 +139,12 @@ impl<R: RecvStream> Reader<R> {
             self.refusal_charged = true;
             error = self.shared.charge_refusal(error);
         }
+        if !error.is_peer_reset()
+            && !error.is_connection_loss()
+            && let Some(datagrams) = &self.datagrams
+        {
+            datagrams.receive_ended(ReceiveEnd::Aborted(error.code().value()));
+        }
         self.cancel_code = error.code();
         if let Some(abort) = &self.abort
             && let Ok(code) = VarInt::from_u64(error.code().value())
@@ -161,12 +168,9 @@ impl<R: RecvStream> Reader<R> {
         }
         match self.poll_event_inner(cx) {
             Poll::Ready(Err(error)) => {
-                let code = error.code().value();
                 if error.is_peer_reset() {
                     if let Some(datagrams) = &self.datagrams {
-                        // Unknown codes keep their wire value for diagnostics.
-                        let raw = error.raw_code().value();
-                        datagrams.receive_ended(super::datagram::ReceiveEnd::Reset(raw));
+                        datagrams.finished();
                     }
                     // Only the peer's direction ended: a tunnel keeps sending (RFC 9000 §3.5).
                     // The reset is terminal for receiving: never read past it into EOF.
@@ -182,11 +186,6 @@ impl<R: RecvStream> Reader<R> {
                         self.shared.fail(error);
                     }
                     return Poll::Ready(Err(error));
-                } else if error.scope() == super::qpack::ErrorScope::Stream
-                    && let Some(datagrams) = &self.datagrams
-                {
-                    // Rejected below: this endpoint aborts the stream.
-                    datagrams.receive_ended(super::datagram::ReceiveEnd::Aborted(code));
                 }
                 Poll::Ready(Err(self.reject(error)))
             }
@@ -410,6 +409,9 @@ fn within<T>(
 impl<R: RecvStream> Drop for Reader<R> {
     fn drop(&mut self) {
         if self.phase != Phase::Finished {
+            if let Some(datagrams) = &self.datagrams {
+                datagrams.receive_ended(ReceiveEnd::Released);
+            }
             self.stream.stop(self.cancel_code);
             self.shared.cancel(self.id);
         }

@@ -13,18 +13,28 @@ mod types;
 pub use options::ServerOptions;
 pub use types::{FastCgiRequest, FastCgiResponse};
 
-use std::fmt;
-use std::io;
-use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use std::{fmt, io};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadHalf},
+    sync::{
+        mpsc,
+        oneshot::{self, error::TryRecvError},
+    },
+    task::JoinHandle,
+};
 
 use rama_core::{
-    Service, bytes::Bytes, error::BoxError, extensions::ExtensionsRef, io::Io, telemetry::tracing,
+    Service,
+    bytes::Bytes,
+    error::{BoxError, ErrorExt},
+    extensions::ExtensionsRef,
+    io::Io,
+    telemetry::tracing,
 };
 
 use crate::body::FastCgiBody;
-use crate::proto::{ProtocolError, Role};
+use crate::proto::{EndRequestBody, ProtocolError, ProtocolStatus, Role};
 
 /// FastCGI server that accepts connections and dispatches requests to an inner service.
 ///
@@ -82,7 +92,7 @@ enum ErrorKind {
 }
 
 impl Error {
-    pub(crate) fn io(err: io::Error) -> Self {
+    pub(crate) fn io(err: impl Into<BoxError>) -> Self {
         Self {
             kind: ErrorKind::IO,
             source: Some(err.into()),
@@ -116,7 +126,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().and_then(|e| e.source())
+        self.source.as_deref().map(|error| error as _)
     }
 }
 
@@ -177,37 +187,56 @@ impl<S> FastCgiServer<S> {
                 tracing::debug!("fastcgi server: client closed connection");
                 return Ok(());
             };
-            let (request, reader_return_rx, mut task_guard) =
+            let (request, mut reader_return_rx, mut task_guard) =
                 self.spawn_body_reader(rh, begin).await;
             let keep_conn = request.keep_conn;
             let request_id = request.request_id;
 
-            let response = match self.inner.serve(request).await {
-                Ok(r) => r,
+            let (response, service_error) = match self.inner.serve(request).await {
+                Ok(response) => (response, None),
                 Err(err) => {
-                    // Politely tell the peer the application gave up so it
-                    // doesn't sit on a half-written response stream.
-                    if let Err(io_err) =
-                        conn::write_service_failure_end_request(&mut write_half, request_id).await
-                    {
-                        tracing::debug!(
-                            ?io_err,
-                            rid = request_id,
-                            "fastcgi server: failed to write END_REQUEST after inner-service error"
-                        );
-                    }
-                    return Err(Error::service(err.into()));
+                    let err: BoxError = err.into();
+                    (conn::service_failure_response(err.as_ref()), Some(err))
                 }
             };
 
-            conn::write_response(&mut write_half, request_id, response, &self.options)
-                .await
-                .map_err(Error::io)?;
+            let app_status = response.app_status;
+            let closing = !keep_conn || service_error.is_some();
+            let streams_result =
+                conn::write_response_streams(&mut write_half, request_id, response).await;
+            let upload_error = if closing {
+                // A closing connection does not need the STDIN terminator.
+                stop_body_reader(task_guard.take(), &mut reader_return_rx)
+            } else {
+                None
+            };
+            let write_result = match streams_result {
+                Ok(()) => {
+                    conn::write_end_request(
+                        &mut write_half,
+                        request_id,
+                        EndRequestBody {
+                            app_status,
+                            protocol_status: ProtocolStatus::RequestComplete,
+                        },
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
 
+            if closing || write_result.is_err() {
+                let upload_error = if closing {
+                    upload_error
+                } else {
+                    stop_body_reader(task_guard.take(), &mut reader_return_rx)
+                };
+                return connection_close_result(service_error, upload_error, write_result);
+            }
             let (was_aborted, returned_rh) =
                 await_body_reader(&mut task_guard, reader_return_rx).await?;
             served = served.saturating_add(1);
-            if was_aborted || !keep_conn {
+            if was_aborted {
                 return Ok(());
             }
             if let Some(cap) = self.options.max_requests_per_connection
@@ -258,17 +287,14 @@ impl<S> FastCgiServer<S> {
             oneshot::channel::<io::Result<(ReadHalf<IO>, bool)>>();
 
         let options_for_task = self.options.clone();
-        let handle = rama_core::rt::spawn(async move {
-            let result =
-                conn::read_body_records(rh, request_id, stdin_tx, data_tx, options_for_task).await;
-            if reader_return_tx.send(result).is_err() {
-                tracing::debug!(
-                    rid = request_id,
-                    "fastcgi server: reader_return channel dropped before body-reader task delivered \
-                     its result (parent future was cancelled)"
-                );
-            }
-        });
+        let handle = rama_core::rt::spawn(conn::read_body_records(
+            rh,
+            request_id,
+            stdin_tx,
+            data_tx,
+            options_for_task,
+            reader_return_tx,
+        ));
 
         let stdin = FastCgiBody::from_channel(stdin_rx);
         let data = data_rx
@@ -287,6 +313,43 @@ impl<S> FastCgiServer<S> {
     }
 }
 
+fn stop_body_reader<IO>(
+    task_guard: Option<AbortOnDrop<()>>,
+    reader_return_rx: &mut oneshot::Receiver<io::Result<(ReadHalf<IO>, bool)>>,
+) -> Option<io::Error> {
+    let error = match reader_return_rx.try_recv() {
+        Ok(result) => result.err(),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Closed) => Some(body_reader_task_error()),
+    };
+    drop(task_guard);
+    error
+}
+
+fn connection_close_result(
+    service_error: Option<BoxError>,
+    upload_error: Option<io::Error>,
+    write_result: io::Result<()>,
+) -> Result<(), Error> {
+    match (service_error, upload_error, write_result) {
+        (Some(error), Some(upload_error), write_result) => {
+            let error = error.context_field("upload_error", upload_error);
+            let error = match write_result {
+                Ok(()) => error,
+                Err(write_error) => error.context_field("response_error", write_error),
+            };
+            Err(Error::service(error))
+        }
+        (None, Some(upload_error), Err(write_error)) => Err(Error::io(
+            write_error.context_field("upload_error", upload_error),
+        )),
+        (_, None, Err(error)) | (None, Some(error), Ok(())) => Err(Error::io(error)),
+        (service_error, None, Ok(())) => {
+            service_error.map_or(Ok(()), |err| Err(Error::service(err)))
+        }
+    }
+}
+
 /// Wait for the spawned body-reader task to finish, returning whether the
 /// peer aborted the request and the read half so it can be reused for a
 /// subsequent request on a keep-alive connection.
@@ -302,14 +365,16 @@ async fn await_body_reader<IO>(
     }
     let (returned_rh, was_aborted) = reader_return_rx
         .await
-        .map_err(|_recv_err| {
-            Error::io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "fastcgi server: body-reader task panicked or was aborted",
-            ))
-        })?
+        .map_err(|_recv_err| Error::io(body_reader_task_error()))?
         .map_err(Error::io)?;
     Ok((was_aborted, returned_rh))
+}
+
+fn body_reader_task_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "fastcgi server: body-reader task panicked or was aborted",
+    )
 }
 
 // ---------------------------------------------------------------------------

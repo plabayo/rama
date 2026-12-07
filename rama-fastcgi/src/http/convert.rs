@@ -7,51 +7,39 @@
 //! buffer (capped by
 //! [`ClientOptions::max_stdout_bytes`][crate::client::ClientOptions::max_stdout_bytes]).
 
-use rama_core::bytes::{Bytes, BytesMut};
-use rama_core::error::BoxErrorExt as _;
-use rama_core::error::{BoxError, ErrorContext as _, ErrorExt as _};
-use rama_core::extensions::ExtensionsRef;
-use rama_core::futures::TryStreamExt;
-use rama_core::telemetry::tracing;
+use memchr::memchr_iter;
+use rama_core::{
+    bytes::{Bytes, BytesMut},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
+    extensions::ExtensionsRef,
+    futures::TryStreamExt,
+    telemetry::tracing,
+};
 use rama_http_types::{
     Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
-    header,
+    header::{
+        self,
+        hop_by_hop::{remove_hop_by_hop_request_headers, remove_hop_by_hop_response_headers},
+    },
 };
-use rama_net::stream::SocketInfo;
-use rama_net::{AuthorityInputExt as _, Protocol, ProtocolInputExt as _};
+use rama_net::{AuthorityInputExt as _, Protocol, ProtocolInputExt as _, stream::SocketInfo};
+use rama_utils::bytes::trim_ows;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::body::FastCgiBody;
-use crate::client::{FastCgiClientRequest, FastCgiClientResponse};
-use crate::http::env::FastCgiHttpEnv;
-use crate::proto::cgi;
-use crate::server::{FastCgiRequest, FastCgiResponse};
+use crate::{
+    body::FastCgiBody,
+    client::{ClientError, FastCgiClientRequest, FastCgiClientResponse},
+    http::env::FastCgiHttpEnv,
+    proto::cgi,
+    server::{FastCgiRequest, FastCgiResponse},
+};
 
 // ─────────────────────────────────────────────────────────────────────────
 // Header sets
 // ─────────────────────────────────────────────────────────────────────────
 
-static KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
-static PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 static PROXY: HeaderName = HeaderName::from_static("proxy");
-
-/// HTTP request headers we don't forward as `HTTP_*` CGI variables —
-/// either hop-by-hop (RFC 7230 §6.1) or because they have a dedicated CGI
-/// variable (`Host` → `SERVER_NAME` + `SERVER_PORT`; `Content-Type` →
-/// `CONTENT_TYPE`; `Content-Length` → `CONTENT_LENGTH`).
-///
-/// `&'static HeaderName` (not `HeaderName`) because `HeaderName` has
-/// interior-mutable case storage that prevents owning copies inside a
-/// `static` slice; rustc rejects with `E0492`. Same pattern as
-/// `rama_http_core::proto::h2::CONNECTION_HEADERS`.
-pub(crate) static HOP_BY_HOP_OR_DEDICATED: &[&HeaderName] = &[
-    &header::CONNECTION,
-    &KEEP_ALIVE,
-    &PROXY_CONNECTION,
-    &header::TRANSFER_ENCODING,
-    &header::TE,
-    &header::TRAILER,
-    &header::UPGRADE,
+static DEDICATED_CGI_HEADERS: &[&HeaderName] = &[
     &header::HOST,
     &header::CONTENT_TYPE,
     &header::CONTENT_LENGTH,
@@ -171,7 +159,8 @@ pub(super) async fn http_request_to_fastcgi(
     let authority = req.authority();
     let app_protocol = req.protocol().cloned();
 
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    remove_hop_by_hop_request_headers(&mut parts.headers);
 
     let protocol = version_to_protocol(parts.version)
         .context("fastcgi: build SERVER_PROTOCOL from HTTP version")?;
@@ -267,7 +256,7 @@ pub(super) async fn http_request_to_fastcgi(
     // ── HTTP_* header mapping (RFC 3875 §4.1.18): one variable per field ──
     for name in parts.headers.keys() {
         // As Apache: other names could shadow a variable; `HTTP_PROXY` sets a proxy (httpoxy).
-        if HOP_BY_HOP_OR_DEDICATED.contains(&name)
+        if DEDICATED_CGI_HEADERS.contains(&name)
             || name == PROXY
             || !name
                 .as_str()
@@ -302,20 +291,37 @@ fn parse_cgi_status(raw_value: &[u8]) -> Option<StatusCode> {
     StatusCode::from_u16(n).ok()
 }
 
-/// Parse a [`FastCgiClientResponse`] (CGI stdout) into an HTTP [`Response`].
-pub(super) fn fastcgi_response_to_http(resp: FastCgiClientResponse) -> Response {
-    if !resp.stderr.is_empty() {
-        tracing::debug!(
-            stderr.bytes = resp.stderr.len(),
-            stderr.body = %String::from_utf8_lossy(&resp.stderr),
-            "fastcgi: backend wrote to STDERR"
+fn validate_response_status(status: StatusCode) -> Result<(), BoxError> {
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(
+            BoxError::from_static_str("fastcgi: protocol switching is unsupported")
+                .context_field("status", status),
         );
     }
+    Ok(())
+}
 
-    let stdout = resp.stdout;
-    let (header_bytes, body_bytes) = split_cgi_response(&stdout);
+/// Parse a [`FastCgiClientResponse`] (CGI stdout) into an HTTP [`Response`].
+pub(super) fn fastcgi_response_to_http(
+    resp: FastCgiClientResponse,
+    method: &Method,
+) -> Result<Response, BoxError> {
+    let FastCgiClientResponse {
+        stdout,
+        stderr,
+        app_status,
+    } = resp;
+    let failed = app_status != 0;
+    let application_failure = || ClientError::application_failed(app_status, stderr.clone());
+    let (header_bytes, body_bytes) = match split_cgi_response(&stdout) {
+        Some(parts) => parts,
+        None if failed => return Err(application_failure().into()),
+        None => (&stdout[..], &[][..]),
+    };
 
-    let mut builder = Response::builder().status(StatusCode::OK);
+    let mut status = None;
+    let mut headers = HeaderMap::new();
+    let mut content_length_matches = true;
 
     for line in header_bytes.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -330,14 +336,23 @@ pub(super) fn fastcgi_response_to_http(resp: FastCgiClientResponse) -> Response 
             continue;
         };
         let raw_name = &line[..sep];
-        let raw_value = line[sep + 1..].trim_ascii();
+        let raw_value = &line[sep + 1..];
+        if raw_name.eq_ignore_ascii_case(b"Content-Length") {
+            content_length_matches &= raw_value.split(|&b| b == b',').all(|value| {
+                let value = trim_ows(value);
+                value.iter().all(u8::is_ascii_digit)
+                    && str::from_utf8(value).ok().and_then(|v| v.parse().ok())
+                        == Some(body_bytes.len())
+            });
+        }
+        let raw_value = raw_value.trim_ascii();
         if raw_name.eq_ignore_ascii_case(b"Status") {
             match parse_cgi_status(raw_value) {
-                Some(status) => builder = builder.status(status),
+                Some(parsed) => status = Some(parsed),
                 None => {
                     tracing::debug!(
                         value = %String::from_utf8_lossy(raw_value),
-                        "fastcgi: dropping invalid Status header; keeping default 200 OK"
+                        "fastcgi: dropping invalid Status header"
                     );
                 }
             }
@@ -358,12 +373,44 @@ pub(super) fn fastcgi_response_to_http(resp: FastCgiClientResponse) -> Response 
             );
             continue;
         };
-        builder = builder.header(header_name, header_value);
+        headers.try_append(header_name, header_value)?;
     }
 
-    builder
-        .body(Body::from(stdout.slice_ref(body_bytes)))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+    remove_hop_by_hop_response_headers(&mut headers);
+    // Local redirects also go to the client because the bridge cannot re-dispatch requests.
+    let status = status.unwrap_or_else(|| {
+        if headers.contains_key(header::LOCATION) {
+            StatusCode::FOUND
+        } else {
+            StatusCode::OK
+        }
+    });
+    if let Err(error) = validate_response_status(status) {
+        return Err(if failed {
+            application_failure().into()
+        } else {
+            error
+        });
+    }
+    if !content_length_matches
+        && method != Method::HEAD
+        && !status.is_informational()
+        && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    {
+        return Err(application_failure().into());
+    }
+
+    let mut response = Response::new(Body::from(stdout.slice_ref(body_bytes)));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    if !stderr.is_empty() {
+        tracing::debug!(
+            stderr.bytes = stderr.len(),
+            stderr.body = %String::from_utf8_lossy(&stderr),
+            "fastcgi: backend wrote to STDERR"
+        );
+    }
+    Ok(response)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -515,6 +562,10 @@ pub(super) async fn fastcgi_request_to_http(req: FastCgiRequest) -> Result<Reque
         }
     }
 
+    if let Some(headers) = builder.headers_mut() {
+        remove_hop_by_hop_request_headers(headers);
+    }
+
     // Stream FastCgiBody → http Body without collecting.
     let stream = ReaderStream::new(stdin);
     builder.body(Body::from_stream(stream)).map_err(Into::into)
@@ -527,7 +578,10 @@ pub(super) async fn fastcgi_request_to_http(req: FastCgiRequest) -> Result<Reque
 /// Serialize an HTTP [`Response`] to CGI stdout format, streaming the body
 /// through as a [`FastCgiBody`] (no buffering).
 pub(super) async fn http_response_to_fastcgi(resp: Response) -> Result<FastCgiResponse, BoxError> {
-    let (parts, body) = resp.into_parts();
+    validate_response_status(resp.status())?;
+    let (mut parts, body) = resp.into_parts();
+    remove_hop_by_hop_response_headers(&mut parts.headers);
+    parts.headers.remove("status");
 
     let status = parts.status;
     let reason = status.canonical_reason().unwrap_or("Unknown");
@@ -561,20 +615,15 @@ pub(super) async fn http_response_to_fastcgi(resp: Response) -> Result<FastCgiRe
 // Header/body split for CGI stdout
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Split a CGI stdout buffer into `(headers_with_trailing_separator, body)`.
-pub(super) fn split_cgi_response(data: &[u8]) -> (&[u8], &[u8]) {
-    use memchr::memmem::Finder;
-    use std::sync::LazyLock;
-    static CRLF: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\r\n\r\n"));
-    static LF: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\n\n"));
-
-    if let Some(pos) = CRLF.find(data) {
-        return (&data[..pos + 2], &data[pos + 4..]);
+fn split_cgi_response(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut start = 0;
+    for end in memchr_iter(b'\n', data) {
+        if matches!(&data[start..end], b"" | b"\r") {
+            return Some((&data[..start], &data[end + 1..]));
+        }
+        start = end + 1;
     }
-    if let Some(pos) = LF.find(data) {
-        return (&data[..pos + 1], &data[pos + 2..]);
-    }
-    (data, b"")
+    None
 }
 
 #[cfg(test)]
@@ -582,56 +631,189 @@ mod tests {
     use super::*;
     use rama_core::bytes::Bytes;
     use rama_core::extensions::{Egress, Extensions, Ingress};
+    use rama_http_types::body::BodyExtractExt as _;
+    use tokio::io::AsyncReadExt as _;
 
     #[test]
     fn test_split_cgi_response_crlf() {
-        let (h, b) = split_cgi_response(b"Status: 200 OK\r\nFoo: bar\r\n\r\nhello");
+        let (h, b) = split_cgi_response(b"Status: 200 OK\r\nFoo: bar\r\n\r\nhello").unwrap();
         assert_eq!(h, b"Status: 200 OK\r\nFoo: bar\r\n");
         assert_eq!(b, b"hello");
     }
 
     #[test]
     fn test_split_cgi_response_lf() {
-        let (h, b) = split_cgi_response(b"Content-Type: text/plain\n\nhello");
+        let (h, b) = split_cgi_response(b"Content-Type: text/plain\n\nhello").unwrap();
         assert_eq!(h, b"Content-Type: text/plain\n");
         assert_eq!(b, b"hello");
     }
 
-    #[test]
-    fn split_preserves_crlf_precedence_and_unterminated_input() {
-        let input = b"First\n\nSecond\r\n\r\nbody";
-        assert_eq!(
-            split_cgi_response(input),
-            (&b"First\n\nSecond\r\n"[..], &b"body"[..])
-        );
-        assert_eq!(
-            split_cgi_response(b"abc\r\n\r"),
-            (&b"abc\r\n\r"[..], &b""[..])
-        );
+    fn backend_response(stdout: &'static [u8], app_status: u32) -> FastCgiClientResponse {
+        FastCgiClientResponse {
+            stdout: Bytes::from_static(stdout),
+            stderr: Bytes::from_static(b"script diagnostic"),
+            app_status,
+        }
     }
 
     #[test]
-    fn test_fastcgi_response_to_http_status_and_headers() {
-        let stdout =
-            b"Status: 418 I'm a teapot\r\nContent-Type: text/plain\r\nX-Custom: yes\r\n\r\nhi";
-        let resp = fastcgi_response_to_http(FastCgiClientResponse {
-            stdout: Bytes::from_static(stdout),
-            stderr: Bytes::new(),
-            app_status: 0,
-        });
-        assert_eq!(resp.status(), StatusCode::IM_A_TEAPOT);
-        assert_eq!(resp.headers().get("content-type").unwrap(), "text/plain");
-        assert_eq!(resp.headers().get("x-custom").unwrap(), "yes");
+    fn empty_stdout_is_an_application_failure_only_on_nonzero_exit() {
+        let error = fastcgi_response_to_http(backend_response(b"", 7), &Method::GET).unwrap_err();
+        let error = error.downcast_ref::<ClientError>().unwrap();
+        assert_eq!(error.app_status(), Some(7));
+        assert_eq!(error.stderr(), b"script diagnostic");
+
+        let response = fastcgi_response_to_http(backend_response(b"", 0), &Method::GET).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unterminated_headers_are_accepted_only_on_zero_exit() {
+        let stdout = b"Content-Type: text/plain\r\n";
+        let error =
+            fastcgi_response_to_http(backend_response(stdout, 7), &Method::GET).unwrap_err();
+        let error = error.downcast_ref::<ClientError>().unwrap();
+        assert_eq!(error.app_status(), Some(7));
+        assert_eq!(error.stderr(), b"script diagnostic");
+
+        let response = fastcgi_response_to_http(backend_response(stdout, 0), &Method::GET).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        assert!(response.try_into_string().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn complete_headers_preserve_status_and_body_on_any_exit() {
+        let cases: &[(&[u8], StatusCode, &str)] = &[
+            (
+                b"Status: 300 Multiple Choices\r\nContent-Type: text/html\r\n\r\nchoices",
+                StatusCode::MULTIPLE_CHOICES,
+                "choices",
+            ),
+            (b"X-Trace: yes\r\n\r\npartial", StatusCode::OK, "partial"),
+            (b"\r\nbody", StatusCode::OK, "body"),
+            (
+                b"Status: 418 I'm a teapot\n\nhi\r\n\r\nthere",
+                StatusCode::IM_A_TEAPOT,
+                "hi\r\n\r\nthere",
+            ),
+        ];
+        for app_status in [0, 7] {
+            for &(stdout, status, body) in cases {
+                let response =
+                    fastcgi_response_to_http(backend_response(stdout, app_status), &Method::GET)
+                        .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(response.try_into_string().await.unwrap(), body);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_content_length_preserves_the_body_on_any_exit() {
+        let stdout = b"Content-Length: 2, 02\r\ncontent-length: 2\r\n\r\nhi";
+        for app_status in [0, 7] {
+            let response =
+                fastcgi_response_to_http(backend_response(stdout, app_status), &Method::GET)
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.try_into_string().await.unwrap(), "hi");
+        }
+    }
+
+    #[test]
+    fn invalid_or_mismatched_content_length_reports_application_failure_on_any_exit() {
+        let cases: &[&[u8]] = &[
+            b"Content-Length: 3\r\n\r\nhi",
+            b"Content-Length: 1\r\n\r\nhi",
+            b"Content-Length: 2\r\ncontent-length: 3\r\n\r\nhi",
+            b"Content-Length: 2, 3\r\n\r\nhi",
+            b"Content-Length: +2\r\n\r\nhi",
+            b"Content-Length: 2\0\r\n\r\nhi",
+            b"Connection: content-length\r\nContent-Length: 3\r\n\r\nhi",
+        ];
+        for app_status in [0, 7] {
+            for &stdout in cases {
+                let error =
+                    fastcgi_response_to_http(backend_response(stdout, app_status), &Method::GET)
+                        .unwrap_err();
+                let error = error.downcast_ref::<ClientError>().unwrap();
+                assert_eq!(error.app_status(), Some(app_status));
+                assert_eq!(error.stderr(), b"script diagnostic");
+            }
+        }
+    }
+
+    #[test]
+    fn bodyless_statuses_do_not_require_the_declared_body_length() {
+        let cases: &[(&[u8], StatusCode)] = &[
+            (
+                b"Status: 103 Early Hints\r\nContent-Length: 9\r\n\r\n",
+                StatusCode::EARLY_HINTS,
+            ),
+            (
+                b"Status: 204 No Content\r\nContent-Length: 9\r\n\r\n",
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                b"Status: 304 Not Modified\r\nContent-Length: 9\r\n\r\n",
+                StatusCode::NOT_MODIFIED,
+            ),
+        ];
+        for app_status in [0, 7] {
+            for &(stdout, status) in cases {
+                let response =
+                    fastcgi_response_to_http(backend_response(stdout, app_status), &Method::GET)
+                        .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()[header::CONTENT_LENGTH], "9");
+            }
+        }
+    }
+
+    #[test]
+    fn location_defaults_to_found_on_any_exit() {
+        let cases: &[(&[u8], StatusCode, &str)] = &[
+            (b"Location: /next\r\n\r\n", StatusCode::FOUND, "/next"),
+            (
+                b"Location: https://example.test/next\r\n\r\n",
+                StatusCode::FOUND,
+                "https://example.test/next",
+            ),
+            (
+                b"Status: 302 Found\r\nLocation: https://example.test/next\r\n\r\n",
+                StatusCode::FOUND,
+                "https://example.test/next",
+            ),
+            (
+                b"Status: 307\r\nLocation: /next\r\n\r\n",
+                StatusCode::TEMPORARY_REDIRECT,
+                "/next",
+            ),
+        ];
+        for app_status in [0, 7] {
+            for &(stdout, status, location) in cases {
+                let response =
+                    fastcgi_response_to_http(backend_response(stdout, app_status), &Method::GET)
+                        .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()[header::LOCATION], location);
+            }
+        }
     }
 
     #[test]
     fn test_fastcgi_response_to_http_defaults_to_200() {
         let stdout = b"Content-Type: text/plain\r\n\r\nhello";
-        let resp = fastcgi_response_to_http(FastCgiClientResponse {
-            stdout: Bytes::from_static(stdout),
-            stderr: Bytes::new(),
-            app_status: 0,
-        });
+        let resp = fastcgi_response_to_http(
+            FastCgiClientResponse {
+                stdout: Bytes::from_static(stdout),
+                stderr: Bytes::new(),
+                app_status: 0,
+            },
+            &Method::GET,
+        )
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -639,11 +821,15 @@ mod tests {
     fn test_fastcgi_response_to_http_drops_invalid_header_name() {
         // A space in the header name is invalid; HeaderName::from_bytes rejects it.
         let stdout = b"Bad Header: value\r\nGood-Header: ok\r\n\r\n";
-        let resp = fastcgi_response_to_http(FastCgiClientResponse {
-            stdout: Bytes::from_static(stdout),
-            stderr: Bytes::new(),
-            app_status: 0,
-        });
+        let resp = fastcgi_response_to_http(
+            FastCgiClientResponse {
+                stdout: Bytes::from_static(stdout),
+                stderr: Bytes::new(),
+                app_status: 0,
+            },
+            &Method::GET,
+        )
+        .unwrap();
         assert!(resp.headers().get("good-header").is_some());
     }
 
@@ -817,6 +1003,73 @@ mod tests {
             [Bytes::from_static(b"203.0.113.5, 198.51.100.7")]
         );
         assert_eq!(values(b"HTTP_COOKIE"), [Bytes::from_static(b"a=1; b=2")]);
+    }
+
+    #[tokio::test]
+    async fn only_end_to_end_request_fields_become_cgi_variables() {
+        let req = Request::builder()
+            .uri("http://example.com/")
+            .header("connection", "keep-alive, X-Local-A")
+            .header("connection", "X-Local-B, Early-Data")
+            .header("x-local-a", "a")
+            .header("x-local-b", "b")
+            .header("early-data", "1")
+            .header("x-end-to-end", "c")
+            .body(Body::empty())
+            .unwrap();
+        let fcgi = http_request_to_fastcgi(req).await.unwrap();
+
+        assert!(param_bytes(&fcgi.params, b"HTTP_CONNECTION").is_none());
+        assert!(param_bytes(&fcgi.params, b"HTTP_X_LOCAL_A").is_none());
+        assert!(param_bytes(&fcgi.params, b"HTTP_X_LOCAL_B").is_none());
+        assert_eq!(param_str(&fcgi.params, b"HTTP_X_END_TO_END"), Some("c"));
+        assert_eq!(param_str(&fcgi.params, b"HTTP_EARLY_DATA"), Some("1"));
+    }
+
+    #[test]
+    fn only_end_to_end_cgi_response_fields_become_http_headers() {
+        let response = fastcgi_response_to_http(
+            FastCgiClientResponse {
+                stdout: Bytes::from_static(
+                    b"Connection: x-local\r\nX-Local: a\r\nX-End-To-End: b\r\n\r\n",
+                ),
+                stderr: Bytes::new(),
+                app_status: 0,
+            },
+            &Method::GET,
+        )
+        .unwrap();
+        assert!(!response.headers().contains_key(header::CONNECTION));
+        assert!(!response.headers().contains_key("x-local"));
+        assert_eq!(response.headers()["x-end-to-end"], "b");
+    }
+
+    #[tokio::test]
+    async fn http_service_protocol_switch_is_rejected() {
+        let response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+
+        http_response_to_fastcgi(response).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn http_response_serializes_only_the_cgi_status() {
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header("Status", "101 Switching Protocols")
+            .header("status", "404 Not Found")
+            .body(Body::empty())
+            .unwrap();
+
+        let mut response = http_response_to_fastcgi(response).await.unwrap();
+        let mut stdout = Vec::new();
+        response.stdout.read_to_end(&mut stdout).await.unwrap();
+
+        assert_eq!(stdout, b"Status: 200 OK\r\n\r\n");
     }
 
     /// No field may shadow another's variable or set a CGI application's proxy (httpoxy).

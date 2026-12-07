@@ -15,8 +15,8 @@ use rama_quic_proto::{
     ConnectionId, TransportError,
     frame::{self, Close, FrameStruct},
     packet::{
-        FIXED_BIT, Header, InitialHeader, LongType, MAX_PACKET_NUMBER_DISTANCE, PacketNumber,
-        PartialEncode, SpaceId,
+        FIXED_BIT, Header, InitialHeader, LongType, MAX_PACKET_NUMBER, MAX_PACKET_NUMBER_DISTANCE,
+        PacketNumber, PartialEncode, SpaceId,
     },
     profile::InitialFlightLayout,
 };
@@ -69,6 +69,19 @@ impl PacketBuilder {
         ack_eliciting: bool,
         conn: &mut Connection,
     ) -> Option<Self> {
+        let space = &conn.spaces[space_id];
+        let next_number = if space_id == SpaceId::Data {
+            conn.packet_number_filter.peek(space)
+        } else {
+            space.next_packet_number
+        };
+        if next_number >= MAX_PACKET_NUMBER {
+            conn.kill(
+                now,
+                TransportError::INTERNAL_ERROR("packet numbers exhausted").into(),
+            );
+            return None;
+        }
         let version = conn.wire_version;
         // A key phase is retired well before its keys reach their confidentiality limit, so the
         // usual answer to exhaustion is an update. An update that cannot happen — before the
@@ -111,9 +124,7 @@ impl PacketBuilder {
         // Packet numbers may not outrun acknowledgements by more than their encoding covers, so
         // a peer that stops acknowledging gets a close while the close still has numbers to use.
         let space = &conn.spaces[space_id];
-        if space
-            .next_packet_number
-            .saturating_sub(space.largest_acked_packet.unwrap_or(0))
+        if next_number.saturating_sub(space.largest_acked_packet.unwrap_or(0))
             >= MAX_PACKET_NUMBER_DISTANCE - PACKET_NUMBER_CLOSE_MARGIN
             && !conn.state.is_closed()
         {

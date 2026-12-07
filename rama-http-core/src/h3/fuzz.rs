@@ -1,12 +1,14 @@
 //! Bounded synchronous fuzz entry points and timing hooks for transport-independent H3 state.
 
+use rama_quic::ReceivedDatagram;
+
 use super::{
     Error,
     connection::{Config, Shared},
     control::{Control, Role},
     datagram::{
         AbortRequest, DatagramConfig, DatagramDrops, DatagramLimits, Demux, MIN_DATAGRAM_CHARGE,
-        ReceiveEnd, Semantics,
+        ReceiveEnd, RequestReceiveState, Semantics,
     },
     frame::{FrameDecoder, FrameEvent},
     headers::{encode_request_fields, request_head as decode_request_head},
@@ -39,7 +41,7 @@ use std::{
     mem,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -363,7 +365,7 @@ impl DemuxDriver {
                 stream,
                 Semantics::Claimed,
                 NoAbort,
-                Arc::new(AtomicBool::new(false)),
+                RequestReceiveState::default(),
                 self.now,
             )
             .run();
@@ -377,7 +379,10 @@ impl DemuxDriver {
             .deliver(
                 &self.config,
                 stream,
-                payload,
+                &ReceivedDatagram {
+                    sequence: 0,
+                    payload: payload.clone(),
+                },
                 self.now,
                 Duration::from_millis(100),
             )
@@ -392,7 +397,10 @@ impl DemuxDriver {
             .deliver(
                 &self.config,
                 stream,
-                payload,
+                &ReceivedDatagram {
+                    sequence: 0,
+                    payload: payload.clone(),
+                },
                 self.now,
                 Duration::from_millis(100),
             )
@@ -417,7 +425,7 @@ impl DemuxDriver {
                     pending_len: held.max(1),
                     max_buffered_bytes: (2 * registered + held) * charge,
                 },
-                violations: ViolationPolicy::default(),
+                ..DatagramConfig::default()
             },
             now: Instant::now(),
             registered: registered as u64,
@@ -451,7 +459,7 @@ impl DemuxDriver {
                     pending_len: 1,
                     max_buffered_bytes: budget,
                 },
-                violations: ViolationPolicy::default(),
+                ..DatagramConfig::default()
             },
             now: Instant::now(),
             registered: registered as u64,
@@ -479,7 +487,10 @@ impl DemuxDriver {
             .deliver(
                 &self.config,
                 stream,
-                payload,
+                &ReceivedDatagram {
+                    sequence: 0,
+                    payload: payload.clone(),
+                },
                 self.now,
                 Duration::from_millis(100),
             )
@@ -577,7 +588,16 @@ pub fn datagram_demux(input: &[u8]) -> (DatagramDrops, u64) {
                     },
                 );
                 delivered += 1;
-                demux.deliver(&config, stream, &Bytes::from(payload), now, lifetime)
+                demux.deliver(
+                    &config,
+                    stream,
+                    &ReceivedDatagram {
+                        sequence: u64::from(seq),
+                        payload: Bytes::from(payload),
+                    },
+                    now,
+                    lifetime,
+                )
             }
             // Streams register once, in order, as the driver sees them.
             1 if stream >= next_stream => {
@@ -594,13 +614,13 @@ pub fn datagram_demux(input: &[u8]) -> (DatagramDrops, u64) {
                     stream,
                     semantics,
                     abort,
-                    Arc::new(AtomicBool::new(false)),
+                    RequestReceiveState::default(),
                     now,
                 )
             }
             // A refused response ends what a provisional claim had queued.
             2 if op & 16 != 0 => {
-                demux.refuse(stream);
+                _ = demux.refuse(stream);
                 Default::default()
             }
             2 => demux.decide(&config, stream, op & 8 != 0),

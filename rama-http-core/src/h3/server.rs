@@ -48,7 +48,7 @@ use super::{
     Error, PriorityObserver, body,
     connection::{Config, Driver, MAX_REQUEST_ID, Shared, receive::settings::SettingsPrelude},
     control::Role,
-    datagram::{Association, DatagramDrops, Semantics},
+    datagram::{Association, DatagramDrops, ReceiveEnd, Semantics},
     headers,
     qpack::ErrorScope,
     quic::Writer,
@@ -436,9 +436,9 @@ impl<C: transport::Connection> Connection<C> {
         let abort = send.boxed_handle();
         reader.abort = Some(abort.clone());
         // Held until the head (or the response) settles its semantics.
-        reader.datagrams = self
-            .shared
-            .register_datagrams(id, Semantics::Provisional, abort);
+        reader.datagrams =
+            self.shared
+                .register_datagrams(&mut reader.stream, Semantics::Provisional, abort);
         reader.cancel_code = Code::H3_REQUEST_REJECTED;
         let mut writer = Writer::new(send);
         writer.cancel_code = Code::H3_REQUEST_REJECTED;
@@ -692,6 +692,8 @@ impl<C: transport::Connection> SendResponse<C> {
                 "reset code exceeds QUIC integer range",
             )
         })?;
+        self.shared
+            .datagram_receive_ended(self.id, ReceiveEnd::Aborted(code.value()));
         self.writer.handle().abort(wire_code);
         self.writer.reset(code);
         Ok(())

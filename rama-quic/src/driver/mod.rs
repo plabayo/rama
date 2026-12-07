@@ -65,8 +65,8 @@ pub use crate::driver::{
     connection::{
         AcceptBi, AcceptUni, BiStreamReservation, ClientPath, CloseLease, ConnectedPath,
         Connecting, Connection, DatagramSendReady, DriverStats, LocalMigrationCapability,
-        NetworkPath, OpenBi, OpenUni, QuicConnectionInfo, ReadDatagram, SendDatagram,
-        SendDatagramError, ZeroRttAccepted,
+        NetworkPath, OpenBi, OpenUni, QuicConnectionInfo, ReadDatagram, ReadDatagramWithSequence,
+        SendDatagram, SendDatagramError, ZeroRttAccepted,
     },
     endpoint::{
         Accept, ConnectedEndpoint, DEFAULT_SHUTDOWN_BUDGET, DEFAULT_SOCKET_BUFFER_SIZE, Endpoint,

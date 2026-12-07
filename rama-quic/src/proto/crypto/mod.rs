@@ -90,7 +90,8 @@ pub trait Session: Send + Sync + 'static {
     /// choose their own representation; callers pass the original context bytes.
     fn early_data_context_matches(&self, context: &[u8]) -> bool;
 
-    /// If the 0-RTT-encrypted data has been accepted by the peer
+    /// Returns `None` while 0-RTT acceptance is pending and `Some(false)` on definitive rejection.
+    /// A client stops sending 0-RTT immediately on `Some(false)`.
     fn early_data_accepted(&self) -> Option<bool>;
 
     /// Returns `true` until the connection is fully established.

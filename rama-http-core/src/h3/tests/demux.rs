@@ -2,10 +2,12 @@
 
 use crate::h3::datagram::{
     AbortRequest, DatagramConfig, DatagramLimits, Demux, MIN_DATAGRAM_CHARGE as C, ReceiveEnd,
-    Semantics, invalid_prefix_error, pending_lifetime,
+    RequestReceiveState, Semantics, invalid_prefix_error, pending_lifetime,
 };
 use rama_core::bytes::Bytes;
 use rama_http::datagram::{NativeRecvError, ViolationPolicy};
+use rama_quic::{DatagramReceiveEnd, DatagramReceiveFin, ReceivedDatagram};
+use rama_quic_proto::VarInt;
 use std::assert_matches;
 use std::{
     sync::{
@@ -53,7 +55,7 @@ fn register(
             stream,
             Semantics::Claimed,
             aborts.clone(),
-            Arc::new(AtomicBool::new(false)),
+            RequestReceiveState::default(),
             now,
         )
         .run();
@@ -72,7 +74,16 @@ fn deliver(
     now: Instant,
 ) {
     demux
-        .deliver(config, stream, &Bytes::from(vec![0; len]), now, LIFETIME)
+        .deliver(
+            config,
+            stream,
+            &ReceivedDatagram {
+                sequence: 0,
+                payload: Bytes::from(vec![0; len]),
+            },
+            now,
+            LIFETIME,
+        )
         .run();
 }
 
@@ -238,11 +249,9 @@ fn held_datagrams_expire_after_their_lifetime() {
     assert_eq!(demux.drops().expired, 1);
 }
 
-/// Expired held datagrams leave on any later delivery, freeing their budget, also when their
-/// stream never registers.
 #[test]
-fn expired_held_datagrams_free_their_budget() {
-    let config = config(4, 4, 64 * C);
+fn default_expires_datagrams_for_streams_that_never_register() {
+    let config = DatagramConfig::default();
     let now = Instant::now();
     let mut demux = Demux::default();
     register(&mut demux, &config, 0, now);
@@ -250,7 +259,9 @@ fn expired_held_datagrams_free_their_budget() {
     assert_eq!((demux.pending_len(), demux.buffered()), (1, 3 * C));
     deliver(&mut demux, &config, 0, C, now + LIFETIME * 2);
     assert_eq!(demux.drops().expired, 1);
+    assert_eq!(demux.drops().no_semantics, 0);
     assert_eq!((demux.pending_len(), demux.buffered()), (0, C));
+    assert_matches!(poll(&mut demux, 0), Poll::Ready(Ok(Some(_))));
 }
 
 #[test]
@@ -279,13 +290,39 @@ fn an_adopted_violation_aborts_its_request() {
             4,
             Semantics::None,
             aborts.clone(),
-            Arc::new(AtomicBool::new(false)),
+            RequestReceiveState::default(),
             now,
         )
         .run();
     // Both held datagrams are violations; the request is aborted once.
     assert_eq!(aborts.0.load(Ordering::Acquire), 1);
     assert_eq!(demux.drops().no_semantics, 2);
+}
+
+#[test]
+fn a_datagram_held_until_registration_is_dropped_if_it_followed_fin() {
+    let config = DatagramConfig::default();
+    let now = Instant::now();
+    let mut demux = Demux::default();
+    let datagram = ReceivedDatagram {
+        sequence: 5,
+        payload: Bytes::from_static(b"late"),
+    };
+    demux.deliver(&config, 0, &datagram, now, LIFETIME).run();
+    assert_eq!(demux.pending_len(), 1);
+    let state = RequestReceiveState::default();
+    state.end.record(DatagramReceiveEnd {
+        sequence: datagram.sequence,
+        reset: None,
+    });
+    let aborts = Aborts::default();
+    demux
+        .register(&config, 0, Semantics::None, aborts.clone(), state, now)
+        .run();
+    assert_eq!(demux.drops().receive_closed, 1);
+    assert_eq!(demux.drops().no_semantics, 0);
+    assert_eq!(aborts.0.load(Ordering::Acquire), 0);
+    assert_eq!(demux.buffered(), 0);
 }
 
 #[test]
@@ -410,7 +447,10 @@ fn held_datagrams_expire_by_their_own_lifetime() {
             .deliver(
                 &config,
                 4,
-                &Bytes::from_static(b"long"),
+                &ReceivedDatagram {
+                    sequence: 0,
+                    payload: Bytes::from_static(b"long"),
+                },
                 start,
                 Duration::from_millis(600),
             )
@@ -421,7 +461,10 @@ fn held_datagrams_expire_by_their_own_lifetime() {
             .deliver(
                 &config,
                 8,
-                &Bytes::from_static(b"short"),
+                &ReceivedDatagram {
+                    sequence: 1,
+                    payload: Bytes::from_static(b"short"),
+                },
                 arrival,
                 Duration::from_millis(100),
             )
@@ -488,7 +531,16 @@ fn buffered_datagrams_do_not_pin_their_packets() {
                 alive: alive.clone(),
             });
             demux
-                .deliver(&config, 0, &packet.slice(40..41), now, LIFETIME)
+                .deliver(
+                    &config,
+                    0,
+                    &ReceivedDatagram {
+                        sequence: 0,
+                        payload: packet.slice(40..41),
+                    },
+                    now,
+                    LIFETIME,
+                )
                 .run();
             drop(packet);
             demux.assert_consistent(&config.limits);
@@ -573,32 +625,93 @@ fn the_largest_queue_makes_room() {
     }
 }
 
-/// Streams finish in the batches the driver takes: one finished while a batch drains waits
-/// for the next, since its datagrams from before its end may lie beyond that batch's count.
+fn register_with_end(
+    demux: &mut Demux<Aborts>,
+    config: &DatagramConfig,
+    stream: u64,
+    end: DatagramReceiveEnd,
+    now: Instant,
+) {
+    let fin = DatagramReceiveFin::default();
+    fin.record(end);
+    let state = RequestReceiveState {
+        end: fin,
+        ..Default::default()
+    };
+    demux
+        .register(
+            config,
+            stream,
+            Semantics::Claimed,
+            Aborts::default(),
+            state,
+            now,
+        )
+        .run();
+}
+
 #[test]
-fn a_stream_finished_during_a_drain_ends_with_the_next_batch() {
+fn streams_finish_at_their_own_receive_queue_cutoffs() {
     let config = config(4, 4, 64 * C);
     let now = Instant::now();
     let mut demux = Demux::default();
-    register(&mut demux, &config, 0, now);
-    register(&mut demux, &config, 4, now);
+    let code = VarInt::from_u32(0xdead);
+    register_with_end(
+        &mut demux,
+        &config,
+        0,
+        DatagramReceiveEnd {
+            sequence: 1,
+            reset: None,
+        },
+        now,
+    );
+    register_with_end(
+        &mut demux,
+        &config,
+        4,
+        DatagramReceiveEnd {
+            sequence: 2,
+            reset: Some(code),
+        },
+        now,
+    );
     let cx = Context::from_waker(Waker::noop());
 
-    assert!(demux.finish_after_received(0).0);
-    let first = demux.take_finishing();
-    // Stream 4 ends during that drain; its datagram from before that end is filed later.
-    assert!(demux.finish_after_received(4).0);
-    deliver(&mut demux, &config, 4, C, now);
-    let _wakers = demux.finish_received(first);
+    demux.start_filing();
+    let _wakers = demux.finish_after_received(0, None);
+    let _wakers = demux.finish_after_received(4, Some(1));
+    assert!(demux.poll_finished(0, &cx).is_pending());
+    deliver(&mut demux, &config, 0, C, now);
+    let _wakers = demux.datagram_filed(0);
     assert!(demux.poll_finished(0, &cx).is_ready());
     assert!(demux.poll_finished(4, &cx).is_pending());
+    assert!(poll(&mut demux, 4).is_pending());
+    assert_matches!(poll(&mut demux, 0), Poll::Ready(Ok(Some(payload))) if payload.len() == C);
     assert_matches!(poll(&mut demux, 0), Poll::Ready(Ok(None)));
 
-    let second = demux.take_finishing();
-    let _wakers = demux.finish_received(second);
+    demux.start_filing();
+    demux
+        .deliver(
+            &config,
+            4,
+            &ReceivedDatagram {
+                sequence: 1,
+                payload: Bytes::from(vec![0; C]),
+            },
+            now,
+            LIFETIME,
+        )
+        .run();
+    let _wakers = demux.datagram_filed(1);
     assert!(demux.poll_finished(4, &cx).is_ready());
+    deliver(&mut demux, &config, 4, C, now);
+    assert_eq!(demux.drops().receive_closed, 1);
     assert_matches!(poll(&mut demux, 4), Poll::Ready(Ok(Some(payload))) if payload.len() == C);
-    assert_matches!(poll(&mut demux, 4), Poll::Ready(Ok(None)));
+    assert_eq!(
+        poll(&mut demux, 4),
+        Poll::Ready(Err(NativeRecvError::Reset(code.into_inner())))
+    );
     demux.assert_consistent(&config.limits);
 }
 
@@ -610,20 +723,28 @@ fn only_a_drained_close_preserves_observed_fins() {
         let mut demux = Demux::default();
         let cx = Context::from_waker(Waker::noop());
         for stream in [0, 4, 8, 12] {
-            register(&mut demux, &config, stream, now);
+            register_with_end(
+                &mut demux,
+                &config,
+                stream,
+                DatagramReceiveEnd {
+                    sequence: 1,
+                    reset: None,
+                },
+                now,
+            );
             deliver(&mut demux, &config, stream, C, now);
         }
-        assert!(demux.finish_after_received(0).0);
-        // A batch taken then cancelled, a pending batch, a later FIN, and no FIN.
-        assert_eq!(demux.take_finishing(), [0]);
+        demux.start_filing();
+        let _wakers = demux.finish_after_received(0, None);
         assert!(demux.poll_finished(0, &cx).is_pending());
-        assert!(demux.finish_after_received(4).0);
+        let _wakers = demux.finish_after_received(4, Some(0));
         let _wakers = if drained {
             demux.close_drained()
         } else {
             demux.close()
         };
-        assert!(!demux.finish_after_received(8).0);
+        let _wakers = demux.finish_after_received(8, None);
         for stream in [0, 4, 8, 12] {
             assert!(demux.poll_finished(stream, &cx).is_ready());
             assert_matches!(poll(&mut demux, stream), Poll::Ready(Ok(Some(payload))) if payload.len() == C);

@@ -109,6 +109,7 @@ pub use streams::{ClosedStream, Written};
 #[cfg(fuzzing)]
 pub use streams::{SendStream, Streams};
 
+pub use datagrams::{DatagramReceiveEnd, DatagramReceiveFin, ReceivedDatagram};
 pub(crate) use datagrams::{Datagrams, SendDatagramError};
 pub(crate) use lifecycle::{Event, SideArgs};
 // `State` is re-exported under `fuzzing`, which is what its own declaration is written for.

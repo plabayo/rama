@@ -82,6 +82,7 @@ impl Connection {
         local: Option<SocketAddr>,
         ecn: Option<EcnCodepoint>,
         data: &[u8],
+        allows_initial: bool,
     ) {
         let received_bytes = data.len() as u64;
         // What followed the first packet still shares its datagram's allocation; one copy gives
@@ -99,6 +100,14 @@ impl Connection {
             ) {
                 Ok((partial_decode, rest)) => {
                     remaining = rest;
+                    if !allows_initial && partial_decode.is_initial() {
+                        self.qlog_packet_dropped(
+                            now,
+                            DropInfo::partial(&partial_decode),
+                            DropReason::Rejected,
+                        );
+                        continue;
+                    }
                     self.handle_decode(now, remote, local, ecn, partial_decode);
                 }
                 Err(e) => {
@@ -643,7 +652,9 @@ impl Connection {
                 let zero_rtt = self.spaces[SpaceId::Data].take_sent_packets();
                 for info in zero_rtt.into_values() {
                     self.remove_in_flight(&info);
-                    self.spaces[SpaceId::Data].pending |= info.retransmits;
+                    self.spaces[SpaceId::Data]
+                        .pending
+                        .recover(info.retransmits, self.rem_cids.limit())?;
                 }
                 self.streams.retransmit_all_for_0rtt();
 
@@ -1070,6 +1081,7 @@ impl Connection {
                     debug_assert!(self.side.is_client());
                     debug!("0-RTT rejected");
                     self.early_data = Some(false);
+                    self.reject_early_datagrams();
                     self.streams.zero_rtt_rejected([
                         self.config.max_concurrent_bidi_streams,
                         self.config.max_concurrent_uni_streams,

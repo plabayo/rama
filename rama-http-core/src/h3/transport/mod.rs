@@ -3,6 +3,7 @@
 
 use rama_core::{bytes::Bytes, extensions::ExtensionsRef};
 use rama_quic::qlog::ConnectionQlogControl;
+pub use rama_quic::{DatagramReceiveEnd, DatagramReceiveFin, ReceivedDatagram};
 use rama_quic_proto::{ConnectionError, Dir, Side, StreamId, VarInt};
 use rama_utils::reactive::ChangeListener;
 use std::{
@@ -79,17 +80,27 @@ pub trait Connection: Clone + Debug + ExtensionsRef + Send + Sync + 'static {
     /// The qlog sink HTTP/3 events are written to.
     fn qlog_control(&self) -> Option<ConnectionQlogControl>;
 
-    /// Receive the next QUIC DATAGRAM payload.
-    /// Dropping a pending future must not discard a datagram; HTTP/3 selects this future
-    /// alongside other connection work.
-    fn read_datagram(&self) -> impl Future<Output = Result<Bytes, ConnectionError>> + Send;
+    /// Receive the next QUIC DATAGRAM in transport acceptance order, draining buffered
+    /// datagrams after a clean close.
+    /// Dropping a pending future must preserve datagrams still eligible for delivery.
+    /// Capsule-only adapters can wait for connection closure and return its error.
+    fn read_datagram(
+        &self,
+    ) -> impl Future<Output = Result<ReceivedDatagram, ConnectionError>> + Send;
+    /// Return `None` for capsule-only adapters.
     fn max_datagram_size(&self) -> Option<usize>;
-    /// The peer may send QUIC DATAGRAM frames to this endpoint.
+    /// The transport supports reporting received QUIC DATAGRAMs in acceptance order.
+    /// Return `false` for capsule-only adapters.
     fn datagram_receive_enabled(&self) -> bool;
-    /// Datagrams received and not yet taken by [`Self::read_datagram`].
+    /// Datagrams currently in the receive queue.
+    /// Return zero for capsule-only adapters.
     fn received_datagrams(&self) -> usize;
+    /// The oldest queued datagram's sequence, including progress across gate refusals.
+    /// Return `None` when the queue is empty or the adapter is capsule-only.
+    fn next_received_datagram_sequence(&self) -> Option<u64>;
     /// Room on the datagram send queue, or the connection closed. Registered when called:
     /// create it before a send that may be refused as blocked and await it after the refusal.
+    /// Capsule-only adapters can return an immediately ready future.
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<Self>;
 
     /// Holds off this connection's close at a graceful shutdown until dropped, so a tunnel
@@ -194,6 +205,12 @@ pub trait RecvStream: Send + Sync + Unpin + 'static {
         max_length: usize,
     ) -> Poll<Result<Option<Bytes>, ReadError>>;
 
+    /// Record the next datagram sequence at the first accepted FIN or `RESET_STREAM`.
+    /// Publish a clean end once FIN and all stream bytes arrive, or publish the wire code
+    /// if a reset ends reception first. Replay any earlier cutoff or end at installation.
+    /// Capsule-only adapters leave the tracker unused.
+    fn track_datagram_fin(&mut self, fin: DatagramReceiveFin);
+
     /// Stop this [`RecvStream`] with error_code
     fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream>;
 
@@ -225,6 +242,7 @@ pub trait StreamHandle: Send + Sync + 'static {
     ///
     /// The send side state is checked atomically with queueing: fails with
     /// [`SendDatagramError::Closed`] once it ended.
+    /// Capsule-only adapters return [`SendDatagramError::Unavailable`].
     fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError>;
 
     /// As [`Self::send_datagram`], but a full send buffer fails instead.
@@ -317,8 +335,10 @@ impl<P: Clone + Debug + Send + Sync + 'static> Connection for rama_quic::Connect
         Self::qlog_control(self)
     }
 
-    fn read_datagram(&self) -> impl Future<Output = Result<Bytes, ConnectionError>> + Send {
-        Self::read_datagram(self)
+    fn read_datagram(
+        &self,
+    ) -> impl Future<Output = Result<ReceivedDatagram, ConnectionError>> + Send {
+        Self::read_datagram_with_sequence(self)
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
@@ -331,6 +351,10 @@ impl<P: Clone + Debug + Send + Sync + 'static> Connection for rama_quic::Connect
 
     fn received_datagrams(&self) -> usize {
         Self::received_datagrams(self)
+    }
+
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        Self::next_received_datagram_sequence(self)
     }
 
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<P> {
@@ -420,6 +444,10 @@ impl SendStream for rama_quic::SendStream {
 }
 
 impl RecvStream for rama_quic::RecvStream {
+    fn track_datagram_fin(&mut self, fin: DatagramReceiveFin) {
+        Self::track_datagram_fin(self, fin)
+    }
+
     fn id(&self) -> StreamId {
         Self::id(self)
     }
@@ -444,6 +472,10 @@ impl RecvStream for rama_quic::RecvStream {
 }
 
 impl RecvStream for BoxedRecvStream {
+    fn track_datagram_fin(&mut self, fin: DatagramReceiveFin) {
+        (**self).track_datagram_fin(fin)
+    }
+
     fn id(&self) -> StreamId {
         (**self).id()
     }

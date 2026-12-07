@@ -15,7 +15,10 @@ use rama_http_types::{
     Body, HeaderMap, HeaderValue, Method as HttpMethod, Request as HttpRequest,
     Response as HttpResponse, StatusCode as HttpStatusCode,
     body::{Frame, StreamingBody, util::BodyStream},
-    header::{self, HeaderName},
+    header::{
+        self, HeaderName,
+        hop_by_hop::{remove_hop_by_hop_request_headers, remove_hop_by_hop_response_headers},
+    },
     proto::{
         ext::Protocol,
         h1::head::{self, HeadError, HeadParser},
@@ -2500,9 +2503,7 @@ fn restore_connect_response(
     if switched.is_some() && adapted.status() == HttpStatusCode::SWITCHING_PROTOCOLS {
         validate_adapted_upgrade(adapted, switched)?;
         *adapted.status_mut() = original.status();
-        let headers = adapted.headers_mut();
-        headers.remove(header::UPGRADE);
-        headers.remove(header::CONNECTION);
+        remove_hop_by_hop_response_headers(adapted.headers_mut());
         return Ok(());
     }
     if adapted.status().is_informational() {
@@ -2541,9 +2542,7 @@ fn restore_extended_connect(
         ));
     }
     *adapted.method_mut() = HttpMethod::CONNECT;
-    let headers = adapted.headers_mut();
-    headers.remove(header::UPGRADE);
-    headers.remove(header::CONNECTION);
+    remove_hop_by_hop_request_headers(adapted.headers_mut());
     Ok(())
 }
 
@@ -2898,6 +2897,9 @@ mod tests {
         task::{Context, Poll},
     };
 
+    use rama_core::{bytes::Bytes, extensions::Extension, futures::stream};
+    use rama_http_types::{HeaderValue, body::util::BodyExt as _, header as http_header};
+
     use super::*;
     use crate::{
         codec::{HeaderSlot, ResponseLine},
@@ -2906,8 +2908,6 @@ mod tests {
 
     const TEST_SERVICE_TAG: ServiceTag = ServiceTag::from_static("rama-test");
     const OPAQUE_SERVICE_TAG: ServiceTag = ServiceTag::from_static(r#"rama "test"\http"#);
-    use rama_core::{bytes::Bytes, extensions::Extension, futures::stream};
-    use rama_http_types::{HeaderValue, body::util::BodyExt as _};
 
     #[test]
     fn early_data_response_encapsulation_uses_only_connection_nominations() {
@@ -3596,6 +3596,49 @@ mod tests {
         let parsed = Encapsulated::parse(outgoing.response().encapsulated().unwrap()).unwrap();
         assert_eq!(parsed.response().unwrap().status().as_u16(), 201);
         assert_eq!(parsed.response().unwrap().headers()["x-adapted"], "yes");
+    }
+
+    #[test]
+    fn restored_tunnel_heads_drop_connection_fields() {
+        let original_request = HttpRequest::builder()
+            .method(HttpMethod::CONNECT)
+            .uri("https://example.test/tunnel")
+            .body(())
+            .unwrap();
+        original_request.extensions().insert(Protocol::WEBSOCKET);
+        let mut adapted_request = HttpRequest::builder()
+            .uri("/tunnel")
+            .header(http_header::CONNECTION, "Upgrade, X-Local")
+            .header(http_header::UPGRADE, "websocket")
+            .header("x-local", "a")
+            .header("x-end-to-end", "b")
+            .body(())
+            .unwrap();
+        restore_extended_connect(&mut adapted_request, &original_request).unwrap();
+        assert_eq!(adapted_request.method(), HttpMethod::CONNECT);
+
+        let mut adapted_response = HttpResponse::builder()
+            .status(HttpStatusCode::SWITCHING_PROTOCOLS)
+            .header(http_header::CONNECTION, "Upgrade, X-Local")
+            .header(http_header::UPGRADE, "websocket")
+            .header("x-local", "a")
+            .header("x-end-to-end", "b")
+            .body(())
+            .unwrap();
+        restore_connect_response(
+            &mut adapted_response,
+            &HttpResponse::new(()),
+            Some(&HeaderValue::from_static("websocket")),
+        )
+        .unwrap();
+        assert_eq!(adapted_response.status(), HttpStatusCode::OK);
+
+        for headers in [adapted_request.headers(), adapted_response.headers()] {
+            assert!(!headers.contains_key(http_header::CONNECTION));
+            assert!(!headers.contains_key(http_header::UPGRADE));
+            assert!(!headers.contains_key("x-local"));
+            assert_eq!(headers["x-end-to-end"], "b");
+        }
     }
 
     #[test]

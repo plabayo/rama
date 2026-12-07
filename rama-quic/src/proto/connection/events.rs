@@ -6,7 +6,7 @@ use std::cmp;
 use rama_core::telemetry::tracing::trace;
 
 use crate::proto::{
-    Instant,
+    Instant, MIN_INITIAL_SIZE,
     connection::{
         Connection, ConnectionError, Event, State,
         qlog::drops::{DropInfo, DropReason},
@@ -87,14 +87,35 @@ impl Connection {
 
                 let was_anti_amplification_blocked = self.amplification_stalled();
 
+                let data_len = first_decode.len();
+                let allows_initial = self.side.is_client()
+                    || data_len + remaining.as_ref().map_or(0, |rest| rest.len())
+                        >= usize::from(MIN_INITIAL_SIZE);
+                let discard_first = !allows_initial && first_decode.is_initial();
+                if discard_first && remaining.is_none() {
+                    self.qlog_packet_dropped(
+                        now,
+                        DropInfo::partial(&first_decode),
+                        DropReason::Rejected,
+                    );
+                    return;
+                }
+
                 self.stats.udp_rx.datagrams += 1;
                 self.stats.udp_rx.bytes += first_decode.len() as u64;
-                let data_len = first_decode.len();
 
                 if let Some(observation) = &mut self.observation {
                     observation.begin_datagram(first_decode.data(), remaining.as_deref());
                 }
-                self.handle_decode(now, remote, local, ecn, first_decode);
+                if discard_first {
+                    self.qlog_packet_dropped(
+                        now,
+                        DropInfo::partial(&first_decode),
+                        DropReason::Rejected,
+                    );
+                } else {
+                    self.handle_decode(now, remote, local, ecn, first_decode);
+                }
                 // The current `path` might have changed inside `handle_decode`,
                 // since the packet could have triggered a migration. Make sure
                 // the data received is accounted for the most recent path by accessing
@@ -105,7 +126,7 @@ impl Connection {
 
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, remote, local, ecn, &data);
+                    self.handle_coalesced(now, remote, local, ecn, &data, allows_initial);
                 }
 
                 if let Some(observation) = &mut self.observation {
@@ -134,6 +155,10 @@ impl Connection {
                 if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
                     self.reset_cid_retirement();
                 }
+            }
+            ConnectionEventInner::IdentifierIssuanceFailed(now, error) => {
+                self.defer_error(error);
+                self.settle_deferred_error(now);
             }
             ConnectionEventInner::ResetRouteInstalled(remote, seq, generation) => {
                 // An acknowledgement for an installation this identifier no longer has, whether

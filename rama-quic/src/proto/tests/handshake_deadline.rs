@@ -62,6 +62,39 @@ fn prove_client_address(pair: &mut Pair, client: ConnectionHandle, server: Conne
 }
 
 #[test]
+fn a_short_initial_does_not_hide_a_coalesced_handshake_packet() {
+    let (mut pair, config) = pair(false, Version::V1, Duration::from_secs(20));
+    let now = pair.time;
+    let client = pair.begin_connect(config);
+    let mut packet = pair
+        .client_conn_mut(client)
+        .short_initial_frames_for_test(now, &[1]);
+    pair.drive_client();
+    pair.drive_server();
+    pair.drive_client();
+    let server = pair.server.assert_accept();
+    let authenticated = pair.server_conn_mut(server).authenticated_packets();
+    packet.extend_from_slice(
+        &pair
+            .client_conn_mut(client)
+            .short_handshake_ping_for_test(now),
+    );
+    assert!(packet.len() < usize::from(MIN_INITIAL_SIZE));
+    let event = pair
+        .server
+        .handle(now, pair.client.addr, None, None, packet, &mut Vec::new())
+        .unwrap();
+    let DatagramEvent::ConnectionEvent(_, event) = event else {
+        panic!("the connection owns the coalesced datagram");
+    };
+    pair.server_conn_mut(server).handle_event(event);
+    assert_eq!(
+        pair.server_conn_mut(server).authenticated_packets(),
+        authenticated + 1
+    );
+}
+
+#[test]
 fn validated_server_completes_after_the_initial_budget() {
     for gso in [false, true] {
         for version in [Version::V1, Version::V2] {
@@ -187,7 +220,7 @@ fn corrupted_handshake_and_buffered_one_rtt_do_not_grant_an_extension() {
 
 /// Deliver the server Initials, retaining its Handshake flight. Splitting coalesced packets
 /// lets the client derive Handshake keys without completing TLS.
-fn initial_only(pair: &mut Pair) -> VecDeque<Inbound> {
+pub(super) fn initial_only(pair: &mut Pair) -> VecDeque<Inbound> {
     let mut held = VecDeque::new();
     for datagram in mem::take(&mut pair.client.inbound) {
         let mut rest = Some(datagram.packet.clone());

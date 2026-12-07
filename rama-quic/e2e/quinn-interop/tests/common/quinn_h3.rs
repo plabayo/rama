@@ -8,12 +8,9 @@
 //!   in a spare queue when dropped unused, and credit is noticed by waiting on a Quinn open;
 //! - the peer's bidirectional stream limit is unknown, so client priorities are not checked
 //!   against it;
-//! - queued datagrams are not counted, so a closing connection does not drain datagrams, and
-//!   room on the datagram send queue is polled for;
+//! - native datagrams are disabled because the API cannot provide receive frame order;
 //! - a graceful endpoint shutdown is not held off for tunnels, and there is no h3 qlog;
 //! - QPACK gets no send credit, so it encodes literals only;
-//! - a stream handle sends plain connection datagrams, without the atomic check that the stream
-//!   is still open;
 //! - connection errors other than application closes map onto a generic transport error.
 
 use std::{
@@ -29,11 +26,13 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use quinn::{ReadError as QuinnReadError, RecvStream as QuinnRecvStream};
 use rama::{
     bytes::Bytes,
     extensions::{Extensions, ExtensionsRef},
     http::core::h3::transport::{
-        self, ClosedStream, ReadError, SendDatagramError, StoppedError, WriteError,
+        self, ClosedStream, DatagramReceiveFin, ReadError, ReceivedDatagram, SendDatagramError,
+        StoppedError, WriteError,
     },
     net::{
         stream::SocketInfo,
@@ -92,16 +91,14 @@ pub struct Limits {
     pub local_bi: u64,
     pub local_uni: u64,
     pub peer_uni: u64,
-    pub datagrams: bool,
 }
 
 impl Limits {
-    /// Quinn's and rama's default transport configurations: 100 streams each way, datagrams on.
+    /// The default stream limits for both transports.
     pub const DEFAULTS: Self = Self {
         local_bi: 100,
         local_uni: 100,
         peer_uni: 100,
-        datagrams: true,
     };
 }
 
@@ -112,7 +109,7 @@ pub struct Quinn {
     limits: Limits,
     accepted_bi: Arc<AtomicU64>,
     accepted_uni: Arc<AtomicU64>,
-    spare: Arc<Mutex<VecDeque<(quinn::SendStream, quinn::RecvStream)>>>,
+    spare: Arc<Mutex<VecDeque<(quinn::SendStream, QuinnRecvStream)>>>,
     budget: Arc<Budget>,
 }
 
@@ -156,23 +153,27 @@ impl Quinn {
         }
     }
 
-    fn bi(&self, (send, recv): (quinn::SendStream, quinn::RecvStream)) -> (QuinnSend, QuinnRecv) {
-        let recv = Arc::new(Mutex::new(recv));
+    fn bi(&self, (send, recv): (quinn::SendStream, QuinnRecvStream)) -> (QuinnSend, QuinnRecv) {
+        let recv = self.recv(recv);
         (
             QuinnSend {
                 stream: Arc::new(Mutex::new(send)),
-                recv: Some(recv.clone()),
-                connection: self.connection.clone(),
+                recv: Some(recv.stream.clone()),
             },
-            QuinnRecv(recv),
+            recv,
         )
+    }
+
+    fn recv(&self, stream: QuinnRecvStream) -> QuinnRecv {
+        QuinnRecv {
+            stream: Arc::new(Mutex::new(stream)),
+        }
     }
 
     fn uni_send(&self, send: quinn::SendStream) -> QuinnSend {
         QuinnSend {
             stream: Arc::new(Mutex::new(send)),
             recv: None,
-            connection: self.connection.clone(),
         }
     }
 }
@@ -209,7 +210,7 @@ impl transport::Connection for Quinn {
             .await
             .map_err(connection_error)?;
         self.accepted_uni.fetch_add(1, Ordering::Relaxed);
-        Ok(QuinnRecv(Arc::new(Mutex::new(recv))))
+        Ok(self.recv(recv))
     }
 
     fn side(&self) -> Side {
@@ -278,35 +279,28 @@ impl transport::Connection for Quinn {
         None
     }
 
-    async fn read_datagram(&self) -> Result<Bytes, rq::ConnectionError> {
-        self.connection
-            .read_datagram()
-            .await
-            .map_err(connection_error)
+    async fn read_datagram(&self) -> Result<ReceivedDatagram, rq::ConnectionError> {
+        Err(self.closed().await)
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
-        self.connection.max_datagram_size()
+        None
     }
 
     fn datagram_receive_enabled(&self) -> bool {
-        self.limits.datagrams
+        false
     }
 
     fn received_datagrams(&self) -> usize {
         0
     }
 
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        None
+    }
+
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let connection = self.connection.clone();
-        // Quinn has no wait for room without sending, so poll for it.
-        async move {
-            while connection.datagram_send_buffer_space() == 0
-                && connection.close_reason().is_none()
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
+        async {}
     }
 
     fn close_lease(&self) {}
@@ -349,7 +343,7 @@ impl transport::ReserveBiStreams for Quinn {
 /// next open starts once it is taken.
 async fn watch_bi_credit(
     connection: quinn::Connection,
-    spare: Arc<Mutex<VecDeque<(quinn::SendStream, quinn::RecvStream)>>>,
+    spare: Arc<Mutex<VecDeque<(quinn::SendStream, QuinnRecvStream)>>>,
     budget: Arc<Budget>,
 ) {
     loop {
@@ -373,7 +367,7 @@ async fn watch_bi_credit(
 }
 
 impl Quinn {
-    fn reservation(&self, pair: (quinn::SendStream, quinn::RecvStream)) -> QuinnReservation {
+    fn reservation(&self, pair: (quinn::SendStream, QuinnRecvStream)) -> QuinnReservation {
         QuinnReservation {
             pair: Some(pair),
             quinn: self.clone(),
@@ -383,7 +377,7 @@ impl Quinn {
 
 /// An already opened Quinn stream pair, back in the spare queue when dropped unused.
 pub struct QuinnReservation {
-    pair: Option<(quinn::SendStream, quinn::RecvStream)>,
+    pair: Option<(quinn::SendStream, QuinnRecvStream)>,
     quinn: Quinn,
 }
 
@@ -408,8 +402,7 @@ impl Drop for QuinnReservation {
 
 pub struct QuinnSend {
     stream: Arc<Mutex<quinn::SendStream>>,
-    recv: Option<Arc<Mutex<quinn::RecvStream>>>,
-    connection: quinn::Connection,
+    recv: Option<Arc<Mutex<QuinnRecvStream>>>,
 }
 
 impl transport::SendStream for QuinnSend {
@@ -484,16 +477,19 @@ impl transport::SendStream for QuinnSend {
         QuinnHandle {
             send: self.stream.clone(),
             recv: self.recv.clone(),
-            connection: self.connection.clone(),
         }
     }
 }
 
-pub struct QuinnRecv(Arc<Mutex<quinn::RecvStream>>);
+pub struct QuinnRecv {
+    stream: Arc<Mutex<QuinnRecvStream>>,
+}
 
 impl transport::RecvStream for QuinnRecv {
+    fn track_datagram_fin(&mut self, _: DatagramReceiveFin) {}
+
     fn id(&self) -> StreamId {
-        stream_id(self.0.lock().id())
+        stream_id(self.stream.lock().id())
     }
 
     fn poll_read_chunk(
@@ -501,29 +497,30 @@ impl transport::RecvStream for QuinnRecv {
         cx: &mut Context<'_>,
         max_length: usize,
     ) -> Poll<Result<Option<Bytes>, ReadError>> {
-        let mut stream = self.0.lock();
-        // Cancel safe: a fresh read polled once takes no data unless it is ready.
-        let chunk =
-            ready!(pin!(stream.read_chunk(max_length, true)).poll(cx)).map_err(read_error)?;
-        Poll::Ready(Ok(chunk.map(|chunk| chunk.bytes)))
+        let mut stream = self.stream.lock();
+        let chunk = ready!(pin!(stream.read_chunk(max_length, true)).poll(cx));
+        Poll::Ready(
+            chunk
+                .map(|chunk| chunk.map(|chunk| chunk.bytes))
+                .map_err(read_error),
+        )
     }
 
     fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        self.0
+        self.stream
             .lock()
             .stop(quinn_varint(error_code))
             .map_err(|_| ClosedStream)
     }
 
     fn is_0rtt(&self) -> bool {
-        self.0.lock().is_0rtt()
+        self.stream.lock().is_0rtt()
     }
 }
 
 pub struct QuinnHandle {
     send: Arc<Mutex<quinn::SendStream>>,
-    recv: Option<Arc<Mutex<quinn::RecvStream>>>,
-    connection: quinn::Connection,
+    recv: Option<Arc<Mutex<QuinnRecvStream>>>,
 }
 
 impl transport::StreamHandle for QuinnHandle {
@@ -534,17 +531,12 @@ impl transport::StreamHandle for QuinnHandle {
         }
     }
 
-    fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
-        self.connection.send_datagram(data).map_err(datagram_error)
+    fn send_datagram(&self, _: Bytes) -> Result<(), SendDatagramError> {
+        Err(SendDatagramError::Unavailable)
     }
 
-    fn try_send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
-        // Quinn's waiting send, polled once: still waiting means the queue is full.
-        let mut send = pin!(self.connection.send_datagram_wait(data));
-        match send.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(result) => result.map_err(datagram_error),
-            Poll::Pending => Err(SendDatagramError::Blocked),
-        }
+    fn try_send_datagram(&self, _: Bytes) -> Result<(), SendDatagramError> {
+        Err(SendDatagramError::Unavailable)
     }
 }
 
@@ -604,22 +596,10 @@ fn write_error(error: quinn::WriteError) -> WriteError {
     }
 }
 
-fn read_error(error: quinn::ReadError) -> ReadError {
+fn read_error(error: QuinnReadError) -> ReadError {
     match error {
-        quinn::ReadError::Reset(code) => ReadError::Reset(rama_varint(code)),
-        quinn::ReadError::ConnectionLost(error) => {
-            ReadError::ConnectionLost(connection_error(error))
-        }
+        QuinnReadError::Reset(code) => ReadError::Reset(rama_varint(code)),
+        QuinnReadError::ConnectionLost(error) => ReadError::ConnectionLost(connection_error(error)),
         _ => ReadError::Closed,
-    }
-}
-
-fn datagram_error(error: quinn::SendDatagramError) -> SendDatagramError {
-    match error {
-        quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
-            SendDatagramError::Unavailable
-        }
-        quinn::SendDatagramError::TooLarge => SendDatagramError::TooLarge,
-        quinn::SendDatagramError::ConnectionLost(_) => SendDatagramError::Closed,
     }
 }

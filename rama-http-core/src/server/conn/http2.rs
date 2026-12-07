@@ -511,10 +511,45 @@ fn apply_h2_server_context_params(
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
+
+    use rama_core::{ServiceInput, service::service_fn};
+    use tokio::{
+        io::{AsyncWriteExt, duplex},
+        net::TcpStream,
+        time::advance,
+    };
+
     use crate::service::VoidHttpService;
-    use tokio::net::TcpStream;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_preface_remainder_cannot_revive_an_expired_head() {
+        let (mut client, io) = duplex(4096);
+        let builder = Builder::new(WeakScope::detached())
+            .without_idle_timeout()
+            .with_header_read_timeout(HeaderReadTimeout {
+                grace: Duration::from_secs(2),
+                min_rate: 256,
+                ceiling: Duration::from_secs(5),
+            });
+        let service = service_fn(async |_: Request<IncomingBody>| Ok(Response::default()));
+        let connection = builder.serve_connection(ServiceInput::new(io), service);
+        tokio::pin!(connection);
+
+        client.write_all(b"PRI * HTTP/2.0").await.unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        advance(Duration::from_secs(3)).await;
+        client.write_all(b"\r\n\r\nSM\r\n\r\n").await.unwrap();
+        let result = poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx))).await;
+        assert!(matches!(result, Poll::Ready(Err(err)) if err.is_timeout()));
+    }
 
     #[test]
     fn local_reset_retention_is_forwarded_to_h2() {
