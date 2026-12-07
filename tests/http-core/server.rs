@@ -3,6 +3,7 @@
 
 use std::{
     convert::Infallible,
+    error::Error as _,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener as StdTcpListener, TcpStream},
     pin::Pin,
@@ -32,23 +33,83 @@ use rama::{
         body::util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody},
         core::{
             body::{Body, Frame, Incoming as IncomingBody},
-            h2::{self, RecvStream, SendStream, client::SendRequest},
+            h2::{
+                self, Error as H2Error, Reason, RecvStream, SendStream,
+                client::{SendRequest, handshake as h2_handshake},
+            },
             server::conn::{HeaderReadTimeout, IdleTimeout, http1, http2},
             service::RamaHttpService,
         },
         header::{HeaderMap, HeaderName, HeaderValue},
+        io::upgrade::{OnUpgrade, handle_upgrade},
     },
     net::{Protocol, uri::Uri},
     service::{Service, service_fn},
 };
 use rama_core::bytes::Bytes;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     net::{TcpListener as TkTcpListener, TcpListener, TcpStream as TkTcpStream},
     pin,
+    sync::mpsc::unbounded_channel,
+    task::spawn,
+    time::timeout,
 };
 
 use super::{support, support::trailers::StreamBodyWithTrailers};
+
+#[tokio::test]
+async fn h2_request_body_reports_no_error_reset_before_end_stream() {
+    timeout(Duration::from_secs(5), async {
+        for content_length in [None, Some("10"), Some("3")] {
+            let (client_io, server_io) = duplex(4096);
+            let (body_tx, mut body_rx) = unbounded_channel();
+            let service = service_fn(move |req: Request<IncomingBody>| {
+                body_tx.send(req.into_body()).unwrap();
+                future::ok::<_, Infallible>(Response::new(Body::empty()))
+            });
+            let server = spawn(
+                http2::Builder::new(WeakScope::detached())
+                    .serve_connection(ServiceInput::new(server_io), service),
+            );
+            let (client, connection) = h2_handshake(ServiceInput::new(client_io)).await.unwrap();
+            let connection = spawn(connection);
+            let mut client = client.ready().await.unwrap();
+            let mut request = Request::post("https://localhost/");
+            if let Some(length) = content_length {
+                request = request.header("content-length", length);
+            }
+            let (_response, mut stream) = client
+                .send_request(request.body(()).unwrap(), false)
+                .unwrap();
+            stream.send_data(Bytes::from_static(b"abc"), false).unwrap();
+
+            let mut body = body_rx.recv().await.unwrap();
+            assert_eq!(
+                body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                "abc"
+            );
+            stream.send_reset(Reason::NO_ERROR);
+            let error = body
+                .frame()
+                .await
+                .expect("reset must reach the request body reader")
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<H2Error>())
+                    .and_then(H2Error::reason),
+                Some(Reason::NO_ERROR),
+                "Content-Length {content_length:?}",
+            );
+            connection.abort();
+            server.abort();
+        }
+    })
+    .await
+    .expect("request body reset test timed out");
+}
 
 #[test]
 fn get_should_ignore_body() {
@@ -1971,6 +2032,54 @@ async fn upgrades_ignored() {
 
     let res2 = client.request(make_req()).await.expect("req 2");
     assert_eq!(res2.status(), 200);
+}
+
+#[tokio::test]
+async fn rejected_upgrade_is_canceled_while_request_body_is_open() {
+    timeout(Duration::from_secs(5), async {
+        for (status, wire_status) in [
+            (StatusCode::UNAUTHORIZED, b"HTTP/1.1 401 Unauthorized\r\n".as_slice()),
+            (StatusCode::EARLY_HINTS, b"HTTP/1.1 500 Internal Server Error\r\n".as_slice()),
+        ] {
+            let (mut client, server_io) = duplex(4096);
+            let (upgrade_tx, mut upgrade_rx) = unbounded_channel();
+            let service = service_fn(move |req: Request<IncomingBody>| {
+                let (parts, body) = req.into_parts();
+                assert!(parts.extensions().contains::<OnUpgrade>());
+                upgrade_tx.send((handle_upgrade(parts), body)).unwrap();
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = status;
+                future::ok::<_, Infallible>(response)
+            });
+            let server = spawn(
+                http1::Builder::new()
+                    .serve_connection(ServiceInput::new(server_io), service)
+                    .with_upgrades(),
+            );
+
+            client.write_all(
+                b"POST / HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: example\r\nContent-Length: 4\r\n\r\n",
+            ).await.unwrap();
+            let mut status_line = vec![0; wire_status.len()];
+            client.read_exact(&mut status_line).await.unwrap();
+            assert_eq!(status_line, wire_status);
+            let (upgrade, body) = upgrade_rx.recv().await.unwrap();
+            assert!(upgrade.await.is_err());
+            assert!(!server.is_finished(), "the request body is still open");
+            client.write_all(b"body").await.unwrap();
+            assert_eq!(body.collect().await.unwrap().to_bytes(), "body");
+            drop(client);
+
+            let result = server.await.unwrap();
+            if status == StatusCode::EARLY_HINTS {
+                assert!(result.unwrap_err().is_user());
+            } else {
+                result.unwrap();
+            }
+        }
+    })
+    .await
+    .expect("rejected upgrade test timed out");
 }
 
 /// RFC 9931 §8: a server rejecting a CONNECT closes the connection without processing

@@ -266,7 +266,7 @@ where
     pub(super) fn parse<S>(
         &mut self,
         cx: &mut Context<'_>,
-        mut parse_ctx: ParseContext<'_>,
+        parse_ctx: &mut ParseContext<'_>,
     ) -> Poll<crate::Result<ParsedMessage<S::Incoming>>>
     where
         S: Http1Transaction,
@@ -292,7 +292,7 @@ where
             } else {
                 let curr_len = self.read_buf.len();
                 // A partial head that already holds the limit can only end up past it.
-                let max_header_size = max_header_size(&parse_ctx);
+                let max_header_size = max_header_size(parse_ctx);
                 if curr_len > 0 && curr_len >= max_header_size {
                     debug!("max_header_size ({max_header_size}) reached, closing");
                     return Poll::Ready(Err(crate::Error::new_too_large()));
@@ -1023,7 +1023,7 @@ mod tests {
         // We expect a `parse` to be not ready, and so can't await it directly.
         // Rather, this `poll_fn` will wrap the `Poll` result.
         std::future::poll_fn(|cx| {
-            let parse_ctx = ParseContext {
+            let mut parse_ctx = ParseContext {
                 req_method: &mut None,
                 h1_parser_config: Default::default(),
                 h1_max_headers: None,
@@ -1035,7 +1035,7 @@ mod tests {
             };
             assert!(
                 buffered
-                    .parse::<ClientTransaction>(cx, parse_ctx)
+                    .parse::<ClientTransaction>(cx, &mut parse_ctx)
                     .is_pending()
             );
             Poll::Ready(())

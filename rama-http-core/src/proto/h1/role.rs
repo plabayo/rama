@@ -225,15 +225,7 @@ impl Http1Transaction for Server {
         };
         subject = RequestLine(method, uri);
 
-        // According to https://tools.ietf.org/html/rfc7230#section-3.3.3
-        // 1. (irrelevant to Request)
-        // 2. (irrelevant to Request)
-        // 3. Transfer-Encoding: chunked has a chunked body.
-        // 4. If multiple differing Content-Length headers or invalid, close connection.
-        // 5. Content-Length header has a sized body.
-        // 6. Length 0.
-        // 7. (irrelevant to Request)
-
+        // A request without framing fields has no body (RFC 9112 §6.3).
         let mut decoder = DecodedLength::ZERO;
         let mut expect_continue = false;
         let mut saw_connection_close = false;
@@ -324,9 +316,7 @@ impl Http1Transaction for Server {
             } else if name == header::CONNECTION {
                 read_connection_line(&mut keep_alive, &mut saw_connection_close, &value);
             } else if name == header::EXPECT {
-                // According to https://datatracker.ietf.org/doc/html/rfc2616#section-14.20
-                // Comparison of expectation values is case-insensitive for unquoted tokens
-                // (including the 100-continue token)
+                // The 100-continue expectation is case-insensitive (RFC 9110 §10.1.1).
                 expect_continue = value.as_bytes().eq_ignore_ascii_case(b"100-continue");
             } else if name == header::UPGRADE {
                 // Upgrades are only allowed with HTTP/1.1
@@ -871,8 +861,7 @@ impl Server {
                 }
                 _ => (),
             }
-            //TODO: this should perhaps instead combine them into
-            //single lines, as RFC7230 suggests is preferable.
+            // Preserve field lines where coalescing depends on field semantics (RFC 9110 §5.3).
 
             // non-special write Name and Value
             debug_assert!(
@@ -1226,17 +1215,7 @@ impl Client {
         inc: &MessageHead<StatusCode>,
         method: &mut Option<Method>,
     ) -> Result<Option<(DecodedLength, bool)>, Parse> {
-        // According to https://tools.ietf.org/html/rfc7230#section-3.3.3
-        // 1. HEAD responses, and Status 1xx, 204, and 304 cannot have a body.
-        // 2. Status 2xx to a CONNECT cannot have a body.
-        // 3. Transfer-Encoding: chunked has a chunked body.
-        // 4. If multiple differing Content-Length headers or invalid, close connection.
-        // 5. Content-Length header has a sized body.
-        // 6. (irrelevant to Response)
-        // 7. Read till EOF.
-
-        // Every successful CONNECT switches to tunnel framing, including 204.
-        // Check it before ordinary bodyless responses so an upgrade is published.
+        // Check successful CONNECT first to publish even 204 tunnels (RFC 9112 §6.3).
         if *method == Some(Method::CONNECT) && inc.subject.is_success() {
             return Ok(Some((DecodedLength::ZERO, true)));
         }
@@ -1263,10 +1242,7 @@ impl Client {
         }
 
         if inc.headers.contains_key(header::TRANSFER_ENCODING) {
-            // https://tools.ietf.org/html/rfc7230#section-3.3.3
-            // If Transfer-Encoding header is present, and 'chunked' is
-            // not the final encoding, and this is a Request, then it is
-            // malformed. A server should respond with 400 Bad Request.
+            // A response with Transfer-Encoding and no final chunked coding ends at EOF (RFC 9112 §6.3).
             if inc.version == Version::HTTP_10 {
                 debug!("HTTP/1.0 cannot have Transfer-Encoding header");
                 Err(Parse::transfer_encoding_unexpected())

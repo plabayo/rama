@@ -278,7 +278,7 @@ where
 
         let msg = match self.io.parse::<T>(
             cx,
-            ParseContext {
+            &mut ParseContext {
                 req_method: &mut self.state.method,
                 h1_parser_config: self.state.h1_parser_config.clone(),
                 h1_max_headers: self.state.h1_max_headers,
@@ -663,13 +663,11 @@ where
     }
 
     pub(crate) fn write_head(&mut self, head: MessageHead<T::Outgoing>, body: Option<BodyLength>) {
-        let accepts_upgrade = T::accepts_upgrade(&head.subject, self.state.method.as_ref());
+        if T::is_server() && !T::accepts_upgrade(&head.subject, self.state.method.as_ref()) {
+            // Cancel the upgrade even if the HTTP response cannot be encoded.
+            self.state.upgrade = None;
+        }
         if let Some(encoder) = self.encode_head(head, body) {
-            if T::is_server() && !accepts_upgrade {
-                // A request only proposes an upgrade. Reject its promise when
-                // the response stays HTTP, including on a reusable connection.
-                self.state.upgrade = None;
-            }
             self.state.writing = if !encoder.is_eof() {
                 Writing::Body(encoder)
             } else if encoder.is_last() {

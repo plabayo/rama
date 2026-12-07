@@ -1644,6 +1644,7 @@ mod conn {
     use std::{
         assert_matches,
         convert::Infallible,
+        error::Error as _,
         io::{self, Read, Write},
         net::{SocketAddr, TcpListener},
         pin::Pin,
@@ -1686,7 +1687,7 @@ mod conn {
         header::{HeaderMap, HeaderName, HeaderValue},
         proto::h1::ext::{ReasonPhrase, informational::OnInformational},
     };
-    use rama_http_core::h2::Reason;
+    use rama_http_core::h2::{Error as H2Error, Reason, server::handshake as h2_handshake};
     use rama_net::{
         address::{HostWithPort, ProxyAddress, ProxyProtocol},
         client::EstablishedProxyRoute,
@@ -2985,6 +2986,67 @@ mod conn {
         future::poll_fn(|ctx| client.poll_ready(ctx))
             .await
             .expect("client should be open");
+    }
+
+    #[tokio::test]
+    async fn h2_response_body_reports_no_error_reset_before_end_stream() {
+        timeout(Duration::from_secs(5), async {
+            for content_length in [None, Some("10"), Some("3")] {
+                let (client_io, server_io, _) = setup_duplex_test_server();
+                let (reset_tx, reset_rx) = oneshot::channel();
+                let server = spawn(async move {
+                    let mut server = h2_handshake(ServiceInput::new(server_io)).await.unwrap();
+                    let (_request, mut respond) = server.accept().await.unwrap().unwrap();
+                    let mut response = Response::builder();
+                    if let Some(length) = content_length {
+                        response = response.header("content-length", length);
+                    }
+                    let mut stream = respond
+                        .send_response(response.body(()).unwrap(), false)
+                        .unwrap();
+                    stream.send_data(Bytes::from_static(b"abc"), false).unwrap();
+
+                    let reset = async move {
+                        reset_rx.await.unwrap();
+                        stream.send_reset(Reason::NO_ERROR);
+                    };
+                    let ((), result) =
+                        future::join(reset, poll_fn(|cx| server.poll_closed(cx))).await;
+                    result.unwrap();
+                });
+                let (mut client, connection) = conn::http2::Builder::new(WeakScope::detached())
+                    .handshake(ServiceInput::new(client_io))
+                    .await
+                    .unwrap();
+                let connection = spawn(connection);
+                let request = Request::get("https://localhost/")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let mut body = client.send_request(request).await.unwrap().into_body();
+                assert_eq!(
+                    body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                    "abc"
+                );
+                reset_tx.send(()).unwrap();
+                let error = body
+                    .frame()
+                    .await
+                    .expect("reset must reach the response body reader")
+                    .unwrap_err();
+                assert_eq!(
+                    error
+                        .source()
+                        .and_then(|cause| cause.downcast_ref::<H2Error>())
+                        .and_then(H2Error::reason),
+                    Some(Reason::NO_ERROR),
+                    "Content-Length {content_length:?}",
+                );
+                connection.abort();
+                server.abort();
+            }
+        })
+        .await
+        .expect("response body reset test timed out");
     }
 
     #[tokio::test]
