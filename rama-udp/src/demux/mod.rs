@@ -42,6 +42,7 @@ use crate::{
     SendDatagram, SharedQueueBudget,
     channel::budget::{Charge, QueueBudgets},
     meta::validate_slots,
+    sys,
 };
 
 mod budget;
@@ -290,8 +291,8 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                 received = buffer.recv(&mut self.socket) => {
                     let count = match received {
                         Ok(count) => count,
-                        Err(error) if error.is_destination_unreachable() => {
-                            tracing::trace!(%error, "ignored unreachable peer of an earlier reply");
+                        Err(error) if sys::is_datagram_receive_error(&error) => {
+                            tracing::trace!(%error, "ignored error of an earlier reply");
                             continue;
                         }
                         Err(error) => return Err(error),
