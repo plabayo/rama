@@ -55,7 +55,6 @@ main > h1 img { inline-size: 1.6rem; block-size: 1.8rem; }
     background: var(--surface);
     padding: var(--gutter);
 }
-.connection-overview { background: linear-gradient(120deg, #102214, var(--surface) 63%); }
 .endpoints {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

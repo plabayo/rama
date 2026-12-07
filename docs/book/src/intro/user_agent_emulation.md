@@ -144,7 +144,7 @@ exported profile, and the two packet captures are compared field by field with t
 embedded profile against a local `rama serve echo`, which reports per request whether its
 JA4 (TLS, also over QUIC) and JA4H fingerprints match the ones recorded for that profile.
 
-> 💡 At [Plabayo](https://plabayo.tech), we support the principle that
+> At [Plabayo](https://plabayo.tech), we support the principle that
 > [information wants to be free](https://en.wikipedia.org/wiki/Information_wants_to_be_free),
 > provided it is pursued ethically and within the bounds of applicable law.
 >

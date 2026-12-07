@@ -1,4 +1,4 @@
-# 🖥️ System-Wide Proxies
+# System-Wide Proxies
 
 While application-specific settings are great for developers, they don't scale well in a corporate or "daily driver" environment. This is where **System Proxies** come in. Instead of hunting down config files for every app, you define the proxy at the operating system level, creating a centralized "suggestion" for how all network traffic should behave.
 

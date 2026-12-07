@@ -66,7 +66,7 @@ pub(super) async fn get_consent() -> impl IntoResponse {
                 "rama-fp-layout=1; Max-Age=60; path=/; SameSite=Lax",
             ),
         ]),
-        page("🕵️ Fingerprint Consent", (), consent_body()),
+        page("Fingerprint Consent", (), consent_body()),
     )
 }
 
@@ -184,7 +184,7 @@ fn consent_body() -> impl IntoHtml {
                 ),
             ),
             p!(
-                "You can learn move about rama at in ",
+                "You can learn more about rama in ",
                 a!(href = "https://ramaproxy.org/book/", "the rama book"),
                 ". And the source code for this service is available at ",
                 a!(
@@ -330,7 +330,7 @@ pub(super) async fn get_landing(
     .await
     .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
     Ok(page(
-        "🧭 Site Visit",
+        "Site Visit",
         (),
         div!(
             id = "landing",
@@ -462,7 +462,7 @@ fn h2_report(h2: super::data::H2Report) -> impl IntoHtml {
 fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<Table>) {
     if let Some(pseudo) = h2_settings.http_pseudo_headers {
         tables.push(Table {
-            title: "🚗 H2 Pseudo Headers".to_owned(),
+            title: "H2 Pseudo Headers".to_owned(),
             rows: vec![("order".to_owned(), pseudo.iter().join(", "))],
         });
     }
@@ -470,7 +470,7 @@ fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<T
         for (index, early_frame) in early_frames.iter().enumerate() {
             tables.push(match early_frame {
                 h2::frame::EarlyFrame::Priority(priority) => Table {
-                    title: format!("🚗 H2 Early Frame #{} - priority", index + 1),
+                    title: format!("H2 Early Frame #{} - priority", index + 1),
                     rows: vec![
                         (
                             "stream id".to_owned(),
@@ -491,7 +491,7 @@ fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<T
                     ],
                 },
                 h2::frame::EarlyFrame::Settings(settings) => Table {
-                    title: format!("🚗 H2 Early Frame #{} - settings", index + 1),
+                    title: format!("H2 Early Frame #{} - settings", index + 1),
                     rows: {
                         let mut rows = Vec::with_capacity(9);
                         rows.push(("Flags".to_owned(), format!("{:?}", settings.flags)));
@@ -572,7 +572,7 @@ fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<T
                     },
                 },
                 h2::frame::EarlyFrame::WindowUpdate(window_update) => Table {
-                    title: format!("🚗 H2 Early Frame #{} - windows update", index + 1),
+                    title: format!("H2 Early Frame #{} - windows update", index + 1),
                     rows: vec![
                         (
                             "stream id".to_owned(),
@@ -766,11 +766,7 @@ pub(super) async fn form(
 
 fn form_top(show_form: bool) -> impl IntoHtml {
     (
-        a!(
-            href = "/report",
-            title = "Back to Home",
-            "🏠 Back to Home..."
-        ),
+        a!(href = "/report", "Back to the report"),
         if show_form {
             Some(div!(
                 id = "input",
@@ -1011,28 +1007,28 @@ impl From<TlsDisplayInfo> for Vec<Table> {
     fn from(info: TlsDisplayInfo) -> Self {
         let mut vec = Self::with_capacity(info.extensions.len() + 3);
         vec.push(Table {
-            title: "🆔 Ja4".to_owned(),
+            title: "Ja4".to_owned(),
             rows: vec![
                 ("TLS Client Fingerprint".to_owned(), info.ja4.hash),
                 ("Raw (Debug) String".to_owned(), info.ja4.full),
             ],
         });
         vec.push(Table {
-            title: "🆔 Peetprint".to_owned(),
+            title: "Peetprint".to_owned(),
             rows: vec![
                 ("hash".to_owned(), info.peet.hash),
                 ("full".to_owned(), info.peet.full),
             ],
         });
         vec.push(Table {
-            title: "🆔 Ja3".to_owned(),
+            title: "Ja3".to_owned(),
             rows: vec![
                 ("hash".to_owned(), info.ja3.hash),
                 ("full".to_owned(), info.ja3.full),
             ],
         });
         vec.push(Table {
-            title: "🔒 TLS Client Hello — Header".to_owned(),
+            title: "TLS Client Hello — Header".to_owned(),
             rows: vec![
                 ("Version".to_owned(), info.protocol_version),
                 ("Cipher Suites".to_owned(), info.cipher_suites.join(", ")),
@@ -1054,7 +1050,7 @@ impl From<TlsDisplayInfo> for Vec<Table> {
                 ));
             }
             vec.push(Table {
-                title: "🔒 TLS Client Hello — Extension".to_owned(),
+                title: "TLS Client Hello — Extension".to_owned(),
                 rows,
             });
         }
@@ -1065,7 +1061,7 @@ impl From<TlsDisplayInfo> for Vec<Table> {
 impl From<UserAgentInfo> for Table {
     fn from(info: UserAgentInfo) -> Self {
         Self {
-            title: "👤 User Agent Info".to_owned(),
+            title: "User Agent Info".to_owned(),
             rows: vec![
                 ("User Agent".to_owned(), info.user_agent),
                 ("Kind".to_owned(), info.kind.unwrap_or_default()),
@@ -1082,7 +1078,7 @@ impl From<UserAgentInfo> for Table {
 impl From<RequestInfo> for Table {
     fn from(info: RequestInfo) -> Self {
         Self {
-            title: "ℹ️ Request Info".to_owned(),
+            title: "Request Info".to_owned(),
             rows: vec![
                 ("Version".to_owned(), info.version),
                 ("Method".to_owned(), info.method),
@@ -1118,14 +1114,14 @@ fn geo_report(info: &IpGeoInfo) -> impl IntoHtml + use<> {
             .collect::<Vec<_>>()
     };
     let merged = Table {
-        title: format!("🌍 Geolocation ({})", info.ip),
+        title: format!("Geolocation ({})", info.ip),
         rows: rows(&info.location),
     };
     let sources = info
         .by_source
         .iter()
         .map(|source| Table {
-            title: format!("🌍 {}", source.label),
+            title: source.label.to_string(),
             rows: rows(&source.location),
         })
         .collect::<Vec<_>>();
@@ -1168,7 +1164,7 @@ fn geo_report(info: &IpGeoInfo) -> impl IntoHtml + use<> {
 impl From<DataSource> for Table {
     fn from(data_source: DataSource) -> Self {
         Self {
-            title: "📦 Data Source".to_owned(),
+            title: "Data Source".to_owned(),
             rows: vec![
                 ("Name".to_owned(), data_source.name),
                 ("Version".to_owned(), data_source.version),

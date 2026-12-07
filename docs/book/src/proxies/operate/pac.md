@@ -1,4 +1,4 @@
-# 🔀 Proxy Auto-Configuration (PAC)
+# Proxy Auto-Configuration (PAC)
 
 <div class="book-article-intro">
 <div>

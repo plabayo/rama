@@ -59,7 +59,7 @@ from `unpkg.com/template-for-polyfill`).
 
 ## Rama Support
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/http/service/web/response/struct.PartialUpdates.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/http/service/web/response/struct.PartialUpdates.html>
 
 Enable the `http` feature and the `html` feature (or even better `http-full` to cover it all),
 then use `PartialUpdates` together with the `marker()` helper from

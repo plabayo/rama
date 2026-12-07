@@ -351,28 +351,6 @@ main {
     text-align: center;
 }
 
-.eyebrow {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    margin-bottom: 0.9rem;
-    color: var(--rama-green-bright);
-    font-family: var(--font-mono);
-    font-size: 0.8rem;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-}
-
-.eyebrow::before {
-    content: "";
-    width: 0.5rem;
-    height: 0.5rem;
-    border-radius: 2px;
-    background: var(--rama-green);
-    box-shadow: 0 0 10px var(--rama-green);
-}
-
 .section-title {
     font-size: clamp(1.9rem, 3.6vw, 2.6rem);
     font-weight: 750;
@@ -464,13 +442,15 @@ main {
     text-decoration: none;
 }
 
+.hero-origin {
+    margin-bottom: 0.9rem;
+    color: var(--text-muted);
+    font-size: 0.95rem;
+}
+
 .hero-copy h1 .accent {
     display: block;
     color: var(--rama-green);
-    background: linear-gradient(90deg, var(--rama-green) 0%, var(--rama-green-bright) 60%, #9dffb0 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
 }
 
 .hero-lead {
@@ -610,29 +590,6 @@ main {
         0 0 0 1px rgba(255, 255, 255, 0.02) inset;
     font-family: var(--font-mono);
     overflow: hidden;
-}
-
-.stack-bar {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.7rem 1rem;
-    border-bottom: 1px solid var(--border);
-    color: var(--text-dim);
-    font-size: 0.78rem;
-}
-
-.stack-bar .dots {
-    display: flex;
-    gap: 0.35rem;
-    margin-inline-end: 0.5rem;
-}
-
-.stack-bar .dots span {
-    width: 0.6rem;
-    height: 0.6rem;
-    border-radius: 50%;
-    background: var(--border-strong);
 }
 
 .stack-tabs {
@@ -820,15 +777,9 @@ main {
 }
 
 .highlights strong {
-    display: flex;
-    align-items: center;
-    gap: 0.55rem;
+    display: block;
     margin-bottom: 0.35rem;
     font-size: 1.02rem;
-}
-
-.highlights strong .icon {
-    font-size: 1.1rem;
 }
 
 .highlights span {
@@ -863,10 +814,7 @@ main {
 
 .usecase-tag {
     color: var(--rama-green-bright);
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: 0.9rem;
 }
 
 .usecase h3 {
@@ -939,7 +887,7 @@ main {
     letter-spacing: -0.015em;
 }
 
-.partner-copy > p:not(.eyebrow) {
+.partner-copy > p {
     max-width: 44rem;
     margin-top: 0.75rem;
     color: var(--text-muted);
@@ -1008,20 +956,7 @@ main {
 }
 
 .start-card h3 {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
     font-size: 1.4rem;
-}
-
-.start-card h3 .tag {
-    padding: 0.15rem 0.5rem;
-    border-radius: 6px;
-    background: rgba(0, 200, 0, 0.1);
-    color: var(--rama-green-bright);
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    font-weight: 600;
 }
 
 .start-card > p {
@@ -1208,18 +1143,6 @@ main {
     gap: 0.7rem;
     font-size: 1.12rem;
     color: var(--text);
-}
-
-.feature-card h3 .icon {
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    width: 2.3rem;
-    height: 2.3rem;
-    border-radius: 10px;
-    background: rgba(0, 200, 0, 0.09);
-    border: 1px solid rgba(0, 200, 0, 0.22);
-    font-size: 1.15rem;
 }
 
 .feature-card p {
@@ -1671,8 +1594,7 @@ main {
     max-width: 46rem;
     margin: 1.5rem auto 0;
     padding: 1.25rem 1.5rem;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius);
+    border-inline-start: 2px solid var(--border-strong);
     color: var(--text-muted);
 }
 
@@ -2224,17 +2146,6 @@ main {
         animation: nudge 2.4s var(--ease-smooth) infinite;
     }
 
-    .eyebrow::before {
-        animation: blink 2.4s steps(2, jump-none) infinite;
-    }
-
-    @supports (animation-timeline: view()) {
-        .reveal {
-            animation: reveal linear both;
-            animation-timeline: view();
-            animation-range: entry 0% entry 40%;
-        }
-    }
 }
 
 @keyframes stage-in {
@@ -2277,18 +2188,5 @@ main {
     }
     30% {
         translate: 0 3px;
-    }
-}
-
-@keyframes blink {
-    50% {
-        opacity: 0.35;
-    }
-}
-
-@keyframes reveal {
-    from {
-        opacity: 0;
-        transform: translateY(24px);
     }
 }

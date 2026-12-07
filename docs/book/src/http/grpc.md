@@ -72,7 +72,7 @@ another transport layer.
 
 ## Rama Support
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/http/grpc/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/http/grpc/index.html>
 
 Rama provides gRPC support through [`rama-grpc`](https://crates.io/crates/rama-grpc), re-exported from the main `rama` crate behind the appropriate feature flags.
 

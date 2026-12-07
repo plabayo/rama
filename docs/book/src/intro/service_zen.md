@@ -1,6 +1,6 @@
-# 🧘 Zen of Services
+# Zen of Services
 
-In case reading the ["🗼 Services all the way down 🐢"](./services_all_the_way_down.md) was your first introduction to [services][service],
+In case reading the ["Services all the way down"](./services_all_the_way_down.md) was your first introduction to [services][service],
 and even if you have no extensive experience with it yet, working
 with the concept of services as your architectural backbone might still
 be hard to grasp or do.
@@ -20,7 +20,7 @@ where you do find clarifications, answers and improvements yourself.
 
 ## Tips and Tricks
 
-### 💥 Avoid recursive service stacking
+### Avoid recursive service stacking
 
 In rama there are service implementations for [`Either`] (allowing you to
 provide alternative implementations for two or more services),
@@ -43,7 +43,7 @@ So what is the solution? Make it possible to allow your middlewares to function
 as identity layers (`()`). E.g. [a Limit layer] could be configured to also limit nothing at all. This way your type remains the same while still
 allowing your layer to be optional depending on something like a `cli` flag.
 
-### 🛞 Stacks of services, not a service of stacks.
+### Stacks of services, not a service of stacks.
 
 In your attempt to make a (layer) service as useful as possible it can be
 attractive to put a lot of configurations in your layer. Perhaps even

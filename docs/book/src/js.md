@@ -8,7 +8,7 @@ you did not write, from async Rust, without letting it take down the process.
 `rama::js` is Rama's embedded JavaScript runtime for that job. It is available with
 the `js` feature.
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/js/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/js/index.html>
 
 ## Runtimes and workers
 

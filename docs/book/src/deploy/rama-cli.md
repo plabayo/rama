@@ -150,7 +150,7 @@ speak HTTP/3 next to HTTP/1.1 and h2: browsers find it through `Alt-Svc`, and
 
 ### Echo service
 
-🔁 <https://echo.ramaproxy.org/> accepts HTTP requests and returns information
+<https://echo.ramaproxy.org/> accepts HTTP requests and returns information
 about the TLS and HTTP request data received by the server.
 
 ```bash
@@ -227,7 +227,7 @@ cargo binstall rama-cli@0.4.0
 
 #### MacOS
 
-On 🍎 MacOS you can also install the `rama` binary using [HomeBrew](https://brew.sh/):
+On MacOS you can also install the `rama` binary using [HomeBrew](https://brew.sh/):
 
 ```
 brew install plabayo/rama/rama
@@ -276,7 +276,7 @@ curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/instal
 
 The `rama` "cli" is also available as a docker image:
 
-> 🔗 <https://hub.docker.com/r/glendc/rama>
+> <https://hub.docker.com/r/glendc/rama>
 
 ```
 docker pull glendc/rama:latest

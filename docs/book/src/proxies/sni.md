@@ -1,4 +1,4 @@
-# 🔓 SNI Proxies
+# SNI Proxies
 
 <div class="book-article-intro">
     <img src="../img/proxy_llama_tls.jpeg" alt="artistical representation of rama TLS Termination proxy as llama unlocking cargo to move it forward unprotected">

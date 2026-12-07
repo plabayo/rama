@@ -1,4 +1,4 @@
-🦙 **rama** (ラマ) is a modular Rust framework for building network clients,
+**rama** (ラマ) is a modular Rust framework for building network clients,
 servers, proxies, and gateways.
 
 A [`Service`] handles an input, such as a connection or an HTTP request. A

@@ -12,7 +12,7 @@ There is much to unpack in this tagline. You can learn more about [why we built 
 
 > Empowering: giving someone the authority or power to do something.
 
-Rama is a framework with 🔋 batteries included, as detailed in [the preface of this book](./preface.md). We made this choice for two reasons:
+Rama is a framework with batteries included, as detailed in [the preface of this book](./preface.md). We made this choice for two reasons:
 
 1. It helps us validate Rama's overall architecture and design
 2. It prevents repetitive coding of similar logic, allowing us to focus primarily on business logic

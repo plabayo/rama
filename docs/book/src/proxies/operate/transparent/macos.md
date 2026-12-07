@@ -1,4 +1,4 @@
-# 🍎 Operating Transparent Proxies on macOS
+# Operating Transparent Proxies on macOS
 
 On macOS, transparent proxying is implemented using Apple's **Network Extension** framework. Unlike Linux, where you directly manipulate packet flow using firewall rules, macOS provides a structured, system-managed environment for intercepting and handling traffic.
 

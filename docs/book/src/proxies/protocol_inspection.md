@@ -1,4 +1,4 @@
-# 🔍 Protocol Inspection
+# Protocol Inspection
 
 <div class="book-article-intro">
     <img src="../img/rama_inspect.jpg" alt="artistical representation of rama protocol inspection as llama examining packages with a magnifying glass">

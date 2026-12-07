@@ -23,7 +23,7 @@
     <meta property="og:site_name" content="ramaproxy.org" />
     <meta property="og:image" content="https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg" />
 
-    <link rel="stylesheet" href="static/style.css?v=20261109" />
+    <link rel="stylesheet" href="static/style.css?v=20261207" />
     <script src="static/site.js?v=20261109" defer></script>
 </head>
 
@@ -60,13 +60,13 @@
         <section class="home-hero" aria-labelledby="hero">
             <div class="container hero-grid">
                 <div class="hero-copy">
-                    <p class="eyebrow">An open source project by <a href="https://plabayo.tech">Plabayo BV</a></p>
+                    <p class="hero-origin">An open source project by <a href="https://plabayo.tech">Plabayo BV</a></p>
                     <h1 id="hero"><a href="#hero">Build network services <span class="accent">without limitations.</span></a></h1>
                     <p class="hero-lead">
                         Rama® is a modular service framework for Rust that gives you programmable control over your entire network stack.
                     </p>
                     <p class="hero-sub">
-                        Build production-ready proxies, servers, clients, API gateways, traffic inspection tools, and custom network services using composable building blocks instead of rigid abstractions.
+                        Build proxies, servers, clients, API gateways and traffic inspection tools from building blocks you compose yourself.
                     </p>
 
                     <div class="cta-row">
@@ -84,10 +84,6 @@
                 </div>
 
                 <figure class="stack-demo" aria-label="Example stacks you can compose with rama">
-                    <div class="stack-bar" aria-hidden="true">
-                        <span class="dots"><span></span><span></span><span></span></span>
-                        <span>services all the way down</span>
-                    </div>
                     <ul class="stack-tabs" aria-label="Pick an example stack">
                         <li><button type="button" data-scene="0" aria-pressed="true">mitm proxy</button></li>
                         <li><button type="button" data-scene="1" aria-pressed="false">h3 mitm</button></li>
@@ -127,21 +123,21 @@
         </section>
 
         <section class="container section" aria-label="Highlights">
-            <ul class="highlights reveal">
+            <ul class="highlights">
                 <li>
-                    <strong><span class="icon" aria-hidden="true">🧩</span> Composable</strong>
+                    <strong>Composable</strong>
                     <span>Services and layers all the way down. Keep what fits, swap out the rest.</span>
                 </li>
                 <li>
-                    <strong><span class="icon" aria-hidden="true">🦀</span> Rust &amp; Tokio native</strong>
+                    <strong>Rust &amp; Tokio native</strong>
                     <span>Async from the socket up, with blocking boundaries when you need them.</span>
                 </li>
                 <li>
-                    <strong><span class="icon" aria-hidden="true">🏭</span> Production proven</strong>
-                    <span>Already trusted in production for network security, routing, and data extraction.</span>
+                    <strong>Used in production</strong>
+                    <span>For network security, routing, API gateways and data extraction.</span>
                 </li>
                 <li>
-                    <strong><span class="icon" aria-hidden="true">🦙</span> Open source</strong>
+                    <strong>Open source</strong>
                     <span>Dual-licensed under MIT and Apache 2.0, built in the open by Plabayo.</span>
                 </li>
             </ul>
@@ -150,17 +146,16 @@
 
         <section class="container section" aria-labelledby="why">
             <div class="section-head centered">
-                <p class="eyebrow">Why rama</p>
                 <h2 id="why" class="section-title"><a href="#why">Why teams build on Rama</a></h2>
                 <p class="section-lead">
                     Off-the-shelf proxies and web servers work until the network stack becomes part of your product.
                     Rama gives you the building blocks to build exactly the stack you need, plug in your own modules,
-                    and keep every decision in code, in a language that empowers you: Rust.
+                    and keep every decision in Rust code.
                 </p>
             </div>
 
             <div class="usecase-grid">
-                <article class="usecase reveal">
+                <article class="usecase">
                     <p class="usecase-tag">for security vendors &amp; platform teams</p>
                     <h3>Own the traffic you need to secure</h3>
                     <p class="usecase-pitch">Security products need to see and steer traffic, often on the device itself. Rama gives you the whole stack, from transparent capture to TLS interception, as modules you compose and extend in Rust. Firewall rules, routing and setup become your code, not the config file of someone else's proxy.</p>
@@ -173,7 +168,7 @@
                     </ul>
                     <a class="more" href="https://ramaproxy.org/book/proxies/mitm.html">Explore MITM proxies <span class="arrow" aria-hidden="true">→</span></a>
                 </article>
-                <article class="usecase reveal">
+                <article class="usecase">
                     <p class="usecase-tag">for researchers &amp; data teams</p>
                     <h3>Look like a browser, without running one</h3>
                     <p class="usecase-pitch">Collecting public data at scale with headless browsers is slow and expensive. Rama clients emulate real browsers down to their TLS and HTTP fingerprints, rotate through upstream proxies and process what comes back, all from lean async Rust.</p>
@@ -186,7 +181,7 @@
                     </ul>
                     <a class="more" href="https://ramaproxy.org/book/intro/user_agent_emulation.html">Read about UA emulation <span class="arrow" aria-hidden="true">→</span></a>
                 </article>
-                <article class="usecase reveal">
+                <article class="usecase">
                     <p class="usecase-tag">for teams running their own services</p>
                     <h3>Run your edge, end to end</h3>
                     <p class="usecase-pitch">Serve your services from the socket to the response, with security you control at every layer: certificates, client fingerprints and bot defence included. Keep a PHP app running behind the same binary, as the only backend or as a fallback while you migrate.</p>
@@ -201,14 +196,13 @@
                 </article>
             </div>
 
-            <aside class="partner-band reveal" aria-labelledby="partner">
+            <aside class="partner-band" aria-labelledby="partner">
                 <div class="partner-copy">
-                    <p class="eyebrow">Commercial partnerships</p>
                     <h3 id="partner">Build it together with the people behind Rama</h3>
                     <p>
-                        Everything in Rama is built for production from day one. Our partner relationships are a win-win:
-                        we develop new features and improve existing ones with your priorities in mind, shaped by real-world
-                        production use right from the start. You get the stack you need, and Rama gets sharper for everyone.
+                        Plabayo can help your team migrate an existing system to Rama or build your first project on it.
+                        We also offer maintenance, code audits and training. Partnerships fund Rama and shape its
+                        development: what we fix and build for your production use reaches everyone using the framework.
                     </p>
                 </div>
                 <div class="partner-actions">
@@ -217,7 +211,7 @@
                 </div>
                 <ul class="partner-points">
                     <li>Your priorities on the roadmap</li>
-                    <li>Production-grade from day one</li>
+                    <li>Maintenance, code audits and training</li>
                     <li>Direct access to the maintainers</li>
                 </ul>
             </aside>
@@ -225,18 +219,16 @@
 
         <section class="container section" aria-labelledby="installation">
             <div class="section-head centered">
-                <p class="eyebrow">Two ways to use rama</p>
                 <h2 id="installation" class="section-title"><a href="#installation">Get Started with Rama</a></h2>
                 <p class="section-lead">
-                    Choose your preferred installation method. Either add Rama as a framework dependency to your Rust
-                    project for maximum flexibility and control, or install the pre-built Rama CLI binary for immediate
-                    use as a standalone tool without writing code.
+                    Add Rama as a dependency to build your own network services in Rust, or install the Rama CLI to
+                    use it from the terminal without writing code.
                 </p>
             </div>
 
             <div class="start-grid">
-                <article class="start-card reveal">
-                    <h3>As a framework <span class="tag">library</span></h3>
+                <article class="start-card">
+                    <h3>As a framework</h3>
                     <p>Use Rama as the foundation of your own codebase. Add it as a dependency to your Rust project:</p>
                     <button class="copy-button" type="button" data-copy="cargo add rama">
                         <span class="cmd">cargo add rama</span>
@@ -283,8 +275,8 @@
                     <a class="more" href="https://github.com/plabayo/rama/tree/main/examples#rama-examples">Browse all 100+ examples <span class="arrow" aria-hidden="true">→</span></a>
                 </article>
 
-                <article class="start-card reveal">
-                    <h3>As a CLI <span class="tag">binary</span></h3>
+                <article class="start-card">
+                    <h3>As a CLI</h3>
                     <p>Run the Rama CLI for traffic inspection, intelligence gathering, tunneling, and network diagnostics, without writing any code.</p>
                     <button class="copy-button" type="button"
                         data-copy="curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash">
@@ -326,7 +318,6 @@
 
         <section class="container section" aria-labelledby="features">
             <div class="section-head">
-                <p class="eyebrow">What you can build</p>
                 <h2 id="features" class="section-title"><a href="#features">Framework Properties</a></h2>
                 <p class="section-lead">
                     Proxies, servers and clients are all made from the same building blocks, so you can combine them
@@ -334,8 +325,8 @@
                 </p>
             </div>
             <div class="features-grid">
-<article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🚦</span>Proxies</h3>
+<article class="feature-card">
+                    <h3>Proxies</h3>
                     <p>Build reverse proxies, TLS termination proxies, HTTP(S) proxies, SOCKS5 proxies, SNI proxies,
                         MITM proxies, transparent proxies and distortion proxies. Or combine them, as they are all made
                         from the same building blocks.</p>
@@ -343,40 +334,40 @@
                         <a href="https://ramaproxy.org/book/proxies/intro.html">Explore Proxies <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🌐</span>Web Services</h3>
+                <article class="feature-card">
+                    <h3>Web Services</h3>
                     <p>Web servers, REST APIs, static content, WebSockets, SSE and gRPC, served over HTTP/1.1, H2 or
                         H3. Built on <a href="https://tokio.rs">Tokio</a>.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/web_servers.html">Build Web Services <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🧑‍💻</span>HTTP Clients</h3>
+                <article class="feature-card">
+                    <h3>HTTP Clients</h3>
                     <p>HTTP clients for HTTP/1.1, H2 and H3, with User-Agent emulation, upstream proxy support and
                         a connector stack you can change at every layer.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/http/http_clients.html">Create HTTP Clients <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🔌</span>Modular Architecture</h3>
+                <article class="feature-card">
+                    <h3>Modular Architecture</h3>
                     <p>Pick and choose components from TCP, UDP and QUIC up to TLS, DNS and HTTP. Services and
                         layers all the way down, so you compose exactly the stack you need.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/intro/services_all_the_way_down.html">Discover Architecture <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🔎</span>Traffic Inspection</h3>
+                <article class="feature-card">
+                    <h3>Traffic Inspection</h3>
                     <p>Capture, inspect and intercept HTTP, WebSocket and TLS traffic, with HAR export. Use it as a
                         library or through the MITM proxy and its web UI in the <code>rama</code> CLI.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/proxies/protocol_inspection.html">Inspect Traffic <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🧭</span>Proxy Routing</h3>
+                <article class="feature-card">
+                    <h3>Proxy Routing</h3>
                     <p>Follow the system proxy settings on macOS, iOS, Windows and Linux, respect
                         <code>HTTP_PROXY</code> and <code>NO_PROXY</code>, or evaluate PAC scripts to decide how each
                         request leaves the machine.</p>
@@ -384,8 +375,8 @@
                         <a href="https://ramaproxy.org/book/proxies/operate/system.html">Route via Proxies <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">📊</span>Telemetry</h3>
+                <article class="feature-card">
+                    <h3>Telemetry</h3>
                     <p>Tracing and metrics using <a href="https://tracing.rs/tracing/">tracing</a> and <a
                             href="https://opentelemetry.io">OpenTelemetry</a>, plus <a
                             href="https://ramaproxy.org/book/dial9.html">dial9</a> runtime telemetry to see what
@@ -395,40 +386,40 @@
                         <a href="https://ramaproxy.org/book/intro/telemetry.html">Monitor Services <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🔍</span>Fingerprinting</h3>
+                <article class="feature-card">
+                    <h3>Fingerprinting</h3>
                     <p>JA3, JA4, JA4H, PeetPrint and Akamai H2 fingerprints for the TLS and HTTP layers. Useful for
                         emulation, bot detection and security testing.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/intro/user_agent.html#fingerprinting">UA Fingerprinting <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🖥️</span>Platform Integrations</h3>
+                <article class="feature-card">
+                    <h3>Platform Integrations</h3>
                     <p>Transparent proxies on Apple devices via Network Extension, on Windows via WFP and on Linux
                         via TPROXY. XPC for Apple IPC.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/proxies/operate/transparent.html">Transparent Proxies <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🚀</span>Async Core, Blocking Boundaries</h3>
+                <article class="feature-card">
+                    <h3>Async Core, Blocking Boundaries</h3>
                     <p>Everything is async and built on <a href="https://tokio.rs">Tokio</a>. When synchronous code
                         needs it, you can put a blocking API in front of the same service stack.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/why_rama.html">Why Rama <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">🛡️</span>Type-Safe</h3>
+                <article class="feature-card">
+                    <h3>Type-Safe</h3>
                     <p>Rust's type system helps you build network services that are easier to maintain, and catches
                         a lot of errors at compile time.</p>
                     <div class="card-link">
                         <a href="https://ramaproxy.org/book/rust.html">Built with Rust <span class="arrow" aria-hidden="true">→</span></a>
                     </div>
                 </article>
-                <article class="feature-card reveal">
-                    <h3><span class="icon" aria-hidden="true">📦</span>Binary</h3>
+                <article class="feature-card">
+                    <h3>Binary</h3>
                     <p>
                         Use Rama as a standalone CLI tool. HTTP client, DNS resolving, TLS probes, proxies, echo and
                         test services, all without writing any code.
@@ -443,7 +434,6 @@
         <section class="container section" aria-labelledby="modularity">
             <div class="modularity">
                 <div class="modularity-head">
-                    <p class="eyebrow">How it works</p>
                     <h2 id="modularity" class="section-title"><a href="#modularity">Built for Modularity</a></h2>
                     <p class="section-lead">
                         Rama is built around a service model where services are fallible async methods that can be stacked,
@@ -540,7 +530,6 @@
 
         <section class="container section" aria-labelledby="features-table">
             <div class="section-head">
-                <p class="eyebrow">Everything in the box</p>
                 <h2 id="features-table" class="section-title"><a href="#features-table">Batteries Included</a></h2>
                 <p class="section-lead">Every item links to its documentation or an example.</p>
                 <p class="legend">
@@ -965,17 +954,15 @@
             </div>
 
             <div class="feature-notes">
-                <h3>🗒️ Note</h3>
-                <p>Items marked as on our radar have no immediate plans. Please <a
-                        href="https://github.com/plabayo/rama/issues">open an issue</a> to request a feature if
-                    you have an immediate need for it. Please add sufficient motivation/reasoning and consider <a
-                        href="https://ramaproxy.org/book/sponsor.html">becoming a sponsor</a> to help accelerate its
-                    priority.</p>
+                <h3>On our radar</h3>
+                <p>Items on our radar are not planned yet. If you need one, <a
+                        href="https://github.com/plabayo/rama/issues">open an issue</a> and describe your use case.
+                    <a href="https://ramaproxy.org/book/sponsor.html">Sponsoring</a> helps us get to it sooner.</p>
             </div>
         </section>
 
         <section class="container section" aria-labelledby="sponsors">
-            <div class="sponsors reveal">
+            <div class="sponsors">
                 <h2 id="sponsors" class="section-title"><a href="#sponsors">Supported by</a></h2>
                 <div class="sponsor-logos">
 <a href="https://fly.io" aria-label="Fly.io">
@@ -1111,23 +1098,23 @@
             </div>
 
             <nav class="links" aria-label="Resources">
-                <a href="https://ramaproxy.org/book/" class="link-card">📚 Rama Book</a>
-                <a href="https://docs.rs/rama/latest/rama/" class="link-card">📖 Rama Rust docs</a>
-                <a href="https://discord.ramaproxy.org" class="link-card">💬 Discord</a>
-                <a href="https://crates.io/crates/rama" class="link-card">📦 Crates.io</a>
-                <a href="https://fp.ramaproxy.org" class="link-card">🔍 Fingerprinting</a>
+                <a href="https://ramaproxy.org/book/" class="link-card">Rama Book</a>
+                <a href="https://docs.rs/rama/latest/rama/" class="link-card">Rama Rust docs</a>
+                <a href="https://discord.ramaproxy.org" class="link-card">Discord</a>
+                <a href="https://crates.io/crates/rama" class="link-card">Crates.io</a>
+                <a href="https://fp.ramaproxy.org" class="link-card">Fingerprinting</a>
             </nav>
         </section>
 
         <section class="container section" aria-labelledby="netstackfm">
-            <div class="netstackfm reveal">
+            <div class="netstackfm">
                 <h2 id="netstackfm" class="section-title">
-                    <a href="#netstackfm">🎙️ If you like Rama, you might also like Netstack.FM</a>
+                    <a href="#netstackfm">If you like Rama, you might also like Netstack.FM</a>
                 </h2>
                 <div class="netstackfm-inner">
                     <p class="netstackfm-tagline">
-                        <strong>Netstack.FM</strong> is a podcast about networking, Rust, and everything in between —
-                        exploring the stack from protocols and packet flows to the people and projects building the modern internet.
+                        <strong>Netstack.FM</strong> is a podcast about networking, Rust, and everything in between: protocols,
+                        packet flows, and the people and projects building the internet.
                     </p>
                     <p>
                         Visit <a href="https://netstack.fm">Netstack.FM</a> for more information about the podcast and all its episodes.
@@ -1187,7 +1174,7 @@
                 <p>© 2022&nbsp;&mdash;&nbsp;2026 <a href="https://plabayo.tech">Plabayo</a>. Rama® is dual-licensed under <a
                         href="https://github.com/plabayo/rama/blob/main/LICENSE-MIT">MIT</a> and <a
                         href="https://github.com/plabayo/rama/blob/main/LICENSE-APACHE">Apache 2.0</a>.</p>
-                <p>🦙 Made with love for and by the Rust community.</p>
+                <p>Made with love for and by the Rust community.</p>
                 <p><a href="trademark.html">rama® is a trademark</a> of <a href="https://plabayo.tech">Plabayo</a>.</p>
             </div>
         </div>

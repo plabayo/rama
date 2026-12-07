@@ -39,7 +39,7 @@ Podcasting 2.0 namespace, Media RSS, Dublin Core, DCMI Metadata Terms) are liste
 
 ## Rama Support
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/http/protocols/rss/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/http/protocols/rss/index.html>
 
 Enable the `rss` feature on the mono `rama` crate (or `http-full`, which pulls
 it in). Everything lives under `rama::http::protocols::rss`.

@@ -123,7 +123,7 @@ The `ws_over_h3` example shows both sides.
 
 ## Rama Support
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/http/ws/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/http/ws/index.html>
 
 With Rama's `ws` or `http-full` feature enabled, full WebSocket support is built-in for both
 [**servers**](../web_servers.md) and [**clients**](./http_clients.md). You can:

@@ -1,4 +1,4 @@
-# 🚦 Limits: concurrency, rate & bandwidth
+# Limits: concurrency, rate & bandwidth
 
 Rama gives you three distinct kinds of limits, all composable with the
 same [service stack](./service_stack.md) machinery:

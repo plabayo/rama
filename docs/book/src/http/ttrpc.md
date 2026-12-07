@@ -7,7 +7,7 @@ and a status model. It drops the HTTP/2 substrate in favour of a small
 length-prefixed frame directly on the byte stream. It is therefore a sibling to
 [gRPC](./grpc.md), not a flavour of HTTP.
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/ttrpc/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/ttrpc/index.html>
 
 Rama ships it as its own crate pair, mirroring the gRPC ones:
 [`rama-ttrpc`](https://crates.io/crates/rama-ttrpc) (runtime) and

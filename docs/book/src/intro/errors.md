@@ -1,4 +1,4 @@
-# 🚫 Errors
+# Errors
 
 > The greatest mistake is to imagine that we never err.
 > — *Thomas Carlyle*.

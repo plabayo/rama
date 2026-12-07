@@ -1,4 +1,4 @@
-# ☀️ State
+# State
 
 To recap, [`Service::serve`] takes `&self` and an `Input`, and returns a `Send` future
 that resolves to a `Result<Self::Output, Self::Error>`:

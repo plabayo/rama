@@ -1,4 +1,4 @@
-# 🕵️‍♀️ Distortion proxies
+# Distortion proxies
 
 <div class="book-article-intro">
     <img src="../img/proxy_llama_distort.jpeg" alt="artistical representation of rama distort proxy as llama desguised as human in badly masked environment">

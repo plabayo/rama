@@ -1,4 +1,4 @@
-# 🐕 dial9
+# dial9
 
 [dial9] records Tokio scheduling and rama protocol activity for offline diagnostics.
 Enable rama's optional Dial9 support and attach an application-owned recorder.

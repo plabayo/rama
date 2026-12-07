@@ -3,7 +3,7 @@
 <div class="book-article-intro">
     <img src="./img/rama_intro.jpeg" alt="llama teaching a class of crabs">
     <div>
-        🦙 rama® (ラマ) is a modular service framework for the 🦀 Rust language
+        rama® (ラマ) is a modular service framework for the Rust language
         that provides a cohesive foundation for building network clients,
         servers, proxies, and combinations thereof.
         The reasons behind the creation of rama can be read in <a href="https://ramaproxy.org/book/why_rama.html">the "Why Rama" chapter</a>.
@@ -20,23 +20,23 @@ And of course as a reminder, if you want to use Rama but are still learning Rust
 
 ## Index
 
-- [🗼 Services all the way down 🐢](./intro/services_all_the_way_down.md)
+- [Services all the way down](./intro/services_all_the_way_down.md)
 - [Service Stack](./intro/service_stack.md)
-- [🍔 Middlewares and ☘️ Leaf Services](./intro/terminology.md)
+- [Middlewares and Leaf Services](./intro/terminology.md)
 - [Network Layers](./intro/network_layers.md)
-- [🚦 Limits: concurrency, rate & bandwidth](./intro/limits.md)
+- [Limits: concurrency, rate & bandwidth](./intro/limits.md)
 - [Graceful scopes](./intro/graceful.md)
-- [⛌ Service Branches](./intro/service_branches.md)
-- [☀️ State](./intro/state.md)
-- [🧱 Modular](./intro/modular.md)
-- [🚚 Dynamic Dispatch](./intro/dynamic_dispatch.md)
-- [🚫 Errors](./intro/errors.md)
-- [🧘 Zen of Services](./intro/service_zen.md)
-- [🔭 Telemetry](./intro/telemetry.md)
-- [👤 User Agent](./intro/user_agent.md)
+- [Service Branches](./intro/service_branches.md)
+- [State](./intro/state.md)
+- [Modular](./intro/modular.md)
+- [Dynamic Dispatch](./intro/dynamic_dispatch.md)
+- [Errors](./intro/errors.md)
+- [Zen of Services](./intro/service_zen.md)
+- [Telemetry](./intro/telemetry.md)
+- [User Agent](./intro/user_agent.md)
     - [User Agent Emulation](./intro/user_agent_emulation.md)
-    - [🎯 Capturing your own profiles](./intro/user_agent_capture.md)
-- [🏗 Patterns used inside rama](./intro/patterns.md)
+    - [Capturing your own profiles](./intro/user_agent_capture.md)
+- [Patterns used inside rama](./intro/patterns.md)
 
 ## Rama 101: Blog Series
 

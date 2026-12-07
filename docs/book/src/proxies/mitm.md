@@ -1,4 +1,4 @@
-# 🔎 MITM Proxies
+# MITM Proxies
 
 <div class="book-article-intro">
     <img src="../img/proxy_llama_mitm.jpeg" alt="artistic representation of rama MITM proxy as llama snooping into cargo packages">

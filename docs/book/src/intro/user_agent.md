@@ -1,4 +1,4 @@
-# 👤 User Agent
+# User Agent
 
 > On the Web, a user agent is a software agent responsible for retrieving and
 > facilitating end-user interaction with Web content. This includes all web browsers,
@@ -14,8 +14,8 @@ Rama offers support to:
 
 More Information:
 
-* ⛰️ The source code for User Agent (UA) support can be found at <https://github.com/plabayo/rama/tree/main/rama-ua/src>;
-* 📖 and the edge documentation for it can be found at <https://ramaproxy.org/docs/rama/ua/index.html>.
+* The source code for User Agent (UA) support can be found at <https://github.com/plabayo/rama/tree/main/rama-ua/src>;
+* and the edge documentation for it can be found at <https://ramaproxy.org/docs/rama/ua/index.html>.
 
 ## Fingerprinting
 
@@ -29,9 +29,9 @@ These fingerprints are layered and are generated on:
 
 By use of [upstream proxies](https://ramaproxy.org/docs/rama/proxy/trait.ProxyDB.html) and [distort proxies](../proxies/distort.md) you can effectively emulate the more common User Agents (UA), desired physical location and user profile.
 
-Rama's UA emulation capabilities are powered by [its automated fingerprinting service](https://github.com/plabayo/rama/blob/main/rama-fp/browserstack/main.py) that is publicly available at <https://fp.ramaproxy.org/>. This infrastructure is sponsored by 💖 <https://fly.io/> and 💖 [BrowserStack](https://www.browserstack.com/). You can run the same service yourself to profile the browsers and apps you care about: see [Capturing your own profiles](./user_agent_capture.md).
+Rama's UA emulation capabilities are powered by [its automated fingerprinting service](https://github.com/plabayo/rama/blob/main/rama-fp/browserstack/main.py) that is publicly available at <https://fp.ramaproxy.org/>. This infrastructure is sponsored by <https://fly.io/> and [BrowserStack](https://www.browserstack.com/). You can run the same service yourself to profile the browsers and apps you care about: see [Capturing your own profiles](./user_agent_capture.md).
 
-> 🔁 <https://echo.ramaproxy.org/> is another service publicly exposed.
+> <https://echo.ramaproxy.org/> is another service publicly exposed.
 > In contrast to the Fingerprinting Service it is aimed at developers
 > and allows you to send any http request you wish in order to get an insight
 > on the Tls Info and Http Request Info the server receives

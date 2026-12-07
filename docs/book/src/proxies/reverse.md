@@ -1,4 +1,4 @@
-# 🚦 Reverse proxies
+# Reverse proxies
 
 <div class="book-article-intro">
     <img src="../img/proxy_llama_reverse.jpeg" alt="artistical representation of rama reverse proxy as llama directing traffic">

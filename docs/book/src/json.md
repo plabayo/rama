@@ -8,7 +8,7 @@ gives an untrusted peer control over how much you buffer.
 Rama's JSON support works on the byte stream instead. It reads JSON in chunks as
 they arrive, matches values by JSONPath, and forwards everything else as it goes.
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/json/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/json/index.html>
 
 `rama::json` is available with the default `std` feature. The HTTP layers described
 below need the `http` feature.

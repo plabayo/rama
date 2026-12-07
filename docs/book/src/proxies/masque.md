@@ -1,4 +1,4 @@
-# 🎭 MASQUE proxies
+# MASQUE proxies
 
 MASQUE brings UDP and IP tunnelling to HTTP proxies. It is useful when traffic
 cannot travel through an ordinary TCP `CONNECT` tunnel: HTTP/3 is one example,

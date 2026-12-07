@@ -91,7 +91,7 @@ For runnable examples see:
 >
 > — <https://data-star.dev/>
 
-Rama has built-in support for [🚀 Datastar](https://data-star.dev).
+Rama has built-in support for [Datastar](https://data-star.dev).
 You can see it in action in [Examples](https://github.com/plabayo/rama/tree/main/examples):
 
 - [/examples/src/http_sse_datastar_hello.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_sse_datastar_hello.rs):
@@ -113,7 +113,7 @@ Rama rust docs:
 <img style="width: 50%" src="img/rama_datastar.jpg" alt="llama cruising through space with rama and datastar">
 </div>
 
-You can join the discord server of [🚀 Datastar](https://data-star.dev) at <https://discord.com/invite/sGfFuw9k>,
+You can join the discord server of [Datastar](https://data-star.dev) at <https://discord.com/invite/sGfFuw9k>,
 after which you can join [the #general-rust channel](https://discord.com/channels/1296224603642925098/1315397669954392146)
 for any datastar specific help.
 

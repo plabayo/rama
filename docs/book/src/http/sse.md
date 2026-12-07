@@ -64,7 +64,7 @@ The browser parses these into `MessageEvent`s and exposes them via the [`EventSo
 
 ## Rama Support
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/http/sse/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/http/sse/index.html>
 
 If you enable Rama's `http` feature, **full SSE support is built-in** — for both server and client side, no additional libraries required.
 

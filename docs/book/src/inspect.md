@@ -10,7 +10,7 @@ traffic is HTTP, WebSocket or something else.
 the crates that own the protocol. Enable the `inspect` feature together with the
 protocol features you use (`http`, `ws`, `tls`, ...).
 
-> 📚 Rust Docs: <https://ramaproxy.org/docs/rama/inspect/index.html>
+> Rust Docs: <https://ramaproxy.org/docs/rama/inspect/index.html>
 
 For the proxy side of interception, such as TLS termination and certificate
 issuing, see the [MITM chapter](./proxies/mitm.md).

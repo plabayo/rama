@@ -1,4 +1,4 @@
-# ⛌ Service Branches
+# Service Branches
 
 In [the "Service Stack" chapter](./service_stack.md) we hinted at the fact that
 services can branch. Let us go a bit deeper into the branching concept now.
@@ -88,6 +88,6 @@ digraph {
 
 An example of this can be seen at [/examples/src/http_connect_proxy.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_connect_proxy.rs), which makes use of the [`HijackLayer`](https://ramaproxy.org/docs/rama/layer/struct.HijackLayer.html), a layer specifically designed for this kind of purpose.
 
-> 💡 the [`HijackLayer`](https://ramaproxy.org/docs/rama/layer/struct.HijackLayer.html) is meant for use cases where you want to provide the full response yourself. In case you want to hijack starting from the regular response provided by the "actual" inner service you'll have to create your own [`Layer`](https://ramaproxy.org/docs/rama/layer/trait.Layer.html) implementation.
+> the [`HijackLayer`](https://ramaproxy.org/docs/rama/layer/struct.HijackLayer.html) is meant for use cases where you want to provide the full response yourself. In case you want to hijack starting from the regular response provided by the "actual" inner service you'll have to create your own [`Layer`](https://ramaproxy.org/docs/rama/layer/trait.Layer.html) implementation.
 >
 > Even if so you can still make use of the [`Matcher`](https://ramaproxy.org/docs/rama/matcher/index.html) and utilities around it should you want. In case you are in need of a starting point, feel free to copy code from Rama or another, which is an option like always.

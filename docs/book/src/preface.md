@@ -1,6 +1,6 @@
 ![rama banner](https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg)
 
-🦙 **Rama** (ラマ) is a modular network service and proxy framework for the Rust language.
+**Rama** (ラマ) is a modular network service and proxy framework for the Rust language.
 
 It gives you fine grained, programmable control over how packets move through your stack.  
 With Rama you can build:

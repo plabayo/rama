@@ -1,4 +1,4 @@
-# 🧱 Modular
+# Modular
 
 > _Modular_, consisting of separate parts or units that can be joined together.
 >
@@ -69,4 +69,4 @@ to shoehorn a premade solution into your problem space.
 
 With this we conclude the chapter. And now let's all repeat:
 
-> 🖖 Reuse when you can, fork and/or create otherwise.
+> Reuse when you can, fork and/or create otherwise.

@@ -1,4 +1,4 @@
-# 🛠️ Application-Specific Proxies
+# Application-Specific Proxies
 
 In many development and debugging scenarios, you don't want to overhaul your entire operating system's network configuration. Instead, you just want one specific process—whether it's a web crawler, a CLI tool, or a microservice—to route its traffic through your Rama gateway. This is known as application-level proxying.
 

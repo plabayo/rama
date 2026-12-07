@@ -1,4 +1,4 @@
-# 🍎 Apple XPC
+# Apple XPC
 
 > XPC is Apple's inter-process communication (IPC) framework. It provides structured,
 > asynchronous message passing between processes on the same machine, backed by

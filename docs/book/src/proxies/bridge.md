@@ -1,4 +1,4 @@
-# 🌉 Bridges
+# Bridges
 
 Nearly every proxy in rama ends up doing the same thing: it holds two
 established sides and moves data between them. That pair is a

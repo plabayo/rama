@@ -1,4 +1,4 @@
-# 📣 Rama Ecosystem
+# Rama Ecosystem
 
 For now there are only the rama crates found in this repository, also referred to as "official" rama crates.
 
@@ -14,7 +14,7 @@ and are sufficiently different from "official" rama crates".
 
 Once you have such a crate published do let us know it, such that we can list them here.
 
-## 📦 | Rama Crates
+## Rama Crates
 
 The `rama` crate can be used as the one and only dependency.
 However, as you can also read in the "DIY" chapter of the book

@@ -707,7 +707,6 @@ fn render_html_page(
                 class = "card",
                 div!(
                     class = "logo",
-                    div!("🦙"),
                     div!(a!(href = "https://ramaproxy.org", "ラマ")),
                 ),
                 div!(
@@ -722,7 +721,7 @@ fn render_html_page(
                             id = "copyBtn",
                             class = "primary",
                             title = "Copy ip to clipboard",
-                            "📋 Copy IP",
+                            "Copy IP",
                         ),
                     ),
                 ),

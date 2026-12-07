@@ -1,4 +1,4 @@
-# ⛶ Transparent proxies
+# Transparent proxies
 
 <div class="book-article-intro">
 <div>

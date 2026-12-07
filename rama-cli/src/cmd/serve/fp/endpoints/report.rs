@@ -169,12 +169,12 @@ pub(super) async fn sections(
     let h3_data = http3::http3_observation_data(http.h3.as_ref());
     let h2 = http.h2_settings.map(h2_report);
     let mut headers = vec![Table {
-        title: "🚗 Http Headers".to_owned(),
+        title: "Http Headers".to_owned(),
         rows: http.headers,
     }];
     if let Some(fp) = ja4h {
         headers.push(Table {
-            title: "🆔 Ja4H".to_owned(),
+            title: "Ja4H".to_owned(),
             rows: vec![
                 ("HTTP Client Fingerprint".to_owned(), fp.hash),
                 ("Raw (Debug) String".to_owned(), fp.human_str),
@@ -185,7 +185,7 @@ pub(super) async fn sections(
         && let Some(fp) = get_akamai_h2_info(&parts.extensions)
     {
         headers.push(Table {
-            title: "🆔 Akamai h2".to_owned(),
+            title: "Akamai h2".to_owned(),
             rows: vec![
                 ("Akamai h2 Client Fingerprint".to_owned(), fp.hash),
                 ("Raw (Debug) String".to_owned(), fp.human_str),

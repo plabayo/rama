@@ -32,7 +32,7 @@
 [paypal-badge]: https://img.shields.io/badge/paypal-contribution?style=for-the-badge&color=blue
 [paypal-url]: https://www.paypal.com/donate/?hosted_button_id=P3KCGT2ACBVFE
 
-🦙 rama® (ラマ) is a modular service framework for the 🦀 Rust language
+rama® (ラマ) is a modular service framework for the Rust language
 that provides a cohesive foundation for building network clients,
 servers, proxies, and combinations thereof.
 
@@ -292,7 +292,7 @@ Available at <https://ramaproxy.org/book/faq.html>.
 
 > [!TIP]
 >
-> 📚 If you like Rama, you might also like [Netstack.FM®](https://netstack.fm),
+> If you like Rama, you might also like [Netstack.FM®](https://netstack.fm),
 > a podcast about networking, Rust, and everything in between.
 
 [DNS resolution]: https://ramaproxy.org/docs/rama/dns/index.html

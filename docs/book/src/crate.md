@@ -1,4 +1,4 @@
-# 📦 Rama Crate
+# Rama Crate
 
 Rama is a modular service framework distributed as a Rust crate at <https://crates.io/crates/rama>. You can add it to your project as follows:
 
@@ -32,7 +32,7 @@ Examples to help you get started can be found in
 [the examples found in the `/examples` dir](https://github.com/plabayo/rama/tree/main/examples)
 to know how to use rama for your purposes.
 
-## 💪 | Performance
+## Performance
 
 `rama` is built for production network services, whatever the protocol. Hot paths
 avoid copies where they can, memory and other resources are explicitly bounded so
@@ -51,7 +51,7 @@ Please [open an issue](https://github.com/plabayo/rama/issues) or Pull Request (
 you are aware of any other benchmarks of interest for network services built with
 `rama`, such as servers, clients or proxies, including Man-In-The-Middle (MITM) proxies.
 
-## ⛨ | Safety
+## Safety
 
 The rama crates avoid `unsafe_code`, but do make use of it for some low level primitives (e.g. http core)
 or indirectly because of bindgens to C (e.g. boring).
@@ -59,7 +59,7 @@ or indirectly because of bindgens to C (e.g. boring).
 We also make use of [`cargo vet`](https://github.com/mozilla/cargo-vet) to
 [audit our supply chain](https://github.com/plabayo/rama/tree/main/supply-chain/).
 
-## 🦀 | Compatibility
+## Compatibility
 
 ### Tier 1 Platforms
 
@@ -115,13 +115,13 @@ Rama's MSRV is `1.97`.
 [Using GitHub Actions we also test](https://github.com/plabayo/rama/blob/main/.github/workflows/CI.yml) if `rama` on that version still works on
 the stable and beta versions of _rust_ as well.
 
-## 🧭 | Roadmap
+## Roadmap
 
 Please refer to <https://github.com/plabayo/rama/milestones> to know what's on the roadmap. Is there something not on the roadmap for the next version that you would really like? Please [create a feature request](https://github.com/plabayo/rama/issues) to request it and [become a sponsor](./sponsor.md) if you can.
 
-## 📰 | Media Appearances
+## Media Appearances
 
-Rama (`0.2`) was featured in a 📻 Rustacean episode on the 19th of May 2024, and available to listen at <https://rustacean-station.org/episode/glen-de-cauwsemaecker/>. In this episode [Glen](https://www.glendc.com/) explains the history of Rama, why it exists, how it can be used and more.
+Rama (`0.2`) was featured in a Rustacean episode on the 19th of May 2024, and available to listen at <https://rustacean-station.org/episode/glen-de-cauwsemaecker/>. In this episode [Glen](https://www.glendc.com/) explains the history of Rama, why it exists, how it can be used and more.
 
 On the 19th of August 2025 we released [the first episode][netstack-one] of [Netstack.FM](https://netstack.fm), a
 new podcast about networking, Rust and everything in between. In [the first episode][netstack-one]
@@ -132,13 +132,13 @@ we went over the origins of [Glen](https://www.glendc.com), Rama and why the pod
 Rama is also frequently featured in newsletters
 such as <https://this-week-in-rust.org/>.
 
-## 💼 | License
+## License
 
 This project is dual-licensed under both the [MIT license][mit-license] and [Apache 2.0 License][apache-license].
 
-## 👋 | Contributing
+## Contributing
 
-🎈 Thanks for your help improving the project! We are so happy to have
+Thanks for your help improving the project! We are so happy to have
 you! We have a [contributing guide][contributing] to help you get involved in the
 `rama` project.
 
@@ -156,7 +156,7 @@ For that we thank you. You can take a look at the open issues, and in particular
 In general, any issue not assigned already is free to be picked up by anyone else. Please do communicate in the ticket
 if you are planning to pick it up, as to avoid multiple people trying to solve the same one.
 
-> 💡 Some issues have a [`needs input`](https://github.com/plabayo/rama/issues?q=is%3Aissue+is%3Aopen+label%3A%22needs+input%22+) label.
+> Some issues have a [`needs input`](https://github.com/plabayo/rama/issues?q=is%3Aissue+is%3Aopen+label%3A%22needs+input%22+) label.
 > These mean that the issue is not yet ready for development. First of all prior to starting working on an issue you should always look for
 > alignment with the rama maintainers. However these
 > [`needs input`](https://github.com/plabayo/rama/issues?q=is%3Aissue+is%3Aopen+label%3A%22needs+input%22+) issues require also prior R&D work:

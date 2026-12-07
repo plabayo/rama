@@ -1,4 +1,4 @@
-# 🔭 Telemetry
+# Telemetry
 
 > One accurate measurement is worth a thousand expert opinions.
 >

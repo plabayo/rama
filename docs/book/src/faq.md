@@ -1,4 +1,4 @@
-# ❓FAQ
+# FAQ
 
 ## Why the name "rama"?
 
@@ -13,7 +13,7 @@ The name reminds us to the city of Tokyo.
 
 In theory you should be able to run on any platform which is supported by [our MSVR](https://github.com/plabayo/rama/tree/main?tab=readme-ov-file#minimum-supported-rust-version) and which is supported by [Tokio](https://tokio.rs).
 
-See [the Compatibility info in the book](https://ramaproxy.org/book/crate.html#--compatibility) for more information.
+See [the Compatibility info in the book](https://ramaproxy.org/book/crate.html#compatibility) for more information.
 
 Please [open an issue](https://github.com/plabayo/rama/issues) in case you have troubles using rama on your platform.
 

@@ -1,4 +1,4 @@
-# 🧭 HAProxy (PROXY protocol)
+# HAProxy (PROXY protocol)
 
 <div class="book-article-intro">
     <div>
@@ -38,7 +38,7 @@ Rama supports **both version 1 (text-based)** and **version 2 (binary-based)** o
 
 ### PROXY protocol v1
 
-> 📖 rama docs: <https://ramaproxy.org/docs/rama/proxy/haproxy/protocol/v1/index.html>
+> rama docs: <https://ramaproxy.org/docs/rama/proxy/haproxy/protocol/v1/index.html>
 
 The v1 format is human-readable and looks like this:
 
@@ -72,7 +72,7 @@ PROXY v1 flow
 
 The v2 format is a binary header, allowing for more efficient parsing and extensibility (e.g., SSL info, unique ID, namespaces). Rama's implementation fully supports parsing v2 headers including TLV extensions where needed.
 
-> 📖 rama docs: <https://ramaproxy.org/docs/rama/proxy/haproxy/protocol/v2/index.html>
+> rama docs: <https://ramaproxy.org/docs/rama/proxy/haproxy/protocol/v2/index.html>
 
 Example header structure:
 

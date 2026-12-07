@@ -1,4 +1,4 @@
-# 🦾 Operating Transparent Proxies
+# Operating Transparent Proxies
 
 Unlike system proxies, which applications may ignore, a transparent proxy does not depend on application support. The operating system's kernel redirects the traffic to the proxy.
 

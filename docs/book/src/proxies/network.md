@@ -1,4 +1,4 @@
-# 🔌 Network proxies (Layer 3)
+# Network proxies (Layer 3)
 
 <div class="book-article-intro">
 <div>

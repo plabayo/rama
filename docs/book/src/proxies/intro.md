@@ -20,16 +20,16 @@ different kinds and some are a superset of another one.
 
 In specifically we'll discuss:
 
-- [🚦 Reverse proxies](./reverse.md)
-- [🔓 TLS Termination proxies](./tls.md)
-- [🌐 HTTP(S) proxies](./http.md)
+- [Reverse proxies](./reverse.md)
+- [TLS Termination proxies](./tls.md)
+- [HTTP(S) proxies](./http.md)
 - [ICAP](./icap.md)
-- [🧦 SOCKS5 proxies](./socks5.md)
-- [🎭 MASQUE proxies](./masque.md)
-- [🔓 SNI proxies](./sni.md)
-- [🔎 MITM proxies](./mitm.md)
-- [🕵️‍♀️ Distortion proxies](./distort.md)
-- [🧭 HaProxy (PROXY protocol)](./haproxy.md)
+- [SOCKS5 proxies](./socks5.md)
+- [MASQUE proxies](./masque.md)
+- [SNI proxies](./sni.md)
+- [MITM proxies](./mitm.md)
+- [Distortion proxies](./distort.md)
+- [HaProxy (PROXY protocol)](./haproxy.md)
 
 <br>
 

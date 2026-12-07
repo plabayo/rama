@@ -1,10 +1,10 @@
-# 🗼 Services all the way down 🐢
+# Services all the way down
 
 To understand Rama you need to understand the abstraction it uses, which is all about services.
 It all boils down to the `Service` trait that can be found at
 <https://github.com/plabayo/rama/blob/main/rama-core/src/service/svc.rs>.
 
-> 💡 Rama's `Service` trait and design is directly influenced by
+> Rama's `Service` trait and design is directly influenced by
 > [tower-rs/tower](https://github.com/tower-rs/tower). The initial goal was to actually use
 > `tower`. At some point of the R&D phase we even [developed a fork of it](https://github.com/plabayo/tower-async).
 > In the end we decided to roll out or own design.
@@ -13,7 +13,7 @@ It all boils down to the `Service` trait that can be found at
 > Even so, `tower` has a great introduction tutorial that can help you to understand
 > how a design around something like a `Service` operates, how it is to be used,
 > and why it is such an excellent solution to this design space. You can find it
-> at <https://github.com/tower-rs/tower/blob/master/guides/README.md> 📚. A must read if you haven't already.
+> at <https://github.com/tower-rs/tower/blob/master/guides/README.md>. A must read if you haven't already.
 
 [The `Service` trait](https://ramaproxy.org/docs/rama/service/trait.Service.html) is generic over an `Input`
 (a transport stream, an http request, or something else entirely) and declares two associated types, `Output` and `Error`.

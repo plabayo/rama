@@ -1,4 +1,4 @@
-# 🧦 SOCKS5 proxies
+# SOCKS5 proxies
 
 <div class="book-article-intro">
     <img src="../img/proxy_llama_socks5.jpeg" alt="artistical representation of rama socks5 proxy as llama carying cargo through space while wearing socks">

@@ -1,4 +1,4 @@
-# 🪟 Operating Transparent Proxies on Windows
+# Operating Transparent Proxies on Windows
 
 On Windows, transparent proxying is built on top of the **Windows Filtering Platform (WFP)**. This is a low level system that allows you to intercept and control network traffic inside the OS networking stack.
 

@@ -66,7 +66,7 @@ pub(super) fn http3_report(h3: Option<&Http3Info>) -> impl IntoHtml + use<> {
 fn local_settings(h3: &Http3Info) -> Table {
     let local = &h3.connection;
     Table {
-        title: "🚀 HTTP/3 SETTINGS — server advertised".to_owned(),
+        title: "HTTP/3 SETTINGS — server advertised".to_owned(),
         rows: if !local.completeness.local_settings {
             vec![("settings".to_owned(), "unavailable".to_owned())]
         } else if local.local_settings.is_empty() {
@@ -126,7 +126,7 @@ fn http3_overview(h3: Option<&Http3Info>) -> Table {
         None => rows.push(("observation".to_owned(), "unavailable".to_owned())),
     }
     Table {
-        title: "🚀 HTTP/3".to_owned(),
+        title: "HTTP/3".to_owned(),
         rows,
     }
 }
@@ -145,7 +145,7 @@ fn http3_settings(settings: Option<&[ObservedSetting]>, received: bool) -> Table
         None => vec![("settings".to_owned(), "not received".to_owned())],
     };
     Table {
-        title: "🚀 HTTP/3 SETTINGS — client advertised".to_owned(),
+        title: "HTTP/3 SETTINGS — client advertised".to_owned(),
         rows,
     }
 }
@@ -180,7 +180,7 @@ fn http3_streams(h3: &Http3Info) -> Table {
         rows.push(("request priority".to_owned(), text_or_hex(priority)));
     }
     Table {
-        title: "🚀 HTTP/3 streams and frames".to_owned(),
+        title: "HTTP/3 streams and frames".to_owned(),
         rows,
     }
 }
@@ -248,7 +248,7 @@ fn quic_overview(
         ));
     }
     Table {
-        title: "🧊 QUIC".to_owned(),
+        title: "QUIC".to_owned(),
         rows,
     }
 }
@@ -373,7 +373,7 @@ fn quic_transport_parameters(parameters: &[RawParameter]) -> Table {
             .collect()
     };
     Table {
-        title: "🧊 QUIC transport parameters".to_owned(),
+        title: "QUIC transport parameters".to_owned(),
         rows,
     }
 }
@@ -422,7 +422,7 @@ fn quic_initial_flight(flight: &FirstFlight) -> Table {
     rows.push(("coalesced".to_owned(), flight.coalesced.to_string()));
     rows.push(("complete".to_owned(), flight.complete.to_string()));
     Table {
-        title: "🧊 QUIC Initial flight".to_owned(),
+        title: "QUIC Initial flight".to_owned(),
         rows,
     }
 }
@@ -797,7 +797,7 @@ mod tests {
             },
         ];
         let table = http3_settings(Some(&settings), true);
-        assert_eq!(table.title, "🚀 HTTP/3 SETTINGS — client advertised");
+        assert_eq!(table.title, "HTTP/3 SETTINGS — client advertised");
         assert_eq!(
             rows(&table),
             [
@@ -868,10 +868,10 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "🚀 HTTP/3",
-                "🚀 HTTP/3 SETTINGS — client advertised",
-                "🚀 HTTP/3 SETTINGS — server advertised",
-                "🚀 HTTP/3 streams and frames",
+                "HTTP/3",
+                "HTTP/3 SETTINGS — client advertised",
+                "HTTP/3 SETTINGS — server advertised",
+                "HTTP/3 streams and frames",
             ]
         );
         assert_eq!(
@@ -963,11 +963,7 @@ mod tests {
         let titles: Vec<_> = tables.iter().map(|table| table.title.as_str()).collect();
         assert_eq!(
             titles,
-            [
-                "🧊 QUIC",
-                "🧊 QUIC transport parameters",
-                "🧊 QUIC Initial flight"
-            ]
+            ["QUIC", "QUIC transport parameters", "QUIC Initial flight"]
         );
         assert_eq!(
             rows(&tables[0]),

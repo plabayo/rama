@@ -1,4 +1,4 @@
-# 🎯 Capturing your own profiles
+# Capturing your own profiles
 
 Rama's embedded profiles cover common browsers. To emulate a browser version, device or
 app of your own choice, capture its traffic and export a profile archive that

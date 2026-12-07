@@ -1,4 +1,4 @@
-# 🌐 HTTP(S) proxies
+# HTTP(S) proxies
 
 <div class="book-article-intro">
     <img src="../img/proxy_llama_http.jpeg" alt="artistical representation of rama http proxy as llamas spread across the globe">
