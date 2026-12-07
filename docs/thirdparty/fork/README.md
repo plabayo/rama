@@ -307,7 +307,7 @@ of the rama ecosystem.
     - Original: <https://github.com/thomcc/arcstr/blob/faa7692b0d6662bb177b3aefa80a6a13f897554d/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/arcstr](./licenses/arcstr)
-- <https://github.com/rustls/rustls-native-certs/tree/43b49578c7f06481959fa71a51f8a812e7eea93b>
+- <https://github.com/rustls/rustls-native-certs/tree/a34daa557d03f6f36cd1681a710ca6f8b4769c4f>
   - Forked into [`rama-crypto::native_certs`](https://github.com/plabayo/rama/tree/main/rama-crypto/src/native_certs)
     as rama's tls-implementation agnostic native trust store loader, used by
     both the rustls and boring client connectors.
@@ -320,15 +320,15 @@ of the rama ecosystem.
     - Broaden the Windows reader to both the current-user and local-machine
       ROOT + CA stores (carried over from rama's previous boring-only logic).
   - License:
-    - Original: <https://github.com/rustls/rustls-native-certs/blob/43b49578c7f06481959fa71a51f8a812e7eea93b/LICENSE-MIT>
+    - Original: <https://github.com/rustls/rustls-native-certs/blob/a34daa557d03f6f36cd1681a710ca6f8b4769c4f/LICENSE-MIT>
     - Type: MIT (offered as Apache-2.0 OR ISC OR MIT)
     - Copy: [../licenses/rustls-native-certs](../licenses/rustls-native-certs)
-- <https://github.com/rustls/rustls-platform-verifier/tree/e374512dea607c7d2c0dc8f4119abb747d428639>
+- <https://github.com/rustls/rustls-platform-verifier/tree/0c2b41714a59d9117412db98d8b6031d2735393b>
   - Forked into [`rama-crypto::platform_verifier`](https://github.com/plabayo/rama/tree/main/rama-crypto/src/platform_verifier)
   - Reasons for forking: usable by both TLS backends (not only rustls), returns
     the verified chain, and verifies on Android without a separate app component.
   - License:
-    - Original: <https://github.com/rustls/rustls-platform-verifier/blob/e374512dea607c7d2c0dc8f4119abb747d428639/LICENSE-MIT>
+    - Original: <https://github.com/rustls/rustls-platform-verifier/blob/0c2b41714a59d9117412db98d8b6031d2735393b/LICENSE-MIT>
     - Type: MIT (offered as Apache-2.0 OR MIT)
     - Copy: [../licenses/rustls-platform-verifier](../licenses/rustls-platform-verifier)
 
