@@ -223,13 +223,13 @@ not be kept in sync with upstream — they are now part of `rama`.
     - Original: <https://github.com/quinn-rs/quinn/blob/2abc5bcb3c06c56cda881cf91d3b6dfb7a74f8ea/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/quinn-udp](./licenses/quinn-udp)
-- <https://github.com/tokio-rs/axum/tree/216d1aebdd00e94fcd0ca0af8561dcdc42a899de>
+- <https://github.com/tokio-rs/axum/tree/42236ec2c233195154e22a454ba76af4cf7e35ac>
   - IntoResponse Code
   - (Optional)FromRequest/ (Optional)FromRequestParts code
   - Error/BoxError
   - web::extract inspiration + Path (param) deserializion code
   - License:
-    - Original: <https://github.com/tokio-rs/axum/blob/216d1aebdd00e94fcd0ca0af8561dcdc42a899de/LICENSE>
+    - Original: <https://github.com/tokio-rs/axum/blob/42236ec2c233195154e22a454ba76af4cf7e35ac/LICENSE>
     - Type: MIT
     - Copy: [./licenses/axum](./licenses/axum)
 - <https://github.com/dtolnay/paste/tree/6a302522990cbfd9de4e0c61d91854622f7b2999>

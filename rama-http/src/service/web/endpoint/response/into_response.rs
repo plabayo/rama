@@ -3,18 +3,19 @@
     reason = "macro-generated `#[allow]` attributes whose underlying lints fire only for some expansions"
 )]
 
-use super::{ForceStatusCode, IntoResponseFailed, IntoResponseParts, ResponseParts};
-use crate::Response;
-use crate::body::{Body, Frame, SizeHint, StreamingBody};
-use crate::service::web::response::Headers;
+use super::{ForceStatusCode, Headers, IntoResponseFailed, IntoResponseParts, ResponseParts};
 use crate::{
-    StatusCode,
+    Response, StatusCode,
+    body::{Body, Frame, SizeHint, StreamingBody},
     header::{self, HeaderMap, HeaderName, HeaderValue},
+    response::Parts,
 };
-use rama_core::bytes::{Buf, Bytes, BytesMut, buf::Chain};
-use rama_core::error::BoxError;
-use rama_core::extensions::{Extensions, ExtensionsRef};
-use rama_core::telemetry::tracing;
+use rama_core::{
+    bytes::{Buf, Bytes, BytesMut, buf::Chain},
+    error::BoxError,
+    extensions::{Extensions, ExtensionsRef},
+    telemetry::tracing,
+};
 use rama_http_headers::{ContentDisposition, ContentLength, ContentType, HeaderMapExt};
 use rama_http_types::InfiniteReader;
 use rama_http_types::mime;
@@ -124,7 +125,7 @@ where
     }
 }
 
-impl IntoResponse for crate::response::Parts {
+impl IntoResponse for Parts {
     fn into_response(self) -> Response {
         Response::from_parts(self, Body::empty())
     }
@@ -317,7 +318,7 @@ where
     }
 }
 
-impl<R> IntoResponse for (crate::response::Parts, R)
+impl<R> IntoResponse for (Parts, R)
 where
     R: IntoResponse,
 {
@@ -327,7 +328,7 @@ where
     }
 }
 
-impl<R> IntoResponse for (crate::response::Response<()>, R)
+impl<R> IntoResponse for (Response<()>, R)
 where
     R: IntoResponse,
 {
@@ -411,17 +412,15 @@ macro_rules! impl_into_response {
 
                 let res = res.into_response();
                 let parts = ResponseParts { res };
-                let parts = match ($($ty,)*).into_response_parts(parts) {
-                    Ok(parts) => parts,
-                    Err(err) => return err.into_response(),
-                };
-
-                (status, parts.res).into_response()
+                match ($($ty,)*).into_response_parts(parts) {
+                    Ok(parts) => (status, parts.res).into_response(),
+                    Err(err) => (status, err).into_response(),
+                }
             }
         }
 
         #[allow(non_snake_case)]
-        impl<R, $($ty,)*> IntoResponse for (crate::response::Parts, $($ty),*, R)
+        impl<R, $($ty,)*> IntoResponse for (Parts, $($ty),*, R)
         where
             $( $ty: IntoResponseParts, )*
             R: IntoResponse,
@@ -447,7 +446,7 @@ macro_rules! impl_into_response {
         }
 
         #[allow(non_snake_case)]
-        impl<R, $($ty,)*> IntoResponse for (crate::response::Response<()>, $($ty),*, R)
+        impl<R, $($ty,)*> IntoResponse for (Response<()>, $($ty),*, R)
         where
             $( $ty: IntoResponseParts, )*
             R: IntoResponse,
@@ -486,7 +485,7 @@ rama_core::combinators::impl_either!(impl_into_response_either);
 mod tests {
     use super::*;
     use crate::service::web::endpoint::response::{Csv, Form, Json, Redirect};
-    use rama_core::combinators::Either;
+    use rama_core::{combinators::Either, extensions::Extension};
     use rama_http_types::body::util::BodyExt as _;
     use rama_utils::str::arcstr::arcstr;
     use serde::Serialize;
@@ -608,6 +607,88 @@ mod tests {
 
         let response = ForceStatusCode(StatusCode::ACCEPTED).into_response();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn force_status_code_overrides_header_part_failures() {
+        let forced = ForceStatusCode(StatusCode::IM_A_TEAPOT);
+        let invalid_name = [("invalid header", "value")];
+        let invalid_value = [("x-invalid", "bad\nvalue")];
+        let valid = [("x-valid", "value")];
+        for (response, failure) in [
+            (
+                (forced, invalid_name, "original body").into_response(),
+                invalid_name.into_response(),
+            ),
+            (
+                (forced, valid, invalid_value, "original body").into_response(),
+                invalid_value.into_response(),
+            ),
+            (
+                (forced, (valid, invalid_name, "original body")).into_response(),
+                invalid_name.into_response(),
+            ),
+        ] {
+            assert_eq!(response.status(), forced.0);
+            assert!(
+                response
+                    .extensions()
+                    .get_ref::<IntoResponseFailed>()
+                    .is_some()
+            );
+            assert!(!response.headers().contains_key("x-valid"));
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                failure.into_body().collect().await.unwrap().to_bytes(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn force_status_code_preserves_the_part_error_response() {
+        #[derive(Debug, Extension)]
+        struct ErrorDetails(&'static str);
+
+        struct FailingPart;
+
+        impl IntoResponseParts for FailingPart {
+            type Error = Response;
+
+            fn into_response_parts(self, _: ResponseParts) -> Result<ResponseParts, Self::Error> {
+                let response = (
+                    StatusCode::BAD_GATEWAY,
+                    [("x-error-code", "unavailable")],
+                    "custom error body",
+                )
+                    .into_response();
+                response.extensions().insert(ErrorDetails("retry later"));
+                Err(response)
+            }
+        }
+
+        let response = (
+            ForceStatusCode(StatusCode::IM_A_TEAPOT),
+            FailingPart,
+            "original body",
+        )
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
+        assert_eq!(response.headers()["x-error-code"], "unavailable");
+        assert_eq!(
+            response.extensions().get_ref::<ErrorDetails>().unwrap().0,
+            "retry later"
+        );
+        assert!(
+            response
+                .extensions()
+                .get_ref::<IntoResponseFailed>()
+                .is_some()
+        );
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "custom error body",
+        );
     }
 
     #[test]

@@ -2,10 +2,6 @@
     clippy::allow_attributes,
     reason = "macro-generated `#[allow]` attributes whose underlying lints fire only for some expansions"
 )]
-#![expect(
-    clippy::unreachable,
-    reason = "path-deserializer state machine: branches gated on caller-validated PathFragment kinds that the type system can't enforce"
-)]
 
 use serde::{
     Deserializer,
@@ -594,7 +590,7 @@ impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
         V: Visitor<'de>,
     {
         struct PairDeserializer<'de> {
-            key: Option<KeyOrIdx<'de>>,
+            key: Option<&'de str>,
             value: Option<&'de str>,
         }
 
@@ -605,15 +601,9 @@ impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
             where
                 T: DeserializeSeed<'de>,
             {
-                match self.key.take() {
-                    Some(KeyOrIdx::Idx { idx: _, key }) => {
-                        return seed.deserialize(KeyDeserializer { key }).map(Some);
-                    }
-                    // `KeyOrIdx::Key` is only used when deserializing maps so `deserialize_seq`
-                    // wouldn't be called for that
-                    Some(KeyOrIdx::Key(_)) => unreachable!(),
-                    None => {}
-                };
+                if let Some(key) = self.key.take() {
+                    return seed.deserialize(KeyDeserializer { key }).map(Some);
+                }
 
                 self.value
                     .take()
@@ -622,16 +612,11 @@ impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
             }
         }
 
-        if len == 2 {
-            match self.key {
-                Some(key) => visitor.visit_seq(PairDeserializer {
-                    key: Some(key),
-                    value: Some(self.value),
-                }),
-                // `self.key` is only `None` when deserializing maps so `deserialize_seq`
-                // wouldn't be called for that
-                None => unreachable!(),
-            }
+        if let (2, Some(KeyOrIdx::Idx { key, .. })) = (len, self.key) {
+            visitor.visit_seq(PairDeserializer {
+                key: Some(key),
+                value: Some(self.value),
+            })
         } else {
             Err(PathDeserializationError::unsupported_type(type_name::<
                 V::Value,
@@ -995,6 +980,34 @@ mod tests {
                 .kind;
             assert_eq!(actual_error_kind, $expected_error_kind);
         };
+    }
+
+    #[test]
+    fn nested_pair_values_are_unsupported() {
+        test_parse_error!(
+            [("id", "42")],
+            Vec<(Box<str>, (u32, u32))>,
+            ErrorKind::UnsupportedType { name: "(u32, u32)" },
+        );
+        test_parse_error!(
+            [("id", "42")],
+            Vec<(Box<str>, [u32; 2])>,
+            ErrorKind::UnsupportedType { name: "[u32; 2]" },
+        );
+    }
+
+    #[test]
+    fn nested_map_values_are_unsupported() {
+        test_parse_error!(
+            [("id", "42")],
+            HashMap<Box<str>, (u32, u32)>,
+            ErrorKind::UnsupportedType { name: "(u32, u32)" },
+        );
+        test_parse_error!(
+            [("id", "42")],
+            HashMap<Box<str>, [u32; 2]>,
+            ErrorKind::UnsupportedType { name: "[u32; 2]" },
+        );
     }
 
     #[test]

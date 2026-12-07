@@ -702,12 +702,13 @@ impl FromRequestBody for Multipart {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::StatusCode;
-    use crate::body::util::{BodyExt, LengthLimitError};
-    use crate::service::web::Router;
-    use rama_core::Service;
-    use rama_core::extensions::ExtensionsRef;
-    use rama_core::futures::StreamExt as _;
+    use crate::{
+        Body, StatusCode,
+        body::util::{BodyExt, LengthLimitError},
+        layer::body_limit::BodyLimitLayer,
+        service::web::Router,
+    };
+    use rama_core::{Layer, Service, extensions::ExtensionsRef, futures::StreamExt as _};
     use rama_utils::octets::kib_u64;
 
     const BOUNDARY: &str = "X-RAMA-TEST-BOUNDARY";
@@ -1103,9 +1104,6 @@ mod test {
 
     #[tokio::test]
     async fn test_application_body_limit_returns_payload_too_large() {
-        use crate::layer::body_limit::BodyLimitLayer;
-        use rama_core::Layer;
-
         let service = BodyLimitLayer::new(8).layer(Router::default().with_post(
             "/",
             async |mut mp: Multipart| -> Result<StatusCode, MultipartRejection> {
@@ -1125,6 +1123,33 @@ mod test {
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(
             resp.into_body().collect().await.unwrap().to_bytes(),
+            "Request payload is too large"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_application_body_limits_return_payload_too_large() {
+        let body = body_with(&[("blob", None, None, &[42u8; 64])]);
+        let router = Router::default().with_post(
+            "/",
+            async |mut mp: Multipart| -> Result<StatusCode, MultipartRejection> {
+                while let Some(field) = mp.next_field().await? {
+                    _ = field.bytes().await?;
+                }
+                Ok(StatusCode::OK)
+            },
+        );
+        let service = BodyLimitLayer::new(body.len() - 1)
+            .layer(BodyLimitLayer::new(body.len() - 2).layer(router));
+        let request = Request::post("/")
+            .header(CONTENT_TYPE, ct())
+            .body(Body::from(body))
+            .unwrap();
+
+        let response = service.serve(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
             "Request payload is too large"
         );
     }

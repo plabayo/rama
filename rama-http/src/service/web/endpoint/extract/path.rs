@@ -1,9 +1,11 @@
 //! Module in function of the [`Path`] extractor.
 
 use super::FromPartsStateRefPair;
-use crate::matcher::{UriParams, UriParamsDeserializeError};
-use crate::request::Parts;
-use crate::utils::macros::{composite_http_rejection, define_http_rejection};
+use crate::{
+    matcher::{UriParams, UriParamsDeserializeError},
+    request::Parts,
+    utils::macros::{composite_http_rejection, define_http_rejection},
+};
 use serde::de::DeserializeOwned;
 use std::ops::{Deref, DerefMut};
 
@@ -68,8 +70,7 @@ impl<T> DerefMut for Path<T> {
 mod tests {
     use super::*;
 
-    use crate::service::web::Router;
-    use crate::{Body, Request, StatusCode};
+    use crate::{Body, Request, StatusCode, body::util::BodyExt as _, service::web::Router};
     use rama_core::Service;
 
     #[tokio::test]
@@ -96,5 +97,20 @@ mod tests {
 
         let resp = svc.serve(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn nested_path_value_returns_an_unsupported_type_rejection() {
+        type Params = Vec<(Box<str>, [u32; 2])>;
+
+        let router = Router::default().with_get("/{id}", async |_: Path<Params>| StatusCode::OK);
+        let request = Request::get("/42").body(Body::empty()).unwrap();
+
+        let response = router.serve(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "Unsupported type `[u32; 2]`",
+        );
     }
 }
