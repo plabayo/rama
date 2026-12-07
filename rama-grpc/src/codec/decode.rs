@@ -310,24 +310,13 @@ impl StreamingInner {
                 let status = Status::from_error(err);
 
                 if self.direction == Direction::Request && status.code() == Code::Cancelled {
-                    return Poll::Ready(Ok(None));
+                    return Poll::Ready(self.check_message_boundary().map(|()| None));
                 }
 
                 debug!("decoder inner stream error: {:?}", status);
                 return Poll::Ready(Err(status));
             }
-            None => {
-                // a header read without its message body is a truncated message as well
-                let truncated = self.buf.has_remaining()
-                    || self.chunk.has_remaining()
-                    || matches!(self.state, State::ReadBody { .. });
-                return Poll::Ready(if truncated {
-                    trace!("unexpected EOF decoding stream, state: {:?}", self.state);
-                    Err(Status::internal("Unexpected EOF decoding stream."))
-                } else {
-                    Ok(None)
-                });
-            }
+            None => return Poll::Ready(self.check_message_boundary().map(|()| None)),
         };
 
         Poll::Ready(match frame.into_data() {
@@ -342,6 +331,7 @@ impl StreamingInner {
             }
             Err(frame) => match frame.into_trailers() {
                 Ok(frame_trailers) => {
+                    self.check_message_boundary()?;
                     if let Some(trailers) = &mut self.trailers {
                         if let Err(err) = trailers.try_insert_map(frame_trailers) {
                             trace!(%err, "trailers past the header map capacity");
@@ -360,6 +350,15 @@ impl StreamingInner {
                 }
             },
         })
+    }
+
+    fn check_message_boundary(&self) -> Result<(), Status> {
+        if matches!(self.state, State::ReadHeader) && self.buf.is_empty() && self.chunk.is_empty() {
+            return Ok(());
+        }
+
+        trace!(state = ?self.state, "unexpected EOF decoding stream");
+        Err(Status::internal("Unexpected EOF decoding stream."))
     }
 
     fn response(&mut self) -> Result<(), Status> {
@@ -515,6 +514,7 @@ static_assertions::assert_impl_all!(Streaming<()>: Send, Sync);
 mod tests {
     use quickcheck_macros::quickcheck;
     use rama_core::futures::stream;
+    use rama_http_types::{HeaderValue, body::Frame};
 
     #[cfg(feature = "compression")]
     use super::super::compression::compress;
@@ -640,6 +640,103 @@ mod tests {
             assert!(streaming.message().await.unwrap().is_none(), "{code:?}");
             assert!(streaming.message().await.unwrap().is_none(), "{code:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_messages_fail_at_any_body_ending() {
+        let next = frame(0, b"partial");
+        let complete_and_partial_header =
+            Bytes::from([frame(0, b"complete").as_slice(), &next[..2]].concat());
+        for cut in [HEADER_SIZE - 1, HEADER_SIZE, HEADER_SIZE + 1] {
+            let frames = [
+                Frame::data(complete_and_partial_header.clone()),
+                Frame::data(Bytes::copy_from_slice(&next[2..cut])),
+            ];
+            for trailers in [
+                None,
+                Some(HeaderMap::new()),
+                Some(status_trailers("0")),
+                Some(status_trailers("14")),
+            ] {
+                for direction in [Direction::Request, Direction::Response(StatusCode::OK)] {
+                    let case = format!("{direction:?}, cut at {cut}, trailers {trailers:?}");
+                    let frames = frames
+                        .clone()
+                        .into_iter()
+                        .chain(trailers.clone().map(Frame::trailers))
+                        .map(Ok::<_, Status>);
+                    let body = Body::from_frame_stream(stream::iter(frames));
+                    let mut stream = Streaming::new(Raw, body, direction, None, None);
+
+                    assert_truncation(&mut stream, &case).await;
+                }
+            }
+
+            let frames = frames
+                .into_iter()
+                .map(Ok)
+                .chain([Err(Status::cancelled("request cancelled"))]);
+            let body = Body::from_frame_stream(stream::iter(frames));
+            let mut stream = Streaming::new_request(Raw, body, None, None);
+            assert_truncation(&mut stream, &format!("cancelled request, cut at {cut}")).await;
+        }
+    }
+
+    async fn assert_truncation(stream: &mut Streaming<Bytes>, case: &str) {
+        assert_eq!(
+            stream.message().await.unwrap(),
+            Some(Bytes::from_static(b"complete")),
+            "{case}"
+        );
+        assert_eq!(
+            stream.message().await.unwrap_err().code(),
+            Code::Internal,
+            "{case}"
+        );
+        assert!(stream.message().await.unwrap().is_none(), "{case}");
+        assert!(stream.trailers().await.unwrap().is_none(), "{case}");
+    }
+
+    #[tokio::test]
+    async fn complete_messages_preserve_end_of_stream_status() {
+        for (ending, expected) in [
+            (None, Some(Code::Unknown)),
+            (Some("0"), None),
+            (Some("14"), Some(Code::Unavailable)),
+        ] {
+            let frames = std::iter::once(Ok::<_, Status>(Frame::data(Bytes::from(frame(0, b"")))))
+                .chain(ending.map(|status| Ok(Frame::trailers(status_trailers(status)))));
+            let body = Body::from_frame_stream(stream::iter(frames));
+            let mut stream = Streaming::new_response(Raw, body, StatusCode::OK, None, None);
+
+            assert_eq!(stream.message().await.unwrap(), Some(Bytes::new()));
+            let result = stream.message().await;
+            match expected {
+                Some(code) => assert_eq!(result.unwrap_err().code(), code),
+                None => assert!(result.unwrap().is_none()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_at_a_request_message_boundary_ends_the_stream() {
+        let body = Body::from_frame_stream(stream::iter([
+            Ok(Frame::data(Bytes::from(frame(0, b"complete")))),
+            Err(Status::cancelled("request cancelled")),
+        ]));
+        let mut stream = Streaming::new_request(Raw, body, None, None);
+
+        assert_eq!(
+            stream.message().await.unwrap(),
+            Some(Bytes::from_static(b"complete"))
+        );
+        assert!(stream.message().await.unwrap().is_none());
+    }
+
+    fn status_trailers(status: &'static str) -> HeaderMap {
+        let mut trailers = HeaderMap::new();
+        trailers.insert(Status::GRPC_STATUS, HeaderValue::from_static(status));
+        trailers
     }
 
     #[cfg(feature = "compression")]
