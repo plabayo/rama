@@ -12,7 +12,8 @@ use tokio::io::ReadBuf;
 use crate::{
     driver::{connection::ConnectionRef, gate::GateStack},
     proto::{
-        Chunk, Chunks, ClosedStream, ConnectionError, ReadError as ProtoReadError, ReadableError,
+        Chunk, Chunks, ClosedStream, ConnectionError, DatagramReceiveFin,
+        ReadError as ProtoReadError, ReadableError,
     },
 };
 
@@ -63,6 +64,16 @@ pub struct RecvStream {
 }
 
 impl RecvStream {
+    /// Track the first accepted FIN or `RESET_STREAM` and replay any earlier cutoff or end.
+    /// Install before reading to the end or stopping the stream.
+    pub fn track_datagram_fin(&mut self, end: DatagramReceiveFin) {
+        let mut conn = self.conn.state.lock();
+        if self.is_0rtt && conn.check_0rtt().is_err() {
+            return;
+        }
+        conn.inner.recv_stream(self.stream).track_datagram_fin(end);
+    }
+
     pub(crate) fn new(conn: ConnectionRef, stream: StreamId, is_0rtt: bool) -> Self {
         Self {
             conn,

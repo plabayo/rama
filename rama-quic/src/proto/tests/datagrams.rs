@@ -125,11 +125,19 @@ fn dropping_old_datagrams_makes_room_for_the_new_entry_in_both_roles() {
     pair.drive();
     for marker in 2..=3 {
         assert_eq!(
-            pair.client_datagrams(client_ch).recv().unwrap().as_ref(),
+            pair.client_datagrams(client_ch)
+                .recv()
+                .unwrap()
+                .payload
+                .as_ref(),
             vec![marker; PAYLOAD]
         );
         assert_eq!(
-            pair.server_datagrams(server_ch).recv().unwrap().as_ref(),
+            pair.server_datagrams(server_ch)
+                .recv()
+                .unwrap()
+                .payload
+                .as_ref(),
             vec![marker; PAYLOAD]
         );
     }
@@ -157,7 +165,12 @@ fn an_unsendable_datagram_does_not_evict_queued_data() {
             Err(SendDatagramError::TooLarge),
         );
         pair.drive();
-        assert_eq!(pair.server_datagrams(server_ch).recv(), Some(queued));
+        assert_eq!(
+            pair.server_datagrams(server_ch)
+                .recv()
+                .map(|datagram| datagram.payload),
+            Some(queued)
+        );
         assert!(pair.server_datagrams(server_ch).recv().is_none());
     }
 }

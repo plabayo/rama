@@ -4,10 +4,7 @@ use rama_utils::{
     time::deadline_after,
 };
 use std::{
-    collections::{
-        BTreeSet,
-        hash_map::{self, Entry},
-    },
+    collections::{BTreeSet, hash_map::Entry},
     convert::TryFrom,
     fmt, mem,
     net::{IpAddr, SocketAddr},
@@ -22,7 +19,7 @@ use rama_core::{
 };
 use rama_quic_proto::{
     ConnectionId, EcnCodepoint, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, Side, TransportError,
-    Version,
+    VarInt, Version,
     coding::BufMutExt,
     frame,
     packet::{
@@ -464,9 +461,14 @@ impl Endpoint {
         let dst_cid = event.first_decode.dst_cid();
 
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
-            // Handle packet on existing connection
             match route_to {
                 RouteDatagramTo::Incoming(incoming_idx) => {
+                    if event.first_decode.is_initial()
+                        && datagram_len < usize::from(MIN_INITIAL_SIZE)
+                        && event.remaining.is_none()
+                    {
+                        return None;
+                    }
                     // A pending attempt outlives a server config cleared after it arrived; it
                     // buffers nothing more then, as the config is what bounds that buffer.
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
@@ -652,7 +654,9 @@ impl Endpoint {
         trace!(initial_dcid = %remote_id);
 
         let ch = ConnectionHandle(self.connections.vacant_key());
-        let loc_cid = self.new_cid(RouteDatagramTo::Connection(ch));
+        let loc_cid = self
+            .new_cid(RouteDatagramTo::Connection(ch))
+            .ok_or(ConnectError::CidsExhausted)?;
         let mut params = transport_parameters::new(
             &config.transport,
             &self.config,
@@ -715,39 +719,62 @@ impl Endpoint {
         ch: ConnectionHandle,
         num: u64,
     ) -> ConnectionEvent {
-        let mut ids = vec![];
-        for _ in 0..num {
-            let id = self.new_cid(RouteDatagramTo::Connection(ch));
-            let meta = &mut self.connections[ch];
-            let sequence = meta.cids_issued;
-            meta.cids_issued += 1;
-            meta.loc_cids.insert(sequence, id);
+        let start = self.connections[ch].cids_issued;
+        let Some(end) = start
+            .checked_add(num)
+            .filter(|end| *end <= VarInt::MAX.into_inner() + 1)
+        else {
+            return ConnectionEvent(ConnectionEventInner::IdentifierIssuanceFailed(
+                now,
+                TransportError::INTERNAL_ERROR("connection ID sequence numbers exhausted"),
+            ));
+        };
+        let mut ids: Vec<IssuedCid> = Vec::new();
+        for sequence in start..end {
+            let Some(id) = self.new_cid(RouteDatagramTo::Connection(ch)) else {
+                for issued in ids {
+                    self.index.retire(issued.id);
+                }
+                return ConnectionEvent(ConnectionEventInner::IdentifierIssuanceFailed(
+                    now,
+                    TransportError::INTERNAL_ERROR("could not allocate a unique connection ID"),
+                ));
+            };
             ids.push(IssuedCid {
                 sequence,
                 id,
                 reset_token: reset_token(&self.config.reset_key, id),
             });
         }
+        let meta = &mut self.connections[ch];
+        meta.loc_cids
+            .extend(ids.iter().map(|issued| (issued.sequence, issued.id)));
+        meta.cids_issued = end;
         ConnectionEvent(ConnectionEventInner::NewIdentifiers(ids, now))
     }
 
     /// Generate a connection ID whose datagrams go to `route`
-    fn new_cid(&mut self, route: RouteDatagramTo) -> ConnectionId {
-        loop {
-            let cid = self.local_cid_generator.generate_cid();
-            if cid.is_empty() {
-                // Zero-length CID; nothing to track
-                debug_assert_eq!(self.local_cid_generator.cid_len(), 0);
-                return cid;
-            }
-            if let hash_map::Entry::Vacant(e) = self.index.connection_ids.entry(cid) {
-                e.insert(route);
-                if let Some(observer) = self.index.route_observer() {
-                    observer.insert(cid, false);
-                }
-                break cid;
+    fn new_cid(&mut self, route: RouteDatagramTo) -> Option<ConnectionId> {
+        let cid = self.unique_cid(None)?;
+        if !cid.is_empty() {
+            self.index.connection_ids.insert(cid, route);
+            if let Some(observer) = self.index.route_observer() {
+                observer.insert(cid, false);
             }
         }
+        Some(cid)
+    }
+
+    fn unique_cid(&mut self, excluded: Option<ConnectionId>) -> Option<ConnectionId> {
+        const MAX_ATTEMPTS: usize = 64;
+
+        (0..MAX_ATTEMPTS)
+            .map(|_| self.local_cid_generator.generate_cid())
+            .find(|cid| {
+                Some(*cid) != excluded
+                    && !self.index.connection_ids.contains_key(cid)
+                    && !self.index.connection_ids_initial.contains_key(cid)
+            })
     }
 
     fn handle_first_packet(
@@ -764,17 +791,17 @@ impl Endpoint {
         )]
         let header = event.first_decode.initial_header().unwrap();
 
+        if datagram_len < MIN_INITIAL_SIZE as usize {
+            debug!("ignoring short initial for connection {}", dst_cid);
+            return None;
+        }
+
         let Some(server_config) = &self.server_config else {
             debug!("packet for unrecognized connection {}", dst_cid);
             return self
                 .stateless_reset(event.now, datagram_len, addresses, *dst_cid, buf)
                 .map(DatagramEvent::Response);
         };
-
-        if datagram_len < MIN_INITIAL_SIZE as usize {
-            debug!("ignoring short initial for connection {}", dst_cid);
-            return None;
-        }
 
         // Saturation only happens under heavy load, where deriving initial keys per Initial just to
         // reply with CONNECTION_REFUSED would starve packet processing for existing connections.
@@ -1167,7 +1194,9 @@ impl Endpoint {
         }
 
         let route = RouteDatagramTo::Incoming(incoming.incoming_idx);
-        let loc_cid = self.new_cid(route);
+        let Some(loc_cid) = self.new_cid(route) else {
+            return Err(self.reject_accept(incoming, ConnectionError::CidsExhausted, None));
+        };
         let mut params = transport_parameters::new(
             &server_config.transport,
             &self.config,
@@ -1188,7 +1217,10 @@ impl Endpoint {
         // A preferred address needs an identifier of its own (RFC 9000 §5.1.1), so an endpoint
         // whose connection IDs are zero length keeps its clients where they are.
         if server_config.has_preferred_address() && self.local_cid_generator.cid_len() != 0 {
-            let cid = self.new_cid(route);
+            let Some(cid) = self.new_cid(route) else {
+                self.index.retire(loc_cid);
+                return Err(self.reject_accept(incoming, ConnectionError::CidsExhausted, None));
+            };
             pref_addr_cid = Some(cid);
             params.preferred_address = Some(PreferredAddress {
                 address_v4: server_config.preferred_address_v4,
@@ -1520,12 +1552,9 @@ impl Endpoint {
             }
         };
 
-        // The peer will use this as the DCID of its following Initials. Initial DCIDs are
-        // looked up separately from Handshake/Data DCIDs, so there is no risk of collision
-        // with established connections. In the unlikely event that a collision occurs
-        // between two connections in the initial phase, both will fail fast and may be
-        // retried by the application layer.
-        let loc_cid = self.local_cid_generator.generate_cid();
+        let loc_cid = self
+            .unique_cid(Some(header.dst_cid))
+            .ok_or(RetryRefused::CidsExhausted)?;
 
         let retry = Header::Retry {
             src_cid: loc_cid,
@@ -2022,9 +2051,13 @@ fn assemble_client_hello(
         assembly.started = true;
     }
     for event in datagrams.get(assembly.taken..).unwrap_or_default() {
-        take_in_initials(assembly, BytesMut::from(event.first_decode.data()), flight);
-        if let Some(rest) = &event.remaining {
-            take_in_initials(assembly, rest.clone(), flight);
+        let datagram_len =
+            event.first_decode.data().len() + event.remaining.as_ref().map_or(0, BytesMut::len);
+        if datagram_len >= usize::from(MIN_INITIAL_SIZE) {
+            take_in_initials(assembly, BytesMut::from(event.first_decode.data()), flight);
+            if let Some(rest) = &event.remaining {
+                take_in_initials(assembly, rest.clone(), flight);
+            }
         }
     }
     assembly.taken = datagrams.len();
@@ -2871,6 +2904,8 @@ pub enum RetryRefused {
     AlreadyRetried,
     /// The endpoint has no server configuration
     NoServerConfig,
+    /// The endpoint could not allocate a unique connection ID.
+    CidsExhausted,
     /// The token key's provider failed to seal the retry token
     TokenSealing,
     /// The crypto provider failed to authenticate the Retry packet.
@@ -2885,6 +2920,9 @@ impl core::fmt::Display for RetryError {
         match self.reason {
             RetryRefused::AlreadyRetried => f.write_str("retry() with validated Incoming"),
             RetryRefused::NoServerConfig => f.write_str("retry() without a server config"),
+            RetryRefused::CidsExhausted => {
+                f.write_str("no unique connection ID available for retry")
+            }
             RetryRefused::TokenSealing => f.write_str("retry token could not be sealed"),
             RetryRefused::IntegrityProtection => {
                 f.write_str("retry packet could not be authenticated")
@@ -2966,10 +3004,162 @@ struct FourTuple {
 mod tests {
     use std::net::SocketAddr;
 
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    use super::{
+        Arc, ConnectError, ConnectionEventInner, ConnectionIdGenerator, Duration, Endpoint,
+        EndpointConfig, Header, InitialHeader, Instant, PartialDecode, RouteDatagramTo, VarInt,
+        Version,
+    };
     use super::{
         ConnectionHandle, ConnectionId, ConnectionIndex, ConnectionMeta, FourTuple, FxHashMap,
         Installed, RESET_TOKEN_SIZE, ResetToken, Side, UsedResetTokens, cid_space_exhausted,
     };
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    use crate::proto::tests::util::{client_config, server_config};
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    use rama_quic_proto::packet::{FixedLengthConnectionIdParser, PacketNumber};
+
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    #[test]
+    fn identifier_sequence_exhaustion_closes_without_allocating_routes() {
+        let now = Instant::now();
+        let mut endpoint = Endpoint::new(
+            Arc::new(EndpointConfig::try_with_rand_key().unwrap()),
+            None,
+            true,
+            None,
+        );
+        let (handle, mut connection) = endpoint
+            .connect(now, client_config(), addr(1), "localhost")
+            .unwrap();
+        let max = VarInt::MAX.into_inner();
+        endpoint.connections[handle].cids_issued = max;
+        let event = endpoint.send_new_identifiers(now, handle, 1);
+        assert!(matches!(
+            event.0,
+            ConnectionEventInner::NewIdentifiers(ref ids, _) if ids[0].sequence == max
+        ));
+        let routes = endpoint.known_cids();
+        connection.handle_event(endpoint.send_new_identifiers(now, handle, 1));
+        assert!(connection.is_closed());
+        assert_eq!(endpoint.connections[handle].cids_issued, max + 1);
+        assert_eq!(endpoint.known_cids(), routes);
+    }
+
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    #[test]
+    fn a_repeated_generator_collision_releases_the_endpoint() {
+        struct Repeats {
+            calls: u8,
+        }
+
+        impl ConnectionIdGenerator for Repeats {
+            fn generate_cid(&mut self) -> ConnectionId {
+                self.calls = self.calls.saturating_add(1);
+                ConnectionId::new(&[u8::from(self.calls > 70); 8])
+            }
+
+            fn cid_len(&self) -> usize {
+                8
+            }
+
+            fn cid_lifetime(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let now = Instant::now();
+        let mut config = EndpointConfig::try_with_rand_key().unwrap();
+        config.set_cid_generator(Arc::new(|| Box::new(Repeats { calls: 0 })));
+        let mut endpoint = Endpoint::new(Arc::new(config), None, true, None);
+        endpoint
+            .connect(now, client_config(), addr(1), "localhost")
+            .unwrap();
+        let routes = endpoint.known_cids();
+        assert!(matches!(
+            endpoint.connect(now, client_config(), addr(2), "localhost"),
+            Err(ConnectError::CidsExhausted)
+        ));
+        assert_eq!(endpoint.known_cids(), routes);
+        endpoint
+            .connect(now, client_config(), addr(2), "localhost")
+            .unwrap();
+    }
+
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    #[test]
+    fn retry_avoids_connection_ids_in_both_routing_indexes() {
+        struct Sequential(u8);
+
+        impl ConnectionIdGenerator for Sequential {
+            fn generate_cid(&mut self) -> ConnectionId {
+                self.0 += 1;
+                ConnectionId::new(&[self.0; 8])
+            }
+
+            fn cid_len(&self) -> usize {
+                8
+            }
+
+            fn cid_lifetime(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let make_cid = |byte| ConnectionId::new(&[byte; 8]);
+        let mut config = EndpointConfig::try_with_rand_key().unwrap();
+        config.set_cid_generator(Arc::new(|| Box::new(Sequential(0))));
+        let server_config = Arc::new(server_config());
+        let mut endpoint = Endpoint::new(Arc::new(config), Some(server_config.clone()), true, None);
+        endpoint.index.connection_ids.insert(
+            make_cid(1),
+            RouteDatagramTo::Connection(ConnectionHandle(0)),
+        );
+        endpoint.index.insert_initial_incoming(make_cid(2), 0);
+        let header = InitialHeader {
+            dst_cid: make_cid(3),
+            src_cid: make_cid(5),
+            token: Default::default(),
+            number: PacketNumber::U8(0),
+            version: Version::V1.to_wire().unwrap(),
+        };
+        let addresses = FourTuple {
+            remote: addr(1).into(),
+            local: None,
+        };
+        let mut bytes = Vec::new();
+        let transmit = endpoint
+            .retry_packet(&server_config, addresses, &header, &mut bytes)
+            .unwrap();
+        assert_eq!(transmit.size, bytes.len());
+        let (packet, _) = PartialDecode::new(
+            bytes.as_slice().into(),
+            &FixedLengthConnectionIdParser::new(8),
+            &[Version::V1],
+            false,
+        )
+        .unwrap();
+        let packet = packet.finish_unprotected().unwrap();
+        assert!(matches!(packet.header, Header::Retry { src_cid, .. } if src_cid == make_cid(4)));
+    }
 
     #[test]
     fn retiring_connection_removes_only_its_own_address_routes() {

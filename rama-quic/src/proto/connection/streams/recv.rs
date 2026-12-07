@@ -4,9 +4,14 @@ use std::mem;
 use rama_core::telemetry::tracing::debug;
 
 use super::state::get_or_insert_recv;
-use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
-use crate::proto::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
-use crate::proto::connection::streams::state::StreamRecv;
+use super::{
+    ClosedStream, DatagramReceiveFin, Retransmits, ShouldTransmit, StreamId, StreamsState,
+};
+use crate::proto::connection::{
+    DatagramReceiveEnd,
+    assembler::{Assembler, Chunk, IllegalOrderedRead},
+    streams::state::StreamRecv,
+};
 use rama_quic_proto::{TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
@@ -19,6 +24,8 @@ pub(super) struct Recv {
     pub(super) end: u64,
     pub(super) stopped: bool,
     pub(super) received_early: bool,
+    datagram_end: DatagramEndState,
+    datagram_tracker: Option<DatagramReceiveFin>,
 }
 
 impl Recv {
@@ -31,6 +38,8 @@ impl Recv {
             end: 0,
             stopped: false,
             received_early: false,
+            datagram_end: DatagramEndState::Open,
+            datagram_tracker: None,
         })
     }
 
@@ -43,6 +52,40 @@ impl Recv {
         self.end = 0;
         self.stopped = false;
         self.received_early = false;
+        self.datagram_end = DatagramEndState::Open;
+        self.datagram_tracker = None;
+    }
+
+    pub(super) fn record_datagram_cutoff(&mut self, sequence: u64, reset: Option<VarInt>) {
+        let sequence = match self.datagram_end {
+            DatagramEndState::Open => sequence,
+            DatagramEndState::FinPending(cutoff) => cutoff,
+            DatagramEndState::Ended(_) => return,
+        };
+        if reset.is_none() && !self.assembler.received_to(self.end) {
+            self.datagram_end = DatagramEndState::FinPending(sequence);
+            if let Some(tracker) = &self.datagram_tracker {
+                tracker.record_cutoff(sequence);
+            }
+        } else {
+            self.publish_datagram_end(DatagramReceiveEnd { sequence, reset });
+        }
+    }
+
+    fn publish_datagram_end(&mut self, end: DatagramReceiveEnd) {
+        self.datagram_end = DatagramEndState::Ended(end);
+        if let Some(tracker) = &self.datagram_tracker {
+            tracker.record(end);
+        }
+    }
+
+    pub(super) fn track_datagram_fin(&mut self, tracker: DatagramReceiveFin) {
+        match self.datagram_end {
+            DatagramEndState::Open => (),
+            DatagramEndState::FinPending(cutoff) => tracker.record_cutoff(cutoff),
+            DatagramEndState::Ended(end) => tracker.record(end),
+        }
+        self.datagram_tracker = Some(tracker);
     }
 
     /// Process a STREAM frame
@@ -101,6 +144,14 @@ impl Recv {
                     "too many gaps in stream buffer",
                 ));
             }
+            if let DatagramEndState::FinPending(sequence) = self.datagram_end
+                && self.assembler.received_to(self.end)
+            {
+                self.publish_datagram_end(DatagramReceiveEnd {
+                    sequence,
+                    reset: None,
+                });
+            }
         }
 
         Ok((new_bytes, frame.fin && self.stopped))
@@ -117,12 +168,10 @@ impl Recv {
             RecvState::ResetRecvd { .. } => 0,
             RecvState::Recv { .. } => self.end - self.assembler.bytes_read(),
         };
-        let complete = if let Some(final_offset) = self.final_offset() {
-            self.assembler.discard_received_to(final_offset)
-        } else {
-            self.assembler.clear();
-            false
-        };
+        let complete = self
+            .final_offset()
+            .is_some_and(|offset| self.assembler.received_to(offset));
+        self.assembler.clear();
         let receiving = self.is_receiving() && !complete;
         Ok((read_credits, ShouldTransmit(receiving)))
     }
@@ -277,6 +326,14 @@ impl Recv {
 
         Ok(new_bytes)
     }
+}
+
+#[derive(Debug, Default)]
+enum DatagramEndState {
+    #[default]
+    Open,
+    FinPending(u64),
+    Ended(DatagramReceiveEnd),
 }
 
 /// Chunks returned from [`RecvStream::read()`][crate::proto::connection::RecvStream::read].

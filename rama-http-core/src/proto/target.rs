@@ -39,6 +39,8 @@ pub(crate) fn normalize_received(
     authority_sensitive: bool,
 ) {
     // RFC 9110 §4.2.4: the HTTP family, and scheme-less CONNECT, never carry userinfo.
+    // Dropped rather than rejected or relayed: senders must not emit it, and forwarding it invites
+    // host confusion. A relay needing it can open an issue; carry it in the existing `UserInfo`.
     if uri.userinfo().is_some() && uri.scheme().is_none_or(Protocol::is_http_based) {
         match uri.authority().filter(|_| uri.scheme().is_none()) {
             // An authority-form target is rebuilt as one, not as a `//host` reference.

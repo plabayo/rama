@@ -14,7 +14,10 @@ use crate::h3::{
     client,
     connection::Config,
     server,
-    transport::{self, BoxedConnection, ClosedStream, ReadError, StoppedError, WriteError},
+    transport::{
+        self, BoxedConnection, ClosedStream, DatagramReceiveFin, ReadError, ReceivedDatagram,
+        StoppedError, WriteError,
+    },
 };
 
 #[derive(Clone, Debug, ExtensionsRef)]
@@ -180,6 +183,10 @@ impl transport::Connection for Wrapped {
         self.0.received_datagrams()
     }
 
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        self.0.next_received_datagram_sequence()
+    }
+
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
         self.0.datagram_send_ready()
     }
@@ -188,8 +195,8 @@ impl transport::Connection for Wrapped {
         self.0.close_lease()
     }
 
-    async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
-        self.0.read_datagram().await
+    async fn read_datagram(&self) -> Result<ReceivedDatagram, ConnectionError> {
+        self.0.read_datagram_with_sequence().await
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
@@ -254,6 +261,10 @@ impl transport::SendStream for WrappedSend {
 }
 
 impl transport::RecvStream for WrappedRecv {
+    fn track_datagram_fin(&mut self, fin: DatagramReceiveFin) {
+        self.0.track_datagram_fin(fin);
+    }
+
     fn id(&self) -> StreamId {
         self.0.id()
     }

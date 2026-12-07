@@ -50,8 +50,8 @@ use crate::{
     },
     proto::{
         AdmissionLease, ConnectionError, ConnectionHandle, ConnectionStats, EndpointEvent, Event,
-        GatedDatagramStats, NegotiatedTlsParameters, SendDatagramError as ProtoSendDatagramError,
-        SendPermit, StreamEvent,
+        GatedDatagramStats, NegotiatedTlsParameters, ReceivedDatagram,
+        SendDatagramError as ProtoSendDatagramError, SendPermit, StreamEvent,
     },
 };
 
@@ -1215,6 +1215,13 @@ impl<P> Connection<P> {
     /// Receive an application datagram
     pub fn read_datagram(&self) -> ReadDatagram<'_> {
         ReadDatagram {
+            read: self.read_datagram_with_sequence(),
+        }
+    }
+
+    /// Receive an application datagram with its position in receive frame order.
+    pub fn read_datagram_with_sequence(&self) -> ReadDatagramWithSequence<'_> {
+        ReadDatagramWithSequence {
             conn: &self.0,
             notify: self.0.shared.datagram_received.notified(),
         }
@@ -1893,6 +1900,16 @@ impl<P> Connection<P> {
         self.0.state.lock().inner.datagrams().received_len()
     }
 
+    /// The oldest datagram still queued for reading, in transport acceptance order.
+    pub fn next_received_datagram_sequence(&self) -> Option<u64> {
+        self.0
+            .state
+            .lock()
+            .inner
+            .datagrams()
+            .next_received_sequence()
+    }
+
     /// Whether this connection accepts QUIC DATAGRAM frames from its peer: this endpoint
     /// advertised `max_datagram_frame_size` (RFC 9221 §3), whatever the peer supports.
     pub fn datagram_receive_enabled(&self) -> bool {
@@ -2514,20 +2531,38 @@ impl NewStream {
     }
 }
 
-/// Refused datagrams one [`ReadDatagram`] poll discards before yielding.
+/// Refused datagrams one poll discards before yielding.
 const GATED_DATAGRAMS_PER_POLL: usize = 32;
 
 pin_project! {
     /// Future produced by [`Connection::read_datagram`]
     pub struct ReadDatagram<'a> {
+        #[pin]
+        read: ReadDatagramWithSequence<'a>,
+    }
+}
+
+impl Future for ReadDatagram<'_> {
+    type Output = Result<Bytes, ConnectionError>;
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project()
+            .read
+            .poll(ctx)
+            .map_ok(|datagram| datagram.payload)
+    }
+}
+
+pin_project! {
+    /// Future produced by [`Connection::read_datagram_with_sequence`].
+    pub struct ReadDatagramWithSequence<'a> {
         conn: &'a ConnectionRef,
         #[pin]
         notify: Notified<'a>,
     }
 }
 
-impl Future for ReadDatagram<'_> {
-    type Output = Result<Bytes, ConnectionError>;
+impl Future for ReadDatagramWithSequence<'_> {
+    type Output = Result<ReceivedDatagram, ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         let mut refused = 0;
@@ -2544,7 +2579,7 @@ impl Future for ReadDatagram<'_> {
             drop(state);
             if this
                 .conn
-                .admit_datagram(&gates, GateDirection::Read, x.len())
+                .admit_datagram(&gates, GateDirection::Read, x.payload.len())
             {
                 return Poll::Ready(Ok(x));
             }

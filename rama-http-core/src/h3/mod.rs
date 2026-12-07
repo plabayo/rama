@@ -25,7 +25,8 @@
 //! [`HttpDatagrams`](rama_http_types::proto::ext::HttpDatagrams) (client request, server `2xx`
 //! response) publish a [`rama_http::datagram::NativeDatagrams`] carrier (RFC 9297 §2.1). The
 //! driver alone reads QUIC DATAGRAM frames and files them per request within
-//! [`DatagramConfig`]; datagrams for other requests follow its violation policy. Use
+//! [`DatagramConfig`]'s limits. By default, datagrams for requests without datagram
+//! semantics abort the request with `H3_DATAGRAM_ERROR`. Use
 //! [`rama_http::datagram::HttpDatagramSession`] on the tunnel.
 //!
 //! h3 runs over any [`transport::Connection`]. [`transport::Reversed`] swaps the roles, so a

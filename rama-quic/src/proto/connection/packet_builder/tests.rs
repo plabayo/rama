@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use crate::proto::{
     Endpoint, EndpointConfig, Instant, MIN_INITIAL_CONGESTION_WINDOW, MIN_INITIAL_SIZE,
     connection::{packet_builder::PacketBuilder, transmit::SentFrames},
     tests::util::Pair,
 };
+use crate::test_helpers;
 use rama_quic_proto::{
     Version,
-    packet::{FixedLengthConnectionIdParser, PartialDecode, SpaceId},
+    packet::{FixedLengthConnectionIdParser, MAX_PACKET_NUMBER, PartialDecode, SpaceId},
     profile::{PacketizationProfile, QuicProfile},
     version::ClientVersionPolicy,
 };
@@ -31,6 +32,101 @@ fn initial_length_field(bytes: &[u8]) -> Option<(usize, usize, u64)> {
     at += token_len_width + usize::try_from(token_len).ok()?;
     let (length_width, length) = decode_varint_at(bytes, at);
     Some((at + length_width, length_width, length))
+}
+
+#[test]
+fn a_client_only_endpoint_drops_an_unrouted_short_initial() {
+    let config = Arc::new(EndpointConfig::try_with_rand_key().unwrap());
+    let mut sender = Endpoint::new(config.clone(), None, true, None);
+    let mut receiver = Endpoint::new(config, None, true, None);
+    let remote = "[::1]:4433".parse::<SocketAddr>().unwrap();
+    let now = Instant::now();
+    let (_, mut conn) = sender
+        .connect(
+            now,
+            test_helpers::client(&test_helpers::identity()),
+            remote,
+            "localhost",
+        )
+        .unwrap();
+    let cid = conn.active_rem_cid();
+    for (size, responds) in [(256, false), (MIN_INITIAL_SIZE, true)] {
+        let mut bytes = Vec::new();
+        let mut builder = PacketBuilder::new(
+            now,
+            SpaceId::Initial,
+            cid,
+            (remote.into(), None),
+            &mut bytes,
+            usize::from(size),
+            0,
+            false,
+            &mut conn,
+        )
+        .unwrap();
+        builder.pad_to(size);
+        builder.finish(&mut conn, now, &mut bytes).unwrap();
+        assert_eq!(bytes.len(), usize::from(size));
+        let mut response = Vec::new();
+        let event = receiver.handle(
+            now,
+            remote,
+            None,
+            None,
+            bytes.as_slice().into(),
+            &mut response,
+        );
+        assert_eq!(event.is_some(), responds);
+        assert_eq!(response.is_empty(), !responds);
+    }
+}
+
+#[test]
+fn packet_number_exhaustion_closes_without_sending() {
+    let mut pair = Pair::default();
+    let (client, _) = pair.connect();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client);
+    let remote = conn.remote_address();
+    let cid = conn.active_rem_cid();
+    let data = &mut conn.spaces[SpaceId::Data];
+    data.next_packet_number = MAX_PACKET_NUMBER - 1;
+    data.largest_acked_packet = Some(MAX_PACKET_NUMBER - 2);
+    conn.packet_number_filter.skip_next(MAX_PACKET_NUMBER);
+
+    let mut bytes = Vec::new();
+    let packet = PacketBuilder::new(
+        now,
+        SpaceId::Data,
+        cid,
+        (remote, None),
+        &mut bytes,
+        1200,
+        0,
+        false,
+        conn,
+    )
+    .unwrap();
+    assert_eq!(packet.exact_number, MAX_PACKET_NUMBER - 1);
+    assert!(!conn.is_closed());
+
+    bytes.clear();
+    assert!(
+        PacketBuilder::new(
+            now,
+            SpaceId::Data,
+            cid,
+            (remote, None),
+            &mut bytes,
+            1200,
+            0,
+            false,
+            conn,
+        )
+        .is_none()
+    );
+    assert!(conn.is_closed());
+    assert!(bytes.is_empty());
 }
 
 #[test]

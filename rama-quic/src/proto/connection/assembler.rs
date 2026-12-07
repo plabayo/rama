@@ -54,15 +54,14 @@ impl Assembler {
         if ordered && !self.state.is_ordered() {
             return Err(IllegalOrderedRead);
         } else if !ordered && self.state.is_ordered() {
+            let recvd = match mem::take(&mut self.state) {
+                State::Ordered => self.received_ranges(self.bytes_read),
+                State::OrderedTracking { recvd } | State::Unordered { recvd } => recvd,
+            };
             // Enter unordered mode
             if !self.data.is_empty() {
                 // Get rid of possible duplicates, including copies of what was already read
                 self.defragment(self.bytes_read);
-            }
-            let mut recvd = RangeSet::new();
-            recvd.insert(0..self.bytes_read);
-            for chunk in &self.data {
-                recvd.insert(chunk.offset..chunk.offset + chunk.bytes.len() as u64);
             }
             self.state = State::Unordered { recvd };
         }
@@ -74,7 +73,7 @@ impl Assembler {
         loop {
             let mut chunk = self.data.peek_mut()?;
 
-            if ordered {
+            if ordered && chunk.offset != self.bytes_read {
                 if chunk.offset > self.bytes_read {
                     // Next chunk is after current read index
                     return None;
@@ -88,11 +87,9 @@ impl Assembler {
 
                 // Determine `start` and `len` of the slice of useful data in chunk
                 let start = (self.bytes_read - chunk.offset) as usize;
-                if start > 0 {
-                    chunk.bytes.advance(start);
-                    chunk.offset += start as u64;
-                    self.buffered -= start;
-                }
+                chunk.bytes.advance(start);
+                chunk.offset += start as u64;
+                self.buffered -= start;
             }
 
             return Some(if max_length < chunk.bytes.len() {
@@ -174,7 +171,8 @@ impl Assembler {
             mut bytes,
             charge: allocation_size,
         } = retain(bytes, allocated);
-        self.end = self.end.max(offset + bytes.len() as u64);
+        let end = offset + bytes.len() as u64;
+        self.end = self.end.max(end);
         if let State::Unordered { ref mut recvd } = self.state {
             // Discard duplicate data
             for duplicate in recvd.replace(offset..offset + bytes.len() as u64) {
@@ -208,10 +206,27 @@ impl Assembler {
 
         // No early return when empty: the dedup loop above may already have pushed chunks.
         if !bytes.is_empty() {
+            if let State::OrderedTracking { recvd } = &mut self.state {
+                recvd.insert(offset..end);
+                if too_many_ordered_gaps(recvd) {
+                    return Err(TooManyChunks);
+                }
+            } else if self.data.len() >= MAX_CHUNKS && matches!(self.state, State::Ordered) {
+                let mut recvd = self.received_ranges(self.bytes_read);
+                recvd.insert(offset..end);
+                if too_many_ordered_gaps(&recvd) {
+                    return Err(TooManyChunks);
+                }
+                self.state = State::OrderedTracking { recvd };
+            }
+            let first_full_allocation = self.data.is_empty() && allocation_size == bytes.len();
             let buffer = Buffer::new(offset, bytes, allocation_size);
             self.buffered += buffer.bytes.len();
             self.allocated += buffer.allocation_size;
             self.data.push(buffer);
+            if first_full_allocation {
+                return Ok(());
+            }
         }
         // `self.buffered` also counts duplicate bytes, therefore we use
         // `self.end - self.bytes_read` as an upper bound of buffered unique
@@ -250,34 +265,52 @@ impl Assembler {
         self.bytes_read
     }
 
-    /// Check completeness while discarding buffers already owned by a stopped stream.
-    /// Ordered buffers can overlap; their summed lengths are not evidence of coverage.
-    /// Popping the existing heap visits offsets in order without another allocation.
-    pub(super) fn discard_received_to(&mut self, final_offset: u64) -> bool {
-        let complete = match &self.state {
-            State::Unordered { recvd } => {
+    /// Whether all bytes through the final offset have arrived.
+    pub(super) fn received_to(&mut self, final_offset: u64) -> bool {
+        match &self.state {
+            State::OrderedTracking { recvd } | State::Unordered { recvd } => {
                 final_offset == 0
                     || recvd
-                        .iter()
-                        .next()
+                        .peek_min()
                         .is_some_and(|range| range.start == 0 && range.end >= final_offset)
             }
             State::Ordered => {
                 let mut contiguous = self.bytes_read;
-                while let Some(buffer) = self.data.pop() {
-                    if buffer.offset > contiguous {
-                        break;
-                    }
-                    contiguous = contiguous.max(buffer.offset + buffer.bytes.len() as u64);
-                    if contiguous >= final_offset {
-                        break;
+                if contiguous >= final_offset {
+                    return true;
+                }
+                for chunk in &self.data {
+                    if chunk.offset <= contiguous {
+                        contiguous = contiguous.max(chunk.offset + chunk.bytes.len() as u64);
+                        if contiguous >= final_offset {
+                            return true;
+                        }
                     }
                 }
-                contiguous >= final_offset
+
+                // Index unresolved gaps so later inserts can complete datagram EOF.
+                let recvd = self.received_ranges(contiguous);
+                let complete = recvd
+                    .peek_min()
+                    .is_some_and(|range| range.end >= final_offset && range.start == 0);
+                if !complete {
+                    self.state = State::OrderedTracking { recvd };
+                }
+                complete
             }
-        };
-        self.clear();
-        complete
+        }
+    }
+
+    fn received_ranges(&self, contiguous: u64) -> RangeSet {
+        let mut recvd = RangeSet::new();
+        recvd.insert(0..contiguous);
+        for chunk in &self.data {
+            let end = chunk.offset + chunk.bytes.len() as u64;
+            if end > contiguous {
+                recvd.insert(chunk.offset..end);
+            }
+        }
+        recvd
     }
 
     /// Discard all buffered data
@@ -286,6 +319,11 @@ impl Assembler {
         self.buffered = 0;
         self.allocated = 0;
     }
+}
+
+fn too_many_ordered_gaps(recvd: &RangeSet) -> bool {
+    recvd.len() > MAX_CHUNKS
+        && (recvd.len() > MAX_CHUNKS + 1 || recvd.peek_min().is_some_and(|range| range.start != 0))
 }
 
 /// A chunk of data from the receive stream
@@ -385,6 +423,9 @@ impl PartialEq for Buffer {
 enum State {
     #[default]
     Ordered,
+    OrderedTracking {
+        recvd: RangeSet,
+    },
     Unordered {
         /// The set of offsets that have been received from the peer, including portions not yet
         /// read by the application.
@@ -394,7 +435,7 @@ enum State {
 
 impl State {
     fn is_ordered(&self) -> bool {
-        matches!(self, Self::Ordered)
+        !matches!(self, Self::Unordered { .. })
     }
 }
 
@@ -430,6 +471,22 @@ mod test {
     use rand_pcg::Pcg32;
 
     use super::*;
+
+    #[test]
+    fn final_offset_counts_consumed_bytes_and_buffers_behind_a_gap() {
+        for ordered in [false, true] {
+            let mut assembler = Assembler::new();
+            assembler.insert(0, Bytes::from_static(b"ab"), 2).unwrap();
+            assert_eq!(next(&mut assembler, 1).as_deref(), Some(b"a".as_slice()));
+            assembler.insert(6, Bytes::from_static(b"gh"), 2).unwrap();
+            assembler.insert(4, Bytes::from_static(b"ef"), 2).unwrap();
+            assert!(!assembler.received_to(8));
+
+            assembler.ensure_ordering(ordered).unwrap();
+            assembler.insert(2, Bytes::from_static(b"cd"), 2).unwrap();
+            assert!(assembler.received_to(8));
+        }
+    }
 
     #[test]
     fn assemble_ordered() {

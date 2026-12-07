@@ -522,9 +522,7 @@ impl crypto::Session for TlsSession {
     }
 
     fn early_data_accepted(&self) -> Option<bool> {
-        self.inner
-            .ssl()
-            .is_init_finished()
+        (self.early_rejected || self.inner.ssl().is_init_finished())
             .then(|| !self.early_rejected && self.inner.early_data_accepted())
     }
     fn is_handshaking(&self) -> bool {

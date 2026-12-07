@@ -200,7 +200,7 @@ impl Connection {
         }
         self.qlog_observe_state(now);
         if let Some(data) = remaining {
-            self.handle_coalesced(now, remote, local, ecn, &data);
+            self.handle_coalesced(now, remote, local, ecn, &data, true);
         }
         if let Some(observation) = &mut self.observation {
             observation.end_datagram();
@@ -387,6 +387,13 @@ impl Connection {
 
     /// Queue the handshake data the session produced and install its keys.
     fn drain_handshake(&mut self, now: Instant) -> Result<(), TransportError> {
+        if self.side.is_client()
+            && self.zero_rtt_crypto.is_some()
+            && self.crypto.early_data_accepted() == Some(false)
+        {
+            self.discard_0rtt_keys(now);
+            self.reject_early_datagrams();
+        }
         while let Some(event) = self.crypto.poll_handshake()? {
             let (space, outgoing) = match event {
                 HandshakeEvent::Data(space, bytes) => (space, bytes),
@@ -484,12 +491,15 @@ impl Connection {
         debug_assert!(space as usize > self.highest_space as usize);
         self.highest_space = space;
         if space == SpaceId::Data && self.side.is_client() {
-            // Discard 0-RTT keys because 1-RTT keys are available.
-            if self.zero_rtt_crypto.take().is_some() {
-                self.qlog_zero_rtt_key(now, true);
-            }
+            self.discard_0rtt_keys(now);
         }
         Ok(())
+    }
+
+    fn discard_0rtt_keys(&mut self, now: Instant) {
+        if self.zero_rtt_crypto.take().is_some() {
+            self.qlog_zero_rtt_key(now, true);
+        }
     }
 
     pub(super) fn discard_space(&mut self, now: Instant, space_id: SpaceId) {

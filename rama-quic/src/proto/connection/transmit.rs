@@ -95,6 +95,10 @@ impl Connection {
             return Some(response);
         }
 
+        self.spaces[SpaceId::Data]
+            .pending
+            .new_cids
+            .retain(|cid| self.local_cid_state.is_active(cid.sequence));
         // If we need to send a probe, make sure we have something to send.
         for space in SpaceId::iter() {
             if self.loss_probe_budget == 0 {
@@ -102,12 +106,21 @@ impl Connection {
             }
             let request_immediate_ack =
                 space == SpaceId::Data && self.peer_supports_ack_frequency();
-            self.spaces[space].maybe_queue_probe(
+            if let Err(error) = self.spaces[space].maybe_queue_probe(
                 request_immediate_ack,
                 space == SpaceId::Data,
                 &mut self.streams,
-            );
+                self.rem_cids.limit(),
+            ) {
+                self.defer_error(error);
+                self.settle_deferred_error(now);
+                break;
+            }
         }
+        self.spaces[SpaceId::Data]
+            .pending
+            .new_cids
+            .retain(|cid| self.local_cid_state.is_active(cid.sequence));
 
         // Whether a close frame actually made it into a packet on this pass, which is what
         // counts as one response.

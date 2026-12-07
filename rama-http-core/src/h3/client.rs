@@ -663,18 +663,18 @@ where
         let request_extensions = request.extensions().clone();
         let method = request.method().clone();
         let extended = method == Method::CONNECT && request.extensions().contains::<Protocol>();
-        // Registered before HEADERS leave, so early replies wait for the session. Only a
-        // declared Extended CONNECT has datagram semantics (RFC 9297 §2).
+        // Register before sending HEADERS to hold early datagrams for the session.
+        // RFC 9297 §2 lets HTTP extensions define datagram semantics. Rama supports extended CONNECT.
         let claimed = extended && request.extensions().contains::<HttpDatagrams>();
         let semantics = if claimed {
             Semantics::Claimed
         } else {
             Semantics::None
         };
-        reader.datagrams = reader
-            .abort
-            .clone()
-            .and_then(|abort| self.shared.register_datagrams(id, semantics, abort));
+        reader.datagrams = reader.abort.clone().and_then(|abort| {
+            self.shared
+                .register_datagrams(&mut reader.stream, semantics, abort)
+        });
         let association = reader
             .datagrams
             .clone()

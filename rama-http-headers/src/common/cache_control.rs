@@ -596,6 +596,9 @@ impl FromStr for KnownDirective {
         if let Some(directive) = canonical {
             return Ok(Self::Known(directive));
         }
+        if let Some(value) = s.strip_prefix("max-age=") {
+            return Ok(Self::from_name(b"max-age", Some(unquote(value))));
+        }
         // directive names are case-insensitive (RFC 9111 §5.2)
         let mut name = [0; MAX_DIRECTIVE_NAME_LEN];
         let mut len = 0_usize;

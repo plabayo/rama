@@ -454,6 +454,9 @@ impl core::fmt::Display for RetryError {
                 f.write_str("retry requires an active incoming attempt without a previous Retry")
             }
             RetryRefused::NoServerConfig => f.write_str("retry requires a server configuration"),
+            RetryRefused::CidsExhausted => {
+                f.write_str("no unique connection ID available for retry")
+            }
             RetryRefused::TokenSealing => f.write_str("the retry token could not be sealed"),
             RetryRefused::IntegrityProtection => {
                 f.write_str("the retry packet could not be authenticated")

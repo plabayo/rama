@@ -360,6 +360,11 @@ fn failed_fresh_handshake_preserves_established_zero_cid_route() {
             .unwrap();
         pair.drive_client();
         pair.drive_server();
-        assert_eq!(pair.server_datagrams(server).recv(), Some(data));
+        assert_eq!(
+            pair.server_datagrams(server)
+                .recv()
+                .map(|datagram| datagram.payload),
+            Some(data)
+        );
     }
 }

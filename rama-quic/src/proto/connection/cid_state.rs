@@ -103,8 +103,8 @@ impl CidState {
     /// Return whether a new CID needs to be pushed that notifies remote peer to respond `RETIRE_CONNECTION_ID`
     pub(crate) fn on_cid_timeout(&mut self) -> bool {
         // Whether the peer hasn't retired all the CIDs we asked it to yet
-        let unretired_ids_found =
-            (self.prev_retire_seq..self.retire_seq).any(|seq| self.active_seq.contains_key(&seq));
+        let previous = self.prev_retire_seq..self.retire_seq;
+        let unretired_ids_found = self.active_seq.keys().any(|seq| previous.contains(seq));
 
         let current_retire_prior_to = self.retire_seq;
         let next_retire_sequence = self
@@ -136,7 +136,10 @@ impl CidState {
         //
         // If yes (return true), a new CID must be pushed with updated `retire_prior_to` field to remote peer.
         // If no (return false), it means CIDs that reach the end of lifetime have been retired already. Do not push a new CID in order to avoid violating above RFC.
-        (current_retire_prior_to..self.retire_seq).any(|seq| self.active_seq.contains_key(&seq))
+        let newly_retired = current_retire_prior_to..self.retire_seq;
+        self.active_seq
+            .keys()
+            .any(|seq| newly_retired.contains(seq))
     }
 
     /// Update cid state when `NewIdentifiers` event is received
@@ -206,6 +209,10 @@ impl CidState {
     /// The value for `retire_prior_to` field in `NEW_CONNECTION_ID` frame
     pub(crate) fn retire_prior_to(&self) -> u64 {
         self.retire_seq
+    }
+
+    pub(super) fn is_active(&self, sequence: u64) -> bool {
+        self.active_seq.contains_key(&sequence)
     }
 
     #[cfg(test)]

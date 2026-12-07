@@ -1,6 +1,6 @@
 use rama_core::{bytes::Bytes, extensions::ExtensionsRef};
 use rama_net::tls::ApplicationProtocol;
-use rama_quic::qlog::ConnectionQlogControl;
+use rama_quic::{ReceivedDatagram, qlog::ConnectionQlogControl};
 use rama_quic_proto::{ConnectionError, Dir, Side, StreamId, VarInt};
 use rama_utils::reactive::ChangeListener;
 use std::{
@@ -10,8 +10,8 @@ use std::{
 };
 
 use super::{
-    BiReservation, BoxedStreamHandle, ClosedStream, Connection, EarlyData, ReadError, RecvStream,
-    ReserveBiStreams, SendStream, StoppedError, WriteError,
+    BiReservation, BoxedStreamHandle, ClosedStream, Connection, DatagramReceiveFin, EarlyData,
+    ReadError, RecvStream, ReserveBiStreams, SendStream, StoppedError, WriteError,
 };
 
 /// Run HTTP/3 in the opposite role of the QUIC connection it wraps: the QUIC client serves
@@ -142,7 +142,9 @@ impl<C: Connection> Connection for Reversed<C> {
         self.0.qlog_control()
     }
 
-    fn read_datagram(&self) -> impl Future<Output = Result<Bytes, ConnectionError>> + Send {
+    fn read_datagram(
+        &self,
+    ) -> impl Future<Output = Result<ReceivedDatagram, ConnectionError>> + Send {
         self.0.read_datagram()
     }
 
@@ -156,6 +158,10 @@ impl<C: Connection> Connection for Reversed<C> {
 
     fn received_datagrams(&self) -> usize {
         self.0.received_datagrams()
+    }
+
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        self.0.next_received_datagram_sequence()
     }
 
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<C> {
@@ -247,6 +253,10 @@ impl<S: SendStream> SendStream for Reversed<S> {
 }
 
 impl<R: RecvStream> RecvStream for Reversed<R> {
+    fn track_datagram_fin(&mut self, fin: DatagramReceiveFin) {
+        self.0.track_datagram_fin(fin);
+    }
+
     fn id(&self) -> StreamId {
         reverse(self.0.id())
     }

@@ -31,13 +31,14 @@
     reason = "examples: panic-on-error is the standard pattern"
 )]
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::{convert::Infallible, sync::Arc, time::Duration};
+
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use rama::{
     Service,
-    error::BoxError,
-    gateway::fastcgi::{FastCgiClientRequest, FastCgiHttpClient, FastCgiTcpConnector},
+    error::{BoxError, error_chain},
+    gateway::fastcgi::{ClientError, FastCgiClientRequest, FastCgiHttpClient, FastCgiTcpConnector},
     graceful::Scope,
     http::{
         Request, Response, StatusCode, layer::trace::TraceLayer, server::HttpServer,
@@ -48,7 +49,7 @@ use rama::{
         address::{HostWithPort, SocketAddress},
         client::EstablishedClientConnection,
     },
-    tcp::{TcpStream, server::TcpListener},
+    tcp::server::TcpListener,
     telemetry::tracing::{
         self,
         level_filters::LevelFilter,
@@ -142,28 +143,224 @@ impl<S> Clone for GatewayService<S> {
     }
 }
 
-impl<S> Service<Request> for GatewayService<S>
+impl<S, IO> Service<Request> for GatewayService<S>
 where
     S: Service<
             FastCgiClientRequest,
-            Output = EstablishedClientConnection<TcpStream, FastCgiClientRequest>,
+            Output = EstablishedClientConnection<IO, FastCgiClientRequest>,
             Error: Into<BoxError>,
         >,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     type Output = Response;
-    type Error = std::convert::Infallible;
+    type Error = Infallible;
 
     async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
         match self.client.serve(req).await {
             Ok(resp) => Ok(resp),
             Err(err) => {
                 tracing::error!(?err, "fastcgi backend error");
-                Ok((
-                    StatusCode::BAD_GATEWAY,
-                    "FastCGI backend error\n".to_owned(),
-                )
-                    .into_response())
+                let status = if error_chain(err.as_ref())
+                    .find_map(|error| error.downcast_ref::<ClientError>())
+                    .is_some_and(ClientError::is_overloaded)
+                {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                Ok((status, "FastCGI backend error\n").into_response())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use rama::{
+        error::BoxErrorExt as _,
+        futures::poll,
+        gateway::fastcgi::{
+            ClientOptions, FastCgiHttpService, FastCgiResponse, FastCgiServer,
+            client::send_on_with_options,
+            proto::{BeginRequestBody, EndRequestBody, RecordHeader, RecordType},
+        },
+        http::Body,
+        service::service_fn,
+    };
+    use std::{error::Error as _, io, time::Duration};
+    use tokio::{
+        io::{DuplexStream, duplex},
+        join,
+        time::{Instant, sleep, timeout},
+    };
+
+    fn gateway(
+        conn: DuplexStream,
+        options: ClientOptions,
+    ) -> impl Service<Request, Output = Response, Error = Infallible> {
+        let conn = Mutex::new(Some(conn));
+        let client = FastCgiHttpClient::new(service_fn(move |input: FastCgiClientRequest| {
+            let conn = conn.lock().take().unwrap();
+            async move { Ok::<_, Infallible>(EstablishedClientConnection { input, conn }) }
+        }))
+        .with_options(options);
+        GatewayService {
+            client: Arc::new(client),
+        }
+    }
+
+    fn request() -> Request {
+        Request::builder()
+            .uri("http://localhost/")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_alive_upload_times_out_after_early_end_request() {
+        let (mut conn, mut peer) = duplex(128);
+        let options = ClientOptions::default().with_read_timeout(Duration::from_secs(1));
+        let write_timeout = options.write_timeout.unwrap();
+        let request = FastCgiClientRequest::new(vec![]).with_stdin(vec![b'x'; 512]);
+        let mut exchange = Box::pin(send_on_with_options(&mut conn, 1, request, true, &options));
+
+        let started = Instant::now();
+        assert!(poll!(&mut exchange).is_pending());
+        let begin = RecordHeader::read_from(&mut peer).await.unwrap();
+        assert_eq!(begin.record_type, RecordType::BeginRequest);
+        assert!(
+            BeginRequestBody::read_from(&mut peer)
+                .await
+                .unwrap()
+                .keep_conn
+        );
+        let params = RecordHeader::read_from(&mut peer).await.unwrap();
+        assert_eq!(params.record_type, RecordType::Params);
+        assert_eq!(params.content_length, 0);
+        let stdin = RecordHeader::read_from(&mut peer).await.unwrap();
+        assert_eq!(stdin.record_type, RecordType::Stdin);
+        assert_eq!(stdin.content_length, 512);
+
+        RecordHeader::new(RecordType::EndRequest, 1, 8)
+            .write_to(&mut peer)
+            .await
+            .unwrap();
+        EndRequestBody {
+            app_status: 7,
+            ..EndRequestBody::success()
+        }
+        .write_to(&mut peer)
+        .await
+        .unwrap();
+
+        let error = timeout(write_timeout + Duration::from_secs(1), exchange)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(started.elapsed() >= write_timeout);
+        assert_eq!(error.app_status(), None);
+        assert_eq!(
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(error.to_string().contains("discard"));
+    }
+
+    #[tokio::test]
+    async fn gateway_maps_application_failure_to_bad_gateway() {
+        let (conn, backend) = duplex(1024);
+        let gateway = gateway(conn, ClientOptions::default());
+        let server = FastCgiServer::new(FastCgiHttpService::new(service_fn(|| async {
+            Err::<Response, _>(BoxError::from_static_str("handler failed"))
+        })));
+        let (backend_result, response) =
+            join!(server.serve_connection(backend), gateway.serve(request()));
+        backend_result.unwrap_err();
+        assert_eq!(response.unwrap().status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn gateway_maps_truncated_cgi_output_to_bad_gateway_on_any_exit() {
+        for app_status in [0, 7] {
+            let (conn, backend) = duplex(1024);
+            let gateway = gateway(conn, ClientOptions::default());
+            let server = FastCgiServer::new(service_fn(move || async move {
+                let mut response = FastCgiResponse::new(&b"Content-Length: 10\r\n\r\npartial"[..]);
+                response.app_status = app_status;
+                Ok::<_, Infallible>(response)
+            }));
+            let (backend_result, response) = join!(
+                Box::pin(server.serve_connection(backend)),
+                Box::pin(gateway.serve(request())),
+            );
+            backend_result.unwrap();
+            assert_eq!(response.unwrap().status(), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_accepts_a_delayed_response_with_longer_or_disabled_read_timeout() {
+        for (options, expected_status) in [
+            (ClientOptions::default(), StatusCode::BAD_GATEWAY),
+            (
+                ClientOptions::default().with_read_timeout(Duration::from_secs(40)),
+                StatusCode::OK,
+            ),
+            (
+                ClientOptions::default().without_read_timeout(),
+                StatusCode::OK,
+            ),
+        ] {
+            let (conn, backend) = duplex(1024);
+            let gateway = gateway(conn, options);
+            let server = FastCgiServer::new(service_fn(async || {
+                sleep(Duration::from_secs(35)).await;
+                Ok::<_, Infallible>(FastCgiResponse::new(&b"X-Backend: ready\r\n\r\n"[..]))
+            }));
+            let (backend_result, response) = join!(
+                Box::pin(server.serve_connection(backend)),
+                Box::pin(gateway.serve(request())),
+            );
+            let response = response.unwrap();
+            assert_eq!(response.status(), expected_status);
+            if expected_status == StatusCode::OK {
+                backend_result.unwrap();
+                assert_eq!(response.headers()["x-backend"], "ready");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_maps_peer_rejections_to_http_statuses() {
+        for (end, status) in [
+            (
+                EndRequestBody::overloaded(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (EndRequestBody::cant_mpx_conn(), StatusCode::BAD_GATEWAY),
+            (EndRequestBody::unknown_role(), StatusCode::BAD_GATEWAY),
+        ] {
+            let (conn, mut backend) = duplex(1024);
+            let gateway = gateway(conn, ClientOptions::default());
+            let peer = async {
+                let begin = RecordHeader::read_from(&mut backend).await.unwrap();
+                assert_eq!(begin.record_type, RecordType::BeginRequest);
+                BeginRequestBody::read_from(&mut backend).await.unwrap();
+                RecordHeader::new(RecordType::EndRequest, begin.request_id, 8)
+                    .write_to(&mut backend)
+                    .await
+                    .unwrap();
+                end.write_to(&mut backend).await.unwrap();
+            };
+            let ((), response) = join!(peer, gateway.serve(request()));
+            assert_eq!(response.unwrap().status(), status);
         }
     }
 }

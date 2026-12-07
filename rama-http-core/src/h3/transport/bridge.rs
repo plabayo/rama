@@ -1,7 +1,7 @@
 use std::{sync::Weak, time::Duration};
 
-use rama_core::{bytes::Bytes, io::QuicIo};
-use rama_quic::qlog::ConnectionQlogControl;
+use rama_core::io::QuicIo;
+use rama_quic::{ReceivedDatagram, qlog::ConnectionQlogControl};
 use rama_quic_proto::{ConnectionError, Dir, Side, VarInt};
 use rama_utils::reactive::ChangeListener;
 
@@ -86,7 +86,9 @@ impl<C: Connection> Connection for QuicIo<C> {
         (**self).qlog_control()
     }
 
-    fn read_datagram(&self) -> impl Future<Output = Result<Bytes, ConnectionError>> + Send {
+    fn read_datagram(
+        &self,
+    ) -> impl Future<Output = Result<ReceivedDatagram, ConnectionError>> + Send {
         (**self).read_datagram()
     }
 
@@ -100,6 +102,10 @@ impl<C: Connection> Connection for QuicIo<C> {
 
     fn received_datagrams(&self) -> usize {
         (**self).received_datagrams()
+    }
+
+    fn next_received_datagram_sequence(&self) -> Option<u64> {
+        (**self).next_received_datagram_sequence()
     }
 
     fn datagram_send_ready(&self) -> impl Future<Output = ()> + Send + 'static + use<C> {

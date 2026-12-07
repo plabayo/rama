@@ -580,6 +580,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_data_frame_keeps_following_data_visible() {
+        let mut wire = frame(FrameType::DATA, b"");
+        wire.extend_from_slice(&frame(FrameType::DATA, b"next"));
+        let mut dec = FrameDecoder::new(8);
+        dec.feed(&wire).unwrap();
+        assert_eq!(
+            drain(&mut dec),
+            vec![
+                FrameEvent::DataHeader { len: 0 },
+                FrameEvent::DataHeader { len: 4 },
+                FrameEvent::DataChunk(Bytes::from_static(b"next")),
+            ]
+        );
+        assert!(dec.is_at_frame_boundary());
+    }
+
+    #[test]
     fn rejects_invalid_fixed_layout_payloads() {
         for ty in [
             FrameType::CANCEL_PUSH,

@@ -10,7 +10,7 @@ use crate::h3::{
 use rama_core::{
     bytes::{Buf as _, Bytes, BytesMut},
     extensions::ExtensionsRef as _,
-    futures::{FutureExt as _, poll},
+    futures::{FutureExt as _, poll, stream},
     graceful::WeakScope,
     io::AbortIo,
     rt::spawn,
@@ -32,18 +32,27 @@ use rama_http_types::{
         h3::{Code, FrameHeader, FrameType, QuarterStreamId, VarInt},
     },
 };
-use rama_quic::{Connection as QuicConnection, TransportConfig};
+use rama_net::gate::{DatagramGates, GateDirection};
+use rama_quic::{Connection as QuicConnection, ReceivedDatagram, TransportConfig};
 use rama_quic_proto::coding::Codec as _;
 use rama_udp::test_utils::{MemoryDatagramControl, MemoryDatagramFaultStats};
 use rama_utils::octets::mib;
-use std::assert_matches;
 use std::{
+    assert_matches,
+    convert::Infallible,
+    error::Error as _,
+    future::poll_fn,
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    sync::oneshot,
+    task::yield_now,
+    time::timeout,
+};
 
 const TOKEN: Protocol = Protocol::from_static("x-datagram-test");
 const POLICIES: [ViolationPolicy; 2] = [ViolationPolicy::Ignore, ViolationPolicy::Reject];
@@ -178,9 +187,14 @@ async fn start_both(
 }
 
 fn connect(protocol: Protocol, declared: bool) -> Request<Body> {
+    let uri = if protocol == Protocol::CONNECT_UDP {
+        "https://localhost/.well-known/masque/udp/localhost/53/"
+    } else {
+        "https://localhost/datagrams"
+    };
     let request = Request::builder()
         .method(Method::CONNECT)
-        .uri("https://localhost/datagrams")
+        .uri(uri)
         .body(Body::empty())
         .unwrap();
     request.extensions().insert(protocol);
@@ -792,6 +806,255 @@ async fn datagrams_this_endpoint_never_advertised_are_counted_and_dropped() {
 }
 
 #[tokio::test]
+async fn default_rejects_datagrams_on_a_get_with_an_open_receive_side() {
+    tokio::time::timeout(LIMIT, async {
+        let pair = Pair::in_memory(None, None).await;
+        let (mut client, mut server) = start(&pair, Config::default()).await;
+        let mut request = get();
+        *request.body_mut() = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
+        let serve = async {
+            let (_request, response) = server.accept().await.unwrap().resolve().await.unwrap();
+            pair.client.send_datagram(raw_datagram(0, b"x")).unwrap();
+            wait_drops(&server, |drops| drops.no_semantics == 1).await;
+            response
+                .send_response(Response::new(Body::empty()))
+                .await
+                .unwrap_err();
+        };
+        let (response, ()) = tokio::join!(client.send_request(request), serve);
+        assert_eq!(response.unwrap_err().code(), Code::H3_DATAGRAM_ERROR);
+
+        let serve = async {
+            let (mut request, response) = server.accept().await.unwrap().resolve().await.unwrap();
+            assert!(request.body_mut().frame().await.is_none());
+            poll_fn(|cx| server.shared().poll_datagrams_finished(4, cx)).await;
+            pair.client.send_datagram(raw_datagram(4, b"late")).unwrap();
+            wait_drops(&server, |drops| drops.receive_closed == 1).await;
+            assert_eq!(server.datagram_drops().no_semantics, 1);
+            response
+                .send_response(Response::new(Body::from("ok")))
+                .await
+                .unwrap();
+        };
+        let (response, ()) = tokio::join!(client.send_request(get()), serve);
+        let body = response
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"ok");
+        pair.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn server_reset_closes_datagrams_while_the_request_body_is_held() {
+    tokio::time::timeout(
+        LIMIT,
+        Box::pin(async {
+            let pair = Pair::in_memory(None, None).await;
+            let (mut client, mut server) = start(&pair, Config::default()).await;
+            let mut request = get();
+            *request.body_mut() = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
+            let serve = async {
+                let (mut request, response) =
+                    server.accept().await.unwrap().resolve().await.unwrap();
+                let refused = server.refused_streams();
+                response.reset(Code::H3_REQUEST_CANCELLED).unwrap();
+                pair.client.send_datagram(raw_datagram(0, b"late")).unwrap();
+                wait_drops(&server, |drops| {
+                    drops.receive_closed + drops.no_semantics > 0
+                })
+                .await;
+                assert_eq!(server.datagram_drops().receive_closed, 1);
+                assert_eq!(server.datagram_drops().no_semantics, 0);
+                let error = request.body_mut().frame().await.unwrap().unwrap_err();
+                let cause = error.source().unwrap().downcast_ref::<H3Error>().unwrap();
+                assert_eq!(cause.code(), Code::H3_REQUEST_CANCELLED);
+                assert_eq!(server.refused_streams(), refused);
+            };
+            let (response, ()) = tokio::join!(client.send_request(request), serve);
+            assert_eq!(response.unwrap_err().code(), Code::H3_REQUEST_CANCELLED);
+            pair.close().await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn default_drops_datagrams_received_between_fin_and_driver_drain() {
+    tokio::time::timeout(LIMIT, Box::pin(async {
+        let pair = Pair::in_memory(None, None).await;
+        let (mut client, client_driver) = client::handshake::<Body, _>(
+            pair.client.clone(),
+            Config::default(),
+            WeakScope::detached(),
+        )
+        .unwrap();
+        spawn(client_driver.run());
+        let (mut server, driver) =
+            server::handshake(pair.server.clone(), Config::default()).unwrap();
+        let mut driver = pin!(driver.run());
+        let mut response = pin!(client.send_request(get()));
+        let (mut request, respond) = tokio::select! {
+            accepted = async { server.accept().await.unwrap().resolve().await.unwrap() } => accepted,
+            result = &mut response => panic!("request ended during setup: {result:?}"),
+            result = &mut driver => panic!("driver ended during setup: {result:?}"),
+        };
+
+        pair.client.send_datagram(raw_datagram(4, b"early")).unwrap();
+        while pair.server.received_datagrams() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(request.body_mut().frame().await.is_none());
+        pair.client.send_datagram(raw_datagram(0, b"late")).unwrap();
+        while pair.server.received_datagrams() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let serve = async {
+            wait_drops(&server, |drops| drops.receive_closed + drops.no_semantics == 1).await;
+            assert_eq!(server.datagram_drops().receive_closed, 1);
+            assert_eq!(server.shared().datagram_demux().pending_len(), 1);
+            respond
+                .send_response(Response::new(Body::from("ok")))
+                .await
+                .unwrap();
+        };
+        let (response, ()) = tokio::select! {
+            result = async { tokio::join!(&mut response, serve) } => result,
+            result = &mut driver => panic!("driver ended before the response: {result:?}"),
+        };
+        let body = response.unwrap().into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"ok");
+        pair.close().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn default_drops_a_post_fin_datagram_that_evicts_the_only_queued_entry() {
+    for (declared, read_fin_first) in [(true, true), (false, true), (false, false)] {
+        tokio::time::timeout(LIMIT, Box::pin(async {
+            let payload = [0; 63];
+            let first = raw_datagram(4, &payload);
+            let late = raw_datagram(0, &payload);
+            let window = 2 * (size_of::<ReceivedDatagram>() + first.len()) - 1;
+            let pair = Pair::in_memory(
+                Some(TransportConfig::default().with_datagram_receive_buffer_size(window)),
+                None,
+            )
+            .await;
+            let (mut client, driver) = client::handshake::<Body, _>(
+                pair.client.clone(), Config::default(), WeakScope::detached(),
+            ).unwrap();
+            let (mut server, server_driver) =
+                server::handshake(pair.server.clone(), server_config(Some(Default::default()))).unwrap();
+            spawn(server_driver.run());
+            let mut driver = pin!(driver.run());
+            let (mut client_io, mut server_io) = tokio::select! {
+                tunnels = tunnel_with(&mut client, &mut server, Protocol::CONNECT_UDP, declared, true) => tunnels,
+                result = &mut driver => panic!("driver ended during setup: {result:?}"),
+            };
+            pair.server.send_datagram(first).unwrap();
+            while pair.client.received_datagrams() == 0 {
+                tokio::task::yield_now().await;
+            }
+            server_io.shutdown().await.unwrap();
+            let mut byte = [0; 1];
+            let mut eof = Box::pin(client_io.read(&mut byte));
+            if read_fin_first {
+                assert!(poll!(&mut eof).is_pending());
+            }
+
+            let received = pair.client.stats().frame_rx.datagram;
+            pair.server.send_datagram(late).unwrap();
+            while pair.client.stats().frame_rx.datagram == received {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(pair.client.received_datagrams(), 1);
+            tokio::select! {
+                () = async {
+                    while client.datagram_drops().receive_closed + client.datagram_drops().no_semantics == 0
+                        && client.shared().datagram_demux().buffered() == 0
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                } => (),
+                result = &mut driver => panic!("driver ended before routing the datagram: {result:?}"),
+            }
+            assert_eq!(client.datagram_drops().receive_closed, 1);
+            assert_eq!(client.datagram_drops().no_semantics, 0);
+            assert_eq!(client.shared().datagram_demux().pending_len(), 0);
+            assert_eq!(eof.await.unwrap(), 0);
+            if declared {
+                let native = client_io.extensions().get_ref::<NativeDatagrams>().unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert_eq!(native.channel().poll_recv(&mut cx), Poll::Ready(Ok(None)));
+            }
+            client_io.write_all(b"x").await.unwrap();
+            client_io.flush().await.unwrap();
+            assert_eq!(server_io.read_u8().await.unwrap(), b'x');
+            pair.close().await;
+        })).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn default_drops_an_optimistic_datagram_filed_between_refusal_and_response() {
+    tokio::time::timeout(
+        LIMIT,
+        Box::pin(async {
+            let pair = Pair::in_memory(None, None).await;
+            let (mut client, mut server) =
+                start(&pair, server_config(Some(DatagramConfig::default()))).await;
+            let serve = async {
+                let (_request, respond) = server.accept().await.unwrap().resolve().await.unwrap();
+                pair.client
+                    .send_datagram(raw_datagram(0, b"\0early"))
+                    .unwrap();
+                while server.shared().datagram_demux().buffered() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                server.shared().refuse_datagrams(0);
+                assert_eq!(server.shared().datagram_demux().buffered(), 0);
+                pair.client
+                    .send_datagram(raw_datagram(0, b"\0late"))
+                    .unwrap();
+                wait_drops(&server, |drops| {
+                    drops.receive_closed != 0 || drops.no_semantics != 1
+                })
+                .await;
+                assert_eq!(server.datagram_drops().receive_closed, 1);
+                assert_eq!(server.datagram_drops().no_semantics, 1);
+                let mut refused = Response::new(Body::from("refused"));
+                *refused.status_mut() = StatusCode::FORBIDDEN;
+                respond.send_response(refused).await.unwrap();
+            };
+            let (response, ()) = tokio::join!(
+                client.send_request(connect(Protocol::CONNECT_UDP, true)),
+                serve
+            );
+            let response = response.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "refused"
+            );
+            pair.close().await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn datagrams_on_requests_without_datagram_semantics_follow_the_policy() {
     for policy in POLICIES {
         tokio::time::timeout(LIMIT, async {
@@ -936,59 +1199,63 @@ async fn servers_declare_semantics_on_their_response() {
 #[tokio::test]
 async fn refused_extended_connects_lose_their_client_declaration() {
     for policy in POLICIES {
-        tokio::time::timeout(LIMIT, async {
-            let pair = Pair::in_memory(None, None).await;
-            let client_config = Config {
-                datagrams: datagrams(DatagramLimits::default(), policy),
-                ..Config::default()
-            };
-            let (mut client, mut server) = start_both(
-                &pair,
-                client_config,
-                server_config(Some(DatagramConfig::default())),
-            )
-            .await;
-            let serve = async {
-                let (_request, response) = server.accept().await.unwrap().resolve().await.unwrap();
-                let mut refused = Response::new(Body::from("refused"));
-                *refused.status_mut() = StatusCode::FORBIDDEN;
-                response.send_response(refused).await.unwrap();
-            };
-            let (response, ()) = tokio::join!(client.send_request(connect(TOKEN, true)), serve);
-            let response = response.unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            // The remaining response body carries no datagrams.
-            pair.server.send_datagram(raw_datagram(0, b"x")).unwrap();
-            while client.datagram_drops().no_semantics == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            let body = response.into_body().collect().await;
-            match policy {
-                ViolationPolicy::Reject => assert!(body.is_err()),
-                _ => assert_eq!(&body.unwrap().to_bytes()[..], b"refused"),
-            }
-            let (_client_io, _server_io) = tunnel(&mut client, &mut server, TOKEN).await;
-            pair.close().await;
-        })
+        tokio::time::timeout(
+            LIMIT,
+            Box::pin(async {
+                let pair = Pair::in_memory(None, None).await;
+                let client_config = Config {
+                    datagrams: datagrams(DatagramLimits::default(), policy),
+                    ..Config::default()
+                };
+                let (mut client, mut server) = start_both(
+                    &pair,
+                    client_config,
+                    server_config(Some(DatagramConfig::default())),
+                )
+                .await;
+                let (release_body, body_ready) = oneshot::channel();
+                let serve = async {
+                    let (_request, response) =
+                        server.accept().await.unwrap().resolve().await.unwrap();
+                    let mut refused = Response::new(Body::from_stream(stream::once(async {
+                        _ = body_ready.await;
+                        Ok::<_, Infallible>(Bytes::from_static(b"refused"))
+                    })));
+                    *refused.status_mut() = StatusCode::FORBIDDEN;
+                    response.send_response(refused).await
+                };
+                let receive = async {
+                    let response = client.send_request(connect(TOKEN, true)).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                    pair.server.send_datagram(raw_datagram(0, b"x")).unwrap();
+                    while client.datagram_drops().no_semantics == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    _ = release_body.send(());
+                    response.into_body().collect().await
+                };
+                let (body, sent) = tokio::join!(receive, serve);
+                if policy == ViolationPolicy::Reject {
+                    _ = body.unwrap_err();
+                } else {
+                    sent.unwrap();
+                    assert_eq!(&body.unwrap().to_bytes()[..], b"refused");
+                }
+                let (_client_io, _server_io) = tunnel(&mut client, &mut server, TOKEN).await;
+                pair.close().await;
+            }),
+        )
         .await
         .unwrap();
     }
 }
 
-/// Even under `Reject`, a refused Extended CONNECT is answered after optimistic datagrams:
-/// they were sent for a request with datagram semantics (RFC 9297 §2.1).
 #[tokio::test]
-async fn refusals_are_answered_after_optimistic_datagrams() {
+async fn default_drops_datagrams_for_pending_and_closed_refused_connects() {
     tokio::time::timeout(LIMIT, async {
         let pair = Pair::in_memory(None, None).await;
-        let (mut client, mut server) = start(
-            &pair,
-            server_config(datagrams(
-                DatagramLimits::default(),
-                ViolationPolicy::Reject,
-            )),
-        )
-        .await;
+        let (mut client, mut server) =
+            start(&pair, server_config(Some(DatagramConfig::default()))).await;
         let serve = async {
             let (_request, response) = server.accept().await.unwrap().resolve().await.unwrap();
             pair.client
@@ -1007,6 +1274,13 @@ async fn refusals_are_answered_after_optimistic_datagrams() {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"refused");
         assert_eq!(server.datagram_drops().no_semantics, 1);
+        pair.client.send_datagram(raw_datagram(0, b"late")).unwrap();
+        pair.server.send_datagram(raw_datagram(0, b"late")).unwrap();
+        wait_drops(&server, |drops| drops.unknown_stream == 1).await;
+        while client.datagram_drops().unknown_stream == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (_client_io, _server_io) = tunnel(&mut client, &mut server, TOKEN).await;
         pair.close().await;
     })
     .await
@@ -1150,13 +1424,22 @@ async fn released_streams_never_hold_datagrams() {
 }
 
 #[tokio::test]
-async fn malformed_datagram_prefixes_follow_the_policy() {
+async fn malformed_datagram_prefixes_close_by_default_and_drop_under_ignore() {
     let oversized = {
         let mut datagram = BytesMut::new();
         VarInt::from_u64(1 << 60).unwrap().encode(&mut datagram);
         datagram.freeze()
     };
-    for policy in POLICIES {
+    for (config, rejects) in [
+        (DatagramConfig::default(), true),
+        (
+            DatagramConfig {
+                violations: ViolationPolicy::Ignore,
+                ..DatagramConfig::default()
+            },
+            false,
+        ),
+    ] {
         for (datagram, code) in [
             (Bytes::new(), Code::H3_DATAGRAM_ERROR),
             (oversized.clone(), Code::H3_DATAGRAM_ERROR),
@@ -1165,10 +1448,10 @@ async fn malformed_datagram_prefixes_follow_the_policy() {
         ] {
             tokio::time::timeout(LIMIT, async {
                 let pair = Pair::in_memory(None, None).await;
-                let config = server_config(datagrams(DatagramLimits::default(), policy));
+                let config = server_config(Some(config.clone()));
                 let (mut client, mut server) = start(&pair, config).await;
                 pair.client.send_datagram(datagram).unwrap();
-                if policy == ViolationPolicy::Reject {
+                if rejects {
                     let reason = pair.client.closed().await;
                     let rama_quic::ConnectionError::ApplicationClosed(close) = reason else {
                         panic!("unexpected {reason:?}");
@@ -1299,6 +1582,62 @@ async fn a_stream_ends_while_other_sessions_flood_datagrams() {
         flood.abort();
         pair.close().await;
     })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_stream_ends_while_gate_refusals_keep_the_receive_queue_busy() {
+    timeout(
+        LIMIT,
+        Box::pin(async {
+            let pair = Pair::in_memory(None, None).await;
+            pair.server.add_datagram_gates(DropShortDatagrams);
+            let (mut client, client_driver) = client::handshake::<Body, _>(
+                pair.client.clone(),
+                Config::default(),
+                WeakScope::detached(),
+            )
+            .unwrap();
+            spawn(client_driver.run());
+            let (mut server, driver) =
+                server::handshake(pair.server.clone(), server_config(Some(Default::default())))
+                    .unwrap();
+            let mut driver = pin!(driver.run());
+            let ((mut sender, receiver), (_flooding, _flooded)) = tokio::select! {
+                pair = async {
+                    let finished = sessions(&mut client, &mut server).await;
+                    let flooding = sessions(&mut client, &mut server).await;
+                    (finished, flooding)
+                } => pair,
+                result = &mut driver => panic!("driver ended during setup: {result:?}"),
+            };
+            native_ready(&sender).await;
+            let native = receiver.native().unwrap().channel();
+            pair.client.send_datagram(raw_datagram(0, b"")).unwrap();
+            while pair.server.received_datagrams() == 0 {
+                yield_now().await;
+            }
+            sender.close().await.unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(native.poll_recv(&mut cx).is_pending());
+
+            for _ in 0..64 {
+                pair.client.send_datagram(raw_datagram(4, b"")).unwrap();
+            }
+            while pair.server.received_datagrams() < 65 {
+                yield_now().await;
+            }
+            while pair.server.stats().gated_datagrams.received == 0 {
+                assert!(poll!(driver.as_mut()).is_pending());
+                yield_now().await;
+            }
+            assert!(pair.server.received_datagrams() > 0);
+            assert!(server.shared().poll_datagrams_finished(0, &cx).is_ready());
+            assert_eq!(native.poll_recv(&mut cx), Poll::Ready(Ok(None)));
+            pair.close().await;
+        }),
+    )
     .await
     .unwrap();
 }
@@ -2043,27 +2382,55 @@ async fn clean_connection_close_drains_native_datagrams_before_ending_tunnels() 
     // Include both native/stream polling parities, with and without buffered data.
     for count in [0, 1, 64, 65] {
         for native_first in [false, true] {
-            clean_connection_close_drains_native_datagrams(false, count, native_first).await;
+            clean_connection_close_drains_native_datagrams(
+                DrainDatagrams::Plain,
+                count,
+                native_first,
+            )
+            .await;
         }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_buffered_datagram_violation_outranks_clean_connection_close() {
-    clean_connection_close_drains_native_datagrams(true, 64, false).await;
+    clean_connection_close_drains_native_datagrams(DrainDatagrams::Malformed, 64, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_connection_close_drains_past_receive_gate_yields() {
+    clean_connection_close_drains_native_datagrams(DrainDatagrams::Gated, 64, false).await;
+}
+
+enum DrainDatagrams {
+    Plain,
+    Malformed,
+    Gated,
+}
+
+struct DropShortDatagrams;
+
+impl DatagramGates for DropShortDatagrams {
+    fn admit(&self, direction: GateDirection, len: usize) -> bool {
+        !matches!(direction, GateDirection::Read) || len > 2
+    }
 }
 
 async fn clean_connection_close_drains_native_datagrams(
-    malformed: bool,
+    datagrams: DrainDatagrams,
     count: usize,
     native_first: bool,
 ) {
-    tokio::time::timeout(LIMIT, async {
+    let exercise = async {
         let pair = Pair::in_memory(None, None).await;
+        let gated = matches!(datagrams, DrainDatagrams::Gated);
+        if gated {
+            pair.server.add_datagram_gates(DropShortDatagrams);
+        }
         // Large cases span scheduling quanta; the final payload models a tunneled close.
         let config = DatagramConfig {
             limits: DatagramLimits {
-                queue_len: count,
+                queue_len: count + usize::from(gated),
                 ..Default::default()
             },
             violations: ViolationPolicy::Reject,
@@ -2096,42 +2463,53 @@ async fn clean_connection_close_drains_native_datagrams(
                 .await
                 .unwrap();
         }
-        if malformed {
-            // No Quarter Stream ID: a connection-level H3_DATAGRAM_ERROR.
-            pair.client.send_datagram(Bytes::new()).unwrap();
+        match datagrams {
+            DrainDatagrams::Plain => (),
+            DrainDatagrams::Gated => {
+                sender
+                    .send_datagram(Bytes::from_static(b"kept"))
+                    .await
+                    .unwrap();
+            }
+            DrainDatagrams::Malformed => pair.client.send_datagram(Bytes::new()).unwrap(),
         }
         sender.close().await.unwrap();
         assert_eq!(
             pair.server.received_datagrams(),
-            count + usize::from(malformed)
+            count + usize::from(!matches!(datagrams, DrainDatagrams::Plain))
         );
         assert_eq!(server.shared().datagram_demux().buffered(), 0);
         pair.client.close(Code::H3_NO_ERROR.value() as u32, b"done");
         pair.server.closed().await;
 
         let result = driver.await;
-        if malformed {
+        if matches!(datagrams, DrainDatagrams::Malformed) {
             assert_eq!(result.unwrap_err().code(), Code::H3_DATAGRAM_ERROR);
             pair.close().await;
             return;
         }
         result.unwrap();
         assert_eq!(pair.server.received_datagrams(), 0);
-        for index in 0..count {
-            assert_eq!(
-                receiver.recv().await.unwrap(),
-                Some(SessionEvent::Datagram {
-                    payload: Bytes::from(vec![index as u8]),
-                    transport: DatagramTransport::Native,
-                }),
-                "payload {index} was received before the carrier closed"
-            );
+        if gated {
+            assert_eq!(receiver.recv().await.unwrap(), native(b"kept"));
+        } else {
+            for index in 0..count {
+                assert_eq!(
+                    receiver.recv().await.unwrap(),
+                    Some(SessionEvent::Datagram {
+                        payload: Bytes::from(vec![index as u8]),
+                        transport: DatagramTransport::Native,
+                    }),
+                    "payload {index} was received before the carrier closed"
+                );
+            }
         }
         assert_eq!(receiver.recv().await.unwrap(), None);
         pair.close().await;
-    })
-    .await
-    .unwrap();
+    };
+    tokio::time::timeout(LIMIT, Box::pin(exercise))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2570,6 +2948,201 @@ async fn peer_resets_keep_their_raw_wire_code() {
             .unwrap();
         pair.close().await;
     })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_only_receivers_wake_on_fin_and_reset() {
+    for reset in [None, Some(VarInt::from_u32(0xdead))] {
+        timeout(
+            LIMIT,
+            Box::pin(async {
+                let pair = Pair::in_memory(None, None).await;
+                let (mut client, _server) =
+                    start(&pair, server_config(Some(Default::default()))).await;
+                let (response, (mut peer_send, _peer_recv)) = tokio::join!(
+                    client.send_request(connect(Protocol::CONNECT_UDP, true)),
+                    raw_accept(&pair)
+                );
+                let session =
+                    HttpDatagramSession::new(handle_upgrade(&response.unwrap()).await.unwrap());
+                native_ready(&session).await;
+                let native = session.native().cloned().unwrap();
+                let (waiting, started) = oneshot::channel();
+                let receiving = spawn(async move {
+                    let mut waiting = Some(waiting);
+                    poll_fn(|cx| {
+                        let result = native.channel().poll_recv(cx);
+                        if result.is_pending()
+                            && let Some(waiting) = waiting.take()
+                        {
+                            waiting.send(()).unwrap();
+                        }
+                        result
+                    })
+                    .await
+                });
+                started.await.unwrap();
+                let expected = if let Some(code) = reset {
+                    peer_send.reset(code).unwrap();
+                    Err(NativeRecvError::Reset(code.into_inner()))
+                } else {
+                    peer_send.finish().unwrap();
+                    Ok(None)
+                };
+                assert_eq!(receiving.await.unwrap(), expected);
+                pair.close().await;
+            }),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reordered_datagram_is_dropped_when_the_peer_reset_arrives_first() {
+    tokio::time::timeout(
+        LIMIT,
+        Box::pin(async {
+            let pair = Pair::impaired().await;
+            let (mut client, _server) = start(&pair, server_config(Some(Default::default()))).await;
+            let (response, (mut peer_send, _peer_recv)) = tokio::join!(
+                client.send_request(connect(Protocol::CONNECT_UDP, true)),
+                raw_accept(&pair)
+            );
+            let session =
+                HttpDatagramSession::new(handle_upgrade(&response.unwrap()).await.unwrap());
+            native_ready(&session).await;
+            let stream = u64::from(peer_send.id());
+            pair.server
+                .send_datagram(raw_datagram(stream, b"before"))
+                .unwrap();
+            while client.shared().datagram_demux().buffered() == 0 {
+                yield_now().await;
+            }
+            let native = session.native().cloned().unwrap();
+
+            let faults = &pair.datagram_faults.as_ref().unwrap()[1];
+            let reordered = faults.stats().reordered_pairs;
+            let sent = pair.server.stats().frame_tx.datagram;
+            faults.reorder_next_pair().unwrap();
+            pair.server
+                .send_datagram(raw_datagram(stream, b"delayed"))
+                .unwrap();
+            while pair.server.stats().frame_tx.datagram == sent {
+                tokio::task::yield_now().await;
+            }
+            let code = VarInt::from_u32(0xdead);
+            peer_send.reset(code).unwrap();
+            while client.datagram_drops().receive_closed == 0 {
+                yield_now().await;
+            }
+            assert_eq!(faults.stats().reordered_pairs, reordered + 1);
+            assert_eq!(client.datagram_drops().receive_closed, 1);
+            assert_eq!(
+                poll_fn(|cx| native.channel().poll_recv(cx)).await.unwrap(),
+                Some(Bytes::from_static(b"before"))
+            );
+            assert_eq!(
+                poll_fn(|cx| native.channel().poll_recv(cx))
+                    .await
+                    .unwrap_err(),
+                NativeRecvError::Reset(code.into_inner())
+            );
+            pair.close().await;
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_receive_waits_for_a_gap_after_fin() {
+    async fn wait_for_packet(stage: &str, ready: impl Fn() -> bool) {
+        // Keep retransmission timers paused while the packet is in flight.
+        for _ in 0..1024 {
+            if ready() {
+                return;
+            }
+            yield_now().await;
+        }
+        assert!(ready(), "packet did not arrive during {stage}");
+    }
+
+    timeout(
+        LIMIT,
+        Box::pin(async {
+            for reset in [None, Some(VarInt::from_u32(0xdead))] {
+                let pair = Pair::impaired().await;
+                let (mut client, _server) =
+                    start(&pair, server_config(Some(Default::default()))).await;
+                let (response, (mut peer_send, _peer_recv)) = tokio::join!(
+                    client.send_request(connect(Protocol::CONNECT_UDP, true)),
+                    raw_accept(&pair)
+                );
+                let session =
+                    HttpDatagramSession::new(handle_upgrade(&response.unwrap()).await.unwrap());
+                native_ready(&session).await;
+                let native = session.native().unwrap().channel();
+                let stream = u64::from(peer_send.id());
+                pair.server
+                    .send_datagram(raw_datagram(stream, b"before"))
+                    .unwrap();
+                wait_for_packet("pre-FIN datagram", || {
+                    client.shared().datagram_demux().buffered() != 0
+                })
+                .await;
+
+                let faults = &pair.datagram_faults.as_ref().unwrap()[1];
+                let sent = pair.server.stats().frame_tx.stream;
+                let dropped = faults.stats().dropped;
+                faults.drop_next(1);
+                peer_send.write_all(b"\x00\x01x").await.unwrap();
+                wait_for_packet("loss", || faults.stats().dropped > dropped).await;
+                assert!(pair.server.stats().frame_tx.stream > sent);
+
+                let received = pair.client.stats().frame_rx.stream;
+                peer_send.finish().unwrap();
+                wait_for_packet("FIN", || pair.client.stats().frame_rx.stream > received).await;
+                pair.server
+                    .send_datagram(raw_datagram(stream, b"after"))
+                    .unwrap();
+                wait_for_packet("post-FIN datagram", || {
+                    client.datagram_drops().receive_closed != 0
+                })
+                .await;
+                let ended = client
+                    .shared()
+                    .datagram_demux()
+                    .has_peer_receive_end(stream, None);
+                // Beyond the lost frame and the FIN, a retransmission may have closed the gap.
+                let retransmitted = pair.server.stats().frame_tx.stream > sent + 2;
+                assert!(retransmitted || !ended);
+
+                let expected = if let Some(code) = reset {
+                    let received = pair.client.stats().frame_rx.reset_stream;
+                    peer_send.reset(code).unwrap();
+                    wait_for_packet("reset", || {
+                        pair.client.stats().frame_rx.reset_stream > received
+                    })
+                    .await;
+                    Err(NativeRecvError::Reset(code.into_inner()))
+                } else {
+                    Ok(None)
+                };
+                assert_eq!(
+                    poll_fn(|cx| native.poll_recv(cx)).await.unwrap(),
+                    Some(Bytes::from_static(b"before"))
+                );
+                let end = poll_fn(|cx| native.poll_recv(cx)).await;
+                // A stream completed by a retransmission ends cleanly, whatever reset follows.
+                let completed = pair.server.stats().frame_tx.stream > sent + 2;
+                assert!(end == expected || (completed && end == Ok(None)), "{end:?}");
+                pair.close().await;
+            }
+        }),
+    )
     .await
     .unwrap();
 }

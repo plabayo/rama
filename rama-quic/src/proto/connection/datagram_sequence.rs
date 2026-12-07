@@ -259,7 +259,7 @@ fn receive(case: &mut Case) {
         if let Some((_, connection)) = &mut case.peer(side).connection {
             while connection.poll().is_some() {}
             while let Some(datagram) = connection.datagrams().recv() {
-                received.push(datagram);
+                received.push(datagram.payload);
             }
         }
         let direction = 1 - side;

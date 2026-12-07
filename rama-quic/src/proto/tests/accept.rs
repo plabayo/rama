@@ -170,6 +170,36 @@ fn a_client_hello_spanning_initials_completes_before_registration() {
     assert_connected(&mut pair, client);
 }
 
+#[test]
+fn a_pending_hello_ignores_initials_in_short_coalesced_datagrams() {
+    let mut pair = pair();
+    let (client, incoming) = arrive(&mut pair, client_config());
+    let now = pair.time;
+    let mut frames = Vec::new();
+    frame::Crypto {
+        offset: 0,
+        data: Bytes::from_static(&[0]),
+    }
+    .encode(&mut frames);
+    let conn = pair.client_conn_mut(client);
+    let mut datagram = conn.short_initial_frames_for_test(now, &frames);
+    datagram.extend_from_slice(&conn.short_initial_frames_for_test(now, &[1]));
+    assert!(datagram.len() < usize::from(MIN_INITIAL_SIZE));
+    pair.server
+        .inbound
+        .push_back(Inbound::plain(now, None, datagram));
+    pair.drive_server();
+    assert!(pair.server.incoming_buffer_bytes() > 0);
+    assert!(matches!(
+        pair.server.client_hello(&incoming),
+        ClientHelloPeek::Complete(_)
+    ));
+    let accepted = start(&mut pair, incoming, None).accept();
+    let server = pair.server.finish(accepted).unwrap();
+    assert_eq!(pair.server_conn_mut(server).stats().udp_rx.datagrams, 1);
+    assert_connected(&mut pair, client);
+}
+
 /// The rest of a ClientHello that arrives while the handshake runs is handed back with the
 /// registered connection rather than processed while registering it, so completing the
 /// ClientHello (and signing the first flight) stays outside the endpoint.
@@ -336,7 +366,12 @@ fn a_fresh_attempt_never_takes_over_an_established_zero_cid_route() {
         .unwrap();
     pair.drive_client();
     pair.drive_server();
-    assert_eq!(pair.server_datagrams(server).recv(), Some(after));
+    assert_eq!(
+        pair.server_datagrams(server)
+            .recv()
+            .map(|datagram| datagram.payload),
+        Some(after)
+    );
 }
 
 /// The identifier for a preferred address is minted with the connection's own and follows it:

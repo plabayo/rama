@@ -4,7 +4,10 @@ use core::{
     str::FromStr,
 };
 
-use rama_core::error::{BoxError, BoxErrorExt as _, ErrorContext};
+use rama_core::{
+    error::{BoxError, BoxErrorExt as _, ErrorContext},
+    telemetry::tracing,
+};
 use rama_utils::macros::generate_set_and_with;
 
 use crate::{
@@ -212,8 +215,24 @@ impl From<&SocketAddress> for crate::socket::core::SockAddr {
     }
 }
 
+/// A scope ID names the link of a link-local address; `SocketAddress` holds only IP and port.
+#[inline]
+fn trace_dropped_scope(addr: &SocketAddr) {
+    if let SocketAddr::V6(v6) = addr
+        && v6.scope_id() != 0
+    {
+        tracing::debug!(
+            network.peer.address = %v6.ip(),
+            network.peer.port = v6.port(),
+            scope_id = v6.scope_id(),
+            "IPv6 scope ID dropped: SocketAddress carries no link scope, by design until needed"
+        );
+    }
+}
+
 impl From<SocketAddr> for SocketAddress {
     fn from(addr: SocketAddr) -> Self {
+        trace_dropped_scope(&addr);
         Self {
             ip_addr: addr.ip(),
             port: addr.port(),
@@ -223,6 +242,7 @@ impl From<SocketAddr> for SocketAddress {
 
 impl From<&SocketAddr> for SocketAddress {
     fn from(addr: &SocketAddr) -> Self {
+        trace_dropped_scope(addr);
         Self {
             ip_addr: addr.ip(),
             port: addr.port(),
@@ -241,6 +261,7 @@ impl From<SocketAddrV4> for SocketAddress {
 
 impl From<SocketAddrV6> for SocketAddress {
     fn from(value: SocketAddrV6) -> Self {
+        trace_dropped_scope(&SocketAddr::V6(value));
         Self {
             ip_addr: (*value.ip()).into(),
             port: value.port(),
@@ -378,6 +399,17 @@ impl_serde_str!(display SocketAddress);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_ipv6_peer_keeps_its_ip_and_port() {
+        let ip = "fe80::1".parse::<Ipv6Addr>().unwrap();
+        let peer = SocketAddrV6::new(ip, 443, 0, 3);
+
+        for address in [SocketAddress::from(peer), SocketAddr::V6(peer).into()] {
+            assert_eq!(address.ip_addr, IpAddr::V6(ip));
+            assert_eq!(address.port, 443);
+        }
+    }
 
     fn assert_eq(s: &str, sock_address: SocketAddress, ip_addr: &str, port: u16) {
         assert_eq!(sock_address.ip_addr.to_string(), ip_addr, "parsing: {s}");

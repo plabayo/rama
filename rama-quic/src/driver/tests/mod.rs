@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::driver::{Duration, Instant};
-use crate::proto::{NegotiatedTlsParameters, RandomConnectionIdGenerator};
+use crate::proto::{DatagramReceiveFin, NegotiatedTlsParameters, RandomConnectionIdGenerator};
 use crate::test_helpers;
 use rama_core::bytes::Bytes;
 use rama_core::extensions::{Extension, ExtensionsRef};
@@ -1574,7 +1574,7 @@ async fn rejected_early_handles_leave_replacement_streams_untouched() {
             .unwrap()
             .into_0rtt()
             .unwrap_or_else(|_| panic!("a cached early-data ticket"));
-        let (mut old_send, old_recv) = client.open_bi().await.unwrap();
+        let (mut old_send, mut old_recv) = client.open_bi().await.unwrap();
         let old_id = old_send.id();
         let (accepted, server) = join!(accepted, async { endpoint.accept().await.unwrap().await });
         assert!(!accepted.unwrap(), "the early data was rejected");
@@ -1585,6 +1585,10 @@ async fn rejected_early_handles_leave_replacement_streams_untouched() {
             old_id,
             "the early stream's numeric ID was reused"
         );
+        let cutoff = DatagramReceiveFin::default();
+        let rejected_cutoff = DatagramReceiveFin::default();
+        recv.track_datagram_fin(cutoff.clone());
+        old_recv.track_datagram_fin(rejected_cutoff.clone());
         send.set_priority(7).unwrap();
         old_send.set_priority(19).unwrap_err();
         old_send.priority().unwrap_err();
@@ -1620,6 +1624,9 @@ async fn rejected_early_handles_leave_replacement_streams_untouched() {
         }
         assert_eq!(recv.read(&mut read_buf).await.unwrap(), Some(1));
         assert_eq!(read_buf, [b'a']);
+        assert_eq!(recv.read(&mut read_buf).await.unwrap(), None);
+        assert!(cutoff.sequence().is_some());
+        assert!(rejected_cutoff.sequence().is_none());
         send.write_all(b"x").await.unwrap();
         endpoint.shutdown().await;
     })

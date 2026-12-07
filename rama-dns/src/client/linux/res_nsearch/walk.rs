@@ -16,7 +16,7 @@ use std::{
 
 use libc::c_int;
 use parking_lot::Mutex;
-use rama_core::error::BoxError;
+use rama_core::error::{BoxError, BoxErrorExt as _};
 use rama_net::address::Domain;
 use rama_utils::time::deadline_after;
 
@@ -674,6 +674,9 @@ impl TcpQuery {
                 LinuxDnsResolverError::message("dns TCP answer is for another query").into(),
             );
         }
+        if header.is_truncated() {
+            return Asked::Failed(BoxError::from_static_str("dns TCP answer is truncated"));
+        }
         match header.response_code() {
             ResponseCode::NoError if header.answer_count() > 0 => Asked::Answer(response),
             ResponseCode::NoError => Asked::NoData(response),
@@ -1256,5 +1259,20 @@ mod tests {
         response[class..].copy_from_slice(&u16::from(RecordClass::IN).to_be_bytes());
         response[4..6].copy_from_slice(&2_u16.to_be_bytes());
         assert_matches!(query.outcome(response), Asked::Failed(_));
+    }
+
+    #[test]
+    fn tcp_requires_a_complete_answer() {
+        let query = TcpQuery::new(c"big.stub.test", 16).unwrap();
+        let mut response = query.wire[2..].to_vec();
+        response[2] |= 0x80;
+        assert_matches!(query.outcome(response.clone()), Asked::NoData(_));
+
+        response[2] |= 0x02;
+        let error = query
+            .outcome(response)
+            .into_packet(Duration::from_secs(1))
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated"));
     }
 }

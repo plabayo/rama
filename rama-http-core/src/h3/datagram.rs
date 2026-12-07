@@ -10,7 +10,7 @@ use super::{
     Error,
     connection::Shared,
     qlog,
-    transport::{self, BoxedStreamHandle, SendDatagramError},
+    transport::{self, BoxedStreamHandle, DatagramReceiveFin, ReceivedDatagram, SendDatagramError},
 };
 use ahash::HashMap;
 use pin_project_lite::pin_project;
@@ -25,6 +25,8 @@ use rama_utils::octets::kib;
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,
+    mem,
+    num::NonZeroU64,
     pin::Pin,
     sync::{
         Arc,
@@ -39,18 +41,29 @@ use tokio::{
 };
 
 /// HTTP/3 datagram support of a connection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatagramConfig {
     /// Buffering budgets for received datagrams.
     pub limits: DatagramLimits,
-    /// Reaction to peer violations of the datagram rules that do not affect framing.
+    /// How to handle HTTP/3 datagram violations (RFC 9297 §2, §2.1).
     ///
-    /// [`ViolationPolicy::Ignore`] (default) drops and counts: a datagram for a request
-    /// without datagram semantics, an invalid Quarter Stream ID, or one beyond the client
-    /// bidirectional stream limit. [`ViolationPolicy::Reject`] aborts the request with
-    /// `H3_DATAGRAM_ERROR`, or closes the connection with `H3_DATAGRAM_ERROR` and
-    /// `H3_ID_ERROR` respectively (RFC 9297 §2, §2.1).
+    /// [`ViolationPolicy::Reject`] (default) aborts requests without datagram semantics
+    /// with `H3_DATAGRAM_ERROR`. It closes the connection with `H3_DATAGRAM_ERROR` for an
+    /// invalid Quarter Stream ID. Servers also close with `H3_ID_ERROR` beyond the client
+    /// bidirectional stream limit. [`ViolationPolicy::Ignore`] drops and counts those datagrams.
+    ///
+    /// RFC 9297 §2 lets HTTP extensions define datagram semantics. Rama supports relaying
+    /// datagrams for extended CONNECT requests that declare those semantics.
     pub violations: ViolationPolicy,
+}
+
+impl Default for DatagramConfig {
+    fn default() -> Self {
+        Self {
+            limits: DatagramLimits::default(),
+            violations: ViolationPolicy::Reject,
+        }
+    }
 }
 
 /// Buffering budgets for received HTTP/3 datagrams. A zero `queue_len`, `pending_len` or
@@ -155,16 +168,37 @@ fn charge(payload: &Bytes) -> usize {
     payload.len().max(MIN_DATAGRAM_CHARGE)
 }
 
-/// Keep the non-empty queues' index in step with a queue's charges going from `before` to
-/// `after`.
-fn reindex(index: &mut BTreeSet<(usize, u64)>, stream: u64, before: usize, after: usize) {
-    if before != after {
-        if before != 0 {
-            index.remove(&(before, stream));
+#[derive(Default)]
+struct QueueIndex {
+    // A lone queue needs no tree entry.
+    first: Option<(usize, u64)>,
+    rest: BTreeSet<(usize, u64)>,
+}
+
+impl QueueIndex {
+    fn update(&mut self, stream: u64, before: usize, after: usize) {
+        if before == after {
+            return;
         }
-        if after != 0 {
-            index.insert((after, stream));
+        let updated = (after != 0).then_some((after, stream));
+        match self.first {
+            None => self.first = updated,
+            Some((_, id)) if id == stream => {
+                self.first = updated.or_else(|| self.rest.pop_last());
+            }
+            Some(_) => {
+                if before != 0 {
+                    self.rest.remove(&(before, stream));
+                }
+                if let Some(updated) = updated {
+                    self.rest.insert(updated);
+                }
+            }
         }
+    }
+
+    fn largest(&self) -> Option<(usize, u64)> {
+        self.first.max(self.rest.last().copied())
     }
 }
 
@@ -182,19 +216,52 @@ struct Slot<A> {
     waker: Option<Waker>,
     dropped: u64,
     receive: Option<ReceiveEnd>,
-    // A FIN observed by the reader, including while its drain batch is in flight.
-    finishing: bool,
+    finish_at: Option<NonZeroU64>,
     // The stream reader waiting for its finished receive side, see `poll_finished`.
     finish_waker: Option<Waker>,
     // Set by every datagram routed here before the semantics are final, even one discarded.
     observed: bool,
     abort: A,
-    violated: Arc<AtomicBool>,
+    receive_state: RequestReceiveState,
+}
+
+impl<A> Slot<A> {
+    fn received_before_end(&self, sequence: u64) -> bool {
+        self.receive.is_none()
+            && self
+                .receive_state
+                .end
+                .sequence()
+                .is_none_or(|cutoff| sequence < cutoff)
+    }
+
+    fn push(
+        &mut self,
+        index: &mut QueueIndex,
+        stream: u64,
+        cost: usize,
+        payload: Bytes,
+    ) -> Action<A> {
+        let before = self.bytes;
+        self.bytes += cost;
+        index.update(stream, before, self.bytes);
+        self.queue.push_back(payload);
+        Action {
+            wake: self.waker.take(),
+            abort: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RequestReceiveState {
+    pub(crate) violated: Arc<AtomicBool>,
+    pub(crate) end: DatagramReceiveFin,
 }
 
 struct Pending {
     stream: u64,
-    payload: Bytes,
+    datagram: ReceivedDatagram,
     expires: Instant,
 }
 
@@ -230,7 +297,7 @@ pub(crate) struct Demux<A = BoxedStreamHandle> {
     slots: HashMap<u64, Slot<A>>,
     // The non-empty queues by their charges, so over budget the largest is found at once,
     // whatever the number of registered requests.
-    by_bytes: BTreeSet<(usize, u64)>,
+    by_bytes: QueueIndex,
     pending: VecDeque<Pending>,
     // Charges of `pending`, part of `buffered`.
     held: usize,
@@ -240,15 +307,17 @@ pub(crate) struct Demux<A = BoxedStreamHandle> {
     drops: DatagramDrops,
     closed: bool,
     drained: bool,
-    // Streams the peer finished, whose receive side ends once received datagrams are filed.
-    finishing: Vec<u64>,
+    // Streams ordered by their exclusive datagram cutoff at the peer's receive end.
+    finishing: BTreeSet<(u64, u64)>,
+    filed_through: u64,
+    filing: bool,
 }
 
 impl<A> Default for Demux<A> {
     fn default() -> Self {
         Self {
             slots: HashMap::default(),
-            by_bytes: BTreeSet::new(),
+            by_bytes: QueueIndex::default(),
             pending: VecDeque::new(),
             held: 0,
             buffered: 0,
@@ -256,7 +325,9 @@ impl<A> Default for Demux<A> {
             drops: DatagramDrops::default(),
             closed: false,
             drained: false,
-            finishing: Vec::new(),
+            finishing: BTreeSet::new(),
+            filed_through: 0,
+            filing: false,
         }
     }
 }
@@ -267,7 +338,7 @@ impl<A: AbortRequest> Demux<A> {
         &mut self,
         config: &DatagramConfig,
         stream: u64,
-        payload: &Bytes,
+        datagram: &ReceivedDatagram,
         now: Instant,
         lifetime: Duration,
     ) -> Action<A> {
@@ -281,23 +352,21 @@ impl<A: AbortRequest> Demux<A> {
                 // RFC 9297 §2.1: a released stream's receive side is closed.
                 self.drops.unknown_stream += 1;
             } else {
-                self.hold(&config.limits, stream, payload, now + lifetime);
+                self.hold(&config.limits, stream, datagram, now + lifetime);
             }
             return Action::default();
         };
-        if slot.receive.is_some() {
-            slot.dropped += 1;
-            self.drops.receive_closed += 1;
-            return Action::default();
+        if let Err(action) = admit(slot, config, datagram.sequence, &mut self.drops) {
+            return action;
         }
-        match slot.semantics {
-            Semantics::None => violation(slot, config.violations, &mut self.drops),
-            // A client claim can still become None on a refused response.
-            Semantics::Provisional | Semantics::Claimed => {
-                slot.observed = true;
-                self.enqueue(&config.limits, stream, payload)
-            }
+        let limits = &config.limits;
+        let cost = charge(&datagram.payload);
+        if slot.queue.len() < limits.queue_len && self.buffered + cost <= limits.max_buffered_bytes
+        {
+            self.buffered += cost;
+            return slot.push(&mut self.by_bytes, stream, cost, compact(&datagram.payload));
         }
+        self.enqueue(limits, stream, cost, || compact(&datagram.payload))
     }
 
     /// Register a request stream, adopting datagrams that arrived before it existed.
@@ -307,7 +376,7 @@ impl<A: AbortRequest> Demux<A> {
         stream: u64,
         semantics: Semantics,
         abort: A,
-        violated: Arc<AtomicBool>,
+        receive_state: RequestReceiveState,
         now: Instant,
     ) -> Action<A> {
         self.expire(now);
@@ -321,28 +390,41 @@ impl<A: AbortRequest> Demux<A> {
                 waker: None,
                 dropped: 0,
                 receive: None,
-                finishing: false,
+                finish_at: None,
                 finish_waker: None,
                 observed: false,
                 abort,
-                violated,
+                receive_state,
             },
         );
         if let Some(replaced) = replaced {
+            replaced.receive_state.end.clear_waker();
             self.buffered -= replaced.bytes;
-            reindex(&mut self.by_bytes, stream, replaced.bytes, 0);
+            self.by_bytes.update(stream, replaced.bytes, 0);
+            if let Some(cutoff) = replaced.finish_at {
+                self.finishing.remove(&(cutoff.get(), stream));
+            }
         }
         let mut action = Action::default();
-        let mut held = Vec::new();
+        let mut first = None;
+        let mut rest = Vec::new();
         let mut expired = 0;
         let mut released = 0;
-        self.pending.retain(|pending| {
+        self.pending.retain_mut(|pending| {
             let keep = pending.stream != stream;
             if !keep {
-                released += charge(&pending.payload);
+                released += charge(&pending.datagram.payload);
                 // Lifetimes follow the RTT at arrival, so a later entry can expire first.
                 if pending.expires > now {
-                    held.push(pending.payload.clone());
+                    let datagram = ReceivedDatagram {
+                        sequence: pending.datagram.sequence,
+                        payload: mem::take(&mut pending.datagram.payload),
+                    };
+                    if first.is_none() {
+                        first = Some(datagram);
+                    } else {
+                        rest.push(datagram);
+                    }
                 } else {
                     expired += 1;
                 }
@@ -352,16 +434,15 @@ impl<A: AbortRequest> Demux<A> {
         self.drops.expired += expired;
         self.held -= released;
         self.buffered -= released;
-        for payload in held {
+        for datagram in first.into_iter().chain(rest) {
             let Some(slot) = self.slots.get_mut(&stream) else {
                 break;
             };
-            slot.observed = true;
-            let next = match slot.semantics {
-                Semantics::None => violation(slot, config.violations, &mut self.drops),
-                Semantics::Provisional | Semantics::Claimed => {
-                    self.enqueue(&config.limits, stream, &payload)
-                }
+            let next = match admit(slot, config, datagram.sequence, &mut self.drops) {
+                Ok(()) => self.enqueue(&config.limits, stream, charge(&datagram.payload), || {
+                    datagram.payload
+                }),
+                Err(action) => action,
             };
             action.merge(next);
         }
@@ -387,36 +468,37 @@ impl<A: AbortRequest> Demux<A> {
         slot.queue.clear();
         let released = std::mem::take(&mut slot.bytes);
         self.buffered -= released;
-        reindex(&mut self.by_bytes, stream, released, 0);
+        self.by_bytes.update(stream, released, 0);
         if !slot.observed {
             return Action::default();
         }
         reject(slot, config.violations)
     }
 
-    /// A refused Extended CONNECT: datagrams held while it was pending were sent for a request
-    /// with datagram semantics, so they are dropped rather than violations; later ones are.
-    pub(crate) fn refuse(&mut self, stream: u64) {
-        let Some(slot) = self
+    /// End datagram reception for a refused Extended CONNECT.
+    pub(crate) fn refuse(&mut self, stream: u64) -> Option<Waker> {
+        let slot = self
             .slots
             .get_mut(&stream)
-            .filter(|slot| slot.semantics == Semantics::Provisional)
-        else {
-            return;
-        };
+            .filter(|slot| slot.semantics == Semantics::Provisional)?;
         slot.semantics = Semantics::None;
         self.drops.no_semantics += slot.queue.len() as u64;
         slot.queue.clear();
         let released = std::mem::take(&mut slot.bytes);
         self.buffered -= released;
-        reindex(&mut self.by_bytes, stream, released, 0);
+        self.by_bytes.update(stream, released, 0);
+        self.receive_ended(stream, ReceiveEnd::Released)
     }
 
     /// Release a stream and anything still buffered for it.
     pub(crate) fn unregister(&mut self, stream: u64) -> Option<Waker> {
         let slot = self.slots.remove(&stream)?;
+        slot.receive_state.end.clear_waker();
         self.buffered -= slot.bytes;
-        reindex(&mut self.by_bytes, stream, slot.bytes, 0);
+        self.by_bytes.update(stream, slot.bytes, 0);
+        if let Some(cutoff) = slot.finish_at {
+            self.finishing.remove(&(cutoff.get(), stream));
+        }
         slot.waker
     }
 
@@ -431,65 +513,97 @@ impl<A: AbortRequest> Demux<A> {
             slot.receive = Some(end);
         }
         if local {
+            slot.receive_state.end.clear_waker();
             self.drops.receive_closed += slot.queue.len() as u64;
             slot.queue.clear();
             let released = std::mem::take(&mut slot.bytes);
             self.buffered -= released;
-            reindex(&mut self.by_bytes, stream, released, 0);
+            self.by_bytes.update(stream, released, 0);
         }
         slot.waker.take()
     }
 
-    /// The peer finished `stream`. Its receive side ends at [`Self::finish_received`], once
-    /// the datagrams the connection received before that end are filed: RFC 9297 §2.1 drops
-    /// only later ones. Returns whether the driver must drain, and a consumer to wake
-    /// when the connection already closed after draining its received datagrams.
-    ///
-    /// The driver takes the streams finished so far ([`Self::take_finishing`]) before it
-    /// counts the received datagrams to file: a stream finished later waits for a later count.
-    pub(crate) fn finish_after_received(&mut self, stream: u64) -> (bool, Option<Waker>) {
-        match self.slots.get_mut(&stream) {
-            Some(slot) if slot.receive.is_none() && self.closed => {
-                let wake = self
-                    .drained
-                    .then(|| self.receive_ended(stream, ReceiveEnd::Finished))
-                    .flatten();
-                (false, wake)
-            }
-            Some(slot) if slot.receive.is_none() => {
-                if !slot.finishing {
-                    slot.finishing = true;
-                    self.finishing.push(stream);
-                }
-                (true, None)
-            }
-            _ => (false, None),
+    pub(crate) fn has_peer_receive_end(&self, stream: u64, waker: Option<&Waker>) -> bool {
+        (!self.closed || self.drained)
+            && self.slots.get(&stream).is_some_and(|slot| {
+                slot.receive.is_none()
+                    && slot.finish_at.is_none()
+                    && match waker {
+                        Some(waker) if !self.closed => {
+                            slot.receive_state.end.end_or_wake(waker).is_some()
+                        }
+                        _ => slot.receive_state.end.end().is_some(),
+                    }
+            })
+    }
+
+    /// End the receive side once datagrams accepted before FIN or reset are filed.
+    pub(crate) fn finish_after_received(
+        &mut self,
+        stream: u64,
+        next_queued: Option<u64>,
+    ) -> [Option<Waker>; 2] {
+        let Some(slot) = self.slots.get_mut(&stream) else {
+            return [None, None];
+        };
+        if slot.receive.is_some() || slot.finish_at.is_some() || (self.closed && !self.drained) {
+            return [None, None];
         }
+        let Some(end) = slot.receive_state.end.end() else {
+            return [None, None];
+        };
+        let cutoff = end.sequence;
+        if self.drained
+            || cutoff <= self.filed_through
+            || (!self.filing && next_queued.is_none_or(|sequence| cutoff <= sequence))
+        {
+            return self.finish_stream(stream);
+        }
+        slot.finish_at = NonZeroU64::new(cutoff);
+        self.finishing.insert((cutoff, stream));
+        [None, None]
     }
 
-    /// The streams finished since the last call.
-    pub(crate) fn take_finishing(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.finishing)
+    pub(crate) fn start_filing(&mut self) {
+        self.filing = true;
     }
 
-    /// End the receive side of `streams`, from [`Self::take_finishing`].
-    pub(crate) fn finish_received(&mut self, streams: Vec<u64>) -> Vec<Waker> {
+    pub(crate) fn datagram_filed(&mut self, sequence: u64) -> Vec<Waker> {
+        self.filing = false;
+        self.filed_through = sequence.saturating_add(1);
+        self.finish_through(self.filed_through)
+    }
+
+    pub(crate) fn has_finishing(&self) -> bool {
+        !self.finishing.is_empty()
+    }
+
+    pub(crate) fn finish_through(&mut self, cutoff: u64) -> Vec<Waker> {
         let mut wakers = Vec::new();
-        for stream in streams {
-            if let Some(waker) = self
-                .slots
-                .get_mut(&stream)
-                .and_then(|slot| slot.finish_waker.take())
-            {
-                wakers.push(waker);
-            }
-            wakers.extend(self.receive_ended(stream, ReceiveEnd::Finished));
+        while let Some(&(finish_at, stream)) = self.finishing.first()
+            && finish_at <= cutoff
+        {
+            self.finishing.pop_first();
+            wakers.extend(self.finish_stream(stream).into_iter().flatten());
         }
         wakers
     }
 
-    /// Ready once a stream passed to [`Self::finish_after_received`] has its receive side
-    /// ended, so every datagram received before its end is queued.
+    fn finish_stream(&mut self, stream: u64) -> [Option<Waker>; 2] {
+        let Some(slot) = self.slots.get_mut(&stream) else {
+            return [None, None];
+        };
+        slot.finish_at = None;
+        if slot.receive.is_none() {
+            slot.receive = slot.receive_state.end.end().map(|end| match end.reset {
+                Some(code) => ReceiveEnd::Reset(code.into_inner()),
+                None => ReceiveEnd::Finished,
+            });
+        }
+        [slot.finish_waker.take(), slot.waker.take()]
+    }
+
+    /// Ready once the stream's receive side ends.
     pub(crate) fn poll_finished(&mut self, stream: u64, cx: &Context<'_>) -> Poll<()> {
         if self.closed {
             return Poll::Ready(());
@@ -514,7 +628,7 @@ impl<A: AbortRequest> Demux<A> {
         if let Some(payload) = slot.queue.pop_front() {
             let before = slot.bytes;
             slot.bytes -= charge(&payload);
-            reindex(&mut self.by_bytes, stream, before, slot.bytes);
+            self.by_bytes.update(stream, before, slot.bytes);
             self.buffered -= charge(&payload);
             return Poll::Ready(Ok(Some(payload)));
         }
@@ -598,7 +712,7 @@ impl<A: AbortRequest> Demux<A> {
         let pending: usize = self
             .pending
             .iter()
-            .map(|pending| charge(&pending.payload))
+            .map(|pending| charge(&pending.datagram.payload))
             .sum();
         assert_eq!(self.held, pending);
         assert_eq!(self.buffered, queued + pending);
@@ -610,7 +724,17 @@ impl<A: AbortRequest> Demux<A> {
             .filter(|(_, slot)| slot.bytes > 0)
             .map(|(stream, slot)| (slot.bytes, *stream))
             .collect();
-        assert_eq!(self.by_bytes, indexed);
+        let actual: BTreeSet<_> = self
+            .by_bytes
+            .first
+            .into_iter()
+            .chain(self.by_bytes.rest.iter().copied())
+            .collect();
+        assert_eq!(
+            actual.len(),
+            usize::from(self.by_bytes.first.is_some()) + self.by_bytes.rest.len()
+        );
+        assert_eq!(actual, indexed);
         for slot in self.slots.values() {
             assert!(slot.queue.len() <= limits.queue_len);
             assert_eq!(slot.bytes, slot.queue.iter().map(charge).sum::<usize>());
@@ -626,32 +750,37 @@ impl<A: AbortRequest> Demux<A> {
         self.buffered -= std::mem::take(&mut self.held);
         self.slots
             .values_mut()
-            .flat_map(|slot| [slot.waker.take(), slot.finish_waker.take()])
+            .flat_map(|slot| {
+                slot.receive_state.end.clear_waker();
+                [slot.waker.take(), slot.finish_waker.take()]
+            })
             .flatten()
             .collect()
     }
 
-    /// Only the clean driver path may certify that all received datagrams were filed.
-    /// Remember it for FINs read after closure as well as cancelled FIN batches.
+    /// Preserve EOF once the clean driver path has filed the received datagrams.
     pub(crate) fn close_drained(&mut self) -> Vec<Waker> {
         if !self.closed {
             self.drained = true;
-            for slot in self.slots.values_mut() {
-                if slot.finishing && slot.receive.is_none() {
-                    slot.receive = Some(ReceiveEnd::Finished);
-                }
-            }
+            let mut wakers = self.finish_through(u64::MAX);
+            wakers.extend(self.close());
+            return wakers;
         }
         self.close()
     }
 
     /// Queue a payload for a registered stream. Over the byte budget the oldest datagram of
     /// the largest queue makes room, so stalled consumers cannot starve the others.
-    fn enqueue(&mut self, limits: &DatagramLimits, stream: u64, payload: &Bytes) -> Action<A> {
+    fn enqueue(
+        &mut self,
+        limits: &DatagramLimits,
+        stream: u64,
+        cost: usize,
+        payload: impl FnOnce() -> Bytes,
+    ) -> Action<A> {
         let Some(slot) = self.slots.get_mut(&stream) else {
             return Action::default();
         };
-        let cost = charge(payload);
         if limits.queue_len == 0 {
             slot.dropped += 1;
             self.drops.queue_full += 1;
@@ -671,19 +800,19 @@ impl<A: AbortRequest> Demux<A> {
         {
             let before = slot.bytes;
             slot.bytes -= charge(&oldest);
-            reindex(&mut self.by_bytes, stream, before, slot.bytes);
+            self.by_bytes.update(stream, before, slot.bytes);
             self.buffered -= charge(&oldest);
             slot.dropped += 1;
             self.drops.queue_full += 1;
         }
         // The held check above leaves a queued datagram to evict for as long as this runs.
         while self.buffered + cost > limits.max_buffered_bytes
-            && let Some((before, largest)) = self.by_bytes.last().copied()
+            && let Some((before, largest)) = self.by_bytes.largest()
             && let Some(slot) = self.slots.get_mut(&largest)
             && let Some(oldest) = slot.queue.pop_front()
         {
             slot.bytes -= charge(&oldest);
-            reindex(&mut self.by_bytes, largest, before, slot.bytes);
+            self.by_bytes.update(largest, before, slot.bytes);
             self.buffered -= charge(&oldest);
             slot.dropped += 1;
             self.drops.over_budget += 1;
@@ -692,43 +821,45 @@ impl<A: AbortRequest> Demux<A> {
             return Action::default();
         };
         self.buffered += cost;
-        let before = slot.bytes;
-        slot.bytes += cost;
-        reindex(&mut self.by_bytes, stream, before, slot.bytes);
-        slot.queue.push_back(compact(payload));
-        Action {
-            wake: slot.waker.take(),
-            abort: None,
-        }
+        slot.push(&mut self.by_bytes, stream, cost, payload())
     }
 
-    fn hold(&mut self, limits: &DatagramLimits, stream: u64, payload: &Bytes, expires: Instant) {
+    fn hold(
+        &mut self,
+        limits: &DatagramLimits,
+        stream: u64,
+        datagram: &ReceivedDatagram,
+        expires: Instant,
+    ) {
         if limits.pending_len == 0 {
             self.drops.expired += 1;
             return;
         }
-        let cost = charge(payload);
+        let cost = charge(&datagram.payload);
         let full = self.pending.len() >= limits.pending_len;
         // The oldest held datagram only gives way when the new one then fits.
         let freed = self
             .pending
             .front()
             .filter(|_| full)
-            .map_or(0, |oldest| charge(&oldest.payload));
+            .map_or(0, |oldest| charge(&oldest.datagram.payload));
         if self.buffered - freed + cost > limits.max_buffered_bytes {
             self.drops.over_budget += 1;
             return;
         }
         if full && let Some(oldest) = self.pending.pop_front() {
-            self.held -= charge(&oldest.payload);
-            self.buffered -= charge(&oldest.payload);
+            self.held -= charge(&oldest.datagram.payload);
+            self.buffered -= charge(&oldest.datagram.payload);
             self.drops.expired += 1;
         }
         self.held += cost;
         self.buffered += cost;
         self.pending.push_back(Pending {
             stream,
-            payload: compact(payload),
+            datagram: ReceivedDatagram {
+                sequence: datagram.sequence,
+                payload: compact(&datagram.payload),
+            },
             expires,
         });
     }
@@ -737,8 +868,8 @@ impl<A: AbortRequest> Demux<A> {
         while let Some(front) = self.pending.front()
             && front.expires <= now
         {
-            self.held -= charge(&front.payload);
-            self.buffered -= charge(&front.payload);
+            self.held -= charge(&front.datagram.payload);
+            self.buffered -= charge(&front.datagram.payload);
             self.drops.expired += 1;
             self.pending.pop_front();
         }
@@ -750,6 +881,25 @@ impl<A> Action<A> {
         self.wake = self.wake.take().or(other.wake);
         self.abort = self.abort.take().or(other.abort);
     }
+}
+
+#[inline]
+fn admit<A: Clone>(
+    slot: &mut Slot<A>,
+    config: &DatagramConfig,
+    sequence: u64,
+    drops: &mut DatagramDrops,
+) -> Result<(), Action<A>> {
+    if !slot.received_before_end(sequence) {
+        slot.dropped += 1;
+        drops.receive_closed += 1;
+        return Err(Action::default());
+    }
+    if slot.semantics == Semantics::None {
+        return Err(violation(slot, config.violations, drops));
+    }
+    slot.observed = true;
+    Ok(())
 }
 
 /// A datagram for a request without datagram semantics (RFC 9297 §2).
@@ -764,7 +914,9 @@ fn violation<A: Clone>(
 
 /// Under [`ViolationPolicy::Reject`], abort the request once (sticky).
 fn reject<A: Clone>(slot: &mut Slot<A>, policy: ViolationPolicy) -> Action<A> {
-    if policy == ViolationPolicy::Reject && !slot.violated.swap(true, Ordering::AcqRel) {
+    if policy == ViolationPolicy::Reject
+        && !slot.receive_state.violated.swap(true, Ordering::AcqRel)
+    {
         return Action {
             wake: slot.waker.take(),
             abort: Some(slot.abort.clone()),
@@ -847,7 +999,7 @@ impl Registration {
         self.shared.datagram_receive_ended(self.stream, end);
     }
 
-    /// The peer finished the stream: see [`Demux::finish_after_received`].
+    /// The peer ended the stream: see [`Demux::finish_after_received`].
     pub(crate) fn finished(&self) {
         self.shared.datagram_finished(self.stream);
     }

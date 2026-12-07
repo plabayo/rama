@@ -198,10 +198,14 @@ impl Connection {
         }
 
         // NEW_CONNECTION_ID
+        let retire_prior_to = self.local_cid_state.retire_prior_to();
         while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
             let Some(issued) = space.pending.new_cids.pop() else {
                 break;
             };
+            if !self.local_cid_state.is_active(issued.sequence) {
+                continue;
+            }
             trace!(
                 sequence = issued.sequence,
                 id = %issued.id,
@@ -209,7 +213,7 @@ impl Connection {
             );
             frame::NewConnectionId {
                 sequence: issued.sequence,
-                retire_prior_to: self.local_cid_state.retire_prior_to(),
+                retire_prior_to: retire_prior_to.min(issued.sequence),
                 id: issued.id,
                 reset_token: issued.reset_token,
             }
@@ -229,23 +233,6 @@ impl Connection {
             buf.write_var(seq);
             sent.retransmits.get_or_create().retire_cids.push(seq);
             self.stats.frame_tx.retire_connection_id += 1;
-        }
-
-        // DATAGRAM
-        let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
-            match self.datagrams.write(buf, max_size) {
-                true => {
-                    sent_datagrams = true;
-                    sent.non_retransmits = true;
-                    self.stats.frame_tx.datagram += 1;
-                }
-                false => break,
-            }
-        }
-        if self.datagrams.send_blocked && sent_datagrams {
-            self.events.push_back(Event::DatagramsUnblocked);
-            self.datagrams.send_blocked = false;
         }
 
         // NEW_TOKEN
@@ -300,6 +287,23 @@ impl Connection {
                 .new_tokens
                 .push(remote_addr);
             self.stats.frame_tx.new_token += 1;
+        }
+
+        // DATAGRAM
+        let mut sent_datagrams = false;
+        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+            match self.datagrams.write(buf, max_size) {
+                true => {
+                    sent_datagrams = true;
+                    sent.non_retransmits = true;
+                    self.stats.frame_tx.datagram += 1;
+                }
+                false => break,
+            }
+        }
+        if self.datagrams.send_blocked && sent_datagrams {
+            self.events.push_back(Event::DatagramsUnblocked);
+            self.datagrams.send_blocked = false;
         }
 
         // STREAM
@@ -388,5 +392,113 @@ impl Connection {
         }
         sent.largest_acked = space.pending_acks.ranges().max();
         stats.frame_tx.acks += 1;
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    )
+))]
+mod tests {
+    use std::slice;
+
+    use rama_core::bytes::Bytes;
+    use rama_quic_proto::{
+        ConnectionId, ResetToken,
+        frame::{Frame, Iter},
+        packet::SpaceId,
+    };
+
+    use crate::proto::{shared::IssuedCid, tests::Pair};
+
+    #[test]
+    fn a_full_datagram_waits_for_a_pending_address_token() {
+        let mut pair = Pair::default();
+        let (_, server) = pair.connect();
+        let now = pair.time;
+        let conn = pair.server_conn_mut(server);
+        let remote = conn.remote_address().address().unwrap();
+        let tokens = conn.stats.frame_tx.new_token;
+        conn.spaces[SpaceId::Data].pending.new_tokens.push(remote);
+        conn.datagrams()
+            .send(Bytes::from(vec![1; 120]), false)
+            .unwrap();
+        let mut payload = Vec::new();
+        conn.populate_packet(now, SpaceId::Data, &mut payload, 128, 0, false);
+        assert_eq!(conn.stats.frame_tx.new_token, tokens + 1);
+        assert_eq!(conn.stats.frame_tx.datagram, 0);
+
+        payload.clear();
+        conn.populate_packet(now, SpaceId::Data, &mut payload, 128, 1, false);
+        assert_eq!(conn.stats.frame_tx.datagram, 1);
+    }
+
+    #[test]
+    fn recovery_readvertises_only_connection_ids_the_peer_has_not_retired() {
+        let mut pair = Pair::default();
+        let (_, server) = pair.connect();
+        let now = pair.time;
+        let conn = pair.server_conn_mut(server);
+        let (_, sequence) = conn.active_local_cid_seq();
+        assert!(sequence > 0);
+        conn.rotate_local_cid(sequence + 1, now);
+        let retired = conn
+            .local_cid_state
+            .on_cid_retirement(sequence - 1, 5, ConnectionId::new(&[]))
+            .unwrap();
+        assert!(retired.is_some());
+        let issued = |sequence, byte| IssuedCid {
+            sequence,
+            id: ConnectionId::new(&[byte; 8]),
+            reset_token: ResetToken::from([byte; 16]),
+        };
+        let current = issued(sequence + 1, 3);
+        conn.local_cid_state
+            .new_cids(slice::from_ref(&current), now);
+        conn.spaces[SpaceId::Data].pending.new_cids.extend([
+            current,
+            issued(sequence, 2),
+            issued(sequence - 1, 1),
+        ]);
+        let before = conn.stats.frame_tx.new_connection_id;
+        let mut payload = Vec::new();
+        conn.populate_packet(now, SpaceId::Data, &mut payload, 128, 0, false);
+        assert_eq!(conn.stats.frame_tx.new_connection_id, before + 2);
+        let cids: Vec<_> = Iter::new(payload.into())
+            .unwrap()
+            .filter_map(|frame| match frame.unwrap() {
+                Frame::NewConnectionId(cid) => Some((cid.sequence, cid.retire_prior_to)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cids, [(sequence, sequence), (sequence + 1, sequence + 1)]);
+    }
+
+    #[test]
+    fn a_retired_advertisement_does_not_make_a_packet_ready() {
+        let mut pair = Pair::default();
+        let (_, server) = pair.connect();
+        pair.drive();
+        let now = pair.time;
+        let conn = pair.server_conn_mut(server);
+        let mut buf = Vec::new();
+        assert!(conn.poll_transmit(now, 1, &mut buf).is_none());
+        let (_, sequence) = conn.active_local_cid_seq();
+        assert!(sequence > 0);
+        let retired = conn
+            .local_cid_state
+            .on_cid_retirement(sequence - 1, 5, ConnectionId::new(&[]))
+            .unwrap();
+        assert!(retired.is_some());
+        conn.spaces[SpaceId::Data].pending.new_cids.push(IssuedCid {
+            sequence: sequence - 1,
+            id: ConnectionId::new(&[1; 8]),
+            reset_token: ResetToken::from([1; 16]),
+        });
+        assert!(conn.poll_transmit(now, 1, &mut buf).is_none());
+        assert!(conn.spaces[SpaceId::Data].pending.new_cids.is_empty());
     }
 }
