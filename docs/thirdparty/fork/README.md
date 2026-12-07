@@ -14,12 +14,12 @@ as a distant relative.
     - Original: <https://github.com/hyperium/h2/blob/025dae27c9e5bb78470c646b838d99a3a299aec3/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h2](./licenses/h2)
-- h3: <https://github.com/hyperium/h3/tree/43745ad87e95b0c035ac9c547aad467303213425>
+- h3: <https://github.com/hyperium/h3/tree/84856726b074ce7711b8c2c610bfdecf22a22e55>
   - reviewed as the starting donor for HTTP/3 wire types and QPACK.
   - the shipped code in `rama-http-types` (`proto::h3`) and `rama-http-core` (`h3`) is
     Rama-original, using Rama types throughout rather than the `http` crate.
   - License:
-    - Original: <https://github.com/hyperium/h3/blob/43745ad87e95b0c035ac9c547aad467303213425/LICENSE>
+    - Original: <https://github.com/hyperium/h3/blob/84856726b074ce7711b8c2c610bfdecf22a22e55/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h3](./licenses/h3)
 - hyper: <https://github.com/hyperium/hyper/tree/55247767429fb29753f724b467869aa6203db532>

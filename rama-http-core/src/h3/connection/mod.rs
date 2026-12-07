@@ -2054,10 +2054,13 @@ async fn receive_uni(
                 progress.await;
             }
         }
-        chunk = read_chunk(&mut stream, shared.config.read_chunk_size)
-            .await
-            .map_err(|_error| critical_receive_closed(connection))?
-            .ok_or_else(|| critical_receive_closed(connection))?;
+        chunk = match read_chunk(&mut stream, shared.config.read_chunk_size).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) if ty == StreamType::CONTROL => {
+                return Err(control_receive_finished(connection, &frames));
+            }
+            Ok(None) | Err(_) => return Err(critical_receive_closed(connection)),
+        };
     }
 }
 
@@ -2149,6 +2152,17 @@ fn critical_receive_closed(connection: &impl transport::Connection) -> Error {
         },
         Error::from_transport,
     )
+}
+
+fn control_receive_finished(
+    connection: &impl transport::Connection,
+    frames: &FrameDecoder,
+) -> Error {
+    if frames.is_at_frame_boundary() {
+        critical_receive_closed(connection)
+    } else {
+        Error::connection(Code::H3_FRAME_ERROR, "truncated frame")
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use super::super::{
     Config, Error, FrameDecoder, FrameEvent, Shared, compression_error, confirm_connection,
-    critical_receive_closed, receive_uni,
+    control_receive_finished, critical_receive_closed, receive_uni,
 };
 use super::{Observed, PendingUni, Receiver, TypedUni};
 use crate::h3::{
@@ -149,7 +149,12 @@ impl SettingsPrelude {
                                 input.input.chunk = chunk;
                                 continue 'progress;
                             }
-                            Poll::Ready(Ok(None) | Err(_)) => {
+                            Poll::Ready(Ok(None)) => {
+                                return Poll::Ready(Err(control_receive_finished(
+                                    connection, frames,
+                                )));
+                            }
+                            Poll::Ready(Err(_)) => {
                                 return Poll::Ready(Err(critical_receive_closed(connection)));
                             }
                             Poll::Pending => (),
