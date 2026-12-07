@@ -1,5 +1,9 @@
 #[cfg(test)]
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 use std::{
     collections::{HashMap, hash_map::RandomState},
     convert::TryFrom,
@@ -1686,6 +1690,21 @@ impl<T> HeaderMap<T> {
         ))
     }
 
+    /// Retains only the field lines accepted by `keep`.
+    ///
+    /// The predicate receives each line's original header spelling and mutable value.
+    /// It visits each value once, in insertion order within a name and in unspecified
+    /// order across names. Remaining lines keep their original order and spelling.
+    /// A name is removed if none of its values remain. Reserved positions are retained.
+    pub fn retain(&mut self, mut keep: impl FnMut(&HeaderName, &mut T) -> bool) {
+        let mut index = 0;
+        while index < self.entries.len() {
+            if self.retain_entry_values(index, None, &mut keep) {
+                index += 1;
+            }
+        }
+    }
+
     /// Retains only field names accepted by `keep`, including reserved positions.
     ///
     /// Remaining lines keep their order, spelling and values.
@@ -1716,33 +1735,47 @@ impl<T> HeaderMap<T> {
         let Some((probe, index)) = key.find(self) else {
             return;
         };
-        let keep_first = keep(&mut self.entries[index].value);
-        let mut next = self.entries[index]
-            .links
-            .map_or(Link::Entry(index), |links| Link::Extra(links.next));
-        while let Link::Extra(extra) = next {
-            if keep(&mut self.extra_values[extra].value) {
-                next = self.extra_values[extra].next;
-            } else {
-                next = self.remove_extra_value(extra).next;
-            }
-        }
-        if !keep_first {
-            self.remove_first_value(probe, index);
-        }
+        self.retain_entry_values(index, Some(probe), |_, value| keep(value));
     }
 
-    /// Removes the first value of entry `index`; its next value, if any, takes
-    /// the entry's place with its own position and spelling.
-    fn remove_first_value(&mut self, probe: usize, index: usize) {
-        let Some(links) = self.entries[index].links else {
-            drop(self.remove_found(probe, index));
-            return;
+    fn retain_entry_values(
+        &mut self,
+        index: usize,
+        probe: Option<usize>,
+        mut keep: impl FnMut(&HeaderName, &mut T) -> bool,
+    ) -> bool {
+        let entry = &mut self.entries[index];
+        let keep_first = keep(&entry.key, &mut entry.value);
+        let mut next = entry
+            .links
+            .map_or(Link::Entry(index), |links| Link::Extra(links.next));
+        while let Link::Extra(idx) = next {
+            let extra = &mut self.extra_values[idx];
+            if keep(&extra.key, &mut extra.value) {
+                next = extra.next;
+            } else {
+                next = self.remove_extra_value(idx).next;
+            }
+        }
+        if keep_first {
+            return true;
+        }
+        if let Some(links) = self.entries[index].links {
+            self.promote_first_value(index, links.next);
+            return true;
+        }
+        let probe = match probe {
+            Some(probe) => probe,
+            None => self.find_probe(index, self.entries[index].hash),
         };
+        drop(self.remove_found(probe, index));
+        false
+    }
+
+    fn promote_first_value(&mut self, index: usize, next: usize) {
         let ExtraValue {
             key, value, order, ..
-        } = self.remove_extra_value(links.next);
-        // The freed slot of the promoted value names the entry instead (order invariant).
+        } = self.remove_extra_value(next);
         let freed = mem::replace(&mut self.entries[index].order, order);
         self.order[order] = Some(Link::Entry(index));
         self.remove_order(freed);
@@ -2023,6 +2056,19 @@ impl<T> HeaderMap<T> {
         }
     }
 
+    // The target may be past the hole left by deletion.
+    fn find_probe(&self, index: usize, hash: HashValue) -> usize {
+        let mut probe = desired_pos(self.mask(), hash);
+        probe_loop!(probe < self.indices.len(), {
+            if self.indices[probe]
+                .resolve()
+                .is_some_and(|(i, _)| i == index)
+            {
+                return probe;
+            }
+        });
+    }
+
     /// Remove an entry from the map.
     ///
     /// Warning: To avoid inconsistent state, extra values _must_ be removed
@@ -2044,19 +2090,8 @@ impl<T> HeaderMap<T> {
             self.set_order_link(order, Link::Entry(found));
 
             let entry = &self.entries[found];
-            // was not last element
-            // examine new element in `found` and find it in indices
-            let mut probe = desired_pos(self.mask(), entry.hash);
-
-            probe_loop!(probe < self.indices.len(), {
-                if let Some((i, _)) = self.indices[probe].resolve() {
-                    if i >= self.entries.len() {
-                        // found it
-                        self.indices[probe] = Pos::new(found, entry.hash);
-                        break;
-                    }
-                }
-            });
+            let moved = self.find_probe(self.entries.len(), entry.hash);
+            self.indices[moved] = Pos::new(found, entry.hash);
 
             // Update links
             if let Some(links) = entry.links {
@@ -5165,6 +5200,7 @@ enum HeaderMapOp {
     EntryAppend { name: u8, value: u8 },
     EntryInsertMult { name: u8, value: u8 },
     ReservePosition { name: u8 },
+    Retain { modulus: u8, residue: u8 },
 }
 
 #[cfg(test)]
@@ -5225,6 +5261,23 @@ impl HeaderMapModel {
                 .is_some_and(|field| field.semantic_id == semantic_id)
             {
                 *field = None;
+            }
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+        let mut names = Vec::new();
+        for field in &mut self.fields {
+            let Some(header) = field else {
+                continue;
+            };
+            if !keep(header.value.as_bytes()) {
+                *field = None;
+            } else {
+                header.head = !names.contains(&header.semantic_id);
+                if header.head {
+                    names.push(header.semantic_id);
+                }
             }
         }
     }
@@ -5317,14 +5370,21 @@ impl quickcheck::Arbitrary for HeaderMapOp {
     fn arbitrary(g: &mut quickcheck::Gen) -> Self {
         let name = u8::arbitrary(g);
         let value = u8::arbitrary(g);
-        match u8::arbitrary(g) % 7 {
+        match u8::arbitrary(g) % 8 {
             0 => Self::Append { name, value },
             1 => Self::Insert { name, value },
             2 => Self::Remove { name },
             3 => Self::RemoveEntryMult { name },
             4 => Self::EntryAppend { name, value },
             5 => Self::EntryInsertMult { name, value },
-            _ => Self::ReservePosition { name },
+            6 => Self::ReservePosition { name },
+            _ => {
+                let modulus = name % 4 + 1;
+                Self::Retain {
+                    modulus,
+                    residue: value % modulus,
+                }
+            }
         }
     }
 }
@@ -5367,6 +5427,16 @@ fn make_header_value(value: &str) -> HeaderValue {
 fn assert_header_map_matches_model(map: &HeaderMap, model: &HeaderMapModel) {
     assert_header_map_invariants(map);
     assert_eq!(map.len(), model.len());
+    assert_eq!(map.iter().count(), model.len());
+    assert_eq!(
+        map.keys_len(),
+        model
+            .fields
+            .iter()
+            .flatten()
+            .filter(|field| field.head)
+            .count()
+    );
 
     let ordered = map
         .ordered_iter()
@@ -5391,12 +5461,18 @@ fn assert_header_map_matches_model(map: &HeaderMap, model: &HeaderMapModel) {
         ("x-c", 3),
         ("X-C", 3),
     ] {
-        let actual = map
-            .get_all(make_header_name(selector))
+        let values = map.get_all(make_header_name(selector));
+        let actual = values
             .iter()
             .map(|value| value.to_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(actual, model.values_for(semantic_id));
+        assert!(
+            values
+                .iter()
+                .rev()
+                .eq(actual.iter().rev().map(String::as_str))
+        );
     }
 }
 
@@ -5468,6 +5544,20 @@ impl HeaderMapOps {
                     let (name, semantic_id) = model_header_name(name);
                     map.reserve_position(make_header_name(name));
                     model.reserve_position(semantic_id);
+                }
+                HeaderMapOp::Retain { modulus, residue } => {
+                    let keep = |bytes: &[u8]| {
+                        let checksum: usize = bytes.iter().map(|&byte| usize::from(byte)).sum();
+                        checksum % usize::from(modulus) != usize::from(residue)
+                    };
+                    let len = map.len();
+                    let mut calls = 0;
+                    map.retain(|_, value| {
+                        calls += 1;
+                        keep(value.as_bytes())
+                    });
+                    assert_eq!(calls, len);
+                    model.retain(keep);
                 }
             }
 
@@ -6436,6 +6526,7 @@ fn boxed_flood_hasher_survives_clone_growth_and_clear() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "brute-force collision search is too slow under Miri")]
 fn collision_flood_switches_to_boxed_randomized_hasher() {
     let names: Vec<_> = (0..)
         .map(|i| HeaderName::from_bytes(format!("x-collision-{i}").as_bytes()).unwrap())
@@ -7073,6 +7164,226 @@ fn interleaved_map() -> HeaderMap {
         map.append(named(name), HeaderValue::from_static(value));
     }
     map
+}
+
+#[test]
+fn retain_filters_interleaved_lines_and_keeps_mutations() {
+    for mask in 0..8u8 {
+        let mut map = HeaderMap::<usize>::default();
+        for (index, (name, _)) in INTERLEAVED_LINES.iter().enumerate() {
+            map.append(named(name), index);
+        }
+
+        let keep_line = |index| match index {
+            1 => mask & 1 != 0,
+            3 => mask & 2 != 0,
+            5 => mask & 4 != 0,
+            _ => true,
+        };
+        let mut seen = [false; INTERLEAVED_LINES.len()];
+        map.retain(|name, value| {
+            let index = *value;
+            assert!(!mem::replace(&mut seen[index], true));
+            assert_eq!(name.as_original_str(), INTERLEAVED_LINES[index].0);
+            if name == "x-multi" && index > 1 {
+                assert!(seen[index - 2]);
+            }
+            *value += 10;
+            name != "x-b" && name != "x-d" && keep_line(index)
+        });
+        assert!(seen.into_iter().all(|visited| visited));
+        assert_header_map_invariants(&map);
+
+        let expected = INTERLEAVED_LINES
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| index != 2 && index != 6 && keep_line(index))
+            .map(|(index, &(name, _))| (Cow::Borrowed(name), index + 10))
+            .collect::<Vec<_>>();
+        let actual = map
+            .ordered_iter()
+            .map(|(name, &value)| (name.as_original_str(), value))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+
+        let mut kept_values: Vec<_> = [1, 3, 5]
+            .into_iter()
+            .filter(|&index| keep_line(index))
+            .map(|index| index + 10)
+            .collect();
+        assert_eq!(map.get("x-multi"), kept_values.first());
+        assert_eq!(map.keys_len(), 2 + usize::from(!kept_values.is_empty()));
+        assert!(!map.contains_key("x-b"));
+        assert!(!map.contains_key("x-d"));
+        map.append(named("x-MULTI"), 17);
+        kept_values.push(17);
+        let mut values = map.get_all("x-multi").iter();
+        assert_eq!(values.next_back(), kept_values.pop().as_ref());
+        assert!(values.eq(&kept_values));
+        assert_header_map_invariants(&map);
+    }
+}
+
+#[test]
+fn retain_all_and_none_preserves_reserved_positions_and_hashing() {
+    let mut map = HeaderMap::new();
+    let mut calls = 0;
+    map.retain(|_, _| {
+        calls += 1;
+        false
+    });
+    assert_eq!(calls, 0);
+    map.danger.set_yellow();
+    map.set_danger_red();
+    map.reserve_position("x-later");
+    map.append(named("X-A"), HeaderValue::from_static("a"));
+    map.append(named("X-Multi"), HeaderValue::from_static("1"));
+    map.append(named("x-multi"), HeaderValue::from_static("2"));
+    let before = ordered_lines(&map);
+
+    map.retain(|_, _| true);
+    assert_eq!(ordered_lines(&map), before);
+
+    map.retain(|_, _| false);
+    assert!(map.is_empty());
+    assert_eq!(map.keys_len(), 0);
+    assert!(!map.contains_key("x-a"));
+    assert!(!map.contains_key("x-multi"));
+    assert!(map.danger.is_red());
+
+    map.append(named("X-A"), HeaderValue::from_static("new"));
+    map.insert(named("X-Later"), HeaderValue::from_static("reserved"));
+    assert_eq!(
+        ordered_lines(&map),
+        lines(&[("X-Later", "reserved"), ("X-A", "new")])
+    );
+    assert_eq!(map["x-a"], "new");
+    assert_header_map_invariants(&map);
+}
+
+#[test]
+fn retain_many_entries() {
+    let mut map = HeaderMap::<usize>::default();
+    let mut expected = Vec::new();
+    for i in 0..500usize {
+        let name = named(&format!("x-header-{i}"));
+        let mut values = vec![i];
+        if i.is_multiple_of(3) {
+            values.extend([i + 1_000, i + 2_000]);
+        }
+        for &value in &values {
+            map.append(&name, value);
+        }
+        values.retain(|value| value.is_multiple_of(2));
+        expected.push((name, values));
+    }
+
+    map.retain(|_, value| value.is_multiple_of(2));
+
+    assert_header_map_invariants(&map);
+    let expected_len: usize = expected.iter().map(|(_, values)| values.len()).sum();
+    assert_eq!(map.len(), expected_len);
+    assert_eq!(map.iter().count(), expected_len);
+    for (name, values) in &expected {
+        assert_eq!(map.get(name), values.first(), "{name}");
+        assert!(map.get_all(name).iter().eq(values), "{name}");
+        assert!(
+            map.get_all(name).iter().rev().eq(values.iter().rev()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn retain_predicate_panic_leaves_map_consistent() {
+    let mut map = interleaved_map();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        map.retain(|name, value| {
+            assert!(*value != "3", "intentional predicate panic");
+            name != "x-a" && *value != "1" && *value != "2"
+        });
+    }));
+    assert!(result.is_err());
+    assert_header_map_invariants(&map);
+    let values = map.get_all("x-multi");
+    assert_eq!(values.iter().collect::<Vec<_>>(), ["1", "3"]);
+    assert_eq!(values.iter().rev().collect::<Vec<_>>(), ["3", "1"]);
+
+    let before = ordered_lines(&map);
+    map.retain(|_, _| true);
+    assert_eq!(ordered_lines(&map), before);
+    map.retain(|_, _| false);
+    assert!(map.is_empty());
+    assert_header_map_invariants(&map);
+}
+
+#[test]
+fn retain_drop_panic_leaves_map_consistent() {
+    struct Tracked<'a> {
+        id: usize,
+        panic_on_drop: bool,
+        drops: &'a Cell<usize>,
+    }
+
+    impl Drop for Tracked<'_> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            assert!(!self.panic_on_drop, "intentional drop panic");
+        }
+    }
+
+    let names = ["X-A", "X-B", "x-a", "X-C"];
+    for discarded in 0..3 {
+        let drops = names.map(|_| Cell::new(0));
+        let mut map = HeaderMap::<Tracked<'_>>::default();
+        for (id, name) in names.into_iter().enumerate() {
+            map.append(
+                named(name),
+                Tracked {
+                    id,
+                    panic_on_drop: id == discarded,
+                    drops: &drops[id],
+                },
+            );
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            map.retain(|_, value| value.id != discarded);
+        }));
+        assert!(result.is_err());
+        assert_header_map_invariants(&map);
+
+        let mut expected = names
+            .into_iter()
+            .enumerate()
+            .filter(|(id, _)| *id != discarded);
+        for (name, value) in map.ordered_iter() {
+            let (id, spelling) = expected.next().unwrap();
+            assert_eq!(value.id, id);
+            assert_eq!(name.as_original_str(), spelling);
+        }
+        assert!(expected.next().is_none());
+        for name in ["x-a", "x-b", "x-c"] {
+            let expected = (0..names.len())
+                .filter(|&id| id != discarded && names[id].eq_ignore_ascii_case(name));
+            assert!(
+                map.get_all(name)
+                    .iter()
+                    .map(|value| value.id)
+                    .eq(expected.clone())
+            );
+            assert!(
+                map.get_all(name)
+                    .iter()
+                    .rev()
+                    .map(|value| value.id)
+                    .eq(expected.rev())
+            );
+        }
+
+        drop(map);
+        assert_eq!(drops.map(|count| count.get()), [1; 4]);
+    }
 }
 
 #[test]

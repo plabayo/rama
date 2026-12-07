@@ -45,9 +45,9 @@ as a distant relative.
     - Original: <https://github.com/grpc/grpc-rust/blob/c7e68c59d40ee667ec09cbe9e056a440fc58550d/LICENSE>
     - Type: MIT
     - Copy: [./licenses/tonic](./licenses/tonic)
-- http: <https://github.com/hyperium/http/tree/a8309a93ce24c19c89cf36bfac504ebed7b96dc7>
+- http: <https://github.com/hyperium/http/tree/91b02a18413b9fe27eab7c1978953abb6445be7d>
   - License:
-    - Original: <https://github.com/hyperium/http/blob/a8309a93ce24c19c89cf36bfac504ebed7b96dc7/LICENSE-MIT>
+    - Original: <https://github.com/hyperium/http/blob/91b02a18413b9fe27eab7c1978953abb6445be7d/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/http](./licenses/http)
 - http-body: <https://github.com/hyperium/http-body/tree/1fcaaff2e2cb3bc2083b8b32a9001ca1c39b91e2>
