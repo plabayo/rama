@@ -1220,6 +1220,30 @@ async fn two_datagram_readers() {
 }
 
 #[tokio::test]
+async fn ping_reaches_peer() {
+    let endpoint =
+        endpoint_with_config(TransportConfig::default().maybe_with_mtu_discovery_config(None));
+    let (client, server) = join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    let before = server.stats().frame_rx.ping;
+    client.ping();
+    timeout(Duration::from_secs(5), async {
+        while server.stats().frame_rx.ping <= before {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer did not receive a PING");
+}
+
+#[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();
     let mut factory = EndpointFactory::new();

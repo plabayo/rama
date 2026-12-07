@@ -18,7 +18,7 @@ use rama_net::{
 
 use crate::sys::{
     cmsg,
-    imp::{decode_socket_addr, retry_if_interrupted, set_socket_option},
+    imp::{decode_socket_addr, retry_if_interrupted, set_socket_option, zero_recv_name},
 };
 
 /// Receives in a row one data receive absorbs before it yields instead.
@@ -210,7 +210,8 @@ pub(crate) fn is_queued_error(error: &io::Error) -> bool {
 pub(crate) fn recv(socket: &impl AsFd) -> io::Result<IcmpErrorReport> {
     let fd = socket.as_fd().as_raw_fd();
     for _ in 0..ABSORBED_PER_RECEIVE {
-        let mut name = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+        let mut name = MaybeUninit::uninit();
+        zero_recv_name(&mut name);
         let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; CONTROL_LEN]>::zeroed());
         // SAFETY: all-zero is a valid `msghdr`: integers, null pointers and padding.
         let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
@@ -227,7 +228,7 @@ pub(crate) fn recv(socket: &impl AsFd) -> io::Result<IcmpErrorReport> {
         if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
             continue;
         }
-        // SAFETY: every byte of `name` is initialized: zeroed, then written only by `recvmsg`.
+        // SAFETY: the aligned address storage is zeroed before `recvmsg` writes into it.
         let destination = unsafe { decode_socket_addr(&name) }.ok();
         // The kernel wrote `hdr` back: point it at `ctrl` again, within its length.
         hdr.msg_control = ctrl.0.as_mut_ptr().cast();

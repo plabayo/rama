@@ -1989,6 +1989,13 @@ impl<P> Connection<P> {
         self.0.stable_id()
     }
 
+    /// Queue a PING frame to elicit an acknowledgment and refresh the peer's idle timer.
+    pub fn ping(&self) {
+        let mut state = self.0.state.lock();
+        state.inner.ping();
+        state.wake();
+    }
+
     /// Update traffic keys now, without waiting for the usage limit that would force one.
     ///
     /// Answers whether an update was started. Nothing changes and the answer is `false` when the
