@@ -268,13 +268,19 @@ where
 
         // We start as H2 and switch to H1 as soon as we don't have the preface.
         while buf.filled().len() < H2_PREFACE.len() {
+            let len = buf.filled().len();
+            // A ready read cannot extend an expired preface deadline.
+            if this.timer.head_elapsed(len as u64) {
+                *this.version = Version::H1;
+                break;
+            }
+
             let Some(io) = this.io.as_mut() else {
                 return Poll::Ready(Err(std::io::Error::other(BoxError::from_static_str(
                     "unexpected error: ReadVersion(..., >IO<) already taken in earlier Poll::ready, cannot read from it, report bug in rama repo",
                 ))));
             };
 
-            let len = buf.filled().len();
             match Pin::new(io).poll_read(cx, &mut buf) {
                 Poll::Ready(result) => result?,
                 Poll::Pending => {
@@ -297,7 +303,6 @@ where
             }
             *this.filled = buf.filled().len();
 
-            // We starts as H2 and switch to H1 when we don't get the preface.
             if buf.filled().len() == len
                 || buf.filled()[len..] != H2_PREFACE[len..buf.filled().len()]
             {
@@ -981,6 +986,51 @@ mod timeout_tests {
         let error = task.await.unwrap().unwrap_err();
         assert!(is_header_timeout(&error), "{error}");
         assert_eq!(started.elapsed(), SECOND * 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_bytes_cannot_complete_an_expired_preface() {
+        let mut builder = Builder::new(WeakScope::detached());
+        builder
+            .http1_mut()
+            .set_header_read_timeout(HeaderReadTimeout {
+                grace: SECOND,
+                min_rate: 0,
+                ceiling: SECOND,
+            });
+
+        for upgrades in [false, true] {
+            let (mut client, server) = duplex(64);
+            let server = ServiceInput::new(server);
+            let service = RamaHttpService::new(service_fn(async |_: Request| {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            }));
+            let connection = async {
+                if upgrades {
+                    builder
+                        .serve_connection_with_upgrades(server, service)
+                        .await
+                } else {
+                    builder.serve_connection(server, service).await
+                }
+            };
+            pin!(connection);
+
+            client.write_all(&H2_PREFACE[..5]).await.unwrap();
+            assert!(
+                poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            advance(SECOND * 2).await;
+            client.write_all(&H2_PREFACE[5..]).await.unwrap();
+
+            let result = poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx))).await;
+            assert!(
+                matches!(result, Poll::Ready(Err(ref error)) if is_header_timeout(error)),
+                "upgrades={upgrades}, result={result:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
