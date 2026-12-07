@@ -11,8 +11,8 @@ use rama_utils::macros::define_inner_service_accessors;
 
 use crate::{TimeoutExpired, metadata::GRPC_TIMEOUT_HEADER};
 
+/// A [`Layer`] that applies [`GrpcTimeout`] to each request.
 #[derive(Debug, Clone)]
-/// A timeout [`Layer`] for timeout support in Grpc stacks.
 pub struct GrpcTimeoutLayer {
     server_timeout: Option<Duration>,
 }
@@ -35,8 +35,18 @@ impl<S> Layer<S> for GrpcTimeoutLayer {
     }
 }
 
+/// A [`Service`] that limits how long the inner service has to return a response.
+///
+/// The deadline uses the shorter of the configured server timeout and a valid
+/// `grpc-timeout` request header. Either can supply the deadline on its own.
+/// With neither, the service runs without a deadline from this middleware.
+///
+/// The deadline covers the service future through creation of the response.
+/// Polling a streaming response body takes place outside this deadline.
+/// Expiry returns [`TimeoutExpired`]. When [`RecoverError`](super::RecoverError)
+/// wraps this service, the client receives [`Code::Cancelled`](crate::Code::Cancelled)
+/// with the message "Timeout expired".
 #[derive(Debug, Clone, ExtensionsRef)]
-/// A timeout [`Service`] for timeout support in Grpc stacks.
 pub struct GrpcTimeout<S> {
     inner: S,
     server_timeout: Option<Duration>,
