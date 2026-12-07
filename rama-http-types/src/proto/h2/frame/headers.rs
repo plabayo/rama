@@ -1,13 +1,14 @@
 use super::{StreamDependency, StreamId, util};
-use crate::proto::ext::Protocol;
-use crate::proto::h2::frame::{Error, Frame, Head, Kind};
-use crate::proto::h2::hpack::{self, BytesStr};
-
-use crate::proto::h2::{
-    PseudoHeader, PseudoHeaderOrder, PseudoHeaderOrderIter, PseudoHeaderSensitivity,
-};
 use crate::{
     HeaderMap, HeaderName, HeaderValue, IntoOrderedIter, Method, Request, StatusCode, Uri, header,
+    proto::{
+        ext::Protocol,
+        h2::{
+            PseudoHeader, PseudoHeaderOrder, PseudoHeaderOrderIter, PseudoHeaderSensitivity,
+            frame::{Error, Frame, Head, Kind},
+            hpack::{self, BytesStr, Header, NeverIndexedPseudo},
+        },
+    },
 };
 
 use rama_core::bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -187,41 +188,34 @@ struct HeaderBlock {
     /// Precomputed size of all of our header fields, for perf reasons
     field_size: usize,
 
-    /// Set to true if decoding went over the max header list size.
-    is_over_size: bool,
-
-    /// Set to true if a field name or value is not valid: the message is malformed.
-    is_malformed: bool,
+    decode_state: DecodeState,
 
     /// Pseudo headers, these are broken out as they must be sent as part of the
     /// headers frame.
     pseudo: Pseudo,
 }
 
+#[derive(Debug, Default)]
+struct DecodeState {
+    discarded_size: u64,
+    decoded_pseudo: u8,
+    wire_field_seen: bool,
+    saw_regular_wire_field: bool,
+
+    /// Set to true if decoding went over the max header list size.
+    is_over_size: bool,
+
+    /// Set to true if a field name or value is not valid: the message is malformed.
+    is_malformed: bool,
+}
+
 impl PartialEq for HeaderBlock {
     fn eq(&self, other: &Self) -> bool {
-        let Self {
-            fields,
-            field_size,
-            is_over_size,
-            is_malformed,
-            pseudo,
-        } = self;
-        let Self {
-            fields: other_fields,
-            field_size: other_field_size,
-            is_over_size: other_is_over_size,
-            is_malformed: other_is_malformed,
-            pseudo: other_pseudo,
-        } = other;
-        (fields.get(), field_size, is_over_size, is_malformed, pseudo)
-            == (
-                other_fields.get(),
-                other_field_size,
-                other_is_over_size,
-                other_is_malformed,
-                other_pseudo,
-            )
+        self.fields.get() == other.fields.get()
+            && self.field_size == other.field_size
+            && self.decode_state.is_over_size == other.decode_state.is_over_size
+            && self.decode_state.is_malformed == other.decode_state.is_malformed
+            && self.pseudo == other.pseudo
     }
 }
 
@@ -251,13 +245,7 @@ impl Headers {
         Self {
             stream_id,
             stream_dep,
-            header_block: HeaderBlock {
-                field_size: calculate_headermap_size(&fields),
-                fields: Fields::Owned(fields),
-                is_over_size: false,
-                is_malformed: false,
-                pseudo,
-            },
+            header_block: HeaderBlock::new(pseudo, fields),
             flags: HeadersFlag::default(),
         }
     }
@@ -270,13 +258,7 @@ impl Headers {
         Self {
             stream_id,
             stream_dep: None,
-            header_block: HeaderBlock {
-                field_size: calculate_headermap_size(&fields),
-                fields: Fields::Owned(fields),
-                is_over_size: false,
-                is_malformed: false,
-                pseudo: Pseudo::default(),
-            },
+            header_block: HeaderBlock::new(Pseudo::default(), fields),
             flags,
         }
     }
@@ -335,8 +317,7 @@ impl Headers {
             header_block: HeaderBlock {
                 fields: Fields::Owned(HeaderMap::new()),
                 field_size: 0,
-                is_over_size: false,
-                is_malformed: false,
+                decode_state: DecodeState::default(),
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -385,12 +366,12 @@ impl Headers {
     }
 
     pub fn is_over_size(&self) -> bool {
-        self.header_block.is_over_size
+        self.header_block.decode_state.is_over_size
     }
 
     /// Whether a field name or value in the decoded block is not valid.
     pub fn is_malformed(&self) -> bool {
-        self.header_block.is_malformed
+        self.header_block.decode_state.is_malformed
     }
 
     pub fn calculate_header_list_size(&self) -> usize {
@@ -527,13 +508,7 @@ impl PushPromise {
     ) -> Self {
         Self {
             flags: PushPromiseFlag::default(),
-            header_block: HeaderBlock {
-                field_size: calculate_headermap_size(&fields),
-                fields: Fields::Owned(fields),
-                is_over_size: false,
-                is_malformed: false,
-                pseudo,
-            },
+            header_block: HeaderBlock::new(pseudo, fields),
             promised_id,
             stream_id,
         }
@@ -625,8 +600,7 @@ impl PushPromise {
             header_block: HeaderBlock {
                 fields: Fields::Owned(HeaderMap::new()),
                 field_size: 0,
-                is_over_size: false,
-                is_malformed: false,
+                decode_state: DecodeState::default(),
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -667,12 +641,12 @@ impl PushPromise {
     }
 
     pub fn is_over_size(&self) -> bool {
-        self.header_block.is_over_size
+        self.header_block.decode_state.is_over_size
     }
 
     /// Whether a field name or value in the decoded block is not valid.
     pub fn is_malformed(&self) -> bool {
-        self.header_block.is_malformed
+        self.header_block.decode_state.is_malformed
     }
 
     pub fn encode(
@@ -1095,6 +1069,15 @@ impl fmt::Debug for PushPromiseFlag {
 // ===== HeaderBlock =====
 
 impl HeaderBlock {
+    fn new(pseudo: Pseudo, fields: HeaderMap) -> Self {
+        Self {
+            field_size: calculate_headermap_size(&fields),
+            fields: Fields::Owned(fields),
+            decode_state: DecodeState::default(),
+            pseudo,
+        }
+    }
+
     fn load(
         &mut self,
         src: &mut BytesMut,
@@ -1102,88 +1085,85 @@ impl HeaderBlock {
         max_headers: usize,
         decoder: &mut hpack::Decoder,
     ) -> Result<(), Error> {
-        let mut reg = !self.fields.get().is_empty();
-        let mut header_list_way_too_large = false;
-        let mut headers_size = self.calculate_header_list_size();
+        // Sizes are counted in 64 bits so neither limit can be hidden by `usize` overflow.
+        let max_header_list_size = max_header_list_size as u64;
         let max_header_list_abuse_size =
-            max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER);
-
-        macro_rules! check_size {
-            () => {{
-                if headers_size > max_header_list_abuse_size {
-                    tracing::trace!("load_hpack; header list size over abuse max");
-                    header_list_way_too_large = true;
-                    ControlFlow::Break(())
-                } else {
-                    if headers_size >= max_header_list_size && !self.is_over_size {
-                        tracing::trace!("load_hpack; header list size over max");
-                        self.is_over_size = true;
-                    }
-                    ControlFlow::Continue(())
-                }
-            }};
-        }
+            max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER as u64);
+        let has_retained_regular_field = !self.fields.get().is_empty();
+        let mut headers_size = self
+            .retained_header_list_size()
+            .saturating_add(self.decode_state.discarded_size);
+        let state = &mut self.decode_state;
 
         macro_rules! set_pseudo {
-            ($field:ident, $val:expr) => {{
-                if reg {
+            ($name:expr, $field:ident, $val:expr) => {{
+                let bit = $name as u8;
+                let seen = state.decoded_pseudo & bit != 0 || self.pseudo.$field.is_some();
+                state.decoded_pseudo |= bit;
+                self.pseudo.order.push($name);
+                if has_retained_regular_field || state.saw_regular_wire_field {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
-                    self.is_malformed = true;
-                } else if self.pseudo.$field.is_some() {
+                    state.is_malformed = true;
+                } else if seen {
                     tracing::trace!("load_hpack; header malformed -- repeated pseudo");
-                    self.is_malformed = true;
+                    state.is_malformed = true;
                 } else if !header::is_valid_h2_h3_field_value($val.as_str().as_bytes()) {
                     tracing::trace!("load_hpack; header malformed -- invalid pseudo value");
-                    self.is_malformed = true;
-                } else {
-                    let __val = $val;
-                    headers_size +=
-                        decoded_header_size(stringify!($field).len() + 1, __val.as_str().len());
-                    if check_size!().is_break() {
-                        return ControlFlow::Break(());
-                    }
-                    if !self.is_over_size {
-                        self.pseudo.$field = Some(__val);
-                    }
+                    state.is_malformed = true;
+                } else if !state.is_over_size {
+                    self.pseudo.$field = Some($val);
+                    return ControlFlow::Continue(());
                 }
             }};
         }
 
         let mut cursor = Cursor::new(src);
 
-        // If the header frame is malformed, we still have to continue decoding
-        // the headers. A malformed header frame is a stream level error, but
-        // the hpack state is connection level. In order to maintain correct
-        // state for other streams, the hpack decoding process must complete.
-        let res = decoder.decode(&mut cursor, |header| {
+        // Discarded fields still update the connection's HPACK table.
+        let mut header_list_way_too_large = false;
+        let res = decoder.decode_fragment(&mut cursor, !state.wire_field_seen, |header| {
+            state.wire_field_seen = true;
+            let field_size = match &header {
+                Ok(header) => header.len(),
+                Err(field) => field.len(),
+            } as u64;
+            headers_size = headers_size.saturating_add(field_size);
+            if headers_size > max_header_list_abuse_size {
+                state.discarded_size = state.discarded_size.saturating_add(field_size);
+                header_list_way_too_large = true;
+                return ControlFlow::Break(());
+            }
+            if headers_size > max_header_list_size && !state.is_over_size {
+                tracing::trace!("load_hpack; header list size over max");
+                state.is_over_size = true;
+            }
+
             let header = match header {
                 Ok(header) => header,
                 Err(field) => {
                     tracing::trace!("load_hpack; invalid field name or value");
-                    self.is_malformed = true;
-                    headers_size += decoded_header_size(field.name().len(), field.value().len());
-                    return check_size!();
+                    state.is_malformed = true;
+                    if let Ok(name) = PseudoHeader::from_bytes(field.name()) {
+                        state.decoded_pseudo |= name as u8;
+                    } else {
+                        state.saw_regular_wire_field |= !field.name().starts_with(b":");
+                    }
+                    state.discarded_size = state.discarded_size.saturating_add(field_size);
+                    return ControlFlow::Continue(());
                 }
             };
-            if let hpack::Header::NeverIndexed(ref value) = header {
+            if let Header::NeverIndexed(ref value) = header {
                 self.pseudo.sensitivity.set_sensitive(value.name(), true);
             }
             match header {
-                hpack::Header::Field { name, value } => {
-                    // Connection level header fields are not supported and must
-                    // result in a protocol error.
-
+                Header::Field { name, value } => {
+                    state.saw_regular_wire_field = true;
                     if value.has_outer_whitespace() {
-                        // RFC 9113 §8.2.1: outer SP or HTAB makes the message malformed.
                         tracing::trace!("load_hpack; field value with outer whitespace");
-                        self.is_malformed = true;
-                        headers_size += decoded_header_size(name.as_str().len(), value.len());
-                        if check_size!().is_break() {
-                            return ControlFlow::Break(());
-                        }
+                        state.is_malformed = true;
                     } else if header::hop_by_hop::CONNECTION_SPECIFIC_HEADERS.contains(&&name) {
                         tracing::trace!("load_hpack; connection level header");
-                        self.is_malformed = true;
+                        state.is_malformed = true;
                     } else if name == header::TE
                         && !header::hop_by_hop::is_te_trailers(value.as_bytes())
                     {
@@ -1191,61 +1171,41 @@ impl HeaderBlock {
                             "load_hpack; TE header not set to trailers; val={:?}",
                             value
                         );
-                        self.is_malformed = true;
-                    } else {
-                        reg = true;
-
-                        let header_size = decoded_header_size(name.as_str().len(), value.len());
-                        headers_size += header_size;
-                        if check_size!().is_break() {
-                            return ControlFlow::Break(());
-                        }
-                        if !self.is_over_size && self.fields.get().len() >= max_headers {
+                        state.is_malformed = true;
+                    } else if !state.is_over_size {
+                        if self.fields.get().len() >= max_headers {
                             tracing::trace!("load_hpack; header count over max");
-                            self.is_over_size = true;
-                        }
-                        if !self.is_over_size {
-                            self.field_size += header_size;
-                            if self.fields.get_mut().try_append(name, value).is_err() {
-                                // HeaderMap capacity exceeded — treat as over-size
-                                // so the stream is rejected downstream (RST_STREAM / 431)
-                                // instead of panicking on the 24,577th unique header.
-                                self.is_over_size = true;
-                            }
+                            state.is_over_size = true;
+                        } else if self.fields.get_mut().try_append(name, value).is_err() {
+                            state.is_over_size = true;
+                        } else {
+                            self.field_size = self
+                                .field_size
+                                .saturating_add(usize::try_from(field_size).unwrap_or(usize::MAX));
+                            return ControlFlow::Continue(());
                         }
                     }
                 }
-                hpack::Header::Authority(v)
-                | hpack::Header::NeverIndexed(hpack::NeverIndexedPseudo::Authority(v)) => {
-                    self.pseudo.order.push(PseudoHeader::Authority);
-                    set_pseudo!(authority, v)
+                Header::Authority(v) | Header::NeverIndexed(NeverIndexedPseudo::Authority(v)) => {
+                    set_pseudo!(PseudoHeader::Authority, authority, v)
                 }
-                hpack::Header::Method(v)
-                | hpack::Header::NeverIndexed(hpack::NeverIndexedPseudo::Method(v)) => {
-                    self.pseudo.order.push(PseudoHeader::Method);
-                    set_pseudo!(method, v)
+                Header::Method(v) | Header::NeverIndexed(NeverIndexedPseudo::Method(v)) => {
+                    set_pseudo!(PseudoHeader::Method, method, v)
                 }
-                hpack::Header::Scheme(v)
-                | hpack::Header::NeverIndexed(hpack::NeverIndexedPseudo::Scheme(v)) => {
-                    self.pseudo.order.push(PseudoHeader::Scheme);
-                    set_pseudo!(scheme, v)
+                Header::Scheme(v) | Header::NeverIndexed(NeverIndexedPseudo::Scheme(v)) => {
+                    set_pseudo!(PseudoHeader::Scheme, scheme, v)
                 }
-                hpack::Header::Path(v)
-                | hpack::Header::NeverIndexed(hpack::NeverIndexedPseudo::Path(v)) => {
-                    self.pseudo.order.push(PseudoHeader::Path);
-                    set_pseudo!(path, v)
+                Header::Path(v) | Header::NeverIndexed(NeverIndexedPseudo::Path(v)) => {
+                    set_pseudo!(PseudoHeader::Path, path, v)
                 }
-                hpack::Header::Protocol(v)
-                | hpack::Header::NeverIndexed(hpack::NeverIndexedPseudo::Protocol(v)) => {
-                    self.pseudo.order.push(PseudoHeader::Protocol);
-                    set_pseudo!(protocol, v)
+                Header::Protocol(v) | Header::NeverIndexed(NeverIndexedPseudo::Protocol(v)) => {
+                    set_pseudo!(PseudoHeader::Protocol, protocol, v)
                 }
-                hpack::Header::Status(v)
-                | hpack::Header::NeverIndexed(hpack::NeverIndexedPseudo::Status(v)) => {
-                    self.pseudo.order.push(PseudoHeader::Status);
-                    set_pseudo!(status, v)
+                Header::Status(v) | Header::NeverIndexed(NeverIndexedPseudo::Status(v)) => {
+                    set_pseudo!(PseudoHeader::Status, status, v)
                 }
             }
+            state.discarded_size = state.discarded_size.saturating_add(field_size);
             ControlFlow::Continue(())
         });
 
@@ -1306,13 +1266,15 @@ impl HeaderBlock {
     /// > including the length of the name and value in octets plus an
     /// > overhead of 32 octets for each header field.
     fn calculate_header_list_size(&self) -> usize {
+        usize::try_from(self.retained_header_list_size()).unwrap_or(usize::MAX)
+    }
+
+    fn retained_header_list_size(&self) -> u64 {
         macro_rules! pseudo_size {
             ($name:ident) => {{
-                self.pseudo
-                    .$name
-                    .as_ref()
-                    .map(|m| decoded_header_size(stringify!($name).len() + 1, m.as_str().len()))
-                    .unwrap_or(0)
+                self.pseudo.$name.as_ref().map_or(0, |m| {
+                    decoded_header_size(stringify!($name).len() + 1, m.as_str().len()) as u64
+                })
             }};
         }
 
@@ -1321,18 +1283,19 @@ impl HeaderBlock {
             + pseudo_size!(status)
             + pseudo_size!(authority)
             + pseudo_size!(path)
-            + self.field_size
+            + pseudo_size!(protocol)
+            + self.field_size as u64
     }
 }
 
 fn calculate_headermap_size(map: &HeaderMap) -> usize {
     map.iter()
         .map(|(name, value)| decoded_header_size(name.as_str().len(), value.len()))
-        .sum::<usize>()
+        .fold(0, usize::saturating_add)
 }
 
 fn decoded_header_size(name: usize, value: usize) -> usize {
-    name + value + 32
+    name.saturating_add(value).saturating_add(32)
 }
 
 /// Where a request's `:path` comes from.
@@ -1353,6 +1316,7 @@ fn pseudo_scheme(scheme: &rama_net::Protocol) -> BytesStr {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::proto::h2::hpack::DecoderError;
 
     /// A shared block encodes byte for byte as an owned one: order, duplicates,
     /// casing, never-index, empty values, removed fields and CONTINUATION, also
@@ -1764,6 +1728,318 @@ mod test {
         let (mut headers, mut hpack_data) = Headers::load(head, BytesMut::from(block)).unwrap();
         let res = headers.load_hpack(&mut hpack_data, 16 << 20, usize::MAX, decoder);
         (headers, res)
+    }
+
+    #[test]
+    fn populated_headers_count_existing_fields_and_reject_late_pseudo_fields() {
+        let stream_id = StreamId::from(1);
+        let method = Pseudo {
+            method: Some(Method::GET),
+            ..Pseudo::default()
+        };
+        let mut fields = HeaderMap::new();
+        fields.append(
+            HeaderName::from_static("x-a"),
+            HeaderValue::from_static("v"),
+        );
+
+        for mut headers in [
+            Headers::new(stream_id, method, fields.clone(), None),
+            Headers::trailers(stream_id, fields),
+        ] {
+            let mut payload = BytesMut::from(&b"\x84"[..]);
+            let limit = headers.calculate_header_list_size()
+                + decoded_header_size(":path".len(), "/".len())
+                - 1;
+            headers
+                .load_hpack(
+                    &mut payload,
+                    limit,
+                    usize::MAX,
+                    &mut hpack::Decoder::default(),
+                )
+                .unwrap();
+            assert!(headers.is_malformed());
+            assert!(headers.is_over_size());
+        }
+    }
+
+    #[test]
+    fn populated_push_promise_counts_existing_fields_and_rejects_late_pseudo_fields() {
+        let method = Pseudo {
+            method: Some(Method::GET),
+            ..Pseudo::default()
+        };
+        let mut fields = HeaderMap::new();
+        fields.append(
+            HeaderName::from_static("x-a"),
+            HeaderValue::from_static("v"),
+        );
+        let mut push = PushPromise::new(StreamId::from(1), StreamId::from(2), method, fields);
+        let mut payload = BytesMut::from(&b"\x84"[..]);
+        let limit =
+            push.calculate_header_list_size() + decoded_header_size(":path".len(), "/".len()) - 1;
+        push.load_hpack(
+            &mut payload,
+            limit,
+            usize::MAX,
+            &mut hpack::Decoder::default(),
+        )
+        .unwrap();
+        assert!(push.is_malformed());
+        assert!(push.is_over_size());
+    }
+
+    #[test]
+    fn first_load_counts_pseudo_fields_added_after_construction() {
+        let mut headers =
+            Headers::new(StreamId::from(1), Pseudo::default(), HeaderMap::new(), None);
+        headers.pseudo_mut().status = Some(StatusCode::OK);
+
+        let mut payload = BytesMut::from(&b"\x00\x01x\x01v"[..]);
+        headers
+            .load_hpack(&mut payload, 64, usize::MAX, &mut hpack::Decoder::default())
+            .unwrap();
+
+        assert!(headers.is_over_size());
+        assert!(!headers.is_malformed());
+        assert!(!headers.fields().contains_key("x"));
+        assert_eq!(headers.pseudo().status, Some(StatusCode::OK));
+    }
+
+    #[test]
+    fn continuation_counts_pseudo_fields_added_between_loads() {
+        let head = Head::new(Kind::Headers, 0, StreamId::from(1));
+        let (mut headers, mut payload) = Headers::load(head, BytesMut::new()).unwrap();
+        let mut decoder = hpack::Decoder::default();
+        let limit = 64;
+        headers
+            .load_hpack(&mut payload, limit, usize::MAX, &mut decoder)
+            .unwrap();
+
+        headers.pseudo_mut().status = Some(StatusCode::OK);
+        payload.extend_from_slice(b"\x00\x01x\x01v");
+        headers
+            .load_hpack(&mut payload, limit, usize::MAX, &mut decoder)
+            .unwrap();
+
+        assert!(headers.is_over_size());
+        assert!(!headers.is_malformed());
+        assert!(!headers.fields().contains_key("x"));
+        assert_eq!(headers.pseudo().status, Some(StatusCode::OK));
+    }
+
+    #[test]
+    fn only_a_wire_field_crossing_the_limit_marks_the_block_over_size() {
+        let head = Head::new(Kind::Headers, 0, StreamId::from(1));
+        let (mut headers, mut payload) = Headers::load(head, BytesMut::new()).unwrap();
+        let mut decoder = hpack::Decoder::default();
+        let limit = 100;
+
+        // Retained content alone, even past the abuse threshold, is not a wire violation.
+        for len in [80, 400] {
+            headers.pseudo_mut().path = Some(BytesStr::from("/".repeat(len).as_str()));
+            headers
+                .load_hpack(&mut payload, limit, usize::MAX, &mut decoder)
+                .unwrap();
+            assert!(!headers.is_over_size());
+        }
+
+        headers.pseudo_mut().path = Some(BytesStr::from("/"));
+        payload.extend_from_slice(b"\x00\x01x\x01v");
+        headers
+            .load_hpack(&mut payload, limit, usize::MAX, &mut decoder)
+            .unwrap();
+
+        assert!(!headers.is_over_size());
+        assert_eq!(headers.fields()["x"], "v");
+    }
+
+    #[test]
+    fn continuation_rejects_duplicate_of_pseudo_field_added_between_loads() {
+        let head = Head::new(Kind::Headers, 0, StreamId::from(1));
+        let (mut headers, mut payload) = Headers::load(head, BytesMut::new()).unwrap();
+        let mut decoder = hpack::Decoder::default();
+        headers
+            .load_hpack(&mut payload, usize::MAX, usize::MAX, &mut decoder)
+            .unwrap();
+
+        headers.pseudo_mut().status = Some(StatusCode::OK);
+        payload.extend_from_slice(b"\x89");
+        headers
+            .load_hpack(&mut payload, usize::MAX, usize::MAX, &mut decoder)
+            .unwrap();
+
+        assert!(headers.is_malformed());
+        assert_eq!(headers.pseudo().status, Some(StatusCode::OK));
+    }
+
+    #[test]
+    fn populated_headers_accept_leading_hpack_size_update() {
+        let mut headers = Headers::new(
+            StreamId::from(1),
+            Pseudo::response(StatusCode::OK),
+            HeaderMap::new(),
+            None,
+        );
+        let mut payload = BytesMut::from(&b"\x20\x00\x01x\x01v"[..]);
+        headers
+            .load_hpack(
+                &mut payload,
+                usize::MAX,
+                usize::MAX,
+                &mut hpack::Decoder::default(),
+            )
+            .unwrap();
+
+        assert!(!headers.is_malformed());
+        assert_eq!(headers.pseudo().status, Some(StatusCode::OK));
+        assert_eq!(headers.fields()["x"], "v");
+    }
+
+    #[test]
+    fn preferred_pseudo_order_allows_first_occurrence() {
+        let mut pseudo = Pseudo::default();
+        pseudo.order.push(PseudoHeader::Status);
+        let mut headers = Headers::new(StreamId::from(1), pseudo, HeaderMap::new(), None);
+
+        let mut payload = BytesMut::from(&b"\x88"[..]);
+        headers
+            .load_hpack(
+                &mut payload,
+                usize::MAX,
+                usize::MAX,
+                &mut hpack::Decoder::default(),
+            )
+            .unwrap();
+
+        assert!(!headers.is_malformed());
+        assert_eq!(headers.pseudo().status, Some(StatusCode::OK));
+        assert_eq!(headers.pseudo().order.as_slice(), [PseudoHeader::Status]);
+    }
+
+    #[test]
+    fn first_load_rejects_duplicate_of_present_pseudo_field_without_preferred_order() {
+        let pseudo = Pseudo {
+            status: Some(StatusCode::NO_CONTENT),
+            ..Pseudo::default()
+        };
+        let mut headers = Headers::new(StreamId::from(1), pseudo, HeaderMap::new(), None);
+
+        let mut payload = BytesMut::from(&b"\x88"[..]);
+        headers
+            .load_hpack(
+                &mut payload,
+                usize::MAX,
+                usize::MAX,
+                &mut hpack::Decoder::default(),
+            )
+            .unwrap();
+
+        assert!(headers.is_malformed());
+        assert_eq!(headers.pseudo().status, Some(StatusCode::NO_CONTENT));
+    }
+
+    #[test]
+    fn header_list_size_limit_includes_equality() {
+        let limit = ":status".len() + "200".len() + 32;
+        for (limit, expected_status) in [(limit, Some(StatusCode::OK)), (limit - 1, None)] {
+            let head = Head::new(Kind::Headers, 0x04, StreamId::from(1));
+            let (mut headers, mut payload) =
+                Headers::load(head, BytesMut::from(&b"\x88"[..])).unwrap();
+            headers
+                .load_hpack(
+                    &mut payload,
+                    limit,
+                    usize::MAX,
+                    &mut hpack::Decoder::default(),
+                )
+                .unwrap();
+            assert_eq!(headers.pseudo().status, expected_status);
+            assert_eq!(headers.is_over_size(), expected_status.is_none());
+        }
+    }
+
+    #[test]
+    fn fragmented_block_keeps_regular_field_order_and_sensitivity() {
+        let head = Head::new(Kind::Headers, 0, StreamId::from(1));
+        let first = BytesMut::from(&b"\x10\x03x-b\x01b\x00\x03x-a\x01a"[..]);
+        let (mut headers, mut payload) = Headers::load(head, first).unwrap();
+        let mut decoder = hpack::Decoder::new(4096);
+        headers
+            .load_hpack(&mut payload, usize::MAX, usize::MAX, &mut decoder)
+            .unwrap();
+        payload.extend_from_slice(b"\x00\x03x-b\x01c");
+        headers
+            .load_hpack(&mut payload, usize::MAX, usize::MAX, &mut decoder)
+            .unwrap();
+
+        assert!(!headers.is_malformed());
+        let fields = headers
+            .fields()
+            .ordered_iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes(), value.is_sensitive()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            [
+                ("x-b", &b"b"[..], true),
+                ("x-a", b"a", false),
+                ("x-b", b"c", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn fragmented_oversized_block_indexes_discarded_fields() {
+        let mut decoder = hpack::Decoder::new(4096);
+        let head = Head::new(Kind::Headers, 0, StreamId::from(1));
+        let first = BytesMut::from(&b"\x00\x03x-a\x01v\x40\x03x-b\x01"[..]);
+        let (mut headers, mut payload) = Headers::load(head, first).unwrap();
+        let limit = 64;
+
+        assert!(matches!(
+            headers.load_hpack(&mut payload, limit, usize::MAX, &mut decoder),
+            Err(Error::Hpack(DecoderError::NeedMore(_)))
+        ));
+        assert!(!headers.is_over_size());
+        payload.extend_from_slice(b"w");
+        headers
+            .load_hpack(&mut payload, limit, usize::MAX, &mut decoder)
+            .unwrap();
+        assert!(headers.is_over_size());
+        assert!(!headers.is_malformed());
+        assert_eq!(headers.fields()["x-a"], "v");
+        assert!(!headers.fields().contains_key("x-b"));
+
+        let (next_headers, res) = load_block(b"\xbe", 3, &mut decoder);
+        res.unwrap();
+        assert_eq!(next_headers.fields()["x-b"], "w");
+    }
+
+    #[test]
+    fn fragmented_block_allows_hpack_size_updates_only_before_fields() {
+        for (first, allows_resize) in [
+            (&b""[..], true),
+            (b"\x20", true),
+            (b"\x82", false),
+            (b"\x00\x03X-A\x01v", false),
+        ] {
+            let mut decoder = hpack::Decoder::new(4096);
+            let head = Head::new(Kind::Headers, 0, StreamId::from(1));
+            let (mut headers, mut payload) = Headers::load(head, BytesMut::from(first)).unwrap();
+            headers
+                .load_hpack(&mut payload, usize::MAX, usize::MAX, &mut decoder)
+                .unwrap();
+            payload.extend_from_slice(b"\x20\x84");
+            let res = headers.load_hpack(&mut payload, usize::MAX, usize::MAX, &mut decoder);
+            if allows_resize {
+                res.unwrap();
+                assert_eq!(headers.pseudo().path.as_deref(), Some("/"));
+            } else {
+                assert_eq!(res, Err(Error::Hpack(DecoderError::InvalidMaxDynamicSize)));
+            }
+        }
     }
 
     #[test]

@@ -110,7 +110,7 @@ impl MalformedField {
         &self.value
     }
 
-    fn len(&self) -> usize {
+    pub(in crate::proto::h2) fn len(&self) -> usize {
         32 + self.name.len() + self.value.len()
     }
 
@@ -265,16 +265,22 @@ impl Decoder {
     }
 
     /// Decodes the headers found in the given buffer.
-    pub fn decode<F>(
+    pub fn decode<F>(&mut self, src: &mut Cursor<&mut BytesMut>, f: F) -> Result<(), DecoderError>
+    where
+        F: FnMut(DecodedField) -> ControlFlow<()>,
+    {
+        self.decode_fragment(src, true, f)
+    }
+
+    pub(in crate::proto::h2) fn decode_fragment<F>(
         &mut self,
         src: &mut Cursor<&mut BytesMut>,
+        mut can_resize: bool,
         mut f: F,
     ) -> Result<(), DecoderError>
     where
         F: FnMut(DecodedField) -> ControlFlow<()>,
     {
-        let mut can_resize = true;
-
         if let Some(size) = self.max_size_update.take() {
             self.last_max_update = size;
         }
