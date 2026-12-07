@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{DemuxDrops, DropCause, OpeningPacket, ReceiveBatch, ReplyAddress};
 use crate::{
     DatagramCapabilities, DatagramSocket, QueueBudgetReservation, RetainedDatagram,
-    SharedQueueBudget, channel::budget::QueueBudgets,
+    SharedQueueBudget, channel::budget::QueueBudgets, sys,
 };
 
 pub(super) struct Bound<T> {
@@ -89,8 +89,8 @@ async fn read<S: DatagramSocket>(
         };
         let count = match received {
             Ok(count) => count,
-            Err(error) if error.is_destination_unreachable() => {
-                tracing::trace!(%error, %local, "ignored unreachable peer of an earlier reply");
+            Err(error) if sys::is_datagram_receive_error(&error) => {
+                tracing::trace!(%error, %local, "ignored error of an earlier reply");
                 continue;
             }
             Err(error) => {

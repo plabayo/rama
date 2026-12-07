@@ -1,5 +1,4 @@
 use std::{
-    mem,
     net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     task::Waker,
@@ -151,14 +150,14 @@ async fn each_peer_gets_its_own_association_in_order() {
     .unwrap();
 }
 
-/// A listener whose first receive reports an earlier reply's unreachable peer, as Winsock does.
+/// A listener whose first receive reports the asynchronous error of an earlier reply.
 #[derive(Debug)]
-struct ReportsUnreachable {
+struct ReportsEarlierError {
     socket: MemoryDatagramSocket,
-    reported: bool,
+    report: Option<io::Error>,
 }
 
-impl Socket for ReportsUnreachable {
+impl Socket for ReportsEarlierError {
     fn local_addr(&self) -> io::Result<SocketAddress> {
         self.socket.local_addr()
     }
@@ -168,7 +167,7 @@ impl Socket for ReportsUnreachable {
     }
 }
 
-impl DatagramSocket for ReportsUnreachable {
+impl DatagramSocket for ReportsEarlierError {
     type Sender = MemoryDatagramSender;
 
     fn create_sender(&self) -> Self::Sender {
@@ -181,10 +180,8 @@ impl DatagramSocket for ReportsUnreachable {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        if !mem::replace(&mut self.reported, true) {
-            return Poll::Ready(Err(DatagramError::Io(
-                io::ErrorKind::ConnectionReset.into(),
-            )));
+        if let Some(error) = self.report.take() {
+            return Poll::Ready(Err(DatagramError::Io(error)));
         }
         self.socket.poll_recv(cx, buffers, metadata)
     }
@@ -194,16 +191,28 @@ impl DatagramSocket for ReportsUnreachable {
     }
 }
 
+// Winsock reports an ICMP port unreachable on UDP as a reset.
 #[tokio::test]
 async fn an_unreachable_peer_report_does_not_end_the_listener() {
+    serves_after_reporting(io::ErrorKind::ConnectionReset.into()).await;
+}
+
+// A caller's socket can queue ICMP errors, such as a reply above the path MTU.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_too_large_reply_report_does_not_end_the_listener() {
+    serves_after_reporting(io::Error::from_raw_os_error(libc::EMSGSIZE)).await;
+}
+
+async fn serves_after_reporting(error: io::Error) {
     timeout(LIMIT, async {
         let (_client, listener) = listener();
         inject(&listener, peer(1), b"after");
         let (sockets, mut received) = tokio::sync::mpsc::unbounded_channel();
         let demux = DatagramDemux::new(
-            ReportsUnreachable {
+            ReportsEarlierError {
                 socket: listener,
-                reported: false,
+                report: Some(error),
             },
             config(),
         );
