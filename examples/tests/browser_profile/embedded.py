@@ -265,7 +265,7 @@ def embedded_profiles(rama):
     """Profiles of `rama ua view --embedded --json`, decoded one at a time to bound memory."""
     with tempfile.TemporaryFile() as output:
         subprocess.run([str(rama), "ua", "view", "--embedded", "--json"],
-                       check=True, stdout=output, stderr=subprocess.PIPE, timeout=300)
+                       check=True, stdout=output, timeout=300)
         output.seek(0)
         text = output.read().decode()
     decoder = json.JSONDecoder()
