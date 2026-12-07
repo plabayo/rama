@@ -11,7 +11,7 @@ use rama::{
         proxy::{h3::Http3MitmRelay, mitm::DefaultErrorResponse},
     },
     io::BridgeIo,
-    layer::{ArcLayer, ConsumeErrLayer, MapInput},
+    layer::{ArcLayer, ConsumeErrLayer, IntoErr, MapInput},
     matcher::{MatcherRouter, match_fn},
     net::tls::ApplicationProtocol,
     proxy::masque::connect_udp::mitm::{
@@ -76,9 +76,10 @@ pub(crate) fn matcher(
                 .is_some_and(|alpn| alpn.contains(&ApplicationProtocol::HTTP_3))
     });
 
-    let inspect = MapInput::new(terminate, |session: TunnelHello| {
-        session.map_input(ConnectUdpTunnel::into_datagrams)
-    });
+    let inspect = MapInput::new(
+        IntoErr::<_, BoxError>::new(terminate),
+        |session: TunnelHello| session.map_input(ConnectUdpTunnel::into_datagrams),
+    );
     let passthrough = MapInput::new(service_fn(forward), |session: TunnelHello| session.input);
     let route = MatcherRouter(((inspect_http3, inspect), passthrough));
 

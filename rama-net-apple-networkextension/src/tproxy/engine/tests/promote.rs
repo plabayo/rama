@@ -26,30 +26,25 @@ use tokio::io::AsyncReadExt;
 
 #[test]
 fn intercept_flow_has_promote_handle_in_extensions() {
-    let saw_handle = Arc::new(Mutex::new(false));
-    let saw_handle_clone = saw_handle.clone();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let done_tx = Mutex::new(Some(done_tx));
+    let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+    let handle_tx = Mutex::new(Some(handle_tx));
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
         tcp_matcher: Arc::new(move |meta| {
-            let saw_handle = saw_handle_clone.clone();
-            let done_tx = done_tx.lock().take().expect("single intercept");
+            let handle_tx = handle_tx.lock().take().expect("single intercept");
             FlowAction::Intercept {
                 meta,
                 service: service_fn(
                     move |bridge: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| {
-                        let saw_handle = saw_handle.clone();
-                        let done_tx = done_tx.clone();
+                        let handle_tx = handle_tx.clone();
                         async move {
                             let Bridge {
                                 ingress,
                                 egress: _egress,
                             } = bridge;
                             let present = ingress.extensions().get_ref::<PromoteHandle>().is_some();
-                            *saw_handle.lock() = present;
-                            _ = done_tx.send(());
+                            _ = handle_tx.send(present);
                             Ok(())
                         }
                     },
@@ -74,14 +69,11 @@ fn intercept_flow_has_promote_handle_in_extensions() {
         panic!("expected intercept session");
     };
     session.activate(|_| TcpDeliverStatus::Accepted, || {}, || {});
-    // Push a byte so `saw_client_bytes` flips true — otherwise `on_client_eof`
-    // cancels the session (which aborts the service task before it can run).
-    assert_eq!(session.on_client_bytes(&[0u8]), TcpDeliverStatus::Accepted);
-    session.on_client_eof();
 
-    _ = done_rx.recv_timeout(Duration::from_secs(5));
     assert!(
-        *saw_handle.lock(),
+        handle_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("intercept service should report whether it saw the handle"),
         "PromoteHandle missing from ingress extensions"
     );
 

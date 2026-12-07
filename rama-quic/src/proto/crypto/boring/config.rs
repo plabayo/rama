@@ -231,11 +231,51 @@ impl QuicClientConfig {
         Self::from_rama_with_verification(config, options, None)
     }
 
+    pub(crate) fn for_mitm(
+        config: &TlsClientConfig,
+        peer: &ServerName,
+    ) -> Result<(Self, Option<ServerName>, Option<ServerName>), TlsConfigError> {
+        use rama_tls::client::{ServerVerifyMode, TlsClientSni, TlsServerVerify};
+
+        let (config, resolution) = Self::prepare_rama_config(config)?;
+        let native = Self::from_rama_with_resolved_ech(
+            &config,
+            TlsOptions::default(),
+            None,
+            resolution.as_ref(),
+        )?;
+        let extensions = config.as_extensions();
+        let name = extensions.get_ref::<ServerName>().unwrap_or(peer);
+        let authenticated_identity = extensions
+            .get_ref::<TlsServerVerify>()
+            .is_none_or(|verify| verify.0 != ServerVerifyMode::Disable)
+            .then(|| name.clone());
+        let sni = extensions
+            .get_ref::<TlsClientSni>()
+            .copied()
+            .unwrap_or_default();
+        // The configured inner name does not identify ECH's visible ClientHello.
+        let wire_sni = (native.ech.is_none() && sni.sends(name)).then(|| match name.as_domain() {
+            Some(domain) if domain.is_fqdn() && sni != TlsClientSni::Verbatim => {
+                ServerName::from(domain.as_non_fqdn().into_owned())
+            }
+            _ => name.clone(),
+        });
+        Ok((native, authenticated_identity, wire_sni))
+    }
+
     pub(crate) fn from_rama_with_verification(
         config: &TlsClientConfig,
         options: TlsOptions,
         verification: Option<&ServerVerification>,
     ) -> Result<Self, TlsConfigError> {
+        let (config, resolution) = Self::prepare_rama_config(config)?;
+        Self::from_rama_with_resolved_ech(&config, options, verification, resolution.as_ref())
+    }
+
+    fn prepare_rama_config(
+        config: &TlsClientConfig,
+    ) -> Result<(TlsClientConfig, Option<TargetEchResolution>), TlsConfigError> {
         let config = config.clone();
         let extensions = config.as_extensions();
         let resolution = extensions
@@ -245,7 +285,7 @@ impl QuicClientConfig {
         if let Some(resolution) = &resolution {
             TlsProfilePreparation::apply(resolution, extensions, extensions)?;
         }
-        Self::from_rama_with_resolved_ech(&config, options, verification, resolution.as_ref())
+        Ok((config, resolution))
     }
 
     pub(crate) fn from_rama_with_resolved_ech(

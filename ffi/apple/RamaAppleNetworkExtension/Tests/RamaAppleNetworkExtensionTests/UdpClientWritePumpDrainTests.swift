@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NetworkExtension
 import RamaAppleNEFFI
@@ -795,6 +796,85 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
                     scope_id: 0))
         }
         XCTAssertEqual(pump.testAdmissionSnapshot.borrowedMaterializations, 1)
+    }
+
+    func testBorrowedAdmissionBenchmark() throws {
+        guard ProcessInfo.processInfo.environment["RAMA_UDP_WRITER_BENCH"] == "1" else {
+            throw XCTSkip("opt-in UDP writer benchmark")
+        }
+
+        let burst = 128
+        let repetitions = 64
+        let host = Array("127.0.0.1".utf8)
+        for size in [64, 1_200] {
+            let payload = [UInt8](repeating: 0x5a, count: size)
+            var samples = [UInt64](repeating: 0, count: burst * repetitions)
+            var blocks = 0
+            var bytes = 0
+            for repetition in 0..<repetitions {
+                let queue = makeQueue()
+                let pump = UdpClientWritePump(
+                    flow: MockUdpFlow(),
+                    queue: queue,
+                    logger: { _ in },
+                    onTerminalError: { _ in },
+                    policy: UdpWritePumpPolicy(
+                        maxPendingItems: burst + 1, maxPendingBytes: (burst + 1) * size))
+                queue.suspend()
+                host.withUnsafeBufferPointer { hostBytes in
+                    payload.withUnsafeBufferPointer { payloadBytes in
+                        let peer = RamaUdpPeerView(
+                            present: true, host_utf8: hostBytes.baseAddress,
+                            host_utf8_len: hostBytes.count, port: 53, scope_id: 0)
+                        let view = RamaBytesView(ptr: payloadBytes.baseAddress, len: payloadBytes.count)
+                        pump.enqueueBorrowed(view, peerView: peer)
+                        var before = malloc_statistics_t()
+                        var after = malloc_statistics_t()
+                        malloc_zone_statistics(nil, &before)
+                        for offset in 0..<burst {
+                            let started = DispatchTime.now().uptimeNanoseconds
+                            pump.enqueueBorrowed(view, peerView: peer)
+                            samples[repetition * burst + offset] =
+                                DispatchTime.now().uptimeNanoseconds - started
+                        }
+                        malloc_zone_statistics(nil, &after)
+                        blocks += Int(after.blocks_in_use) - Int(before.blocks_in_use)
+                        bytes += after.size_in_use - before.size_in_use
+                    }
+                }
+                XCTAssertEqual(pump.testAdmissionSnapshot.borrowedMaterializations, UInt64(burst + 1))
+                queue.resume()
+                pump.close()
+                queue.sync {}
+            }
+            samples.sort()
+            print(
+                "udp_writer bytes=\(size) p50=\(samples[samples.count / 2])ns "
+                    + "p99=\(samples[samples.count * 99 / 100])ns "
+                    + "live_blocks_per_packet=\(Double(blocks) / Double(samples.count)) "
+                    + "live_bytes_per_packet=\(Double(bytes) / Double(samples.count))")
+        }
+    }
+
+    func testBorrowedReplyDropsBeforeCopyWhenInboxIsBusy() {
+        let drops = UdpDropCounters()
+        let pump = UdpClientWritePump(
+            flow: MockUdpFlow(),
+            queue: makeQueue(),
+            logger: { _ in },
+            onTerminalError: { _ in },
+            dropCounters: drops)
+        let payload = Array("hello".utf8)
+        let peer = RamaUdpPeerView(
+            present: false, host_utf8: nil, host_utf8_len: 0, port: 0, scope_id: 0)
+        payload.withUnsafeBufferPointer { bytes in
+            let view = RamaBytesView(ptr: bytes.baseAddress, len: bytes.count)
+            pump.testWithAdmissionLock {
+                pump.enqueueBorrowed(view, peerView: peer)
+            }
+        }
+        XCTAssertEqual(pump.testAdmissionSnapshot.borrowedMaterializations, 0)
+        XCTAssertEqual(drops.snapshot()[.writerContention], 1)
     }
 
     func testBorrowedActivityIsRecordedBeforeMaterialization() {

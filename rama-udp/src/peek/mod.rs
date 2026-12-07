@@ -4,6 +4,8 @@ use std::{
     collections::VecDeque,
     fmt,
     io::{self, IoSliceMut},
+    num::NonZeroUsize,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -14,7 +16,10 @@ use rama_core::{
 };
 use rama_net::{address::SocketAddress, stream::Socket};
 
-use crate::{DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSocket};
+use crate::{
+    DatagramActivity, DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSocket,
+    IdleDatagramSocket,
+};
 
 /// A datagram read before its socket was handed on, kept with its receive metadata.
 #[derive(Debug, Clone)]
@@ -60,6 +65,15 @@ impl<S: fmt::Debug> fmt::Debug for PrefixedDatagramSocket<S> {
             .field("inner", &self.inner)
             .field("retained", &self.prefix.len())
             .finish()
+    }
+}
+
+impl<S> PrefixedDatagramSocket<IdleDatagramSocket<S>> {
+    /// Borrow the association's activity handle for a separate reply path.
+    #[must_use]
+    #[inline(always)]
+    pub fn activity(&self) -> &Arc<DatagramActivity> {
+        self.inner.activity()
     }
 }
 
@@ -116,25 +130,50 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
         let Some(buffer) = buffers.first_mut() else {
             return Poll::Ready(Err(DatagramError::EmptyReceiveBatch));
         };
+        // A truncated receive may report a larger original_len, but it can only
+        // replay the bytes that were retained.
+        let len = first.metadata.len;
+        if len > first.payload.len() {
+            self.prefix.pop_front();
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "retained datagram length exceeds its payload",
+            )
+            .into()));
+        }
         // A retained datagram is never cut: it stays queued for a large enough buffer.
-        if first.payload.len() > buffer.len() {
+        if len > buffer.len() {
             return Poll::Ready(Err(DatagramError::PayloadTooLarge {
-                len: first.payload.len(),
+                len,
                 max: buffer.len(),
             }));
         }
-        buffer[..first.payload.len()].copy_from_slice(&first.payload);
+        buffer[..len].copy_from_slice(&first.payload[..len]);
         metadata[0] = first.metadata;
         let _replayed = self.prefix.pop_front();
         Poll::Ready(Ok(1))
     }
 
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        let count = self.prefix.len().min(limit.get());
+        if count == 0 {
+            return self.inner.poll_discard(cx, limit);
+        }
+        drop(self.prefix.drain(..count));
+        Poll::Ready(Ok(count))
+    }
+
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
         let mut capabilities = self.inner.capabilities();
         capabilities.min_receive_buffer_size = capabilities.min_receive_buffer_size.max(
             self.prefix
                 .iter()
-                .map(|datagram| datagram.payload.len())
+                .map(|datagram| datagram.metadata.len.min(datagram.payload.len()))
                 .max()
                 .unwrap_or(0),
         );

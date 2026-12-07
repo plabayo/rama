@@ -2133,7 +2133,7 @@ final class TransparentProxyCore: @unchecked Sendable {
                             Self.flowPressureAllowsEviction(state, nowNs: nowNs),
                             Self.flowIdleMs(state, nowNs: nowNs) > floorMs
                         else { return .spare }
-                        guard self?.commitPressureVictim(victim) == true else {
+                        guard self?.commitPressureVictim(victim) == .committed else {
                             return .retired
                         }
                         state.pressureEvictionCommitted = true
@@ -2156,7 +2156,9 @@ final class TransparentProxyCore: @unchecked Sendable {
                         let decision = anchor.decidePressureEviction(
                             nowNs: DispatchTime.now().uptimeNanoseconds,
                             floorMs: floorMs,
-                            commit: { self?.commitPressureVictim(victim) == true })
+                            commit: { closeIfIdle in
+                                self?.commitPressureVictim(victim, if: closeIfIdle) ?? .retired
+                            })
                     else { return }
                     if decision == .committed {
                         anchor.applyPressureEvicted()
@@ -2209,18 +2211,20 @@ final class TransparentProxyCore: @unchecked Sendable {
     /// Commit only the exact reservation that just passed the flow-local
     /// eligibility check. A detach or alternate teardown that invalidated the
     /// token in that narrow window wins and makes this closure a no-op.
-    private func commitPressureVictim(_ victim: PressureVictim) -> Bool {
-        let committed = pressureVictimState.withLock { state in
+    private func commitPressureVictim(
+        _ victim: PressureVictim, if stillEligible: () -> Bool = { true }
+    ) -> PressureFireDecision {
+        pressureVictimState.withLock { state in
             let id = victim.reservationId
             guard let reservation = state.reservations[id],
                 reservation.token == victim.token,
                 reservation.phase == .selected
-            else { return false }
+            else { return .retired }
+            guard stillEligible() else { return .spare }
             state.setPhase(.committed, for: id)
             state.recordOutcome(.committed, of: reservation)
-            return true
+            return .committed
         }
-        return committed
     }
 
     /// A selected victim failed its `flowQueue` re-check. Drop it from the
@@ -2857,7 +2861,7 @@ final class TransparentProxyCore: @unchecked Sendable {
         }
 
         func testCommitPressureVictim(_ victim: PressureVictim) -> Bool {
-            commitPressureVictim(victim)
+            commitPressureVictim(victim) == .committed
         }
 
         func testMarkPressureVictimSpared(_ victim: PressureVictim) -> Bool {
@@ -4405,7 +4409,8 @@ final class TransparentProxyCore: @unchecked Sendable {
         init(ctx: UdpFlowContext) { self.ctx = ctx }
         func pressureLastActivityNs() -> UInt64? { nil }
         func decidePressureEviction(
-            nowNs: UInt64, floorMs: UInt64, commit: () -> Bool
+            nowNs: UInt64, floorMs: UInt64,
+            commit: (_ closeIfIdle: () -> Bool) -> TransparentProxyCore.PressureFireDecision
         ) -> TransparentProxyCore.PressureFireDecision? { .spare }
         func applyPressureEvicted() {}
     }

@@ -60,7 +60,7 @@ UDP_DROPS_MARKER = "udpDrops["
 
 UDP_DROP_KEYS = (
     "writerItems", "writerBytes", "writerOversized", "writerAggregate",
-    "writerEmpty", "writerOrphan", "writerClosed",
+    "writerEmpty", "writerOrphan", "writerClosed", "writerContention",
     "stagingFlowItems", "stagingFlowBytes", "stagingGenerationItems",
     "stagingGenerationBytes", "stagingOversized", "stagingClosed",
     "rustChannelFull", "rustFlowBytes", "rustGlobalBytes", "rustGlobalItems",
@@ -68,8 +68,12 @@ UDP_DROP_KEYS = (
 )
 
 UDP_DROPS_RE = re.compile(
-    r"(?<!\S)udpDrops\["
-    + " ".join(rf"{key}=(\d+)" for key in UDP_DROP_KEYS)
+    rf"(?<!\S)udpDrops\[{UDP_DROP_KEYS[0]}=(\d+)"
+    # Older providers did not report writer contention.
+    + "".join(
+        rf"(?: {key}=(\d+))?" if key == "writerContention" else rf" {key}=(\d+)"
+        for key in UDP_DROP_KEYS[1:]
+    )
     + r"\](?=\s|$)"
 )
 
@@ -982,7 +986,7 @@ def udp_drop_counters(message):
     match = UDP_DROPS_RE.search(message)
     if not match:
         return None
-    values = [parse_artifact_uint(value) for value in match.groups()]
+    values = [0 if value is None else parse_artifact_uint(value) for value in match.groups()]
     if any(value is None for value in values):
         return None
     return dict(zip(UDP_DROP_KEYS, values))

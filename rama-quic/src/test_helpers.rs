@@ -51,3 +51,50 @@ pub(crate) fn untrusted_certificate_error() -> TransportErrorCode {
     // TLS unknown_ca alert, independent of the provider's native error type.
     TransportErrorCode::crypto(48)
 }
+
+/// Protect a test handshake flight carried in one CRYPTO frame per Initial.
+pub(crate) fn protect_test_initials(
+    hello: &[u8],
+    provider: &impl rama_quic_proto::capture::KeyProvider,
+) -> Vec<Vec<u8>> {
+    use rama_core::bytes::Bytes;
+    use rama_quic_proto::{
+        ConnectionId, Side, Version,
+        coding::BufMutExt as _,
+        packet::{Header, InitialHeader, PacketNumber},
+    };
+
+    let cid = ConnectionId::try_from_bytes(&[7; 8]).unwrap();
+    let scid = ConnectionId::try_from_bytes(&[8; 8]).unwrap();
+    let protection = provider
+        .initial_keys(Version::V1, &cid, Side::Server)
+        .unwrap();
+    hello
+        .chunks(1000)
+        .enumerate()
+        .map(|(index, fragment)| {
+            let mut packet = Vec::new();
+            let header = Header::Initial(InitialHeader {
+                dst_cid: cid,
+                src_cid: scid,
+                token: Bytes::new(),
+                number: PacketNumber::new_at_least(index as u64, 0, 2).unwrap(),
+                version: Version::V1.to_wire().unwrap(),
+            })
+            .encode_with_max_packet_len(&mut packet, 1252);
+            packet.push(6); // QUIC CRYPTO frame type.
+            packet.write_var((index * 1000) as u64);
+            packet.write_var(fragment.len() as u64);
+            packet.extend_from_slice(fragment);
+            packet.resize(1252, 0); // PADDING and space for the authentication tag.
+            header
+                .finish(
+                    &mut packet,
+                    &protection.header,
+                    Some((index as u64, &protection.packet)),
+                )
+                .unwrap();
+            packet
+        })
+        .collect()
+}

@@ -392,7 +392,26 @@ async fn unverified_origin_is_refused(client_auth: Option<TlsMitmClientAuthPolic
         let connecting = client
             .connect_with(config, ingress_address, "localhost")
             .unwrap();
-        relaying.await.unwrap().unwrap_err();
+        let error = relaying
+            .await
+            .unwrap()
+            .unwrap_err()
+            .downcast::<TlsMitmRelayError>()
+            .unwrap();
+        assert_eq!(error.direction(), Some(Egress));
+        assert_eq!(
+            error.kind(),
+            rama_tls_boring::proxy::TlsMitmRelayErrorKind::Handshake {
+                direction: Egress,
+                classification: rama_tls_boring::proxy::HandshakeRelayClassification::CertTrust,
+            }
+        );
+        assert!(
+            std::error::Error::source(&*error)
+                .unwrap()
+                .is::<ConnectionError>()
+        );
+        assert_eq!(error.sni().cloned(), Some("localhost".parse().unwrap()));
         connecting.await.unwrap_err();
         assert_eq!(issued.load(Ordering::Relaxed), 0);
         drop(origin_task.await.unwrap());
@@ -439,7 +458,8 @@ async fn the_alpn_router_dispatches_on_the_negotiated_protocol() {
         let relaying =
             tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         let origin_task = tokio::spawn(async move {
-            let _connection = origin.accept().await.unwrap().await;
+            let connection = origin.accept().await.unwrap().await.unwrap();
+            connection.closed().await;
             origin
         });
         let config =
@@ -553,7 +573,8 @@ async fn an_http3_origin_marks_the_egress_http_version() {
         let relaying =
             tokio::spawn(async move { service.serve(Bridge::datagrams(ingress, egress)).await });
         let origin_task = tokio::spawn(async move {
-            let _connection = origin.accept().await.unwrap().await;
+            let connection = origin.accept().await.unwrap().await.unwrap();
+            connection.closed().await;
             origin
         });
         let config = ClientConfig::try_from_rama_tls(
@@ -634,7 +655,8 @@ async fn published_on_ingress(
         Ok::<_, BoxError>((published, peeked))
     });
     let origin_task = tokio::spawn(async move {
-        let _connection = origin.accept().await.unwrap().await;
+        let connection = origin.accept().await.unwrap().await.unwrap();
+        connection.closed().await;
         origin
     });
     let config = ClientConfig::try_from_rama_tls(
@@ -869,7 +891,15 @@ async fn an_attempt_other_than_the_peeked_one_is_refused_without_origin_work() {
                 .with_validate_address(false)
                 .into_layer(QuicRelay::new(VarInt::from_u32(0x0101)));
             let error = mitm.serve(peeked).await.unwrap_err();
-            assert!(error.to_string().contains("refused"), "{error}");
+            assert_eq!(
+                error.kind(),
+                rama_tls_boring::proxy::TlsMitmRelayErrorKind::Handshake {
+                    direction: Ingress,
+                    classification:
+                        rama_tls_boring::proxy::HandshakeRelayClassification::TlsProtocol,
+                }
+            );
+            assert_eq!(error.sni().cloned(), Some("localhost".parse().unwrap()));
             // The client is refused at once rather than left to its own handshake timeout.
             tokio::time::timeout(Duration::from_secs(2), connecting)
                 .await
@@ -883,6 +913,56 @@ async fn an_attempt_other_than_the_peeked_one_is_refused_without_origin_work() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_wrong_tls_handshake_type_is_an_ingress_tls_protocol_failure() {
+    use rama_net::stream::Socket as _;
+    use rama_tls_boring::proxy::{HandshakeRelayClassification, TlsMitmRelayErrorKind};
+    use rama_udp::DatagramMetadata;
+
+    timeout(LIMIT, async {
+        let mitm_identity = identity();
+        let origin_identity = untrusted_identity();
+        let Sockets {
+            client: _client,
+            ingress,
+            egress,
+            origin,
+            ..
+        } = sockets(&origin_identity, 24590);
+        let peeked = peeked_client_hello_for("localhost", &mitm_identity).await;
+        let (reached, origin_task) = watch_origin(origin);
+        let provider = BoringTlsProvider::new();
+        // A ServerHello header in the client's first CRYPTO flight.
+        for packet in crate::test_helpers::protect_test_initials(&[2, 0, 0, 1, 0], &provider) {
+            let mut metadata = DatagramMetadata::empty();
+            metadata.peer = ingress.peer_addr().unwrap();
+            metadata.local = ingress.local_addr().unwrap();
+            ingress.inject_received(packet, metadata).unwrap();
+        }
+        let relay = relay(issuer(&mitm_identity), &origin_identity)
+            .with_validate_address(false)
+            .into_layer(QuicRelay::new(VarInt::from_u32(0x0101)));
+        let error = relay
+            .serve(InputWithQuicClientHello {
+                input: Bridge::datagrams(ingress, egress),
+                peeked,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            TlsMitmRelayErrorKind::Handshake {
+                direction: Ingress,
+                classification: HandshakeRelayClassification::TlsProtocol,
+            }
+        );
+        assert_eq!(reached.load(Ordering::Relaxed), 0);
+        origin_task.abort();
+    })
+    .await
+    .unwrap();
 }
 
 /// `hello` also offering `protocol`, after its own.
@@ -945,7 +1025,9 @@ async fn the_origin_sees_the_clients_protocols_in_order_and_its_version() {
                     .unwrap()
                     .to_vec();
                 let connection = incoming.await.unwrap();
-                (offered, connection.version(), origin)
+                let version = connection.version();
+                connection.closed().await;
+                (offered, version, origin)
             });
             // The egress configuration allows another order, more, and not all the client offers.
             let egress_tls = trusting_with_alpns(&origin_identity, &[b"c", b"b", b"a"]);
@@ -1038,7 +1120,21 @@ async fn a_client_that_fails_its_handshake_closes_the_origin_with_the_failure_co
             .unwrap()
             .await
             .unwrap_err();
-        relaying.await.unwrap().unwrap_err();
+        let error = relaying
+            .await
+            .unwrap()
+            .unwrap_err()
+            .downcast::<TlsMitmRelayError>()
+            .unwrap();
+        assert_eq!(error.direction(), Some(Ingress));
+        let source = std::error::Error::source(&*error).unwrap();
+        let Some(ConnectionError::ConnectionClosed(close)) =
+            source.downcast_ref::<ConnectionError>()
+        else {
+            panic!("expected client close, got {source:?}");
+        };
+        assert_eq!(close.error_code, TransportErrorCode::crypto(48));
+        assert!(close.reason.is_empty());
         let (closed, _origin) = origin_task.await.unwrap();
         assert!(
             matches!(&closed, crate::ConnectionError::ApplicationClosed(close)
@@ -1052,6 +1148,7 @@ async fn a_client_that_fails_its_handshake_closes_the_origin_with_the_failure_co
 
 mod answer;
 mod client_auth;
+mod connected;
 mod mirror;
 mod spin;
 
@@ -1105,6 +1202,7 @@ async fn origin_connect_failure_logs_its_public_class() {
             relay: relay(issuer(&identity), &identity),
             peeked,
             server_name: "localhost".parse().unwrap(),
+            route: None,
             client_auth: None,
             egress: Mutex::new(Some(rama_core::io::DatagramIo::new(egress))),
             origin: Arc::new(Mutex::new(None)),
@@ -1160,9 +1258,14 @@ fn origin_handshake_kinds_exclude_private_reasons() {
             "transport-0x1",
         ),
     ] {
-        let expected = error.to_string();
-        let returned = origin_handshake_refusal(error);
-        assert_eq!(returned.to_string(), expected);
+        let returned = RelayErrors::new(None, None).connection(
+            HandshakePhase::Egress {
+                credential_requested: false,
+            },
+            error.into(),
+        );
+        let source = std::error::Error::source(&returned).unwrap();
+        assert!(source.is::<ConnectionError>());
         log.assert_class(&format!("origin-handshake:{class}"));
         assert!(!log.text().contains("secret"));
         assert!(!log.text().contains("origin.example"));
@@ -1228,6 +1331,7 @@ async fn migration_ingress_survives_repeated_client_port_migration() {
                                         peeked: input.peeked,
                                     })
                                     .await
+                                    .into_box_error()
                             })
                             .await
                     }
@@ -1667,4 +1771,180 @@ async fn relay_names_the_origin_with_or_without_the_root_dot_as_the_client_did()
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn mitm_publishes_verified_dns_and_ip_identities_with_logical_route() {
+    use rama_tls::server::{CertificateIdentity, LeafCertRequest};
+
+    timeout(LIMIT, async {
+        let v4 = "127.0.0.1".parse().unwrap();
+        let v6 = "::1".parse().unwrap();
+        let mut request = LeafCertRequest::default();
+        request
+            .identities
+            .extend([CertificateIdentity::Ip(v4), CertificateIdentity::Ip(v6)]);
+        let certificate = ServerAuthData::new_self_signed_leaf(request).unwrap();
+
+        // Simultaneous associations exercise distinct TLS policy and route facts.
+        let mut cases = tokio::task::JoinSet::new();
+        for (port, name, no_sni, override_name, verify) in [
+            (24800, "localhost", false, None, true),
+            (24804, "localhost", true, None, true),
+            (24808, "127.0.0.1", true, None, true),
+            (24812, "::1", true, None, true),
+            (24816, "localhost", false, Some("127.0.0.1"), true),
+            (24820, "localhost", false, Some("other.invalid"), false),
+            (24824, "localhost", false, Some("other.invalid"), true),
+            (24828, "localhost", false, Some("::1"), true),
+            (24832, "localhost", false, Some("other.invalid"), false),
+        ] {
+            let certificate = certificate.clone();
+            cases.spawn(async move {
+                let Sockets {
+                    client,
+                    ingress,
+                    ingress_address,
+                    egress,
+                    origin,
+                } = sockets(&certificate, port);
+                let name: ServerName = name.parse().unwrap();
+                let route = if port == 24800 {
+                    ConnectorTarget("127.0.0.1:24803".parse().unwrap())
+                } else {
+                    let route = ConnectorTarget(HostWithPort::new((&name).into(), 7443));
+                    ingress.extensions().insert(route.clone());
+                    route
+                };
+                let mut client_tls = trusting(&certificate);
+                if no_sni {
+                    client_tls.set_sni_policy(TlsClientSni::Disabled);
+                }
+                let mut egress_tls = trusting(&certificate);
+                if port >= 24828 {
+                    use rama_tls::client::{TlsProfilePreparation, TlsServerVerify};
+                    egress_tls.insert(route.clone());
+                    egress_tls.insert(TlsProfilePreparation::new(move |_, effective, _| {
+                        effective.insert(override_name.unwrap().parse::<ServerName>().unwrap());
+                        if !verify {
+                            effective.insert(TlsServerVerify(ServerVerifyMode::Disable));
+                        }
+                        Ok(Extensions::new())
+                    }));
+                } else {
+                    if let Some(name) = override_name {
+                        egress_tls.set_server_name(name.parse::<ServerName>().unwrap());
+                    }
+                    if !verify {
+                        egress_tls.set_server_verify(ServerVerifyMode::Disable);
+                    }
+                }
+                let expected = TlsServerAuthentication(verify.then(|| {
+                    override_name
+                        .map(|name| name.parse().unwrap())
+                        .unwrap_or_else(|| name.clone())
+                }));
+                let relay = QuicMitmRelay::new(
+                    issuer(&certificate),
+                    WeakScope::detached(),
+                    egress_tls,
+                    VarInt::from_u32(0x101),
+                );
+                let service = PeekQuicClientHelloService::new(
+                    BoringTlsProvider::new(),
+                    relay.into_layer(service_fn(
+                        move |bridge: Bridge<
+                            QuicIo<Connection>,
+                            QuicIo<Connection<crate::ClientPath>>,
+                        >| {
+                            assert!(bridge.egress.is_handshake_confirmed());
+                            assert_eq!(
+                                bridge
+                                    .egress
+                                    .extensions()
+                                    .self_get_ref::<TlsServerAuthentication>(),
+                                Some(&expected)
+                            );
+                            assert_eq!(
+                                bridge.egress.extensions().self_get_ref::<ConnectorTarget>(),
+                                Some(&route)
+                            );
+                            bridge.ingress.close(0u32, b"checked");
+                            bridge.egress.close(0u32, b"checked");
+                            ready(Ok::<_, std::convert::Infallible>(()))
+                        },
+                    )),
+                );
+                let config = ClientConfig::try_from_rama_tls_with_provider(
+                    &client_tls,
+                    TlsOptions::default(),
+                    &BoringTlsProvider::new(),
+                )
+                .unwrap();
+                let connecting = client
+                    .connect_with(config, ingress_address, &name.to_string())
+                    .unwrap();
+                let (relayed, _, _) = tokio::join!(
+                    service.serve(Bridge::datagrams(ingress, egress)),
+                    connecting,
+                    async { origin.accept().await.unwrap().await }
+                );
+                if verify && override_name == Some("other.invalid") {
+                    let failure = relayed
+                        .unwrap_err()
+                        .downcast::<TlsMitmRelayError>()
+                        .unwrap();
+                    assert_eq!(failure.direction(), Some(Egress));
+                } else {
+                    relayed.unwrap();
+                }
+            });
+        }
+        while let Some(outcome) = cases.join_next().await {
+            outcome.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn issuer_failure_preserves_its_configuration_cause_and_closes_origin() {
+    #[derive(Clone)]
+    struct RefusingIssuer;
+    impl BoringMitmCertIssuer for RefusingIssuer {
+        type Error = io::Error;
+        fn issue_mitm_x509_cert(
+            &self,
+            _: X509,
+        ) -> impl Future<
+            Output = Result<rama_tls_boring::proxy::cert_issuer::MitmIssuedCert, Self::Error>,
+        > + Send
+        + '_ {
+            ready(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+        }
+    }
+
+    timeout(LIMIT, async {
+        let cert = &identity();
+        let Sockets { client, ingress, ingress_address, egress, origin } = sockets(cert, 24840);
+        let service = PeekQuicClientHelloService::new(BoringTlsProvider::new(),
+            relay(RefusingIssuer, cert).into_layer(QuicRelay::new(VarInt::from_u32(0x101))));
+        let config = crate::test_helpers::client(cert);
+        let (relayed, incoming, origin_closed) = tokio::join!(
+            service.serve(Bridge::datagrams(ingress, egress)),
+            client.connect_with(config, ingress_address, "localhost").unwrap(),
+            async {
+                let origin = origin.accept().await.unwrap().await.unwrap();
+                origin.closed().await
+            },
+        );
+        let failure = relayed.unwrap_err().downcast::<TlsMitmRelayError>().unwrap();
+        assert_eq!(failure.kind(), Config);
+        assert!(failure.direction().is_none());
+        let source = std::error::Error::source(&*failure).unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        incoming.unwrap_err();
+        assert!(matches!(origin_closed, ConnectionError::ApplicationClosed(close) if close.error_code == VarInt::from_u32(0x101)));
+    }).await.unwrap();
 }

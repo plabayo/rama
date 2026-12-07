@@ -4,12 +4,15 @@ use rama_core::telemetry::tracing;
 use rama_net::address::{HostWithPort, ip::IntoCanonicalIpAddr as _};
 use rama_net::client::{ConnectionError, ConnectionErrorKind};
 use rama_net::mode::ConnectIpMode;
-#[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
-use rama_net::socket::tcp::{DEFAULT_NOTSENT_LOWAT, set_tcp_notsent_lowat};
+#[cfg(all(
+    test,
+    any(target_os = "android", target_os = "linux", target_vendor = "apple")
+))]
+use rama_net::socket::tcp::DEFAULT_NOTSENT_LOWAT;
 use rama_net::{address::SocketAddress, socket::SocketOptions};
 use rama_utils::macros::error::static_str_error;
 use std::{net::SocketAddr, sync::Arc};
-use tokio::net::{TcpSocket, TcpStream as TokioTcpStream};
+use tokio::net::TcpStream as TokioTcpStream;
 
 use crate::TcpStream;
 
@@ -29,22 +32,9 @@ pub trait TcpStreamConnector: Send + Sync + 'static {
 impl TcpStreamConnector for () {
     type Error = std::io::Error;
 
+    #[inline(always)]
     async fn connect(&self, addr: SocketAddr) -> Result<TcpStream, Self::Error> {
-        // v4-mapped IPv6 is IPv4 wire traffic: dial it as such
-        // (see `IntoCanonicalIpAddr`; RFC 4291, Section 2.5.5.2)
-        let addr = addr.into_canonical_ip_addr();
-        let socket = if addr.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        // Same defaults as `SocketOptions::default_tcp`, set before the first segment is sent.
-        socket.set_nodelay(true)?;
-        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
-        set_tcp_notsent_lowat(&socket, DEFAULT_NOTSENT_LOWAT)?;
-        let stream = socket.connect(addr).await?;
-        refuse_self_connect(&stream)?;
-        Ok(stream.into())
+        tcp_connect_with_socket_opts(&SocketOptions::default_tcp(), addr).await
     }
 }
 
@@ -129,32 +119,33 @@ impl TcpStreamConnector for rama_net::socket::DeviceName {
     }
 }
 
+#[inline(always)]
 async fn tcp_connect_with_socket_opts_async(
     opts: &SocketOptions,
     addr: SocketAddr,
 ) -> Result<TcpStream, BoxError> {
-    // dial canonical (RFC 4291, Section 2.5.5.2) — the socket family derives from it
+    tcp_connect_with_socket_opts(opts, addr)
+        .await
+        .context("tcp connect with socket options")
+        .context_field("address", addr)
+}
+
+async fn tcp_connect_with_socket_opts(
+    opts: &SocketOptions,
+    addr: SocketAddr,
+) -> std::io::Result<TcpStream> {
+    // v4-mapped IPv6 is IPv4 wire traffic: dial it as such
+    // (see `IntoCanonicalIpAddr`; RFC 4291, Section 2.5.5.2)
     let addr = addr.into_canonical_ip_addr();
-    let socket = opts
-        .try_build_socket(addr.into())
-        .context("try to build TCP socket's underlying OS socket")?;
-    socket
-        .set_nonblocking(true)
-        .context("set socket non-blocking before connect")?;
+    let socket = opts.try_build_socket(addr.into())?;
+    socket.set_nonblocking(true)?;
     match socket.connect(&addr.into()) {
         Ok(()) => {}
         Err(err) if nonblocking_connect_in_progress(&err) => {}
-        Err(err) => {
-            return Err(err)
-                .context("connect to the provided socket addr")
-                .into_box_error();
-        }
+        Err(err) => return Err(err),
     }
-    let stream = TcpStream::try_from_connecting_socket(socket, Default::default())
-        .await
-        .context("complete nonblocking connect to the provided socket addr")?;
-    refuse_self_connect(&stream.stream).context("connect to the provided socket addr")?;
-
+    let stream = TcpStream::try_from_connecting_socket(socket, Default::default()).await?;
+    refuse_self_connect(&stream.stream)?;
     Ok(stream)
 }
 

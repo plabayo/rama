@@ -8,9 +8,11 @@ use rama_core::graceful::attach_scope;
 use rama_core::telemetry::tracing::{self, Instrument, trace_root_span};
 use rama_net::address::SocketAddress;
 use rama_net::conn::{AcceptBackoff, PolledAcceptBackoff};
-use rama_net::socket::core::SockRef;
-#[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
-use rama_net::socket::tcp::{DEFAULT_NOTSENT_LOWAT, set_tcp_notsent_lowat};
+#[cfg(all(
+    test,
+    any(target_os = "android", target_os = "linux", target_vendor = "apple")
+))]
+use rama_net::socket::tcp::DEFAULT_NOTSENT_LOWAT;
 use rama_net::stream::Socket;
 use rama_net::stream::SocketInfo;
 use std::pin::{Pin, pin};
@@ -19,7 +21,8 @@ use std::{io, net::SocketAddr};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
 
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-use rama_net::socket::{DeviceName, SocketOptions, opts::Domain};
+use rama_net::socket::DeviceName;
+use rama_net::socket::{SocketOptions, opts::Domain};
 
 use crate::TcpStream;
 
@@ -69,27 +72,29 @@ impl TcpListenerBuilder {
         self,
         addr: A,
     ) -> Result<TcpListener, BoxError> {
-        let socket_addr = addr.try_into().map_err(Into::<BoxError>::into)?;
-        let tokio_socket_addr: SocketAddr = socket_addr.into();
-        let inner = TokioTcpListener::bind(tokio_socket_addr)
-            .await
-            .map_err(Into::<BoxError>::into)?;
-        // Accepted sockets inherit these, matching `SocketOptions::default_tcp`.
-        SockRef::from(&inner)
-            .set_tcp_nodelay(true)
-            .context("set TCP_NODELAY on tcp listener")?;
-        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
-        set_tcp_notsent_lowat(&inner, DEFAULT_NOTSENT_LOWAT)
-            .context("set TCP_NOTSENT_LOWAT on tcp listener")?;
-
-        if let Some(ttl) = self.ttl {
-            inner.set_ttl(ttl).context("set ttl on tcp listener")?;
+        let address = addr.try_into().map_err(Into::<BoxError>::into)?;
+        // Accepted sockets inherit the `SocketOptions::default_tcp` options.
+        let socket = SocketOptions {
+            address: Some(address),
+            // Tokio's bind default: a restarted server rebinds past TIME_WAIT.
+            #[cfg(unix)]
+            reuse_address: Some(true),
+            ..SocketOptions::default_tcp()
         }
-
-        Ok(TcpListener {
-            inner,
-            scope: self.scope,
-        })
+        .try_build_socket(Domain::from(address))
+        .context("create tcp listener socket")
+        .context_field("address", address)?;
+        socket
+            .listen(1024)
+            .context("mark the socket as ready to accept incoming connection requests")?;
+        let listener = bind_socket_internal(socket, self.scope)?;
+        if let Some(ttl) = self.ttl {
+            listener
+                .inner
+                .set_ttl(ttl)
+                .context("set ttl on tcp listener")?;
+        }
+        Ok(listener)
     }
 
     #[cfg(any(target_os = "windows", target_family = "unix"))]
@@ -609,6 +614,31 @@ mod tests {
             .await
             .unwrap();
         assert!(accepted_nodelay(&listener, None).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_address_keeps_tokio_reuse_address() {
+        let scope = Scope::new();
+        let listener = TcpListener::bind_address("127.0.0.1:0", scope.clone_weak())
+            .await
+            .unwrap();
+        assert!(listener.inner.as_socket_ref().reuse_address().unwrap());
+    }
+
+    #[tokio::test]
+    async fn bound_address_applies_ttl_and_binds_ipv6() {
+        let scope = Scope::new();
+        let listener = TcpListener::build(scope.clone_weak())
+            .with_ttl(42)
+            .bind_address("127.0.0.1:0")
+            .await
+            .unwrap();
+        assert_eq!(listener.ttl().unwrap(), 42);
+        let listener = TcpListener::bind_address("[::1]:0", scope.clone_weak())
+            .await
+            .unwrap();
+        assert!(listener.local_addr().unwrap().is_ipv6());
     }
 
     #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]

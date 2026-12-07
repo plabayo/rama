@@ -8,7 +8,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rama_core::bytes::Bytes;
-use rama_quic_proto::capture::{CaptureLimits, ClientHelloAssembly};
+use rama_quic_proto::capture::{CaptureError, CaptureLimits, ClientHelloAssembly};
 use rama_tls::client::{ClientHelloHandshakePrefix, parse_client_hello_message_prefix};
 use rama_utils::octets;
 
@@ -29,6 +29,8 @@ pub(crate) enum ClientHelloPeek {
     /// Bytes that cannot become a ClientHello within the assembly's configured limit, or that
     /// contradict each other.
     Invalid,
+    /// The assembled TLS handshake message is not a ClientHello.
+    InvalidTls,
 }
 
 /// The start of a pending attempt's CRYPTO stream, taken in packet by packet.
@@ -41,7 +43,13 @@ pub(crate) struct HelloAssembly {
     /// Buffered datagrams already taken in.
     pub(crate) taken: usize,
     assembly: ClientHelloAssembly,
-    invalid: bool,
+    invalid: Option<InvalidHello>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InvalidHello {
+    Assembly,
+    Tls,
 }
 
 impl Default for HelloAssembly {
@@ -55,26 +63,35 @@ impl Default for HelloAssembly {
 }
 
 impl HelloAssembly {
+    #[inline(always)]
     pub(crate) fn with_limits(limits: &CaptureLimits) -> Self {
         Self {
             started: false,
             taken: 0,
             assembly: ClientHelloAssembly::new(limits),
-            invalid: false,
+            invalid: None,
         }
     }
 
     /// Take in CRYPTO data at `offset`.
     pub(crate) fn take_in(&mut self, offset: u64, data: &[u8]) {
-        if !self.invalid && self.assembly.take_in(offset, data).is_err() {
-            self.invalid = true;
+        if self.invalid.is_none()
+            && let Err(error) = self.assembly.take_in(offset, data)
+        {
+            self.invalid = Some(match error {
+                CaptureError::InvalidClientHelloHeader => InvalidHello::Tls,
+                _ => InvalidHello::Assembly,
+            });
         }
     }
 
     /// What the stream holds of the ClientHello so far.
     pub(crate) fn peek(&self) -> ClientHelloPeek {
-        if self.invalid {
-            return ClientHelloPeek::Invalid;
+        if let Some(invalid) = self.invalid {
+            return match invalid {
+                InvalidHello::Assembly => ClientHelloPeek::Invalid,
+                InvalidHello::Tls => ClientHelloPeek::InvalidTls,
+            };
         }
         // The assembly already rejects anything but a ClientHello header; the message itself
         // is parsed once, when complete.
@@ -86,7 +103,7 @@ impl HelloAssembly {
                 ClientHelloMessage::new(Bytes::copy_from_slice(message), hello),
             ),
             ClientHelloHandshakePrefix::Incomplete | ClientHelloHandshakePrefix::Invalid => {
-                ClientHelloPeek::Invalid
+                ClientHelloPeek::InvalidTls
             }
         }
     }
@@ -177,7 +194,7 @@ mod tests {
         match assembly.peek() {
             ClientHelloPeek::Complete(message) => message.message().to_vec(),
             ClientHelloPeek::Incomplete => panic!("incomplete"),
-            ClientHelloPeek::Invalid => panic!("invalid"),
+            ClientHelloPeek::Invalid | ClientHelloPeek::InvalidTls => panic!("invalid"),
         }
     }
 
@@ -295,7 +312,7 @@ mod tests {
         message[0] = 0x02; // ServerHello
         let mut assembly = HelloAssembly::default();
         assembly.take_in(0, &message);
-        assert!(matches!(assembly.peek(), ClientHelloPeek::Invalid));
+        assert!(matches!(assembly.peek(), ClientHelloPeek::InvalidTls));
     }
 
     #[test]

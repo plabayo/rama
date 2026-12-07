@@ -12,10 +12,7 @@ use super::{RecvMeta, SocketCapabilities, Transmit, UdpSockRef};
 pub(crate) struct UdpSocketState;
 
 impl UdpSocketState {
-    pub(crate) fn new(
-        socket: UdpSockRef<'_>,
-        _receive_original_destination: bool,
-    ) -> io::Result<Self> {
+    pub(crate) fn new(socket: UdpSockRef<'_>, _setup: super::SocketSetup) -> io::Result<Self> {
         socket.0.set_nonblocking(true)?;
         Ok(Self)
     }
@@ -77,6 +74,7 @@ impl UdpSocketState {
         true
     }
 
+    #[inline(always)]
     pub(crate) fn capabilities(&self) -> SocketCapabilities {
         SocketCapabilities {
             send_ecn: false,
@@ -85,6 +83,8 @@ impl UdpSocketState {
             receive_local_ip: false,
             receive_interface: false,
             receive_original_destination: false,
+            receive_mark: false,
+            send_mark: false,
             receive_timestamp: false,
             receive_truncation: false,
         }

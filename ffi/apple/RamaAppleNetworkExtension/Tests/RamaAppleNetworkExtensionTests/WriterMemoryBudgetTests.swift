@@ -32,6 +32,41 @@ final class WriterMemoryBudgetTests: XCTestCase {
             })
     }
 
+    func testUdpReservationRefundsWhileReconfigurationHoldsCoordinator() {
+        let budget = WriterMemoryBudget()
+        let reserved = DispatchSemaphore(value: 0)
+        let refund = DispatchSemaphore(value: 0)
+        let fenced = DispatchSemaphore(value: 0)
+        let finishReconfigure = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        let reconfigured = DispatchSemaphore(value: 0)
+        budget.testAfterRegularUdpReservation = {
+            reserved.signal()
+            XCTAssertEqual(refund.wait(timeout: .now() + 5), .success)
+        }
+        budget.testAfterSettingReconfigurationGate = {
+            fenced.signal()
+            XCTAssertEqual(finishReconfigure.wait(timeout: .now() + 5), .success)
+        }
+        DispatchQueue.global().async {
+            XCTAssertNil(budget.tryReserveUdp(bytes: 64))
+            returned.signal()
+        }
+        XCTAssertEqual(reserved.wait(timeout: .now() + 2), .success)
+        DispatchQueue.global().async {
+            budget.reconfigure(policy: .default)
+            reconfigured.signal()
+        }
+        XCTAssertEqual(fenced.wait(timeout: .now() + 2), .success)
+        refund.signal()
+        XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(budget.snapshot().retainedBytes, 0)
+        XCTAssertEqual(budget.snapshot().retainedItems, 0)
+        XCTAssertTrue(budget.snapshot().tcpWaiterGate)
+        finishReconfigure.signal()
+        XCTAssertEqual(reconfigured.wait(timeout: .now() + 2), .success)
+    }
+
     func testWriterRootDestroysPhysicalPayloadBeforeBudgetRefund() {
         let byteCount = 96 // Keep Data out of its inline representation.
         let budget = WriterMemoryBudget()
@@ -671,11 +706,17 @@ final class WriterMemoryBudgetTests: XCTestCase {
                 udpPressureReserveItems: 2))
         XCTAssertTrue(budget.tryReserve(bytes: 768, items: 1))
         XCTAssertTrue(budget.tryReserve(bytes: 1, items: 1))
+        let initialCoordinatorTurn = DispatchSemaphore(value: 0)
+        budget.testAfterCoordinatorTurn = { initialCoordinatorTurn.signal() }
         let tcpGranted = expectation(description: "TCP eventually granted")
         let grantBox = Locked<WriterMemoryGrant?>(nil)
         let waiter = budget.waitForTcpCapacity(bytes: 256) { grant in
             grantBox.withLock { $0 = grant }
             tcpGranted.fulfill()
+        }
+        // The initial wake can otherwise contend with the try-only UDP setup.
+        guard initialCoordinatorTurn.wait(timeout: .now() + 3) == .success else {
+            return XCTFail("the coordinator did not inspect the initial TCP waiter")
         }
 
         let subcharged = DispatchSemaphore(value: 0)
@@ -695,7 +736,13 @@ final class WriterMemoryBudgetTests: XCTestCase {
             udpResult.withLock { $0 = admission }
             udpDone.fulfill()
         }
-        XCTAssertEqual(subcharged.wait(timeout: .now() + 3), .success)
+        guard subcharged.wait(timeout: .now() + 3) == .success else {
+            allowAggregate.signal()
+            return XCTFail("UDP did not acquire the initial pressure subcharge")
+        }
+        XCTAssertNil(
+            budget.tryReserveUdp(bytes: 1),
+            "a contended coordinator must deny UDP admission immediately")
 
         // Make the TCP head appear eligible if it incorrectly treats UDP's
         // unpublished subcharge as already present in aggregate usage.

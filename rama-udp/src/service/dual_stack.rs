@@ -53,8 +53,8 @@ pub(super) fn bind(
         let ipv4 = ipv4_options.try_build_socket(Domain::IPv4)?;
         match ipv4.bind(&SocketAddr::from(SocketAddress::default_ipv4(port)).into()) {
             Ok(()) => {
-                let ipv6 = factory.config.prepare_socket(ipv6, &options)?;
-                let ipv4 = factory.config.prepare_socket(ipv4, &ipv4_options)?;
+                let ipv6 = factory.config.prepare_socket(ipv6, &options, None)?;
+                let ipv4 = factory.config.prepare_socket(ipv4, &ipv4_options, None)?;
                 return Ok(ipv6.with_ipv4(ipv4));
             }
             Err(error)
@@ -261,44 +261,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn pending_dual_stack_senders_keep_independent_readiness_per_family() {
+    async fn fresh_dual_stack_senders_send_to_either_family_without_waiting() {
         let socket = factory()
             .bind(SocketAddress::default_ipv6(0))
             .await
             .unwrap();
-        let ipv4 = UdpPacketSocket::bind(SocketAddress::local_ipv4(0))
+        let mut ipv4 = UdpPacketSocket::bind(SocketAddress::local_ipv4(0))
             .await
             .unwrap();
-        let ipv6 = UdpPacketSocket::bind(SocketAddress::local_ipv6(0))
+        let mut ipv6 = UdpPacketSocket::bind(SocketAddress::local_ipv6(0))
             .await
             .unwrap();
         let mut first = socket.create_sender();
         let mut second = socket.create_sender();
-        let first_wake = Arc::new(NotifyWake::default());
-        let second_wake = Arc::new(NotifyWake::default());
-        assert!(
-            first
-                .poll_send(
-                    &mut Context::from_waker(&Waker::from(first_wake.clone())),
-                    &SendDatagram::new(ipv4.local_addr().unwrap(), b"v4")
-                )
-                .is_pending()
+        let mut cx = Context::from_waker(Waker::noop());
+        std::assert_matches!(
+            first.poll_send(
+                &mut cx,
+                &SendDatagram::new(ipv4.local_addr().unwrap(), b"v4")
+            ),
+            std::task::Poll::Ready(Ok(()))
         );
-        assert!(
-            second
-                .poll_send(
-                    &mut Context::from_waker(&Waker::from(second_wake.clone())),
-                    &SendDatagram::new(ipv6.local_addr().unwrap(), b"v6")
-                )
-                .is_pending()
+        std::assert_matches!(
+            second.poll_send(
+                &mut cx,
+                &SendDatagram::new(ipv6.local_addr().unwrap(), b"v6")
+            ),
+            std::task::Poll::Ready(Ok(()))
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(first_wake.0.notified(), second_wake.0.notified());
-            tokio::try_join!(
-                first.send(SendDatagram::new(ipv4.local_addr().unwrap(), b"v4")),
-                second.send(SendDatagram::new(ipv6.local_addr().unwrap(), b"v6"))
-            )
-            .unwrap();
+            let mut buffer = [0; 2];
+            assert_eq!(ipv4.recv(&mut buffer).await.unwrap().len, 2);
+            assert_eq!(&buffer, b"v4");
+            assert_eq!(ipv6.recv(&mut buffer).await.unwrap().len, 2);
+            assert_eq!(&buffer, b"v6");
         })
         .await
         .unwrap();

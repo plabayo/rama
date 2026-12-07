@@ -53,6 +53,19 @@ const LIMIT: Duration = Duration::from_secs(20);
 // Long enough for buffered bytes to reach the server application; the gate makes it exact.
 const PROBE: Duration = Duration::from_millis(200);
 
+#[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
+fn rustls_provider() -> RustlsTlsProvider {
+    #[cfg_attr(
+        not(feature = "aws-lc"),
+        expect(
+            deprecated,
+            reason = "the ring backend has no post-quantum key exchange"
+        )
+    )]
+    let crypto = rustls_crypto::default_provider();
+    RustlsTlsProvider::new(Arc::new(crypto))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Provider {
     #[cfg(feature = "boring")]
@@ -92,14 +105,7 @@ impl Provider {
             ),
             #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
             Self::Rustls => {
-                #[cfg_attr(
-                    not(feature = "aws-lc"),
-                    expect(
-                        deprecated,
-                        reason = "the ring backend has no post-quantum key exchange"
-                    )
-                )]
-                let provider = RustlsTlsProvider::new(Arc::new(rustls_crypto::default_provider()));
+                let provider = rustls_provider();
                 (
                     provider.client_config(client, options).unwrap(),
                     provider.server_config(server, options).unwrap(),

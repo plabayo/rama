@@ -452,7 +452,7 @@ impl<E> QuicConnector<E> {
                                         QuicConnectionError::LocallyClosed
                                     })
                             }
-                            Err(error) => Err(error),
+                            Err(error) => Err(error.into_connection_error()),
                         };
                         if result.is_ok() {
                             verifying
@@ -562,6 +562,7 @@ struct Connected {
     input: ConnectRequest,
     conn: Connection,
     prepared: Arc<Prepared>,
+    target: Arc<ConnectorTarget>,
 }
 
 #[derive(Debug, Extension)]
@@ -694,7 +695,8 @@ where
             .extensions()
             .get_arc::<ConnectionAttempt>()
             .unwrap_or_default();
-        connected.extensions().insert(ConnectorTarget(target));
+        let target = Arc::new(ConnectorTarget(target));
+        connected.extensions().insert_arc(target.clone());
         let prepared = preparation.finish(&connected).await?;
         let (_endpoint, connection) = self
             .dial(endpoint.ready(&connected).await?, peer, &prepared)
@@ -709,6 +711,7 @@ where
                 input: connected,
                 conn: connection,
                 prepared,
+                target,
             },
             route,
         ))
@@ -751,9 +754,8 @@ where
                     input: connected,
                 } = connect.await?;
                 // Endpoint routing must not replace the physical TLS service target.
-                connected
-                    .extensions()
-                    .insert(ConnectorTarget(target.clone()));
+                let target = Arc::new(ConnectorTarget(target.clone()));
+                connected.extensions().insert_arc(target.clone());
                 let prepared = preparation.finish(&connected).await?;
                 let endpoint = endpoint.ready(&connected).await?;
                 let (endpoint, connection) = self.dial(endpoint, address.into(), &prepared).await?;
@@ -763,6 +765,7 @@ where
                         input: connected,
                         conn: connection,
                         prepared,
+                        target,
                     },
                 ))
             }
@@ -853,6 +856,7 @@ where
                 input,
                 conn: connection,
                 prepared,
+                target,
             },
             established,
         ) = match (&route, proxy) {
@@ -870,6 +874,7 @@ where
         // Populate only connection facts: inheriting the request store here would
         // retain request metadata and could create a cycle through Egress.
         let extensions = connection.extensions();
+        extensions.insert_arc(target);
         extensions.insert(prepared.alpn_policy);
         if connection.is_handshake_confirmed() {
             extensions.insert(TlsServerAuthentication(

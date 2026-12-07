@@ -514,6 +514,8 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   `ServerTrustSource::native_roots()` and `platform_verifier()`, and match them
   as `Native(_)` and `Platform(_)`. The HTTP layer's `TimeoutError` became
   `rama::error::TimeoutError` (#1146, #1228, #1276, #1347, #1367).
+  The `types` modules of `rama-tls-boring` and `rama-tls-rustls` were
+  removed; import those types from `rama::tls` (or `rama_tls`).
 * **`SocketInfo`** is a shared cell that QUIC updates after connection
   migration, so it is no longer `Clone`. Copy `info.address_pair()` (a
   `SocketAddresses` value) where you cloned it before; `local_addr()` and
@@ -529,6 +531,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   client certificate and no client-auth policy is set, applies a 30 s handshake
   deadline (`without_handshake_timeout()` to opt out), and
   `TlsMitmRelayErrorKind` gained `ClientAuth` and `Timeout`.
+  QUIC MITM relays return the same `TlsMitmRelayError`, built with
+  `TlsMitmRelayError::new` and classified with
+  `HandshakeRelayClassification::from_tls_alert` or `from_boring_reasons`.
   `parse_client_hello_handshake` rejects trailing bytes (#1209, #1234, #1303,
   #1313).
 * **TLS keylog sinks**: `KeyLogSink` has two new required methods, `acquire`
@@ -690,7 +695,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
 * **Network and CLI defaults**: `TCP_NODELAY` is on for TCP sockets Rama
   creates (set `tcp_no_delay` in `SocketOptions` to change it), and on Linux,
   Android and Apple platforms `TCP_NOTSENT_LOWAT` is 128 KiB
-  (`tcp_notsent_lowat`). The proxy
+  (`tcp_notsent_lowat`). The default TCP connector,
+  `TcpListener::bind_address` and `bind_udp_with_address` build their sockets
+  from `SocketOptions` defaults. The proxy
   started by `rama serve proxy` serves HTTP and SOCKS5 on `--bind` by default
   and no longer limits a connection's lifetime (`--timeout` defaults to `0`,
   was 8 s); pass `--protocol http` and `--timeout 8` for behaviour close to
@@ -944,6 +951,25 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added `rama serve proxy --protocol masque` with its `--masque-*` options,
     MASQUE upstream chaining, and `rama send -x h3+udp://...` (#1274, #1346).
 * **UDP and networking** (`rama-udp`, `rama-net`, `rama-tcp`):
+  * `SendDatagram::is_plain()` checks for per-packet send options.
+    `SendDatagram::options()` also lets callers exclude options they handle.
+  * `DatagramSocketExt::with_idle_timeout` tracks accepted traffic in both
+    directions: 30 s until both directions made progress, 120 s after.
+    `DatagramSocket::poll_discard` and `proxy::drain_until_idle` consume
+    receive entries of blocked flows, dropping queued payloads directly
+    where supported. `PrefixedDatagramSocket::activity()` reaches the
+    activity handle through a peeked idle socket.
+  * Windows `SocketOptions::interface_index` selects the outbound unicast
+    interface and scopes link-local IPv6 binds. `SocketOptions::compartment`
+    with `try_build_socket` opens IP sockets in another network compartment by
+    switching the calling thread only for socket creation. The UDP packet
+    socket factory and configured TCP and UDP connectors support this option.
+  * Linux UDP packet sockets can opt into `DatagramMetadata::mark` with
+    `UdpSocketConfig::with_receive_mark(true)` and probe per-datagram send
+    marks with `with_send_mark(true)`. Use `SendDatagram::with_mark` for one
+    send and all its GSO segments, including an explicit mark of zero.
+    `UdpSocketConfig::with_receive_gro(false)` disables receive coalescing on
+    Linux and Android, including on wrapped sockets.
   * Added packet-oriented datagram sockets (`DatagramSocket`,
     `UdpPacketSocket`) with ECN, packet info, batching and segmentation,
     adapted from quinn-udp, plus forwarding, demultiplexing, peeking and bounded
@@ -954,6 +980,16 @@ as a compiled, compressed binary, so loading it only decodes.
     errors for a socket's datagrams (`IcmpErrorReport`, on Linux and Android)
     instead of failing its receives, and on Windows an ICMP time-exceeded reply
     no longer fails a later receive with a connection reset.
+  * Added `proxy::SharedPortEgress` for opaque relays on one origin port
+    with try-only reply delivery and opt-in same-port connected legs on Apple
+    platforms. `UdpPacketSender::try_send` attempts a send without waiting for
+    readiness. Its Linux batch implementation uses `sendmmsg` and returns
+    the accepted prefix.
+  * Added `DatagramChannelSocket` and `DatagramIngress` for bounded, non-waiting
+    per-peer ingress with opt-in receive coalescing. `SharedQueueBudget::try_reserve`
+    also accounts for receive storage kept outside a queue. `DatagramDemux` now
+    uses the channel and reports drops from reply staging, pending destination
+    opens and registry contention.
   * Added network availability tracking (`rama::net::availability`) and opt-in
     recovery of UDP forwarding after a network change (`DatagramRecovery`)
     (#1345, #1355).
@@ -965,6 +1001,10 @@ as a compiled, compressed binary, so loading it only decodes.
     before a TCP reset on Windows, and bounded lingering close for HTTP/1
     servers and `IoForwardService` (#1212).
 * **TLS, ECH and trust**:
+  * QUIC MITM confirms the upstream handshake before handover, and QUIC and
+    BoringSSL TCP MITM publish `TlsServerAuthentication` on egress. HTTP/3
+    relays can bind to that verified origin with
+    `Http3MitmRelay::with_egress_bound_authority`.
   * Added Encrypted Client Hello on BoringSSL, over TCP and QUIC. Clients take
     configurations from HTTPS discovery, `TargetEchConfigLayer` or
     preknowledge, choose opportunistic or required use with `EchRequirement`,
@@ -1270,6 +1310,9 @@ as a compiled, compressed binary, so loading it only decodes.
   Idle UDP flows are closed only under flow pressure, after idle TCP flows and
   longest idle first, since closing a UDP flow ends the app's socket. The
   crate docs describe what refusing or closing a UDP flow does to the app.
+* Apple Network Extension: UDP reply admission drops on contention in the Rust
+  callback gate and Swift writer. The boxed engine passes borrowed payloads to
+  the writer, which copies only after reserving capacity.
 * Apple Network Extension: the Swift write pumps merge queued TCP chunks into
   one transport write, and a TLS record crosses from Rust to Swift in one
   callback. A loopback measurement of intercepted TLS flows showed about 2.5

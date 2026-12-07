@@ -11,7 +11,8 @@ use rama_net::{
 };
 
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-use rama_net::socket::{DeviceName, SocketOptions, opts::Domain};
+use rama_net::socket::DeviceName;
+use rama_net::socket::{SocketOptions, opts::Domain};
 
 #[cfg(windows)]
 use crate::sys::stop_time_exceeded_reports;
@@ -97,14 +98,15 @@ pub(crate) fn udp_connect_target(
 pub async fn bind_udp_with_address<A: TryInto<SocketAddress, Error: Into<BoxError>>>(
     addr: A,
 ) -> Result<UdpSocket, BoxError> {
-    let socket_addr = addr.try_into().into_box_error()?;
-    let tokio_socket_addr: SocketAddr = socket_addr.into();
-    let socket = UdpSocket::bind(tokio_socket_addr)
-        .await
-        .context("bind to udp socket")?;
-    #[cfg(windows)]
-    stop_time_exceeded_reports(&socket);
-    Ok(socket)
+    let address = addr.try_into().into_box_error()?;
+    let socket = SocketOptions {
+        address: Some(address),
+        ..SocketOptions::default_udp()
+    }
+    .try_build_socket(Domain::from(address))
+    .context("bind to udp socket")
+    .context_field("address", address)?;
+    bind_socket_internal(socket)
 }
 
 #[cfg(any(target_os = "windows", target_family = "unix"))]

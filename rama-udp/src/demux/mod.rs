@@ -5,19 +5,19 @@ use std::{
     io::{self, IoSliceMut},
     net::IpAddr,
     num::NonZeroUsize,
-    sync::{Arc, atomic::AtomicUsize},
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use parking_lot::Mutex;
 use rama_core::{
     Service,
     bytes::Bytes,
     error::BoxError,
     extensions::{Extensions, ExtensionsRef},
-    graceful::WeakScope,
+    graceful::{Scope, WeakScope},
     layer::IntoErr,
     rt::IdleGuard,
     service::BoxService,
@@ -26,32 +26,39 @@ use rama_core::{
 use rama_net::{
     address::{
         HostWithPort, SocketAddress,
-        ip::{IntoCanonicalIpAddr, IpScopes},
+        ip::{IntoCanonicalIpAddr, has_interface_zone},
     },
     client::ConnectorTarget,
-    socket::local_addresses,
     stream::Socket,
 };
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
-    time::Instant,
+    sync::mpsc,
+    task::{Id, JoinSet},
 };
 
 use crate::{
-    DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    DatagramSocketExt as _, RetainedDatagram, SendDatagram,
+    DatagramCapabilities, DatagramChannelConfig, DatagramChannelSocket, DatagramError,
+    DatagramIngress, DatagramMetadata, DatagramSender, DatagramSocket, RetainedDatagram,
+    SendDatagram, SharedQueueBudget,
+    channel::budget::{Charge, QueueBudgets},
+    meta::validate_slots,
 };
 
 mod budget;
-use budget::Charge;
-pub use budget::{DemuxBytes, InvalidDemuxBytes, SharedQueueBudget};
+pub use budget::{DemuxBytes, InvalidDemuxBytes};
 
 mod drops;
 use drops::DropCause;
 pub use drops::{DemuxDropCounts, DemuxDrops};
 
+mod host;
+use host::HostAddresses;
+
+mod receive;
+use receive::{ReceiveBatch, scratch_budget};
+
 mod reply;
-use reply::{Reader, ReplyLease, ReplySockets};
+use reply::{Reader, ReplyEvent, ReplyLease, ReplySockets};
 
 /// Bounds of a [`DatagramDemux`].
 #[derive(Debug, Clone, Copy)]
@@ -64,84 +71,6 @@ pub struct DemuxConfig {
     pub idle_timeout: Duration,
     /// The receive buffer, and the payload bytes queued per association and in total.
     pub bytes: DemuxBytes,
-}
-
-/// A queued datagram, charged against [`DemuxBytes`] until it is read or dropped.
-#[derive(Debug)]
-struct Queued {
-    datagram: RetainedDatagram,
-    charge: Charge,
-}
-
-impl Queued {
-    /// The UDP datagrams this entry holds, each segment of a coalesced receive counted.
-    fn datagrams(&self) -> usize {
-        self.datagram.metadata.segment_count()
-    }
-}
-
-/// How long the host's own addresses are trusted before they are enumerated again.
-const HOST_ADDRESSES_TTL: Duration = Duration::from_secs(5);
-
-/// The host's own addresses, enumerated only when a new association may be addressed to a
-/// wildcard listener itself.
-struct HostAddresses {
-    source: fn() -> io::Result<Vec<IpAddr>>,
-    /// `None` addresses: enumeration failed, and every address counts as the host's own.
-    cached: Option<(Instant, Option<Vec<IpAddr>>)>,
-}
-
-impl HostAddresses {
-    fn new() -> Self {
-        Self {
-            source: || local_addresses(IpScopes::all()),
-            cached: None,
-        }
-    }
-
-    fn contains(&mut self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let stale = self
-            .cached
-            .as_ref()
-            .is_none_or(|(at, _)| now.duration_since(*at) >= HOST_ADDRESSES_TTL);
-        if stale {
-            // A short blocking call, at most once per TTL and only for a new association.
-            let addresses = match (self.source)() {
-                Ok(addresses) => Some(
-                    addresses
-                        .into_iter()
-                        .map(IntoCanonicalIpAddr::into_canonical_ip_addr)
-                        .collect(),
-                ),
-                Err(error) => {
-                    tracing::debug!(%error, "host addresses unavailable: treating all as own");
-                    None
-                }
-            };
-            self.cached = Some((now, addresses));
-        }
-        self.cached
-            .as_ref()
-            .is_none_or(|(_, addresses)| addresses.as_ref().is_none_or(|all| all.contains(&ip)))
-    }
-
-    /// Whether `destination` is `listening` itself, so that a bridge to it would loop back.
-    fn is_listener(&mut self, destination: SocketAddress, listening: SocketAddress) -> bool {
-        if destination.port != listening.port {
-            return false;
-        }
-        let ip = destination.ip_addr.into_canonical_ip_addr();
-        ip.is_unspecified()
-            || ip == listening.ip_addr.into_canonical_ip_addr()
-            || (listening.ip_addr.is_unspecified() && self.is_host(ip))
-    }
-
-    /// Whether `ip` is this host itself, on any port.
-    fn is_host(&mut self, ip: IpAddr) -> bool {
-        let ip = ip.into_canonical_ip_addr();
-        ip.is_unspecified() || ip.is_loopback() || self.contains(ip)
-    }
 }
 
 /// The addresses an association is fixed to.
@@ -159,30 +88,36 @@ impl Addresses {
         let local = local.into_canonical_ip_addr();
         let peer = peer.into_canonical_ip_addr();
         // Elsewhere the arrival interface is routing, not identity.
-        let interface = interface.filter(|_| needs_zone(local.ip_addr) || needs_zone(peer.ip_addr));
+        let interface = interface
+            .filter(|_| has_interface_zone(local.ip_addr) || has_interface_zone(peer.ip_addr));
         Self {
             local,
             peer,
             interface,
         }
     }
+
+    #[inline(always)]
+    fn reply_address(self) -> ReplyAddress {
+        ReplyAddress {
+            local: self.local,
+            zone: self
+                .interface
+                .filter(|_| has_interface_zone(self.local.ip_addr)),
+        }
+    }
 }
 
-/// IPv6 link-local unicast (fe80::/10), or multicast scoped to one interface or one
-/// link (ffx1::/16, ffx2::/16), whose zone is that interface. Wider scopes can span
-/// interfaces, so arrival over one does not name their zone (RFC 4007 §6).
-fn needs_zone(ip: IpAddr) -> bool {
-    let IpAddr::V6(ip) = ip else { return false };
-    let first = ip.segments()[0];
-    first & 0xffc0 == 0xfe80 || matches!(first & 0xff0f, 0xff01 | 0xff02)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplyAddress {
+    local: SocketAddress,
+    zone: Option<u32>,
 }
 
 #[derive(Debug)]
 struct Entry {
-    queue: mpsc::Sender<Queued>,
+    ingress: DatagramIngress,
     generation: u64,
-    /// Bytes this association holds queued.
-    queued: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Default)]
@@ -214,7 +149,7 @@ pub struct DatagramDemux<S> {
     config: DemuxConfig,
     registry: Arc<Mutex<Registry>>,
     /// Payload bytes queued across all associations.
-    queued: Arc<AtomicUsize>,
+    queued: SharedQueueBudget,
     host: HostAddresses,
     reply_sockets: Option<BoxService<SocketAddress, S, BoxError>>,
     shared_budget: Option<SharedQueueBudget>,
@@ -234,7 +169,8 @@ impl<S: fmt::Debug> fmt::Debug for DatagramDemux<S> {
 /// A demux that stops serving ends its associations too: nothing more arrives for them.
 impl<S> Drop for DatagramDemux<S> {
     fn drop(&mut self) {
-        self.registry.lock().associations.clear();
+        let entries = std::mem::take(&mut self.registry.lock().associations);
+        drop(entries);
     }
 }
 
@@ -244,7 +180,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             socket,
             config,
             registry: Arc::default(),
-            queued: Arc::default(),
+            queued: SharedQueueBudget::new(config.bytes.queued()),
             host: HostAddresses::new(),
             reply_sockets: None,
             shared_budget: None,
@@ -252,11 +188,12 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         }
     }
 
-    /// Count the datagrams this demux drops in `drops`, which other demuxes may share.
-    #[must_use]
-    pub fn with_drops(mut self, drops: DemuxDrops) -> Self {
-        self.drops = drops;
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Count the datagrams this demux drops in `drops`, which other demuxes may share.
+        pub fn drops(mut self, drops: DemuxDrops) -> Self {
+            self.drops = drops;
+            self
+        }
     }
 
     /// The counts of the datagrams this demux drops, readable while it serves.
@@ -265,11 +202,12 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         self.drops.clone()
     }
 
-    /// Hold what this demux queues within `budget` too, which other demuxes may share.
-    #[must_use]
-    pub fn with_shared_budget(mut self, budget: SharedQueueBudget) -> Self {
-        self.shared_budget = Some(budget);
-        self
+    rama_utils::macros::generate_set_and_with! {
+        /// Hold what this demux queues within `budget` too, which other demuxes may share.
+        pub fn shared_budget(mut self, budget: SharedQueueBudget) -> Self {
+            self.shared_budget = Some(budget);
+            self
+        }
     }
 
     /// Answer a redirected datagram the listening socket cannot from a socket that `bind`
@@ -277,7 +215,10 @@ impl<S: DatagramSocket> DatagramDemux<S> {
     /// accepts replies only from where it sent to.
     ///
     /// Associations addressed to one destination share its socket, which closes with the
-    /// last of them and is read too, since redirection may deliver to it. On Linux, a
+    /// last of them and is read too, since redirection may deliver to it. The first
+    /// datagram waits for a new bind and later datagrams to that destination are dropped
+    /// while the bind is pending. Destinations that require an IPv6 zone cannot
+    /// be opened by this binder. On Linux, a
     /// [`UdpSocketFactory`](crate::UdpSocketFactory) binds such sockets when its
     /// [`SocketOptions`](rama_net::socket::SocketOptions) set `ip_transparent`,
     /// `ip_transparent_v6` and `reuse_address`.
@@ -305,240 +246,496 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         let listening = self.socket.local_addr().map_err(DatagramError::Io)?;
         let capabilities = self.socket.capabilities();
         let bytes = self.config.bytes;
-        let mut buffer = vec![0; bytes.receive().get()];
-        let association_bytes = bytes.association().get();
-        let (incoming, mut from_reply_sockets) = mpsc::channel(self.config.queue.get());
-        let reply = self.reply_sockets.take().map(|bind| {
-            let reader = Reader {
+        let budgets = QueueBudgets {
+            demux: Some(self.queued.clone()),
+            shared: self.shared_budget.clone(),
+        };
+        let channel = DatagramChannelConfig::new(self.config.queue, bytes.association())
+            .with_budgets(budgets.clone());
+        let scratch = scratch_budget();
+        let mut buffer = ReceiveBatch::new(
+            bytes.receive().get(),
+            capabilities.max_receive_batch,
+            &scratch,
+        );
+        let (incoming, mut from_reply_sockets) = mpsc::unbounded_channel();
+        let mut reply = self.reply_sockets.take().map(|bind| ReplySockets {
+            bind,
+            bound: HashMap::default(),
+            reader: Reader {
                 incoming,
-                queued: self.queued.clone(),
-                shared: self.shared_budget.clone(),
+                budgets: budgets.clone(),
+                slots: SharedQueueBudget::new(self.config.queue),
                 drops: self.drops.clone(),
-                queued_bytes: bytes.queued().get(),
                 receive_bytes: bytes.receive().get(),
-            };
-            ReplySockets::new(bind, reader)
+                scratch,
+            },
         });
+        let mut pending = Pending::new(self.config.associations.get());
         // Serving holds the scope, so every association opened until the cancel is admitted.
         let Ok(scope) = weak_scope.try_hold() else {
             tracing::debug!("scope closed: not serving");
             return Ok(());
         };
-        let cancelled = weak_scope.cancelled();
-        let mut cancelled = std::pin::pin!(cancelled);
+        let context = ServeContext {
+            listening,
+            capabilities,
+            channel,
+            scope,
+            service,
+        };
+        let mut cancelled = std::pin::pin!(weak_scope.cancelled());
         loop {
-            let (mut datagram, local, via_reply_socket) = tokio::select! {
-                received = self.socket.recv(&mut buffer) => {
-                    let metadata = match received {
-                        Ok(metadata) => metadata,
-                        // Winsock reports an earlier reply's unreachable peer on this shared
-                        // listener's next receive: it ends no association, nor the listener.
+            let input = tokio::select! {
+                received = buffer.recv(&mut self.socket) => {
+                    let count = match received {
+                        Ok(count) => count,
                         Err(error) if error.is_destination_unreachable() => {
                             tracing::trace!(%error, "ignored unreachable peer of an earlier reply");
                             continue;
                         }
                         Err(error) => return Err(error),
                     };
-                    if let Err(error) = metadata.validate(buffer.len()) {
-                        tracing::trace!(
-                            %error,
-                            peer = %metadata.peer,
-                            "dropped invalid datagram"
-                        );
-                        self.drops.record(DropCause::Invalid, 1);
-                        continue;
-                    }
-                    // A reply must leave from where the client sent to: the listening port, and
-                    // its IP or, for a wildcard listener that can choose its source, the IP sent to.
-                    let local = match metadata.original_destination {
-                        Some(destination) => destination,
-                        None if metadata.local.ip_addr.is_unspecified() => listening,
-                        None => metadata.local,
-                    };
-                    // A socket that selects a reply's whole source answers every original
-                    // destination; otherwise a redirected one needs a socket bound there.
-                    let from_listener = full_source(capabilities)
-                        || (local.port == listening.port
-                            && (local.ip_addr.into_canonical_ip_addr()
-                                == listening.ip_addr.into_canonical_ip_addr()
-                                || (listening.ip_addr.is_unspecified()
-                                    && capabilities.send_source_ip)));
-                    if !from_listener {
-                        let Some(destination) =
-                            metadata.original_destination.filter(|_| reply.is_some())
-                        else {
-                            tracing::trace!(
-                                peer = %metadata.peer,
-                                %local,
-                                "dropped redirected datagram: cannot reply from its destination"
-                            );
-                            self.drops.record(DropCause::Unanswerable, metadata.segment_count());
-                            continue;
-                        };
-                        // The proxy's own forward to this host would reach a reply socket there.
-                        if self.host.is_host(destination.ip_addr) {
-                            tracing::trace!(
-                                peer = %metadata.peer,
-                                %destination,
-                                "dropped datagram redirected from this host"
-                            );
-                            self.drops.record(
-                                DropCause::RedirectedFromHost,
-                                metadata.segment_count(),
-                            );
+                    for (metadata, payload) in buffer.entries(count) {
+                        if let Err(error) = metadata.validate(payload.len()) {
+                            tracing::trace!(%error, peer = %metadata.peer, "dropped invalid datagram");
+                            self.drops.record(DropCause::Invalid, 1);
                             continue;
                         }
+                        self.route_counted(Packet::Borrowed(metadata, &payload[..metadata.len]), reply.as_ref(), &mut pending, &budgets, &context);
                     }
-                    let charge = match Charge::try_new(
-                        &self.queued,
-                        self.shared_budget.as_ref(),
-                        metadata.len,
-                        bytes.queued().get(),
-                    ) {
-                        Ok(charge) => charge,
-                        Err(full) => {
-                            tracing::trace!(
-                                peer = %metadata.peer,
-                                len = metadata.len,
-                                ?full,
-                                "dropped datagram: queued bytes budget full"
-                            );
-                            self.drops.record(full.cause(), metadata.segment_count());
-                            continue;
-                        }
-                    };
-                    let datagram = Queued {
-                        datagram: RetainedDatagram {
-                            payload: Bytes::copy_from_slice(&buffer[..metadata.len]),
-                            metadata,
-                        },
-                        charge,
-                    };
-                    (datagram, local, !from_listener)
+                    continue;
                 }
-                Some(datagram) = from_reply_sockets.recv(), if reply.is_some() => {
-                    let local = datagram.datagram.metadata.local;
-                    (datagram, local, true)
+                Some(event) = from_reply_sockets.recv(), if reply.is_some() => {
+                    match event {
+                        ReplyEvent::Retired(local) => {
+                            if let Some(reply) = &mut reply {
+                                reply.bound.remove(&local);
+                            }
+                            continue;
+                        }
+                        ReplyEvent::Datagram(packet, slot) => {
+                            drop(slot);
+                            Packet::Staged(packet)
+                        }
+                    }
+                }
+                Some(job) = pending.jobs.join_next_with_id(), if !pending.jobs.is_empty() => {
+                    let id = match &job {
+                        Ok((id, _)) => *id,
+                        Err(error) => error.id(),
+                    };
+                    if let Some(opening) = pending.take(id) {
+                        let datagrams = opening.packet.datagram.metadata.segment_count();
+                        let result = match job {
+                            Ok((_, result)) => self.finish_job(opening, result, reply.as_mut(), &mut pending, &context),
+                            Err(error) => {
+                                tracing::debug!(%error, "datagram opening job stopped");
+                                Err(DropCause::NoReplySocket)
+                            }
+                        };
+                        if let Err(cause) = result {
+                            self.drops.record(cause, if matches!(cause, DropCause::Invalid) { 1 } else { datagrams });
+                        }
+                    }
+                    continue;
                 }
                 () = &mut cancelled => return Ok(()),
             };
-            let addresses = Addresses::new(
-                local,
-                datagram.datagram.metadata.peer,
-                datagram.datagram.metadata.interface_index,
-            );
-            let original_destination = datagram.datagram.metadata.original_destination;
-            let datagrams = datagram.datagrams();
-            let routed = {
-                let registry = self.registry.lock();
-                match registry.associations.get(&addresses) {
-                    Some(entry) => {
-                        if !datagram.charge.try_assign(&entry.queued, association_bytes) {
-                            Routed::Dropped(DropCause::AssociationBytes)
-                        } else {
-                            match entry.queue.try_send(datagram) {
-                                Ok(()) => Routed::Queued,
-                                Err(TrySendError::Full(_)) => {
-                                    Routed::Dropped(DropCause::AssociationQueue)
-                                }
-                                Err(TrySendError::Closed(_)) => {
-                                    Routed::Dropped(DropCause::AssociationClosed)
-                                }
-                            }
-                        }
-                    }
-                    None if registry.associations.len() >= self.config.associations.get() => {
-                        Routed::Dropped(DropCause::AssociationLimit)
-                    }
-                    None => Routed::Opens(datagram),
-                }
+            self.route_counted(input, reply.as_ref(), &mut pending, &budgets, &context);
+        }
+    }
+
+    fn route_counted<Svc>(
+        &mut self,
+        packet: Packet<'_>,
+        reply: Option<&ReplySockets<S>>,
+        pending: &mut Pending<S>,
+        budgets: &QueueBudgets,
+        context: &ServeContext<Svc>,
+    ) where
+        S::Sender: Clone,
+        Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
+    {
+        let metadata = packet.metadata();
+        if let Err(cause) = self.route(packet, reply, pending, budgets, context) {
+            let count = if matches!(cause, DropCause::Invalid) {
+                1
+            } else {
+                metadata.segment_count()
             };
-            let mut datagram = match routed {
-                Routed::Opens(opening) => opening,
-                Routed::Queued => continue,
-                Routed::Dropped(cause) => {
-                    tracing::trace!(peer = %addresses.peer, ?cause, datagrams, "dropped datagram");
-                    self.drops.record(cause, datagrams);
-                    continue;
-                }
-            };
-            let (sender, reply_lease) = match &reply {
-                Some(reply) if via_reply_socket => match reply.lease(local, &scope).await {
-                    Ok((sender, lease)) => (sender, Some(lease)),
-                    Err(error) => {
-                        tracing::debug!(%error, %local, "no datagram reply socket at destination");
-                        self.drops
-                            .record(DropCause::NoReplySocket, datagram.datagrams());
-                        continue;
-                    }
-                },
-                _ => (self.socket.create_sender(), None),
-            };
-            let (queue, receiver) = mpsc::channel(self.config.queue.get());
-            let queued = Arc::new(AtomicUsize::new(0));
-            // A datagram fits the receive buffer, which fits an association's bytes.
-            let _assigned = datagram.charge.try_assign(&queued, association_bytes);
-            let _first = queue.try_send(datagram);
-            let mut registry = self.registry.lock();
-            let generation = registry.next_generation;
-            registry.next_generation += 1;
-            registry.associations.insert(
-                addresses,
-                Entry {
-                    queue,
-                    generation,
-                    queued,
-                },
-            );
-            drop(registry);
-            let socket = DemuxedSocket {
-                receiver,
-                sender: Mutex::new(sender),
-                capabilities,
-                addresses,
-                listening,
-                idle: IdleGuard::new(self.config.idle_timeout),
-                release: Release {
-                    registry: self.registry.clone(),
-                    addresses,
-                    generation,
-                },
-                reply: reply_lease,
-                extensions: Extensions::new(),
-            };
-            // Only a redirected datagram names a destination beyond this proxy.
-            if let Some(destination) = original_destination {
-                if self.host.is_listener(destination, listening) {
-                    tracing::debug!(
-                        peer = %addresses.peer,
-                        %destination,
-                        "datagram association addressed to the listener itself: no target"
-                    );
-                } else {
-                    socket.extensions.insert(ConnectorTarget(HostWithPort::from(
-                        destination.into_canonical_ip_addr(),
-                    )));
-                }
+            self.drops.record(cause, count);
+        }
+    }
+
+    fn route<Svc>(
+        &mut self,
+        packet: Packet<'_>,
+        reply: Option<&ReplySockets<S>>,
+        pending: &mut Pending<S>,
+        budgets: &QueueBudgets,
+        context: &ServeContext<Svc>,
+    ) -> Result<(), DropCause>
+    where
+        S::Sender: Clone,
+        Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
+    {
+        let metadata = packet.metadata();
+        let listening = context.listening;
+        let local = metadata.original_destination.unwrap_or_else(|| {
+            if metadata.local.ip_addr.is_unspecified() {
+                listening
+            } else {
+                metadata.local
             }
-            let service = service.clone();
-            // Ended at the hard phase, whatever the service does by then.
-            scope.spawn_task(async move {
-                if let Err(error) = service.serve(socket).await {
-                    let error: BoxError = error.into();
-                    tracing::debug!(%error, "datagram association ended with an error");
+        });
+        let addresses = Addresses::new(local, metadata.peer, metadata.interface_index);
+        let ingress = {
+            let registry = self.registry.try_lock().ok_or(DropCause::RegistryBusy)?;
+            match registry.associations.get(&addresses) {
+                Some(entry) => Some(entry.ingress.clone()),
+                None if registry.associations.len() == self.config.associations.get() => {
+                    return Err(DropCause::AssociationLimit);
                 }
+                None => None,
+            }
+        };
+        if let Some(ingress) = ingress {
+            return match packet {
+                Packet::Borrowed(metadata, payload) => {
+                    ingress.deliver_validated(metadata, None, || Bytes::copy_from_slice(payload))
+                }
+                Packet::Staged(packet) => packet.deliver(&ingress),
+            }
+            .map_err(DropCause::from);
+        }
+
+        let from_listener = full_source(context.capabilities)
+            || (addresses.local.port == listening.port
+                && (addresses.local.ip_addr == listening.ip_addr.into_canonical_ip_addr()
+                    || (listening.ip_addr.is_unspecified()
+                        && context.capabilities.send_source_ip)));
+        let via_reply = matches!(packet, Packet::Staged(_)) || !from_listener;
+        if via_reply && (metadata.original_destination.is_none() || reply.is_none()) {
+            return Err(DropCause::Unanswerable);
+        }
+
+        let mut target = metadata
+            .original_destination
+            .map(IntoCanonicalIpAddr::into_canonical_ip_addr);
+        let needs_host = if let Some(destination) = target {
+            let same_port = destination.port == listening.port;
+            if same_port
+                && (destination.ip_addr.is_unspecified()
+                    || destination.ip_addr == listening.ip_addr.into_canonical_ip_addr())
+            {
+                target = None;
+            }
+            via_reply || (target.is_some() && same_port && listening.ip_addr.is_unspecified())
+        } else {
+            false
+        };
+
+        if pending.destinations.contains(&addresses.reply_address()) {
+            return Err(DropCause::ReplyPending);
+        }
+        let host = if needs_host {
+            match self.host.contains(addresses.local.ip_addr) {
+                Ok(true) if via_reply => return Err(DropCause::RedirectedFromHost),
+                Ok(true) => {
+                    target = None;
+                    None
+                }
+                Ok(false) => None,
+                Err(snapshot) => Some(snapshot),
+            }
+        } else {
+            None
+        };
+        if host.is_some() && pending.is_full() {
+            return Err(DropCause::ReplyPending);
+        }
+        let opening = Opening {
+            addresses,
+            target,
+            via_reply,
+            packet: packet.stage(budgets)?,
+        };
+        if let Some(snapshot) = host {
+            return pending.start(opening, async move {
+                JobResult::Host(snapshot.wait(addresses.local.ip_addr).await)
             });
+        }
+        self.open_or_bind(opening, reply, pending, context)
+    }
+
+    fn finish_job<Svc>(
+        &self,
+        mut opening: Opening,
+        result: JobResult<S>,
+        reply: Option<&mut ReplySockets<S>>,
+        pending: &mut Pending<S>,
+        context: &ServeContext<Svc>,
+    ) -> Result<(), DropCause>
+    where
+        S::Sender: Clone,
+        Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
+    {
+        match result {
+            JobResult::Host(true) if opening.via_reply => Err(DropCause::RedirectedFromHost),
+            JobResult::Host(own) => {
+                if own {
+                    opening.target = None;
+                }
+                self.open_or_bind(opening, reply.as_deref(), pending, context)
+            }
+            JobResult::Bound(result) => {
+                let address = opening.addresses.reply_address();
+                let socket = result.map_err(|error| {
+                    tracing::debug!(%error, local = %address.local, "no datagram reply socket at destination");
+                    DropCause::NoReplySocket
+                })?;
+                let reply = reply.ok_or(DropCause::Unanswerable)?;
+                let lease = reply.install(address, socket, &context.scope);
+                self.open(opening, Some(lease), context)
+            }
+        }
+    }
+
+    fn open_or_bind<Svc>(
+        &self,
+        opening: Opening,
+        reply: Option<&ReplySockets<S>>,
+        pending: &mut Pending<S>,
+        context: &ServeContext<Svc>,
+    ) -> Result<(), DropCause>
+    where
+        S::Sender: Clone,
+        Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
+    {
+        if !opening.via_reply {
+            return self.open(opening, None, context);
+        }
+        let address = opening.addresses.reply_address();
+        let reply = reply.ok_or(DropCause::Unanswerable)?;
+        if let Some(bound) = reply.bound.get(&address) {
+            let lease = bound.upgrade().ok_or(DropCause::ReplyPending)?;
+            return self.open(opening, Some(lease), context);
+        }
+        // The reply binder takes a SocketAddress, which cannot carry an IPv6 zone.
+        if has_interface_zone(address.local.ip_addr) {
+            return Err(DropCause::NoReplySocket);
+        }
+        if reply.bound.len() + pending.openings.len() >= self.config.associations.get() {
+            return Err(DropCause::ReplyPending);
+        }
+        let bind = reply.bind.clone();
+        pending.start(opening, async move {
+            JobResult::Bound(bind.serve(address.local).await)
+        })
+    }
+
+    fn open<Svc>(
+        &self,
+        opening: Opening,
+        reply: Option<ReplyLease<S::Sender>>,
+        context: &ServeContext<Svc>,
+    ) -> Result<(), DropCause>
+    where
+        S::Sender: Clone,
+        Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
+    {
+        let Opening {
+            addresses,
+            packet,
+            target,
+            ..
+        } = opening;
+        let listener = reply.is_none();
+        let full_source = listener && full_source(context.capabilities);
+        let sender = DemuxedSender {
+            inner: reply.as_ref().map_or_else(
+                || self.socket.create_sender(),
+                |lease| lease.sender.lock().clone(),
+            ),
+            peer: addresses.peer,
+            source: (full_source || (listener && context.listening.ip_addr.is_unspecified()))
+                .then_some(addresses.local.ip_addr),
+            source_port: full_source.then_some(addresses.local.port),
+            source_interface: addresses.interface,
+        };
+        let mut receive = context.capabilities;
+        if let Some(lease) = &reply {
+            // Either listening socket can receive subsequent packets for this association.
+            receive.max_receive_segments = receive
+                .max_receive_segments
+                .max(lease.receive.max_receive_segments);
+            receive.receive_ecn |= lease.receive.receive_ecn;
+            receive.receive_local_ip |= lease.receive.receive_local_ip;
+            receive.receive_interface |= lease.receive.receive_interface;
+            receive.receive_original_destination = true;
+            receive.receive_timestamp |= lease.receive.receive_timestamp;
+            receive.receive_mark |= lease.receive.receive_mark;
+        }
+        let (mut channel, ingress) = DatagramChannelSocket::new(
+            addresses.local,
+            addresses.peer,
+            sender,
+            context.channel.clone().with_receive_capabilities(receive),
+        );
+        channel.reject_truncated();
+        packet.deliver(&ingress).map_err(DropCause::from)?;
+        let generation = {
+            let mut registry = self.registry.try_lock().ok_or(DropCause::RegistryBusy)?;
+            if registry.associations.len() == self.config.associations.get() {
+                return Err(DropCause::AssociationLimit);
+            }
+            let generation = registry.next_generation;
+            let std::collections::hash_map::Entry::Vacant(entry) =
+                registry.associations.entry(addresses)
+            else {
+                return Err(DropCause::RegistryBusy);
+            };
+            entry.insert(Entry {
+                ingress,
+                generation,
+            });
+            registry.next_generation = generation.wrapping_add(1);
+            generation
+        };
+        if let Some(destination) = target {
+            channel
+                .extensions()
+                .insert(ConnectorTarget(HostWithPort::from(destination)));
+        }
+        let socket = DemuxedSocket {
+            channel,
+            interface: addresses.interface,
+            idle: IdleGuard::new(self.config.idle_timeout),
+            release: Some(Release {
+                registry: self.registry.clone(),
+                addresses,
+                generation,
+            }),
+            reply,
+        };
+        let service = context.service.clone();
+        context.scope.spawn_task(async move {
+            if let Err(error) = service.serve(socket).await {
+                let error: BoxError = error.into();
+                tracing::debug!(%error, "datagram association ended with an error");
+            }
+        });
+        Ok(())
+    }
+}
+
+struct ServeContext<Svc> {
+    listening: SocketAddress,
+    capabilities: DatagramCapabilities,
+    channel: DatagramChannelConfig,
+    scope: Scope,
+    service: Svc,
+}
+
+enum Packet<'a> {
+    Borrowed(DatagramMetadata, &'a [u8]),
+    Staged(OpeningPacket),
+}
+
+impl Packet<'_> {
+    #[inline(always)]
+    fn metadata(&self) -> DatagramMetadata {
+        match self {
+            Self::Borrowed(metadata, _) => *metadata,
+            Self::Staged(packet) => packet.datagram.metadata,
+        }
+    }
+
+    fn stage(self, budgets: &QueueBudgets) -> Result<OpeningPacket, DropCause> {
+        match self {
+            Self::Borrowed(metadata, payload) => Ok(OpeningPacket {
+                charge: budgets.reserve(metadata.len)?,
+                datagram: RetainedDatagram {
+                    metadata,
+                    payload: Bytes::copy_from_slice(payload),
+                },
+            }),
+            Self::Staged(packet) => Ok(packet),
         }
     }
 }
 
-/// Where the registry routes a received datagram.
-enum Routed {
-    /// To a new association, which it opens.
-    Opens(Queued),
-    /// Into an open association's queue.
-    Queued,
-    Dropped(DropCause),
+struct OpeningPacket {
+    datagram: RetainedDatagram,
+    charge: Charge,
+}
+
+impl OpeningPacket {
+    #[inline(always)]
+    fn deliver(
+        self,
+        ingress: &DatagramIngress,
+    ) -> Result<(), crate::channel::budget::AdmissionError> {
+        let Self { datagram, charge } = self;
+        ingress.deliver_validated(datagram.metadata, Some(charge), || datagram.payload)
+    }
+}
+
+struct Opening {
+    addresses: Addresses,
+    target: Option<SocketAddress>,
+    via_reply: bool,
+    packet: OpeningPacket,
+}
+
+enum JobResult<S> {
+    Host(bool),
+    Bound(Result<S, BoxError>),
+}
+
+struct Pending<S> {
+    limit: usize,
+    destinations: HashSet<ReplyAddress>,
+    openings: HashMap<Id, Opening>,
+    jobs: JoinSet<JobResult<S>>,
+}
+
+impl<S: Send + 'static> Pending<S> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            destinations: HashSet::default(),
+            openings: HashMap::default(),
+            jobs: JoinSet::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn is_full(&self) -> bool {
+        self.openings.len() == self.limit
+    }
+
+    fn start(
+        &mut self,
+        opening: Opening,
+        job: impl Future<Output = JobResult<S>> + Send + 'static,
+    ) -> Result<(), DropCause> {
+        if self.is_full() {
+            return Err(DropCause::ReplyPending);
+        }
+        let task = self.jobs.spawn(job);
+        self.destinations.insert(opening.addresses.reply_address());
+        self.openings.insert(task.id(), opening);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn take(&mut self, id: Id) -> Option<Opening> {
+        let opening = self.openings.remove(&id)?;
+        self.destinations.remove(&opening.addresses.reply_address());
+        Some(opening)
+    }
 }
 
 /// Removes an association from its demux once its socket is gone or idle, so the next
@@ -552,14 +749,19 @@ struct Release {
 
 impl Release {
     fn release(&self) {
-        let mut registry = self.registry.lock();
-        if registry
-            .associations
-            .get(&self.addresses)
-            .is_some_and(|entry| entry.generation == self.generation)
-        {
-            registry.associations.remove(&self.addresses);
-        }
+        let entry = {
+            let mut registry = self.registry.lock();
+            if registry
+                .associations
+                .get(&self.addresses)
+                .is_some_and(|entry| entry.generation == self.generation)
+            {
+                registry.associations.remove(&self.addresses)
+            } else {
+                None
+            }
+        };
+        drop(entry);
     }
 }
 
@@ -571,24 +773,18 @@ impl Drop for Release {
 
 /// One association of a [`DatagramDemux`]: the datagrams one peer sent to one local
 /// address, and replies to that peer only.
-#[derive(ExtensionsRef)]
 pub struct DemuxedSocket<T> {
-    receiver: mpsc::Receiver<Queued>,
-    sender: Mutex<T>,
-    capabilities: DatagramCapabilities,
-    addresses: Addresses,
-    listening: SocketAddress,
+    channel: DatagramChannelSocket<DemuxedSender<T>>,
+    interface: Option<u32>,
     idle: IdleGuard,
-    release: Release,
+    release: Option<Release>,
     reply: Option<ReplyLease<T>>,
-    extensions: Extensions,
 }
 
 impl<T: fmt::Debug> fmt::Debug for DemuxedSocket<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DemuxedSocket")
-            .field("local", &self.addresses.local)
-            .field("peer", &self.addresses.peer)
+            .field("channel", &self.channel)
             .finish_non_exhaustive()
     }
 }
@@ -597,76 +793,80 @@ impl<T> DemuxedSocket<T> {
     /// The zone of this association's link-local address, if it has one: what an egress
     /// to its destination must scope it with.
     #[must_use]
+    #[inline(always)]
     pub fn interface_index(&self) -> Option<u32> {
-        self.addresses.interface
+        self.interface
+    }
+}
+
+impl<T> ExtensionsRef for DemuxedSocket<T> {
+    #[inline(always)]
+    fn extensions(&self) -> &Extensions {
+        self.channel.extensions()
+    }
+}
+
+impl<T: DatagramSender + Clone> DemuxedSocket<T> {
+    fn check_idle(&mut self, cx: &mut Context<'_>) -> Result<(), DatagramError> {
+        if self.idle.poll_tick(cx).is_ready() {
+            self.channel.close();
+            drop(self.release.take());
+            self.reply = None;
+            return Err(DatagramError::Closed);
+        }
+        Ok(())
     }
 }
 
 impl<T: Send + 'static> Socket for DemuxedSocket<T> {
+    #[inline(always)]
     fn local_addr(&self) -> io::Result<SocketAddress> {
-        Ok(self.addresses.local)
+        self.channel.local_addr()
     }
 
+    #[inline(always)]
     fn peer_addr(&self) -> io::Result<SocketAddress> {
-        Ok(self.addresses.peer)
+        self.channel.peer_addr()
     }
 }
 
 impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
     type Sender = DemuxedSender<T>;
 
+    #[inline(always)]
     fn create_sender(&self) -> Self::Sender {
-        // A socket bound at the destination already sends from it.
-        let listener = self.reply.is_none();
-        let full_source = listener && full_source(self.capabilities);
-        DemuxedSender {
-            inner: self.sender.lock().clone(),
-            peer: self.addresses.peer,
-            source: (full_source || (listener && self.listening.ip_addr.is_unspecified()))
-                .then_some(self.addresses.local.ip_addr),
-            source_port: full_source.then_some(self.addresses.local.port),
-            source_interface: self.addresses.interface,
-        }
+        self.channel.create_sender()
     }
 
+    #[inline(always)]
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        if buffers.len() != metadata.len() {
-            return Poll::Ready(Err(DatagramError::ReceiveSlotMismatch {
-                buffers: buffers.len(),
-                metadata: metadata.len(),
-            }));
-        }
-        let Some(buffer) = buffers.first_mut() else {
-            return Poll::Ready(Err(DatagramError::EmptyReceiveBatch));
-        };
-        if self.idle.poll_tick(cx).is_ready() {
-            self.release.release();
-            self.receiver.close();
-            return Poll::Ready(Err(DatagramError::Closed));
-        }
-        // A queued datagram is never cut: too small a buffer discards this packet.
-        let Some(Queued { datagram, .. }) = ready!(self.receiver.poll_recv(cx)) else {
-            return Poll::Ready(Err(DatagramError::Closed));
-        };
-        if datagram.payload.len() > buffer.len() {
-            return Poll::Ready(Err(DatagramError::PayloadTooLarge {
-                len: datagram.payload.len(),
-                max: buffer.len(),
-            }));
-        }
-        buffer[..datagram.payload.len()].copy_from_slice(&datagram.payload);
-        metadata[0] = datagram.metadata;
+        validate_slots(buffers.len(), metadata.len())?;
+        self.check_idle(cx)?;
+        let count = ready!(self.channel.poll_receive(cx, buffers, metadata))?;
         self.idle.reset();
-        Poll::Ready(Ok(1))
+        Poll::Ready(Ok(count))
     }
 
+    #[inline(always)]
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.check_idle(cx)?;
+        let count = ready!(self.channel.poll_discard(cx, limit))?;
+        self.idle.reset();
+        Poll::Ready(Ok(count))
+    }
+
+    #[inline(always)]
     fn capabilities(&self) -> DatagramCapabilities {
-        self.capabilities
+        self.channel.capabilities()
     }
 }
 

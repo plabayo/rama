@@ -388,16 +388,26 @@ async fn ip_blocking() {
     });
     tokio::join!(
         async move {
-            let e = client_1
+            let failure = client_1
                 .connect(server_addr, "localhost")
                 .unwrap()
+                .establish()
                 .await
                 .expect_err("server should have blocked this");
             assert_matches!(
-                e,
+                failure.connection_error(),
                 crate::driver::ConnectionError::ConnectionClosed(_),
                 "wrong error",
             );
+            assert!(
+                !failure.is_protected_peer_close(),
+                "refusal used Initial keys"
+            );
+            let cause = std::error::Error::source(&failure)
+                .and_then(|error| error.downcast_ref::<crate::ConnectionError>())
+                .expect("the handshake failure exposes its connection error");
+            assert!(std::ptr::eq(cause, failure.connection_error()));
+            assert_eq!(failure.to_string(), cause.to_string());
         },
         async move {
             client_2

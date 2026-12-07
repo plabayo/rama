@@ -72,11 +72,37 @@ impl Datagram {
     }
 }
 
+pub(crate) enum UdpReply<'a> {
+    Owned(Datagram),
+    Borrowed(&'a [u8], SocketAddr),
+}
+
+impl UdpReply<'_> {
+    #[inline(always)]
+    pub(crate) fn parts(&self) -> (&[u8], Option<SocketAddr>) {
+        match self {
+            Self::Owned(datagram) => (&datagram.payload, datagram.peer),
+            Self::Borrowed(payload, peer) => (payload, Some(*peer)),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_owned(self) -> Datagram {
+        match self {
+            Self::Owned(datagram) => datagram,
+            Self::Borrowed(payload, peer) => Datagram::new(Bytes::copy_from_slice(payload), peer),
+        }
+    }
+}
+
+pub(crate) type UdpReplySink =
+    Arc<dyn Fn(UdpReply<'_>) -> Result<(), rama_udp::DatagramError> + Send + Sync>;
+
 /// A per-flow UDP datagram socket abstraction for transparent proxy services.
 #[derive(ExtensionsRef)]
 pub struct UdpFlow {
     incoming: mpsc::Receiver<Datagram>,
-    outgoing: Arc<dyn Fn(Datagram) + Send + Sync + 'static>,
+    outgoing: UdpReplySink,
     /// Whether the kernel read for the receive in progress was already asked for.
     demand_signalled: bool,
     extensions: Extensions,
@@ -89,7 +115,7 @@ pub struct UdpFlow {
 impl UdpFlow {
     pub(crate) fn new_with_io_demand(
         incoming: mpsc::Receiver<Datagram>,
-        outgoing: Arc<dyn Fn(Datagram) + Send + Sync + 'static>,
+        outgoing: UdpReplySink,
         on_read_demand: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
         on_ingress_received: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
         on_ingress_closed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
@@ -155,9 +181,10 @@ impl UdpFlow {
     /// Send one datagram back to the intercepted client flow. The
     /// datagram's `peer` is the source the reply came from; the
     /// kernel uses it as the `sentBy` endpoint when writing to
-    /// `NEAppProxyUDPFlow`.
+    /// `NEAppProxyUDPFlow`. Contended or closed reply admission drops the datagram.
+    #[inline(always)]
     pub fn send(&self, datagram: Datagram) {
-        (self.outgoing)(datagram);
+        drop((self.outgoing)(UdpReply::Owned(datagram)));
     }
 
     fn close_ingress(&mut self) {

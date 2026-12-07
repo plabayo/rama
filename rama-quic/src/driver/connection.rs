@@ -1,3 +1,5 @@
+use super::{HandshakeDriverStopped, HandshakeFailure};
+
 use std::{
     fmt,
     future::Future,
@@ -419,7 +421,29 @@ impl Connecting {
 
 impl Future for Connecting {
     type Output = Result<Connection, ConnectionError>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+    #[inline(always)]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_establishment(cx, |_, error| error)
+    }
+}
+
+impl Connecting {
+    /// Complete establishment, preserving whether a peer transport close was protected
+    /// by Handshake or 1-RTT keys.
+    ///
+    /// Like awaiting this future, call this only until it returns a result.
+    pub async fn establish(&mut self) -> Result<Connection, HandshakeFailure> {
+        std::future::poll_fn(|cx| {
+            self.poll_establishment(cx, |conn, error| conn.state.lock().handshake_failure(error))
+        })
+        .await
+    }
+
+    fn poll_establishment<E>(
+        &mut self,
+        cx: &mut Context<'_>,
+        failure: impl FnOnce(&ConnectionRef, ConnectionError) -> E,
+    ) -> Poll<Result<Connection, E>> {
         loop {
             let result = match Pin::new(&mut self.connected).poll(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -435,7 +459,7 @@ impl Future for Connecting {
                         .lock()
                         .error
                         .clone()
-                        .unwrap_or_else(handshake_driver_stopped)),
+                        .unwrap_or_else(HandshakeDriverStopped::connection_error)),
                 }
             };
             match outcome {
@@ -447,13 +471,11 @@ impl Future for Connecting {
                 }
                 Err(ConnectionError::VersionMismatch { offered }) => {
                     if let Err(error) = self.restart_after_version_negotiation(offered) {
-                        self.take_connection();
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(failure(&self.take_connection(), error)));
                     }
                 }
                 Err(error) => {
-                    self.take_connection();
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(failure(&self.take_connection(), error)));
                 }
             }
         }
@@ -469,17 +491,10 @@ pub struct ZeroRttAccepted(oneshot::Receiver<Result<bool, ConnectionError>>);
 impl Future for ZeroRttAccepted {
     type Output = Result<bool, ConnectionError>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        Pin::new(&mut self.0)
-            .poll(cx)
-            .map(|result| result.unwrap_or_else(|_| Err(handshake_driver_stopped())))
+        Pin::new(&mut self.0).poll(cx).map(|result| {
+            result.unwrap_or_else(|_| Err(HandshakeDriverStopped::connection_error()))
+        })
     }
-}
-
-fn handshake_driver_stopped() -> ConnectionError {
-    rama_quic_proto::TransportError::INTERNAL_ERROR(
-        "QUIC handshake driver stopped without a result",
-    )
-    .into()
 }
 
 /// The endpoint side of a connection's control path.
@@ -1339,16 +1354,23 @@ impl<P> Connection<P> {
     /// At this point, the server has either accepted our authentication,
     /// or, if client authentication is not required, accepted our lack of authentication.
     pub async fn handshake_confirmed(&self) -> Result<(), ConnectionError> {
+        self.handshake_confirmed_with_failure()
+            .await
+            .map_err(HandshakeFailure::into_connection_error)
+    }
+
+    /// Wait for confirmation and preserve the protection of a peer transport close.
+    pub(crate) async fn handshake_confirmed_with_failure(&self) -> Result<(), HandshakeFailure> {
         self.handshake_confirmed_inner().await?;
         if let Some(verification) = self.extensions().get_arc::<ConnectorVerification>() {
             loop {
                 let completed = verification.completed.notified();
                 if let Some(result) = verification.result.lock().clone() {
-                    return result;
+                    return result.map_err(HandshakeFailure::from);
                 }
                 tokio::select! {
                     () = completed => (),
-                    error = self.closed() => return Err(error),
+                    error = self.closed() => return Err(self.0.state.lock().handshake_failure(error)),
                 }
             }
         }
@@ -1772,11 +1794,11 @@ impl<P> Connection<P> {
             .map(|cid| cid.to_vec())
     }
 
-    pub(crate) async fn handshake_confirmed_inner(&self) -> Result<(), ConnectionError> {
+    pub(crate) async fn handshake_confirmed_inner(&self) -> Result<(), HandshakeFailure> {
         {
             let conn = self.0.state.lock();
             if let Some(error) = conn.error.as_ref() {
-                return Err(error.clone());
+                return Err(conn.handshake_failure(error.clone()));
             }
             if conn.handshake_confirmed {
                 return Ok(());
@@ -1787,8 +1809,9 @@ impl<P> Connection<P> {
             self.0.shared.handshake_confirmed.notified()
         }
         .await;
-        if let Some(error) = self.0.state.lock().error.as_ref() {
-            Err(error.clone())
+        let conn = self.0.state.lock();
+        if let Some(error) = conn.error.as_ref() {
+            Err(conn.handshake_failure(error.clone()))
         } else {
             Ok(())
         }
@@ -3218,6 +3241,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[inline(always)]
+    fn handshake_failure(&self, error: ConnectionError) -> HandshakeFailure {
+        let protected_peer_close = matches!(error, ConnectionError::ConnectionClosed(_))
+            && self.inner.protected_peer_close;
+        HandshakeFailure {
+            error,
+            protected_peer_close,
+        }
+    }
+
     /// Record the connection at its first terminal outcome: `reason`, or the error it ended
     /// with, if any.
     #[cfg(feature = "opentelemetry")]

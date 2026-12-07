@@ -36,11 +36,13 @@ pub use group::{
 
 mod batch;
 mod connected;
+mod idle;
 pub use batch::{DatagramSender, DatagramSenderExt, DatagramSocket, DatagramSocketExt};
 pub use connected::{
     BoxedConnectedDatagrams, ConnectedDatagramSender, ConnectedDatagrams, DatagramTransport,
     PrefixedConnectedDatagrams,
 };
+pub use idle::{DatagramActivity, DatagramIdleTimeout, IdleDatagramSender, IdleDatagramSocket};
 
 mod meta;
 pub use meta::{
@@ -55,17 +57,23 @@ pub mod test_utils;
 
 pub mod proxy;
 
+mod channel;
+pub use channel::{
+    DatagramChannelConfig, DatagramChannelSocket, DatagramIngress, DatagramIngressError,
+    QueueBudgetReservation, SharedQueueBudget,
+};
+
 mod demux;
 pub use demux::{
     DatagramDemux, DemuxBytes, DemuxConfig, DemuxDropCounts, DemuxDrops, DemuxedSender,
-    DemuxedSocket, InvalidDemuxBytes, SharedQueueBudget,
+    DemuxedSocket, InvalidDemuxBytes,
 };
 
 mod peek;
 pub use peek::{DatagramPeekInput, PrefixedDatagramSocket, RetainedDatagram};
 
 mod packet;
-pub use packet::SendDatagram;
+pub use packet::{SendDatagram, SendDatagramOptions};
 
 mod maybe_proxied;
 

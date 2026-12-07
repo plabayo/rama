@@ -1,0 +1,590 @@
+use std::{
+    assert_matches,
+    sync::atomic::{AtomicU16, Ordering},
+    time::Duration,
+};
+
+use rama_core::graceful::{Cause, Scope};
+use rama_net::stream::Socket as _;
+use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
+
+use super::*;
+use crate::{
+    DatagramChannelConfig, DatagramChannelSocket, DatagramIngress, DatagramSocketExt as _,
+};
+
+#[derive(Debug, Clone)]
+struct App {
+    pending: Arc<AtomicU16>,
+    replies: mpsc::UnboundedSender<(SocketAddress, SocketAddr, Vec<u8>)>,
+}
+
+impl DatagramSender for App {
+    fn poll_send(
+        &mut self,
+        _: &mut Context<'_>,
+        packet: &SendDatagram<'_>,
+    ) -> Poll<Result<(), DatagramError>> {
+        let source = packet.source_addr().unwrap();
+        if self.pending.load(Ordering::Relaxed) == source.port() {
+            return Poll::Pending;
+        }
+        self.replies
+            .send((packet.destination(), source, packet.payload().to_vec()))
+            .unwrap();
+        Poll::Ready(Ok(()))
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        DatagramCapabilities {
+            send_source_port: true,
+            send_source_ip: true,
+            ..DatagramCapabilities::portable()
+        }
+    }
+}
+
+fn association(
+    egress: &Arc<SharedPortEgress>,
+    peer: SocketAddr,
+    app_addr: SocketAddress,
+    app: App,
+) -> (
+    DatagramIngress,
+    tokio::task::JoinHandle<Result<(), DatagramError>>,
+) {
+    let (ingress, produce) = DatagramChannelSocket::new(
+        peer.into(),
+        app_addr,
+        app,
+        DatagramChannelConfig::new(
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(SLOT_BYTES).unwrap(),
+        )
+        .with_receive_coalescing(std::num::NonZeroU8::new(8).unwrap()),
+    );
+    let egress = egress.clone();
+    (
+        produce,
+        tokio::spawn(async move { egress.relay(ingress, peer, None).await }),
+    )
+}
+
+fn app_send(produce: &DatagramIngress, app: SocketAddress, payload: &[u8]) {
+    produce
+        .try_deliver_copy(
+            DatagramMetadata {
+                peer: app,
+                len: payload.len(),
+                original_len: payload.len(),
+                ..DatagramMetadata::empty()
+            },
+            payload,
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_ipv6_peer_requires_a_zone_before_registration() {
+    let origin = UdpPacketSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let app = SocketAddress::local_ipv4(23);
+    let (replies, _rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let peer = "[fe80::1]:90".parse().unwrap();
+    let (ingress, _produce) = DatagramChannelSocket::new(
+        SocketAddress::from(peer),
+        app,
+        sender.clone(),
+        DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+    );
+    let egress = SharedPortEgress::new(
+        origin,
+        sender,
+        WeakScope::detached(),
+        SharedPortEgressConfig::default(),
+    )
+    .unwrap();
+    assert_matches!(
+        egress.relay(ingress, peer, None).await,
+        Err(DatagramError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+    );
+    assert!(egress.routes.lock().peers.is_empty());
+}
+
+#[test]
+fn gro_backpressure_drops_the_suffix_and_continues_to_the_next_peer() {
+    #[derive(Debug)]
+    struct Backpressured {
+        blocked: SocketAddr,
+        would_block: bool,
+        polls: Vec<SocketAddr>,
+        delivered: Vec<Vec<u8>>,
+    }
+
+    impl DatagramSender for Backpressured {
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            packet: &SendDatagram<'_>,
+        ) -> Poll<Result<(), DatagramError>> {
+            let source = packet.source_addr().unwrap();
+            self.polls.push(source);
+            if source == self.blocked && self.polls.len() > 1 {
+                return if self.would_block {
+                    Poll::Ready(Err(DatagramError::Io(io::ErrorKind::WouldBlock.into())))
+                } else {
+                    Poll::Pending
+                };
+            }
+            self.delivered.push(packet.payload().to_vec());
+            Poll::Ready(Ok(()))
+        }
+
+        fn capabilities(&self) -> DatagramCapabilities {
+            DatagramCapabilities::portable()
+        }
+    }
+
+    let routes = Mutex::new(Routes::default());
+    let app = SocketAddress::local_ipv4(23);
+    let blocked = SocketAddress::local_ipv4(90).into();
+    let ready = SocketAddress::local_ipv4(91).into();
+    let _blocked = Registration::new(&routes, blocked, app, None);
+    let _ready = Registration::new(&routes, ready, app, None);
+    for would_block in [false, true] {
+        let mut sender = Backpressured {
+            blocked,
+            would_block,
+            polls: Vec::new(),
+            delivered: Vec::new(),
+        };
+        let payload = [b'a'; 128];
+        dispatch(
+            &routes,
+            || None,
+            &mut sender,
+            blocked,
+            None,
+            NonZeroUsize::new(2),
+            &payload,
+        );
+        dispatch(&routes, || None, &mut sender, ready, None, None, b"ready");
+        assert_eq!(sender.polls, [blocked, blocked, ready]);
+        assert_eq!(sender.delivered, [b"aa".to_vec(), b"ready".to_vec()]);
+    }
+}
+
+#[tokio::test]
+async fn unmatched_replies_expose_metadata_only_to_the_filter() {
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let bound = origin.local_addr().unwrap();
+    let registered = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = registered.local_addr().unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other_address = other.local_addr().unwrap();
+    let app = SocketAddress::local_ipv4(23);
+    let (replies, mut rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let (observed, mut metadata) = mpsc::unbounded_channel();
+    let egress = Arc::new(
+        SharedPortEgress::new(
+            origin,
+            sender.clone(),
+            WeakScope::detached(),
+            SharedPortEgressConfig::default().with_reply_filter(app, move |packet| {
+                observed.send(*packet).unwrap();
+                packet.peer == other_address
+            }),
+        )
+        .unwrap(),
+    );
+    let (ingress, relay) = association(&egress, peer, app, sender);
+    app_send(&ingress, app, b"open");
+    timeout(Duration::from_secs(3), async {
+        registered.recv_from(&mut [0; 4]).await.unwrap();
+        registered
+            .send_to(b"known", SocketAddr::from(bound))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), (app, peer, b"known".to_vec()));
+        assert_matches!(metadata.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        other
+            .send_to(b"other", SocketAddr::from(bound))
+            .await
+            .unwrap();
+        let packet = metadata.recv().await.unwrap();
+        assert_eq!(packet.local, bound);
+        assert_eq!(packet.peer, other_address);
+        assert_eq!((packet.len, packet.original_len), (5, 5));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            (app, other_address, b"other".to_vec())
+        );
+        drop(ingress);
+        relay.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ingress_prefix_from_another_app_is_not_forwarded() {
+    use crate::{PrefixedDatagramSocket, RetainedDatagram};
+    use rama_core::bytes::Bytes;
+
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = upstream.local_addr().unwrap();
+    let app = SocketAddress::local_ipv4(23);
+    let (replies, _rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let egress = SharedPortEgress::new(
+        origin,
+        sender.clone(),
+        WeakScope::detached(),
+        SharedPortEgressConfig::default(),
+    )
+    .unwrap();
+    let (ingress, produce) = DatagramChannelSocket::new(
+        peer.into(),
+        app,
+        sender,
+        DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::new(SLOT_BYTES).unwrap()),
+    );
+    let prefix = RetainedDatagram {
+        payload: Bytes::from_static(b"foreign"),
+        metadata: DatagramMetadata {
+            peer: SocketAddress::local_ipv4(24),
+            len: 7,
+            original_len: 7,
+            ..DatagramMetadata::empty()
+        },
+    };
+    app_send(&produce, app, b"authorized");
+    drop(produce);
+    let ingress = PrefixedDatagramSocket::new(ingress, [prefix]);
+    egress.relay(ingress, peer, None).await.unwrap();
+    let mut bytes = [0; 32];
+    let len = timeout(Duration::from_secs(3), upstream.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..len], b"authorized");
+    assert_eq!(
+        upstream.try_recv(&mut bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn shared_reply_pressure_keeps_draining_and_scope_releases_port() {
+    timeout(Duration::from_secs(8), async {
+        let scope = Scope::new();
+        let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+        let local: SocketAddr = origin.local_addr().unwrap().into();
+        let hot = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cold = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hot_peer = hot.local_addr().unwrap();
+        let cold_peer = cold.local_addr().unwrap();
+        let hot_app = SocketAddress::from(([127, 0, 0, 1], 23));
+        let cold_app = SocketAddress::from(([127, 0, 0, 1], 24));
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        let app = App {
+            pending: Arc::new(AtomicU16::new(hot_peer.port())),
+            replies,
+        };
+        let egress = Arc::new(
+            SharedPortEgress::new(
+                origin,
+                app.clone(),
+                scope.clone_weak(),
+                SharedPortEgressConfig::default(),
+            )
+            .unwrap(),
+        );
+        let (hot_tx, hot_task) = association(&egress, hot_peer, hot_app, app.clone());
+        let (cold_tx, cold_task) = association(&egress, cold_peer, cold_app, app.clone());
+
+        app_send(&hot_tx, hot_app, b"hot");
+        app_send(&cold_tx, cold_app, b"");
+        app_send(&cold_tx, cold_app, b"twelve bytes");
+        let mut data = [0; 32];
+        assert_eq!(hot.recv_from(&mut data).await.unwrap(), (3, local));
+        assert_eq!(cold.recv_from(&mut data).await.unwrap(), (0, local));
+        assert_eq!(cold.recv_from(&mut data).await.unwrap(), (12, local));
+
+        for sequence in 0u32..256 {
+            hot.send_to(&sequence.to_ne_bytes(), local).await.unwrap();
+            cold.send_to(&sequence.to_ne_bytes(), local).await.unwrap();
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                (cold_app, cold_peer, sequence.to_ne_bytes().to_vec())
+            );
+        }
+        app.pending.store(0, Ordering::Relaxed);
+        hot.send_to(&[], local).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), (hot_app, hot_peer, vec![]));
+
+        scope.cancel(Cause::Owner);
+        assert_matches!(hot_task.await.unwrap(), Err(DatagramError::Closed));
+        assert_matches!(cold_task.await.unwrap(), Err(DatagramError::Closed));
+        assert!(!egress.is_live());
+        UdpSocket::bind(local).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn scoped_registration_churn_and_filter_are_generation_safe() {
+    let routes = Mutex::new(Routes::default());
+    let app = SocketAddress::from(([127, 0, 0, 1], 23));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut sender = App {
+        pending: Arc::default(),
+        replies: tx,
+    };
+    let v4: SocketAddr = "127.0.0.1:90".parse().unwrap();
+    let mapped: SocketAddr = "[::ffff:127.0.0.1%5]:90".parse().unwrap();
+    assert_eq!(scoped_peer(mapped, None), v4);
+    let global: SocketAddr = "[2001:db8::1%5]:90".parse().unwrap();
+    assert_eq!(
+        scoped_peer(global, Some(9)),
+        "[2001:db8::1]:90".parse::<SocketAddr>().unwrap()
+    );
+    let filter: Option<(SocketAddress, Box<ReplyFilter>)> =
+        Some((app, Box::new(|meta| meta.len == 1)));
+    let metadata = DatagramMetadata {
+        len: 1,
+        original_len: 1,
+        ..DatagramMetadata::empty()
+    };
+    let unmatched = || {
+        let (app, filter) = filter.as_ref()?;
+        filter(&metadata).then_some(*app)
+    };
+    let first = Registration::new(&routes, v4, app, None);
+    let second = Registration::new(&routes, v4, app, None);
+    assert!(first.replaced.is_cancelled());
+    let old = first.generation;
+    drop(first);
+    dispatch(&routes, unmatched, &mut sender, v4, Some(old), None, b"x");
+    assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    for i in 1..128 {
+        let zone = scoped_peer("[fe80::1]:90".parse().unwrap(), Some(i));
+        assert_eq!(
+            zone,
+            scoped_peer(format!("[fe80::1%{i}]:90").parse().unwrap(), Some(i + 1))
+        );
+        assert_ne!(
+            zone,
+            scoped_peer("[fe80::1]:90".parse().unwrap(), Some(i + 1))
+        );
+        let registration = Registration::new(&routes, zone, app, None);
+        dispatch(
+            &routes,
+            || None,
+            &mut sender,
+            zone,
+            Some(registration.generation),
+            None,
+            b"x",
+        );
+        assert_eq!(rx.try_recv().unwrap(), (app, zone, b"x".to_vec()));
+    }
+
+    let guard = routes.lock();
+    dispatch(&routes, unmatched, &mut sender, v4, None, None, b"x");
+    drop(guard);
+    assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    dispatch(&routes, unmatched, &mut sender, global, None, None, b"x");
+    assert_eq!(rx.try_recv().unwrap(), (app, global, b"x".to_vec()));
+    drop(second);
+    dispatch(&routes, unmatched, &mut sender, global, None, None, b"x");
+    assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+}
+
+#[derive(Debug)]
+struct RejectSegmentation {
+    app: App,
+    error: fn() -> DatagramError,
+}
+
+impl DatagramSender for RejectSegmentation {
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        packet: &SendDatagram<'_>,
+    ) -> Poll<Result<(), DatagramError>> {
+        if packet.segment_size().is_some() {
+            return Poll::Ready(Err((self.error)()));
+        }
+        self.app.poll_send(cx, packet)
+    }
+
+    fn capabilities(&self) -> DatagramCapabilities {
+        let mut caps = self.app.capabilities();
+        caps.max_send_segments = 8;
+        caps
+    }
+}
+
+#[tokio::test]
+async fn shared_segments_keep_empty_datagrams_and_short_tails() {
+    let mut server = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let origin = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let peer = server.local_addr().unwrap();
+    let app = SocketAddress::from(([127, 0, 0, 1], 2345));
+    let (replies, mut rx) = mpsc::unbounded_channel();
+    let sender = App {
+        pending: Arc::default(),
+        replies,
+    };
+    let metadata = DatagramMetadata {
+        len: 7,
+        original_len: 7,
+        segment_size: NonZeroUsize::new(3),
+        ..DatagramMetadata::empty()
+    };
+    send_to_origin(&origin.create_sender(), peer.into(), &metadata, b"abcdefg").unwrap();
+    let mut reject = RejectSegmentation {
+        app: sender.clone(),
+        error: || DatagramError::Closed,
+    };
+    assert!(!send_to_app(
+        &mut reject,
+        app,
+        peer.into(),
+        metadata.segment_size,
+        b"abcdefg"
+    ));
+    reject.error = || DatagramError::SegmentationRejected(io::ErrorKind::InvalidInput.into());
+    assert!(send_to_app(
+        &mut reject,
+        app,
+        peer.into(),
+        metadata.segment_size,
+        b"abcdefg"
+    ));
+    assert!(send_to_app(
+        &mut sender.clone(),
+        app,
+        peer.into(),
+        None,
+        b""
+    ));
+    timeout(Duration::from_secs(3), async {
+        let mut payload = [0; 64];
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            let metadata = server.recv(&mut payload).await.unwrap();
+            received.extend(
+                metadata
+                    .segments(&payload[..metadata.len])
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        assert_eq!(received, [b"abc".to_vec(), b"def".to_vec(), b"g".to_vec()]);
+        for packet in [b"abc".as_slice(), b"def", b"g", b""] {
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                (app, peer.into(), packet.to_vec())
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_accepted_reply_extends_the_registered_associations_idle_timeout() {
+    let peer = SocketAddress::local_ipv4(90);
+    let app = SocketAddress::local_ipv4(23);
+    let initial = Duration::from_secs(5);
+    let replied = Duration::from_secs(10);
+    let reply_delay = Duration::from_secs(2);
+    for accepted in [false, true] {
+        let routes = Mutex::new(Routes::default());
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        let pending = if accepted { 0 } else { peer.port };
+        let mut sender = App {
+            pending: Arc::new(AtomicU16::new(pending)),
+            replies,
+        };
+        let (socket, ingress) = DatagramChannelSocket::new(
+            peer,
+            app,
+            sender.clone(),
+            DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+        );
+        let mut socket = socket.with_idle_timeout(
+            crate::DatagramIdleTimeout::from(initial).with_reply_timeout(replied),
+        );
+        let registration =
+            Registration::new(&routes, peer.into(), app, Some(socket.activity().clone()));
+        let started_at = tokio::time::Instant::now();
+        app_send(&ingress, app, b"x");
+        socket.recv(&mut [0]).await.unwrap();
+
+        tokio::time::advance(reply_delay).await;
+        dispatch(
+            &routes,
+            || panic!("a registered peer must bypass the unmatched filter"),
+            &mut sender,
+            peer.into(),
+            Some(registration.generation),
+            None,
+            b"reply",
+        );
+        if accepted {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                (app, peer.into(), b"reply".to_vec())
+            );
+        } else {
+            assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        }
+        assert_matches!(socket.recv(&mut [0]).await, Err(DatagramError::Closed));
+        assert_eq!(
+            started_at.elapsed(),
+            if accepted {
+                reply_delay + replied
+            } else {
+                initial
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn immediate_send_works_before_the_readiness_cache_is_populated() {
+    let source = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let mut receiver = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
+    let sender = source.create_sender();
+    let dest = receiver.local_addr().unwrap();
+    sender.try_send(&SendDatagram::new(dest, b"")).unwrap();
+    let metadata = timeout(Duration::from_secs(3), receiver.recv(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(metadata.len, 0);
+}
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_vendor = "apple")]
+mod apple;

@@ -13,6 +13,8 @@ use tokio::{
 };
 
 use super::*;
+use crate::Datagram;
+use rama_core::bytes::Bytes;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -31,7 +33,10 @@ fn flow() -> (
     let demand = demands.clone();
     let flow = UdpFlow::new_with_io_demand(
         receiver,
-        Arc::new(move |datagram| sink.lock().push(datagram)),
+        Arc::new(move |reply| {
+            sink.lock().push(reply.into_owned());
+            Ok(())
+        }),
         Some(Arc::new(move || {
             demand.fetch_add(1, Ordering::SeqCst);
         })),

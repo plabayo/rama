@@ -157,6 +157,38 @@ async fn standalone_client_routes_by_association_and_keeps_hostname_metadata() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn discard_drains_empty_and_nonempty_datagrams_from_a_dns_tunnel() {
+    let target =
+        crate::connect_udp::ConnectUdpTarget::from_template_values("origin.example", "443")
+            .unwrap();
+    let (a, b) = tokio::io::duplex(128);
+    let mut tunnel = ConnectUdpSocket::from_client_session(
+        &Scope::new(),
+        HttpDatagramSession::with_config(ServiceInput::new(a), session_config()),
+        target,
+        ConnectUdpSocketConfig::default(),
+    );
+    let mut proxy = HttpDatagramSession::with_config(ServiceInput::new(b), session_config());
+    assert!(
+        poll!(std::future::poll_fn(
+            |cx| tunnel.poll_discard(cx, NonZeroUsize::MIN)
+        ))
+        .is_pending()
+    );
+    for bytes in [b"".as_slice(), b"payload"] {
+        proxy.send_datagram(context0(bytes)).await.unwrap();
+    }
+    let count = rama_udp::proxy::drain_until_idle(
+        tunnel,
+        Duration::from_secs(1),
+        &rama_core::graceful::WeakScope::detached(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+}
+
 #[tokio::test]
 async fn handing_a_prefixed_tunnel_to_a_connector_preserves_its_complete_messages() {
     use rama_udp::{
@@ -289,6 +321,20 @@ async fn sends_are_bound_to_the_peer_and_the_udp_limit() {
     assert!(matches!(
         sender.send(SendDatagram::new(foreign, b"x")).await,
         Err(DatagramError::ForeignDestination(address)) if address == foreign
+    ));
+    assert!(matches!(
+        sender
+            .send(SendDatagram::new(PEER, b"x").with_mark(0))
+            .await,
+        Err(DatagramError::Unsupported(
+            rama_udp::DatagramFeature::SendMark
+        ))
+    ));
+    assert!(matches!(
+        sender
+            .send(SendDatagram::new(PEER, b"abcd").with_segment_size(NonZeroUsize::new(2).unwrap()))
+            .await,
+        Err(DatagramError::TooManySegments { count: 2, max: 1 })
     ));
     let too_large = vec![0; MAX_UDP_PAYLOAD + 1];
     assert!(matches!(

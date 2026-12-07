@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use rama_core::{bytes::Bytes, extensions::ExtensionsRef, telemetry::tracing};
+use rama_core::{extensions::ExtensionsRef, telemetry::tracing};
 use rama_net::{
     address::{Host, SocketAddress, ip::IntoCanonicalIpAddr as _},
     stream::Socket,
@@ -19,7 +19,7 @@ use rama_udp::{
     MAX_UDP_PAYLOAD_IPV4, MAX_UDP_PAYLOAD_IPV6, SendDatagram,
 };
 
-use super::{Datagram, UdpFlow};
+use super::UdpFlow;
 use crate::tproxy::TransparentProxyFlowMeta;
 
 /// A [`UdpFlow`] as a rama-udp [`DatagramSocket`], so a datagram demux can split it into one
@@ -156,9 +156,12 @@ impl DatagramSocket for UdpFlowSocket {
 }
 
 /// Writes replies to a [`UdpFlowSocket`]'s app, each as sent by the source it names.
+///
+/// A contended callback gate returns `WouldBlock`. Successful sends hand off to
+/// the reply callback, whose downstream writer controls admission.
 #[derive(Clone)]
 pub struct UdpFlowSender {
-    outgoing: Arc<dyn Fn(Datagram) + Send + Sync + 'static>,
+    outgoing: super::UdpReplySink,
     app: SocketAddress,
 }
 
@@ -192,10 +195,7 @@ impl DatagramSender for UdpFlowSender {
         datagram: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
         // The app endpoint labels the flow; a socket's source-family rule does not apply to it.
-        if let Err(error) = datagram
-            .maybe_with_source_ip(None)
-            .validate(flow_capabilities())
-        {
+        if let Err(error) = datagram.without_source_ip().validate(flow_capabilities()) {
             return Poll::Ready(Err(error));
         }
         if datagram.destination().into_canonical_ip_addr() != self.app.into_canonical_ip_addr() {
@@ -203,7 +203,7 @@ impl DatagramSender for UdpFlowSender {
                 datagram.destination(),
             )));
         }
-        let (Some(ip), Some(port)) = (datagram.source_ip(), datagram.source_port()) else {
+        let Some(source) = datagram.source_addr() else {
             return Poll::Ready(Err(DatagramError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a flow reply needs its source: a destination its app addressed",
@@ -211,26 +211,22 @@ impl DatagramSender for UdpFlowSender {
         };
         // An IPv6 app socket addressed an IPv4 server in its v4-mapped form. NE delivers
         // either form to v6 and v4 sockets alike (macOS 26.5); this keeps the app's own.
-        let ip = match (ip, self.app.ip_addr) {
-            (IpAddr::V4(ip), IpAddr::V6(app)) if app.to_ipv4_mapped().is_none() => {
-                IpAddr::V6(ip.to_ipv6_mapped())
+        let sent_by = match (source, self.app.ip_addr) {
+            (SocketAddr::V4(source), IpAddr::V6(app)) if app.to_ipv4_mapped().is_none() => {
+                SocketAddrV6::new(source.ip().to_ipv6_mapped(), source.port(), 0, 0).into()
             }
-            _ => ip,
-        };
-        // A link-local source only means something with its zone, which the reply
-        // names (a demuxed association names the one its datagrams came over).
-        let sent_by = match (ip, datagram.source_interface()) {
-            (IpAddr::V6(ip), Some(scope)) if needs_scope(ip) => {
-                SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope))
+            // Only a scoped source needs a zone, which the demuxed association names.
+            (SocketAddr::V6(mut source), _) if !needs_scope(*source.ip()) => {
+                source.set_scope_id(0);
+                source.into()
             }
-            _ => SocketAddr::new(ip, port),
+            _ => source,
         };
         // Validation admits no segmented descriptor: one datagram, one write.
-        (self.outgoing)(Datagram::new(
-            Bytes::copy_from_slice(datagram.payload()),
+        Poll::Ready((self.outgoing)(super::UdpReply::Borrowed(
+            datagram.payload(),
             sent_by,
-        ));
-        Poll::Ready(Ok(()))
+        )))
     }
 
     fn capabilities(&self) -> DatagramCapabilities {

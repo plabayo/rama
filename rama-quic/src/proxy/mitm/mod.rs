@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 use parking_lot::Mutex;
 use rama_core::{
     Layer, Service,
-    error::{BoxError, BoxErrorExt as _, ErrorContext as _},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::{Extensions, ExtensionsRef},
     graceful::WeakScope,
     io::{Bridge, DatagramIo, MessageIo, QuicIo},
@@ -25,6 +25,7 @@ use rama_crypto::{
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 use rama_net::{
+    address::HostWithPort,
     client::ConnectorTarget,
     http::{TargetHttpVersion, Version},
     tls::{ApplicationProtocol, ServerName},
@@ -47,12 +48,15 @@ use rama_quic_proto::{
 };
 use rama_tls::{
     SecureTransport,
-    client::{TlsClientConfig, TlsClientSni},
+    client::{TlsClientConfig, TlsClientSni, TlsServerAuthentication},
     server::{ServerAuthData, TlsServerConfig},
 };
 use rama_tls_boring::{
     client::ServerAnswerRecorder,
     proxy::{
+        TlsMitmRelayError,
+        TlsMitmRelayErrorDirection::{Egress, Ingress},
+        TlsMitmRelayErrorKind::{ClientAuth, Config, Timeout, TlsServe},
         cert_issuer::BoringMitmCertIssuer,
         client_auth::{
             TlsMitmCertificateRequest, TlsMitmClientAuthInput, TlsMitmClientAuthPlan,
@@ -72,7 +76,8 @@ use tokio::{
 use super::InputWithQuicClientHello;
 use crate::{
     ClientConfig, Connecting, Connection, ConnectionError, Endpoint, EndpointConfig,
-    IncomingOutcome, NegotiatedTlsParameters, ServerConfig, TransportConfig,
+    NegotiatedTlsParameters, ServerConfig, TransportConfig,
+    driver::incoming::{AcceptFailure, unreadable_client_hello},
     proto::{
         ServerCrypto,
         crypto::{
@@ -86,6 +91,8 @@ use crate::{
     tls::{BoringTlsProvider, TlsOptions},
 };
 
+mod error;
+use error::{ClientAuthFailure, HandshakePhase, RelayErrors, origin_refusal};
 mod ingress;
 pub use ingress::{
     QuicMitmIngress, QuicMitmIngressByIdentity, QuicMitmIngressByIdentityConfig,
@@ -178,7 +185,9 @@ impl QuicMirrorCeiling {
 /// certificate request fails the association.
 ///
 /// Destination selection is the producer's: this service dials nothing but the egress socket's
-/// peer, and the received server name never changes where traffic goes.
+/// peer. Stamp the association's logical destination as a local [`ConnectorTarget`]
+/// extension on ingress when it differs from the network peer or when the egress
+/// uses an addressless datagram transport.
 #[derive(Debug, Clone)]
 pub struct QuicMitmRelay<Issuer> {
     issuer: Issuer,
@@ -345,12 +354,13 @@ where
     Egress: DatagramSocket,
 {
     type Output = S::Output;
-    type Error = BoxError;
+    type Error = TlsMitmRelayError;
 
+    #[inline(always)]
     fn serve(
         &self,
         input: InputWithQuicClientHello<Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>>,
-    ) -> impl Future<Output = Result<S::Output, BoxError>> + Send + '_ {
+    ) -> impl Future<Output = Result<S::Output, TlsMitmRelayError>> + Send + '_ {
         self.serve_association(input, std::convert::identity, Connection::into_client_path)
     }
 }
@@ -371,12 +381,13 @@ where
     Egress: rama_udp::ConnectedDatagrams,
 {
     type Output = S::Output;
-    type Error = BoxError;
+    type Error = TlsMitmRelayError;
 
+    #[inline(always)]
     fn serve(
         &self,
         input: InputWithQuicClientHello<Bridge<MessageIo<Ingress>, MessageIo<Egress>>>,
-    ) -> impl Future<Output = Result<S::Output, BoxError>> + Send + '_ {
+    ) -> impl Future<Output = Result<S::Output, TlsMitmRelayError>> + Send + '_ {
         self.serve_association(
             input,
             Connection::into_connected,
@@ -394,7 +405,7 @@ where
         input: InputWithQuicClientHello<Bridge<I, E>>,
         ingress_handle: fn(Connection) -> C,
         egress_handle: fn(Connection) -> D,
-    ) -> impl Future<Output = Result<O, BoxError>> + Send + '_
+    ) -> impl Future<Output = Result<O, TlsMitmRelayError>> + Send + '_
     where
         I: RelayLeg + ExtensionsRef,
         E: RelayLeg,
@@ -405,10 +416,20 @@ where
         // Fixed at hand-over, so a late first poll cannot renew the budget.
         let deadline = deadline_after(Instant::now(), self.relay.handshake_timeout);
         async move {
-            let established = timeout_at(deadline, self.relay.establish(input))
+            let route = input
+                .input
+                .ingress
+                .extensions()
+                .self_get_arc::<ConnectorTarget>();
+            let sni = input.peeked.client_hello.ext_server_name().cloned();
+            let errors = RelayErrors::new(route.as_deref(), sni.as_ref());
+            let established = timeout_at(deadline, self.relay.establish(input, route.clone()))
                 .await
-                .map_err(|_elapsed| {
-                    BoxError::from_static_str("QUIC MITM handshake deadline exceeded")
+                .map_err(|elapsed| {
+                    errors.make(
+                        Timeout,
+                        BoxError::from(elapsed).context("QUIC MITM handshake deadline exceeded"),
+                    )
                 })??;
             let Established {
                 ingress,
@@ -435,7 +456,7 @@ where
             };
             // The endpoints drive both connections until the inner service is done with them.
             drop(endpoints);
-            result.map_err(Into::into)
+            result.map_err(|error| errors.make(TlsServe, error))
         }
     }
 }
@@ -529,28 +550,31 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
             input: Bridge { ingress, egress },
             peeked,
         }: InputWithQuicClientHello<Bridge<Ingress, Egress>>,
-    ) -> Result<Established, BoxError>
+        route: Option<Arc<ConnectorTarget>>,
+    ) -> Result<Established, TlsMitmRelayError>
     where
         Ingress: RelayLeg + ExtensionsRef,
         Egress: RelayLeg,
     {
         let hello = &peeked.client_hello;
+        let sni = hello.ext_server_name().cloned();
+        let errors = RelayErrors::new(route.as_deref(), sni.as_ref());
         if hello.ext_alpn().is_none() {
-            return Err(BoxError::from_static_str("QUIC ClientHello offers no ALPN"));
+            return Err(errors.tls_protocol(Ingress, "QUIC ClientHello offers no ALPN"));
         }
         // The QUIC handshake always binds the egress session to a server name.
         let server_name = match hello.ext_server_name() {
             Some(name) => name.clone(),
-            None => ingress
-                .extensions()
-                .get_ref::<ConnectorTarget>()
+            None => route
+                .as_deref()
                 .ok_or_else(|| {
                     BoxError::from_static_str("QUIC MITM needs a server name or a target")
                 })
                 .and_then(|target| {
                     ServerName::try_from(&target.0.host)
                         .context("connector target host is not a TLS server name")
-                })?,
+                })
+                .map_err(|error| errors.make(Config, error))?,
         };
 
         // Flow extensions are only cloned when a policy will receive them.
@@ -585,24 +609,55 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
             relay: self.clone(),
             peeked,
             server_name,
+            route: route.clone(),
             client_auth,
             egress: Mutex::new(Some(egress)),
             origin: origin.clone(),
         }));
         server.set_transport_config(self.ingress_transport.clone());
-        let (ingress_endpoint, attempt) =
-            ingress.accept_on(self.scope.clone(), server, self.migration_ingress.as_ref())?;
+        let (ingress_endpoint, attempt) = ingress
+            .accept_on(self.scope.clone(), server, self.migration_ingress.as_ref())
+            .map_err(|error| errors.make(Config, error))?;
         let ingress_connection = loop {
             let incoming = ingress_endpoint.accept().await.ok_or_else(|| {
-                BoxError::from_static_str("QUIC MITM ingress closed before accept")
+                errors.connection(
+                    HandshakePhase::IngressSetup,
+                    ConnectionError::LocallyClosed.into(),
+                )
             })?;
-            if !self.validate_address {
-                break incoming.await?;
-            }
-            match incoming.accept_or_retry().await? {
-                IncomingOutcome::Accepted(connection) => break connection,
-                IncomingOutcome::Retried => {}
-            }
+            let connecting = incoming
+                .start(
+                    self.validate_address,
+                    std::pin::pin!(std::future::pending()),
+                )
+                .await
+                .map_err(|error| match error {
+                    AcceptFailure::Resolver(error) => match error.downcast::<TlsMitmRelayError>() {
+                        Ok(error) => *error,
+                        Err(error) => errors.make(Config, error),
+                    },
+                    AcceptFailure::ClientHello => {
+                        errors.tls_protocol(Ingress, unreadable_client_hello())
+                    }
+                    AcceptFailure::Pending(error) | AcceptFailure::Start(error) => {
+                        errors.connection(HandshakePhase::IngressSetup, error.into())
+                    }
+                })?;
+            let Some(mut connecting) = connecting else {
+                continue;
+            };
+            break connecting.establish().await.map_err(|failure| {
+                let authenticates = origin
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|origin| origin.client_auth.is_some());
+                errors.connection(
+                    HandshakePhase::Ingress {
+                        client_auth: authenticates,
+                    },
+                    failure,
+                )
+            })?;
         };
         if let Some(attempt) = &attempt {
             attempt.established(&ingress_connection);
@@ -610,41 +665,85 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
         ingress_connection.extensions().insert(client_hello);
         ingress_connection.extensions().insert(observation);
         let mut close_ingress = close_on_drop(&ingress_connection, failure_code);
-        let (negotiated, client_auth) = {
-            let mut origin = origin.lock();
-            let origin = origin.as_mut().ok_or_else(|| {
-                BoxError::from_static_str("QUIC MITM accepted a client without its origin")
-            })?;
-            (origin.negotiated.clone(), origin.client_auth.take())
-        };
-        let negotiated = negotiated
-            .ok_or_else(|| BoxError::from_static_str("QUIC origin negotiated no ALPN"))?;
-        if ingress_connection
-            .extensions()
-            .get_ref::<NegotiatedTlsParameters>()
-            .and_then(|tls| tls.application_layer_protocol.as_ref())
-            != Some(&negotiated)
-        {
-            return Err(BoxError::from_static_str(
-                "QUIC MITM ingress ALPN differs from the origin's",
-            ));
-        }
-        if let Some(client_auth) = client_auth {
-            client_auth.release().await?;
-        }
         let Origin {
             connection,
             endpoint: egress_endpoint,
-            ..
-        } = origin.lock().take().ok_or_else(|| {
-            BoxError::from_static_str("QUIC MITM accepted a client without its origin")
-        })?;
+            negotiated,
+            client_auth,
+            authenticated_identity,
+            target,
+            egress_sni,
+        } = {
+            let mut slot = origin.lock();
+            let origin = slot.as_ref().ok_or_else(|| {
+                errors.make(Config, "QUIC MITM accepted a client without its origin")
+            })?;
+            if ingress_connection
+                .extensions()
+                .get_ref::<NegotiatedTlsParameters>()
+                .and_then(|tls| tls.application_layer_protocol.as_ref())
+                != Some(&origin.negotiated)
+            {
+                return Err(errors
+                    .tls_protocol(Ingress, "QUIC MITM ingress ALPN differs from the origin's"));
+            }
+            slot.take()
+                .ok_or_else(|| errors.make(Config, "QUIC MITM origin disappeared"))?
+        };
+        let egress_errors = RelayErrors::new(target.as_deref(), egress_sni.as_ref());
+        // Take ownership from the outer cancellation guard only after establishing local ownership.
         close_origin.disarm();
+        let requested_credential = matches!(connection, OriginConnection::AwaitingCredential(_));
+        let mut client_auth = client_auth;
         let egress_connection = match connection {
             OriginConnection::Established(connection) => connection,
-            OriginConnection::AwaitingCredential(connecting) => (*connecting).await?,
+            OriginConnection::AwaitingCredential(mut connecting) => {
+                let client_auth = client_auth.take().ok_or_else(|| {
+                    errors.make(
+                        Config,
+                        "QUIC MITM paused its origin without a client-auth plan",
+                    )
+                })?;
+                tokio::select! {
+                    biased;
+                    result = connecting.establish() => result
+                        .map_err(|error| egress_errors.connection(HandshakePhase::Egress { credential_requested: true }, error))?,
+                    result = client_auth.release() => {
+                        let delivered = result.map_err(|error| errors.make(ClientAuth, error))?;
+                        let connection = connecting.establish().await
+                            .map_err(|error| egress_errors.connection(HandshakePhase::Egress { credential_requested: true }, error))?;
+                        if !delivered {
+                            return Err(errors.make(ClientAuth, "QUIC MITM origin handshake closed before its credential"));
+                        }
+                        connection
+                    }
+                }
+            }
         };
         let mut close_egress = close_on_drop(&egress_connection, failure_code);
+        if let Some(client_auth) = client_auth {
+            client_auth
+                .release()
+                .await
+                .map_err(|error| errors.make(ClientAuth, error))?;
+        }
+        egress_connection
+            .handshake_confirmed_with_failure()
+            .await
+            .map_err(|error| {
+                egress_errors.connection(
+                    HandshakePhase::Egress {
+                        credential_requested: requested_credential,
+                    },
+                    error,
+                )
+            })?;
+        egress_connection
+            .extensions()
+            .insert(TlsServerAuthentication(authenticated_identity));
+        if let Some(target) = target {
+            egress_connection.extensions().insert_arc(target);
+        }
 
         // As the TLS relay does: the HTTP version the origin agreed to, for the inner service.
         if let Ok(version) = Version::try_from(&negotiated) {
@@ -667,9 +766,12 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
 struct Origin {
     connection: OriginConnection,
     endpoint: Endpoint,
-    negotiated: Option<ApplicationProtocol>,
+    negotiated: ApplicationProtocol,
     /// Taken once the ingress handshake, which the plan configured, completed.
     client_auth: Option<ClientAuthExchange>,
+    authenticated_identity: Option<ServerName>,
+    target: Option<Arc<ConnectorTarget>>,
+    egress_sni: Option<ServerName>,
 }
 
 enum OriginConnection {
@@ -697,57 +799,20 @@ struct ClientAuthExchange {
 impl ClientAuthExchange {
     /// Resolve the egress credential for the identity the completed ingress handshake proved,
     /// and release it to the origin.
-    async fn release(self) -> Result<(), BoxError> {
+    async fn release(self) -> Result<bool, BoxError> {
         // Ingress contexts live for one association, so no session resumes into it.
         let identity = self.identity.lock().take().ok_or_else(|| {
             BoxError::from_static_str("QUIC MITM ingress handshake has not completed")
         })?;
         let credential = self.plan.into_resolver().serve(identity).await?;
         match self.reply {
-            Some(reply) => reply.send(credential).map_err(|_credential| {
-                BoxError::from_static_str("QUIC MITM origin handshake closed before its credential")
-            }),
+            Some(reply) => Ok(reply.send(credential).is_ok()),
             None if credential.is_some() => Err(BoxError::from_static_str(
                 "QUIC MITM credential supplied without an origin request",
             )),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
-}
-
-/// Apple keeps structured fields private; expose only a static refusal class.
-fn origin_refusal(class: &'static str, error: impl Into<BoxError>) -> BoxError {
-    tracing::warn!("QUIC MITM origin refused: {class}");
-    error.into()
-}
-
-/// Only protocol-defined codes and static kinds are public, never peer reasons.
-fn origin_handshake_refusal(error: ConnectionError) -> BoxError {
-    let (kind, code) = match &error {
-        ConnectionError::VersionMismatch { .. } => ("version-mismatch", None),
-        ConnectionError::TransportError(error) => ("transport", Some(u64::from(error.code))),
-        ConnectionError::ConnectionClosed(error) => {
-            ("peer-transport", Some(u64::from(error.error_code)))
-        }
-        ConnectionError::ApplicationClosed(_) => ("application-closed", None),
-        ConnectionError::Reset => ("reset", None),
-        ConnectionError::TimedOut => ("timed-out", None),
-        ConnectionError::LocallyClosed => ("locally-closed", None),
-        ConnectionError::CidsExhausted => ("cids-exhausted", None),
-        ConnectionError::EndpointInUse => ("endpoint-in-use", None),
-    };
-    match code {
-        Some(code) if (0x100..0x200).contains(&code) => {
-            tracing::warn!("QUIC MITM origin refused: origin-handshake:{kind}-crypto-0x{code:x}");
-        }
-        Some(code) => {
-            tracing::warn!("QUIC MITM origin refused: origin-handshake:{kind}-0x{code:x}");
-        }
-        None => {
-            tracing::warn!("QUIC MITM origin refused: origin-handshake:{kind}");
-        }
-    }
-    error.into()
 }
 
 /// Resolves the ingress configuration of one association. The endpoint asks only for the
@@ -757,6 +822,7 @@ struct OriginResolver<Issuer, Egress> {
     relay: QuicMitmRelay<Issuer>,
     peeked: PeekedClientHello,
     server_name: ServerName,
+    route: Option<Arc<ConnectorTarget>>,
     client_auth: Option<(TlsMitmClientAuthPolicy, Extensions)>,
     egress: Mutex<Option<Egress>>,
     origin: Arc<Mutex<Option<Origin>>>,
@@ -767,9 +833,16 @@ where
     Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone,
     Egress: RelayLeg,
 {
-    async fn reach_origin(&self) -> Result<Arc<dyn crypto::ServerConfig>, BoxError> {
+    async fn reach_origin(&self) -> Result<Arc<dyn crypto::ServerConfig>, TlsMitmRelayError> {
+        let errors = RelayErrors::new(
+            self.route.as_deref(),
+            self.peeked.client_hello.ext_server_name(),
+        );
+        let config_error = |class, error| errors.make(Config, origin_refusal(class, error));
+        let client_auth_error =
+            |class, error| errors.make(ClientAuth, origin_refusal(class, error));
         let egress = self.egress.lock().take().ok_or_else(|| {
-            origin_refusal(
+            config_error(
                 "egress-unavailable",
                 BoxError::from_static_str("QUIC MITM origin already reached"),
             )
@@ -783,7 +856,7 @@ where
                 .get_ref::<SharedClientSessions>()
                 .is_some()
             {
-                return Err(origin_refusal(
+                return Err(client_auth_error(
                     "client-auth-configuration",
                     BoxError::from_static_str(
                         "QUIC MITM client auth: shared egress sessions can bypass authentication",
@@ -826,17 +899,20 @@ where
                 .egress_tls
                 .as_extensions()
                 .get_ref::<TlsClientSni>();
-            tls.set_sni_policy(configured.copied().unwrap_or_else(|| {
+            let sni = configured.copied().unwrap_or_else(|| {
                 TlsClientSni::mirroring(self.peeked.client_hello.ext_server_name())
-            }));
+            });
+            tls.set_sni_policy(sni);
             // The mirrored certificate is built from the origin's leaf.
             tls.set_store_server_cert_chain(true);
             tls.insert(initializer.clone());
-            ClientConfig::try_from_rama_tls_with_provider(
-                &tls,
-                TlsOptions::default(),
-                &BoringTlsProvider::new(),
-            )
+            let (native, authenticated_identity, egress_sni) =
+                crate::proto::crypto::boring::QuicClientConfig::for_mitm(&tls, &self.server_name)?;
+            Ok::<_, crate::tls::TlsConfigError>((
+                ClientConfig::new(Arc::new(native)),
+                authenticated_identity,
+                egress_sni,
+            ))
         };
         // The configured egress TLS layers over the mirror: its trust and every
         // setting it names win.
@@ -850,14 +926,14 @@ where
                     .with_overrides(self.relay.egress_tls.as_extensions()),
             )
         });
-        let mut client = match mirrored {
+        let (mut client, authenticated_identity, egress_sni) = match mirrored {
             Some(Ok(client)) => client,
             mirrored => {
                 if let Some(Err(error)) = mirrored {
                     tracing::debug!(%error, "QUIC MITM uses the egress ClientHello: client's is not reproducible");
                 }
                 client_config(self.relay.egress_tls.clone())
-                    .map_err(|error| origin_refusal("egress-tls-configuration", error))?
+                    .map_err(|error| config_error("egress-tls-configuration", error.into()))?
             }
         };
         let mirrored = self.relay.mirror_client.then(|| {
@@ -890,30 +966,58 @@ where
             client.set_transport_config(self.relay.egress_transport.clone());
             client
                 .set_version(self.peeked.version)
-                .map_err(|error| origin_refusal("transport-configuration", error))?;
+                .map_err(|error| config_error("transport-configuration", error.into()))?;
             None
         };
 
         let builder = Endpoint::build(self.relay.scope.clone()).maybe_with_config(endpoint_config);
         let (endpoint, peer) = egress
             .origin_on(builder)
-            .map_err(|error| origin_refusal("origin-endpoint", error))?;
+            .map_err(|error| config_error("origin-endpoint", error))?;
+        let target = self.route.clone().or_else(|| {
+            peer.address().map(|address| {
+                Arc::new(ConnectorTarget(HostWithPort::new(
+                    address.ip().into(),
+                    address.port(),
+                )))
+            })
+        });
+        let egress_errors = RelayErrors::new(target.as_deref(), egress_sni.as_ref());
+        let ip_name;
+        let connect_name = if let Some(domain) = self.server_name.as_domain() {
+            domain.as_str()
+        } else {
+            ip_name = self.server_name.to_string();
+            &ip_name
+        };
         let mut connecting = endpoint
-            .connect_peer(client, peer, &self.server_name.to_string())
-            .map_err(|error| origin_refusal("origin-connect", error))?;
+            .connect_peer(client, peer, connect_name)
+            .map_err(|error| egress_errors.make(Config, origin_refusal("origin-connect", error)))?;
+        let handshake_error = |failure| {
+            egress_errors.connection(
+                HandshakePhase::Egress {
+                    credential_requested: false,
+                },
+                failure,
+            )
+        };
+        let origin_certificate_error =
+            |error| egress_errors.make(Config, origin_refusal("origin-certificate", error));
         let (connection, negotiated, origin_leaf, request) = if let Some(requested) = requested {
             tokio::select! {
                 biased;
                 // The callback can report a request and fail in the same poll.
-                connection = &mut connecting => {
-                    let connection = connection.map_err(origin_handshake_refusal)?;
-                    let (negotiated, leaf) = established_origin(&connection).map_err(|error| origin_refusal("origin-certificate", error))?;
+                connection = connecting.establish() => {
+                    let connection = connection.map_err(handshake_error)?;
+                    let (negotiated, leaf) = established_origin(&connection).map_err(origin_certificate_error)?;
                     (OriginConnection::Established(connection), negotiated, leaf, None)
                 }
                 requested = requested => {
-                    let requested = requested.map_err(|_closed| {
-                        origin_refusal("origin-handshake:credential-channel-closed", BoxError::from_static_str("QUIC MITM origin handshake closed"))
-                    })?;
+                    let Ok(requested) = requested else {
+                        connecting.establish().await.map_err(handshake_error)?;
+                        return Err(client_auth_error("origin-handshake:credential-channel-closed",
+                            BoxError::from_static_str("QUIC MITM origin handshake closed its credential channel")));
+                    };
                     (
                         OriginConnection::AwaitingCredential(Box::new(connecting)),
                         requested.alpn.clone(),
@@ -923,9 +1027,9 @@ where
                 }
             }
         } else {
-            let connection = connecting.await.map_err(origin_handshake_refusal)?;
-            let (negotiated, leaf) = established_origin(&connection)
-                .map_err(|error| origin_refusal("origin-certificate", error))?;
+            let connection = connecting.establish().await.map_err(handshake_error)?;
+            let (negotiated, leaf) =
+                established_origin(&connection).map_err(origin_certificate_error)?;
             (
                 OriginConnection::Established(connection),
                 negotiated,
@@ -933,20 +1037,25 @@ where
                 None,
             )
         };
+        let Some(negotiated) = negotiated else {
+            if let OriginConnection::Established(connection) = &connection {
+                connection.close(self.relay.failure_code, b"QUIC MITM establishment failed");
+            }
+            return Err(egress_errors.tls_protocol(
+                Egress,
+                origin_refusal("origin-missing-alpn", "QUIC origin negotiated no ALPN"),
+            ));
+        };
         // Held from here, so a failure ends the origin.
         *self.origin.lock() = Some(Origin {
             connection,
             endpoint,
             negotiated: negotiated.clone(),
             client_auth: None,
+            authenticated_identity,
+            target,
+            egress_sni,
         });
-        let negotiated = negotiated.ok_or_else(|| {
-            origin_refusal(
-                "origin-missing-alpn",
-                BoxError::from_static_str("QUIC origin negotiated no ALPN"),
-            )
-        })?;
-
         let mirror = answer
             .lock()
             .as_ref()
@@ -968,7 +1077,7 @@ where
                     server_certificate: origin_leaf.clone(),
                 })
                 .await
-                .map_err(|error| origin_refusal("client-auth-policy", error))?;
+                .map_err(|error| client_auth_error("client-auth-policy", error))?;
             if let Some(origin) = self.origin.lock().as_mut() {
                 origin.client_auth = Some(ClientAuthExchange {
                     plan,
@@ -995,12 +1104,17 @@ where
                 .ok_or_else(|| {
                     BoxError::from_static_str("QUIC MITM client auth plan already released")
                 })?;
-            exchange.plan.configure_ingress(ssl)?;
+            exchange
+                .plan
+                .configure_ingress(ssl)
+                .map_err(ClientAuthFailure)?;
             // Only a completed handshake proves the identity the policy resolves.
             let identity = exchange.identity.clone();
             on_handshake_completed(ssl, move |ssl| {
                 *identity.lock() = TlsMitmClientIdentity::from_completed_handshake(ssl);
             })
+            .map_err(ClientAuthFailure)
+            .into_box_error()
         })));
 
         let issued = self
@@ -1008,32 +1122,30 @@ where
             .issuer
             .issue_mitm_x509_cert(origin_leaf)
             .await
-            .map_err(|error| {
-                origin_refusal("certificate-issuance", Into::<BoxError>::into(error))
-            })?;
+            .map_err(|error| config_error("certificate-issuance", error.into()))?;
         let mut identity = ServerAuthData::new(
             issued
                 .crt_chain
                 .iter()
                 .map(|cert| cert.to_der().map(CertificateDer::from))
                 .collect::<Result<_, _>>()
-                .map_err(|error| origin_refusal("issued-identity", error))?,
+                .map_err(|error| config_error("issued-identity", error.into()))?,
             PrivateKeyDer::try_from(
                 issued
                     .key
                     .private_key_to_der()
-                    .map_err(|error| origin_refusal("issued-identity", error))?,
+                    .map_err(|error| config_error("issued-identity", error.into()))?,
             )
-            .map_err(|error| origin_refusal("issued-identity", BoxError::from_static_str(error)))?,
+            .map_err(|error| config_error("issued-identity", BoxError::from_static_str(error)))?,
         );
         identity.ocsp = issued.ocsp_staple.map(|bytes| bytes.to_vec());
         server_tls.set_server_auth(identity);
         server_tls.set_alpn([negotiated].into_iter().collect());
         match server_config_from_rama(&server_tls, TlsOptions::default())
-            .map_err(|error| origin_refusal("ingress-tls-configuration", error))?
+            .map_err(|error| config_error("ingress-tls-configuration", error.into()))?
         {
             ServerCrypto::Fixed(config) => Ok(config),
-            ServerCrypto::Resolver(_) => Err(origin_refusal(
+            ServerCrypto::Resolver(_) => Err(config_error(
                 "ingress-tls-configuration",
                 BoxError::from_static_str("QUIC MITM issued identity resolves per ClientHello"),
             )),
@@ -1080,15 +1192,20 @@ where
             if attempt.ext_server_name() != peeked.ext_server_name()
                 || attempt.ext_alpn() != peeked.ext_alpn()
             {
-                return Err(origin_refusal(
-                    "attempt-mismatch",
-                    BoxError::from_static_str(
-                        "QUIC MITM attempt differs from the peeked ClientHello",
-                    ),
-                ));
+                return Err(
+                    RelayErrors::new(self.route.as_deref(), attempt.ext_server_name())
+                        .tls_protocol(
+                            Ingress,
+                            origin_refusal(
+                                "attempt-mismatch",
+                                "QUIC MITM attempt differs from the peeked ClientHello",
+                            ),
+                        )
+                        .into(),
+                );
             }
             Ok(crypto::ServerConfigResolution::Pending(Box::pin(
-                async move { self.reach_origin().await },
+                async move { self.reach_origin().await.into_box_error() },
             )))
         })
     }

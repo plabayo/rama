@@ -28,8 +28,7 @@ use serde::{
 };
 use std::io::{self, Write};
 
-/// Decoded captures are several times their encoded size; a full embedded set
-/// expands to about 150 MiB of JSON.
+/// Bound the decoded JSON buffered in memory for user-supplied files.
 const INSPECTION_OUTPUT_BYTES: usize = mib(512);
 
 /// Refuse an expanded diagnostic that exceeds the inspection output budget.
@@ -232,15 +231,28 @@ pub(super) fn archive_json(bytes: &[u8], authorized: bool) -> Result<Vec<u8>, Bo
     profiles_json(profiles.iter().map(|entry| &entry.analysis))
 }
 
-pub(super) fn profiles_json<'a, I>(profiles: I) -> Result<Vec<u8>, BoxError>
+fn profiles_json<'a, I>(profiles: I) -> Result<Vec<u8>, BoxError>
 where
     I: Clone + Iterator<Item = &'a AnalyzedProfile>,
 {
-    let limits = ProfileArchiveLimits::default();
     let mut output = BoundedOutput {
         bytes: Vec::new(),
         maximum: INSPECTION_OUTPUT_BYTES,
     };
+    // Keep the final byte buffer private until every capture has validated and
+    // serialized successfully. Stdout never receives a partial JSON document.
+    write_profiles_json(&mut output, profiles)?;
+    Ok(output.bytes)
+}
+
+pub(super) fn write_profiles_json<'a, I>(
+    mut output: impl Write,
+    profiles: I,
+) -> Result<(), BoxError>
+where
+    I: Clone + Iterator<Item = &'a AnalyzedProfile>,
+{
+    let limits = ProfileArchiveLimits::default();
     let archive = ArchiveView {
         format_version: 1,
         profiles: Sequence(profiles.map(|profile| ProfileView {
@@ -248,11 +260,9 @@ where
             maximum: limits.bytes,
         })),
     };
-    // Keep the final byte buffer private until every capture has validated and
-    // serialized successfully. Stdout never receives a partial JSON document.
     serde_json::to_writer(&mut output, &archive)?;
     output.write_all(b"\n")?;
-    Ok(output.bytes)
+    Ok(())
 }
 
 #[cfg(test)]

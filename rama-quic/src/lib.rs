@@ -119,11 +119,12 @@ pub use driver::{
     Accept, AcceptBi, AcceptUni, BiStreamReservation, ClientPath, CloseLease, ConnectedEndpoint,
     ConnectedPath, Connecting, Connection, DEFAULT_SHUTDOWN_BUDGET, DEFAULT_SOCKET_BUFFER_SIZE,
     DatagramSendReady, DriverStats, Endpoint, EndpointBuilder, EndpointRoute,
-    EndpointRouteDirectory, EndpointRouteRegistration, EndpointStats, Incoming, IncomingFuture,
-    IncomingOutcome, LocalMigrationCapability, MIN_UDP_PAYLOAD, NetworkPath, OpenBi, OpenUni,
-    PacketQueueStats, QuicConnectionInfo, ReadDatagram, ReadError, ReadExactError, ReadToEndError,
-    RecvStream, ResetError, RetryError, SendDatagram, SendDatagramError, SendStream,
-    ShutdownOutcome, SocketCapacityError, StoppedError, StreamHandle, WriteError, ZeroRttAccepted,
+    EndpointRouteDirectory, EndpointRouteRegistration, EndpointStats, HandshakeFailure, Incoming,
+    IncomingFuture, IncomingOutcome, LocalMigrationCapability, MIN_UDP_PAYLOAD, NetworkPath,
+    OpenBi, OpenUni, PacketQueueStats, QuicConnectionInfo, ReadDatagram, ReadError, ReadExactError,
+    ReadToEndError, RecvStream, ResetError, RetryError, SendDatagram, SendDatagramError,
+    SendStream, ShutdownOutcome, SocketCapacityError, StoppedError, StreamHandle, WriteError,
+    ZeroRttAccepted,
 };
 
 #[cfg(fuzzing)]

@@ -19,6 +19,7 @@ use rama_net::{
     tls::{AlpnPolicy, ApplicationProtocol, ServerName},
 };
 use rama_tls::{
+    SecureTransport,
     client::{NegotiatedTlsAlgorithms, NegotiatedTlsParameters},
     server::TlsServerConfig,
 };
@@ -28,17 +29,12 @@ use super::{
     TlsAcceptorData, TlsStream, acceptor_data::ServerConfig, config::RustlsTlsAcceptorConfig,
     observe::ObserveHello,
 };
-use crate::{
-    dep::{
-        rustls::{
-            self, HandshakeKind,
-            server::{
-                Acceptor, NoServerSessionStorage, ProducesTickets, danger::ClientCertVerifier,
-            },
-        },
-        tokio_rustls::{LazyConfigAcceptor, StartHandshake},
+use crate::dep::{
+    rustls::{
+        self, HandshakeKind,
+        server::{Acceptor, NoServerSessionStorage, ProducesTickets, danger::ClientCertVerifier},
     },
-    types::SecureTransport,
+    tokio_rustls::{LazyConfigAcceptor, StartHandshake},
 };
 
 /// A [`Service`] which accepts TLS connections and delegates the underlying transport

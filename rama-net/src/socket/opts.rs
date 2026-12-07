@@ -10,6 +10,7 @@
     target_os = "solaris",
     target_os = "linux",
     target_os = "android",
+    target_os = "windows",
 ))]
 use core::num::NonZeroU32;
 #[cfg(target_os = "windows")]
@@ -24,13 +25,15 @@ use rama_core::telemetry::tracing;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Networking::WinSock::{
-    SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, setsockopt,
+    SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
 };
 
 use super::core::{
     Domain as SocketDomain, Protocol as SocketProtocol, SockAddr, Socket,
     TcpKeepalive as SocketTcpKeepAlive, Type as SocketType,
 };
+#[cfg(target_os = "windows")]
+use super::windows::{compartment, interface};
 use crate::address::SocketAddress;
 
 /// Specification of the communication domain for a [`Socket`].
@@ -469,6 +472,7 @@ pub struct SocketOptions {
         target_os = "solaris",
         target_os = "linux",
         target_os = "android",
+        target_os = "windows",
     ))]
     #[cfg_attr(
         docsrs,
@@ -482,17 +486,30 @@ pub struct SocketOptions {
             target_os = "solaris",
             target_os = "linux",
             target_os = "android",
+            target_os = "windows",
         )))
     )]
     /// Bind the [`Socket`] to the network interface with this index.
     ///
-    /// Only packets of that interface are processed by the [`Socket`],
-    /// and outgoing traffic leaves through it.
+    /// On Windows, this selects the outgoing unicast interface and supplies the
+    /// zone for a link-local IPv6 bind. Use the index for the socket's IP
+    /// family in the selected compartment. Indexed dual-stack sockets are
+    /// unsupported, and IPv4 indexes must fit in 24 bits.
     ///
-    /// Applied on Apple platforms (macOS, iOS, tvOS, watchOS, visionOS),
-    /// illumos and Solaris via `IP_BOUND_IF` / `IPV6_BOUND_IF`,
-    /// and on Linux and Android via `SO_BINDTOIFINDEX`.
+    /// On Apple platforms, illumos and Solaris, this restricts traffic in both
+    /// directions via `IP_BOUND_IF` / `IPV6_BOUND_IF`. Linux and Android use
+    /// `SO_BINDTOIFINDEX`.
     pub interface_index: Option<NonZeroU32>,
+
+    #[cfg(target_os = "windows")]
+    #[cfg_attr(docsrs, doc(cfg(target_os = "windows")))]
+    /// Create the IP socket in this Windows network compartment.
+    ///
+    /// `None` uses the calling thread's compartment. For a different compartment,
+    /// [`Self::try_build_socket`] switches the calling thread only for socket
+    /// creation via Windows' reserved `SetCurrentThreadCompartmentId`, as in
+    /// [Microsoft's ctsTraffic](https://github.com/microsoft/ctsTraffic/blob/4468b8085b6ac58c531596216f10e812287174ea/ctsTraffic/ctsConfig.cpp#L5590-L5636).
+    pub compartment: Option<NonZeroU32>,
 
     /// Set the value of the `SO_BROADCAST` option for this [`Socket`].
     ///
@@ -978,10 +995,14 @@ pub struct SocketOptions {
     )]
     /// Sets the value for the `SO_MARK` option on this [`Socket`].
     ///
-    /// This value sets the socket mark field for each packet sent through this [`Socket`].
+    /// This is a socket-wide default exposed at compile time where the OS supports it.
+    /// For UDP marks selected or reported per datagram at runtime, see
+    /// [`UdpSocketConfig::with_send_mark`](https://docs.rs/rama-udp/latest/rama_udp/struct.UdpSocketConfig.html#method.with_send_mark),
+    /// [`SendDatagram::with_mark`](https://docs.rs/rama-udp/latest/rama_udp/struct.SendDatagram.html#method.with_mark), and
+    /// [`DatagramMetadata::mark`](https://docs.rs/rama-udp/latest/rama_udp/struct.DatagramMetadata.html#structfield.mark).
     /// Changing the mark can be used for mark-based routing without netfilter or for packet filtering.
     ///
-    /// On Linux this function requires the CAP_NET_ADMIN capability.
+    /// On Linux this requires `CAP_NET_ADMIN` or, since Linux 5.17, `CAP_NET_RAW`.
     pub mark: Option<u32>,
 
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -1160,13 +1181,41 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// Create, configure and optionally bind a socket on the calling thread.
+    ///
+    /// If restoring a Windows network compartment fails, the build returns an error.
+    /// Later calls on that thread retry the restore before building a socket.
+    /// Until then, direct std, Tokio or Winsock opens on that thread can still
+    /// land in the foreign compartment.
+    #[inline]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
-        let socket = Socket::new(
-            domain.into(),
-            self.r#type.into(),
-            self.protocol.map(Into::into),
+        let socket_domain = domain.into();
+        let socket_type = self.r#type.into();
+        let protocol = self.protocol.map(Into::into);
+        let open = || Socket::new(socket_domain, socket_type, protocol);
+        #[cfg(target_os = "windows")]
+        let (socket, unicast_interface) = compartment::create(
+            self.compartment,
+            domain,
+            || interface::UnicastInterface::for_options(self, domain),
+            open,
         )?;
+        #[cfg(not(target_os = "windows"))]
+        let socket = open()?;
+        self.configure_socket(
+            socket,
+            domain,
+            #[cfg(target_os = "windows")]
+            unicast_interface,
+        )
+    }
 
+    fn configure_socket(
+        &self,
+        socket: Socket,
+        domain: Domain,
+        #[cfg(target_os = "windows")] unicast_interface: Option<interface::UnicastInterface>,
+    ) -> io::Result<Socket> {
         if let Some(broadcast) = self.broadcast {
             socket.set_broadcast(broadcast)?;
         }
@@ -1472,9 +1521,15 @@ impl SocketOptions {
         if let Some(index) = self.interface_index {
             bind_interface_index(&socket, domain, index)?;
         }
+        #[cfg(target_os = "windows")]
+        if let Some(interface) = unicast_interface {
+            interface.apply(&socket)?;
+        }
 
         if let Some(addr) = self.address {
             let std_addr: SocketAddr = addr.into();
+            #[cfg(target_os = "windows")]
+            let std_addr = interface::scope_link_local(std_addr, self.interface_index);
             let socket_addr: SockAddr = std_addr.into();
             socket.bind(&socket_addr)?;
         }
@@ -1537,7 +1592,8 @@ fn set_exclusive_address_use(socket: &Socket, exclusive: bool) -> io::Result<()>
         )
     };
     if result == SOCKET_ERROR {
-        Err(io::Error::last_os_error())
+        // SAFETY: this takes no arguments and reads the preceding Winsock error on this thread.
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
     } else {
         Ok(())
     }

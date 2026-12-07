@@ -9,6 +9,8 @@
 use std::{error::Error, fmt, io::ErrorKind, net::IpAddr, num::NonZeroUsize, time::Duration};
 
 mod connected;
+mod drain;
+pub use drain::drain_until_idle;
 mod recovery;
 pub use recovery::{DatagramRecovery, DatagramRecoveryConfig, DatagramRecoveryFailureAction};
 
@@ -33,6 +35,9 @@ use crate::{
     DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, InvalidDatagramMetadata,
     SendDatagram, SendFailure,
 };
+
+mod egress;
+pub use egress::{SharedPortEgress, SharedPortEgressConfig};
 
 /// ECN behavior selected before either direction starts sending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

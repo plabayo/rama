@@ -50,6 +50,7 @@ use std::net::SocketAddr;
 use crate::{
     Datagram, NwTcpStream, TcpFlow, UdpFlow,
     tproxy::{FlowRefusalAction, TransparentProxyFlowMeta, types::NwTcpConnectOptions},
+    udp::{UdpReply, UdpReplySink},
 };
 
 mod network_path;
@@ -81,13 +82,13 @@ pub use self::runtime::{
 mod decision_concurrency;
 use self::decision_concurrency::{DecisionConcurrencyGate, DecisionPermit};
 
-mod udp_ingress;
-pub use self::udp_ingress::{
+mod udp;
+pub use self::udp::{
     DEFAULT_UDP_INGRESS_GLOBAL_MAX_BYTES, DEFAULT_UDP_INGRESS_PER_FLOW_MAX_BYTES,
     DEFAULT_UDP_INGRESS_PROBE_LEASE, MAX_UDP_DATAGRAM_PAYLOAD_SIZE, MAX_UDP_INGRESS_PROBE_LEASE,
     MAX_UDP_INGRESS_QUEUED_DATAGRAMS,
 };
-use self::udp_ingress::{UdpIngressBudget, UdpIngressDropCounts, UdpIngressFlowControl};
+use self::udp::{UdpIngressBudget, UdpIngressDropCounts, UdpIngressFlowControl};
 
 mod promote;
 pub use self::promote::{Promote, PromoteError, PromoteHandle, PromoteLayer};
@@ -227,10 +228,6 @@ pub const DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT: Duration = Duration::from_mins(6);
 // `&[u8]` is borrowed from `AsyncWrite::poll_write`, so Swift must copy it; once
 // rama has owned IO buffers end-to-end this could hand ownership over instead.
 type BytesStatusSink = Arc<dyn Fn(&[u8]) -> TcpDeliverStatus + Send + Sync + 'static>;
-/// UDP datagram sink. Carries the per-datagram peer in addition to
-/// the payload — see [`crate::Datagram`] for the direction-dependent
-/// meaning of `peer`.
-type DatagramSink = Arc<dyn Fn(Datagram) + Send + Sync + 'static>;
 type ClosedSink = Arc<dyn Fn() + Send + Sync + 'static>;
 type DemandSink = Arc<dyn Fn() + Send + Sync + 'static>;
 type UdpDemandSink = Arc<dyn Fn(u64) + Send + Sync + 'static>;
@@ -629,6 +626,26 @@ where
     ) -> SessionFlowAction<TransparentProxyUdpSession>
     where
         OnDatagram: Fn(Datagram) + Send + Sync + 'static,
+        OnClosed: Fn() + Send + Sync + 'static,
+        OnDemand: Fn(u64) + Send + Sync + 'static,
+    {
+        self.new_udp_session_with_sink(
+            meta,
+            move |reply| on_server_datagram(reply.into_owned()),
+            on_client_read_demand,
+            on_server_closed,
+        )
+    }
+
+    fn new_udp_session_with_sink<OnDatagram, OnClosed, OnDemand>(
+        &self,
+        meta: TransparentProxyFlowMeta,
+        on_server_datagram: OnDatagram,
+        on_client_read_demand: OnDemand,
+        on_server_closed: OnClosed,
+    ) -> SessionFlowAction<TransparentProxyUdpSession>
+    where
+        OnDatagram: Fn(UdpReply<'_>) + Send + Sync + 'static,
         OnClosed: Fn() + Send + Sync + 'static,
         OnDemand: Fn(u64) + Send + Sync + 'static,
     {
@@ -2097,7 +2114,7 @@ async fn new_udp_session_flow_action<OnDatagram, OnClosed, OnDemand, H>(
     handler: H,
 ) -> SessionFlowAction<TransparentProxyUdpSession>
 where
-    OnDatagram: Fn(Datagram) + Send + Sync + 'static,
+    OnDatagram: Fn(UdpReply<'_>) + Send + Sync + 'static,
     OnClosed: Fn() + Send + Sync + 'static,
     OnDemand: Fn(u64) + Send + Sync + 'static,
     H: TransparentProxyHandler,
@@ -2186,33 +2203,18 @@ where
     #[cfg(feature = "dial9")]
     let byte_counters = Arc::new(UdpFlowByteCounters::default());
     #[cfg(feature = "dial9")]
-    let on_server_datagram_with_idle: DatagramSink = {
-        let egress_byte_counters = byte_counters.clone();
-        let idle_notify_for_egress = idle_notify.clone();
-        let inner: DatagramSink = Arc::new(on_server_datagram);
-        Arc::new(move |d| {
-            // This wrapper sits inside `guarded_datagram_sink`, so suppressed
-            // post-close callbacks do not inflate the delivered byte total.
-            egress_byte_counters.record_out(d.payload.len());
+    let egress_byte_counters = byte_counters.clone();
+    let idle_notify_for_egress = idle_notify.clone();
+    let datagram_sink = guarded_datagram_sink(
+        callback_active.clone(),
+        move |reply| {
+            #[cfg(feature = "dial9")]
+            egress_byte_counters.record_out(reply.parts().0.len());
             if let Some(notify) = idle_notify_for_egress.as_ref() {
                 notify.notify_one();
             }
-            inner(d);
-        })
-    };
-    #[cfg(not(feature = "dial9"))]
-    let on_server_datagram_with_idle: DatagramSink = if let Some(notify) = idle_notify.clone() {
-        let inner: DatagramSink = Arc::new(on_server_datagram);
-        Arc::new(move |d| {
-            notify.notify_one();
-            inner(d);
-        })
-    } else {
-        Arc::new(on_server_datagram)
-    };
-    let datagram_sink: DatagramSink = guarded_datagram_sink(
-        callback_active.clone(),
-        on_server_datagram_with_idle,
+            on_server_datagram(reply);
+        },
         udp_egress_dropped_closed,
     );
     let closed_sink: ClosedSink =
@@ -2832,19 +2834,22 @@ fn guarded_udp_demand_sink(
     })
 }
 
-/// Datagram sink under the callback-gate invariant.
+/// Datagram sink under the callback-gate invariant. Lossy writes never wait to enter.
 fn guarded_datagram_sink(
     callback_active: Arc<parking_lot::Mutex<bool>>,
-    user_datagram_sink: DatagramSink,
+    user_datagram_sink: impl Fn(UdpReply<'_>) + Send + Sync + 'static,
     dropped_closed: Arc<AtomicU64>,
-) -> DatagramSink {
-    Arc::new(move |datagram: Datagram| {
-        let active = callback_active.lock();
+) -> UdpReplySink {
+    Arc::new(move |reply| {
+        let Some(active) = callback_active.try_lock() else {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        };
         if !*active {
             dropped_closed.fetch_add(1, Ordering::Relaxed);
-            return;
+            return Err(rama_udp::DatagramError::Closed);
         }
-        user_datagram_sink(datagram);
+        user_datagram_sink(reply);
+        Ok(())
     })
 }
 

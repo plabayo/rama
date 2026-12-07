@@ -17,6 +17,8 @@ enum UdpDropCause: Int, CaseIterable, Sendable {
     case writerOrphan
     /// Reply that reached a closing or closed pump.
     case writerClosed
+    /// A borrowed reply arrived while the writer inbox was being mutated.
+    case writerContention
     /// Kernel read suffix beyond the per-flow staging item cap.
     case stagingFlowItems
     /// Kernel read suffix beyond the per-flow staging byte cap.
@@ -39,6 +41,7 @@ enum UdpDropCause: Int, CaseIterable, Sendable {
         case .writerEmpty: return "writerEmpty"
         case .writerOrphan: return "writerOrphan"
         case .writerClosed: return "writerClosed"
+        case .writerContention: return "writerContention"
         case .stagingFlowItems: return "stagingFlowItems"
         case .stagingFlowBytes: return "stagingFlowBytes"
         case .stagingGenerationItems: return "stagingGenerationItems"

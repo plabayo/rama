@@ -24,6 +24,17 @@ pub const MAX_UDP_PAYLOAD_IPV4: usize = 65_507;
 /// This is an implementation ceiling, not a path MTU.
 pub const MAX_UDP_PAYLOAD_IPV6: usize = 65_527;
 
+#[inline(always)]
+pub(crate) fn validate_slots(buffers: usize, metadata: usize) -> Result<(), DatagramError> {
+    if buffers != metadata {
+        return Err(DatagramError::ReceiveSlotMismatch { buffers, metadata });
+    }
+    if buffers == 0 {
+        return Err(DatagramError::EmptyReceiveBatch);
+    }
+    Ok(())
+}
+
 /// Receive time together with the clock domain used by its producer.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 #[non_exhaustive]
@@ -75,6 +86,11 @@ pub struct DatagramMetadata {
     pub original_destination: Option<SocketAddress>,
     /// Index of the interface on which the datagram was received.
     pub interface_index: Option<u32>,
+    /// Kernel mark reported per datagram (including zero) when [`DatagramCapabilities::receive_mark`]
+    /// is available at runtime. A coalesced entry carries one mark.
+    /// [`rama_net::socket::SocketOptions::mark`](https://docs.rs/rama-net/latest/rama_net/socket/opts/struct.SocketOptions.html#structfield.mark)
+    /// is the compile-time-gated socket-wide send default.
+    pub mark: Option<u32>,
     /// Received ECN codepoint, or `None` when the platform did not report it.
     ///
     /// `Some(EcnCodepoint::NotEct)` is deliberately distinct from unavailable.
@@ -121,6 +137,7 @@ impl DatagramMetadata {
             local: unspecified,
             original_destination: None,
             interface_index: None,
+            mark: None,
             ecn: None,
             timestamp: None,
             truncated: false,
@@ -144,6 +161,7 @@ impl DatagramMetadata {
     /// Every consumer that inspects, segments or forwards a receive uses this one check, so
     /// they agree on which entries are usable. Receives report a segment size only for a
     /// coalesced group, so one of at least `len` is invalid, as for a segmented send.
+    #[inline]
     pub fn validate(&self, capacity: usize) -> Result<(), InvalidDatagramMetadata> {
         if self.truncated {
             return Err(InvalidDatagramMetadata::Truncated);
@@ -237,6 +255,11 @@ pub struct DatagramCapabilities {
     pub receive_interface: bool,
     /// Whether transparent-proxy original destinations are reported.
     pub receive_original_destination: bool,
+    /// Whether kernel packet-mark metadata is enabled.
+    pub receive_mark: bool,
+    /// Whether explicitly marked sends are supported. Native sockets probe this at setup
+    /// under the setup credentials; the kernel checks permissions again on each send.
+    pub send_mark: bool,
     /// Whether receive timestamps are reported.
     pub receive_timestamp: bool,
     /// Whether receive truncation is detected instead of silently discarded.
@@ -256,6 +279,7 @@ impl DatagramCapabilities {
 
     /// Whether this snapshot provides `feature`.
     #[must_use]
+    #[inline(always)]
     pub const fn supports(self, feature: DatagramFeature) -> bool {
         match feature {
             DatagramFeature::SendEcn => self.send_ecn,
@@ -265,6 +289,8 @@ impl DatagramCapabilities {
             DatagramFeature::ReceiveLocalIp => self.receive_local_ip,
             DatagramFeature::ReceiveInterface => self.receive_interface,
             DatagramFeature::ReceiveOriginalDestination => self.receive_original_destination,
+            DatagramFeature::ReceiveMark => self.receive_mark,
+            DatagramFeature::SendMark => self.send_mark,
             DatagramFeature::ReceiveTimestamp => self.receive_timestamp,
             DatagramFeature::ReceiveTruncation => self.receive_truncation,
             DatagramFeature::PreventFragmentation => !self.may_fragment,
@@ -292,6 +318,8 @@ impl DatagramCapabilities {
             receive_local_ip: false,
             receive_interface: false,
             receive_original_destination: false,
+            receive_mark: false,
+            send_mark: false,
             receive_timestamp: false,
             receive_truncation: false,
         }
@@ -322,6 +350,10 @@ pub enum DatagramFeature {
     ReceiveInterface,
     /// Receiving a transparent-proxy original destination.
     ReceiveOriginalDestination,
+    /// Receiving the kernel packet mark.
+    ReceiveMark,
+    /// Selecting a mark for one send.
+    SendMark,
     /// Receiving a packet timestamp.
     ReceiveTimestamp,
     /// Detecting truncated datagrams.
@@ -342,6 +374,8 @@ impl fmt::Display for DatagramFeature {
             Self::ReceiveLocalIp => "local destination metadata",
             Self::ReceiveInterface => "receive interface metadata",
             Self::ReceiveOriginalDestination => "original destination metadata",
+            Self::ReceiveMark => "receive packet marks",
+            Self::SendMark => "send packet marks",
             Self::ReceiveTimestamp => "receive timestamps",
             Self::ReceiveTruncation => "receive truncation detection",
             Self::PreventFragmentation => "IP fragmentation prevention",
@@ -675,6 +709,8 @@ mod tests {
             DatagramFeature::ReceiveLocalIp,
             DatagramFeature::ReceiveInterface,
             DatagramFeature::ReceiveOriginalDestination,
+            DatagramFeature::ReceiveMark,
+            DatagramFeature::SendMark,
             DatagramFeature::ReceiveTimestamp,
             DatagramFeature::ReceiveTruncation,
             DatagramFeature::PreventFragmentation,
@@ -695,6 +731,8 @@ mod tests {
             receive_local_ip: true,
             receive_interface: true,
             receive_original_destination: true,
+            receive_mark: true,
+            send_mark: true,
             receive_timestamp: true,
             receive_truncation: true,
             max_send_segments: 2,

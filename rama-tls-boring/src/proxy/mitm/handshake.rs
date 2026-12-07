@@ -44,6 +44,12 @@ use crate::{
     type_conversion::peer_certificate_chain,
 };
 
+pub(super) enum EgressConfig {
+    Direct,
+    Relay(client::TlsConnectorData),
+    Caller(client::TlsConnectorData),
+}
+
 struct Snapshot {
     cert: X509,
     version: Option<SslVersion>,
@@ -111,6 +117,8 @@ where
     /// settings, but the relay's client-auth policy remains authoritative.
     /// With no policy, upstream client-certificate requests are rejected.
     /// Configured server verification and pins are preserved.
+    /// Caller-supplied native verification settings are opaque to the relay,
+    /// so they cannot attest an upstream name for HTTP authority checks.
     ///
     /// Ingress authentication disables ingress resumption. Preselected egress
     /// sessions are rejected, so authentication cannot be skipped or shared across flows.
@@ -119,6 +127,7 @@ where
     /// Dropping this future drops in-flight policy futures and the supplied I/O.
     /// Callers retain ownership when supplying borrowed I/O. Detached work spawned
     /// by a policy remains that policy's responsibility.
+    #[inline(always)]
     pub async fn handshake<Ingress, Egress>(
         &self,
         input: BridgeIo<Ingress, Egress>,
@@ -128,15 +137,25 @@ where
         Ingress: Io + Unpin + extensions::ExtensionsRef,
         Egress: Io + Unpin + extensions::ExtensionsRef,
     {
-        let handshake = self.handshake_inner(input, connector_data);
+        let config = connector_data.map_or(EgressConfig::Direct, EgressConfig::Caller);
+        self.handshake_with_config(input, config).await
+    }
+
+    pub(super) async fn handshake_with_config<Ingress, Egress>(
+        &self,
+        input: BridgeIo<Ingress, Egress>,
+        config: EgressConfig,
+    ) -> Result<BridgeIo<TlsStream<Ingress>, TlsStream<Egress>>, TlsMitmRelayError>
+    where
+        Ingress: Io + Unpin + extensions::ExtensionsRef,
+        Egress: Io + Unpin + extensions::ExtensionsRef,
+    {
+        let handshake = self.handshake_inner(input, config);
         match self.handshake_timeout {
             Some(deadline) => tokio::time::timeout(deadline, handshake)
                 .await
-                .map_err(|error| TlsMitmRelayError {
-                    kind: TlsMitmRelayErrorKind::Timeout,
-                    connector_target: None,
-                    sni: None,
-                    inner: error.into(),
+                .map_err(|error| {
+                    TlsMitmRelayError::new(TlsMitmRelayErrorKind::Timeout, error, None, None)
                 })?,
             None => handshake.await,
         }
@@ -178,7 +197,7 @@ where
     async fn handshake_inner<Ingress, Egress>(
         &self,
         input: BridgeIo<Ingress, Egress>,
-        connector_data: Option<client::TlsConnectorData>,
+        config: EgressConfig,
     ) -> Result<BridgeIo<TlsStream<Ingress>, TlsStream<Egress>>, TlsMitmRelayError>
     where
         Ingress: Io + Unpin + extensions::ExtensionsRef,
@@ -191,35 +210,37 @@ where
             .cloned()
             .or_else(|| self.client_auth.clone())
             .map(|policy| (policy, input.extensions().clone()));
-        let mut data = if let Some(data) = connector_data {
-            data
-        } else {
-            let target = input
-                .extensions()
-                .get_ref::<ConnectorTarget>()
-                .map(|target| &target.0);
-            let auth = self.egress_server_auth_ref();
-            let config = super::egress::tls_client_config(
-                None,
-                super::egress::server_name(None, target, auth)
-                    .context("tls mitm relay: resolve direct egress server name")
-                    .map_err(TlsMitmRelayError::config)?,
-                self.keylog_intent.clone(),
-                auth,
-            );
-            let verification = self
-                .egress_server_trust
-                .server_verification_async(config.as_extensions())
-                .await
-                .context("tls mitm relay: acquire direct egress server verification")
-                .map_err(TlsMitmRelayError::config)?;
-            client::TlsConnectorData::from_client_config(
-                &config,
-                verification.as_ref(),
-                &self.egress_server_trust,
-            )
-            .context("tls mitm relay: build direct egress connector data")
-            .map_err(TlsMitmRelayError::config)?
+        let relay_configured = !matches!(&config, EgressConfig::Caller(_));
+        let mut data = match config {
+            EgressConfig::Relay(data) | EgressConfig::Caller(data) => data,
+            EgressConfig::Direct => {
+                let target = input
+                    .extensions()
+                    .get_ref::<ConnectorTarget>()
+                    .map(|target| &target.0);
+                let auth = self.egress_server_auth_ref();
+                let config = super::egress::tls_client_config(
+                    None,
+                    super::egress::server_name(None, target, auth)
+                        .context("tls mitm relay: resolve direct egress server name")
+                        .map_err(TlsMitmRelayError::config)?,
+                    self.keylog_intent.clone(),
+                    auth,
+                );
+                let verification = self
+                    .egress_server_trust
+                    .server_verification_async(config.as_extensions())
+                    .await
+                    .context("tls mitm relay: acquire direct egress server verification")
+                    .map_err(TlsMitmRelayError::config)?;
+                client::TlsConnectorData::from_client_config(
+                    &config,
+                    verification.as_ref(),
+                    &self.egress_server_trust,
+                )
+                .context("tls mitm relay: build direct egress connector data")
+                .map_err(TlsMitmRelayError::config)?
+            }
         };
         if data.ech_required
             || data.has_target_ech()
@@ -260,6 +281,12 @@ where
                 "tls mitm client auth: preselected egress sessions can bypass authentication",
             )));
         }
+        // The relay's own native configuration enforces the name with BoringSSL.
+        // A caller can disable that check or override the native verifier, but when
+        // Rama installs the platform verifier it always checks the supplied name.
+        let verifies_server_name = data.uses_platform_server_verification()
+            || (relay_configured
+                && data.server_verify_mode == rama_tls::client::ServerVerifyMode::Auto);
         let server_name = data.server_name.clone();
         let store_chain = data.store_server_certificate_chain;
         // The ingress answers its client as the origin answers the egress.
@@ -354,7 +381,7 @@ where
                     .serve(TlsMitmClientAuthInput {
                         request,
                         extensions,
-                        server_name,
+                        server_name: server_name.clone(),
                         server_certificate: snapshot.cert.clone(),
                     })
                     .await
@@ -486,6 +513,13 @@ where
             }
             egress.extensions().insert(params);
         }
+        let authenticated_name =
+            server_name.filter(|_| verifies_server_name && !egress.ssl_ref().session_reused());
+        egress
+            .extensions()
+            .insert(rama_tls::client::TlsServerAuthentication(
+                authenticated_name,
+            ));
         let ingress = TlsStream::new(ingress);
         ingress.extensions().insert(ingress_params);
         for extensions in [ingress.extensions(), egress.extensions()] {

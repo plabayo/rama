@@ -185,7 +185,7 @@ impl ClientHelloAssembly {
     fn read_header(&mut self) -> Result<(), CaptureError> {
         let length = client_hello_message_size(&self.buffer[..HEADER], self.max_message)
             .map_err(|error| match error {
-                ClientHelloMessageError::Invalid => CaptureError::Malformed("expected ClientHello"),
+                ClientHelloMessageError::Invalid => CaptureError::InvalidClientHelloHeader,
                 ClientHelloMessageError::TooLarge => {
                     CaptureError::LimitExceeded("ClientHello bytes")
                 }

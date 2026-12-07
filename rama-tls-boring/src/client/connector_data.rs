@@ -497,6 +497,12 @@ impl TlsConnectorData {
         Ok(())
     }
 
+    /// Whether preparing this connector installs Rama's name-enforcing platform verifier.
+    #[inline(always)]
+    pub(crate) fn uses_platform_server_verification(&self) -> bool {
+        self.server_verify_mode == ServerVerifyMode::Auto && self.platform_verifier.is_some()
+    }
+
     /// Prepare one TLS session, including peer identity verification and certificate pins.
     /// The caller selects its transport and starts the handshake. A transport
     /// requiring a stored session must supply it before emitting handshake output.

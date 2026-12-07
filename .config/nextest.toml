@@ -1,5 +1,11 @@
 # cargo test and nextest select the same tests: harness-only targets have `test = false` in
-# their manifests and heavy tests are `#[ignore]`d. This file only tunes how CI schedules them.
+# their manifests and heavy tests are `#[ignore]`d.
+
+experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.trybuild-without-rustc-wrapper]
+command = ["env", "RUSTC_WRAPPER="]
+target-runner = "within-wrapper"
 
 # Nested Cargo builds share the trybuild target directory. Queue these tests before
 # their timeout starts so waiting for a build lock cannot consume that budget.
@@ -39,3 +45,13 @@ filter = """
 """
 slow-timeout = { period = "60s", terminate-after = 20 }
 test-group = "trybuild"
+
+[[profile.ci.scripts]]
+# These small compile-fail tests can invoke rustc directly and avoid sccache
+# server startup failures in their nested Cargo builds.
+platform = { host = "cfg(unix)" }
+filter = """
+(package(rama-utils) & binary(include_dir_no_compile))
+| (package(rama-utils) & binary(nonzero) & test(=nonzero_rejects_zero_and_runtime_values))
+"""
+run-wrapper = "trybuild-without-rustc-wrapper"

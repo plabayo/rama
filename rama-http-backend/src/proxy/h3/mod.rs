@@ -98,12 +98,64 @@ pub struct Http3MitmRelay<M = DefaultMiddleware, P = bool, D = HttpDatagramRelay
     error_response: ErrorResponse,
     datagram_relay: D,
     upgrade_fallback: UpgradeFallback,
-    authority: Option<BoundAuthority<P>>,
+    authority: Option<AuthorityBinding<P>>,
     scope: WeakScope,
     ingress: Config,
     egress: Config,
     settings_timeout: Duration,
     forbidden_trailers: ForbiddenTrailers,
+}
+
+#[derive(Debug, Clone)]
+enum AuthorityBinding<P> {
+    Explicit(BoundAuthority<P>),
+    Egress {
+        policy: P,
+        allow_proxy_connect: bool,
+    },
+}
+
+impl<P: Clone> AuthorityBinding<P> {
+    fn resolve(
+        &self,
+        extensions: &rama_core::extensions::Extensions,
+    ) -> Result<BoundAuthority<P>, BoxError> {
+        use rama_net::{address::HostWithPort, client::ConnectorTarget};
+        use rama_tls::client::TlsServerAuthentication;
+
+        match self {
+            Self::Explicit(authority) => Ok(authority.clone()),
+            Self::Egress {
+                policy,
+                allow_proxy_connect,
+            } => {
+                let name = extensions
+                    .self_get_ref::<TlsServerAuthentication>()
+                    .and_then(|authentication| authentication.0.as_ref())
+                    .ok_or_else(|| {
+                        BoxError::from_static_str(
+                            "HTTP/3 relay egress has no authenticated server identity",
+                        )
+                    })?;
+                let port = extensions
+                    .self_get_ref::<ConnectorTarget>()
+                    .map(|target| target.0.port)
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| {
+                        BoxError::from_static_str("HTTP/3 relay egress has no logical target port")
+                    })?;
+                // The QUIC handshake publishes a clone of the verified name.
+                // Keep its shared domain storage when converting it to a host.
+                let authority = HostWithPort::new(name.clone().into(), port);
+                let binding = BoundAuthority::https(authority, policy.clone());
+                Ok(if *allow_proxy_connect {
+                    binding.with_proxy_connect()
+                } else {
+                    binding
+                })
+            }
+        }
+    }
 }
 
 impl Http3MitmRelay {
@@ -196,7 +248,32 @@ impl<M, P, D> Http3MitmRelay<M, P, D> {
     /// Mismatches return 421 without opening an upstream request stream. When
     /// the authenticated peer is a forward proxy, [`BoundAuthority::with_proxy_connect`]
     /// admits ordinary CONNECT for a separate tunnel destination over that peer.
+    #[inline(always)]
     pub fn with_bound_authority<Q>(self, authority: BoundAuthority<Q>) -> Http3MitmRelay<M, Q, D> {
+        self.with_authority_binding(AuthorityBinding::Explicit(authority))
+    }
+
+    /// Bind HTTPS requests to the authenticated egress identity and logical target port.
+    ///
+    /// The relay closes both legs if the egress connection lacks either fact.
+    /// Enable `allow_proxy_connect` when the authenticated peer is a forward proxy
+    /// that can admit ordinary CONNECT to a separate destination. This replaces
+    /// any authority binding previously configured on this relay.
+    #[must_use]
+    #[inline(always)]
+    pub fn with_egress_bound_authority<Q>(
+        self,
+        policy: Q,
+        allow_proxy_connect: bool,
+    ) -> Http3MitmRelay<M, Q, D> {
+        self.with_authority_binding(AuthorityBinding::Egress {
+            policy,
+            allow_proxy_connect,
+        })
+    }
+
+    #[inline(always)]
+    fn with_authority_binding<Q>(self, authority: AuthorityBinding<Q>) -> Http3MitmRelay<M, Q, D> {
         Http3MitmRelay {
             middleware: self.middleware,
             error_response: self.error_response,
@@ -360,8 +437,6 @@ where
                 Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
             > + Clone,
     {
-        let mut ingress_config = self.ingress.clone();
-        let mut egress_config = self.egress.clone();
         if ingress.side() != Side::Server || egress.side() != Side::Client {
             return Err(BoxError::from_static_str(
                 "HTTP/3 relay requires server ingress and client egress",
@@ -371,6 +446,13 @@ where
             tokio::try_join!(ingress.handshake_confirmed(), egress.handshake_confirmed())
         })
         .await??;
+        let authority = self
+            .authority
+            .as_ref()
+            .map(|binding| binding.resolve(egress.extensions()))
+            .transpose()?;
+        let mut ingress_config = self.ingress.clone();
+        let mut egress_config = self.egress.clone();
         // Both handshakes are confirmed and the ingress server holds requests until then.
         if ingress.early_data() != EarlyData::Unavailable
             || egress.early_data() != EarlyData::Unavailable
@@ -511,11 +593,10 @@ where
             self.middleware.clone(),
             RemoveResponseHeaderLayer::hop_by_hop(),
             ValidateRequestHeaderLayer::custom(
-                self.authority.clone().map(BoundAuthority::for_forwarding),
+                authority.clone().map(BoundAuthority::for_forwarding),
             ),
         )
             .layer(Http3EgressService::new(sender, egress_extensions));
-        let authority = self.authority.clone();
         let trailers = self.forbidden_trailers.clone();
         let error_response = self.error_response.clone();
         let service = RamaHttpService::new(service_fn(move |request: Request| {

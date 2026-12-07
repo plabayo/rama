@@ -316,10 +316,30 @@ pub fn scope_cidrs(scopes: IpScopes) -> Vec<IpNet> {
     out
 }
 
+/// Whether an address is in an IPv6 scope whose zone is a single interface or link
+/// (RFC 4007 §6). An interface index can identify the zone for link-local unicast
+/// and for interface-local and link-local multicast.
+#[must_use]
+#[inline(always)]
+pub const fn has_interface_zone(ip: IpAddr) -> bool {
+    let IpAddr::V6(ip) = ip else { return false };
+    ip.is_unicast_link_local() || matches!(ip.segments()[0] & 0xff0f, 0xff01 | 0xff02)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::address::ip::private::is_private_ip;
+
+    #[test]
+    fn only_interface_and_link_scopes_have_interface_zones() {
+        for address in ["fe80::1", "febf::1", "ff01::1", "ff02::1", "ff12::1"] {
+            assert!(has_interface_zone(address.parse().unwrap()), "{address}");
+        }
+        for address in ["fec0::1", "ff05::1", "ff0e::1", "::1", "169.254.0.1"] {
+            assert!(!has_interface_zone(address.parse().unwrap()), "{address}");
+        }
+    }
 
     /// The scope classifier must agree with the existing `is_private_ip` bool:
     /// non-global iff private. This pins `ip_scope` against the trusted

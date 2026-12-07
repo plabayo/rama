@@ -23,7 +23,13 @@
 //!
 //! ```sh
 //! cargo bench --bench quic_handshake --features quic,boring,crypto
+//! RAMA_MITM_P99=1 cargo bench --bench quic_handshake --features quic,boring,crypto,test-utils,http-backend -- mitm
 //! ```
+//!
+//! The MITM cases use in-memory datagrams on a current-thread runtime to include
+//! both legs in allocation counts. The QUIC cases report time to the first reply
+//! or refusal. The HTTP/3 cases report time for eight concurrent requests after
+//! the QUIC connections are established.
 #![expect(clippy::unwrap_used, reason = "benchmark failures must fail the run")]
 
 use std::{
@@ -621,4 +627,311 @@ fn established_rtt(bencher: divan::Bencher, case: &str) {
             / window,
         window,
     );
+}
+
+#[cfg(feature = "test-utils")]
+mod mitm {
+    use super::*;
+    #[cfg(feature = "http-backend")]
+    use rama::http::{
+        Body, Request, Response, StatusCode,
+        core::h3::{client, connection::Config, server},
+        layer::validate_request::BoundAuthority,
+        proxy::h3::Http3MitmRelay,
+    };
+    use rama::{
+        Layer, Service,
+        crypto::dep::boring::{pkey::PKey, x509::X509},
+        extensions::ExtensionsRef,
+        io::Bridge,
+        net::client::ConnectorTarget,
+        quic::{
+            proto::VarInt,
+            proxy::{PeekQuicClientHelloService, QuicMitmRelay, QuicRelay},
+        },
+        tls::{boring::proxy::cert_issuer::StaticBoringMitmCertIssuer, client::ServerVerifyMode},
+        udp::test_utils::MemoryDatagramSocket,
+        utils::collections::NonEmptyVec,
+    };
+
+    fn runtime() -> Runtime {
+        Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    struct Fixture {
+        server: ServerConfig,
+        client: ClientConfig,
+        origin_tls: TlsClientConfig,
+        issuer: StaticBoringMitmCertIssuer,
+    }
+
+    impl Fixture {
+        fn new(case: &str, alpn: SmallVec<[ApplicationProtocol; 2]>) -> Self {
+            let certificate = |alpn| {
+                let ca = CertificateAuthorityData::generate(SelfSignedCaConfig::default()).unwrap();
+                let leaf = ServerAuthData::new_issued_by(&ca, Default::default()).unwrap();
+                let trust = TlsClientConfig::new()
+                    .with_alpn(alpn)
+                    .try_with_server_trust_anchors([ca.certificate_chain()[0].clone()])
+                    .unwrap();
+                (leaf, trust)
+            };
+            let (origin, mut origin_tls) = certificate(alpn.clone());
+            let (issued, client_tls) = certificate(alpn.clone());
+            if case == "verify-disabled" {
+                origin_tls.set_server_verify(ServerVerifyMode::Disable);
+            }
+            if case == "untrusted-origin" {
+                origin_tls = client_tls.clone();
+            }
+            let server = ServerConfig::try_from_rama_tls_with_provider(
+                &TlsServerConfig::new()
+                    .with_alpn(alpn)
+                    .with_server_auth(origin),
+                TlsOptions::default(),
+                &BoringTlsProvider::new(),
+            )
+            .unwrap();
+            let client = ClientConfig::try_from_rama_tls_with_provider(
+                &client_tls,
+                TlsOptions::default(),
+                &BoringTlsProvider::new(),
+            )
+            .unwrap();
+            let issuer = StaticBoringMitmCertIssuer::new(
+                NonEmptyVec::try_from(
+                    issued
+                        .cert_chain
+                        .iter()
+                        .map(|cert| X509::from_der(cert).unwrap())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                PKey::private_key_from_der(issued.private_key.secret_der()).unwrap(),
+            );
+            Self {
+                server,
+                client,
+                origin_tls,
+                issuer,
+            }
+        }
+
+        fn first_response(&self, runtime: &Runtime, case: &str) -> Duration {
+            let start = Instant::now();
+            runtime.block_on(async {
+                let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                let capacity = rama::utils::macros::nonzero!(64);
+                let (client, ingress) =
+                    MemoryDatagramSocket::pair(address(24560), address(24561), capacity);
+                let (egress, origin) =
+                    MemoryDatagramSocket::pair(address(24562), address(24563), capacity);
+                ingress
+                    .extensions()
+                    .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+                let client = Endpoint::build(WeakScope::detached())
+                    .with_datagram_socket(client)
+                    .unwrap();
+                let origin = Endpoint::build(WeakScope::detached())
+                    .with_server_config(self.server.clone())
+                    .with_datagram_socket(origin)
+                    .unwrap();
+                let fail = case == "untrusted-origin";
+                let code = VarInt::from_u32(0x101);
+                let relay = PeekQuicClientHelloService::new(
+                    BoringTlsProvider::new(),
+                    QuicMitmRelay::new(
+                        self.issuer.clone(),
+                        WeakScope::detached(),
+                        self.origin_tls.clone(),
+                        code,
+                    )
+                    .into_layer(QuicRelay::new(code)),
+                );
+                let serving = relay.serve(Bridge::datagrams(ingress, egress));
+                let requesting = async {
+                    let result = client
+                        .connect_with(self.client.clone(), address(24561), "localhost")
+                        .unwrap()
+                        .await;
+                    if fail {
+                        result.unwrap_err();
+                        return start.elapsed();
+                    }
+                    let connection = result.unwrap();
+                    let (mut send, mut receive) = connection.open_bi().await.unwrap();
+                    send.write_all(PING.as_slice()).await.unwrap();
+                    send.finish().unwrap();
+                    assert_eq!(receive.read_to_end(PING.len()).await.unwrap(), PING);
+                    let elapsed = start.elapsed();
+                    connection.close(0u32, b"done");
+                    elapsed
+                };
+                let responding = async {
+                    let result = origin.accept().await.unwrap().await;
+                    if fail {
+                        result.unwrap_err();
+                        return;
+                    }
+                    let connection = result.unwrap();
+                    let (mut send, mut receive) = connection.accept_bi().await.unwrap();
+                    send.write_all(&receive.read_to_end(PING.len()).await.unwrap())
+                        .await
+                        .unwrap();
+                    send.finish().unwrap();
+                    connection.closed().await;
+                };
+                let (served, response, ()) = timeout(DEADLINE, async {
+                    tokio::join!(serving, requesting, responding)
+                })
+                .await
+                .unwrap();
+                assert_eq!(served.is_err(), fail);
+                response
+            })
+        }
+    }
+
+    #[divan::bench(args = ["verified", "verify-disabled", "untrusted-origin"], sample_count = 300, sample_size = 1)]
+    fn quic_mitm_first_response(bencher: divan::Bencher, case: &str) {
+        let fixture = Fixture::new(case, alpn(false));
+        fixture.first_response(&runtime(), case);
+        if std::env::var_os("RAMA_MITM_P99").is_some() {
+            let mut timings = Vec::with_capacity(400);
+            for _ in 0..400 {
+                timings.push(fixture.first_response(&runtime(), case));
+            }
+            timings.sort_unstable();
+            eprintln!("{case} p99_us={:.2}", timings[395].as_secs_f64() * 1e6);
+        }
+        bencher
+            .with_inputs(runtime)
+            .bench_local_refs(|runtime| fixture.first_response(runtime, case));
+    }
+
+    #[cfg(feature = "http-backend")]
+    impl Fixture {
+        async fn hop(&self, port: u16) -> ([Endpoint; 2], Connection, Connection) {
+            let addr = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let (client, server) = MemoryDatagramSocket::pair(
+                addr(port),
+                addr(port + 1),
+                rama::utils::macros::nonzero!(64),
+            );
+            let client = Endpoint::build(WeakScope::detached())
+                .with_datagram_socket(client)
+                .unwrap();
+            let server = Endpoint::build(WeakScope::detached())
+                .with_server_config(self.server.clone())
+                .with_datagram_socket(server)
+                .unwrap();
+            let (connected, accepted) = tokio::join!(
+                client
+                    .connect_with(
+                        ClientConfig::try_from_rama_tls_with_provider(
+                            &self.origin_tls,
+                            TlsOptions::default(),
+                            &BoringTlsProvider::new(),
+                        )
+                        .unwrap(),
+                        addr(port + 1),
+                        "localhost"
+                    )
+                    .unwrap(),
+                async { server.accept().await.unwrap().await }
+            );
+            ([client, server], connected.unwrap(), accepted.unwrap())
+        }
+
+        fn h3_requests(&self, runtime: &Runtime, case: &str) -> Duration {
+            runtime.block_on(async {
+                let ([_client, _ingress], browser, ingress) = self.hop(24560).await;
+                let ([_egress, _origin], egress, origin) = self.hop(24562).await;
+                let target = ConnectorTarget("endpoint.invalid:443".parse().unwrap());
+                egress.extensions().insert(target);
+                egress
+                    .extensions()
+                    .insert(rama::tls::client::TlsServerAuthentication(Some(
+                        "localhost".parse().unwrap(),
+                    )));
+                let scope = WeakScope::detached();
+                let config = Config::default();
+                let (mut origin, origin_driver) =
+                    server::handshake(origin, config.clone()).unwrap();
+                let (browser, browser_driver) =
+                    client::handshake::<Body, _>(browser, config, scope.clone()).unwrap();
+                let relay = Http3MitmRelay::new(scope);
+                let relay = if case == "derived" {
+                    relay.with_egress_bound_authority(true, false)
+                } else {
+                    relay.with_bound_authority(BoundAuthority::https(
+                        "localhost:443".parse().unwrap(),
+                        true,
+                    ))
+                };
+                let browser_driver = tokio::spawn(browser_driver.run());
+                let origin_driver = tokio::spawn(origin_driver.run());
+                let serving =
+                    tokio::spawn(async move { relay.serve(Bridge::quic(ingress, egress)).await });
+                let responding = async {
+                    for _ in 0..8 {
+                        let (_, response) = origin.accept().await.unwrap().resolve().await.unwrap();
+                        response
+                            .send_response(Response::new(Body::empty()))
+                            .await
+                            .unwrap();
+                    }
+                };
+                let requests = async {
+                    let responses = rama::futures::future::join_all((0..8).map(|_| {
+                        let mut browser = browser.clone();
+                        async move {
+                            let request = Request::builder()
+                                .version(rama::http::Version::HTTP_3)
+                                .uri("https://localhost/")
+                                .body(Body::empty())
+                                .unwrap();
+                            assert_eq!(
+                                browser.send_request(request).await.unwrap().status(),
+                                StatusCode::OK
+                            );
+                        }
+                    }));
+                    responses.await;
+                };
+                let start = Instant::now();
+                timeout(DEADLINE, async { tokio::join!(responding, requests) })
+                    .await
+                    .unwrap();
+                let elapsed = start.elapsed();
+                serving.abort();
+                browser_driver.abort();
+                origin_driver.abort();
+                elapsed
+            })
+        }
+    }
+
+    #[cfg(feature = "http-backend")]
+    #[divan::bench(args = ["explicit", "derived"], sample_count = 300, sample_size = 1)]
+    fn h3_mitm_authority(bencher: divan::Bencher, case: &str) {
+        let fixture = Fixture::new(
+            "verified",
+            [ApplicationProtocol::HTTP_3].into_iter().collect(),
+        );
+        fixture.h3_requests(&runtime(), case);
+        if std::env::var_os("RAMA_MITM_P99").is_some() {
+            let mut timings: Vec<_> = (0..400)
+                .map(|_| fixture.h3_requests(&runtime(), case))
+                .collect();
+            timings.sort_unstable();
+            eprintln!(
+                "{case} h3_batch_p99_us={:.2}",
+                timings[395].as_secs_f64() * 1e6
+            );
+        }
+        bencher
+            .with_inputs(runtime)
+            .bench_local_refs(|runtime| fixture.h3_requests(runtime, case));
+    }
 }

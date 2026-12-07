@@ -40,9 +40,12 @@
 mod connection;
 #[cfg(feature = "boring")]
 pub(crate) use connection::WeakConnection;
+mod handshake;
+pub(crate) use handshake::HandshakeDriverStopped;
+pub use handshake::HandshakeFailure;
 mod endpoint;
 mod gate;
-mod incoming;
+pub(crate) mod incoming;
 mod lifecycle;
 pub(crate) mod queue;
 mod recv_stream;

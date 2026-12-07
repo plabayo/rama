@@ -39,7 +39,7 @@ use rama_net::{
 };
 use rama_udp::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    SendDatagram,
+    SendDatagram, SendDatagramOptions,
 };
 use rama_utils::macros::{generate_set_and_with, nonzero};
 use tokio::{
@@ -583,7 +583,13 @@ impl DatagramSender for ConnectUdpSender {
                 datagram.destination(),
             )));
         }
-        if datagram.segment_size().is_some() {
+        let options = datagram.options();
+        if options.contains(SendDatagramOptions::MARK) {
+            return Poll::Ready(Err(DatagramError::Unsupported(
+                rama_udp::DatagramFeature::SendMark,
+            )));
+        }
+        if options.contains(SendDatagramOptions::SEGMENTATION) {
             return Poll::Ready(Err(DatagramError::TooManySegments { count: 2, max: 1 }));
         }
         rama_udp::ConnectedDatagramSender::poll_send(self, cx, datagram.payload())
@@ -703,6 +709,15 @@ where
             .stats
             .count_from_client(FromClient::Forwarded(copied as u64));
         Poll::Ready(Ok(1))
+    }
+
+    #[inline(always)]
+    fn poll_discard(
+        &mut self,
+        cx: &mut Context<'_>,
+        _limit: std::num::NonZeroUsize,
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.poll_payload(cx).map_ok(|_| 1)
     }
 
     fn capabilities(&self) -> DatagramCapabilities {

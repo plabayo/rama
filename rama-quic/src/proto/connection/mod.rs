@@ -317,6 +317,8 @@ pub(crate) struct Connection {
     early_packets: early_packets::EarlyPackets,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
+    /// Whether a peer close arrived under Handshake or 1-RTT keys.
+    pub(crate) protected_peer_close: bool,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
     packet_number_filter: PacketNumberFilter,
 
@@ -517,6 +519,7 @@ impl Connection {
             authentication_failures: 0,
             early_packets: Default::default(),
             error: None,
+            protected_peer_close: false,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
                 false => PacketNumberFilter::new(&mut rng),

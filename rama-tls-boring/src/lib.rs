@@ -42,15 +42,6 @@ mod keylog_lease;
 
 mod handshake_error;
 
-pub mod types {
-    //! common tls types
-    #[doc(inline)]
-    pub use ::rama_tls::{
-        CipherSuite, CompressionAlgorithm, ECPointFormat, ExtensionId, ProtocolVersion,
-        SecureTransport, SignatureScheme, SupportedGroup, client,
-    };
-}
-
 pub mod core {
     //! Re-export of the [`rama-boring`] crate.
     //!
