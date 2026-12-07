@@ -327,6 +327,21 @@ async fn check_malformed_control_streams_close_connection_and_wake_accept(in_mem
             Code::H3_FRAME_ERROR,
         ),
         (
+            "CANCEL_PUSH with trailing payload",
+            &[&[0, 4, 0, 3, 2, 0, 0]],
+            Code::H3_FRAME_ERROR,
+        ),
+        (
+            "GOAWAY with trailing payload",
+            &[&[0, 4, 0, 7, 2, 0, 0]],
+            Code::H3_FRAME_ERROR,
+        ),
+        (
+            "MAX_PUSH_ID with trailing payload",
+            &[&[0, 4, 0, 0x0d, 2, 0, 0]],
+            Code::H3_FRAME_ERROR,
+        ),
+        (
             "PRIORITY_UPDATE for a push never promised",
             &[&[0, 4, 0, 0x80, 0x0f, 0x07, 0x01, 4, 0, b'u', b'=', b'1']],
             Code::H3_ID_ERROR,

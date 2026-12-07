@@ -1687,6 +1687,35 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_pseudo_headers_are_malformed() {
+        let extended_connect = [
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/chat"),
+            (":protocol", "websocket"),
+        ];
+        request_head(fields(&extended_connect), true).unwrap();
+        for (index, &field) in extended_connect.iter().enumerate() {
+            let mut head = extended_connect.to_vec();
+            head.insert(index + 1, field);
+            let error = request_head(fields(&head), true).unwrap_err();
+            assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{}", field.0);
+            assert_eq!(error.scope(), ErrorScope::Stream);
+        }
+
+        let error = response(fields(&[(":status", "200"), (":status", "204")])).unwrap_err();
+        assert_eq!(error.code(), Code::H3_MESSAGE_ERROR);
+        assert_eq!(error.scope(), ErrorScope::Stream);
+
+        for field in extended_connect.into_iter().chain([(":status", "200")]) {
+            let error = trailers(fields(&[field])).unwrap_err();
+            assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{}", field.0);
+            assert_eq!(error.scope(), ErrorScope::Stream);
+        }
+    }
+
+    #[test]
     fn request_paths_and_connect() {
         for path in ["/", "//double/slash", "/?query=1"] {
             let req = request(fields(&[

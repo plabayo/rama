@@ -256,6 +256,83 @@ async fn receive_settings_defers_output_and_finishes_with_one_observed_settings_
 }
 
 #[tokio::test(start_paused = true)]
+async fn control_fin_reports_truncation_before_and_after_settings() {
+    tokio::time::timeout(LIMIT, async {
+        for staged in [false, true] {
+            for (wire, expected) in [
+                (&b"\x00\x04\x00"[..], Code::H3_CLOSED_CRITICAL_STREAM),
+                (&b"\x00\x04\x02\x06"[..], Code::H3_FRAME_ERROR),
+                (&b"\x00\x04\x00\x07\x40"[..], Code::H3_FRAME_ERROR),
+                (&b"\x00\x04\x00\x07\x02\x40"[..], Code::H3_FRAME_ERROR),
+                (&b"\x00\x04\x00\x40\x41\x02\x00"[..], Code::H3_FRAME_ERROR),
+            ] {
+                let pair = Pair::in_memory(None, None).await;
+                let mut control = pair.client.open_uni().await.unwrap();
+                control.write_all(wire).await.unwrap();
+                control.finish().unwrap();
+
+                let config = Config::default();
+                let server = if staged {
+                    server::receive_settings(pair.server.clone(), &config)
+                        .await
+                        .and_then(|received| received.into_connection(config))
+                } else {
+                    server::handshake(pair.server.clone(), config)
+                };
+                let error = match server {
+                    Ok((_server, driver)) => driver.run().await.unwrap_err(),
+                    Err(error) => error,
+                };
+                assert_eq!(error.code(), expected, "staged: {staged}, wire: {wire:?}");
+                assert_eq!(
+                    Error::from_transport(&pair.client.closed().await).code(),
+                    expected
+                );
+                pair.close().await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsupported_extension_streams_are_stopped_without_a_consumer() {
+    tokio::time::timeout(LIMIT, async {
+        for observation in [None, Some(Default::default())] {
+            let pair = Pair::in_memory(None, None).await;
+            let config = Config {
+                max_pending_uni_streams: 3,
+                observation,
+                ..Config::default()
+            };
+            let (server, driver) = server::handshake(pair.server.clone(), config).unwrap();
+            let driver = spawn(driver.run());
+
+            let mut control = pair.client.open_uni().await.unwrap();
+            control.write_all(b"\x00\x04\x00").await.unwrap();
+            server.peer_settings().await.unwrap();
+            for _ in 0..4 {
+                let mut stream = pair.client.open_uni().await.unwrap();
+                let stopped = stream.stopped();
+                stream.write_all(b"\x40\x54\x04payload").await.unwrap();
+                assert_eq!(
+                    stopped.await.unwrap().unwrap().into_inner(),
+                    Code::H3_STREAM_CREATION_ERROR.value()
+                );
+            }
+            assert!(pair.client.close_reason().is_none());
+            pair.client
+                .close(Code::H3_NO_ERROR.value() as u32, b"complete");
+            driver.await.unwrap().unwrap();
+            pair.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn receive_settings_retains_partial_type_and_buffered_duplicate_settings() {
     tokio::time::timeout(LIMIT, async {
         let pair = Pair::in_memory(None, None).await;
