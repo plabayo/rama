@@ -294,7 +294,7 @@ impl<S> Socks5ConnectProxyConnector<S> {
             }
             DnsResolveIpMode::SingleIpV6 => {
                 match dns_resolver.lookup_ipv6_rand(domain.clone()).await {
-                    Some(Ok(addr)) => Host::Address(IpAddr::V6(addr)),
+                    Some(Ok(addr)) => Host::Address(IpAddr::V6(addr.ip)),
                     Some(Err(err)) => {
                         tracing::debug!(?err, "failed to lookup ipv6 addresses for domain");
                         Host::Name(domain)
@@ -310,7 +310,7 @@ impl<S> Socks5ConnectProxyConnector<S> {
             DnsResolveIpMode::Dual | DnsResolveIpMode::DualPreferIpV4 => {
                 crate::dns::race_resolve_dual(dns_resolver, domain.clone(), dns_mode)
                     .await
-                    .map(Host::Address)
+                    .map(|address| Host::Address(address.ip_addr()))
                     .unwrap_or(Host::Name(domain))
             }
         };
@@ -369,7 +369,7 @@ where
             ));
         }
 
-        let target = input.connector_target().ok_or_else(|| {
+        let target = input.connector_authority().ok_or_else(|| {
             ConnectionError::local(
                 BoxError::from_static_str("socks5 proxy connector: destination missing from input"),
                 ConnectionErrorKind::InvalidInput,
@@ -832,7 +832,7 @@ mod tests {
             let io = io.lock().take().unwrap();
             async move {
                 assert_eq!(
-                    input.connector_target().unwrap(),
+                    input.connector_authority().unwrap(),
                     "127.0.0.1:1080".parse().unwrap()
                 );
                 Ok::<_, Infallible>(EstablishedClientConnection {
@@ -847,9 +847,9 @@ mod tests {
         input.extensions.insert(ProxyRoute::Proxy(
             "socks5://127.0.0.1:1080".parse().unwrap(),
         ));
-        input
-            .extensions
-            .insert(ConnectorTarget("alternative.example:8443".parse().unwrap()));
+        input.extensions.insert(ConnectorTarget::Authority(
+            "alternative.example:8443".parse().unwrap(),
+        ));
         let established = tokio::time::timeout(Duration::from_secs(2), connector.connect(input))
             .await
             .unwrap()

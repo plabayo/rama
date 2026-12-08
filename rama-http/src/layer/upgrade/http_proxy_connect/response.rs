@@ -3,7 +3,7 @@ use crate::{
     service::web::response::IntoResponse as _,
 };
 use rama_core::{Service, extensions::Extensions, telemetry::tracing};
-use rama_net::{ConnectorTargetInputExt, Protocol, client::ConnectorTarget};
+use rama_net::{ConnectorTargetInputExt, Protocol};
 
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -40,14 +40,13 @@ where
     async fn serve(&self, req: Request<Body>) -> Result<Self::Output, Self::Error> {
         let extensions = Extensions::new();
 
-        if let Some(authority) = req.connector_target_with_default_port(Protocol::HTTP_DEFAULT_PORT)
-        {
+        if let Some(target) = req.connector_target_with_default_port(Protocol::HTTP_DEFAULT_PORT) {
             tracing::info!(
-                server.address = %authority.host,
-                server.port = authority.port,
+                server.address = %target.host(),
+                server.port = target.port(),
                 "accept CONNECT: insert proxy (connector) target into extensions",
             );
-            extensions.insert(ConnectorTarget(authority));
+            extensions.insert(target);
         } else {
             tracing::error!("http proxy, error extracting connector target");
             return Err(StatusCode::BAD_REQUEST.into_response());

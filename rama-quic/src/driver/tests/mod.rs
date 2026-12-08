@@ -1221,8 +1221,7 @@ async fn two_datagram_readers() {
 
 #[tokio::test]
 async fn ping_reaches_peer() {
-    let endpoint =
-        endpoint_with_config(TransportConfig::default().maybe_with_mtu_discovery_config(None));
+    let endpoint = endpoint_with_config(TransportConfig::default().without_mtu_discovery_config());
     let (client, server) = join!(
         endpoint
             .connect(endpoint.local_addr().unwrap(), "localhost")

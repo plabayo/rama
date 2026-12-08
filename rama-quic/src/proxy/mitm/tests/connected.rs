@@ -75,9 +75,12 @@ async fn connected_relay_publishes_only_a_declared_inner_target() {
             let (client, ingress) = pair();
             let (egress, origin) = pair();
             let inherited = Extensions::new();
-            inherited.insert(ConnectorTarget("outer-proxy.invalid:443".parse().unwrap()));
+            inherited.insert(ConnectorTarget::Authority(
+                "outer-proxy.invalid:443".parse().unwrap(),
+            ));
             ingress.extensions().insert(EgressExtensions(inherited));
-            let route = declared.then(|| ConnectorTarget("declared.invalid:7443".parse().unwrap()));
+            let route = declared
+                .then(|| ConnectorTarget::Authority("declared.invalid:7443".parse().unwrap()));
             if let Some(route) = &route {
                 ingress.extensions().insert(route.clone());
             }

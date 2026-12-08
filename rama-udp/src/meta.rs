@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use rama_core::error::{BoxError, BoxErrorExt as _, ErrorExt as _};
 use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
 
 pub use rama_net::ip::EcnCodepoint;
@@ -31,6 +32,20 @@ pub(crate) fn validate_slots(buffers: usize, metadata: usize) -> Result<(), Data
     }
     if buffers == 0 {
         return Err(DatagramError::EmptyReceiveBatch);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn validate_receive_count(count: usize, slots: usize) -> Result<(), DatagramError> {
+    if count == 0 || count > slots {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            BoxError::from_static_str("invalid UDP receive batch count")
+                .context_field("count", count)
+                .context_field("slots", slots),
+        )
+        .into());
     }
     Ok(())
 }
@@ -124,6 +139,32 @@ impl fmt::Display for InvalidDatagramMetadata {
 
 impl Error for InvalidDatagramMetadata {}
 
+/// A scoped datagram endpoint disagrees with another endpoint or the receive interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatagramInterfaceZoneConflict;
+
+impl fmt::Display for DatagramInterfaceZoneConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("datagram endpoints disagree on the interface zone")
+    }
+}
+
+impl Error for DatagramInterfaceZoneConflict {}
+
+/// Combines interface indices, treating zero as unknown.
+#[inline(always)]
+pub(crate) fn merge_interfaces(
+    left: u32,
+    right: u32,
+) -> Result<u32, DatagramInterfaceZoneConflict> {
+    match (left, right) {
+        (0, right) => Ok(right),
+        (left, 0) => Ok(left),
+        (left, right) if left == right => Ok(left),
+        _ => Err(DatagramInterfaceZoneConflict),
+    }
+}
+
 impl DatagramMetadata {
     /// Construct an empty metadata slot to be filled by a receive operation.
     #[must_use]
@@ -152,8 +193,12 @@ impl DatagramMetadata {
     /// [`truncated`]: Self::truncated
     #[must_use]
     pub fn segment_count(&self) -> usize {
-        self.segment_size
-            .map_or(1, |size| self.len.div_ceil(size.get()).max(1))
+        Self::segment_count_for(self.len, self.segment_size)
+    }
+
+    #[inline(always)]
+    pub(crate) fn segment_count_for(len: usize, segment_size: Option<NonZeroUsize>) -> usize {
+        segment_size.map_or(1, |size| len.div_ceil(size.get()).max(1))
     }
 
     /// Check this receive's metadata against the `capacity`-byte buffer it filled.
@@ -270,10 +315,12 @@ impl DatagramCapabilities {
     /// Return the implementation payload ceiling for `address`'s IP family.
     #[must_use]
     pub const fn max_payload_for(self, address: SocketAddress) -> usize {
-        match address.ip_addr {
-            IpAddr::V4(_) => self.max_payload_ipv4,
-            IpAddr::V6(address) if address.to_ipv4_mapped().is_some() => self.max_payload_ipv4,
-            IpAddr::V6(_) => self.max_payload_ipv6,
+        match address {
+            SocketAddress::V4(_) => self.max_payload_ipv4,
+            SocketAddress::V6(address) if address.ip.to_ipv4_mapped().is_some() => {
+                self.max_payload_ipv4
+            }
+            SocketAddress::V6(_) => self.max_payload_ipv6,
         }
     }
 
@@ -872,5 +919,24 @@ mod tests {
         assert_eq!(raw(WSAEACCES), SendFailure::Datagram);
         assert_eq!(raw(WSAENOBUFS), SendFailure::Datagram);
         assert_eq!(raw(WSAEINVAL), SendFailure::Descriptor);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use rama_net::address::SocketAddressV6;
+
+    #[test]
+    fn datagrams_from_the_same_peer_can_have_different_flow_information() {
+        let ip = "fe80::1".parse().unwrap();
+        let expected = SocketAddress::from(SocketAddressV6::new(ip, 5000, 7, 3));
+        let metadata = DatagramMetadata {
+            peer: SocketAddress::from(SocketAddressV6::new(ip, 5000, 8, 3)),
+            ..DatagramMetadata::empty()
+        };
+        assert!(metadata.is_from(expected));
+        assert!(!metadata.is_from(SocketAddress::from(SocketAddressV6::new(ip, 5000, 8, 4))));
+        assert_ne!(metadata.peer.into_std(), expected.into_std());
     }
 }

@@ -728,7 +728,7 @@ mod mitm {
                     MemoryDatagramSocket::pair(address(24562), address(24563), capacity);
                 ingress
                     .extensions()
-                    .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+                    .insert(ConnectorTarget::Authority("localhost:443".parse().unwrap()));
                 let client = Endpoint::build(WeakScope::detached())
                     .with_datagram_socket(client)
                     .unwrap();
@@ -781,9 +781,9 @@ mod mitm {
                     send.finish().unwrap();
                     connection.closed().await;
                 };
-                let (served, response, ()) = timeout(DEADLINE, async {
+                let (served, response, ()) = std::pin::pin!(timeout(DEADLINE, async {
                     tokio::join!(serving, requesting, responding)
-                })
+                }))
                 .await
                 .unwrap();
                 assert_eq!(served.is_err(), fail);
@@ -847,7 +847,7 @@ mod mitm {
             runtime.block_on(async {
                 let ([_client, _ingress], browser, ingress) = self.hop(24560).await;
                 let ([_egress, _origin], egress, origin) = self.hop(24562).await;
-                let target = ConnectorTarget("endpoint.invalid:443".parse().unwrap());
+                let target = ConnectorTarget::Authority("endpoint.invalid:443".parse().unwrap());
                 egress.extensions().insert(target);
                 egress
                     .extensions()

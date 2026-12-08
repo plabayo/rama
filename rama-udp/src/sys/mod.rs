@@ -20,6 +20,9 @@ use std::os::windows::io::AsSocket;
 
 #[cfg(target_os = "linux")]
 use crate::SendDatagramOptions;
+#[cfg(any(unix, windows))]
+use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
+
 use crate::{DatagramError, EcnCodepoint, SendDatagram, is_datagram_too_large};
 
 #[cfg(any(unix, windows))]
@@ -53,7 +56,6 @@ pub(crate) const BATCH_SIZE: usize = imp::BATCH_SIZE;
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SocketSetup {
-    /// Only set when Rama created and connected a socket it exclusively controls.
     #[cfg(target_os = "linux")]
     pub(crate) fixed_peer: Option<SocketAddr>,
     pub(crate) receive_original_destination: bool,
@@ -207,18 +209,15 @@ where
     }
 }
 
-/// Whether `destination` is the peer a connected socket is fixed to. Such a send names no
-/// destination: some platforms refuse an explicit one on a connected socket.
-#[inline(always)]
+/// Whether the send can use the connected socket's implicit destination.
+#[cfg(any(unix, windows))]
+#[inline]
 pub(crate) fn is_connected_peer(connected: Option<SocketAddr>, destination: SocketAddr) -> bool {
-    let canonical = |address: SocketAddr| match address {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::new(IpAddr::V4(ip), v6.port()),
-            None => address,
-        },
-        SocketAddr::V4(_) => address,
-    };
-    connected.is_some_and(|peer| canonical(peer) == canonical(destination))
+    connected.is_some_and(|peer| {
+        SocketAddress::from_std(peer)
+            .into_canonical_ip_addr()
+            .eq_exact(&SocketAddress::from_std(destination).into_canonical_ip_addr())
+    })
 }
 
 // A receive can report an asynchronous error for an earlier send. Linux sockets

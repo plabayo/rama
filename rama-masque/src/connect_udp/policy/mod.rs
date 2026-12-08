@@ -43,7 +43,7 @@ pub struct ConnectUdpDestination<'a> {
 impl ConnectUdpDestination<'_> {
     /// `address` and every IPv4 address it carries.
     pub fn ip_addrs(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        std::iter::once(self.address.ip_addr).chain(self.embedded.iter().copied().map(IpAddr::V4))
+        std::iter::once(self.address.ip_addr()).chain(self.embedded.iter().copied().map(IpAddr::V4))
     }
 }
 
@@ -170,7 +170,7 @@ impl DestinationScopePolicy {
     /// Whether `ip` is the proxy itself: its socket, or any port on its IP when refused.
     fn is_proxy(self, ip: IpAddr, port: u16, proxy: Option<SocketAddress>) -> bool {
         proxy.is_some_and(|proxy| {
-            proxy == SocketAddress::new(ip, port) || (self.deny_proxy_ip && proxy.ip_addr == ip)
+            proxy.ip_addr() == ip && (self.deny_proxy_ip || proxy.port() == port)
         })
     }
 
@@ -181,11 +181,11 @@ impl DestinationScopePolicy {
 
 impl ConnectUdpPolicy for DestinationScopePolicy {
     fn allows(&self, destination: &ConnectUdpDestination<'_>) -> bool {
-        let port = destination.address.port;
+        let port = destination.address.port();
         let proxy = destination
             .proxy_address
             .map(|proxy| proxy.into_canonical_ip_addr());
-        let outer = destination.address.ip_addr;
+        let outer = destination.address.ip_addr();
         // A trusted translation prefix overrides the outer scope only, never the self checks.
         !destination
             .ip_addrs()
@@ -270,7 +270,7 @@ impl ConnectUdpRule {
             && self
                 .ports
                 .as_ref()
-                .is_none_or(|ports| ports.contains(&destination.address.port))
+                .is_none_or(|ports| ports.contains(&destination.address.port()))
             && self
                 .names
                 .as_ref()

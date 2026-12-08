@@ -1,6 +1,6 @@
 use std::{
     io::{self, IoSliceMut},
-    mem::{self, MaybeUninit},
+    mem::{self, MaybeUninit, offset_of},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::fd::{AsFd, AsRawFd},
     ptr,
@@ -9,6 +9,8 @@ use std::{
 };
 
 use rama_net::socket::core::{SockAddr, SockRef};
+
+use rama_core::error::{BoxError, BoxErrorExt as _, ErrorExt as _};
 
 use super::{EcnCodepoint, RecvMeta, Transmit, UdpSockRef, cmsg};
 
@@ -593,6 +595,7 @@ unsafe fn recv_via_recvmmsg_with(
             decode_recv(
                 &names[i],
                 &hdrs[i].msg_hdr,
+                hdrs[i].msg_hdr.msg_namelen as usize,
                 copied_len,
                 original_len,
                 hdrs[i].msg_hdr.msg_flags,
@@ -655,6 +658,7 @@ unsafe fn recv_single_with(
         decode_recv(
             &name,
             &hdr,
+            hdr.msg_namelen as usize,
             original_len.min(bufs[0].len()),
             original_len,
             hdr.msg_flags,
@@ -836,6 +840,7 @@ fn prepare_recv(
 unsafe fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
     name: &MaybeUninit<libc::sockaddr_storage>,
     hdr: &M,
+    name_len: usize,
     len: usize,
     original_len: usize,
     flags: libc::c_int,
@@ -866,7 +871,7 @@ unsafe fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
     }
 
     // SAFETY: this function's contract requires an initialized family and matching address.
-    let addr = unsafe { decode_socket_addr(name) }?;
+    let addr = unsafe { decode_socket_addr(name, name_len) }?;
 
     Ok(RecvMeta {
         len,
@@ -982,12 +987,25 @@ const _: () = assert!(
 /// address at the start of `name` must be initialized.
 pub(crate) unsafe fn decode_socket_addr(
     name: &MaybeUninit<libc::sockaddr_storage>,
+    len: usize,
 ) -> io::Result<SocketAddr> {
+    let short_address = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            BoxError::from_static_str("short UDP socket address").context_field("length", len),
+        )
+    };
+    if len < offset_of!(libc::sockaddr_storage, ss_family) + size_of::<libc::sa_family_t>() {
+        return Err(short_address());
+    }
     let storage = name.as_ptr();
     // SAFETY: `name` provides aligned storage and the caller initializes the family field.
     let family = unsafe { (*storage).ss_family };
     match libc::c_int::from(family) {
         libc::AF_INET => {
+            if len < size_of::<libc::sockaddr_in>() {
+                return Err(short_address());
+            }
             // SAFETY: the layout assertion guarantees space and alignment, and the caller initializes the IPv4 address.
             let addr = unsafe { storage.cast::<libc::sockaddr_in>().read() };
             Ok(SocketAddr::V4(SocketAddrV4::new(
@@ -996,6 +1014,9 @@ pub(crate) unsafe fn decode_socket_addr(
             )))
         }
         libc::AF_INET6 => {
+            if len < size_of::<libc::sockaddr_in6>() {
+                return Err(short_address());
+            }
             // SAFETY: the layout assertion guarantees space and alignment, and the caller initializes the IPv6 address.
             let addr = unsafe { storage.cast::<libc::sockaddr_in6>().read() };
             Ok(SocketAddr::V6(SocketAddrV6::new(
@@ -1005,9 +1026,10 @@ pub(crate) unsafe fn decode_socket_addr(
                 addr.sin6_scope_id,
             )))
         }
-        f => Err(io::Error::other(format!(
-            "expected AF_INET or AF_INET6, got {f}"
-        ))),
+        family => Err(io::Error::other(
+            BoxError::from_static_str("expected AF_INET or AF_INET6")
+                .context_field("family", family),
+        )),
     }
 }
 

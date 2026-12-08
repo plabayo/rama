@@ -64,7 +64,7 @@ async fn dual_stack_receive_rotates_between_ready_families() {
             .multicast_loop_v6()
             .unwrap()
     );
-    let port = socket.local_addr().unwrap().port;
+    let port = socket.local_addr().unwrap().port();
     let ipv4 = socket.ipv4.as_ref().unwrap().io.clone();
     assert_eq!(queued_datagrams(&socket.primary.io), 0);
     assert_eq!(queued_datagrams(&ipv4), 0);
@@ -72,9 +72,7 @@ async fn dual_stack_receive_rotates_between_ready_families() {
         SocketAddress::local_ipv4(port),
         SocketAddress::local_ipv6(port),
     ] {
-        let peer = UdpPacketSocket::bind(SocketAddress::new(address.ip_addr, 0))
-            .await
-            .unwrap();
+        let peer = UdpPacketSocket::bind(address.with_port(0)).await.unwrap();
         for _ in 0..4 {
             peer.create_sender()
                 .send(SendDatagram::new(address, b"queued"))
@@ -94,7 +92,7 @@ async fn dual_stack_receive_rotates_between_ready_families() {
         for _ in 0..2 {
             let first = socket.recv(&mut buffer).await.unwrap();
             let second = socket.recv(&mut buffer).await.unwrap();
-            assert_ne!(first.peer.ip_addr.is_ipv4(), second.peer.ip_addr.is_ipv4());
+            assert_ne!(first.peer.is_ipv4(), second.peer.is_ipv4());
         }
         for remaining in [1, 0] {
             for _ in 0..2 {
@@ -153,11 +151,11 @@ async fn a_link_local_send_goes_out_over_its_source_interface() {
     // SAFETY: `if_nametoindex(3)` reads a NUL-terminated name: a static C string literal.
     let lo0 = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
     assert_ne!(lo0, 0, "lo0 has an index");
-    let wildcard: SocketAddr = "[::]:0".parse().unwrap();
-    let mut receiver = UdpPacketSocket::bind(wildcard).await.unwrap();
-    let sender = UdpPacketSocket::bind(wildcard).await.unwrap();
-    let port = receiver.local_addr().unwrap().port;
     let link_local: IpAddr = "fe80::1".parse().unwrap();
+    let local = SocketAddress::new(link_local, 0).with_interface_zone(lo0);
+    let mut receiver = UdpPacketSocket::bind(local).await.unwrap();
+    let sender = UdpPacketSocket::bind(local).await.unwrap();
+    let port = receiver.local_addr().unwrap().port();
     let destination = SocketAddress::new(link_local, port);
     sender
         .create_sender()

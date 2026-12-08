@@ -232,7 +232,7 @@ async fn run_with_options(
     if options.direct_connector {
         ingress
             .extensions()
-            .insert(rama_net::client::ConnectorTarget(
+            .insert(rama_net::client::ConnectorTarget::Authority(
                 rama_net::address::HostWithPort::new(Host::from_static("localhost"), 443),
             ));
     }

@@ -6,11 +6,11 @@ use rama_core::{
     telemetry::tracing,
 };
 use rama_net::{
-    address::HostWithPort,
-    client::ConnectorTarget,
-    client::{ConnectRequest, ConnectorService, EstablishedClientConnection},
+    address::{HostWithPort, SocketAddress},
+    client::{ConnectRequest, ConnectorService, ConnectorTarget, EstablishedClientConnection},
 };
 use rama_utils::macros::define_inner_service_accessors;
+use std::sync::Arc;
 
 use crate::client::service::TcpConnector;
 
@@ -28,7 +28,15 @@ pub struct IoToProxyBridgeIo<S, C = TcpConnector> {
 #[derive(Debug, Clone)]
 enum AddressProvider {
     Static(HostWithPort),
+    // Shared, so installing it on a connection allocates nothing.
+    StaticSocket(Arc<ConnectorTarget>),
     ExtensionConnectorTarget,
+}
+
+impl AddressProvider {
+    fn static_socket(target: SocketAddress) -> Self {
+        Self::StaticSocket(Arc::new(ConnectorTarget::Socket(target)))
+    }
 }
 
 impl<S> IoToProxyBridgeIo<S> {
@@ -40,10 +48,19 @@ impl<S> IoToProxyBridgeIo<S> {
     /// using the [`ConnectorTarget`] extension instead, failing the input flow
     /// in case that extension not exist.
     pub fn new(inner: S, target: HostWithPort) -> Self {
+        Self::with_address_provider(inner, AddressProvider::Static(target))
+    }
+
+    /// Bridge to a fixed native socket address.
+    pub fn new_socket_address(inner: S, target: impl Into<SocketAddress>) -> Self {
+        Self::with_address_provider(inner, AddressProvider::static_socket(target.into()))
+    }
+
+    fn with_address_provider(inner: S, address_provider: AddressProvider) -> Self {
         Self {
             inner,
             connector: TcpConnector::new(),
-            address_provider: AddressProvider::Static(target),
+            address_provider,
         }
     }
 
@@ -96,10 +113,12 @@ impl IoToProxyBridgeIoLayer {
     /// using the [`ConnectorTarget`] extension instead, failing the input flow
     /// in case that extension not exist.
     pub fn new(target: impl Into<HostWithPort>) -> Self {
-        Self {
-            connector: TcpConnector::new(),
-            address_provider: AddressProvider::Static(target.into()),
-        }
+        Self::new_with_connector(target, TcpConnector::new())
+    }
+
+    /// Bridge to a fixed native socket address.
+    pub fn new_socket_address(target: impl Into<SocketAddress>) -> Self {
+        Self::new_socket_address_with_connector(target, TcpConnector::new())
     }
 
     #[inline(always)]
@@ -139,6 +158,17 @@ impl<C> IoToProxyBridgeIoLayer<C> {
         Self {
             connector,
             address_provider: AddressProvider::Static(target.into()),
+        }
+    }
+
+    /// Bridge to a fixed native socket address using a custom connector.
+    pub fn new_socket_address_with_connector(
+        target: impl Into<SocketAddress>,
+        connector: C,
+    ) -> Self {
+        Self {
+            connector,
+            address_provider: AddressProvider::static_socket(target.into()),
         }
     }
 
@@ -185,13 +215,23 @@ where
     type Error = BoxError;
 
     async fn serve(&self, ingress: Ingress) -> Result<Self::Output, Self::Error> {
-        let egress_addr = match self.address_provider.clone() {
-            AddressProvider::Static(host_with_port) => host_with_port,
+        let ingress_extensions = ingress.extensions();
+        let tcp_req = match &self.address_provider {
+            AddressProvider::Static(target) => {
+                ConnectRequest::new_with_extensions(target.clone(), ingress_extensions.fork())
+            }
+            AddressProvider::StaticSocket(target) => {
+                let extensions = ingress_extensions.fork();
+                extensions.insert_arc(target.clone());
+                ConnectRequest::new_with_extensions(target.as_authority().into_owned(), extensions)
+            }
             AddressProvider::ExtensionConnectorTarget => {
-                if let Some(ConnectorTarget(host_with_port)) =
-                    ingress.extensions().get_ref().cloned()
-                {
-                    host_with_port
+                // The fork inherits the target, so the dial still sees its socket address.
+                if let Some(target) = ingress_extensions.get_ref::<ConnectorTarget>() {
+                    ConnectRequest::new_with_extensions(
+                        target.as_authority().into_owned(),
+                        ingress_extensions.fork(),
+                    )
                 } else {
                     return Err(BoxError::from_static_str(
                         "missing ConnectorTarget in IoToProxyBridgeIo: connector (proxy) target assumed to exist in ingress extensions",
@@ -199,13 +239,11 @@ where
                 }
             }
         };
+        let egress_addr = tcp_req.authority.clone();
 
         tracing::trace!(
             "try to establish connection to egress as a means to create a BridgeIo: addr = {egress_addr}"
         );
-
-        let tcp_req =
-            ConnectRequest::new_with_extensions(egress_addr.clone(), ingress.extensions().fork());
 
         let EstablishedClientConnection {
             input: _,
@@ -240,7 +278,7 @@ mod tests {
         extensions::{Extension, Extensions, ExtensionsRef},
         service::service_fn,
     };
-    use rama_net::address::HostWithPort;
+    use rama_net::{ConnectorTargetInputExt as _, address::SocketAddressV6};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
@@ -292,6 +330,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fixed_layer_target_reaches_the_connector_with_its_zone() {
+        let expected =
+            SocketAddress::from(SocketAddressV6::new("fe80::1".parse().unwrap(), 443, 7, 4));
+        let connector = service_fn(move |input: ConnectRequest| async move {
+            assert_eq!(input.authority, HostWithPort::from(expected));
+            let dial = input.connector_target().unwrap();
+            assert_eq!(
+                dial.socket_address().unwrap().into_std(),
+                expected.into_std()
+            );
+            Ok::<_, BoxError>(EstablishedClientConnection {
+                input,
+                conn: TestIo::new(),
+            })
+        });
+        let layer = IoToProxyBridgeIoLayer::new_socket_address_with_connector(
+            expected.into_std(),
+            connector,
+        );
+        let inner = service_fn(async |_: BridgeIo<TestIo, TestIo>| Ok::<_, Infallible>(()));
+        let ingress = TestIo::new();
+        ingress
+            .extensions()
+            .insert(ConnectorTarget::Socket("[fe80::1%3]:443".parse().unwrap()));
+        layer.into_layer(inner).serve(ingress).await.unwrap();
+    }
+
     #[derive(Clone)]
     struct CapturingConnector {
         expected_addr: HostWithPort,
@@ -304,6 +370,10 @@ mod tests {
 
         async fn serve(&self, input: ConnectRequest) -> Result<Self::Output, Self::Error> {
             assert_eq!(input.authority, self.expected_addr);
+            assert_eq!(
+                input.connector_authority(),
+                Some(self.expected_addr.clone())
+            );
             assert!(
                 input.extensions().parent().is_some(),
                 "egress request extensions should be forked from ingress extensions"
@@ -366,7 +436,9 @@ mod tests {
 
         let ingress = TestIo::new();
         ingress.extensions().insert(InheritedMarker);
-        ingress.extensions().insert(ConnectorTarget(target));
+        ingress
+            .extensions()
+            .insert(ConnectorTarget::Authority(target));
 
         service.serve(ingress).await.unwrap();
 

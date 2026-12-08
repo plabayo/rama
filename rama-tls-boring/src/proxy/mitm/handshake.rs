@@ -217,7 +217,8 @@ where
                 let target = input
                     .extensions()
                     .get_ref::<ConnectorTarget>()
-                    .map(|target| &target.0);
+                    .map(ConnectorTarget::as_authority);
+                let target = target.as_deref();
                 let auth = self.egress_server_auth_ref();
                 let config = super::egress::tls_client_config(
                     None,
@@ -264,7 +265,7 @@ where
             let (requirement, _) =
                 EchRequirement::effective(&effective).map_err(TlsMitmRelayError::config)?;
             if let Some(target) = effective.get_ref::<ConnectorTarget>() {
-                data.configure_target_ech(&effective, &target.0)
+                data.configure_target_ech(&effective, &target.as_authority())
                     .map_err(TlsMitmRelayError::config)?;
             } else if requirement == EchRequirement::Required || data.has_target_ech() {
                 return Err(TlsMitmRelayError::config(BoxError::from_static_str(

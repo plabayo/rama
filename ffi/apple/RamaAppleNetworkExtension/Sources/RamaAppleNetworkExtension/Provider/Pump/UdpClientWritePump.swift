@@ -79,7 +79,14 @@ private struct PeerEndpointCache {
     var host: [UInt8] = []
     var port: UInt16 = 0
     var scopeId: UInt32 = 0
+    var flowInfo: UInt32 = 0
     var endpoint: NWEndpoint?
+
+    @inline(__always)
+    func matches(_ native: RamaUdpPeerViewV2, host: UnsafeBufferPointer<UInt8>) -> Bool {
+        port == native.peer.port && scopeId == native.peer.scope_id
+            && flowInfo == native.flow_info && self.host.elementsEqual(host)
+    }
 }
 
 private struct UdpWriterSharedState {
@@ -362,6 +369,10 @@ final class UdpClientWritePump: @unchecked Sendable {
     /// after a count+byte reservation succeeds, and always before returning to
     /// Rust. Raw pointers never escape onto `queue`.
     func enqueueBorrowed(_ view: RamaBytesView, peerView: RamaUdpPeerView) {
+        enqueueBorrowed(view, peerView: RamaUdpPeerViewV2(peer: peerView, flow_info: 0))
+    }
+
+    func enqueueBorrowed(_ view: RamaBytesView, peerView: RamaUdpPeerViewV2) {
         // Stamp server activity at callback entry, before admission-lock
         // contention or borrowed-view copying can lose a deadline tie.
         onActivity()
@@ -521,21 +532,20 @@ final class UdpClientWritePump: @unchecked Sendable {
         }
     }
 
-    private func cachedEndpoint(_ view: RamaUdpPeerView, cache: inout PeerEndpointCache) -> NWEndpoint? {
+    private func cachedEndpoint(_ native: RamaUdpPeerViewV2, cache: inout PeerEndpointCache) -> NWEndpoint? {
+        let view = native.peer
         guard view.present, let ptr = view.host_utf8, view.host_utf8_len > 0 else {
             return nil
         }
         let host = UnsafeBufferPointer(start: ptr, count: Int(view.host_utf8_len))
-        if let endpoint = cache.endpoint, cache.port == view.port,
-            cache.scopeId == view.scope_id, cache.host.elementsEqual(host)
-        {
+        if let endpoint = cache.endpoint, cache.matches(native, host: host) {
             return endpoint
         }
-        guard let endpoint = peerFromView(view)?.toNetworkExtensionEndpoint() else {
+        guard let endpoint = peerFromView(native)?.toNetworkExtensionEndpoint() else {
             return nil
         }
         cache = PeerEndpointCache(
-            host: Array(host), port: view.port, scopeId: view.scope_id,
+            host: Array(host), port: view.port, scopeId: view.scope_id, flowInfo: native.flow_info,
             endpoint: endpoint)
         return endpoint
     }

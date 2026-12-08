@@ -252,8 +252,7 @@ impl QuicAssociationAdmission {
         })))
     }
 
-    /// Admit the association at `key`, held until the permit is dropped. IPv4-mapped IPv6
-    /// addresses count as their IPv4 form.
+    /// Admit the association at `key`, held until the permit is dropped.
     pub fn try_acquire(&self, key: AssociationKey) -> Result<AssociationPermit, AdmissionError> {
         self.acquire(key)
             .inspect_err(|error| self.0.counters.refused(*error))
@@ -264,7 +263,7 @@ impl QuicAssociationAdmission {
             ingress: key.ingress.into_canonical_ip_addr(),
             peer: key.peer.into_canonical_ip_addr(),
         };
-        let source_key = SourceKey::of(key.peer.ip_addr);
+        let source_key = SourceKey::of(key.peer.ip_addr());
         let now = Instant::now();
         let limits = self.0.limits;
         let mut state = self.0.state.lock();

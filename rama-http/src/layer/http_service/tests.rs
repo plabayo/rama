@@ -205,7 +205,7 @@ impl Service<ConnectRequest> for FakeConnector {
             .filter(|selected| selected.candidate.source == HttpServiceSource::AltSvc)
             .map(|selected| selected.candidate.target.to_string());
         self.records.lock().push(Record {
-            target: input.connector_target().unwrap(),
+            target: input.connector_authority().unwrap(),
             origin: input.authority.clone(),
             required: input
                 .extensions()
@@ -586,9 +586,9 @@ async fn required_h3_works_without_discovery_and_http11_input_does_not_pin() {
 #[tokio::test]
 async fn explicit_target_remains_authoritative() {
     let input = input();
-    input
-        .extensions()
-        .insert(ConnectorTarget("forced.example:443".parse().unwrap()));
+    input.extensions().insert(ConnectorTarget::Authority(
+        "forced.example:443".parse().unwrap(),
+    ));
     #[cfg(feature = "tls")]
     advertise(
         &input,
@@ -1096,9 +1096,9 @@ async fn retries_fork_original_request_and_use_current_cache() {
             .get_arc::<rama_tls::client::TlsServerCertPins>()
             .unwrap()
     ));
-    original
-        .extensions()
-        .insert(ConnectorTarget("explicit.example:8443".parse().unwrap()));
+    original.extensions().insert(ConnectorTarget::Authority(
+        "explicit.example:8443".parse().unwrap(),
+    ));
     original
         .extensions()
         .insert(TargetHttpVersion(Version::HTTP_11));
@@ -2077,7 +2077,9 @@ async fn candidate_extensions_refine_target_without_leaking_into_fallback() {
     let settings = Extensions::new();
     settings.insert(CandidateSetting(2));
     settings.insert(AttemptMarker);
-    settings.insert(ConnectorTarget("physical.example:9443".parse().unwrap()));
+    settings.insert(ConnectorTarget::Authority(
+        "physical.example:9443".parse().unwrap(),
+    ));
     // Selection owns the protocol, even if candidate settings contain a stale one.
     settings.insert(TargetHttpVersion(Version::HTTP_11));
     let candidates = HttpServiceCandidates::new_with_extensions(
@@ -2206,7 +2208,9 @@ async fn composed_dns_target_retains_original_advertisement_selection() {
     );
     let advertised = cache.lookup(&origin).unwrap();
     let extensions = Extensions::new();
-    extensions.insert(ConnectorTarget("physical.example:9443".parse().unwrap()));
+    extensions.insert(ConnectorTarget::Authority(
+        "physical.example:9443".parse().unwrap(),
+    ));
     extensions.insert(HttpServiceSelection {
         candidates: advertised.clone(),
         index: 0,
@@ -2280,7 +2284,9 @@ async fn redirected_failure_updates_original_advertisement_backoff() {
     );
     let advertised = cache.lookup(&origin).unwrap();
     let extensions = Extensions::new();
-    extensions.insert(ConnectorTarget("physical.example:9443".parse().unwrap()));
+    extensions.insert(ConnectorTarget::Authority(
+        "physical.example:9443".parse().unwrap(),
+    ));
     extensions.insert(HttpServiceSelection {
         candidates: advertised.clone(),
         index: 0,
@@ -2519,7 +2525,7 @@ fn a_connector_target_equal_to_the_origin_still_allows_alternatives() {
 
     let same = input();
     same.extensions()
-        .insert(ConnectorTarget(same.authority.clone()));
+        .insert(ConnectorTarget::Authority(same.authority.clone()));
     assert!(
         connector
             .candidates(&same, Some(&origin), false)
@@ -2528,9 +2534,9 @@ fn a_connector_target_equal_to_the_origin_still_allows_alternatives() {
     );
 
     let elsewhere = input();
-    elsewhere
-        .extensions()
-        .insert(ConnectorTarget("elsewhere.example:443".parse().unwrap()));
+    elsewhere.extensions().insert(ConnectorTarget::Authority(
+        "elsewhere.example:443".parse().unwrap(),
+    ));
     assert!(
         connector
             .candidates(&elsewhere, Some(&origin), false)

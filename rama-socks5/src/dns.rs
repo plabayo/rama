@@ -1,12 +1,13 @@
 //! Internal DNS resolution helpers shared between the SOCKS5 client connector
 //! and the SOCKS5 UDP relay.
 
-use std::{net::IpAddr, time::Duration};
+use std::time::Duration;
 
 use rama_core::telemetry::tracing;
-use rama_dns::client::resolver::{BoxDnsAddressResolver, DnsAddressResolver as _};
+use rama_dns::client::resolver::{BoxDnsAddressResolver, DnsAddressResolver as _, ResolvedIpAddr};
 use rama_net::{address::Domain, mode::DnsResolveIpMode};
 use tokio::time::sleep;
+use tracing::Instrument;
 
 const DNS_FAMILY_PREFERENCE_DELAY: Duration = Duration::from_micros(42);
 
@@ -26,9 +27,7 @@ pub(crate) async fn race_resolve_dual(
     dns_resolver: &BoxDnsAddressResolver,
     domain: Domain,
     mode: DnsResolveIpMode,
-) -> Option<IpAddr> {
-    use tracing::Instrument;
-
+) -> Option<ResolvedIpAddr> {
     let (delay_ipv4, delay_ipv6) = match mode {
         DnsResolveIpMode::Dual => (true, false),
         DnsResolveIpMode::DualPreferIpV4 => (false, true),
@@ -72,12 +71,12 @@ async fn lookup_ipv4(
     dns_resolver: &BoxDnsAddressResolver,
     domain: Domain,
     delay: bool,
-) -> Option<IpAddr> {
+) -> Option<ResolvedIpAddr> {
     if delay {
         sleep(DNS_FAMILY_PREFERENCE_DELAY).await;
     }
     match dns_resolver.lookup_ipv4_rand(domain).await {
-        Some(Ok(addr)) => Some(IpAddr::V4(addr)),
+        Some(Ok(addr)) => Some(ResolvedIpAddr::V4(addr)),
         Some(Err(err)) => {
             tracing::debug!("failed to lookup ipv4 addresses for domain: {err:?}");
             None
@@ -93,12 +92,12 @@ async fn lookup_ipv6(
     dns_resolver: &BoxDnsAddressResolver,
     domain: Domain,
     delay: bool,
-) -> Option<IpAddr> {
+) -> Option<ResolvedIpAddr> {
     if delay {
         sleep(DNS_FAMILY_PREFERENCE_DELAY).await;
     }
     match dns_resolver.lookup_ipv6_rand(domain).await {
-        Some(Ok(addr)) => Some(IpAddr::V6(addr)),
+        Some(Ok(addr)) => Some(ResolvedIpAddr::V6(addr)),
         Some(Err(err)) => {
             tracing::debug!("failed to lookup ipv6 addresses for domain: {err:?}");
             None
@@ -112,16 +111,79 @@ async fn lookup_ipv6(
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
     use std::{
+        assert_matches,
         convert::Infallible,
-        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        net::{Ipv4Addr, Ipv6Addr},
     };
 
-    use rama_core::futures::{Stream, stream};
+    use rama_core::futures::{Stream, StreamExt as _, stream};
     use rama_dns::client::resolver::DnsAddressResolver;
+    use rama_net::address::Ipv6AddrWithOptZone;
 
     use super::*;
+
+    #[tokio::test]
+    async fn relay_dns_selection_retains_native_ipv6_answers() {
+        let endpoint = Ipv6AddrWithOptZone::new("fe80::53".parse().unwrap(), 4);
+        let resolver = BoxDnsAddressResolver::new(endpoint);
+        let result = race_resolve_dual(&resolver, Domain::example(), DnsResolveIpMode::SingleIpV6)
+            .await
+            .unwrap();
+        assert_matches!(result, ResolvedIpAddr::V6(answer) if answer.eq_exact(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn socks5_ipv6_dns_uses_the_boxed_resolvers_selection() {
+        struct Weighted(Ipv6AddrWithOptZone);
+
+        impl DnsAddressResolver for Weighted {
+            type Error = Infallible;
+
+            fn lookup_ipv4(
+                &self,
+                _: Domain,
+            ) -> impl Stream<Item = Result<Ipv4Addr, Self::Error>> + Send + '_ {
+                stream::empty()
+            }
+
+            fn lookup_ipv6(
+                &self,
+                _: Domain,
+            ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_
+            {
+                stream::iter([Ok(Ipv6Addr::LOCALHOST.into()), Ok(self.0)])
+                    .inspect(|_| panic!("the selection hook owns this lookup"))
+            }
+
+            async fn lookup_ipv6_first(
+                &self,
+                _: Domain,
+            ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
+                Some(Ok(Ipv6Addr::LOCALHOST.into()))
+            }
+
+            async fn lookup_ipv6_rand(
+                &self,
+                _: Domain,
+            ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
+                Some(Ok(self.0))
+            }
+        }
+
+        let endpoint = Ipv6AddrWithOptZone::from_ip("::ffff:127.0.0.2".parse().unwrap());
+        let resolver = BoxDnsAddressResolver::new(Weighted(endpoint));
+        let first = resolver
+            .lookup_ipv6_first(Domain::example())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, Ipv6AddrWithOptZone::from_ip(Ipv6Addr::LOCALHOST));
+        let result = race_resolve_dual(&resolver, Domain::example(), DnsResolveIpMode::SingleIpV6)
+            .await
+            .unwrap();
+        assert_matches!(result, ResolvedIpAddr::V6(answer) if answer.eq_exact(&endpoint));
+    }
 
     struct ImmediateDualResolver;
 
@@ -132,14 +194,14 @@ mod tests {
             &self,
             _: Domain,
         ) -> impl Stream<Item = Result<Ipv4Addr, Self::Error>> + Send + '_ {
-            stream::once(std::future::ready(Ok(Ipv4Addr::new(192, 0, 2, 4))))
+            stream::once(std::future::ready(Ok(Ipv4Addr::LOCALHOST)))
         }
 
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
-            stream::once(std::future::ready(Ok(Ipv6Addr::LOCALHOST)))
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+            stream::once(std::future::ready(Ok(Ipv6Addr::LOCALHOST.into())))
         }
     }
 
@@ -151,7 +213,7 @@ mod tests {
             .await
             .expect("dual resolver should return an address");
 
-        assert_matches!(ip, IpAddr::V6(_));
+        assert_matches!(ip, ResolvedIpAddr::V6(_));
     }
 
     /// Resolver that only answers for one family and fails the test if the
@@ -166,19 +228,19 @@ mod tests {
             _: Domain,
         ) -> impl Stream<Item = Result<Ipv4Addr, Self::Error>> + Send + '_ {
             assert_eq!(self.0, DnsResolveIpMode::SingleIpV4, "unexpected A lookup");
-            stream::once(std::future::ready(Ok(Ipv4Addr::new(192, 0, 2, 4))))
+            stream::once(std::future::ready(Ok(Ipv4Addr::LOCALHOST)))
         }
 
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             assert_eq!(
                 self.0,
                 DnsResolveIpMode::SingleIpV6,
                 "unexpected AAAA lookup"
             );
-            stream::once(std::future::ready(Ok(Ipv6Addr::LOCALHOST)))
+            stream::once(std::future::ready(Ok(Ipv6Addr::LOCALHOST.into())))
         }
     }
 
@@ -192,7 +254,7 @@ mod tests {
             let ip = race_resolve_dual(&resolver, Domain::example(), mode)
                 .await
                 .expect("single-family resolver should return an address");
-            assert_eq!(ip.is_ipv6(), want_v6, "{mode:?}");
+            assert_eq!(ip.ip_addr().is_ipv6(), want_v6, "{mode:?}");
         }
     }
 
@@ -208,7 +270,7 @@ mod tests {
         .await
         .expect("dual resolver should return an address");
 
-        assert_matches!(ip, IpAddr::V4(_));
+        assert_matches!(ip, ResolvedIpAddr::V4(_));
     }
 
     /// Answers for one family only, so the race has to keep waiting after the
@@ -228,8 +290,8 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
-            stream::once(std::future::ready(Ok(Ipv6Addr::LOCALHOST)))
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+            stream::once(std::future::ready(Ok(Ipv6Addr::LOCALHOST.into())))
         }
     }
 
@@ -248,7 +310,7 @@ mod tests {
         .await
         .expect("the answering family decides the race");
 
-        assert_matches!(ip, IpAddr::V6(_));
+        assert_matches!(ip, ResolvedIpAddr::V6(_));
     }
 
     struct NeitherFamilyResolver;
@@ -266,7 +328,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::empty()
         }
     }

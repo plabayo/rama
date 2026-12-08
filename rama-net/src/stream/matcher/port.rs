@@ -48,7 +48,7 @@ where
     fn matches(&self, _ext: Option<&Extensions>, stream: &Socket) -> bool {
         stream
             .peer_addr()
-            .map(|addr| addr.port == self.port)
+            .map(|addr| addr.port() == self.port)
             .unwrap_or(self.optional)
     }
 }

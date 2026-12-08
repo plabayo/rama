@@ -7,6 +7,7 @@ impl UdpPacketSender {
         datagrams: &[SendDatagram<'_>],
         destination: SocketAddr,
     ) -> Result<usize, DatagramError> {
+        let destination = destination.into();
         self.primary.try_send_batch(datagrams, |_| destination)
     }
 
@@ -26,9 +27,9 @@ impl UdpPacketSender {
 
 impl PacketSender {
     fn prepare_batch<'a, 'slots>(
+        &self,
         datagrams: &[SendDatagram<'a>],
-        destination: impl Fn(&SendDatagram<'a>) -> SocketAddr,
-        socket_is_ipv6: bool,
+        destination: impl Fn(&SendDatagram<'a>) -> SocketAddress,
         capabilities: &DatagramCapabilities,
         transmits: &'slots mut [std::mem::MaybeUninit<sys::Transmit<'a>>; sys::BATCH_SIZE],
     ) -> Result<&'slots [sys::Transmit<'a>], DatagramError> {
@@ -37,10 +38,12 @@ impl PacketSender {
             match Self::prepare_transmit(
                 datagram,
                 destination(datagram),
-                socket_is_ipv6,
+                self.socket_is_ipv6,
+                self.bound_interface,
+                Some(&self.io),
                 capabilities,
             ) {
-                Ok(transmit) => {
+                Ok((transmit, _)) => {
                     slot.write(transmit);
                     count += 1;
                 }
@@ -68,16 +71,11 @@ impl PacketSender {
     fn try_send_batch(
         &self,
         datagrams: &[SendDatagram<'_>],
-        destination: impl Fn(&SendDatagram<'_>) -> SocketAddr,
+        destination: impl Fn(&SendDatagram<'_>) -> SocketAddress,
     ) -> Result<usize, DatagramError> {
         let mut slots = [const { std::mem::MaybeUninit::uninit() }; sys::BATCH_SIZE];
-        let transmits = Self::prepare_batch(
-            datagrams,
-            destination,
-            self.socket_is_ipv6,
-            &self.capabilities(),
-            &mut slots,
-        )?;
+        let transmits =
+            self.prepare_batch(datagrams, destination, &self.capabilities(), &mut slots)?;
         Self::transmit_batch(&self.io, transmits).map_err(|error| {
             Self::send_error(
                 &self.io,
@@ -95,10 +93,9 @@ impl PacketSender {
         datagrams: &[SendDatagram<'_>],
     ) -> Poll<Result<usize, DatagramError>> {
         let mut slots = [const { std::mem::MaybeUninit::uninit() }; sys::BATCH_SIZE];
-        let transmits = Self::prepare_batch(
+        let transmits = self.prepare_batch(
             datagrams,
-            |d| d.destination().into(),
-            self.socket_is_ipv6,
+            SendDatagram::destination,
             &self.capabilities(),
             &mut slots,
         )?;

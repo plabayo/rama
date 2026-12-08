@@ -6,7 +6,7 @@ use std::{
 };
 
 use moka::{Equivalent, Expiry, sync::Cache};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 
 use crate::wire::{Name, Txt};
 
@@ -54,7 +54,7 @@ impl LinuxDnsCache {
         );
     }
 
-    pub(super) fn get_ipv6(&self, domain: &Domain) -> Option<CacheLookup<std::net::Ipv6Addr>> {
+    pub(super) fn get_ipv6(&self, domain: &Domain) -> Option<CacheLookup<Ipv6AddrWithOptZone>> {
         self.lookup(domain, RecordKind::Ipv6, |value| match value {
             CacheValue::Ipv6(values) => Some(values.clone()),
             _ => None,
@@ -64,13 +64,13 @@ impl LinuxDnsCache {
     pub(super) fn insert_ipv6(
         &self,
         domain: Domain,
-        values: Vec<std::net::Ipv6Addr>,
+        values: Vec<Ipv6AddrWithOptZone>,
         ttl: Option<Duration>,
     ) {
         self.insert(
             domain,
             RecordKind::Ipv6,
-            CacheValue::Ipv6(Arc::<[std::net::Ipv6Addr]>::from(values)),
+            CacheValue::Ipv6(Arc::<[Ipv6AddrWithOptZone]>::from(values)),
             ttl,
         );
     }
@@ -293,7 +293,7 @@ struct CacheEntry {
 #[derive(Debug, Clone)]
 enum CacheValue {
     Ipv4(Arc<[std::net::Ipv4Addr]>),
-    Ipv6(Arc<[std::net::Ipv6Addr]>),
+    Ipv6(Arc<[Ipv6AddrWithOptZone]>),
     Cname(Arc<[Name]>),
     Txt(Arc<[Txt]>),
     Svcb(Arc<[ServiceBindingRecord]>),

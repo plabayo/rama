@@ -35,7 +35,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +47,7 @@ use rama_core::{
     futures::{Stream, StreamExt as _, async_stream::stream_fn, future::Either, stream},
     telemetry::tracing,
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::macros::generate_set_and_with;
 use rama_utils::str::arcstr::ArcStr;
 use tokio::io::unix::AsyncFd;
@@ -164,7 +164,7 @@ impl AppleDnsResolver {
     ) -> impl Stream<Item = Result<T, BoxError>> + Send + '_
     where
         T: fmt::Debug + Clone + Send + Sync + 'static,
-        P: Fn(&[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync + 'static,
+        P: Fn(u32, &[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync + 'static,
     {
         if let Some(err) = leading_dot_refusal(&domain) {
             return Either::Left(stream::iter(Some(Err(err))));
@@ -198,7 +198,7 @@ fn limited_query_stream<T, P>(
 ) -> impl Stream<Item = Result<T, BoxError>> + Send
 where
     T: fmt::Debug + Send + 'static,
-    P: Fn(&[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync + 'static,
+    P: Fn(u32, &[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync + 'static,
 {
     stream_fn(async move |mut yielder| {
         let deadline = deadline_after(timeout);
@@ -237,7 +237,7 @@ impl DnsAddressResolver for AppleDnsResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         self.query(domain, ffi::K_DNS_SERVICE_TYPE_AAAA, parse_aaaa)
     }
 }
@@ -295,7 +295,7 @@ fn query_record_stream<T, P>(
 ) -> impl Stream<Item = Result<T, BoxError>> + Send
 where
     T: fmt::Debug + Send + 'static,
-    P: Fn(&[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync + 'static,
+    P: Fn(u32, &[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync + 'static,
 {
     stream_fn(async move |mut yielder| {
         let name = match dns_name_from_domain(domain.as_str()) {
@@ -490,7 +490,7 @@ fn dns_name_from_domain(domain: &str) -> Result<CString, BoxError> {
 fn queue_error<T, P>(state: &QueryState<T, P>, err: impl Into<BoxError>)
 where
     T: Send + 'static,
-    P: Fn(&[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync,
+    P: Fn(u32, &[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync,
 {
     state.done.store(true, Ordering::SeqCst);
     state.more_coming.store(false, Ordering::SeqCst);
@@ -505,7 +505,7 @@ fn finish_empty<T, P>(
     code: ffi::DNSServiceErrorType,
 ) where
     T: Send + 'static,
-    P: Fn(&[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync,
+    P: Fn(u32, &[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync,
 {
     state.done.store(true, Ordering::SeqCst);
     state.more_coming.store(false, Ordering::SeqCst);
@@ -547,7 +547,7 @@ unsafe fn c_char_ptr_to_str_lossy<'a>(ptr: *const c_char) -> std::borrow::Cow<'a
 unsafe extern "C" fn query_record_callback<T, P>(
     _sd_ref: ffi::DNSServiceRef,
     flags: ffi::DNSServiceFlags,
-    _interface_index: u32,
+    interface_index: u32,
     error_code: ffi::DNSServiceErrorType,
     fullname: *const c_char,
     rrtype: u16,
@@ -558,7 +558,7 @@ unsafe extern "C" fn query_record_callback<T, P>(
     context: *mut c_void,
 ) where
     T: fmt::Debug + Send + 'static,
-    P: Fn(&[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync,
+    P: Fn(u32, &[u8], &[u8], &mut dyn FnMut(T)) -> Result<(), BoxError> + Send + Sync,
 {
     // SAFETY: `<*mut T>::as_ref` needs null or a pointer convertible to a
     // shared reference for the call: this fn's `context` precondition.
@@ -624,6 +624,7 @@ unsafe extern "C" fn query_record_callback<T, P>(
     let rdata = unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) };
     let mut parsed = Vec::new();
     match (state.parser)(
+        interface_index,
         // SAFETY: fullname is null or a readable NUL-terminated string for
         // this callback. Preserve its bytes; the lossy domain above is logging only.
         if fullname.is_null() {
@@ -717,27 +718,56 @@ impl Drop for ServiceRef {
     }
 }
 
-fn parse_a(_owner: &[u8], rdata: &[u8], emit: &mut dyn FnMut(Ipv4Addr)) -> Result<(), BoxError> {
+fn parse_a(
+    _interface_index: u32,
+    _owner: &[u8],
+    rdata: &[u8],
+    emit: &mut dyn FnMut(Ipv4Addr),
+) -> Result<(), BoxError> {
     emit(parse_a_rdata(rdata)?);
     Ok(())
 }
 
-fn parse_aaaa(_owner: &[u8], rdata: &[u8], emit: &mut dyn FnMut(Ipv6Addr)) -> Result<(), BoxError> {
-    emit(parse_aaaa_rdata(rdata)?);
+fn parse_aaaa(
+    interface_index: u32,
+    _owner: &[u8],
+    rdata: &[u8],
+    emit: &mut dyn FnMut(Ipv6AddrWithOptZone),
+) -> Result<(), BoxError> {
+    let interface_index = if interface_index > i32::MAX as u32 {
+        0
+    } else {
+        interface_index
+    };
+    emit(super::ipv6_with_interface_zone(
+        parse_aaaa_rdata(rdata)?,
+        interface_index,
+    ));
     Ok(())
 }
 
-fn parse_txt(_owner: &[u8], rdata: &[u8], emit: &mut dyn FnMut(Txt)) -> Result<(), BoxError> {
+fn parse_txt(
+    _interface_index: u32,
+    _owner: &[u8],
+    rdata: &[u8],
+    emit: &mut dyn FnMut(Txt),
+) -> Result<(), BoxError> {
     emit(Txt::parse_rdata(rdata)?);
     Ok(())
 }
 
-fn parse_cname(_owner: &[u8], rdata: &[u8], emit: &mut dyn FnMut(Name)) -> Result<(), BoxError> {
+fn parse_cname(
+    _interface_index: u32,
+    _owner: &[u8],
+    rdata: &[u8],
+    emit: &mut dyn FnMut(Name),
+) -> Result<(), BoxError> {
     emit(Name::from_wire(rdata)?);
     Ok(())
 }
 
 fn parse_service_binding(
+    _interface_index: u32,
     owner: &[u8],
     rdata: &[u8],
     emit: &mut dyn FnMut(ServiceBindingRecord),
@@ -1029,6 +1059,7 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::net::Ipv6Addr;
     use std::{io::Write as _, os::unix::net::UnixStream};
 
     use rama_core::{error::CauseExt as _, futures::future::join_all};
@@ -1213,7 +1244,7 @@ mod tests {
     #[test]
     fn parse_a_record() {
         let mut records = Vec::new();
-        parse_a(b"owner.example.", &[127, 0, 0, 1], &mut |record| {
+        parse_a(0, b"owner.example.", &[127, 0, 0, 1], &mut |record| {
             records.push(record)
         })
         .unwrap();
@@ -1224,18 +1255,23 @@ mod tests {
     fn parse_aaaa_record() {
         let mut records = Vec::new();
         parse_aaaa(
+            0,
             b"owner.example.",
             &Ipv6Addr::LOCALHOST.octets(),
             &mut |record| records.push(record),
         )
         .unwrap();
-        assert_eq!(records, vec![Ipv6Addr::LOCALHOST]);
+        assert_eq!(
+            records,
+            vec![Ipv6AddrWithOptZone::from(Ipv6Addr::LOCALHOST)]
+        );
     }
 
     #[test]
     fn parse_txt_record_chunks() {
         let mut txt = Vec::new();
         parse_txt(
+            0,
             b"owner.example.",
             &[3, b'f', b'o', b'o', 3, b'b', b'a', b'r'],
             &mut |record| {
@@ -1254,6 +1290,7 @@ mod tests {
     fn parse_cname_record() {
         let mut records = Vec::new();
         parse_cname(
+            0,
             b"owner.example.",
             b"\x05alias\x07example\x03com\0",
             &mut |record| records.push(record),
@@ -1262,15 +1299,17 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].to_string(), "alias.example.com.");
 
-        parse_cname(b"owner.example.", &[0xc0, 0x0c], &mut |_| {})
+        parse_cname(0, b"owner.example.", &[0xc0, 0x0c], &mut |_| {})
             .expect_err("standalone RDATA is uncompressed");
     }
 
     #[test]
     fn malformed_txt_record_is_rejected_without_emitting() {
         let mut emitted = false;
-        parse_txt(b"owner.example.", &[3, b'f', b'o'], &mut |_| emitted = true)
-            .expect_err("truncated TXT string");
+        parse_txt(0, b"owner.example.", &[3, b'f', b'o'], &mut |_| {
+            emitted = true
+        })
+        .expect_err("truncated TXT string");
         assert!(!emitted);
     }
 
@@ -1278,6 +1317,7 @@ mod tests {
     fn parse_service_binding_record() {
         let mut records = Vec::new();
         parse_service_binding(
+            0,
             b"owner.example.",
             &[0, 1, 0, 0, 3, 0, 2, 0x20, 0xfb],
             &mut |record| records.push(record),
@@ -1291,15 +1331,51 @@ mod tests {
 
     #[test]
     fn malformed_service_binding_record_is_rejected() {
-        let err = parse_service_binding(b"owner.example.", &[0, 1], &mut |_| {})
+        let err = parse_service_binding(0, b"owner.example.", &[0, 1], &mut |_| {})
             .expect_err("target name is required");
         assert!(err.to_string().contains("target name"), "got: {err}");
     }
 
     #[test]
+    fn address_callback_applies_the_reported_interface_to_link_local_answers() {
+        type Parser =
+            fn(u32, &[u8], &[u8], &mut dyn FnMut(Ipv6AddrWithOptZone)) -> Result<(), BoxError>;
+        let rrtype = ffi::K_DNS_SERVICE_TYPE_AAAA;
+        let mut state = QueryState::<Ipv6AddrWithOptZone, Parser> {
+            queue: Mutex::new(VecDeque::new()),
+            done: AtomicBool::new(false),
+            more_coming: AtomicBool::new(false),
+            rrtype,
+            parser: parse_aaaa,
+        };
+        for (ip, expected_scope) in [("fe80::1", 3), ("2001:db8::1", 0)] {
+            let ip = ip.parse::<Ipv6Addr>().unwrap();
+            let rdata = ip.octets();
+            // SAFETY: state and RDATA are initialized and live for the callback.
+            unsafe {
+                query_record_callback::<Ipv6AddrWithOptZone, Parser>(
+                    ptr::null_mut(),
+                    ffi::K_DNS_SERVICE_FLAGS_MORE_COMING,
+                    3,
+                    ffi::K_DNS_SERVICE_ERR_NO_ERROR,
+                    ptr::null(),
+                    rrtype,
+                    ffi::K_DNS_SERVICE_CLASS_IN,
+                    16,
+                    rdata.as_ptr().cast(),
+                    60,
+                    ptr::from_mut(&mut state).cast(),
+                );
+            }
+            let address = state.queue.lock().pop_front().unwrap().unwrap();
+            assert!(address.eq_exact(&Ipv6AddrWithOptZone::new(ip, expected_scope)));
+        }
+    }
+
+    #[test]
     fn service_binding_callback_preserves_raw_owner_octets() {
         type Parser =
-            fn(&[u8], &[u8], &mut dyn FnMut(ServiceBindingRecord)) -> Result<(), BoxError>;
+            fn(u32, &[u8], &[u8], &mut dyn FnMut(ServiceBindingRecord)) -> Result<(), BoxError>;
         let mut state = QueryState::<ServiceBindingRecord, Parser> {
             queue: Mutex::new(VecDeque::new()),
             done: AtomicBool::new(false),
@@ -1335,7 +1411,7 @@ mod tests {
     #[test]
     fn malformed_service_binding_discards_the_pending_rrset() {
         type Parser =
-            fn(&[u8], &[u8], &mut dyn FnMut(ServiceBindingRecord)) -> Result<(), BoxError>;
+            fn(u32, &[u8], &[u8], &mut dyn FnMut(ServiceBindingRecord)) -> Result<(), BoxError>;
 
         let mut state = QueryState::<ServiceBindingRecord, Parser> {
             queue: Mutex::new(VecDeque::new()),
@@ -1424,7 +1500,7 @@ mod tests {
         assert!(!state.more_coming.load(Ordering::SeqCst));
     }
 
-    type AParser = fn(&[u8], &[u8], &mut dyn FnMut(Ipv4Addr)) -> Result<(), BoxError>;
+    type AParser = fn(u32, &[u8], &[u8], &mut dyn FnMut(Ipv4Addr)) -> Result<(), BoxError>;
 
     fn a_query() -> QueryState<Ipv4Addr, AParser> {
         QueryState {
@@ -1695,7 +1771,7 @@ mod tests {
     #[test]
     fn terminal_callback_outcomes_discard_pending_records() {
         type Parser =
-            fn(&[u8], &[u8], &mut dyn FnMut(ServiceBindingRecord)) -> Result<(), BoxError>;
+            fn(u32, &[u8], &[u8], &mut dyn FnMut(ServiceBindingRecord)) -> Result<(), BoxError>;
 
         let pending = || ServiceBindingRecord {
             owner: Name::from(&Domain::example()),

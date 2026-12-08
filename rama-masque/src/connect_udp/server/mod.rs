@@ -503,7 +503,7 @@ where
             };
             tunnel
                 .extensions()
-                .insert(ConnectorTarget(HostWithPort::new(
+                .insert(ConnectorTarget::Authority(HostWithPort::new(
                     target.host.clone(),
                     target.port.get(),
                 )));
@@ -538,24 +538,13 @@ impl<P, R, C, F> ConnectUdpService<P, R, C, F> {
                 self.resolver
                     .happy_eyeballs_resolver(target.host.clone())
                     .with_extensions(request.extensions())
-                    .lookup_ip()
+                    .lookup_endpoints(target.port.get())
             );
             let mut prohibited = false;
             while let Some(address) = addresses.next().await {
-                let Ok(ip) = address else { continue };
-                let address = SocketAddress::new(ip, target.port.get()).into_canonical_ip_addr();
-                let allowed = embedded_destinations(address.ip_addr, &self.translation_prefixes)
-                    .is_some_and(|(embedded, translated)| {
-                        self.policy.allows(&ConnectUdpDestination {
-                            target,
-                            address,
-                            proxy_address,
-                            extensions: request.extensions(),
-                            embedded: &embedded,
-                            translated,
-                        })
-                    });
-                if allowed {
+                let Ok(address) = address else { continue };
+                let address = address.into_canonical_ip_addr();
+                if self.allows_address(request, target, proxy_address, address) {
                     return Ok(address);
                 }
                 prohibited = true;
@@ -570,8 +559,8 @@ impl<P, R, C, F> ConnectUdpService<P, R, C, F> {
             .await
             .map_err(|_elapsed| Refusal::new(ProxyErrorType::DnsTimeout))??;
 
-        let mut connect = ConnectRequest::new(address.into());
-        connect.extensions = request.extensions().clone();
+        // The approved socket address is the target: its zone must reach the dial.
+        let connect = ConnectRequest::for_target(address.into(), request.extensions().clone());
         let established = self.connector.connect(connect).await.map_err(|error| {
             tracing::debug!(%error, %address, "connect-udp target socket failed");
             Refusal::new(match error.kind() {
@@ -582,19 +571,48 @@ impl<P, R, C, F> ConnectUdpService<P, R, C, F> {
             })
             .at(address)
         })?;
-        // Only the address the policy approved may receive the tunnel's payloads.
-        match established.conn.peer_addr() {
-            Ok(peer) if peer.into_canonical_ip_addr() == address => {}
-            Ok(peer) => {
+        let peer = established
+            .conn
+            .peer_addr()
+            .map_err(|error| {
+                tracing::debug!(%error, %address, "connect-udp target socket has no peer");
+                Refusal::new(ProxyErrorType::ProxyInternalError).at(address)
+            })?
+            .into_canonical_ip_addr();
+        if peer != address {
+            if !address.needs_interface_zone() || !peer.eq_ip_port(&address) || !peer.has_scope() {
                 tracing::debug!(%peer, %address, "connect-udp target socket peer is not the approved address");
                 return Err(Refusal::new(ProxyErrorType::ProxyInternalError).at(address));
             }
-            Err(error) => {
-                tracing::debug!(%error, %address, "connect-udp target socket has no peer");
-                return Err(Refusal::new(ProxyErrorType::ProxyInternalError).at(address));
+            if !self.allows_address(request, target, proxy_address, peer) {
+                return Err(Refusal::new(ProxyErrorType::DestinationIpProhibited).at(peer));
             }
         }
-        Ok((established.conn, address))
+        Ok((established.conn, peer))
+    }
+
+    fn allows_address(
+        &self,
+        request: &Request,
+        target: &ConnectUdpTarget,
+        proxy_address: Option<SocketAddress>,
+        address: SocketAddress,
+    ) -> bool
+    where
+        P: ConnectUdpPolicy,
+    {
+        embedded_destinations(address.ip_addr(), &self.translation_prefixes).is_some_and(
+            |(embedded, translated)| {
+                self.policy.allows(&ConnectUdpDestination {
+                    target,
+                    address,
+                    proxy_address,
+                    extensions: request.extensions(),
+                    embedded: &embedded,
+                    translated,
+                })
+            },
+        )
     }
 
     fn refuse(

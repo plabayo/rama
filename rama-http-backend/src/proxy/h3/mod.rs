@@ -37,8 +37,9 @@ use rama_http_core::{
     service::RamaHttpService,
 };
 use rama_http_types::proto::h3::{Code, SettingId, Settings, observation::ObservationLimits};
-use rama_net::proxy::IoForwardService;
+use rama_net::{address::HostWithPort, client::ConnectorTarget, proxy::IoForwardService};
 use rama_quic_proto::{Side, VarInt};
+use rama_tls::client::TlsServerAuthentication;
 use rama_utils::{guard::DropGuard, time::deadline_after};
 use tokio::time::Instant;
 
@@ -120,9 +121,6 @@ impl<P: Clone> AuthorityBinding<P> {
         &self,
         extensions: &rama_core::extensions::Extensions,
     ) -> Result<BoundAuthority<P>, BoxError> {
-        use rama_net::{address::HostWithPort, client::ConnectorTarget};
-        use rama_tls::client::TlsServerAuthentication;
-
         match self {
             Self::Explicit(authority) => Ok(authority.clone()),
             Self::Egress {
@@ -139,7 +137,7 @@ impl<P: Clone> AuthorityBinding<P> {
                     })?;
                 let port = extensions
                     .self_get_ref::<ConnectorTarget>()
-                    .map(|target| target.0.port)
+                    .map(|target| target.port())
                     .filter(|&port| port != 0)
                     .ok_or_else(|| {
                         BoxError::from_static_str("HTTP/3 relay egress has no logical target port")

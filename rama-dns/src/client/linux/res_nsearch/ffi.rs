@@ -40,6 +40,7 @@ struct Nameserver {
     address: [u8; 16],
     port: u16,
     scope_id: u32,
+    flow_info: u32,
 }
 
 pub(super) struct ResState {
@@ -131,7 +132,7 @@ impl ResState {
                     6 => Some(SocketAddr::V6(SocketAddrV6::new(
                         Ipv6Addr::from(server.address),
                         server.port,
-                        0,
+                        server.flow_info,
                         server.scope_id,
                     ))),
                     _ => None,
@@ -263,6 +264,7 @@ mod tests {
                             record.family = 6;
                             record.address = server.ip().octets();
                             record.scope_id = server.scope_id();
+                            record.flow_info = server.flowinfo();
                         }
                     }
                     record
@@ -308,6 +310,7 @@ mod tests {
             offset_of!(Nameserver, address),
             offset_of!(Nameserver, port),
             offset_of!(Nameserver, scope_id),
+            offset_of!(Nameserver, flow_info),
         ];
         for (index, expected) in layout.into_iter().enumerate() {
             // SAFETY: this pure C accessor returns one size_t, with no pointers.
@@ -369,10 +372,10 @@ mod tests {
     }
 
     #[test]
-    fn mixed_nameservers_preserve_ipv6_address_port_and_scope() {
+    fn mixed_nameservers_preserve_ipv6_address_port_scope_and_flow() {
         let mut state = ResState::new().unwrap();
         let expected = [
-            "[fe80::1234%7]:853".parse().unwrap(),
+            SocketAddrV6::new("fe80::1234".parse().unwrap(), 853, 42, 7).into(),
             "192.0.2.1:23456".parse().unwrap(),
             "[::1]:34567".parse().unwrap(),
         ];

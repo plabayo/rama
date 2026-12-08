@@ -134,8 +134,8 @@ async fn roundtrip_minimal_v2() {
         .and_then(ForwardedElement::forwarded_for)
         .and_then(NodeId::socket_address)
         .expect("client socket addr");
-    assert_eq!(socket.ip_addr, SRC.ip_addr);
-    assert_eq!(socket.port, SRC.port);
+    assert_eq!(socket.ip_addr(), SRC.ip_addr());
+    assert_eq!(socket.port(), SRC.port());
     assert_eq!(out.command, Some(HaProxyCommand::Proxy));
     assert!(
         out.tlvs.is_none() || out.tlvs.as_ref().unwrap().entries().is_empty(),

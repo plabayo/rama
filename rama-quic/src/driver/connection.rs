@@ -21,6 +21,7 @@ use rama_core::{
     telemetry::tracing::{Instrument, Span, debug, debug_span},
 };
 use rama_net::{
+    address::SocketAddress,
     gate::{DatagramGates, GateDirection, StreamGates},
     stream::SocketInfo,
 };
@@ -51,7 +52,7 @@ use crate::{
     proto::{
         AdmissionLease, ConnectionError, ConnectionHandle, ConnectionStats, EndpointEvent, Event,
         GatedDatagramStats, NegotiatedTlsParameters, ReceivedDatagram,
-        SendDatagramError as ProtoSendDatagramError, SendPermit, StreamEvent,
+        SendDatagramError as ProtoSendDatagramError, SendPermit, StreamEvent, same_network_address,
     },
 };
 
@@ -1603,7 +1604,7 @@ impl<P> Connection<P> {
             .state
             .lock()
             .inner
-            .may_send_cid(seq, crate::proto::Peer::Network(remote))
+            .may_send_cid(seq, crate::proto::Peer::from(remote))
     }
 
     /// Tests: whether a datagram carrying the identifier numbered `seq` has gone out towards
@@ -2174,7 +2175,7 @@ impl<P> Connection<P> {
 
     /// The bound address of the transport currently used for this connection's sends.
     /// A wildcard address describes the socket binding, not the selected interface.
-    pub fn local_socket_address(&self) -> Option<rama_net::address::SocketAddress> {
+    pub fn local_socket_address(&self) -> Option<SocketAddress> {
         self.0
             .state
             .lock()
@@ -2185,10 +2186,7 @@ impl<P> Connection<P> {
 
     /// Inspect native migration constraints before preparing a replacement transport.
     /// A later rebind still observes current protocol state; this does not reserve a move.
-    pub fn local_migration_capability(
-        &self,
-        address: rama_net::address::SocketAddress,
-    ) -> LocalMigrationCapability {
+    pub fn local_migration_capability(&self, address: SocketAddress) -> LocalMigrationCapability {
         let state = self.0.state.lock();
         if state.error.is_some() {
             return LocalMigrationCapability::Closed;
@@ -2199,7 +2197,8 @@ impl<P> Connection<P> {
         if state
             .socket
             .as_ref()
-            .is_some_and(|socket| socket.local_addr() == Some(SocketAddr::from(address)))
+            .and_then(Sender::local_addr)
+            .is_some_and(|local| address == local)
         {
             return LocalMigrationCapability::SameAddress;
         }
@@ -2721,10 +2720,11 @@ impl ConnectionRef {
         admission: Option<AdmissionLease>,
     ) -> Self {
         conn.set_spin_local_address(socket.local_addr());
+        conn.set_preferred_address_interface(socket.interface());
         let extensions = Extensions::new();
         let socket_info = conn.remote_address().address().map(|peer| {
             extensions.insert_arc(Arc::new(SocketInfo::new(
-                known_local_address(socket.local_addr(), conn.local_ip()).map(Into::into),
+                known_local_address(socket.local_addr(), conn.path_local()).map(Into::into),
                 peer.into(),
             )))
         });
@@ -3043,7 +3043,10 @@ impl ConnectionInner {
             } else {
                 let released = match offered {
                     LocalSocket::Owned(sender)
-                        if sender.local_addr() != Some(local) && !sender.can_select_source() =>
+                        if !sender
+                            .local_addr()
+                            .is_some_and(|bound| same_network_address(bound, local))
+                            && !sender.can_select_source() =>
                     {
                         // That socket is not bound to the path's address and cannot put another
                         // source on the wire, so it cannot honour this path after all. The
@@ -3392,14 +3395,18 @@ impl State {
             return Station::Primary;
         };
         let ours = self.socket.as_ref().is_some_and(|socket| {
-            socket.local_addr() == Some(local)
-                || self.covered_local == Some((socket.socket_id(), local))
+            socket
+                .local_addr()
+                .is_some_and(|bound| same_network_address(bound, local))
+                || self.covered_local.is_some_and(|(id, covered)| {
+                    id == socket.socket_id() && same_network_address(covered, local)
+                })
         });
         if ours {
             return Station::Primary;
         }
         match self.aside.as_ref() {
-            Some(slot) if slot.serves == local => Station::Aside,
+            Some(slot) if same_network_address(slot.serves, local) => Station::Aside,
             _ => Station::Ask(local),
         }
     }
@@ -3615,7 +3622,7 @@ impl State {
                 self.note_descriptor(&held, Outcome::Sent, reported);
                 work.advanced = true;
                 work.sent = true;
-                if serves == self.inner.path_local() {
+                if crate::proto::same_optional_network_address(serves, self.inner.path_local()) {
                     self.promote_aside();
                 }
                 Placed::Done
@@ -4036,6 +4043,8 @@ impl State {
     fn update_spin_local(&mut self) {
         if let Some(socket) = &self.socket {
             self.inner.set_spin_local_address(socket.local_addr());
+            self.inner
+                .set_preferred_address_interface(socket.interface());
         }
     }
 
@@ -4071,7 +4080,7 @@ impl State {
             return;
         }
         let local_addr =
-            known_local_address(socket.local_addr(), self.inner.local_ip()).map(Into::into);
+            known_local_address(socket.local_addr(), self.inner.path_local()).map(Into::into);
         let (Some(info), Some(peer)) = (&self.socket_info, self.inner.remote_address().address())
         else {
             return;
@@ -4260,7 +4269,7 @@ impl State {
         if current.is_none() {
             return Switch::Never;
         }
-        if candidate.local_addr() == current {
+        if crate::proto::same_optional_network_address(current, candidate.local_addr()) {
             return Switch::SameAddress;
         }
         self.migration_switch()
@@ -4575,7 +4584,7 @@ mod tests {
     #[test]
     fn only_a_single_datagram_above_the_confirmed_mtu_is_an_mtu_probe() {
         let transmit = |size, segment_size| crate::proto::Transmit {
-            destination: crate::proto::Peer::Network(SocketAddr::from(([127, 0, 0, 1], 443))),
+            destination: crate::proto::Peer::from(SocketAddr::from(([127, 0, 0, 1], 443))),
             ecn: None,
             size,
             segment_size,

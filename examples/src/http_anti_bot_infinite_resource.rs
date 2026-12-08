@@ -160,7 +160,7 @@ async fn infinite_resource(
     ext: Extensions,
 ) -> impl IntoResponse {
     // This will panic if this is not injected into extensions (but rama always does this for you)
-    let ip_addr = ext.get_ref::<SocketInfo>().unwrap().peer_addr().ip_addr;
+    let ip_addr = ext.get_ref::<SocketInfo>().unwrap().peer_addr().ip_addr();
     let mut block_list = block_list.lock().await;
     block_list.insert(ip_addr);
     tracing::info!(
@@ -226,7 +226,7 @@ where
             .get_ref::<SocketInfo>()
             .context("no socket info found")?
             .peer_addr()
-            .ip_addr;
+            .ip_addr();
         let block_list = self.block_list.lock().await;
         if block_list.contains(&ip_addr) {
             return Err(BoxError::from_static_str("drop connection for blocked ip")

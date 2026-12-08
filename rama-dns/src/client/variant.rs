@@ -1,11 +1,11 @@
 use crate::client::resolver::ServiceBindingRecord;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 use rama_core::{
     error::{ErrorExt, extra::OpaqueError},
     futures::{Stream, StreamExt as _, async_stream::stream_fn},
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 
 use super::resolver::{
     DnsAddressResolver, DnsCnameResolver, DnsResolver, DnsServiceBindingResolver, DnsTxtResolver,
@@ -67,7 +67,7 @@ macro_rules! impl_dns_resolver_either {
             fn lookup_ipv6(
                 &self,
                 domain: Domain,
-            ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+            ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
                 stream_fn(async move |mut yielder| {
                     match self {
                         $(
@@ -85,7 +85,7 @@ macro_rules! impl_dns_resolver_either {
             async fn lookup_ipv6_first(
                 &self,
                 domain: Domain,
-            ) -> Option<Result<Ipv6Addr, Self::Error>> {
+            ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
                 match self {
                     $(
                         ::rama_core::combinators::$id::$param(d) =>
@@ -98,7 +98,7 @@ macro_rules! impl_dns_resolver_either {
             async fn lookup_ipv6_rand(
                 &self,
                 domain: Domain,
-            ) -> Option<Result<Ipv6Addr, Self::Error>> {
+            ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
                 match self {
                     $(
                         ::rama_core::combinators::$id::$param(d) =>
@@ -220,6 +220,7 @@ mod tests {
         stream::StreamExt as _,
     };
     use rama_net::address::Domain;
+    use rama_net::address::Ipv6AddrWithOptZone;
 
     use std::convert::Infallible;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -257,8 +258,10 @@ mod tests {
                 fn lookup_ipv6(
                     &self,
                     _domain: Domain,
-                ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
-                    stream::once(std::future::ready(Ok::<_, Infallible>($ipv6)))
+                ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+                    stream::once(std::future::ready(Ok::<_, Infallible>(
+                        Ipv6AddrWithOptZone::from($ipv6),
+                    )))
                 }
             }
 
@@ -401,14 +404,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ip_1, Ipv6Addr::LOCALHOST);
+        assert_eq!(ip_1.ip, Ipv6Addr::LOCALHOST);
 
         let ip_2 = std::pin::pin!(resolver2.lookup_ipv6(Domain::example()))
             .next()
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ip_2, Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2));
+        assert_eq!(ip_2.ip, Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2));
     }
 
     #[tokio::test]

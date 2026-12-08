@@ -13,6 +13,8 @@
 
 use std::{net::SocketAddr, num::NonZeroUsize};
 
+use rama_net::address::SocketAddress;
+
 use rama_quic_proto::{EcnCodepoint, Version};
 
 mod admission;
@@ -223,9 +225,9 @@ pub(crate) const DRAFT_VERSIONS: &[Version] = &[
 
 /// The peer that a packet reaches. A dedicated connected transport has one
 /// peer for its entire lifetime, including before any connection IDs exist.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Peer {
-    Network(SocketAddr),
+    Network(SocketAddress),
     Connected,
 }
 
@@ -238,41 +240,83 @@ impl Peer {
     )]
     pub(crate) fn network_address(self) -> SocketAddr {
         match self {
-            Self::Network(address) => address,
+            Self::Network(address) => address.into_std(),
             Self::Connected => unreachable!("network-only handle on a connected transport"),
         }
     }
 
     pub(crate) fn address(self) -> Option<SocketAddr> {
         match self {
-            Self::Network(address) => Some(address),
+            Self::Network(address) => Some(address.into_std()),
             Self::Connected => None,
         }
     }
 }
 
-impl From<rama_net::address::SocketAddress> for Peer {
-    fn from(address: rama_net::address::SocketAddress) -> Self {
-        Self::Network(address.into())
+impl From<SocketAddress> for Peer {
+    fn from(address: SocketAddress) -> Self {
+        Self::Network(address)
     }
 }
 
 impl From<SocketAddr> for Peer {
     fn from(address: SocketAddr) -> Self {
-        Self::Network(address)
+        Self::from(SocketAddress::from(address))
     }
 }
 
-impl PartialEq<SocketAddr> for Peer {
-    fn eq(&self, address: &SocketAddr) -> bool {
-        self.address().as_ref() == Some(address)
+pub(crate) fn unresolved_scope(address: SocketAddress) -> bool {
+    address.needs_interface_zone()
+}
+
+#[inline]
+pub(crate) fn same_network_address(left: SocketAddr, right: SocketAddr) -> bool {
+    SocketAddress::from_std(left) == SocketAddress::from_std(right)
+}
+
+#[inline]
+pub(crate) fn same_optional_network_address(
+    left: Option<SocketAddr>,
+    right: Option<SocketAddr>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => same_network_address(left, right),
+        (left, right) => left == right,
     }
 }
 
-impl PartialEq<Peer> for SocketAddr {
-    fn eq(&self, peer: &Peer) -> bool {
-        peer == self
+#[inline]
+fn matches_path_endpoints(
+    stored_remote: Peer,
+    stored_local: Option<SocketAddr>,
+    remote: Peer,
+    local: Option<SocketAddr>,
+) -> bool {
+    stored_remote == remote && same_optional_network_address(stored_local, local)
+}
+
+#[inline]
+fn matches_known_path_endpoints(
+    stored_remote: Peer,
+    stored_local: Option<SocketAddr>,
+    remote: Peer,
+    local: Option<SocketAddr>,
+) -> bool {
+    if stored_remote != remote {
+        return false;
     }
+    match (stored_local, local) {
+        (Some(stored), Some(local)) => same_network_address(stored, local),
+        _ => true,
+    }
+}
+
+#[inline]
+fn covers_reported_local(known: SocketAddr, reported: SocketAddr) -> bool {
+    same_network_address(known, reported)
+        || (known.ip().is_unspecified()
+            && known.port() == reported.port()
+            && (known.is_ipv6() || reported.is_ipv4()))
 }
 
 impl std::fmt::Display for Peer {
@@ -281,6 +325,18 @@ impl std::fmt::Display for Peer {
             Self::Network(address) => address.fmt(f),
             Self::Connected => f.write_str("connected transport"),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn peer_display_uses_only_applicable_scope() {
+    for (native, expected) in [
+        ("[2001:db8::1%5]:443", "[2001:db8::1]:443"),
+        ("[fe80::1%5]:443", "[fe80::1%5]:443"),
+    ] {
+        let peer = Peer::from(native.parse::<SocketAddr>().unwrap());
+        assert_eq!(peer.to_string(), expected);
     }
 }
 

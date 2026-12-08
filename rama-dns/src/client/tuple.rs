@@ -1,11 +1,11 @@
 use crate::client::resolver::ServiceBindingRecord;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 use rama_core::{
     error::{ErrorExt, ErrorList, extra::OpaqueError},
     futures::{Stream, StreamExt as _, async_stream::stream_fn},
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::macros::all_the_tuples_no_last_special_case;
 
 use super::resolver::{
@@ -79,7 +79,7 @@ macro_rules! dns_resolve_tuple_impl {
             fn lookup_ipv6(
                 &self,
                 domain: Domain,
-            ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+            ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
                 stream_fn(async move |mut yielder| {
                     let ($($ty,)+) = self;
 
@@ -95,7 +95,7 @@ macro_rules! dns_resolve_tuple_impl {
             async fn lookup_ipv6_first(
                 &self,
                 domain: Domain,
-            ) -> Option<Result<Ipv6Addr, Self::Error>> {
+            ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
                 let ($($ty,)+) = self;
                 let mut errors = ErrorList::new();
 
@@ -114,7 +114,7 @@ macro_rules! dns_resolve_tuple_impl {
             async fn lookup_ipv6_rand(
                 &self,
                 domain: Domain,
-            ) -> Option<Result<Ipv6Addr, Self::Error>> {
+            ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
                 let ($($ty,)+) = self;
                 let mut errors = ErrorList::new();
 
@@ -284,7 +284,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::once(std::future::ready(Err(BoxError::from_static_str(
                 "upstream timed out",
             ))))

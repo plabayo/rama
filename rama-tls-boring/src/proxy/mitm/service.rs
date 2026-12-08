@@ -98,8 +98,8 @@ fn apply_target_http_version(
 fn connector_target(input: &impl ExtensionsRef) -> Option<rama_net::address::HostWithPort> {
     input
         .extensions()
-        .get_ref()
-        .map(|ConnectorTarget(target)| target.clone())
+        .get_ref::<ConnectorTarget>()
+        .map(|target| target.as_authority().into_owned())
 }
 
 fn config_sni(config: &TlsClientConfig) -> Option<ServerName> {
@@ -812,7 +812,7 @@ mod tests {
         let relay_ingress = ServiceInput::new(relay_ingress_io);
         relay_ingress
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::new(
+            .insert(ConnectorTarget::Authority(HostWithPort::new(
                 Domain::tld_localhost().into_host(),
                 443,
             )));
@@ -939,7 +939,7 @@ mod tests {
             let relay_ingress = ServiceInput::new(relay_ingress_io);
             relay_ingress
                 .extensions()
-                .insert(ConnectorTarget(HostWithPort::new(
+                .insert(ConnectorTarget::Authority(HostWithPort::new(
                     Domain::tld_localhost().into_host(),
                     443,
                 )));
@@ -998,7 +998,7 @@ mod tests {
         let relay_ingress = ServiceInput::new(relay_ingress_io);
         relay_ingress
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::new(
+            .insert(ConnectorTarget::Authority(HostWithPort::new(
                 Host::Address(target),
                 443,
             )));
@@ -1092,7 +1092,10 @@ mod tests {
                     .unwrap();
                 ingress
                     .extensions()
-                    .insert(ConnectorTarget(HostWithPort::new(target.clone(), 443)));
+                    .insert(ConnectorTarget::Authority(HostWithPort::new(
+                        target.clone(),
+                        443,
+                    )));
                 service
                     .serve(InputWithClientHello {
                         input: Bridge::io(ingress, ServiceInput::new(egress_io)),
@@ -1170,7 +1173,10 @@ mod tests {
                             .unwrap();
                     ingress
                         .extensions()
-                        .insert(ConnectorTarget(HostWithPort::new(target.clone(), 443)));
+                        .insert(ConnectorTarget::Authority(HostWithPort::new(
+                            target.clone(),
+                            443,
+                        )));
                     service
                         .serve(InputWithClientHello {
                             input: Bridge::io(ingress, ServiceInput::new(egress_io)),
@@ -1241,7 +1247,7 @@ mod tests {
         let relay_ingress = ServiceInput::new(relay_ingress_io);
         relay_ingress
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::new(
+            .insert(ConnectorTarget::Authority(HostWithPort::new(
                 Domain::tld_localhost().into_host(),
                 443,
             )));
@@ -1347,7 +1353,9 @@ mod tests {
         let effective_sni = Domain::tld_localhost();
         let target = HostWithPort::new(effective_sni.clone().into(), 443);
         let ingress = ServiceInput::new(relay_ingress);
-        ingress.extensions().insert(ConnectorTarget(target.clone()));
+        ingress
+            .extensions()
+            .insert(ConnectorTarget::Authority(target.clone()));
         ingress
             .extensions()
             .insert(TlsServerVerify(ServerVerifyMode::Disable));

@@ -104,7 +104,13 @@ async fn factory_cache_preserves_bound_and_wildcard_receive_metadata() {
     for address in ["127.0.0.1:0", "[::1]:0", "0.0.0.0:0", "[::]:0"] {
         let mut receiver = UdpPacketSocket::bind(address).await.unwrap();
         let bound = receiver.primary.io.local_addr().unwrap();
-        assert_eq!(receiver.primary.cached_bound_address, Some(bound));
+        assert_eq!(
+            receiver
+                .primary
+                .cached_bound_address
+                .map(|receive| receive.bound.into_std()),
+            Some(bound)
+        );
         assert_ne!(bound.port(), 0);
         let sender_address = if bound.is_ipv6() {
             "[::1]:0"
@@ -113,7 +119,7 @@ async fn factory_cache_preserves_bound_and_wildcard_receive_metadata() {
         };
         let sender_socket = UdpPacketSocket::bind(sender_address).await.unwrap();
         let destination =
-            SocketAddress::new(sender_socket.local_addr().unwrap().ip_addr, bound.port());
+            SocketAddress::new(sender_socket.local_addr().unwrap().ip_addr(), bound.port());
         tokio::time::timeout(Duration::from_secs(5), async {
             sender_socket
                 .create_sender()
@@ -123,7 +129,7 @@ async fn factory_cache_preserves_bound_and_wildcard_receive_metadata() {
             let mut buffer = [0; 8];
             let metadata = receiver.recv(&mut buffer).await.unwrap();
             assert_eq!(&buffer[..metadata.len], b"cached");
-            assert_eq!(metadata.local.port, bound.port());
+            assert_eq!(metadata.local.port(), bound.port());
             if receiver.capabilities().receive_local_ip {
                 assert_eq!(metadata.local, destination);
             } else {
@@ -146,7 +152,13 @@ async fn wrapped_socket_can_cache_a_stable_bind() {
     let bound = underlying.local_addr().unwrap();
     let mut wrapped = UdpPacketSocket::from_socket(underlying).unwrap();
     wrapped.cache_bound_address().unwrap();
-    assert_eq!(wrapped.primary.cached_bound_address, Some(bound));
+    assert_eq!(
+        wrapped
+            .primary
+            .cached_bound_address
+            .map(|receive| receive.bound.into_std()),
+        Some(bound)
+    );
 
     let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = SocketAddr::from(([127, 0, 0, 1], bound.port()));
@@ -154,7 +166,7 @@ async fn wrapped_socket_can_cache_a_stable_bind() {
     let mut buffer = [0; 8];
     let metadata = wrapped.recv(&mut buffer).await.unwrap();
     assert_eq!(&buffer[..metadata.len], b"cached");
-    assert_eq!(metadata.local.port, bound.port());
+    assert_eq!(metadata.local.port(), bound.port());
     if wrapped.capabilities().receive_local_ip {
         assert_eq!(metadata.local, SocketAddress::from(destination));
     }
@@ -190,8 +202,11 @@ async fn wrapped_socket_alias_updates_receive_address_fallback() {
 
         // Exercise the same fallback construction used when a receive supplies no dst_ip.
         // Kernels with destination ancillary data would otherwise hide a stale bound IP.
-        let fallback = receive_local_address(socket.primary.receive_bound_address().unwrap(), None);
-        assert_eq!(SocketAddr::from(fallback), changed);
+        let fallback = receive_metadata(
+            socket.primary.receive_bound_address().unwrap(),
+            &sys::RecvMeta::default(),
+        );
+        assert_eq!(fallback.local, SocketAddress::from(changed));
     }
 }
 
@@ -591,7 +606,7 @@ async fn roundtrip_ancillary_metadata(ipv6: bool) {
     if receive_capabilities.receive_interface {
         assert!(metadata.interface_index.is_some());
     }
-    assert_eq!(metadata.peer.ip_addr, destination.ip_addr);
+    assert_eq!(metadata.peer.ip_addr(), destination.ip_addr());
 }
 
 #[tokio::test]
@@ -610,7 +625,7 @@ async fn dual_stack_reports_ipv4_traffic_canonically() {
     let sender_socket = UdpPacketSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = SocketAddress::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        receiver.local_addr().unwrap().port,
+        receiver.local_addr().unwrap().port(),
     );
     let capabilities = receiver.capabilities();
     let mut sender = sender_socket.create_sender();
@@ -621,7 +636,7 @@ async fn dual_stack_reports_ipv4_traffic_canonically() {
 
     let mut buffer = [0; 16];
     let metadata = receiver.recv(&mut buffer).await.unwrap();
-    assert!(metadata.peer.ip_addr.is_ipv4());
+    assert_eq!(metadata.peer, sender_socket.local_addr().unwrap());
     if capabilities.receive_local_ip {
         assert_eq!(metadata.local, destination);
     }
@@ -683,3 +698,69 @@ mod apple;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
+
+#[test]
+fn receive_metadata_preserves_packet_info_and_original_destination() {
+    let bound = "[::]:443".parse().unwrap();
+    let original = "[fe80::1%3]:443".parse().unwrap();
+    let raw = sys::RecvMeta {
+        addr: "[fe80::1]:5000".parse().unwrap(),
+        dst_ip: Some("fe80::1".parse().unwrap()),
+        interface_index: Some(4),
+        original_destination: Some(original),
+        ..Default::default()
+    };
+    let metadata = receive_metadata(bound, &raw);
+    assert_eq!(
+        metadata.local,
+        "[fe80::1%4]:443".parse::<SocketAddress>().unwrap()
+    );
+    assert_eq!(
+        metadata.peer,
+        "[fe80::1%4]:5000".parse::<SocketAddress>().unwrap()
+    );
+    assert_eq!(metadata.original_destination, Some(original.into()));
+    assert_eq!(metadata.interface_index, Some(4));
+
+    let unzoned = sys::RecvMeta {
+        original_destination: Some("[fe80::2]:443".parse().unwrap()),
+        ..raw
+    };
+    let expected = "[fe80::2%4]:443".parse::<SocketAddress>().unwrap();
+    assert_eq!(
+        receive_metadata(bound, &unzoned).original_destination,
+        Some(expected)
+    );
+
+    let mut bound: SocketAddrV6 = "[fe80::1%5]:443".parse().unwrap();
+    bound.set_flowinfo(7);
+    let no_pktinfo_index = sys::RecvMeta {
+        interface_index: None,
+        ..raw
+    };
+    let metadata = receive_metadata(bound.into(), &no_pktinfo_index);
+    assert!(metadata.local.eq_exact(&"[fe80::1%5]:443".parse().unwrap()));
+    assert_eq!(
+        metadata.peer,
+        "[fe80::1]:5000".parse::<SocketAddress>().unwrap()
+    );
+}
+
+#[test]
+fn transmit_preparation_applies_the_bound_interface_and_checks_it() {
+    let scoped: SocketAddr = "[fe80::1%3]:5000".parse().unwrap();
+    let packet = SendDatagram::new("[fe80::1]:5000".parse::<SocketAddress>().unwrap(), b"test");
+    let caps = DatagramCapabilities::portable();
+    let error = PacketSender::prepare_transmit(&packet, packet.destination(), true, 0, None, &caps)
+        .unwrap_err();
+    assert_matches!(error, DatagramError::Io(error) if error.kind() == io::ErrorKind::InvalidInput);
+    let (transmit, resolved) =
+        PacketSender::prepare_transmit(&packet, packet.destination(), true, 3, None, &caps)
+            .unwrap();
+    assert_eq!(transmit.destination, scoped);
+    assert!(resolved.eq_exact(&SocketAddress::from_std(scoped)));
+    let explicit = "[fe80::1%4]:5000".parse::<SocketAddress>().unwrap();
+    let (transmit, _) =
+        PacketSender::prepare_transmit(&packet, explicit, true, 3, None, &caps).unwrap();
+    assert_eq!(transmit.destination, explicit.into_std());
+}

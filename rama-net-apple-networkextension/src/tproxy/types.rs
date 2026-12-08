@@ -4,10 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rama_core::extensions::Extension;
-use rama_net::address::{
-    Host, HostWithPort,
-    ip::{IpScopes, ipnet::IpNet, scope_cidrs},
+use rama_net::{
+    address::{
+        Host, HostWithPort, SocketAddress,
+        ip::{IpScopes, ipnet::IpNet, scope_cidrs},
+    },
+    client::ConnectorTarget,
 };
+use rama_udp::DatagramInterfaceZoneConflict;
 use rama_utils::{
     macros::generate_set_and_with,
     octets::{kib, mib},
@@ -15,6 +19,43 @@ use rama_utils::{
 };
 
 use crate::process::AuditToken;
+
+/// Qualify an endpoint using the selected interface.
+pub fn endpoint_on_interface(
+    address: SocketAddress,
+    interface: Option<NonZeroU32>,
+) -> Result<SocketAddress, DatagramInterfaceZoneConflict> {
+    let interface = interface.map_or(0, NonZeroU32::get);
+    if address.has_interface_conflict(interface)
+        || (interface == 0 && address.needs_interface_zone())
+    {
+        return Err(DatagramInterfaceZoneConflict);
+    }
+    Ok(address.with_interface_zone(interface))
+}
+
+#[inline]
+fn zoned_socket_address(
+    endpoint: Option<&HostWithPort>,
+    scope_id: Option<NonZeroU32>,
+) -> Option<SocketAddress> {
+    let address = observed_socket_address(endpoint?)?;
+    Some(match scope_id {
+        Some(scope_id) => address.with_ipv6_scope_id(scope_id.get()),
+        None => address,
+    })
+}
+
+fn observed_socket_address(endpoint: &HostWithPort) -> Option<SocketAddress> {
+    match &endpoint.host {
+        Host::Address(ip) => Some(SocketAddress::new(*ip, endpoint.port)),
+        Host::Name(_) => None,
+        _ => Some(SocketAddress::new(
+            endpoint.host.try_as_ip().ok()?,
+            endpoint.port,
+        )),
+    }
+}
 
 /// Smallest accepted TCP write-pump cap. `0` would make Swift pause
 /// after every queued chunk and is almost always a configuration bug.
@@ -1210,6 +1251,10 @@ pub struct TransparentProxyFlowMeta {
     pub remote_endpoint: Option<HostWithPort>,
     /// Local endpoint for this flow, if known.
     pub local_endpoint: Option<HostWithPort>,
+    /// IPv6 zone the system reported with the remote endpoint, if any.
+    pub remote_scope_id: Option<NonZeroU32>,
+    /// IPv6 zone the system reported with the local endpoint, if any.
+    pub local_scope_id: Option<NonZeroU32>,
     /// Signing identifier of the source app, if available.
     pub source_app_signing_identifier: Option<NonEmptyStr>,
     /// Bundle identifier of the source app, if available.
@@ -1247,6 +1292,8 @@ impl TransparentProxyFlowMeta {
             flow_id: next_flow_id(),
             opened_at: Instant::now(),
             intercept_decision: None,
+            remote_scope_id: None,
+            local_scope_id: None,
             remote_endpoint: None,
             local_endpoint: None,
             source_app_signing_identifier: None,
@@ -1258,6 +1305,41 @@ impl TransparentProxyFlowMeta {
             local_interface_type: None,
             local_interface_index: None,
             is_bound: None,
+        }
+    }
+
+    /// Return the remote IP endpoint as reported, with its zone.
+    pub fn remote_socket_address(&self) -> Option<SocketAddress> {
+        zoned_socket_address(self.remote_endpoint.as_ref(), self.remote_scope_id)
+    }
+
+    /// The remote endpoint as a dial target: its socket address with zone, or its name.
+    #[must_use]
+    pub fn remote_target(&self) -> Option<ConnectorTarget> {
+        match self.remote_socket_address() {
+            Some(address) => Some(ConnectorTarget::Socket(address)),
+            None => self.remote_endpoint.clone().map(ConnectorTarget::Authority),
+        }
+    }
+
+    /// Return the local IP endpoint as reported, with its zone.
+    pub fn local_socket_address(&self) -> Option<SocketAddress> {
+        zoned_socket_address(self.local_endpoint.as_ref(), self.local_scope_id)
+    }
+
+    generate_set_and_with! {
+        /// Set the IPv6 zone reported with the remote endpoint.
+        pub fn remote_scope_id(mut self, value: Option<NonZeroU32>) -> Self {
+            self.remote_scope_id = value;
+            self
+        }
+    }
+
+    generate_set_and_with! {
+        /// Set the IPv6 zone reported with the local endpoint.
+        pub fn local_scope_id(mut self, value: Option<NonZeroU32>) -> Self {
+            self.local_scope_id = value;
+            self
         }
     }
 

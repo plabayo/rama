@@ -162,7 +162,9 @@ async fn provider_is_prepared_early_and_rebuilt_only_for_changed_ech() {
                     .with_application_protocol(Protocol::HTTPS)
                     .with_transport_protocol(TransportProtocol::Udp);
                 let target = HostWithPort::local_ipv4(443);
-                input.extensions().insert(ConnectorTarget(target.clone()));
+                input
+                    .extensions()
+                    .insert(ConnectorTarget::Authority(target.clone()));
                 if initial {
                     input.extensions().insert(TargetEchConfig::new(
                         target.clone(),

@@ -327,7 +327,7 @@ cannot stop an attacker who presents another chain.
 [`AltSvcSender`]: https://ramaproxy.org/docs/rama/http/proto/h2/alt_svc/struct.AltSvcSender.html
 [`HttpServiceSelection`]: https://ramaproxy.org/docs/rama/http/conn/struct.HttpServiceSelection.html
 [`EstablishedHttpService`]: https://ramaproxy.org/docs/rama/http/conn/struct.EstablishedHttpService.html
-[`ConnectorTarget`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectorTarget.html
+[`ConnectorTarget`]: https://ramaproxy.org/docs/rama/net/client/enum.ConnectorTarget.html
 [`ConnectorTargetStream`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectorTargetStream.html
 [`TlsServerAuthentication`]: https://ramaproxy.org/docs/rama/tls/client/struct.TlsServerAuthentication.html
 [`ConnectionReuse`]: https://ramaproxy.org/docs/rama/net/client/pool/struct.ConnectionReuse.html

@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 import NetworkExtension
 import RamaAppleNEFFI
+import func RamaAppleNetwork.rama_nw_legacy_ipv6_address
+import func RamaAppleNetwork.rama_nw_legacy_ipv6_endpoint
 import XCTest
 
 @testable import RamaAppleNetworkExtension
@@ -796,6 +798,72 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
                     scope_id: 0))
         }
         XCTAssertEqual(pump.testAdmissionSnapshot.borrowedMaterializations, 1)
+    }
+
+    func testBorrowedEndpointsRetainDistinctIPv6FlowLabels() throws {
+        let flow = MockUdpFlow()
+        let queue = makeQueue()
+        let pump = UdpClientWritePump(
+            flow: flow, queue: queue, logger: { _ in }, onTerminalError: { _ in })
+        pump.markOpened()
+
+        let payload = [UInt8(1)]
+        var nativeLabels: [UInt32] = []
+        let labels = [UInt32(0x00010203), UInt32(0x00040506)]
+        for (host, zone) in [("::1", UInt32(0)), ("fe80::1", UInt32(1))] {
+            for label in labels {
+                let peer = RamaUdpPeer(host: host, port: 5353, scopeId: zone, flowInfo: label)
+                var address = try XCTUnwrap(peer.ipv6SocketAddress())
+                XCTAssertEqual(address.sin6_flowinfo, label.bigEndian)
+                XCTAssertEqual(ramaUdpPeer(from: address)?.flowInfo, label)
+                let native = try XCTUnwrap(rama_nw_legacy_ipv6_endpoint(&address) as? NWEndpoint)
+                var reported = sockaddr_in6()
+                XCTAssertTrue(rama_nw_legacy_ipv6_address(native, &reported))
+                nativeLabels.append(UInt32(bigEndian: reported.sin6_flowinfo))
+            }
+            Array(host.utf8).withUnsafeBufferPointer { hostBytes in
+                payload.withUnsafeBufferPointer { bytes in
+                    for label in labels {
+                        pump.enqueueBorrowed(
+                            RamaBytesView(ptr: bytes.baseAddress, len: bytes.count),
+                            peerView: RamaUdpPeerViewV2(
+                                peer: RamaUdpPeerView(
+                                    present: true, host_utf8: hostBytes.baseAddress,
+                                    host_utf8_len: hostBytes.count, port: 5353, scope_id: zone),
+                                flow_info: label))
+                    }
+                }
+            }
+        }
+        queue.sync {}
+
+        var endpoints: [NWEndpoint] = []
+        while let batch = flow.writtenBatches.first {
+            endpoints += batch.sentBy
+            XCTAssertTrue(flow.completePendingWrite(error: nil))
+            queue.sync {}
+        }
+        XCTAssertEqual(endpoints.count, 4)
+        guard endpoints.count == 4 else { return }
+        XCTAssertFalse(endpoints[0] === endpoints[1])
+        XCTAssertFalse(endpoints[2] === endpoints[3])
+        let emitted = endpoints.map { endpoint -> UInt32 in
+            var reported = sockaddr_in6()
+            XCTAssertTrue(rama_nw_legacy_ipv6_address(endpoint, &reported))
+            return UInt32(bigEndian: reported.sin6_flowinfo)
+        }
+        XCTAssertEqual(emitted, nativeLabels)
+        let peers = try endpoints.map { try XCTUnwrap(ramaUdpPeer(from: $0)) }
+        XCTAssertEqual(peers.map(\.scopeId), [0, 0, 1, 1])
+        XCTAssertEqual(peers.map(\.flowInfo), nativeLabels)
+        let requestedLabels = labels + labels
+        if nativeLabels.contains(0) {
+            for (native, requested) in zip(nativeLabels, requestedLabels) where native != 0 {
+                XCTAssertEqual(native, requested)
+            }
+            throw XCTSkip("The platform endpoint constructor cleared one or more flow labels")
+        }
+        XCTAssertEqual(peers.map(\.flowInfo), requestedLabels)
     }
 
     func testBorrowedAdmissionBenchmark() throws {

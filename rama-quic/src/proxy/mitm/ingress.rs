@@ -625,7 +625,7 @@ mod tests {
                 let metadata = socket.recv(&mut buffer).await.unwrap();
                 assert_eq!(&buffer[..metadata.len], b"unknown traffic");
                 assert_eq!(metadata.local, local);
-                assert_eq!(metadata.peer.port, 1234);
+                assert_eq!(metadata.peer.port(), 1234);
                 Ok::<_, BoxError>(())
             },
         ));

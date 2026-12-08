@@ -1,10 +1,14 @@
-use std::io::ErrorKind;
-use std::ops::Range;
+use std::{io::ErrorKind, net::IpAddr, ops::Range};
 
-use rama_core::bytes::{Bytes, BytesMut};
-use rama_core::error::{BoxError, ErrorExt};
-use rama_core::telemetry::tracing;
-use rama_net::address::{HostWithPort, SocketAddress};
+use rama_core::{
+    bytes::{Bytes, BytesMut},
+    error::{BoxError, ErrorExt},
+    telemetry::tracing,
+};
+use rama_net::{
+    address::{HostWithPort, SocketAddress, ip::IntoCanonicalIpAddr as _},
+    socket::SocketOptions,
+};
 
 use rama_udp::{UdpSocket, is_datagram_too_large};
 
@@ -15,17 +19,16 @@ use crate::proto::udp::UdpHeader;
 #[cfg(feature = "dns")]
 use ::{
     rama_core::{error::ErrorContext, extensions::Extensions},
+    rama_dns::client::resolver::DnsAddressResolver as _,
     rama_net::mode::DnsResolveIpMode,
 };
-
-use std::net::IpAddr;
 
 #[derive(Debug)]
 pub(super) struct UdpSocketRelay {
     client_address: SocketAddress,
     pinned_client_address: Option<SocketAddress>,
     unspecified_client_address_policy: UnspecifiedClientUdpAddressPolicy,
-    tcp_peer_ip: Option<IpAddr>,
+    tcp_peer: Option<SocketAddress>,
 
     north: UdpSocket,
     north_read_size: usize,
@@ -53,9 +56,8 @@ pub enum UnspecifiedClientUdpAddressPolicy {
     /// Accept the first UDP packet only when it matches the TCP peer IP, if known,
     /// then pin to that packet's full UDP source address.
     ///
-    /// The IP match is canonicalized, so a v4-mapped IPv6 TCP peer matches the
-    /// equivalent plain IPv4 UDP source. When the TCP peer IP is unknown (no
-    /// [`SocketInfo`] in the extensions) this degrades to [`Self::PinToFirstPacket`].
+    /// IPv4-mapped TCP peers match the embedded IPv4 address.
+    /// Without [`SocketInfo`] this degrades to [`Self::PinToFirstPacket`].
     ///
     /// [`SocketInfo`]: rama_net::stream::SocketInfo
     PinToTcpPeerIp,
@@ -83,10 +85,8 @@ pub enum DeclaredClientUdpAddressPolicy {
     /// Refuse the request unless the declared IP is the TCP peer IP.
     ///
     /// The relay then only sends datagrams back to the host that opened the TCP
-    /// connection, at the cost of refusing clients whose UDP address differs from
-    /// it. The match is canonicalized (v4-mapped IPv6 equals plain IPv4), and the
-    /// request is refused when the TCP peer IP is unknown (no [`SocketInfo`] in the
-    /// extensions).
+    /// connection. IPv4-mapped addresses match their embedded IPv4 address.
+    /// The request is refused without [`SocketInfo`].
     ///
     /// [`SocketInfo`]: rama_net::stream::SocketInfo
     RequireTcpPeerIp,
@@ -124,7 +124,7 @@ impl UdpSocketRelay {
             client_address,
             pinned_client_address: None,
             unspecified_client_address_policy: UnspecifiedClientUdpAddressPolicy::default(),
-            tcp_peer_ip: None,
+            tcp_peer: None,
 
             north,
             north_read_size: north_read_buf_size,
@@ -147,10 +147,10 @@ impl UdpSocketRelay {
     pub(super) fn with_unspecified_client_address_policy(
         mut self,
         policy: UnspecifiedClientUdpAddressPolicy,
-        tcp_peer_ip: Option<IpAddr>,
+        tcp_peer: Option<SocketAddress>,
     ) -> Self {
         self.unspecified_client_address_policy = policy;
-        self.tcp_peer_ip = tcp_peer_ip;
+        self.tcp_peer = tcp_peer;
         self
     }
 
@@ -176,8 +176,8 @@ impl UdpSocketRelay {
 
                         if len > self.north_read_size {
                             tracing::debug!(
-                                network.peer.address = %self.client_address.ip_addr,
-                                network.peer.port = %self.client_address.port,
+                                network.peer.address = %self.client_address.ip_addr(),
+                                network.peer.port = %self.client_address.port(),
                                 "north socket: drop packet larger than the read buffer (len > {}; src = {src})",
                                 self.north_read_size,
                             );
@@ -187,8 +187,8 @@ impl UdpSocketRelay {
                         let src = SocketAddress::from(src);
                         if !self.north_source_allowed(src) {
                             tracing::debug!(
-                                network.peer.address = %self.client_address.ip_addr,
-                                network.peer.port = %self.client_address.port,
+                                network.peer.address = %self.client_address.ip_addr(),
+                                network.peer.port = %self.client_address.port(),
                                 "north socket: drop packet non-client packet (len = {len}; src = {src})",
                             );
                             return Ok(None);
@@ -199,8 +199,8 @@ impl UdpSocketRelay {
                         // not a datagram of this protocol, and must not pin its source.
                         if !buf.starts_with(&[0, 0]) {
                             tracing::debug!(
-                                network.peer.address = %self.client_address.ip_addr,
-                                network.peer.port = %self.client_address.port,
+                                network.peer.address = %self.client_address.ip_addr(),
+                                network.peer.port = %self.client_address.port(),
                                 "received north packet with non-zero reserved bytes: drop it",
                             );
                             return Ok(None);
@@ -209,8 +209,8 @@ impl UdpSocketRelay {
                             Ok(header) => {
                                 if header.fragment_number != 0 {
                                     tracing::debug!(
-                                        network.peer.address = %self.client_address.ip_addr,
-                                        network.peer.port = %self.client_address.port,
+                                        network.peer.address = %self.client_address.ip_addr(),
+                                        network.peer.port = %self.client_address.port(),
                                         "received north packet with non-zero fragment number {}: drop it",
                                         header.fragment_number,
                                     );
@@ -220,8 +220,8 @@ impl UdpSocketRelay {
                             }
                             Err(err) => {
                                 tracing::debug!(
-                                    network.peer.address = %self.client_address.ip_addr,
-                                    network.peer.port = %self.client_address.port,
+                                    network.peer.address = %self.client_address.ip_addr(),
+                                    network.peer.port = %self.client_address.port(),
                                     "received invalid north packet: drop it: err = {err:?}",
                                 );
                                 return Ok(None);
@@ -229,11 +229,11 @@ impl UdpSocketRelay {
                         };
 
                         let server_address = match self.authority_to_socket_address(target_authority).await {
-                            Ok(addr) => addr,
+                            Ok(address) => address,
                             Err(err) => {
                                 tracing::debug!(
-                                    network.peer.address = %self.client_address.ip_addr,
-                                    network.peer.port = %self.client_address.port,
+                                    network.peer.address = %self.client_address.ip_addr(),
+                                    network.peer.port = %self.client_address.port(),
                                     "north packet's destination authority failed to (dns) resolve: {err:?}",
                                 );
                                 return Ok(None);
@@ -314,50 +314,50 @@ impl UdpSocketRelay {
         data: Option<Bytes>,
         server_address: SocketAddress,
     ) -> Result<(), BoxError> {
-        let result = if let Some(data) = data {
+        let payload = if let Some(ref data) = data {
             tracing::trace!(
-                network.peer.address = %self.client_address.ip_addr,
-                network.peer.port = %self.client_address.port,
-                server.address = %server_address.ip_addr,
-                server.port = %server_address.port,
+                network.peer.address = %self.client_address.ip_addr(),
+                network.peer.port = %self.client_address.port(),
+                server.address = %server_address.ip_addr(),
+                server.port = %server_address.port(),
                 "send packet south: data from input (len = {})",
                 data.len()
             );
             // Data sent south stands in for a north datagram, so the north read size caps it.
             if data.len() > self.north_read_size {
                 tracing::trace!(
-                    network.peer.address = %self.client_address.ip_addr,
-                    network.peer.port = %self.client_address.port,
-                    server.address = %server_address.ip_addr,
-                    server.port = %server_address.port,
+                    network.peer.address = %self.client_address.ip_addr(),
+                    network.peer.port = %self.client_address.port(),
+                    server.address = %server_address.ip_addr(),
+                    server.port = %server_address.port(),
                     "drop packet south: length is too large for defined limit (len = {}; max len = {})",
                     data.len(),
                     self.north_read_size,
                 );
                 return Ok(());
             }
-            self.south.send_to(&data, server_address.into_std()).await
+            data.as_ref()
         } else {
             tracing::trace!(
-                network.peer.address = %self.client_address.ip_addr,
-                network.peer.port = %self.client_address.port,
-                server.address = %server_address.ip_addr,
-                server.port = %server_address.port,
+                network.peer.address = %self.client_address.ip_addr(),
+                network.peer.port = %self.client_address.port(),
+                server.address = %server_address.ip_addr(),
+                server.port = %server_address.port(),
                 "send packet south: data from north socket (len = {})",
                 self.north_read_buf_slice().len(),
             );
-            self.south
-                .send_to(self.north_read_buf_slice(), server_address.into_std())
-                .await
+            self.north_read_buf_slice()
         };
+        let server_address = SocketOptions::resolve_bound_socket_zone(&self.south, server_address)?;
+        let result = self.south.send_to(payload, server_address.into_std()).await;
 
         match result {
             Ok(len) => {
                 tracing::trace!(
-                    network.peer.address = %self.client_address.ip_addr,
-                    network.peer.port = %self.client_address.port,
-                    server.address = %server_address.ip_addr,
-                    server.port = %server_address.port,
+                    network.peer.address = %self.client_address.ip_addr(),
+                    network.peer.port = %self.client_address.port(),
+                    server.address = %server_address.ip_addr(),
+                    server.port = %server_address.port(),
                     "send packet south: complete (len = {}; write len = {})",
                     self.north_read_buf_slice().len(),
                     len
@@ -391,10 +391,10 @@ impl UdpSocketRelay {
     ) -> Result<(), BoxError> {
         let Some(client_address) = self.north_send_address() else {
             tracing::trace!(
-                network.peer.address = %self.client_address.ip_addr,
-                network.peer.port = %self.client_address.port,
-                server.address = %server_address.ip_addr,
-                server.port = %server_address.port,
+                network.peer.address = %self.client_address.ip_addr(),
+                network.peer.port = %self.client_address.port(),
+                server.address = %server_address.ip_addr(),
+                server.port = %server_address.port(),
                 "drop packet north: client UDP address is not known yet",
             );
             return Ok(());
@@ -409,10 +409,10 @@ impl UdpSocketRelay {
 
         if let Some(data) = data {
             tracing::trace!(
-                network.peer.address = %self.client_address.ip_addr,
-                network.peer.port = %self.client_address.port,
-                server.address = %server_address.ip_addr,
-                server.port = %server_address.port,
+                network.peer.address = %self.client_address.ip_addr(),
+                network.peer.port = %self.client_address.port(),
+                server.address = %server_address.ip_addr(),
+                server.port = %server_address.port(),
                 "send packet north: data from input (len = {})",
                 data.len(),
             );
@@ -420,10 +420,10 @@ impl UdpSocketRelay {
             // Data sent north stands in for a south datagram, so the south read size caps it.
             if data.len() > self.south_read_size {
                 tracing::trace!(
-                    network.peer.address = %self.client_address.ip_addr,
-                    network.peer.port = %self.client_address.port,
-                    server.address = %server_address.ip_addr,
-                    server.port = %server_address.port,
+                    network.peer.address = %self.client_address.ip_addr(),
+                    network.peer.port = %self.client_address.port(),
+                    server.address = %server_address.ip_addr(),
+                    server.port = %server_address.port(),
                     "drop packet north: length is too large for defined limit (len = {}; max len = {})",
                     data.len(),
                     self.south_read_size,
@@ -435,10 +435,10 @@ impl UdpSocketRelay {
             self.north_write_buf.extend_from_slice(&data);
         } else {
             tracing::trace!(
-                network.peer.address = %self.client_address.ip_addr,
-                network.peer.port = %self.client_address.port,
-                server.address = %server_address.ip_addr,
-                server.port = %server_address.port,
+                network.peer.address = %self.client_address.ip_addr(),
+                network.peer.port = %self.client_address.port(),
+                server.address = %server_address.ip_addr(),
+                server.port = %server_address.port(),
                 "send packet north: data from south socket (len = {})",
                 self.south_payload_len,
             );
@@ -447,6 +447,7 @@ impl UdpSocketRelay {
                 .extend_from_slice(&self.south_read_buf[..self.south_payload_len]);
         };
 
+        let client_address = SocketOptions::resolve_bound_socket_zone(&self.north, client_address)?;
         match self
             .north
             .send_to(&self.north_write_buf, client_address.into_std())
@@ -454,10 +455,10 @@ impl UdpSocketRelay {
         {
             Ok(len) => {
                 tracing::trace!(
-                    network.peer.address = %self.client_address.ip_addr,
-                    network.peer.port = %self.client_address.port,
-                    server.address = %server_address.ip_addr,
-                    server.port = %server_address.port,
+                    network.peer.address = %self.client_address.ip_addr(),
+                    network.peer.port = %self.client_address.port(),
+                    server.address = %server_address.ip_addr(),
+                    server.port = %server_address.port(),
                     "send packet north: complete (len = {}; write len = {})",
                     self.north_write_buf.len(),
                     len,
@@ -486,42 +487,45 @@ impl UdpSocketRelay {
 }
 
 impl UdpSocketRelay {
-    /// Whether `src` may be the client: checked before any work is spent on its datagram.
-    fn north_source_allowed(&self, src: SocketAddress) -> bool {
-        if !self.client_address.ip_addr.is_unspecified() {
-            // Canonical forms, as below: the socket may report the declared IPv4 address
-            // as a v4-mapped IPv6 one, or the other way around.
-            return self.client_address.port == src.port
-                && self.client_address.ip_addr.to_canonical() == src.ip_addr.to_canonical();
-        }
-
-        match self.unspecified_client_address_policy {
-            UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp => {
-                // Compare canonical forms so a v4-mapped IPv6 TCP peer
-                // (`::ffff:a.b.c.d`, e.g. an IPv4 client on a dual-stack TCP
-                // listener) matches the plain IPv4 source the UDP socket reports.
-                if let Some(tcp_peer_ip) = self.tcp_peer_ip
-                    && src.ip_addr.to_canonical() != tcp_peer_ip.to_canonical()
-                {
-                    return false;
-                }
-                self.matches_pinned_client_source(src)
+    fn north_source_allowed(&self, source: SocketAddress) -> bool {
+        if !self.client_address.ip_addr().is_unspecified() {
+            if self.client_address.port() != source.port() {
+                return false;
             }
-            UnspecifiedClientUdpAddressPolicy::PinToFirstPacket => {
-                self.matches_pinned_client_source(src)
+            if self.client_address.ip_addr().to_canonical() != source.ip_addr().to_canonical() {
+                return false;
             }
-            UnspecifiedClientUdpAddressPolicy::AnySource => true,
+            if !self.client_address.is_scope_dependent() {
+                return true;
+            }
+            // The wire carries no zone: the control connection from that address names the link.
+            let zone = self.client_address.interface_zone().or_else(|| {
+                self.tcp_peer
+                    .filter(|peer| peer.ip_addr() == self.client_address.ip_addr())
+                    .and_then(|peer| peer.interface_zone())
+            });
+            return match zone {
+                Some(zone) => source.scope_id() == zone,
+                None => self.pinned_client_address.is_none_or(|pin| pin == source),
+            };
         }
-    }
-
-    fn matches_pinned_client_source(&self, src: SocketAddress) -> bool {
-        self.pinned_client_address
-            .is_none_or(|address| address == src)
+        let policy = self.unspecified_client_address_policy;
+        if policy == UnspecifiedClientUdpAddressPolicy::AnySource {
+            return true;
+        }
+        if policy == UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp
+            && let Some(peer) = self.tcp_peer
+            && peer.with_port(source.port()).into_canonical_ip_addr()
+                != source.into_canonical_ip_addr()
+        {
+            return false;
+        }
+        self.pinned_client_address.is_none_or(|pin| pin == source)
     }
 
     /// Record an allowed `src` as the client source, once its datagram proved valid.
     fn pin_north_source(&mut self, src: SocketAddress) {
-        if !self.client_address.ip_addr.is_unspecified() {
+        if !self.client_address.ip_addr().is_unspecified() {
             // Replies go to the declared client in the form this socket reported it.
             self.pinned_client_address = Some(src);
             return;
@@ -539,7 +543,7 @@ impl UdpSocketRelay {
 
     fn north_send_address(&self) -> Option<SocketAddress> {
         self.pinned_client_address.or_else(|| {
-            (!self.client_address.ip_addr.is_unspecified()).then_some(self.client_address)
+            (!self.client_address.ip_addr().is_unspecified()).then_some(self.client_address)
         })
     }
 }
@@ -581,16 +585,12 @@ impl UdpSocketRelay {
         authority: HostWithPort,
     ) -> Result<SocketAddress, BoxError> {
         let HostWithPort { host, port } = authority;
-        // IP fast path first — `try_as_ip` also bridges pct-encoded
-        // dotted-quad inside `Uninterpreted`. Fall through to DNS
-        // resolution of a typed `Domain` (bridged from `Uninterpreted`
-        // via pct-decode + IDN). Non-promotable inputs (sub-delim,
-        // IPvFuture) hit the error path inside `try_into_domain`.
-        let ip_addr = match host.try_as_ip() {
-            Ok(ip) => ip,
-            Err(err) => self.resolve_domain_host(host, err.into_box_error()).await?,
-        };
-        Ok((ip_addr, port).into())
+        match host.try_as_ip() {
+            Ok(ip) => Ok(SocketAddress::new(ip, port)),
+            Err(err) => Ok(self
+                .resolve_domain_host(host, err.into_box_error(), port)
+                .await?),
+        }
     }
 
     #[cfg(feature = "dns")]
@@ -598,8 +598,8 @@ impl UdpSocketRelay {
         &self,
         host: rama_net::address::Host,
         source: BoxError,
-    ) -> Result<IpAddr, BoxError> {
-        use rama_dns::client::resolver::DnsAddressResolver as _;
+        port: u16,
+    ) -> Result<SocketAddress, BoxError> {
         let _ = source;
 
         let domain = host
@@ -611,24 +611,26 @@ impl UdpSocketRelay {
             .context("domain cannot be resolved: no dns resolver defined")?;
 
         match self.dns_resolve_mode {
-            DnsResolveIpMode::SingleIpV4 => Ok(IpAddr::V4(
+            DnsResolveIpMode::SingleIpV4 => Ok((
                 dns_resolver
-                    .lookup_ipv4_rand(domain.clone())
+                    .lookup_ipv4_rand(domain)
                     .await
                     .context("no ipv4 addresses found during DNS lookup")?
                     .context("ipv4 dns lookup")?,
-            )),
-            DnsResolveIpMode::SingleIpV6 => Ok(IpAddr::V6(
-                dns_resolver
-                    .lookup_ipv6_rand(domain.clone())
-                    .await
-                    .context("no ipv6 addresses found during DNS lookup")?
-                    .context("ipv6 dns lookup")?,
-            )),
+                port,
+            )
+                .into()),
+            DnsResolveIpMode::SingleIpV6 => dns_resolver
+                .lookup_ipv6_rand(domain)
+                .await
+                .context("no ipv6 addresses found during DNS lookup")?
+                .context("ipv6 dns lookup")
+                .map(|addr| addr.into_socket_address(port)),
             DnsResolveIpMode::Dual | DnsResolveIpMode::DualPreferIpV4 => {
-                crate::dns::race_resolve_dual(dns_resolver, domain.clone(), self.dns_resolve_mode)
+                crate::dns::race_resolve_dual(dns_resolver, domain, self.dns_resolve_mode)
                     .await
                     .context("receive resolved ip address")
+                    .map(|addr| addr.with_port(port))
             }
         }
     }
@@ -638,7 +640,8 @@ impl UdpSocketRelay {
         &self,
         host: rama_net::address::Host,
         source: BoxError,
-    ) -> Result<IpAddr, BoxError> {
+        _: u16,
+    ) -> Result<SocketAddress, BoxError> {
         let _ = self;
         let _ = host;
         Err(source.context("domain cannot be resolved: rama-socks5 dns feature is disabled"))
@@ -648,6 +651,7 @@ impl UdpSocketRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rama_net::address::SocketAddressV6;
     use std::{assert_matches, net::Ipv4Addr, time::Duration};
 
     // Regression for Bug 2: send_to_north(None) was calling BytesMut::resize() after
@@ -814,7 +818,7 @@ mod tests {
         let relay = UdpSocketRelay::new(client_addr, north, 4096, south, 4096)
             .with_unspecified_client_address_policy(
                 UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp,
-                Some(std::net::IpAddr::from([127, 0, 0, 2])),
+                Some(([127, 0, 0, 2], 0).into()),
             );
 
         assert!(!relay.north_source_allowed(SocketAddress::local_ipv4(12345)));
@@ -829,7 +833,7 @@ mod tests {
         let mut relay = UdpSocketRelay::new(client_addr, north, 4096, south, 4096)
             .with_unspecified_client_address_policy(
                 UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp,
-                Some(std::net::IpAddr::from([127, 0, 0, 1])),
+                Some(SocketAddress::local_ipv4(0)),
             );
 
         // First packet from the matching TCP peer IP is accepted and pins the
@@ -851,16 +855,61 @@ mod tests {
         let north = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let south = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-        // A v4-mapped IPv6 TCP peer (as a dual-stack listener reports an IPv4
-        // client) must match the plain IPv4 UDP source.
-        let v4_mapped = std::net::Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped();
+        let v4_mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
         let relay = UdpSocketRelay::new(client_addr, north, 4096, south, 4096)
             .with_unspecified_client_address_policy(
                 UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp,
-                Some(std::net::IpAddr::V6(v4_mapped)),
+                Some((v4_mapped, 0).into()),
             );
 
         assert!(relay.north_source_allowed(SocketAddress::local_ipv4(40000)));
+    }
+
+    #[tokio::test]
+    async fn both_pinning_modes_distinguish_zones_and_allow_flow_changes() {
+        let ip = "fe80::2".parse().unwrap();
+        let tcp_peer = SocketAddress::from(SocketAddressV6::new(ip, 443, 0, 3));
+        let peer = |flow_info, scope_id| {
+            SocketAddress::from(SocketAddressV6::new(ip, 5000, flow_info, scope_id))
+        };
+        for policy in [
+            UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp,
+            UnspecifiedClientUdpAddressPolicy::PinToFirstPacket,
+        ] {
+            let north = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let south = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut relay =
+                UdpSocketRelay::new(SocketAddress::default_ipv6(0), north, 4096, south, 4096)
+                    .with_unspecified_client_address_policy(policy, Some(tcp_peer));
+            if policy == UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp {
+                assert!(!relay.north_source_allowed(peer(7, 4)));
+            }
+            assert!(relay.north_source_allowed(peer(7, 3)));
+            relay.pin_north_source(peer(7, 3));
+            assert!(!relay.north_source_allowed(peer(8, 0)));
+            assert!(relay.north_source_allowed(peer(8, 3)));
+            relay.pin_north_source(peer(8, 3));
+            assert!(!relay.north_source_allowed(peer(8, 4)));
+            assert_eq!(
+                relay.north_send_address().unwrap().into_std(),
+                peer(7, 3).into_std()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declared_link_local_client_is_held_to_its_control_link() {
+        let ip = "fe80::2".parse().unwrap();
+        let source = |scope_id| SocketAddress::from(SocketAddressV6::new(ip, 5000, 0, scope_id));
+        let north = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let south = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocketRelay::new(source(0), north, 4096, south, 4096)
+            .with_unspecified_client_address_policy(
+                UnspecifiedClientUdpAddressPolicy::PinToFirstPacket,
+                Some(SocketAddress::from(SocketAddressV6::new(ip, 443, 0, 3))),
+            );
+        assert!(!relay.north_source_allowed(source(4)));
+        assert!(relay.north_source_allowed(source(3)));
     }
 
     #[tokio::test]
@@ -943,19 +992,15 @@ mod tests {
         assert!(recv_one(&mut relay).await.is_none());
     }
 
-    /// A client declared by a v4-mapped address is the one the socket reports as IPv4, and
-    /// replies go to the form the socket reported.
     #[tokio::test]
     async fn test_recv_north_declared_mapped_address_matches_its_ipv4_source() {
-        let north = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let north = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let north_addr = north.local_addr().unwrap();
-        let south = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let south = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client.local_addr().unwrap();
-        let declared = SocketAddress::new(
-            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
-            client_addr.port(),
-        );
+        let declared =
+            SocketAddress::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), client_addr.port()));
         let mut relay = UdpSocketRelay::new(declared, north, 4096, south, 4096);
         assert_eq!(relay.north_send_address(), Some(declared));
 

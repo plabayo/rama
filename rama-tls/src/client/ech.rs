@@ -286,7 +286,7 @@ where
     {
         return false;
     }
-    let Some(target) = input.connector_target() else {
+    let Some(target) = input.connector_authority() else {
         return false;
     };
     let effective = input.extensions().with_base(policy);

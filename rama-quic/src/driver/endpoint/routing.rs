@@ -186,7 +186,7 @@ impl EndpointRouteDirectory {
         local: SocketAddress,
     ) -> io::Result<EndpointRouteRegistration> {
         let local = local.into_canonical_ip_addr();
-        if local.ip_addr.is_unspecified() || local.port == 0 {
+        if local.ip_addr().is_unspecified() || local.port() == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "routing requires a concrete original destination",
@@ -381,6 +381,7 @@ impl Drop for EndpointRouteRegistration {
 mod tests {
     use super::*;
     use rama_core::graceful::WeakScope;
+    use rama_net::address::SocketAddressV6;
     use rama_udp::test_utils::MemoryDatagramSocket;
 
     fn endpoint(port: u16) -> Endpoint {
@@ -449,6 +450,45 @@ mod tests {
         assert_eq!(stats.ambiguous_routes, 0);
         drop(observer);
         let _next = directory.register(&endpoint, local).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_cid_routes_ignore_flow_information_and_keep_the_zone() {
+        let directory = EndpointRouteDirectory::new(rama_utils::macros::nonzero!(2));
+        let ip = "fe80::1".parse().unwrap();
+        let local = |flow_info, scope_id| {
+            SocketAddress::from(SocketAddressV6::new(ip, 443, flow_info, scope_id))
+        };
+        let endpoint = endpoint(443);
+        let registration = directory.register(&endpoint, local(7, 3)).unwrap();
+        let cid = ConnectionId::new(&[7; 8]);
+        registration.observer.insert(cid, false);
+        let packet = packet(cid);
+        assert_eq!(
+            directory
+                .route(local(8, 3), &packet)
+                .unwrap()
+                .unwrap()
+                .registration,
+            registration.id()
+        );
+        assert!(directory.route(local(8, 4), &packet).unwrap().is_none());
+        assert!(directory.route(local(0, 0), &packet).unwrap().is_none());
+        let second = directory
+            .register(&self::endpoint(443), local(0, 4))
+            .unwrap();
+        second.observer.insert(cid, false);
+        assert!(directory.route(local(0, 0), &packet).unwrap().is_none());
+        assert_eq!(
+            directory
+                .route(local(0, 4), &packet)
+                .unwrap()
+                .unwrap()
+                .registration,
+            second.id()
+        );
+        registration.observer.remove(cid, false);
+        assert!(directory.route(local(8, 3), &packet).unwrap().is_none());
     }
 
     #[tokio::test]

@@ -25,7 +25,10 @@ use rama::{
     },
     net::{
         AuthorityInputExt, Protocol, ProtocolInputExt,
-        address::ip::geo::{IpGeoDb, IpGeoInfo},
+        address::{
+            HostWithPort,
+            ip::geo::{IpGeoDb, IpGeoInfo},
+        },
         forwarded::ForwardedClientExt as _,
         stream::SocketInfo,
     },
@@ -189,7 +192,12 @@ where
             .forwarded_client_socket_addr()
             .map(|addr| addr.to_string())
             .or_else(|| req.forwarded_client_ip().map(|ip| ip.to_string()))
-            .or_else(|| SocketInfo::ingress(req.extensions()).map(|v| v.peer_addr().to_string())),
+            .or_else(|| {
+                SocketInfo::ingress(req.extensions()).map(|v| {
+                    let peer = v.peer_addr();
+                    HostWithPort::new(peer.ip_addr().into(), peer.port()).to_string()
+                })
+            }),
         geo,
     })
 }
@@ -787,12 +795,35 @@ mod observation_tests {
 mod tests {
     use std::net::IpAddr;
 
+    use rama::extensions::ExtensionsRef as _;
+
     use rama::{
         net::tls::ServerName,
         tls::{CipherSuite, CompressionAlgorithm, ProtocolVersion},
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn fingerprint_report_omits_the_server_local_client_zone() {
+        let request = http::Request::builder()
+            .uri("http://example.test/")
+            .body(())
+            .unwrap();
+        request
+            .extensions()
+            .insert(SocketInfo::new(None, "[fe80::1%3]:1234".parse().unwrap()));
+        let report = get_request_info(
+            SecFetchMode::Navigate,
+            ResourceType::Document,
+            Initiator::Navigator,
+            &request,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.peer_addr.as_deref(), Some("[fe80::1]:1234"));
+    }
 
     #[test]
     fn an_ip_literal_server_name_is_displayed_as_its_address() {

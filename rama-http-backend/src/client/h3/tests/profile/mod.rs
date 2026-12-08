@@ -159,7 +159,9 @@ impl Fixture {
             .with_application_protocol(Protocol::HTTPS);
         input
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(self.port)));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(
+                self.port,
+            )));
         input
             .extensions()
             .insert(TargetHttpVersion(Version::HTTP_3));
@@ -328,7 +330,7 @@ async fn fixture_with_connections(profile: QuicProfile, connections: usize) -> F
         .with_application_protocol(Protocol::HTTPS);
     source
         .extensions()
-        .insert(ConnectorTarget(HostWithPort::local_ipv4(port)));
+        .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(port)));
     source.extensions().insert(profile.clone());
     request(connector.serve(source).await.unwrap().conn).await;
     let (capture, parameters, flight) = receive.await.unwrap();

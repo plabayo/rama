@@ -465,7 +465,7 @@ fn stateless_response_uses_actual_local_address_not_original_destination() {
     socket.drive_responses(&mut cx, Instant::now()).unwrap();
     assert_eq!(
         captured.lock().as_slice(),
-        [(meta.peer, Some(meta.local.ip_addr))]
+        [(meta.peer, Some(meta.local.ip_addr()))]
     );
 }
 

@@ -31,7 +31,7 @@ pub fn client_ip(ext: &impl ExtensionsRef) -> Option<IpAddr> {
     let forwarded = extensions.forwarded_client_ip();
     #[cfg(feature = "std")]
     {
-        forwarded.or_else(|| SocketInfo::ingress(extensions).map(|info| info.peer_addr().ip_addr))
+        forwarded.or_else(|| SocketInfo::ingress(extensions).map(|info| info.peer_addr().ip_addr()))
     }
     #[cfg(not(feature = "std"))]
     {

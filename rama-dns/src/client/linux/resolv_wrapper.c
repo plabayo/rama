@@ -80,6 +80,7 @@ RAMA_RES_API int rama_res_nameserver(const struct rama_resolver *resolver,
     memcpy(out->address, &v6->sin6_addr, 16);
     out->port = ntohs(v6->sin6_port);
     out->scope_id = v6->sin6_scope_id;
+    out->flow_info = v6->sin6_flowinfo;
     return 1;
   }
   return 0;

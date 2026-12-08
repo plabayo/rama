@@ -280,7 +280,7 @@ impl QuicClientConfig {
         let extensions = config.as_extensions();
         let resolution = extensions
             .get_ref::<ConnectorTarget>()
-            .map(|target| resolve_target_ech(extensions, &target.0, true))
+            .map(|target| resolve_target_ech(extensions, &target.as_authority(), true))
             .transpose()?;
         if let Some(resolution) = &resolution {
             TlsProfilePreparation::apply(resolution, extensions, extensions)?;
@@ -321,7 +321,7 @@ impl QuicClientConfig {
                 EchRequirement::Optional
             };
             resolution.config.clone().map(|bytes| ClientEchConfig {
-                config: TargetEchConfig::new(target.0.clone(), bytes),
+                config: TargetEchConfig::new(target.as_authority().into_owned(), bytes),
                 requirement,
             })
         } else {
@@ -927,7 +927,7 @@ mod tests {
         let (client, _) = configs();
         client
             .as_extensions()
-            .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+            .insert(ConnectorTarget::Authority("localhost:443".parse().unwrap()));
         client
             .as_extensions()
             .insert(TlsProfilePreparation::new(|_, effective, request| {

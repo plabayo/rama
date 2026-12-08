@@ -73,7 +73,7 @@ fn native_session_checks_the_ech_resolution_it_constructs() {
         let target: HostWithPort = "localhost:443".parse().unwrap();
         client
             .as_extensions()
-            .insert(ConnectorTarget(target.clone()));
+            .insert(ConnectorTarget::Authority(target.clone()));
         if ready {
             client.as_extensions().insert(ech_config(target.clone()));
         }
@@ -114,7 +114,7 @@ fn real_ech_resumes_only_in_the_ech_partition_and_disables_early_data() {
 
     client
         .as_extensions()
-        .insert(rama_net::client::ConnectorTarget(
+        .insert(rama_net::client::ConnectorTarget::Authority(
             "localhost:443".parse().unwrap(),
         ));
     client
@@ -214,7 +214,9 @@ async fn quic_connector_publishes_acceptance_before_required_reuse() {
             Arc::new(BoringTlsProvider::new()),
         );
         let request = ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));
-        request.extensions().insert(ConnectorTarget(address.into()));
+        request
+            .extensions()
+            .insert(ConnectorTarget::Authority(address.into()));
         request.extensions().insert(ech_config(address.into()));
         request.extensions().insert(EchRequirement::Required);
         let connection = connector.serve(request).await.unwrap().conn;
@@ -276,7 +278,9 @@ async fn quic_connector_retries_authenticated_ech_rejection_once() {
             Arc::new(BoringTlsProvider::new()),
         );
         let request = ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));
-        request.extensions().insert(ConnectorTarget(address.into()));
+        request
+            .extensions()
+            .insert(ConnectorTarget::Authority(address.into()));
         let mut stale = ech_config(address.into()).config_list().to_vec();
         stale[6] = 0; // Server advertises only config id 1.
         request
@@ -313,15 +317,15 @@ fn endpoint_ech_requires_independent_physical_target_and_origin_identity() {
     QuicClientConfig::from_rama(&client, TlsOptions::default())
         .map(|_| ())
         .unwrap_err();
-    client
-        .as_extensions()
-        .insert(ConnectorTarget("other.example:9443".parse().unwrap()));
+    client.as_extensions().insert(ConnectorTarget::Authority(
+        "other.example:9443".parse().unwrap(),
+    ));
     QuicClientConfig::from_rama(&client, TlsOptions::default())
         .map(|_| ())
         .unwrap_err();
-    client
-        .as_extensions()
-        .insert(ConnectorTarget("alt.example:9443".parse().unwrap()));
+    client.as_extensions().insert(ConnectorTarget::Authority(
+        "alt.example:9443".parse().unwrap(),
+    ));
     let native = QuicClientConfig::from_rama(&client, TlsOptions::default()).unwrap();
     let (identity, _) = native
         .configure_ssl(Some(ServerName::from(Domain::from_static("localhost"))))
@@ -351,7 +355,7 @@ fn authenticated_rejection_retains_the_tls_ech_required_alert() {
     stale[6] = 0;
     client
         .as_extensions()
-        .insert(ConnectorTarget(target.clone()));
+        .insert(ConnectorTarget::Authority(target.clone()));
     client
         .as_extensions()
         .insert(TargetEchConfig::new(target, stale));
@@ -381,7 +385,7 @@ fn service_binding_reliance_uses_final_quic_intent() {
     let target: HostWithPort = "localhost:443".parse().unwrap();
     client
         .as_extensions()
-        .insert(ConnectorTarget(target.clone()));
+        .insert(ConnectorTarget::Authority(target.clone()));
     client.as_extensions().insert(TargetEchServiceBinding {
         target: target.clone(),
         reliant: true,
@@ -430,7 +434,7 @@ fn prepared_server_keys_rotate_without_replacing_quic_contexts() {
             let client = client.clone();
             client
                 .as_extensions()
-                .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+                .insert(ConnectorTarget::Authority("localhost:443".parse().unwrap()));
             client.as_extensions().insert(TargetEchConfig::new(
                 "localhost:443".parse().unwrap(),
                 offered.retry_configs().to_vec(),
@@ -548,7 +552,9 @@ async fn ech_pending_issuer_receives_inner_and_rejection_public_names() {
         for stale in [false, true] {
             let request =
                 ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));
-            request.extensions().insert(ConnectorTarget(address.into()));
+            request
+                .extensions()
+                .insert(ConnectorTarget::Authority(address.into()));
             let mut config = ech_config(address.into()).config_list().to_vec();
             if stale {
                 config[6] = 0;

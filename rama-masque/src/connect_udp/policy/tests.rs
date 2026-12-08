@@ -20,7 +20,7 @@ fn judge_with(
     prefixes: &[TranslationPrefix],
 ) -> bool {
     let address: SocketAddress = address.parse().unwrap();
-    let Some((embedded, translated)) = embedded_destinations(address.ip_addr, prefixes) else {
+    let Some((embedded, translated)) = embedded_destinations(address.ip_addr(), prefixes) else {
         return false;
     };
     policy.allows(&ConnectUdpDestination {
@@ -228,14 +228,14 @@ fn configured_translation_prefixes_judge_the_ipv4_behind_them() {
 
 #[test]
 fn closures_are_policies() {
-    let policy = |destination: &ConnectUdpDestination<'_>| destination.address.port == 53;
+    let policy = |destination: &ConnectUdpDestination<'_>| destination.address.port() == 53;
     assert!(allows(&policy, "127.0.0.1:53", None));
     assert!(!allows(&policy, "127.0.0.1:54", None));
 }
 
 #[test]
 fn tuples_need_every_member_to_allow() {
-    let port_53 = |destination: &ConnectUdpDestination<'_>| destination.address.port == 53;
+    let port_53 = |destination: &ConnectUdpDestination<'_>| destination.address.port() == 53;
     let policy = (DestinationScopePolicy::new(), port_53);
     assert!(allows(&policy, "8.8.8.8:53", None));
     assert!(!allows(&policy, "8.8.8.8:54", None));

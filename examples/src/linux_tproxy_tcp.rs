@@ -238,10 +238,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let original_dst = stream.local_addr()?;
                 let peer_addr = stream.peer_addr()?;
                 tracing::info!(
-                    network.peer.address = %peer_addr.ip_addr,
-                    network.peer.port = peer_addr.port,
-                    network.original.address = %original_dst.ip_addr,
-                    network.original.port = original_dst.port,
+                    network.peer.address = %peer_addr.ip_addr(),
+                    network.peer.port = peer_addr.port(),
+                    network.original.address = %original_dst.ip_addr(),
+                    network.original.port = original_dst.port(),
                     "accepted intercepted tcp flow"
                 );
                 forward.serve(stream).await

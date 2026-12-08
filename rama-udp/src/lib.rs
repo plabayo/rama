@@ -46,9 +46,9 @@ pub use idle::{DatagramActivity, DatagramIdleTimeout, IdleDatagramSender, IdleDa
 
 mod meta;
 pub use meta::{
-    DatagramCapabilities, DatagramError, DatagramFeature, DatagramMetadata, EcnCodepoint,
-    InvalidDatagramMetadata, MAX_UDP_PAYLOAD_IPV4, MAX_UDP_PAYLOAD_IPV6, ReceiveTimestamp,
-    SendFailure, is_datagram_too_large,
+    DatagramCapabilities, DatagramError, DatagramFeature, DatagramInterfaceZoneConflict,
+    DatagramMetadata, EcnCodepoint, InvalidDatagramMetadata, MAX_UDP_PAYLOAD_IPV4,
+    MAX_UDP_PAYLOAD_IPV6, ReceiveTimestamp, SendFailure, is_datagram_too_large,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

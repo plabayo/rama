@@ -123,7 +123,7 @@ pub(super) const fn is_valid(s: &[u8]) -> bool {
 }
 
 /// The maximum length of a device name.
-const DEVICE_MAX_LEN: usize = 15;
+pub(super) const DEVICE_MAX_LEN: usize = 15;
 
 #[rustfmt::skip]
 /// Valid byte values for a device name.

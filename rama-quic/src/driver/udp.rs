@@ -1,21 +1,23 @@
 //! Packet I/O ownership and transmit adaptation.
 
-use rama_udp::ConnectedDatagrams as _;
 use rama_utils::octets;
 use std::{
     collections::VecDeque,
     fmt::Debug,
     io::{self, IoSliceMut},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     num::NonZeroUsize,
     task::{Context, Poll, ready},
 };
 
-use rama_core::telemetry::tracing::{debug, warn};
+use rama_core::{
+    error::{BoxError, BoxErrorExt as _, ErrorExt as _},
+    telemetry::tracing::{debug, warn},
+};
 use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
 use rama_udp::{
-    DatagramCapabilities, DatagramError, DatagramFeature, DatagramMetadata, DatagramSender,
-    DatagramSocket, SendDatagram, SendFailure,
+    ConnectedDatagrams as _, DatagramCapabilities, DatagramError, DatagramFeature,
+    DatagramMetadata, DatagramSender, DatagramSocket, SendDatagram, SendFailure, UdpPacketSocket,
 };
 
 use crate::driver::{
@@ -81,6 +83,7 @@ impl FailureLog {
 }
 
 trait ReceiveSocket: Send + Debug {
+    fn resolve_dial_address(&self, address: SocketAddress) -> Result<SocketAddress, DatagramError>;
     fn create_sender(&self) -> Box<dyn DatagramSender>;
     fn poll_recv(
         &mut self,
@@ -92,6 +95,25 @@ trait ReceiveSocket: Send + Debug {
 }
 
 impl<T: DatagramSocket> ReceiveSocket for T {
+    fn resolve_dial_address(&self, address: SocketAddress) -> Result<SocketAddress, DatagramError> {
+        if let Some(socket) = UdpPacketSocket::from_datagram_socket(self) {
+            return socket.resolve_dial_address(address);
+        }
+        if address.needs_interface_zone() {
+            let zone = self.local_addr()?.interface_zone().unwrap_or(0);
+            if zone != 0 {
+                return Ok(address.with_interface_zone(zone));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                BoxError::from_static_str("scoped dial requires an IPv6 zone")
+                    .context_field("address", address),
+            )
+            .into());
+        }
+        Ok(address)
+    }
+
     fn create_sender(&self) -> Box<dyn DatagramSender> {
         Box::new(DatagramSocket::create_sender(self))
     }
@@ -170,13 +192,24 @@ pub(crate) struct Socket {
 
 impl Socket {
     pub(crate) fn new<T: DatagramSocket>(socket: T) -> io::Result<Self> {
-        let local_addr = socket.local_addr()?.into();
-        let fixed_peer = socket.peer_addr().ok().map(SocketAddr::from);
-        Ok(Self::from_transport(
+        let local_addr = socket.local_addr()?.into_canonical_ip_addr().into_std();
+        let interface = if local_addr.is_ipv6() {
+            UdpPacketSocket::from_datagram_socket(&socket)
+                .map_or(0, UdpPacketSocket::bound_interface_index)
+        } else {
+            0
+        };
+        let fixed_peer = socket
+            .peer_addr()
+            .ok()
+            .map(|peer| proto::Peer::from(peer.into_canonical_ip_addr()));
+        let socket = Self::from_transport(
             Receive::Network(Box::new(socket)),
             Some(local_addr),
-            fixed_peer.map(proto::Peer::Network),
-        ))
+            fixed_peer,
+        )
+        .with_interface_index(interface);
+        Ok(socket)
     }
 
     pub(crate) fn connected(messages: impl rama_udp::ConnectedDatagrams) -> Self {
@@ -228,9 +261,8 @@ impl Socket {
             return Err(io::Error::other("no async runtime found"));
         }
         socket.set_nonblocking(true)?;
-        let socket =
-            rama_udp::UdpPacketSocket::from_socket(tokio::net::UdpSocket::from_std(socket)?)
-                .map_err(io_error)?;
+        let socket = UdpPacketSocket::from_socket(tokio::net::UdpSocket::from_std(socket)?)
+            .map_err(io_error)?;
         Self::new(socket)
     }
 
@@ -241,23 +273,27 @@ impl Socket {
 
     /// A send handle that owns `lease` on its registry socket.
     pub(crate) fn sender_for(&self, lease: Lease) -> Sender {
-        Sender::from_transport(
+        let mut sender = Sender::from_transport(
             self.inner.sender(),
             self.local_addr,
             self.inner.capabilities(),
             Some(lease),
-        )
+        );
+        sender.interface = self.interface_zone();
+        sender
     }
 
     /// A send handle outside any registry (tests).
     #[cfg(test)]
     pub(crate) fn create_sender(&self) -> Sender {
-        Sender::from_transport(
+        let mut sender = Sender::from_transport(
             self.inner.sender(),
             self.local_addr,
             self.inner.capabilities(),
             None,
-        )
+        );
+        sender.interface = self.interface_zone();
+        sender
     }
 
     /// Whether stateless responses are still queued on this socket.
@@ -277,6 +313,46 @@ impl Socket {
         self.local_addr
     }
 
+    pub(crate) fn with_interface_index(mut self, interface_index: u32) -> Self {
+        self.response_sender.interface = if interface_index == 0 {
+            self.local_addr
+                .and_then(|address| SocketAddress::from_std(address).interface_zone())
+                .unwrap_or(0)
+        } else {
+            interface_index
+        };
+        self
+    }
+
+    pub(crate) fn interface_zone(&self) -> u32 {
+        self.response_sender.interface
+    }
+
+    pub(crate) fn resolve_dial_peer(&self, peer: proto::Peer) -> io::Result<proto::Peer> {
+        if let (Receive::Network(socket), proto::Peer::Network(address)) = (&self.inner, peer)
+            && address.needs_interface_zone()
+        {
+            return socket
+                .resolve_dial_address(address)
+                .map(proto::Peer::Network)
+                .map_err(io_error);
+        }
+        Ok(peer)
+    }
+
+    pub(crate) fn received_addresses(
+        &self,
+        metadata: &DatagramMetadata,
+    ) -> (proto::Peer, Option<SocketAddr>) {
+        let peer = metadata.peer.into_canonical_ip_addr();
+        // The bound port identifies the socket, also when the packet names no local IP.
+        let local = self
+            .local_addr
+            .map(|bound| metadata.local.with_port(bound.port()));
+        let local = local.map(|local| local.into_canonical_ip_addr().into_std());
+        (proto::Peer::Network(peer), local)
+    }
+
     pub(crate) fn capabilities(&self) -> DatagramCapabilities {
         self.inner.capabilities()
     }
@@ -292,13 +368,12 @@ impl Socket {
         };
         let outcome = socket.poll_recv(cx, buffers, metadata).map_err(io_error);
         if !self.received_ipv4
-            && let Poll::Ready(Ok(received)) = &outcome
-            && *received <= buffers.len().min(metadata.len())
+            && let Poll::Ready(Ok(batch)) = &outcome
+            && *batch <= buffers.len().min(metadata.len())
         {
-            self.received_ipv4 = metadata
+            self.received_ipv4 = metadata[..*batch]
                 .iter()
-                .take(*received)
-                .any(|meta| meta.peer.into_canonical_ip_addr().ip_addr.is_ipv4());
+                .any(|meta| meta.peer.into_canonical_ip_addr().is_ipv4());
         }
         outcome
     }
@@ -435,17 +510,18 @@ struct InFlight {
     accepted: bool,
 }
 
-/// The port of the `bound` socket, with the IP packets were sent to (`observed`) when the socket
-/// is bound to a wildcard. `None` when neither tells a specific IP.
+/// The concrete address for the path, from the received datagram or the socket bind.
 pub(crate) fn known_local_address(
     bound: impl Into<Option<SocketAddr>>,
-    observed: Option<IpAddr>,
+    observed: Option<SocketAddr>,
 ) -> Option<SocketAddr> {
-    let bound = bound.into()?;
-    let ip = observed
-        .filter(|ip| !ip.is_unspecified())
-        .or_else(|| (!bound.ip().is_unspecified()).then_some(bound.ip()))?;
-    Some(SocketAddr::new(ip, bound.port()))
+    observed
+        .filter(|address| !address.ip().is_unspecified())
+        .or_else(|| {
+            bound
+                .into()
+                .filter(|address| !address.ip().is_unspecified())
+        })
 }
 
 /// A single independently wakeable sender. No Sync bound is required.
@@ -454,6 +530,7 @@ pub(crate) struct Sender {
     inner: SendTo,
     local_addr: Option<SocketAddr>,
     capabilities: DatagramCapabilities,
+    interface: u32,
     /// The hold on the registry socket this handle was created from; `None` for a socket's own
     /// response sender and for handles created outside a registry.
     lease: Option<Lease>,
@@ -482,9 +559,14 @@ impl Sender {
             inner,
             local_addr,
             capabilities,
+            interface: 0,
             lease,
             in_flight: None,
         }
+    }
+
+    pub(crate) fn interface(&self) -> u32 {
+        self.interface
     }
 
     /// Tests: the bytes of the descriptor in hand that the backend has taken and that must not be
@@ -614,22 +696,24 @@ impl Sender {
                     }
                     if let Some(source) = transmit
                         .local
-                        .map(|local| local.ip())
-                        .filter(|ip| !ip.is_unspecified())
+                        .map(|source| SocketAddress::from_std(source).into_canonical_ip_addr())
+                        .filter(|address| !address.ip_addr().is_unspecified())
                     {
-                        let source = SocketAddress::from((source, 0))
-                            .into_canonical_ip_addr()
-                            .ip_addr;
                         let Some(bound) = self.local_addr else {
                             return self.fail(SendError::descriptor("no local network address"));
                         };
-                        let bound = SocketAddress::from(bound).into_canonical_ip_addr().ip_addr;
                         if caps.send_source_ip {
-                            datagram.set_source_ip(source);
-                        } else if source != bound || bound.is_unspecified() {
-                            return self.fail(
-                                DatagramError::Unsupported(DatagramFeature::SendSourceIp).into(),
-                            );
+                            datagram = datagram
+                                .with_source_addr(source.into_std())
+                                .without_source_port();
+                        } else {
+                            let bound = SocketAddress::from_std(bound).into_canonical_ip_addr();
+                            if source.with_port(bound.port()) != bound {
+                                return self.fail(
+                                    DatagramError::Unsupported(DatagramFeature::SendSourceIp)
+                                        .into(),
+                                );
+                            }
                         }
                     }
                     ready!(sender.poll_send(cx, &datagram))
@@ -721,6 +805,7 @@ pub(crate) fn proto_ecn(ecn: rama_udp::EcnCodepoint) -> Option<rama_quic_proto::
 mod tests {
     use super::*;
     use parking_lot::Mutex;
+    use rama_net::address::SocketAddressV6;
     use std::assert_matches;
     use std::{
         cell::Cell,
@@ -738,13 +823,26 @@ mod tests {
         assert_eq!(known_local_address(wildcard, None), None);
         assert_eq!(known_local_address(concrete, None), Some(concrete));
         assert_eq!(
-            known_local_address(wildcard, Some(concrete.ip())),
+            known_local_address(wildcard, Some(concrete)),
             Some(concrete)
         );
         assert_eq!(
-            known_local_address(concrete, Some(wildcard.ip())),
+            known_local_address(concrete, Some(wildcard)),
             Some(concrete)
         );
+    }
+
+    #[test]
+    fn the_observed_zone_survives_wildcard_binding() {
+        let wildcard = "[::]:443".parse::<SocketAddr>().unwrap();
+        let observed =
+            SocketAddress::from(SocketAddressV6::new("fe80::1".parse().unwrap(), 443, 7, 3))
+                .into_std();
+        assert_eq!(
+            known_local_address(wildcard, Some(observed)),
+            Some(observed)
+        );
+        assert_eq!(known_local_address(observed, None), Some(observed));
     }
 
     #[derive(Debug)]
@@ -1445,6 +1543,16 @@ mod tests {
             assert_eq!(proto_ecn(udp), Some(proto));
         }
         assert_eq!(proto_ecn(rama_udp::EcnCodepoint::NotEct), None);
+    }
+
+    #[test]
+    fn a_packet_without_a_local_ip_still_carries_the_bound_port() {
+        let socket = Socket::new(StubSocket::default()).unwrap();
+        let mut metadata = DatagramMetadata::empty();
+        metadata.peer = ([192, 0, 2, 1], 5000).into();
+        metadata.local = SocketAddress::default_ipv4(0);
+        let (_, local) = socket.received_addresses(&metadata);
+        assert_eq!(local, Some(SocketAddr::from(([0, 0, 0, 0], 1234))));
     }
 
     #[test]

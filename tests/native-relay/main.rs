@@ -22,7 +22,7 @@ use rama::{
         ws::handshake::matcher::HttpWebSocketRelayServiceRequestMatcher,
     },
     layer::{ArcLayer, ConsumeErrLayer},
-    net::stream::Socket as _,
+    net::{address::HostWithPort, stream::Socket as _},
     quic::{
         TransportConfig,
         proto::VarInt,
@@ -119,7 +119,8 @@ async fn relay_fixture() -> Result<(), BoxError> {
             } else {
                 Either::B(ConsumeErrLayer::default().into_layer(tls))
             };
-            let service = IoToProxyBridgeIoLayer::new(config.origin).into_layer(application);
+            let service = IoToProxyBridgeIoLayer::new(HostWithPort::from(config.origin))
+                .into_layer(application);
             shutdown.spawn_task(async move {
                 listener.serve(service).await;
             });
@@ -175,7 +176,7 @@ async fn relay_fixture() -> Result<(), BoxError> {
             .into_layer(relay);
             let peek = PeekQuicClientHelloService::new(BoringTlsProvider::new(), terminate)
                 .with_first_flight_retention(config.mirror);
-            let association = DatagramToProxyBridge::new(peek, config.origin);
+            let association = DatagramToProxyBridge::new(peek, HostWithPort::from(config.origin));
             let listener = UdpPacketSocket::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?.into_std();
             // A failed local probe cannot retain unbounded associations or queues.

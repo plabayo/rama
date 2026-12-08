@@ -2110,7 +2110,7 @@ async fn pooled_explicit_target_with_insecure_defaults_cannot_poison_discovery()
         let direct = origin.request();
         direct
             .extensions()
-            .insert(ConnectorTarget(alternative.address.into()));
+            .insert(ConnectorTarget::Authority(alternative.address.into()));
         direct.extensions().insert(TargetHttpVersion(version));
         assert_eq!(complete(&client, direct).await.1, version);
         assert_eq!(alternative.request_count(), 1);
@@ -2136,7 +2136,7 @@ async fn pooled_explicit_target_with_insecure_defaults_cannot_poison_discovery()
         let direct = origin.request();
         direct
             .extensions()
-            .insert(ConnectorTarget(alternative.address.into()));
+            .insert(ConnectorTarget::Authority(alternative.address.into()));
         direct.extensions().insert(TargetHttpVersion(version));
         assert_eq!(complete(&client, direct).await.1, version);
         assert_eq!(alternative.request_count(), 2);
@@ -2253,7 +2253,7 @@ async fn check_http3_connector_resumption(provider: Arc<dyn QuicClientConfigProv
                 .with_application_protocol(Protocol::HTTPS);
                 input
                     .extensions
-                    .insert(ConnectorTarget(server.address.into()));
+                    .insert(ConnectorTarget::Authority(server.address.into()));
                 if capture {
                     input.extensions.insert(TlsStoreServerCertChain(true));
                 }
@@ -2323,7 +2323,7 @@ async fn check_http3_config_cache_tracks_mutated_defaults(
             .with_application_protocol(Protocol::HTTPS);
             input
                 .extensions
-                .insert(ConnectorTarget(server.address.into()));
+                .insert(ConnectorTarget::Authority(server.address.into()));
             input
         };
         let connection = connector.serve(input()).await.unwrap().conn.connection;

@@ -205,7 +205,10 @@ fn preferred_address_validation_survives_reused_cid_ack_traffic() {
     // Deliver the held responses and validation probes. Both endpoints must
     // settle on the preferred path and deliver the entire queued stream.
     drive_settled(&mut pair);
-    assert_eq!(pair.client_conn_mut(client).remote_address(), preferred);
+    assert_eq!(
+        pair.client_conn_mut(client).remote_address(),
+        preferred.into()
+    );
     assert_eq!(pair.server_conn_mut(server).path_local(), Some(preferred));
     assert!(pair.server_conn_mut(server).path_validated());
     assert_eq!(pair.server_conn_mut(server).pto_count_for_test(), 0);
@@ -242,7 +245,10 @@ fn real_client_rebinding_during_preferred_probing_keeps_the_stream_usable() {
     pair.client_send(client, stream).finish().unwrap();
     pair.drive_client();
     pair.server.drive(pair.time, rebound);
-    assert_eq!(pair.server_conn_mut(server).remote_address(), rebound);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        rebound.into()
+    );
     assert_eq!(pair.server_conn_mut(server).path_local(), Some(original));
     assert!(!pair.server_conn_mut(server).server_candidate_pending());
     let retired = pair
@@ -260,7 +266,10 @@ fn real_client_rebinding_during_preferred_probing_keeps_the_stream_usable() {
     let fresh =
         probe_from(&mut pair, rebound, preferred, old_cid.len()).expect("fresh probe response");
     assert_ne!(fresh, old_cid.as_ref());
-    assert_eq!(pair.server_conn_mut(server).remote_address(), rebound);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        rebound.into()
+    );
     let responses = pair.server.outbound.drain(..).collect();
     deliver_to_client(&mut pair, responses);
     drive_settled(&mut pair);
@@ -414,7 +423,10 @@ fn simultaneous_preferred_and_source_move_keeps_old_cid_until_validation_expires
     });
     pair.server.drive(now, old_source);
     assert_eq!(pair.server_conn_mut(server).path_local(), Some(preferred));
-    assert_eq!(pair.server_conn_mut(server).remote_address(), new_source);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        new_source.into()
+    );
     assert!(pair.server_conn_mut(server).path_validated());
     assert_eq!(pair.server_conn_mut(server).active_rem_cid(), reserved);
     assert_eq!(pair.server_conn_mut(server).held_rem_cid(), Some(old_cid));
@@ -422,7 +434,7 @@ fn simultaneous_preferred_and_source_move_keeps_old_cid_until_validation_expires
         .server
         .outbound
         .iter()
-        .find(|(tx, _)| tx.local == Some(original) && tx.destination == old_source)
+        .find(|(tx, _)| tx.local == Some(original) && tx.destination == old_source.into())
         .expect("a source move challenges the original path")
         .1
         .clone();
@@ -442,7 +454,10 @@ fn simultaneous_preferred_and_source_move_keeps_old_cid_until_validation_expires
     pair.server.drive(pair.time, old_source);
     assert_eq!(pair.server_conn_mut(server).held_rem_cid(), None);
     assert_eq!(pair.server_conn_mut(server).path_local(), Some(preferred));
-    assert_eq!(pair.server_conn_mut(server).remote_address(), new_source);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        new_source.into()
+    );
     assert!(pair.server_conn_mut(server).path_validated());
     assert!(!pair.server_conn_mut(server).is_closed());
 }

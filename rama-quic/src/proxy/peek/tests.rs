@@ -507,7 +507,7 @@ async fn a_peeked_association_is_bridged_with_its_client_hello() {
         let destination = ingress.local_addr().unwrap();
         ingress
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::from(destination)));
+            .insert(ConnectorTarget::Authority(HostWithPort::from(destination)));
         let initials = chrome_initials();
         for bytes in &initials {
             deliver(&ingress, &client, bytes);

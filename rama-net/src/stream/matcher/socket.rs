@@ -51,6 +51,8 @@ where
 mod test {
     use super::*;
 
+    use core::net::SocketAddrV6;
+
     use rama_core::matcher::Matcher;
 
     #[test]
@@ -93,6 +95,16 @@ mod test {
         // test #3: match: test with correct address
         socket.peer_addr = Some(([127, 0, 0, 1], 8080).into());
         assert!(matcher.matches(None, &socket));
+
+        let configured = "[fe80::1%3]:8080".parse::<SocketAddress>().unwrap();
+        let matcher = SocketAddressMatcher::new(configured);
+        let native = SocketAddrV6::new("fe80::1".parse().unwrap(), 8080, 7, 3);
+        socket.peer_addr = Some(native.into());
+        assert!(matcher.matches(None, &socket));
+        let mut other_link = native;
+        other_link.set_scope_id(4);
+        socket.peer_addr = Some(other_link.into());
+        assert!(!matcher.matches(None, &socket));
 
         // test #5: match: test with missing socket info, but it's seen as optional
         let matcher = SocketAddressMatcher::optional(([127, 0, 0, 1], 8080));

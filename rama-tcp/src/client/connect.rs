@@ -1,18 +1,26 @@
-use rama_core::error::{BoxError, ErrorContext};
-use rama_core::extensions::Extensions;
-use rama_core::telemetry::tracing;
-use rama_net::address::{HostWithPort, ip::IntoCanonicalIpAddr as _};
-use rama_net::client::{ConnectionError, ConnectionErrorKind};
-use rama_net::mode::ConnectIpMode;
+#[cfg(feature = "dial9")]
+use rama_core::extensions::ExtensionsRef as _;
+use rama_core::{
+    error::{BoxError, ErrorContext},
+    extensions::Extensions,
+    telemetry::tracing,
+};
+#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+use rama_net::socket::DeviceName;
 #[cfg(all(
     test,
     any(target_os = "android", target_os = "linux", target_vendor = "apple")
 ))]
 use rama_net::socket::tcp::DEFAULT_NOTSENT_LOWAT;
-use rama_net::{address::SocketAddress, socket::SocketOptions};
+use rama_net::{
+    address::{HostWithPort, SocketAddress, ip::IntoCanonicalIpAddr as _},
+    client::{ConnectionError, ConnectionErrorKind, ConnectorTarget},
+    mode::ConnectIpMode,
+    socket::SocketOptions,
+    stream::Socket as _,
+};
 use rama_utils::macros::error::static_str_error;
 use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpStream as TokioTcpStream;
 
 use crate::TcpStream;
 
@@ -103,7 +111,7 @@ impl TcpStreamConnector for SocketAddress {
     docsrs,
     doc(cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))
 )]
-impl TcpStreamConnector for rama_net::socket::DeviceName {
+impl TcpStreamConnector for DeviceName {
     type Error = BoxError;
 
     async fn connect(&self, addr: SocketAddr) -> Result<TcpStream, Self::Error> {
@@ -134,10 +142,7 @@ async fn tcp_connect_with_socket_opts(
     opts: &SocketOptions,
     addr: SocketAddr,
 ) -> std::io::Result<TcpStream> {
-    // v4-mapped IPv6 is IPv4 wire traffic: dial it as such
-    // (see `IntoCanonicalIpAddr`; RFC 4291, Section 2.5.5.2)
-    let addr = addr.into_canonical_ip_addr();
-    let socket = opts.try_build_socket(addr.into())?;
+    let (socket, addr) = opts.try_build_socket_for_peer(addr.into_canonical_ip_addr().into())?;
     socket.set_nonblocking(true)?;
     match socket.connect(&addr.into()) {
         Ok(()) => {}
@@ -145,13 +150,13 @@ async fn tcp_connect_with_socket_opts(
         Err(err) => return Err(err),
     }
     let stream = TcpStream::try_from_connecting_socket(socket, Default::default()).await?;
-    refuse_self_connect(&stream.stream)?;
+    refuse_self_connect(&stream)?;
     Ok(stream)
 }
 
 /// A dial to a local port without a listener can be given that port as its source and
 /// then complete against itself (TCP simultaneous open), reading back what it writes.
-fn refuse_self_connect(stream: &TokioTcpStream) -> std::io::Result<()> {
+fn refuse_self_connect(stream: &TcpStream) -> std::io::Result<()> {
     match (stream.local_addr(), stream.peer_addr()) {
         (Ok(local), Ok(peer)) if local == peer => Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
@@ -235,34 +240,43 @@ where
     tcp_connect(extensions, address, &()).await
 }
 
-/// Establish a [`TcpStream`] connection for the given [`HostWithPort`].
+/// Establish a [`TcpStream`] connection and return the dial address.
 ///
 /// The host must be an IP address. Domain-name resolution belongs in
 /// `rama-dns` connector middleware.
 ///
-/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to
-/// the embedded IPv4 address, as they identify IPv4 wire traffic.
+/// IPv4-mapped IPv6 targets are dialed as IPv4.
 pub async fn tcp_connect<Connector>(
     extensions: &Extensions,
-    address: HostWithPort,
+    target: impl Into<ConnectorTarget>,
     connector: &Connector,
 ) -> Result<(TcpStream, SocketAddr), BoxError>
 where
     Connector: TcpStreamConnector<Error: Into<BoxError> + Send + 'static>,
 {
-    let HostWithPort { host, port } = address;
-    let connect_ip_mode = extensions.get_ref().copied().unwrap_or(ConnectIpMode::Dual);
+    let target = target.into();
+    let native = match target {
+        ConnectorTarget::Socket(address) => Some(address),
+        ConnectorTarget::Authority(_) => None,
+    };
+    let HostWithPort { host, port } = target.into_authority();
 
     let ip = host
         .try_as_ip()
         .context("tcp connector target host is not an IP address")?;
-    let ip = connect_ip_mode
+    let ip = extensions
+        .get_ref::<ConnectIpMode>()
+        .copied()
+        .unwrap_or_default()
         .validate_ip(ip)
         .map_err(|error| ConnectionError::local(error, ConnectionErrorKind::InvalidInput))
         .context_field("host", host)
         .context_field("port", port)?;
 
-    let addr = SocketAddr::from((ip, port));
+    let addr = match native {
+        Some(address) if ip.is_ipv6() => address.into_std(),
+        _ => SocketAddr::from((ip, port)),
+    };
     tracing::trace!(
         network.protocol.name = "tcp",
         network.peer.address = %ip,
@@ -290,7 +304,6 @@ where
         if let Ok(stream) = &result
             && operation.is_recorded()
         {
-            use rama_core::extensions::ExtensionsRef as _;
             stream.extensions().insert(operation.context());
         }
         operation.finish(if result.is_ok() {
@@ -302,7 +315,6 @@ where
     let stream = result
         .into_box_error()
         .context("tcp connector failed to connect to IP address")?;
-
     Ok((stream, addr))
 }
 
@@ -310,11 +322,37 @@ where
 mod tests {
     use std::{
         convert::Infallible,
-        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6},
     };
 
     use super::*;
-    use rama_net::mode::ConnectIpMode;
+    use rama_core::{Service as _, error::CauseExt as _};
+    use rama_net::{
+        client::{AbortableConnectorService, ConnectRequest},
+        mode::ConnectIpMode,
+    };
+
+    use crate::client::service::TcpConnector;
+
+    #[tokio::test]
+    async fn tcp_connect_dials_the_native_connector_target() {
+        let native = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 443, 7, 3));
+        let extensions = Extensions::new();
+        let connector = RecordingDenyConnector::default();
+        Box::pin(tcp_connect(&extensions, native, &connector))
+            .await
+            .unwrap_err();
+        assert_eq!(connector.recorded_addrs(), [native]);
+
+        let request = ConnectRequest::for_target(native.into(), extensions.fork());
+        let error =
+            AbortableConnectorService::new(TcpConnector::new().with_connector(connector.clone()))
+                .serve(request)
+                .await
+                .unwrap_err();
+        assert!(error.has_cause::<TcpConnectDeniedError>());
+        assert_eq!(connector.recorded_addrs(), [native, native]);
+    }
 
     #[tokio::test]
     async fn tcp_connect_rejects_domain_target_before_dialing() {
@@ -403,7 +441,7 @@ mod tests {
         let ext = Extensions::new();
         let target: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
 
-        let result = tcp_connect(&ext, (target, 443).into(), &connector).await;
+        let result = tcp_connect(&ext, (target, 443), &connector).await;
         assert!(result.is_err(), "deny connector: connect must fail");
 
         assert_eq!(
@@ -420,7 +458,7 @@ mod tests {
         let connector = RecordingDenyConnector::default();
         let ext = Extensions::new();
         ext.insert(ConnectIpMode::Ipv4);
-        let result = tcp_connect(&ext, (target, 443).into(), &connector).await;
+        let result = tcp_connect(&ext, (target, 443), &connector).await;
         assert!(result.is_err(), "deny connector: connect must fail");
         assert_eq!(
             connector.recorded_addrs(),
@@ -431,7 +469,7 @@ mod tests {
         // ever reaching the connector.
         let ext = Extensions::new();
         ext.insert(ConnectIpMode::Ipv6);
-        let result = tcp_connect(&ext, (target, 443).into(), &PanicTcpConnector).await;
+        let result = tcp_connect(&ext, (target, 443), &PanicTcpConnector).await;
         assert!(
             result.is_err(),
             "v4-mapped target must be rejected in IPv6-only mode"

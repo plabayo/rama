@@ -14,14 +14,14 @@ use rama_core::{
 };
 use rama_utils::{macros::define_inner_service_accessors, time::now_monotonic_nanos};
 
-use crate::client::{
-    ConnectionError, ConnectionErrorDomain, ConnectionErrorKind, ConnectionPolicyScope,
-    ConnectorService, ConnectorTarget, EstablishedClientConnection,
-};
 use crate::{
     AuthorityInputExt, ConnectorTargetInputExt, ConnectorTransportProtocolInputExt, Protocol,
     ProtocolInputExt,
     address::{HostWithPort, ProxyProtocol},
+    client::{
+        ConnectionError, ConnectionErrorDomain, ConnectionErrorKind, ConnectionPolicyScope,
+        ConnectorService, ConnectorTarget, EstablishedClientConnection,
+    },
     http::{TargetHttpVersion, Version},
     transport::TransportProtocol,
     user::ProxyCredential,
@@ -120,8 +120,8 @@ struct FailureCacheKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FailureDestination {
     Proxy,
-    Origin(HostWithPort),
-    Override(HostWithPort),
+    Origin(ConnectorTarget),
+    Override(ConnectorTarget),
 }
 
 type SharedFailureCacheKey = Arc<FailureCacheKey>;
@@ -290,7 +290,7 @@ impl ProxyRouteFailureCache {
             if let Some(target) = input.extensions().get_ref::<ConnectorTarget>() {
                 (
                     input.target_protocol(),
-                    FailureDestination::Override(target.0.clone()),
+                    FailureDestination::Override(target.clone().canonicalize()),
                 )
             } else {
                 match self.config.scope {
@@ -935,7 +935,7 @@ mod tests {
                         let input = request("origin.example:443", proxy(None));
                         input
                             .extensions
-                            .insert(ConnectorTarget(target.parse().unwrap()));
+                            .insert(ConnectorTarget::Authority(target.parse().unwrap()));
                         input
                     };
 
@@ -994,9 +994,9 @@ mod tests {
             let routed = |transport| {
                 let input = request("origin.example:443", proxy(None))
                     .with_transport_protocol(TransportProtocol::Tcp);
-                input
-                    .extensions
-                    .insert(ConnectorTarget("origin.example:443".parse().unwrap()));
+                input.extensions.insert(ConnectorTarget::Authority(
+                    "origin.example:443".parse().unwrap(),
+                ));
                 input
                     .extensions
                     .insert(ConnectorTransportProtocol(transport));
@@ -1059,9 +1059,9 @@ mod tests {
                 let routed = |version| {
                     let input = request("origin.example:443", proxy(None))
                         .maybe_with_transport_protocol(transport);
-                    input
-                        .extensions
-                        .insert(ConnectorTarget("origin.example:443".parse().unwrap()));
+                    input.extensions.insert(ConnectorTarget::Authority(
+                        "origin.example:443".parse().unwrap(),
+                    ));
                     input.extensions.insert(TargetHttpVersion(version));
                     input
                 };

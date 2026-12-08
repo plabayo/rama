@@ -58,7 +58,7 @@ pub(super) fn bind(
                 return Ok(ipv6.with_ipv4(ipv4));
             }
             Err(error)
-                if address.port == 0
+                if address.port() == 0
                     && error.kind() == io::ErrorKind::AddrInUse
                     && attempts_remaining > 1 =>
             {
@@ -119,7 +119,7 @@ mod tests {
                     .bind(SocketAddress::default_ipv6(port))
                     .await
                     .unwrap();
-            assert_eq!(socket.local_addr().unwrap().port, port);
+            assert_eq!(socket.local_addr().unwrap().port(), port);
         }
     }
 
@@ -129,7 +129,7 @@ mod tests {
             .bind(SocketAddress::default_ipv6(0))
             .await
             .unwrap();
-        let port = socket.local_addr().unwrap().port;
+        let port = socket.local_addr().unwrap().port();
         let sender = socket.create_sender();
         drop(socket);
         for address in [
@@ -161,7 +161,7 @@ mod tests {
                 .bind(SocketAddress::default_ipv6(0))
                 .await
                 .unwrap();
-            let port = socket.local_addr().unwrap().port;
+            let port = socket.local_addr().unwrap().port();
             assert!(
                 held.iter()
                     .all(|held| held.local_addr().unwrap().port() != port)
@@ -170,7 +170,7 @@ mod tests {
             assert_eq!(socket.capabilities(), sender.capabilities());
             for address in [SocketAddress::local_ipv4(0), SocketAddress::local_ipv6(0)] {
                 let mut peer = UdpPacketSocket::bind(address).await.unwrap();
-                let destination = SocketAddress::new(address.ip_addr, port);
+                let destination = SocketAddress::new(address.ip_addr(), port);
                 let peer_addr = peer.local_addr().unwrap();
                 tokio::time::timeout(Duration::from_secs(2), async {
                     peer.create_sender()
@@ -181,21 +181,21 @@ mod tests {
                     let metadata = socket.recv(&mut buffer).await.unwrap();
                     assert_eq!(&buffer[..metadata.len], b"request");
                     assert_eq!(metadata.peer, peer_addr);
-                    assert_eq!(metadata.local.port, port);
+                    assert_eq!(metadata.local.port(), port);
                     if socket.capabilities().receive_local_ip {
                         assert_eq!(metadata.local, destination);
                     }
                     // Mapped IPv4 destinations still select the IPv4 socket and retain the
                     // endpoint's common port, just as canonical IPv4 destinations do.
-                    let reply_target = match peer_addr.ip_addr {
+                    let reply_target = match peer_addr.ip_addr() {
                         IpAddr::V4(ip) => {
-                            SocketAddress::new(ip.to_ipv6_mapped().into(), peer_addr.port)
+                            SocketAddress::new(ip.to_ipv6_mapped().into(), peer_addr.port())
                         }
                         IpAddr::V6(_) => peer_addr,
                     };
                     let mut reply = SendDatagram::new(reply_target, b"response");
                     if sender.capabilities().send_source_ip {
-                        reply.set_source_ip(metadata.local.ip_addr);
+                        reply.set_source_ip(metadata.local.ip_addr());
                     }
                     if sender.capabilities().send_ecn {
                         reply.set_ecn(EcnCodepoint::Ect0);
@@ -246,7 +246,7 @@ mod tests {
             );
             peer.create_sender()
                 .send(SendDatagram::new(
-                    SocketAddress::new(address.ip_addr, socket.local_addr().unwrap().port),
+                    SocketAddress::new(address.ip_addr(), socket.local_addr().unwrap().port()),
                     b"x",
                 ))
                 .await

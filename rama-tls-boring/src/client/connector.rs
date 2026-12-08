@@ -469,7 +469,7 @@ impl<S, K> TlsConnector<S, K> {
         &self,
         mut input: Input,
         mut conn: S::Connection,
-        target: Option<HostWithPort>,
+        target: Option<ConnectorTarget>,
     ) -> Result<OriginHandshake<Input, S::Connection>, ConnectionError>
     where
         S: ConnectorService<Input, Connection: Io + Unpin>,
@@ -490,7 +490,10 @@ impl<S, K> TlsConnector<S, K> {
                         input.extensions(),
                         input.target_protocol(),
                         Some(&authority.host),
-                        target.as_ref(),
+                        target
+                            .as_ref()
+                            .map(ConnectorTarget::as_authority)
+                            .as_deref(),
                         retry_config.as_ref(),
                     )
                     .await
@@ -526,7 +529,7 @@ impl<S, K> TlsConnector<S, K> {
                     {
                         retry_config = Some(retry.clone());
                         // A proxy may have replaced this with its dial target.
-                        input.extensions().insert(ConnectorTarget(target.clone()));
+                        input.extensions().insert(target.clone());
                         let next = self.inner.connect(input).await?;
                         input = next.input;
                         conn = next.conn;
@@ -586,7 +589,7 @@ impl<S, K> TlsConnector<S, K> {
                     ConnectionErrorKind::InvalidInput,
                 ));
             }
-            let target = input.connector_target().ok_or_else(|| {
+            let target = input.connector_authority().ok_or_else(|| {
                 ConnectionError::local(
                     BoxError::from_static_str("required ECH needs a target"),
                     ConnectionErrorKind::InvalidInput,
@@ -596,7 +599,7 @@ impl<S, K> TlsConnector<S, K> {
                 ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
             })?;
         }
-        if secure && let Some(target) = input.connector_target() {
+        if secure && let Some(target) = input.connector_authority() {
             let resolution = resolve_target_ech_for_preparation(&effective, &target, true)
                 .map_err(|error| ConnectionError::local(error, ConnectionErrorKind::Unavailable))?;
             if resolution.required

@@ -155,7 +155,7 @@ fn select_tunnel_target<B>(request: &Request<B>) {
             .extensions()
             .self_get_ref_or_insert(HttpUpgradeMitmRelayExtensions::default)
             .0
-            .insert(ConnectorTarget(target.clone()));
+            .insert(ConnectorTarget::Authority(target.clone()));
     }
 }
 

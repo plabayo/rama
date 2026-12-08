@@ -4,10 +4,10 @@ use super::{
 use crate::client::resolver::ServiceBindingRecord;
 use crate::wire::{Name, Txt};
 use rama_core::{error::BoxError, futures::Stream};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::macros::{error::static_str_error, generate_set_and_with};
 use std::{
-    net::{Ipv4Addr, Ipv6Addr},
+    net::Ipv4Addr,
     num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -173,7 +173,7 @@ impl<R: DnsAddressResolver> DnsAddressResolver for BoundedDnsResolver<R> {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         bounded(self.inner.lookup_ipv6(domain), self.ipv6_limit)
     }
 }

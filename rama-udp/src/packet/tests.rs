@@ -1,3 +1,5 @@
+use std::net::SocketAddrV6;
+
 use super::*;
 use std::assert_matches;
 
@@ -79,13 +81,9 @@ fn rejects_invalid_segmentation_and_unsupported_metadata() {
 #[test]
 fn canonicalizes_ipv4_mapped_addresses() {
     let mapped: SocketAddress = "[::ffff:127.0.0.1]:443".parse().unwrap();
-    let datagram =
-        SendDatagram::new(mapped, b"packet").with_source_ip("::ffff:127.0.0.2".parse().unwrap());
-
-    assert_eq!(
-        datagram.destination(),
-        SocketAddress::from(([127, 0, 0, 1], 443))
-    );
+    let source = "::ffff:127.0.0.2".parse().unwrap();
+    let datagram = SendDatagram::new(mapped, b"packet").with_source_ip(source);
+    assert_eq!(datagram.destination(), SocketAddress::local_ipv4(443));
     assert_eq!(datagram.source_ip(), Some([127, 0, 0, 2].into()));
 }
 
@@ -177,10 +175,7 @@ fn source_address_round_trips_the_scope_and_clears_it_for_ipv4() {
     let packet = packet.with_source_addr(v6.into());
     assert!(packet.options().contains(SendDatagramOptions::SOURCE_IP));
     assert!(packet.options().contains(SendDatagramOptions::SOURCE_PORT));
-    assert_eq!(
-        packet.source_addr(),
-        Some(SocketAddrV6::new(*v6.ip(), 443, 0, 12).into())
-    );
+    assert_eq!(packet.source_addr(), Some(v6.into()));
     assert_eq!(packet.source_interface(), Some(12));
     assert!(
         packet
@@ -188,10 +183,36 @@ fn source_address_round_trips_the_scope_and_clears_it_for_ipv4() {
             .contains(SendDatagramOptions::SOURCE_INTERFACE)
     );
 
+    let global = SocketAddrV6::new("2001:db8::1".parse().unwrap(), 443, 7, 12);
+    let replaced_ip = (*global.ip()).into();
+    assert_eq!(
+        packet.with_source_ip(replaced_ip).source_interface(),
+        Some(v6.scope_id())
+    );
+    assert_eq!(
+        packet
+            .with_source_interface(12)
+            .with_source_ip(replaced_ip)
+            .source_interface(),
+        Some(12),
+    );
+    let global_packet = packet
+        .with_source_interface(3)
+        .with_source_addr(global.into());
+    assert_eq!(global_packet.source_ip(), Some((*global.ip()).into()));
+    assert_eq!(global_packet.source_interface(), Some(global.scope_id()));
+    assert_eq!(global_packet.source_addr(), Some(global.into()));
+    let wider = SocketAddrV6::new("ff05::1".parse().unwrap(), 443, 9, 12);
+    let wider_packet = packet
+        .with_source_addr(wider.into())
+        .with_source_interface(3);
+    assert_eq!(wider_packet.source_interface(), Some(3));
+    assert_eq!(wider_packet.source_addr(), Some(wider.into()));
+
     let v4 = std::net::Ipv4Addr::LOCALHOST;
     let mapped = SocketAddrV6::new(v4.to_ipv6_mapped(), 0, 0, 12);
     let packet = packet.with_source_addr(mapped.into());
-    assert_eq!(packet.source_addr(), Some(SocketAddr::new(v4.into(), 0)));
+    assert_eq!(packet.source_addr(), Some((v4, 0).into()));
     assert_eq!(packet.source_interface(), None);
     assert!(
         !packet

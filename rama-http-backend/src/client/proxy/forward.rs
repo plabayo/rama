@@ -50,7 +50,7 @@ where
         .or_else(|| (!proxy.protocol.is_secure()).then_some(Version::HTTP_11));
     let version_fits = demanded.is_none_or(|demanded| spoken == Some(demanded));
     let forward = version_fits
-        && !input.extensions().contains::<ConnectorTarget>()
+        && input.extensions().get_ref::<ConnectorTarget>().is_none()
         && input
             .extensions()
             .get_ref::<PlaintextHttpProxyMode>()
@@ -222,12 +222,7 @@ where
                 .extensions()
                 .get_ref::<ProxyRoute>()
                 .and_then(ProxyRoute::proxy_address)
-                .filter(|requested| {
-                    reached.is_some_and(|reached| {
-                        requested.protocol == reached.protocol
-                            && requested.address == reached.address
-                    })
-                })
+                .filter(|requested| requested.matches_reached_endpoint(reached))
                 .and_then(|proxy| proxy.credential.clone());
             authorize(request.headers_mut(), credential);
         }

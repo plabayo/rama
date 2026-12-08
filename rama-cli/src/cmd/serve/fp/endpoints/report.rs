@@ -70,7 +70,7 @@ pub(super) async fn sections(
     };
     let client_ip = client_ip(&parts.extensions);
     let network = SocketInfo::ingress(&parts.extensions).map(|s| {
-        if s.peer_addr().ip_addr.is_ipv4() {
+        if s.peer_addr().is_ipv4() {
             "IPv4"
         } else {
             "IPv6"

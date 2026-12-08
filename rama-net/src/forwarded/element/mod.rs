@@ -151,8 +151,8 @@ impl From<SocketAddress> for ForwardedAuthority {
     #[inline(always)]
     fn from(value: SocketAddress) -> Self {
         Self(HostWithOptPort {
-            host: Host::Address(value.ip_addr),
-            port: crate::address::OptPort::Set(value.port),
+            host: Host::Address(value.ip_addr()),
+            port: crate::address::OptPort::Set(value.port()),
         })
     }
 }

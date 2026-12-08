@@ -1,4 +1,5 @@
 #import "RamaAppleNetwork.h"
+#include <string.h>
 
 #if !__has_feature(objc_arc)
 #error This adapter requires ARC for the asynchronous buffer lifetimes.
@@ -50,4 +51,53 @@ void rama_nw_tcp_receive(nw_connection_t connection, uint32_t minimum, uint32_t 
           }
           completion(data, complete, error);
         });
+}
+
+
+@protocol RamaLegacyAddressEndpoint
++ (id)endpointWithAddress:(const struct sockaddr *)address;
+- (const struct sockaddr *)address;
+@end
+
+static Class legacyAddressEndpointClass(void) {
+    static Class type;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        type = NSClassFromString(@"NWAddressEndpoint");
+    });
+    return type;
+}
+
+static inline bool hasNativeAddressAccessor(id endpoint) {
+    static bool hasAccessor;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        hasAccessor = [legacyAddressEndpointClass() instancesRespondToSelector:@selector(address)];
+    });
+    return hasAccessor && [endpoint isKindOfClass:legacyAddressEndpointClass()];
+}
+
+static inline bool isCompleteIPv6SocketAddress(const struct sockaddr *address) {
+    return address != NULL && address->sa_family == AF_INET6
+        && address->sa_len >= sizeof(struct sockaddr_in6);
+}
+
+id rama_nw_legacy_ipv6_endpoint(const struct sockaddr_in6 *address) {
+    Class type = legacyAddressEndpointClass();
+    if (![type respondsToSelector:@selector(endpointWithAddress:)]) {
+        return nil;
+    }
+    return [(Class<RamaLegacyAddressEndpoint>)type endpointWithAddress:(const struct sockaddr *)address];
+}
+
+bool rama_nw_legacy_ipv6_address(id endpoint, struct sockaddr_in6 *address) {
+    if (!hasNativeAddressAccessor(endpoint)) {
+        return false;
+    }
+    const struct sockaddr *native = [(id<RamaLegacyAddressEndpoint>)endpoint address];
+    if (!isCompleteIPv6SocketAddress(native)) {
+        return false;
+    }
+    memcpy(address, native, sizeof(*address));
+    return true;
 }

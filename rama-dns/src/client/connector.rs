@@ -6,7 +6,7 @@ use rama_core::{
 use rama_net::{
     ConnectorTargetInputExt,
     client::{
-        ConnectionAttempt, ConnectionError, ConnectionErrorKind, ConnectorService,
+        ConnectionAttempt, ConnectionError, ConnectionErrorKind, ConnectorService, ConnectorTarget,
         ConnectorTargetStream, EstablishedClientConnection,
     },
     mode::{ConnectIpMode, DnsResolveIpMode},
@@ -128,9 +128,10 @@ where
         })?;
 
         // Already an IP target: nothing to resolve, forward the input untouched.
-        if target.is_ip() {
-            return self.inner.connect(input).await;
-        }
+        let target = match target {
+            ConnectorTarget::Authority(authority) if !authority.is_ip() => authority,
+            _ => return self.inner.connect(input).await,
+        };
 
         // Keep an endpoint-matched upstream source. A request resolver overwrite
         // rebuilds it using the normal overwrite-first resolver path, without
@@ -149,10 +150,12 @@ where
             ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                 .context("dns connector: connector target host is not resolvable as a domain")
         })?;
-        input.extensions().insert(ConnectorTargetStream::new(
-            target,
-            DnsAddressSource::new(self.resolver.clone(), domain),
-        ));
+        input
+            .extensions()
+            .insert(ConnectorTargetStream::new_endpoints(
+                target,
+                DnsAddressSource::new(self.resolver.clone(), domain),
+            ));
 
         self.inner.connect(input).await
     }
@@ -333,7 +336,9 @@ mod tests {
                         .extensions()
                         .insert(DnsAddresssResolverOverwrite::new(EmptyDnsResolver::new()));
                 }
-                input.extensions().insert(ConnectorTarget(target.clone()));
+                input
+                    .extensions()
+                    .insert(ConnectorTarget::Authority(target.clone()));
                 let connector =
                     DnsConnector::with_resolver(RecordingInner::default(), EmptyDnsResolver::new());
                 let result = connector.serve(input).await.unwrap();

@@ -1,8 +1,6 @@
-use crate::limits::PrincipalKey;
-use crate::limits::TunnelLimits;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroUsize},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -10,6 +8,7 @@ use parking_lot::Mutex;
 use rama_core::{
     error::BoxErrorExt as _,
     futures::{Stream, stream},
+    service::service_fn,
 };
 use rama_dns::client::{DenyAllDnsResolver, EmptyDnsResolver};
 use rama_http::{
@@ -17,14 +16,17 @@ use rama_http::{
     headers::{HeaderMapExt as _, ProxyStatus, ProxyStatusEntry},
 };
 use rama_net::{
-    address::{Domain, Host, ProxyAddress},
+    address::{Domain, Host, Ipv6AddrWithOptZone, ProxyAddress, SocketAddressV6},
     client::{ConnectionError, EstablishedClientConnection},
     user::UserId,
 };
-use rama_udp::UdpPacketSocket;
+use rama_udp::{UdpPacketSocket, test_utils::MemoryDatagramSocket};
 
 use super::*;
-use crate::connect_udp::{ConnectUdpAction, ConnectUdpRule, ConnectUdpRules, connect_udp_request};
+use crate::{
+    connect_udp::{ConnectUdpAction, ConnectUdpRule, ConnectUdpRules, connect_udp_request},
+    limits::{PrincipalKey, TunnelLimits},
+};
 
 const VERSIONS: [Version; 3] = [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3];
 
@@ -63,7 +65,7 @@ impl DnsAddressResolver for SilentResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::pending()
     }
 }
@@ -122,7 +124,7 @@ impl DnsAddressResolver for ListResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::empty()
     }
 }
@@ -153,7 +155,7 @@ impl Service<ConnectRequest> for TestConnector {
             ));
         }
         if let Some(redirect) = self.redirect {
-            input.authority = redirect.into();
+            input = ConnectRequest::for_target(redirect.into(), input.extensions);
         }
         UdpConnector::new()
             .serve(input)
@@ -318,7 +320,7 @@ async fn one_lookup_and_the_first_allowed_address_is_dialed() {
     let resolver = Arc::new(ListResolver::new(&["10.0.0.1", "127.0.0.1", "127.0.0.2"]));
     let connector = TestConnector::default();
     let loopback_only = |destination: &ConnectUdpDestination<'_>| {
-        destination.address.ip_addr == IpAddr::V4(Ipv4Addr::LOCALHOST)
+        destination.address.ip_addr() == IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
     let service = service()
         .with_policy(loopback_only)
@@ -334,6 +336,99 @@ async fn one_lookup_and_the_first_allowed_address_is_dialed() {
         *connector.requested.lock(),
         ["127.0.0.1:1".parse::<SocketAddress>().unwrap()]
     );
+}
+
+#[tokio::test]
+async fn the_approved_target_can_report_flow_information() {
+    let peer = SocketAddress::from(SocketAddressV6::new(Ipv6Addr::LOCALHOST, 1, 7, 0));
+    let connector = service_fn(move |input: ConnectRequest| async move {
+        let (conn, _) =
+            MemoryDatagramSocket::pair(SocketAddress::local_ipv6(5000), peer, NonZeroUsize::MIN);
+        Ok::<_, ConnectionError>(EstablishedClientConnection { input, conn })
+    });
+    let target = ConnectUdpTarget::new(Host::Address(Ipv6Addr::LOCALHOST.into()), NonZeroU16::MIN);
+    let request = request_to(target.host.clone(), Version::HTTP_3);
+    let service = service()
+        .with_policy(DestinationScopePolicy::allow_private())
+        .with_connector(connector);
+    let (_, observed) = service.open(&request, &target, None).await.unwrap();
+    assert_eq!(observed.into_std(), peer.into_std());
+}
+
+#[tokio::test]
+async fn a_scoped_target_must_connect_on_the_approved_zone() {
+    let ip = "fe80::1".parse::<Ipv6Addr>().unwrap();
+    let approved = SocketAddress::from(SocketAddressV6::new(ip, 1, 0, 3));
+    let target = ConnectUdpTarget::new(named_target(), NonZeroU16::MIN);
+    let request = request_to(target.host.clone(), Version::HTTP_3);
+    for zone in [3, 4] {
+        let peer = SocketAddress::from(SocketAddressV6::new(ip, 1, 7, zone));
+        let connector = service_fn(move |input: ConnectRequest| async move {
+            assert!(
+                input
+                    .extensions
+                    .get_ref::<ConnectorTarget>()
+                    .unwrap()
+                    .socket_address()
+                    .unwrap()
+                    .eq_exact(&approved)
+            );
+            let (conn, _) = MemoryDatagramSocket::pair(
+                SocketAddress::local_ipv6(5000),
+                peer,
+                NonZeroUsize::MIN,
+            );
+            Ok::<_, ConnectionError>(EstablishedClientConnection { input, conn })
+        });
+        let service = service()
+            .with_resolver(Ipv6AddrWithOptZone::new(ip, approved.scope_id()))
+            .with_policy(move |destination: &ConnectUdpDestination<'_>| {
+                destination.address == approved
+            })
+            .with_connector(connector);
+        let result = service.open(&request, &target, None).await;
+        if zone == approved.scope_id() {
+            let (_, observed) = result.unwrap();
+            assert_eq!(observed.into_std(), peer.into_std());
+        } else {
+            assert_eq!(
+                result.unwrap_err().error,
+                ProxyErrorType::ProxyInternalError
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_connector_selected_zone_requires_policy_approval() {
+    let ip = "fe80::1".parse::<Ipv6Addr>().unwrap();
+    let target = ConnectUdpTarget::new(Host::Address(ip.into()), NonZeroU16::MIN);
+    let request = request_to(target.host.clone(), Version::HTTP_3);
+    for zone in [3, 4] {
+        let peer = SocketAddress::from(SocketAddressV6::new(ip, 1, 7, zone));
+        let connector = service_fn(move |input: ConnectRequest| async move {
+            let (conn, _) = MemoryDatagramSocket::pair(
+                SocketAddress::local_ipv6(5000),
+                peer,
+                NonZeroUsize::MIN,
+            );
+            Ok::<_, ConnectionError>(EstablishedClientConnection { input, conn })
+        });
+        let service = service()
+            .with_policy(|destination: &ConnectUdpDestination<'_>| {
+                matches!(destination.address.scope_id(), 0 | 3)
+            })
+            .with_connector(connector);
+        let result = service.open(&request, &target, None).await;
+        if zone == 3 {
+            assert_eq!(result.unwrap().1.into_std(), peer.into_std());
+        } else {
+            assert_eq!(
+                result.unwrap_err().error,
+                ProxyErrorType::DestinationIpProhibited
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -783,8 +878,8 @@ mod metrics {
     ) -> Client {
         let proxy = ProxyAddress::try_from("h3+udp://proxy.example:443").unwrap();
         let target = ConnectUdpTarget::new(
-            Host::Address(target.ip_addr),
-            NonZeroU16::new(target.port).unwrap(),
+            Host::Address(target.ip_addr()),
+            NonZeroU16::new(target.port()).unwrap(),
         );
         let request = connect_udp_request(&proxy, &target, Version::HTTP_2).unwrap();
         request

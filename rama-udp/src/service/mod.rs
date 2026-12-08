@@ -12,7 +12,10 @@ use rama_net::{
     },
 };
 
-use crate::{DatagramError, DatagramFeature, DatagramSocket as _, UdpPacketSocket, UdpSocket};
+use crate::{
+    DatagramError, DatagramFeature, DatagramSocket as _, UdpPacketSocket, UdpSocket,
+    sys::SocketSetup,
+};
 
 #[cfg(target_vendor = "apple")]
 mod dual_stack;
@@ -22,7 +25,7 @@ mod dual_stack;
 pub struct UdpSocketConfig {
     socket_options: SocketOptions,
     required_features: Vec<DatagramFeature>,
-    setup: crate::sys::SocketSetup,
+    setup: SocketSetup,
     min_buffer_size: Option<usize>,
 }
 
@@ -55,7 +58,14 @@ impl UdpSocketConfig {
     ///
     /// Without a configured local address the socket binds the wildcard of the peer's family.
     pub(crate) fn connect(&self, peer: SocketAddr) -> Result<UdpPacketSocket, DatagramError> {
-        let mut options = self.socket_options.clone();
+        self.connect_with_options(peer, self.socket_options.clone())
+    }
+
+    fn connect_with_options(
+        &self,
+        peer: SocketAddr,
+        mut options: SocketOptions,
+    ) -> Result<UdpPacketSocket, DatagramError> {
         options.address.get_or_insert_with(|| {
             if peer.is_ipv4() {
                 SocketAddress::default_ipv4(0)
@@ -65,7 +75,8 @@ impl UdpSocketConfig {
         });
         options.r#type = Type::Datagram;
         options.protocol = Some(Protocol::UDP);
-        let socket = options.try_build_socket(Domain::from(peer))?;
+        let (socket, peer) = options.try_build_socket_for_peer(peer.into())?;
+        let peer = peer.into_std();
         socket.connect(&peer.into())?;
         self.prepare_socket(socket, &options, Some(peer))
     }
@@ -77,14 +88,9 @@ impl UdpSocketConfig {
         peer: SocketAddr,
     ) -> Result<UdpPacketSocket, DatagramError> {
         let mut options = self.socket_options.clone();
-        options.address = None;
+        options.address = Some(local.into());
         options.broadcast = Some(false);
-        options.r#type = Type::Datagram;
-        options.protocol = Some(Protocol::UDP);
-        let socket = options.try_build_socket(Domain::from(peer))?;
-        socket.bind(&local.into())?;
-        socket.connect(&peer.into())?;
-        self.prepare_socket(socket, &options, Some(peer))
+        self.connect_with_options(peer, options)
     }
 
     pub(crate) fn prepare_socket(
@@ -102,13 +108,22 @@ impl UdpSocketConfig {
             }
         }
         #[cfg(target_os = "linux")]
-        let setup = crate::sys::SocketSetup {
+        let setup = SocketSetup {
             fixed_peer: _fixed_peer,
             ..self.setup
         };
         #[cfg(not(target_os = "linux"))]
         let setup = self.setup;
         let mut socket = UdpPacketSocket::from_std(socket.into(), setup)?;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "illumos",
+            target_os = "linux",
+            target_os = "solaris",
+            target_os = "windows",
+        ))]
+        socket.set_bound_interface_index(options.interface_index.map_or(0, |index| index.get()));
         self.validate_capabilities(socket.capabilities())?;
         socket.cache_bound_address()?;
         Ok(socket)
@@ -145,12 +160,7 @@ impl UdpSocketConfig {
         Ok(socket)
     }
 
-    /// The same for a Tokio socket. See [`wrap_core`](Self::wrap_core).
-    ///
-    /// The socket is already registered with the runtime by its owner, which is also who put it in
-    /// non-blocking mode: `tokio::net::UdpSocket::from_std` requires that of its caller and does
-    /// not do it. Only the metadata setup happens here.
-    #[inline(always)]
+    /// Wrap a registered socket whose default peer can change.
     pub fn wrap_tokio(&self, socket: UdpSocket) -> Result<UdpPacketSocket, DatagramError> {
         let socket = UdpPacketSocket::from_registered(socket, self.setup)?;
         self.validate_capabilities(socket.capabilities())?;
@@ -256,7 +266,7 @@ impl Default for UdpSocketConfig {
         Self {
             socket_options: SocketOptions::default_udp(),
             required_features: Vec::new(),
-            setup: crate::sys::SocketSetup::default(),
+            setup: SocketSetup::default(),
             min_buffer_size: None,
         }
     }
@@ -339,6 +349,12 @@ pub struct UdpSocketFactory {
     config: UdpSocketConfig,
 }
 
+#[cfg(target_vendor = "apple")]
+#[inline]
+fn is_ipv6_wildcard(address: SocketAddress) -> bool {
+    address.is_ipv6() && address.ip_addr().is_unspecified()
+}
+
 impl UdpSocketFactory {
     /// Construct a factory from `config`.
     #[must_use]
@@ -381,10 +397,12 @@ impl UdpSocketFactory {
         let socket = options.try_build_socket(Domain::from(address))?;
         #[cfg(target_vendor = "apple")]
         {
-            if address.ip_addr.is_ipv6() && address.ip_addr.is_unspecified() && !socket.only_v6()? {
+            if is_ipv6_wildcard(address) && !socket.only_v6()? {
                 return dual_stack::bind(self, options, socket, address);
             }
+            let address = options.resolve_interface_zone(address)?;
             socket.bind(&SocketAddr::from(address).into())?;
+            options.address = Some(address);
         }
         self.config.prepare_socket(socket, &options, None)
     }

@@ -16,12 +16,12 @@ async fn spin_mitm_applies_unilateral_policy_to_each_terminated_hop() {
             let ingress_transport = Arc::new(
                 TransportConfig::default()
                     .with_allow_spin(ingress_allowed)
-                    .maybe_with_datagram_receive_buffer_size(None),
+                    .without_datagram_receive_buffer_size(),
             );
             let egress_transport = Arc::new(
                 TransportConfig::default()
                     .with_allow_spin(!ingress_allowed)
-                    .maybe_with_datagram_receive_buffer_size(None),
+                    .without_datagram_receive_buffer_size(),
             );
             let forward = service_fn(
                 move |connections: Bridge<

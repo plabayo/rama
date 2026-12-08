@@ -1,12 +1,15 @@
 use std::net::SocketAddr;
 
+use crate::packet::resolve_destination_zone;
 use rama_core::{
     error::{BoxError, ErrorContext as _},
     extensions::Extensions,
     telemetry::tracing,
 };
+
 use rama_net::{
     address::{HostWithPort, SocketAddress},
+    client::ConnectorTarget,
     mode::ConnectIpMode,
 };
 
@@ -44,10 +47,11 @@ pub use tokio::net::UdpSocket;
 /// as `ConnectionRefused` on Unix and `ConnectionReset` on Windows. A time-exceeded
 /// reply does not: Windows reports it unless its provider can turn that off.
 pub async fn bind_udp_socket_with_connect(
-    address: impl Into<HostWithPort>,
+    address: impl Into<ConnectorTarget>,
     extensions: Option<&Extensions>,
 ) -> Result<UdpSocket, BoxError> {
     let address = udp_connect_target(address, extensions)?;
+    let address = resolve_destination_zone(address.into(), 0)?.into_std();
     let bind_address = if address.is_ipv4() {
         SocketAddress::default_ipv4(0)
     } else {
@@ -65,10 +69,15 @@ pub async fn bind_udp_socket_with_connect(
 
 /// The canonical IP peer a UDP socket connects to, validated against the IP connect mode.
 pub(crate) fn udp_connect_target(
-    address: impl Into<HostWithPort>,
+    target: impl Into<ConnectorTarget>,
     extensions: Option<&Extensions>,
 ) -> Result<SocketAddr, BoxError> {
-    let HostWithPort { host, port } = address.into();
+    let target = target.into();
+    let native = match target {
+        ConnectorTarget::Socket(address) => Some(address),
+        ConnectorTarget::Authority(_) => None,
+    };
+    let HostWithPort { host, port } = target.into_authority();
     let ip = host
         .try_as_ip()
         .context("udp connector target host is not an IP address")?;
@@ -81,7 +90,10 @@ pub(crate) fn udp_connect_target(
         .context_field("host", host)
         .context_field("port", port)?;
 
-    Ok((ip, port).into())
+    Ok(native.map_or_else(
+        || (ip, port).into(),
+        |address| address.with_ip(ip).into_std(),
+    ))
 }
 
 /// Creates a new [`UdpSocket`], which will be bound to the specified address.

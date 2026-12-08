@@ -128,7 +128,7 @@ impl<R: DnsServiceBindingResolver> TargetEchConfigLayer<R> {
     /// Prepare a selected endpoint. Explicit matching preknowledge takes precedence.
     /// Backend capability gates DNS; final intent may be installed later by a profile.
     pub async fn prepare<T: ConnectorTargetInputExt>(&self, input: &T) -> Result<(), BoxError> {
-        let Some(target) = input.connector_target() else {
+        let Some(target) = input.connector_authority() else {
             let (requirement, _) =
                 EchRequirement::effective(&self.tls.overlay(input.extensions()))?;
             return if requirement == EchRequirement::Required {
@@ -162,17 +162,18 @@ impl<R: DnsServiceBindingResolver> TargetEchConfigLayer<R> {
         let extensions = input.input.extensions();
         // The stream is already connected: never guess its physical port or
         // attach knowledge that the relay cannot correlate with that endpoint.
-        let Some(ConnectorTarget(target)) = extensions.get_ref::<ConnectorTarget>() else {
+        let Some(target) = extensions.get_ref::<ConnectorTarget>() else {
             return Ok(());
         };
+        let target = target.as_authority();
         let sni_target = target
             .host
             .is_ip()
             .then(|| HostWithPort::new(server_name.clone().into(), target.port));
         self.prepare_target(
             extensions,
-            target,
-            sni_target.as_ref().unwrap_or(target),
+            &target,
+            sni_target.as_ref().unwrap_or(&target),
             Some(&input.client_hello),
         )
         .await

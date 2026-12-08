@@ -74,17 +74,70 @@ fn protocols_can_share_or_split_ports() {
 
 #[test]
 fn wildcard_listener_can_share_its_port_with_the_loopback_dashboard() {
-    assert!(bind_addresses_overlap(
-        "0.0.0.0:8080".parse().unwrap(),
-        "127.0.0.1:8080".parse().unwrap()
+    let wildcard: SocketAddress = "0.0.0.0:8080".parse().unwrap();
+    assert!(wildcard.overlaps(&"127.0.0.1:8080".parse().unwrap()));
+    assert!(!wildcard.overlaps(&"127.0.0.1:8081".parse().unwrap()));
+    assert!(!wildcard.overlaps(&"[::1]:8080".parse().unwrap()));
+}
+
+#[test]
+fn link_local_listeners_overlap_only_on_the_same_link_or_at_a_wildcard() {
+    let scoped: SocketAddress = "[fe80::1%3]:8080".parse().unwrap();
+    let other_link = "[fe80::1%4]:8080".parse().unwrap();
+    let wildcard: SocketAddress = "[::]:8080".parse().unwrap();
+    assert!(scoped.overlaps(&scoped));
+    assert!(scoped.overlaps(&wildcard));
+    assert!(wildcard.overlaps(&scoped));
+    assert!(!scoped.overlaps(&other_link));
+}
+
+#[test]
+fn listener_grouping_keeps_distinct_zones() {
+    let cli = TestCli::parse_from([
+        "test",
+        "--http-bind",
+        "[fe80::1%3]:8080",
+        "--socks5-bind",
+        "[fe80::1%4]:8080",
+    ]);
+    let listeners = resolve_listeners(&cli.proxy);
+    for (address, protocol) in [
+        ("[fe80::1%3]:8080", ProxyProtocol::Http),
+        ("[fe80::1%4]:8080", ProxyProtocol::Socks5),
+    ] {
+        let address: SocketAddress = address.parse().unwrap();
+        let (_, protocols) = listeners
+            .iter()
+            .find(|(bound, _)| *bound == address)
+            .unwrap();
+        assert_eq!(*protocols, BTreeSet::from([protocol]));
+    }
+}
+
+#[test]
+fn dashboard_routing_uses_the_local_zone() {
+    let dashboard = "[fe80::1%3]:8081".parse().unwrap();
+    let request = |local| {
+        with_local_address(
+            Request::builder()
+                .uri("/")
+                .header("host", "[fe80::1]:8081")
+                .body(Body::empty())
+                .unwrap(),
+            local,
+        )
+    };
+    assert!(request_targets_dashboard(
+        &request("[fe80::1%3]:8081"),
+        dashboard
     ));
-    assert!(!bind_addresses_overlap(
-        "0.0.0.0:8080".parse().unwrap(),
-        "127.0.0.1:8081".parse().unwrap()
+    assert!(!request_targets_dashboard(
+        &request("[fe80::1]:8081"),
+        dashboard
     ));
-    assert!(!bind_addresses_overlap(
-        "0.0.0.0:8080".parse().unwrap(),
-        "[::1]:8080".parse().unwrap()
+    assert!(!request_targets_dashboard(
+        &request("[fe80::1%4]:8081"),
+        dashboard
     ));
 }
 
@@ -308,10 +361,7 @@ fn inherited_mitm_uses_the_effective_proxy_address_when_binding_port_zero() {
     let bound_address = "127.0.0.1:43123".parse().unwrap();
     let effective = resolve_bound_mitm_address(requested, inherited, &[bound_address]);
     assert_eq!(effective, Some(bound_address.into()));
-    assert!(bind_addresses_overlap(
-        bound_address,
-        effective.unwrap().into()
-    ));
+    assert!(SocketAddress::from(bound_address).overlaps(&effective.unwrap()));
 }
 
 #[test]
@@ -368,7 +418,7 @@ async fn mitm_policy_composes_connect_target_and_tls_sni() {
     };
     let hello = |target: &str, domain: &str| {
         let input = Extensions::new();
-        input.insert(ConnectorTarget(target.parse().unwrap()));
+        input.insert(ConnectorTarget::Authority(target.parse().unwrap()));
         InputWithClientHello {
             input,
             client_hello: ClientHello::new(
@@ -434,7 +484,7 @@ async fn mitm_prepeek_gate_defers_unmatched_targets_but_rejects_denied_targets()
     };
     let input = |target: &str| {
         let extensions = rama::extensions::Extensions::new();
-        extensions.insert(ConnectorTarget(target.parse().unwrap()));
+        extensions.insert(ConnectorTarget::Authority(target.parse().unwrap()));
         extensions
     };
 

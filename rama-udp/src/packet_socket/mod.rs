@@ -1,10 +1,11 @@
 //! Tokio-backed implementation of the protocol-neutral datagram traits.
 
 use std::{
+    any::Any,
     future::Future,
     io::{self, IoSliceMut},
     mem,
-    net::{IpAddr, SocketAddr, SocketAddrV6},
+    net::{SocketAddr, SocketAddrV6},
     num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
@@ -21,16 +22,19 @@ use tokio_util::sync::ReusableBoxFuture;
 use rama_core::{
     error::BoxError,
     extensions::{Extensions, ExtensionsRef},
+    io::DatagramIo,
 };
 use rama_net::{
     address::{SocketAddress, ip::IntoCanonicalIpAddr as _},
+    socket,
     stream::Socket,
 };
 
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    IcmpErrorReceiver, ReceiveTimestamp, SendDatagram, UdpSocket,
-    meta::{MAX_UDP_PAYLOAD_IPV4, MAX_UDP_PAYLOAD_IPV6, validate_slots},
+    IcmpErrorReceiver, PrefixedDatagramSocket, ReceiveTimestamp, SendDatagram, UdpSocket,
+    meta::{MAX_UDP_PAYLOAD_IPV4, MAX_UDP_PAYLOAD_IPV6, merge_interfaces, validate_slots},
+    packet::resolve_destination_zone,
     sys,
 };
 
@@ -52,6 +56,7 @@ mod linux;
 pub struct UdpPacketSocket {
     primary: PacketSocket,
     extensions: Extensions,
+    bound_interface: u32,
     #[cfg(target_vendor = "apple")]
     ipv4: Option<PacketSocket>,
     #[cfg(target_vendor = "apple")]
@@ -66,10 +71,58 @@ impl UdpPacketSocket {
         crate::UdpSocketFactory::default().bind(address).await
     }
 
+    /// Finds a packet socket through the supported datagram wrappers.
+    #[must_use]
+    pub fn from_datagram_socket(socket: &dyn Any) -> Option<&Self> {
+        socket
+            .downcast_ref::<Self>()
+            .or_else(|| {
+                socket
+                    .downcast_ref::<PrefixedDatagramSocket<Self>>()
+                    .map(PrefixedDatagramSocket::get_ref)
+            })
+            .or_else(|| {
+                socket
+                    .downcast_ref::<DatagramIo<Self>>()
+                    .map(|socket| &**socket)
+            })
+            .or_else(|| {
+                socket
+                    .downcast_ref::<DatagramIo<PrefixedDatagramSocket<Self>>>()
+                    .map(|socket| socket.get_ref())
+            })
+            .or_else(|| {
+                socket
+                    .downcast_ref::<PrefixedDatagramSocket<DatagramIo<Self>>>()
+                    .map(|socket| &**socket.get_ref())
+            })
+    }
+
+    /// The interface selected by socket options when this socket was created, or zero.
+    #[must_use]
+    #[inline]
+    pub fn bound_interface_index(&self) -> u32 {
+        self.bound_interface
+    }
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "illumos",
+        target_os = "linux",
+        target_os = "solaris",
+        target_os = "windows",
+    ))]
+    pub(crate) fn set_bound_interface_index(&mut self, index: u32) {
+        self.bound_interface = index;
+        self.primary.bound_interface = index;
+    }
+
     fn single(primary: PacketSocket) -> Self {
         Self {
             primary,
             extensions: Extensions::new(),
+            bound_interface: 0,
             #[cfg(target_vendor = "apple")]
             ipv4: None,
             #[cfg(target_vendor = "apple")]
@@ -83,6 +136,22 @@ impl UdpPacketSocket {
         setup: sys::SocketSetup,
     ) -> Result<Self, DatagramError> {
         PacketSocket::from_registered(socket, setup).map(Self::single)
+    }
+
+    /// Resolve a dial target to the socket interface.
+    pub fn resolve_dial_address(
+        &self,
+        address: SocketAddress,
+    ) -> Result<SocketAddress, DatagramError> {
+        if address.needs_interface_zone() {
+            resolve_send_destination(
+                Some(&self.primary.io),
+                address,
+                self.primary.send_interface(),
+            )
+        } else {
+            Ok(address)
+        }
     }
 
     /// Wrap an existing Tokio UDP socket and enable best-effort packet metadata.
@@ -124,20 +193,16 @@ impl UdpPacketSocket {
     #[cfg(all(
         test,
         any(
-            target_os = "ios",
-            target_os = "visionos",
-            target_os = "macos",
-            target_os = "tvos",
-            target_os = "watchos",
-            target_os = "illumos",
-            target_os = "solaris",
+            windows,
+            target_vendor = "apple",
             target_os = "linux",
             target_os = "android",
-            windows,
+            target_os = "illumos",
+            target_os = "solaris"
         )
     ))]
-    pub(crate) fn socket_ref(&self) -> rama_net::socket::core::SockRef<'_> {
-        rama_net::socket::core::SockRef::from(&**self.primary.io)
+    pub(crate) fn socket_ref(&self) -> socket::core::SockRef<'_> {
+        socket::core::SockRef::from(&**self.primary.io)
     }
 
     pub(crate) fn shared_port_addr(&self) -> Result<SocketAddr, DatagramError> {
@@ -175,10 +240,10 @@ impl UdpPacketSocket {
         self.primary.poll_recv_raw(cx, buffers, metadata)
     }
 
-    fn poll_receive_from_families(
+    fn poll_receive_from_families<T>(
         &mut self,
-        mut receive: impl FnMut(&mut PacketSocket) -> Poll<Result<usize, DatagramError>>,
-    ) -> Poll<Result<usize, DatagramError>> {
+        mut receive: impl FnMut(&mut PacketSocket) -> Poll<Result<T, DatagramError>>,
+    ) -> Poll<Result<T, DatagramError>> {
         #[cfg(target_vendor = "apple")]
         if let Some(ipv4) = &mut self.ipv4 {
             // Alternate priority and register both sockets if neither has input.
@@ -266,6 +331,35 @@ pub struct UdpPacketSender {
 }
 
 impl UdpPacketSender {
+    pub(crate) fn resolve_destination(
+        &self,
+        destination: SocketAddress,
+    ) -> Result<SocketAddress, DatagramError> {
+        if destination.needs_interface_zone() {
+            resolve_send_destination(
+                Some(&self.primary.io),
+                destination,
+                self.primary.bound_interface,
+            )
+        } else {
+            Ok(destination)
+        }
+    }
+
+    /// Send a datagram and report its selected destination.
+    pub async fn send_resolved(
+        &mut self,
+        datagram: SendDatagram<'_>,
+    ) -> (SocketAddress, Result<(), DatagramError>) {
+        #[cfg(target_vendor = "apple")]
+        if datagram.destination().is_ipv4()
+            && let Some(ipv4) = &mut self.ipv4
+        {
+            return std::future::poll_fn(|cx| ipv4.poll_send_resolved(cx, &datagram)).await;
+        }
+        std::future::poll_fn(|cx| self.primary.poll_send_resolved(cx, &datagram)).await
+    }
+
     /// Attempt to send a datagram immediately, without registering for write readiness.
     ///
     /// An `Io` error of kind `WouldBlock` means the socket could not accept it.
@@ -273,12 +367,12 @@ impl UdpPacketSender {
     #[inline(always)]
     pub fn try_send(&self, datagram: &SendDatagram<'_>) -> Result<(), DatagramError> {
         #[cfg(target_vendor = "apple")]
-        if datagram.destination().ip_addr.is_ipv4()
+        if datagram.destination().is_ipv4()
             && let Some(ipv4) = &self.ipv4
         {
-            return ipv4.try_send(datagram, datagram.destination().into());
+            return ipv4.try_send(datagram, datagram.destination());
         }
-        self.try_send_to(datagram, datagram.destination().into())
+        self.primary.try_send(datagram, datagram.destination())
     }
 
     #[inline(always)]
@@ -287,7 +381,7 @@ impl UdpPacketSender {
         datagram: &SendDatagram<'_>,
         destination: SocketAddr,
     ) -> Result<(), DatagramError> {
-        self.primary.try_send(datagram, destination)
+        self.primary.try_send(datagram, destination.into())
     }
 }
 
@@ -298,7 +392,7 @@ impl DatagramSender for UdpPacketSender {
         datagram: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
         #[cfg(target_vendor = "apple")]
-        if datagram.destination().ip_addr.is_ipv4()
+        if datagram.destination().is_ipv4()
             && let Some(ipv4) = &mut self.ipv4
         {
             return ipv4.poll_send(cx, datagram);
@@ -331,7 +425,8 @@ impl DatagramSender for UdpPacketSender {
 struct PacketSocket {
     io: Arc<sys::PairedSocket>,
     socket_is_ipv6: bool,
-    cached_bound_address: Option<SocketAddr>,
+    cached_bound_address: Option<ReceiveEndpoints>,
+    bound_interface: u32,
 }
 
 impl PacketSocket {
@@ -351,6 +446,7 @@ impl PacketSocket {
             io: Arc::new(io),
             socket_is_ipv6,
             cached_bound_address: None,
+            bound_interface: 0,
         })
     }
 
@@ -376,18 +472,30 @@ impl PacketSocket {
             io: Arc::new(io),
             socket_is_ipv6,
             cached_bound_address: None,
+            bound_interface: 0,
         })
     }
 
     fn cache_bound_address(&mut self) -> Result<(), DatagramError> {
-        self.cached_bound_address = Some(self.io.local_addr()?);
+        self.cached_bound_address = Some(ReceiveEndpoints::new(self.io.local_addr()?.into()));
         Ok(())
     }
 
     fn receive_bound_address(&self) -> io::Result<SocketAddr> {
         match self.cached_bound_address {
-            Some(address) => Ok(address),
+            Some(address) => Ok(address.bound.into_std()),
             None => self.io.local_addr(),
+        }
+    }
+
+    #[inline(always)]
+    fn send_interface(&self) -> u32 {
+        if self.bound_interface != 0 {
+            self.bound_interface
+        } else {
+            self.cached_bound_address
+                .and_then(|bound| bound.bound.interface_zone())
+                .unwrap_or(0)
         }
     }
 
@@ -456,6 +564,7 @@ impl DatagramSocket for PacketSocket {
         PacketSender {
             io: self.io.clone(),
             socket_is_ipv6: self.socket_is_ipv6,
+            bound_interface: self.send_interface(),
             writable: None,
             closed_retry: ClosedRetry::Unused,
         }
@@ -467,15 +576,7 @@ impl DatagramSocket for PacketSocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        validate_slots(buffers.len(), metadata.len())?;
-        let count = buffers.len().min(sys::BATCH_SIZE);
-        let mut raw = [sys::RecvMeta::default(); sys::BATCH_SIZE];
-        let received = ready!(self.poll_recv_raw(cx, &mut buffers[..count], &mut raw[..count]))?;
-        let bound = self.receive_bound_address()?;
-        for (metadata, raw) in metadata.iter_mut().zip(&raw[..received]) {
-            *metadata = receive_metadata(bound, raw);
-        }
-        Poll::Ready(Ok(received))
+        self.poll_recv_metadata(cx, buffers, metadata)
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -483,8 +584,39 @@ impl DatagramSocket for PacketSocket {
     }
 }
 
+impl PacketSocket {
+    fn poll_recv_metadata(
+        &self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+    ) -> Poll<Result<usize, DatagramError>> {
+        validate_slots(buffers.len(), metadata.len())?;
+        let count = buffers.len().min(sys::BATCH_SIZE);
+        let mut raw = [sys::RecvMeta::default(); sys::BATCH_SIZE];
+        let received = ready!(self.poll_recv_raw(cx, &mut buffers[..count], &mut raw[..count]))?;
+        let receive = match self.cached_bound_address {
+            Some(receive) => receive,
+            None => ReceiveEndpoints::new(self.io.local_addr()?.into()),
+        };
+        for (metadata, raw) in metadata.iter_mut().zip(&raw[..received]) {
+            let peer = ReceiveEndpoints::peer(raw).with_interface_zone(
+                receive
+                    .bound
+                    .interface_zone()
+                    .unwrap_or(self.bound_interface),
+            );
+            *metadata = receive.metadata(raw, peer, self.bound_interface);
+        }
+        Poll::Ready(Ok(received))
+    }
+}
+
 impl Socket for PacketSocket {
     fn local_addr(&self) -> io::Result<SocketAddress> {
+        if let Some(cached) = self.cached_bound_address {
+            return Ok(cached.bound.into_canonical_ip_addr());
+        }
         self.io
             .local_addr()
             .map(|address| address.into_canonical_ip_addr().into())
@@ -521,6 +653,7 @@ enum WriteReadiness {
 struct PacketSender {
     io: Arc<sys::PairedSocket>,
     socket_is_ipv6: bool,
+    bound_interface: u32,
     writable: Option<ReusableBoxFuture<'static, io::Result<WriteReadiness>>>,
     closed_retry: ClosedRetry,
 }
@@ -576,6 +709,7 @@ impl Clone for PacketSender {
         Self {
             io: self.io.clone(),
             socket_is_ipv6: self.socket_is_ipv6,
+            bound_interface: self.bound_interface,
             writable: None,
             closed_retry: ClosedRetry::Unused,
         }
@@ -633,13 +767,37 @@ impl PacketSender {
     #[inline(always)]
     fn prepare_transmit<'a>(
         datagram: &SendDatagram<'a>,
-        destination: SocketAddr,
+        destination: SocketAddress,
         socket_is_ipv6: bool,
+        bound_interface: u32,
+        socket: Option<&sys::PairedSocket>,
         capabilities: &DatagramCapabilities,
-    ) -> Result<sys::Transmit<'a>, DatagramError> {
-        datagram.validate_with_source_ip(capabilities, datagram.source_ip())?;
-        let destination = sys_destination(destination, socket_is_ipv6);
-        Ok(sys::Transmit::new(destination, datagram))
+    ) -> Result<(sys::Transmit<'a>, SocketAddress), DatagramError> {
+        let source = datagram.source_address();
+        datagram.validate_with_source_ip(capabilities, source.map(|source| source.ip_addr()))?;
+        let explicit = datagram.source_interface().unwrap_or(0);
+        let source_zone = source
+            .and_then(|source| source.interface_zone())
+            .unwrap_or(0);
+        let interface = if source_zone == 0 {
+            explicit
+        } else {
+            merge_interfaces(source_zone, explicit)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        };
+        let destination = if destination.needs_interface_zone() {
+            resolve_send_destination(socket, destination, bound_interface)?
+        } else {
+            destination
+        };
+        let mut transmit = sys::Transmit::new(
+            sys_destination(destination.into_std(), socket_is_ipv6),
+            datagram,
+        );
+        if interface != 0 && source.is_some_and(|source| source.is_ipv6()) {
+            transmit.src_interface = Some(interface);
+        }
+        Ok((transmit, destination))
     }
 
     #[inline(always)]
@@ -655,26 +813,62 @@ impl PacketSender {
     fn try_send(
         &self,
         datagram: &SendDatagram<'_>,
-        destination: SocketAddr,
+        destination: SocketAddress,
     ) -> Result<(), DatagramError> {
-        Self::try_transmit(&self.io, self.socket_is_ipv6, datagram, destination)
+        Self::try_transmit(
+            &self.io,
+            self.socket_is_ipv6,
+            self.bound_interface,
+            datagram,
+            destination,
+        )
     }
 
     #[inline(always)]
     fn try_transmit(
         io: &sys::PairedSocket,
         socket_is_ipv6: bool,
+        bound_interface: u32,
         datagram: &SendDatagram<'_>,
-        destination: SocketAddr,
+        destination: SocketAddress,
     ) -> Result<(), DatagramError> {
-        let transmit = Self::prepare_transmit(
+        let (transmit, _) = Self::prepare_transmit(
             datagram,
             destination,
             socket_is_ipv6,
+            bound_interface,
+            Some(io),
             &capabilities(io.state()),
         )?;
         io.try_send(&transmit)
             .map_err(|error| Self::send_error(io, transmit.segment_size.is_some(), error))
+    }
+}
+
+impl PacketSender {
+    fn poll_send_resolved(
+        &mut self,
+        cx: &mut Context<'_>,
+        datagram: &SendDatagram<'_>,
+    ) -> Poll<(SocketAddress, Result<(), DatagramError>)> {
+        let (transmit, destination) = match Self::prepare_transmit(
+            datagram,
+            datagram.destination(),
+            self.socket_is_ipv6,
+            self.bound_interface,
+            Some(&self.io),
+            &self.capabilities(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return Poll::Ready((datagram.destination(), Err(error))),
+        };
+        let result = ready!(self.poll_transmit(cx, |io| io.try_send(&transmit)));
+        Poll::Ready((
+            destination,
+            result.map_err(|error| {
+                Self::send_error(&self.io, transmit.segment_size.is_some(), error)
+            }),
+        ))
     }
 }
 
@@ -684,22 +878,26 @@ impl DatagramSender for PacketSender {
         cx: &mut Context<'_>,
         datagram: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
-        let transmit = Self::prepare_transmit(
-            datagram,
-            datagram.destination().into(),
-            self.socket_is_ipv6,
-            &self.capabilities(),
-        )?;
-        let result = ready!(self.poll_transmit(cx, |io| io.try_send(&transmit)));
-        Poll::Ready(
-            result.map_err(|error| {
-                Self::send_error(&self.io, transmit.segment_size.is_some(), error)
-            }),
-        )
+        self.poll_send_resolved(cx, datagram)
+            .map(|(_, result)| result)
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
         capabilities(self.io.state())
+    }
+}
+
+fn resolve_send_destination(
+    socket: Option<&sys::PairedSocket>,
+    destination: SocketAddress,
+    interface: u32,
+) -> Result<SocketAddress, DatagramError> {
+    match socket {
+        Some(socket) if interface == 0 => Ok(socket::SocketOptions::resolve_bound_socket_zone(
+            &**socket,
+            destination,
+        )?),
+        _ => resolve_destination_zone(destination, interface),
     }
 }
 
@@ -716,30 +914,81 @@ fn sys_destination(destination: SocketAddr, socket_is_ipv6: bool) -> SocketAddr 
     }
 }
 
-fn receive_local_address(bound: SocketAddr, destination_ip: Option<IpAddr>) -> SocketAddress {
-    SocketAddr::new(destination_ip.unwrap_or(bound.ip()), bound.port())
-        .into_canonical_ip_addr()
-        .into()
+#[cfg(test)]
+fn receive_metadata(bound: SocketAddr, raw: &sys::RecvMeta) -> DatagramMetadata {
+    let receive = ReceiveEndpoints::new(SocketAddress::from_std(bound));
+    receive.metadata(raw, ReceiveEndpoints::peer(raw), 0)
 }
 
-pub(crate) fn receive_metadata(bound: SocketAddr, raw: &sys::RecvMeta) -> DatagramMetadata {
-    DatagramMetadata {
-        len: raw.len,
-        original_len: raw.original_len,
-        segment_size: raw.segment_size(),
-        peer: raw.addr.into_canonical_ip_addr().into(),
-        local: receive_local_address(bound, raw.dst_ip),
-        original_destination: raw
-            .original_destination
-            .map(|address| address.into_canonical_ip_addr().into()),
-        interface_index: raw.interface_index,
-        #[cfg(target_os = "linux")]
-        mark: raw.mark,
-        #[cfg(not(target_os = "linux"))]
-        mark: None,
-        ecn: raw.ecn,
-        timestamp: raw.timestamp.map(ReceiveTimestamp::UnixEpoch),
-        truncated: raw.truncated,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReceiveEndpoints {
+    bound: SocketAddress,
+}
+
+impl ReceiveEndpoints {
+    pub(crate) const fn new(bound: SocketAddress) -> Self {
+        Self { bound }
+    }
+
+    pub(crate) const fn is_ipv4(&self) -> bool {
+        self.bound.is_ipv4()
+    }
+
+    #[inline]
+    pub(crate) fn peer(raw: &sys::RecvMeta) -> SocketAddress {
+        SocketAddress::from_std(raw.addr)
+            .into_canonical_ip_addr()
+            .with_interface_zone(raw.interface_index.unwrap_or(0))
+    }
+
+    #[inline]
+    pub(crate) fn metadata(
+        &self,
+        raw: &sys::RecvMeta,
+        peer: SocketAddress,
+        bound_interface: u32,
+    ) -> DatagramMetadata {
+        let interface = raw.interface_index.filter(|&index| index != 0);
+        let local = raw
+            .dst_ip
+            .map_or(self.bound, |ip| SocketAddress::new(ip, self.bound.port()))
+            .into_canonical_ip_addr();
+        let local = if local.needs_interface_zone() {
+            let zone = interface
+                .or_else(|| {
+                    self.bound
+                        .interface_zone()
+                        .filter(|_| local.ip_addr() == self.bound.ip_addr())
+                })
+                .unwrap_or(bound_interface);
+            local.with_interface_zone(zone)
+        } else {
+            local
+        };
+        DatagramMetadata {
+            len: raw.len,
+            original_len: raw.original_len,
+            segment_size: raw.segment_size(),
+            peer,
+            local,
+            original_destination: raw.original_destination.map(|address| {
+                SocketAddress::from_std(address)
+                    .into_canonical_ip_addr()
+                    .with_interface_zone(
+                        interface
+                            .or_else(|| self.bound.interface_zone())
+                            .unwrap_or(bound_interface),
+                    )
+            }),
+            interface_index: raw.interface_index,
+            #[cfg(target_os = "linux")]
+            mark: raw.mark,
+            #[cfg(not(target_os = "linux"))]
+            mark: None,
+            ecn: raw.ecn,
+            timestamp: raw.timestamp.map(ReceiveTimestamp::UnixEpoch),
+            truncated: raw.truncated,
+        }
     }
 }
 

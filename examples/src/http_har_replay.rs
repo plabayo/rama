@@ -166,8 +166,8 @@ fn setup_tracing() {
 
 async fn run_server(addr: SocketAddress, log_file: Arc<LogFile>) {
     tracing::info!(
-        network.local.address = %addr.ip_addr,
-        network.local.port = %addr.port,
+        network.local.address = %addr.ip_addr(),
+        network.local.port = %addr.port(),
         "running server",
     );
 

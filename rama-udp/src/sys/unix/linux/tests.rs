@@ -398,3 +398,50 @@ fn plain_send_ignores_only_source_port_and_standalone_interface() {
         assert!(Transmit::new(destination, &datagram).needs_control_message());
     }
 }
+
+#[test]
+fn ipv6_gro_decoding_preserves_ecn_timestamp_and_native_addresses_together() {
+    let mut control = cmsg::Aligned([0; cmsg::LEN]);
+    let peer = "fe80::1".parse::<Ipv6Addr>().unwrap();
+    let original = "fe80::2".parse::<Ipv6Addr>().unwrap();
+    let timestamp = libc::timespec {
+        tv_sec: 4,
+        tv_nsec: 123,
+    };
+    let decoded = decode_with(
+        &mut control,
+        storage_v6(peer, 5000, 7, 3),
+        9,
+        9,
+        |encoder| {
+            encoder
+                .push(libc::SOL_UDP, libc::UDP_GRO, 3 as libc::c_int)
+                .unwrap();
+            encoder
+                .push(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, 0b10 as libc::c_int)
+                .unwrap();
+            encoder
+                .push(libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS, timestamp)
+                .unwrap();
+            encoder
+                .push(
+                    libc::IPPROTO_IPV6,
+                    IPV6_RECV_ORIGINAL_DESTINATION,
+                    sockaddr_in6_payload(&storage_v6(original, 443, 9, 3)),
+                )
+                .unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.addr,
+        SocketAddr::V6(SocketAddrV6::new(peer, 5000, 7, 3))
+    );
+    assert_eq!(
+        decoded.original_destination,
+        Some(SocketAddrV6::new(original, 443, 9, 3).into())
+    );
+    assert_eq!(decoded.ecn, Some(EcnCodepoint::Ect0));
+    assert_eq!(decoded.timestamp, Some(Duration::new(4, 123)));
+    assert_eq!(decoded.segment_size().unwrap().get(), 3);
+}

@@ -904,8 +904,12 @@ def path_is_validated(protocol):
 def path_address(protocol):
     """The path's address in a form that parses on the other side: an IPv6 host is bracketed,
     and a dual-stack socket reports an IPv4 peer v4-mapped."""
-    host, port = current_path(protocol).addr[:2]
-    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    address = current_path(protocol).addr
+    host, port = address[:2]
+    scope = address[3] if len(address) == 4 else 0
+    if ":" not in host:
+        return f"{host}:{port}"
+    return f"[{host}%{scope}]:{port}" if scope and "%" not in host else f"[{host}]:{port}"
 
 
 async def settled_path(protocol, timeout=5.0):

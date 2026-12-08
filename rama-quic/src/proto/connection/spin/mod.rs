@@ -1,13 +1,13 @@
 //! Optional, passive latency signaling (RFC 9000 §17.4), independent of recovery.
 
-use crate::proto::Peer;
 use std::net::SocketAddr;
 
-use rama_net::address::ip::IntoCanonicalIpAddr as _;
+use rama_net::address::ip::IntoCanonicalIpAddr;
 use rama_quic_proto::ConnectionId;
 use rand::RngExt as _;
 
 use super::Connection;
+use crate::proto::{Peer, covers_reported_local, matches_path_endpoints};
 
 #[cfg(test)]
 #[cfg(any(
@@ -58,8 +58,9 @@ pub(super) struct PathSpin {
 }
 
 impl PathSpin {
-    fn matches(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
-        self.remote == remote && self.local == local
+    #[inline]
+    fn matches_endpoints(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
+        matches_path_endpoints(self.remote, self.local, remote, local)
     }
 }
 
@@ -67,12 +68,7 @@ impl PathSpin {
 /// a delayed packet from a replaced socket cannot update the replacement's signal.
 fn same_local(known: Option<SocketAddr>, reported: Option<SocketAddr>) -> bool {
     match (known, reported) {
-        (Some(known), Some(reported)) => {
-            known == reported
-                || (known.ip().is_unspecified()
-                    && known.port() == reported.port()
-                    && (known.is_ipv6() || reported.is_ipv4()))
-        }
+        (Some(known), Some(reported)) => covers_reported_local(known, reported),
         _ => true,
     }
 }
@@ -95,7 +91,7 @@ impl Connection {
     /// Sender provenance for clients whose transport path has no local address. This is
     /// deliberately separate from routing, path validation and recovery state.
     pub(crate) fn set_spin_local_address(&mut self, local: Option<SocketAddr>) {
-        self.spin_local = local.map(|address| address.into_canonical_ip_addr());
+        self.spin_local = local.map(IntoCanonicalIpAddr::into_canonical_ip_addr);
     }
 
     pub(super) fn spin_cid_changed(
@@ -142,31 +138,29 @@ impl Connection {
             local
         };
         self.spins.retain(|path| {
-            path.matches(remote, local)
-                || path.matches(self.path.remote, current_local)
+            path.matches_endpoints(remote, local)
+                || path.matches_endpoints(self.path.remote, current_local)
                 || self
                     .prev_path
                     .as_ref()
-                    .is_some_and(|prev| path.matches(prev.path.remote, prev.path.local))
-                || self
-                    .candidate
-                    .as_ref()
-                    .is_some_and(|candidate| path.matches(candidate.remote, current_local))
-                || self
-                    .server_candidate
-                    .as_ref()
-                    .is_some_and(|candidate| path.matches(candidate.remote, candidate.local))
+                    .is_some_and(|prev| path.matches_endpoints(prev.path.remote, prev.path.local))
+                || self.candidate.as_ref().is_some_and(|candidate| {
+                    path.matches_endpoints(candidate.remote, current_local)
+                })
+                || self.server_candidate.as_ref().is_some_and(|candidate| {
+                    path.matches_endpoints(candidate.remote, candidate.local)
+                })
                 || self
                     .path_cids
                     .iter()
                     .flatten()
-                    .any(|bound| path.matches(bound.remote, bound.local))
+                    .any(|bound| path.matches_endpoints(bound.remote, bound.local))
                 || self.path_responses.contains_path(path.remote, path.local)
         });
         let index = if let Some(index) = self
             .spins
             .iter()
-            .position(|path| path.matches(remote, local))
+            .position(|path| path.matches_endpoints(remote, local))
         {
             index
         } else {

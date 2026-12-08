@@ -469,7 +469,7 @@ where
             .extensions()
             .get_ref::<SocketInfo>()
             .context("SocketInfo must be present")?;
-        let client_ip = socket.peer_addr().ip_addr;
+        let client_ip = socket.peer_addr().ip_addr();
 
         {
             let mut limits = self.limits.lock();

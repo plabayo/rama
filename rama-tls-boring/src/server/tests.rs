@@ -570,7 +570,7 @@ async fn shared_contexts_keep_connection_state_apart() {
         );
         let target = |name: &'static str| {
             move |extensions: &Extensions| {
-                extensions.insert(ConnectorTarget(HostWithPort::new(
+                extensions.insert(ConnectorTarget::Authority(HostWithPort::new(
                     Host::from_static(name),
                     443,
                 )));

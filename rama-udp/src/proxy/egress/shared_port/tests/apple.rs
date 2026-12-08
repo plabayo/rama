@@ -53,18 +53,18 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
             };
             assert!(leg.send(peer, &metadata, b"x"));
             let (_, source) = server.recv_from(&mut [0; 1]).await.unwrap();
-            assert_eq!(source.port(), origin.local_addr().unwrap().port);
+            assert_eq!(source.port(), origin.local_addr().unwrap().port());
             server.send_to(b"x", source).await.unwrap();
             let mut bytes = [0; 1];
             poll_fn(|cx| {
                 let mut delivered = false;
-                let progressed = readers.poll(cx, |peer, generation, stride, payload| {
+                let progressed = readers.poll(cx, |peer, observed, generation, stride, payload| {
                     dispatch(
                         &routes,
                         || None,
                         &mut sender.clone(),
-                        peer,
-                        Some(generation),
+                        observed,
+                        Some((peer, generation)),
                         stride,
                         payload,
                     );
@@ -83,13 +83,16 @@ async fn darwin_connected_cap_and_primary_fallback_in_both_families() {
             assert_eq!(rx.recv().await.unwrap(), (app, peer, b"x".to_vec()));
             drop(leg);
             poll_fn(|cx| {
-                readers.poll(cx, |_, _, _, _| panic!("unexpected reply"));
+                readers.poll(cx, |_, _, _, _, _| panic!("unexpected reply"));
                 Poll::Ready(())
             })
             .await;
             server.send_to(b"x", source).await.unwrap();
             let mut origin = origin;
-            assert_eq!(origin.recv(&mut bytes).await.unwrap().peer, peer);
+            assert_eq!(
+                origin.recv(&mut bytes).await.unwrap().peer,
+                SocketAddress::from(peer)
+            );
         }
     })
     .await

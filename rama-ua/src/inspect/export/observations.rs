@@ -196,7 +196,7 @@ impl ProfileExport {
                         .as_ref()
                         .and_then(|connection| connection.peer_address.as_ref())
                         .map(|address| {
-                            if address.ip_addr.is_ipv4() {
+                            if address.ip_addr().is_ipv4() {
                                 ConnectionIpFamily::V4
                             } else {
                                 ConnectionIpFamily::V6

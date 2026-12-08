@@ -71,10 +71,9 @@ impl ReceiveBatch {
     }
 
     #[inline(always)]
-    pub(super) fn entries(&self, count: usize) -> impl Iterator<Item = (DatagramMetadata, &[u8])> {
+    pub(super) fn entries(&self, count: usize) -> impl Iterator<Item = (&DatagramMetadata, &[u8])> {
         self.metadata[..count]
             .iter()
-            .copied()
             .zip(self.storage.chunks_exact(self.stride))
     }
 }

@@ -6,6 +6,7 @@ use rama_http::{
     datagram::{DatagramTransport, NativeDatagramChannel, NativeRecvError, NativeSendReady},
     proto::capsule::CapsuleType,
 };
+use rama_net::address::SocketAddressV6;
 use rama_net::client::pool::{ConnectionReuse, ConnectionReusePolicy, ReuseKey};
 use rama_udp::{DatagramSenderExt as _, DatagramSocketExt as _};
 use rama_utils::rate::Rate;
@@ -114,6 +115,15 @@ async fn standalone_client_routes_by_association_and_keeps_hostname_metadata() {
         ("two.example", None),
         ("127.0.0.1", Some(PEER)),
         ("::ffff:127.0.0.1", Some(PEER)),
+        (
+            "2001:db8::1",
+            Some(SocketAddress::from(SocketAddressV6::new(
+                "2001:db8::1".parse().unwrap(),
+                443,
+                0,
+                0,
+            ))),
+        ),
     ] {
         let target = ConnectUdpTarget::from_template_values(name, "443").unwrap();
         let (a, b) = tokio::io::duplex(128);
@@ -134,7 +144,13 @@ async fn standalone_client_routes_by_association_and_keeps_hostname_metadata() {
             tunnel.local_addr().unwrap_err().kind(),
             io::ErrorKind::AddrNotAvailable
         );
-        assert_eq!(tunnel.peer_addr().ok(), address);
+        match address {
+            Some(address) => assert!(tunnel.peer_addr().unwrap().eq_exact(&address)),
+            None => assert_eq!(
+                tunnel.peer_addr().unwrap_err().kind(),
+                io::ErrorKind::AddrNotAvailable
+            ),
+        }
         let mut sender = tunnel.create_sender();
         let err = sender
             .send(SendDatagram::new(PEER, b"addressed"))
@@ -400,6 +416,46 @@ async fn dropped_datagrams_do_not_count_as_progress() {
     let (result, reason) = received.await.unwrap();
     assert!(result.is_err());
     assert_eq!(reason, Some(ConnectUdpClose::Idle));
+}
+
+#[tokio::test]
+async fn fixed_tunnel_checks_destination_identity_and_accepts_source_hints() {
+    let (a, b) = tokio::io::duplex(kib(64));
+    let local: SocketAddress = "[fe80::1%3]:4433".parse().unwrap();
+    let peer: SocketAddress = "[fe80::2%3]:443".parse().unwrap();
+    let socket = ConnectUdpSocket::new(
+        &Scope::new(),
+        HttpDatagramSession::with_config(ServiceInput::new(a), session_config()),
+        local,
+        peer,
+        ConnectUdpSocketConfig::default(),
+    );
+    let mut other = HttpDatagramSession::with_config(ServiceInput::new(b), session_config());
+    let mut sender = socket.create_sender();
+    let incomplete = SocketAddress::new(peer.ip_addr(), peer.port());
+    let conflict = incomplete.with_interface_zone(4);
+    let error = sender
+        .send(SendDatagram::new(incomplete, b"missing zone"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DatagramError::ForeignDestination(address) if address == incomplete));
+    let error = sender
+        .send(SendDatagram::new(conflict, b"wrong peer"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DatagramError::ForeignDestination(address) if address == conflict));
+    sender
+        .send(
+            SendDatagram::new(peer, b"valid")
+                .with_source_interface(4)
+                .with_source_port(local.port() + 1),
+        )
+        .await
+        .unwrap();
+    let Some(SessionEvent::Datagram { payload, .. }) = other.recv().await.unwrap() else {
+        panic!("no datagram");
+    };
+    assert_eq!(payload, context0(b"valid"));
 }
 
 #[tokio::test]

@@ -476,7 +476,7 @@ mod tests {
             .extensions()
             .insert(Forwarded::try_from(r#"host="public.test";proto=https"#).unwrap());
         assert_eq!(
-            request.connector_target(),
+            request.connector_authority(),
             Some("backend.internal:8080".parse().unwrap())
         );
         assert_eq!(request.target_protocol(), Some(&Protocol::HTTP));
@@ -510,7 +510,11 @@ mod tests {
                 .unwrap();
             let expected = expected.map(|authority| authority.parse().unwrap());
             assert_eq!(req.authority_with_default_port(None), expected);
-            assert_eq!(req.connector_target(), expected);
+            assert_eq!(req.connector_authority(), expected);
+            assert_eq!(
+                req.connector_target(),
+                expected.clone().map(ConnectorTarget::Authority)
+            );
             let fallback = expected
                 .clone()
                 .unwrap_or_else(|| "example.test:9000".parse().unwrap());
@@ -518,19 +522,34 @@ mod tests {
                 req.authority_with_default_port(Some(9000)),
                 Some(fallback.clone())
             );
-            assert_eq!(req.connector_target_with_default_port(9000), Some(fallback));
+            assert_eq!(
+                req.connector_authority_with_default_port(9000),
+                Some(fallback.clone())
+            );
 
+            assert_eq!(
+                req.connector_target_with_default_port(9000),
+                Some(ConnectorTarget::Authority(fallback))
+            );
             let physical = "127.0.0.1:3128".parse().unwrap();
-            req.extensions().insert(ConnectorTarget(physical));
+            req.extensions().insert(ConnectorTarget::Socket(physical));
             let (parts, ()) = req.into_parts();
             assert_eq!(parts.authority_with_default_port(None), expected);
             assert_eq!(
                 parts.connector_target(),
-                Some("127.0.0.1:3128".parse().unwrap())
+                Some(ConnectorTarget::Socket(physical))
             );
             assert_eq!(
                 parts.connector_target_with_default_port(9000),
                 parts.connector_target()
+            );
+            assert_eq!(
+                parts.connector_authority(),
+                Some("127.0.0.1:3128".parse().unwrap())
+            );
+            assert_eq!(
+                parts.connector_authority_with_default_port(9000),
+                parts.connector_authority()
             );
         }
     }

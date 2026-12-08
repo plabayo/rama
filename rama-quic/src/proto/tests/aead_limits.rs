@@ -57,7 +57,7 @@ fn deliver(pair: &mut Pair, client: ConnectionHandle, packet: BytesMut) {
         .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
             DatagramConnectionEvent {
                 now,
-                remote: crate::proto::Peer::Network(remote),
+                remote: crate::proto::Peer::from(remote),
                 local,
                 ecn: None,
                 first_decode,

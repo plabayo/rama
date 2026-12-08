@@ -195,7 +195,11 @@ mod tests {
             assert_eq!(report.origin(), origin, "{bind} to {peer}");
             assert_eq!(report.kind(), Some(IcmpErrorKind::PortUnreachable));
             assert_eq!(report.destination(), Some(closed), "{bind} to {peer}");
-            assert_eq!(report.reporter(), Some(closed.ip_addr), "{bind} to {peer}");
+            assert_eq!(
+                report.reporter(),
+                Some(closed.ip_addr()),
+                "{bind} to {peer}"
+            );
         }
     }
 

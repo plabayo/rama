@@ -128,7 +128,7 @@ async fn resolve_domain(
         RecordType::Aaaa => {
             let mut stream = std::pin::pin!(resolver.lookup_ipv6(domain.clone()));
             while let Some(result) = stream.next().await {
-                println!("{domain}\tAAAA\t{}", result?);
+                println!("{domain}\tAAAA\t{}", result?.ip);
             }
         }
         RecordType::Txt => {

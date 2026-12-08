@@ -105,7 +105,9 @@ async fn required_ech_waits_for_endpoint_discovery_and_resolves_once_before_hand
                         .unwrap();
                     let input = ConnectRequest::new(HostWithPort::localhost_domain_with_port(443));
                     let target = HostWithPort::local_ipv4(443);
-                    input.extensions().insert(ConnectorTarget(target.clone()));
+                    input
+                        .extensions()
+                        .insert(ConnectorTarget::Authority(target.clone()));
                     input.extensions().insert(EchRequirement::Required);
                     let installed = Extensions::new();
                     if profile_owned {
@@ -164,9 +166,9 @@ async fn required_ech_waits_for_endpoint_discovery_and_resolves_once_before_hand
                                     keys.retry_configs().to_vec(),
                                 ));
                             }
-                            input
-                                .extensions()
-                                .insert(ConnectorTarget("transport.example:8443".parse().unwrap()));
+                            input.extensions().insert(ConnectorTarget::Authority(
+                                "transport.example:8443".parse().unwrap(),
+                            ));
                             async move {
                                 Ok::<_, ConnectionError>(EstablishedClientConnection {
                                     input,
@@ -278,7 +280,7 @@ async fn final_ech_profile_configures_the_endpoint_before_the_first_packet() {
         ));
         input
             .extensions()
-            .insert(ConnectorTarget(server_address.into()));
+            .insert(ConnectorTarget::Authority(server_address.into()));
         input.extensions().insert(EchRequirement::Required);
         let profile = QuicProfile::standard();
         let final_profile = profile
@@ -379,7 +381,7 @@ async fn ech_ready_after_the_socket_endpoint_gets_an_endpoint_for_the_final_prof
         ));
         input
             .extensions()
-            .insert(ConnectorTarget(server_address.into()));
+            .insert(ConnectorTarget::Authority(server_address.into()));
         let profile = QuicProfile::standard();
         let ech_profile = profile
             .clone()
@@ -485,7 +487,7 @@ async fn mandatory_discovery_never_reuses_a_clear_profile_native_config() {
             let input = ConnectRequest::new(HostWithPort::localhost_domain_with_port(443));
             input
                 .extensions()
-                .insert(ConnectorTarget(server_address.into()));
+                .insert(ConnectorTarget::Authority(server_address.into()));
             let installed = Extensions::new();
             installed.insert(TlsEncryptedClientHello(false));
             input.extensions().extend(&installed);

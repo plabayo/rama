@@ -493,7 +493,7 @@ impl From<HostWithPort> for Authority {
 impl From<SocketAddress> for Authority {
     #[inline(always)]
     fn from(addr: SocketAddress) -> Self {
-        let SocketAddress { ip_addr, port } = addr;
+        let (ip_addr, port) = (addr.ip_addr(), addr.port());
         Self::new(HostWithOptPort::new_with_port(Host::Address(ip_addr), port))
     }
 }
@@ -502,8 +502,8 @@ impl From<&SocketAddress> for Authority {
     #[inline(always)]
     fn from(addr: &SocketAddress) -> Self {
         Self::new(HostWithOptPort::new_with_port(
-            Host::Address(addr.ip_addr),
-            addr.port,
+            Host::Address(addr.ip_addr()),
+            addr.port(),
         ))
     }
 }

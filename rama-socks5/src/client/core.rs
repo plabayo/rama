@@ -2,9 +2,11 @@ use rama_core::error::BoxError;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::io::Io;
 use rama_core::telemetry::tracing;
-use rama_net::address::{HostWithPort, SocketAddress};
-use rama_net::client::ConnectionErrorKind;
-use rama_net::extensions::StreamTransformed;
+use rama_net::{
+    address::{HostWithPort, SocketAddress},
+    client::ConnectionErrorKind,
+    extensions::StreamTransformed,
+};
 use rama_utils::collections::smallvec::smallvec;
 use std::fmt;
 
@@ -511,6 +513,17 @@ mod tests {
     use rama_core::ServiceInput;
     use rama_net::{address::Host, user};
     use rama_utils::str::non_empty_str;
+
+    #[tokio::test]
+    async fn udp_handshake_accepts_an_io_only_control_stream() {
+        let stream = ServiceInput::new(
+            tokio_test::io::Builder::new()
+                .write(b"\x05\x01\x00")
+                .read(b"\x05\x00")
+                .build(),
+        );
+        Client::new().handshake_udp(stream).await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_client_handshake_connect_no_auth_failure_command_not_supported() {

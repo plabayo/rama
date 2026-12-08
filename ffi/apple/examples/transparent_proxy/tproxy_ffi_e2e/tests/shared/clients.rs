@@ -594,7 +594,7 @@ impl UdpFfiSession {
     pub(crate) fn new(engine: Arc<EngineHandle>, remote_addr: SocketAddr) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
         let context = Box::into_raw(Box::new(UdpCallbackContext { sender: tx })) as usize;
-        let remote_host = remote_addr.ip().to_string().into_bytes();
+        let remote_host = super::ffi_endpoint_host(remote_addr);
         let meta = bindings::RamaTransparentProxyFlowMeta {
             protocol: bindings::RamaTransparentProxyFlowProtocol_RAMA_FLOW_PROTOCOL_UDP,
             remote_endpoint: bindings::RamaTransparentProxyFlowEndpoint {

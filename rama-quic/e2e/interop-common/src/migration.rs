@@ -8,6 +8,7 @@
 use std::net::SocketAddr;
 
 use rama::{
+    net::address::SocketAddress,
     quic::{Connection, Endpoint},
     udp::UdpSocketConfig,
     utils::octets,
@@ -79,23 +80,27 @@ pub struct MigrationObservation {
     pub from_after: SocketAddr,
 }
 
+fn same_observed_path(left: SocketAddr, right: SocketAddr) -> bool {
+    SocketAddress::from(left) == SocketAddress::from(right)
+}
+
 impl MigrationObservation {
     /// Check against where Rama's endpoint was bound at each point: a case that moves is seen
     /// coming from the new socket, and one that does not is still seen coming from the old.
     pub fn check(&self, what: &str, scenario: &MigrationScenario, bound: (SocketAddr, SocketAddr)) {
         let (first, second) = bound;
-        assert_eq!(
-            self.from_before, first,
+        assert!(
+            same_observed_path(self.from_before, first),
             "{what}: the peer saw the socket the connection was made on"
         );
         if scenario.moves {
-            assert_eq!(
-                self.from_after, second,
+            assert!(
+                same_observed_path(self.from_after, second),
                 "{what}: and afterwards the one it rebound to"
             );
         } else {
-            assert_eq!(
-                self.from_after, first,
+            assert!(
+                same_observed_path(self.from_after, first),
                 "{what}: and afterwards the same one, since it could not move"
             );
         }
@@ -251,11 +256,38 @@ async fn seen_from(
     if scenario.moves {
         deadline
             .wait(what, async {
-                while connection.path_remote_address() == before {
+                while same_observed_path(connection.path_remote_address(), before) {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             })
             .await;
     }
     connection.path_remote_address()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_oracle_counts_links_and_ignores_flow_labels() {
+        let before = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            443,
+            7,
+            3,
+        ));
+        assert!(same_observed_path(
+            before,
+            "[fe80::1%3]:443".parse().unwrap()
+        ));
+        assert!(!same_observed_path(
+            before,
+            "[fe80::1]:443".parse().unwrap()
+        ));
+        assert!(!same_observed_path(
+            before,
+            "[fe80::1%4]:443".parse().unwrap()
+        ));
+    }
 }

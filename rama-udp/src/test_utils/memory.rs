@@ -21,7 +21,7 @@ use rama_net::{
 
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    EcnCodepoint, ReceiveTimestamp, SendDatagram,
+    EcnCodepoint, ReceiveTimestamp, SendDatagram, packet::resolve_destination_zone,
 };
 
 /// One endpoint of an in-memory datagram pair used by protocol tests.
@@ -422,7 +422,14 @@ impl DatagramSender for MemoryDatagramSender {
         }
 
         let peer = other(self.side);
-        if datagram.destination() != self.shared.addresses[peer] {
+        let target = self.shared.addresses[peer];
+        let interface = datagram
+            .source_interface()
+            .filter(|&interface| interface != 0);
+        let bound = self.shared.addresses[self.side];
+        let interface = interface.or_else(|| bound.interface_zone());
+        let destination = resolve_destination_zone(datagram.destination(), interface.unwrap_or(0))?;
+        if destination != target {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "destination is not this in-memory socket's peer",
@@ -449,14 +456,14 @@ impl DatagramSender for MemoryDatagramSender {
             return Poll::Pending;
         }
 
-        let source = SocketAddress::new(
-            datagram
-                .source_ip()
-                .unwrap_or(self.shared.addresses[self.side].ip_addr),
-            datagram
-                .source_port()
-                .unwrap_or(self.shared.addresses[self.side].port),
-        );
+        let source_port = datagram.source_port().unwrap_or(bound.port());
+        let source = datagram
+            .source_address()
+            .unwrap_or(bound)
+            .with_port(source_port);
+        let source = resolve_destination_zone(source, interface.unwrap_or(0))?;
+        // The receiving side reports its own interface, whatever the sender selected.
+        let interface = target.interface_zone().unwrap_or((peer + 1) as u32);
         // Slots left once every admitted original is placed: only these can hold copies.
         let mut spare = self.shared.capacity - (retained + incoming);
         let chunks: Box<dyn Iterator<Item = &[u8]> + '_> = if datagram.segment_size().is_some() {
@@ -478,10 +485,10 @@ impl DatagramSender for MemoryDatagramSender {
                     original_len: payload.len(),
                     segment_size: None,
                     peer: source,
-                    local: datagram.destination(),
+                    local: destination,
                     original_destination: None,
                     mark: datagram.mark(),
-                    interface_index: Some((peer + 1) as u32),
+                    interface_index: Some(interface),
                     ecn: Some(datagram.ecn().unwrap_or(EcnCodepoint::NotEct)),
                     timestamp: None,
                     truncated: false,
@@ -919,6 +926,79 @@ mod tests {
         assert!(!metadata.truncated);
     }
 
+    #[tokio::test]
+    async fn a_reply_uses_the_peer_address_from_the_packet() {
+        let first = "[fe80::1%3]:4000".parse::<SocketAddress>().unwrap();
+        let second = "[fe80::2%3]:4001".parse::<SocketAddress>().unwrap();
+        let (mut client, mut server) = MemoryDatagramSocket::pair(first, second, NonZeroUsize::MIN);
+        client
+            .create_sender()
+            .send(SendDatagram::new(second, b"request"))
+            .await
+            .unwrap();
+
+        let mut buf = [0; 16];
+        let request = server.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..request.len], b"request");
+        assert_eq!(request.peer, first);
+        assert_eq!(server.peer_addr().unwrap(), first);
+
+        server
+            .create_sender()
+            .send(SendDatagram::new(request.peer, b"reply"))
+            .await
+            .unwrap();
+        let reply = client.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..reply.len], b"reply");
+        assert_eq!(reply.peer, second);
+    }
+
+    #[tokio::test]
+    async fn a_source_interface_hint_does_not_change_the_receiving_interface() {
+        let first = SocketAddress::local_ipv4(4000);
+        let second = SocketAddress::local_ipv4(4001);
+        let (client, mut server) =
+            MemoryDatagramSocket::pair(first, second, NonZeroUsize::new(2).unwrap());
+        let mut sender = client.create_sender();
+        sender
+            .send(SendDatagram::new(second, b"plain"))
+            .await
+            .unwrap();
+        sender
+            .send(SendDatagram::new(second, b"hinted").with_source_interface(9))
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let plain = server.recv(&mut buf).await.unwrap();
+        let hinted = server.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..hinted.len], b"hinted");
+        assert_eq!(hinted.interface_index, plain.interface_index);
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_destination_interface_does_not_enqueue_a_packet() {
+        let first = "[fe80::1]:4000".parse::<SocketAddress>().unwrap();
+        let second = "[fe80::2%3]:4001".parse::<SocketAddress>().unwrap();
+        let (client, mut server) = MemoryDatagramSocket::pair(first, second, NonZeroUsize::MIN);
+        let mut sender = client.create_sender();
+        let wrong_interface = second.scope_id() + 1;
+        assert_matches!(
+            sender
+                .send(SendDatagram::new(second, b"wrong").with_source_interface(wrong_interface))
+                .await,
+            Err(DatagramError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+        );
+
+        sender
+            .send(SendDatagram::new(second, b"right").with_source_interface(second.scope_id()))
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let received = server.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..received.len], b"right");
+        assert_eq!(received.interface_index, Some(second.scope_id()));
+    }
+
     #[test]
     fn pair_uses_the_supplied_endpoint_addresses() {
         let first = SocketAddress::local_ipv4(41_000);
@@ -1139,6 +1219,43 @@ mod tests {
         assert_matches!(
             receiver.inject_received(vec![0; 65], invalid),
             Err(DatagramError::TooManySegments { count: 65, max: 64 }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use std::net::IpAddr;
+
+    use super::*;
+    use crate::{DatagramSenderExt as _, DatagramSocketExt as _};
+    use rama_net::address::SocketAddressV6;
+
+    #[tokio::test]
+    async fn replacing_a_memory_sources_ip_does_not_inherit_the_former_native_fields() {
+        let bound = SocketAddress::from(SocketAddressV6::new(
+            "2001:db8::1".parse().unwrap(),
+            5000,
+            7,
+            12,
+        ));
+        let peer = SocketAddress::local_ipv6(5001);
+        let (socket, mut receiver) = MemoryDatagramSocket::pair(bound, peer, NonZeroUsize::MIN);
+        let ip = "fe80::1".parse().unwrap();
+        socket
+            .create_sender()
+            .send(
+                SendDatagram::new(peer, b"test")
+                    .with_source_ip(IpAddr::V6(ip))
+                    .with_source_interface(3),
+            )
+            .await
+            .unwrap();
+        let metadata = receiver.recv(&mut [0; 8]).await.unwrap();
+        assert!(
+            metadata
+                .peer
+                .eq_exact(&SocketAddressV6::new(ip, 5000, 0, 3).into())
         );
     }
 }

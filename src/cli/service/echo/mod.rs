@@ -50,7 +50,7 @@ use crate::{
     },
     net::{
         AuthorityInputExt, Protocol, ProtocolInputExt,
-        address::ip::geo::IpGeoDb,
+        address::{Host, HostWithPort, ip::geo::IpGeoDb},
         forwarded::ForwardedClientExt as _,
         stream::{
             SocketInfo,
@@ -1120,7 +1120,10 @@ impl Service<Request> for EchoService {
             "socket_addr": parts.extensions.forwarded_client_socket_addr()
                 .map(|addr| addr.to_string())
                 .or_else(|| parts.extensions.forwarded_client_ip().map(|ip| ip.to_string()))
-                .or_else(|| SocketInfo::ingress(&parts.extensions).map(|v| v.peer_addr().to_string())),
+                .or_else(|| SocketInfo::ingress(&parts.extensions).map(|info| {
+                    let peer = info.peer_addr();
+                    HostWithPort::new(Host::Address(peer.ip_addr()), peer.port()).to_string()
+                })),
         }))
         .into_response())
     }
@@ -1143,6 +1146,24 @@ mod tests {
             client::ClientHello,
         },
     };
+
+    #[tokio::test]
+    async fn direct_peer_is_echoed_without_its_local_zone() {
+        let request = Request::get("http://example.test/")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions()
+            .insert(SocketInfo::new(None, "[fe80::1%4]:5678".parse().unwrap()));
+        let service = EchoService {
+            profiles: None,
+            geo_db: None,
+        };
+        let response = Box::pin(service.serve(request)).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["socket_addr"], "[fe80::1]:5678");
+    }
 
     #[cfg(any(feature = "rustls", feature = "boring"))]
     #[tokio::test]

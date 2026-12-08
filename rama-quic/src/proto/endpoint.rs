@@ -1,4 +1,3 @@
-use crate::proto::Peer;
 use rama_utils::{
     collections::smallvec::{SmallVec, smallvec},
     time::deadline_after,
@@ -17,6 +16,7 @@ use rama_core::{
     bytes::{BufMut, Bytes, BytesMut},
     telemetry::tracing::{debug, error, trace, warn},
 };
+use rama_net::address::SocketAddress;
 use rama_quic_proto::{
     ConnectionId, EcnCodepoint, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, Side, TransportError,
     VarInt, Version,
@@ -38,8 +38,8 @@ use rustc_hash::FxHashMap;
 use slab::Slab;
 
 use crate::proto::{
-    Admission, AdmissionLease, Decision, Duration, INITIAL_MTU, Instant, MIN_INITIAL_SIZE, Refusal,
-    Transmit, TransportConfig,
+    Admission, AdmissionLease, Decision, Duration, INITIAL_MTU, Instant, MIN_INITIAL_SIZE, Peer,
+    Refusal, Transmit, TransportConfig,
     cid_generator::ConnectionIdGenerator,
     cid_queue::{CidQueue, RemCid},
     config::{ClientConfig, EndpointConfig, ServerConfig, ServerCrypto},
@@ -51,7 +51,7 @@ use crate::proto::{
         ConnectionEvent, ConnectionEventInner, DatagramConnectionEvent, EndpointEvent,
         EndpointEventInner, IssuedCid,
     },
-    token::{IncomingToken, Token, TokenPayload, reset_token},
+    token::{IncomingToken, RetryBinding, Token, TokenPayload, reset_token},
     transport_parameters::{self},
 };
 
@@ -156,7 +156,13 @@ impl Endpoint {
         };
         let advertises = match address {
             SocketAddr::V4(address) => config.preferred_address_v4 == Some(address),
-            SocketAddr::V6(address) => config.preferred_address_v6 == Some(address),
+            SocketAddr::V6(_) => {
+                config
+                    .preferred_address_v6
+                    .map(SocketAddr::V6)
+                    .map(SocketAddress::from_std)
+                    == Some(SocketAddress::from_std(address))
+            }
         };
         if !advertises {
             return;
@@ -205,10 +211,10 @@ impl Endpoint {
         self.admission_stats
     }
 
-    fn retry_binding(&mut self, peer: Peer) -> super::token::RetryBinding {
+    fn retry_binding(&mut self, peer: Peer) -> RetryBinding {
         match peer {
-            Peer::Network(address) => super::token::RetryBinding::Network(address),
-            Peer::Connected => super::token::RetryBinding::Association(
+            Peer::Network(address) => RetryBinding::Network(address),
+            Peer::Connected => RetryBinding::Association(
                 *self.tunnel_binding.get_or_insert_with(|| self.rng.random()),
             ),
         }
@@ -363,7 +369,8 @@ impl Endpoint {
         };
         self.index
             .get_parts(
-                &FourTuple { remote, local },
+                remote,
+                local,
                 packet.dst_cid(),
                 packet.is_initial_or_0rtt(),
                 packet.data(),
@@ -380,7 +387,7 @@ impl Endpoint {
         self.unrouted = Some(Box::new(handler));
     }
 
-    /// Process an incoming UDP datagram
+    /// Process an incoming datagram with its reported local address.
     pub(crate) fn handle(
         &mut self,
         now: Instant,
@@ -391,7 +398,6 @@ impl Endpoint {
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
         let remote = remote.into();
-        // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let event = match PartialDecode::new(
             data,
@@ -457,10 +463,9 @@ impl Endpoint {
             }
         };
 
-        let addresses = FourTuple { remote, local };
         let dst_cid = event.first_decode.dst_cid();
 
-        if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
+        if let Some(route_to) = self.index.get(remote, local, &event.first_decode) {
             match route_to {
                 RouteDatagramTo::Incoming(incoming_idx) => {
                     if event.first_decode.is_initial()
@@ -515,7 +520,7 @@ impl Endpoint {
         } else if event.first_decode.initial_header().is_some() {
             // Potentially create a new connection
 
-            self.handle_first_packet(datagram_len, event, addresses, buf)
+            self.handle_first_packet(datagram_len, event, FourTuple::new(remote, local), buf)
         } else if event.first_decode.has_long_header() {
             debug!(
                 "ignoring non-initial packet for unknown connection {}",
@@ -533,8 +538,14 @@ impl Endpoint {
         } else {
             // If we got this far, we're receiving a seemingly valid packet for an unknown
             // connection. Send a stateless reset if possible.
-            self.stateless_reset(now, datagram_len, addresses, *dst_cid, buf)
-                .map(DatagramEvent::Response)
+            self.stateless_reset(
+                now,
+                datagram_len,
+                FourTuple::new(remote, local),
+                *dst_cid,
+                buf,
+            )
+            .map(DatagramEvent::Response)
         }
     }
 
@@ -596,7 +607,7 @@ impl Endpoint {
             ecn: None,
             size: buf.len(),
             segment_size: None,
-            local: addresses.local,
+            local: addresses.local.map(SocketAddress::into_std),
             cid_used: None,
         })
     }
@@ -1224,7 +1235,9 @@ impl Endpoint {
             pref_addr_cid = Some(cid);
             params.preferred_address = Some(PreferredAddress {
                 address_v4: server_config.preferred_address_v4,
-                address_v6: server_config.preferred_address_v6,
+                address_v6: server_config.preferred_address_v6.map(|address| {
+                    std::net::SocketAddrV6::new(*address.ip(), address.port(), 0, 0)
+                }),
                 connection_id: cid,
                 stateless_reset_token: reset_token(&self.config.reset_key, cid),
             });
@@ -1538,8 +1551,12 @@ impl Endpoint {
         header: &InitialHeader,
         buf: &mut Vec<u8>,
     ) -> Result<Transmit, RetryRefused> {
+        let binding = self.retry_binding(addresses.remote);
+        if !binding.is_resolved() {
+            return Err(RetryRefused::UnresolvedScope);
+        }
         let payload = TokenPayload::Retry {
-            address: self.retry_binding(addresses.remote),
+            address: binding,
             orig_dst_cid: header.dst_cid,
             issued: server_config.time_source.now(),
             version: header.version.version(),
@@ -1584,7 +1601,7 @@ impl Endpoint {
             ecn: None,
             size: buf.len(),
             segment_size: None,
-            local: addresses.local,
+            local: addresses.local.map(SocketAddress::into_std),
             cid_used: None,
         })
     }
@@ -1714,7 +1731,7 @@ impl Endpoint {
             loc_cid,
             rem_cid,
             addresses.remote,
-            addresses.local,
+            addresses.local.map(SocketAddress::into_std),
             tls,
             self.local_cid_generator.cid_len(),
             self.local_cid_generator.cid_lifetime(),
@@ -1818,7 +1835,7 @@ impl Endpoint {
             ecn: None,
             size: buf.len(),
             segment_size: None,
-            local: addresses.local,
+            local: addresses.local.map(SocketAddress::into_std),
             cid_used: None,
         })
     }
@@ -1878,12 +1895,7 @@ impl Endpoint {
     /// lack a local-address key, so a client route to `remote` overlaps every route to that peer.
     fn zero_cid_route_in_use(&self, remote: Peer) -> bool {
         self.zero_cid_client_route_in_use(remote)
-            || (self.local_cid_generator.cid_len() == 0
-                && self
-                    .index
-                    .incoming_connection_remotes
-                    .keys()
-                    .any(|addresses| addresses.remote == remote))
+            || (self.local_cid_generator.cid_len() == 0 && self.index.has_incoming_peer(remote))
     }
 
     /// Whether this zero-CID endpoint already routes `addresses` to an accepted connection. A
@@ -2165,6 +2177,13 @@ struct ConnectionIndex {
 }
 
 impl ConnectionIndex {
+    #[inline]
+    fn has_incoming_peer(&self, remote: Peer) -> bool {
+        self.incoming_connection_remotes
+            .keys()
+            .any(|addresses| addresses.remote == remote)
+    }
+
     fn route_observer(&self) -> Option<Arc<dyn RouteObserver>> {
         self.observer.as_ref().and_then(Weak::upgrade)
     }
@@ -2281,9 +2300,15 @@ impl ConnectionIndex {
     }
 
     /// Find the existing connection that `datagram` should be routed to, if any
-    fn get(&self, addresses: &FourTuple, datagram: &PartialDecode) -> Option<RouteDatagramTo> {
+    fn get(
+        &self,
+        remote: Peer,
+        local: Option<SocketAddr>,
+        datagram: &PartialDecode,
+    ) -> Option<RouteDatagramTo> {
         self.get_parts(
-            addresses,
+            remote,
+            local,
             datagram.dst_cid(),
             datagram.is_initial() || datagram.is_0rtt(),
             datagram.data(),
@@ -2292,7 +2317,8 @@ impl ConnectionIndex {
 
     fn get_parts(
         &self,
-        addresses: &FourTuple,
+        remote: Peer,
+        local: Option<SocketAddr>,
         cid: &ConnectionId,
         initial_or_0rtt: bool,
         data: &[u8],
@@ -2306,18 +2332,20 @@ impl ConnectionIndex {
             return Some(ch);
         }
         if cid.is_empty() {
-            if let Some(&ch) = self.incoming_connection_remotes.get(addresses) {
-                return Some(RouteDatagramTo::Connection(ch));
-            }
-            if let Some(&ch) = self.outgoing_connection_remotes.get(&addresses.remote) {
-                return Some(RouteDatagramTo::Connection(ch));
+            let addresses = FourTuple::new(remote, local);
+            if let Some(&owner) = self
+                .incoming_connection_remotes
+                .get(&addresses)
+                .or_else(|| self.outgoing_connection_remotes.get(&remote))
+            {
+                return Some(RouteDatagramTo::Connection(owner));
             }
         }
         if data.len() < RESET_TOKEN_SIZE {
             return None;
         }
         self.connection_reset_tokens
-            .get(addresses.remote, &data[data.len() - RESET_TOKEN_SIZE..])
+            .get(remote, &data[data.len() - RESET_TOKEN_SIZE..])
             .cloned()
             .map(RouteDatagramTo::Connection)
     }
@@ -2543,10 +2571,14 @@ impl Incoming {
     ///
     /// This has the same behavior as [`Connection::local_ip`].
     pub(crate) fn local_ip(&self) -> Option<IpAddr> {
+        self.local_address().map(|local| local.ip())
+    }
+
+    pub(crate) fn local_address(&self) -> Option<SocketAddr> {
         self.addresses
             .local
-            .map(|local| local.ip())
-            .filter(|ip| !ip.is_unspecified())
+            .filter(|local| !local.ip_addr().is_unspecified())
+            .map(SocketAddress::into_std)
     }
 
     /// The peer's UDP address
@@ -2662,6 +2694,11 @@ impl core::fmt::Display for ConnectError {
             Self::CidsExhausted => f.write_str("CIDs exhausted"),
             Self::EndpointInUse => f.write_str("endpoint in use"),
             Self::InvalidServerName(field0) => write!(f, "invalid server name: {field0}"),
+            Self::InvalidRemoteAddress(address)
+                if SocketAddress::from_std(*address).needs_interface_zone() =>
+            {
+                write!(f, "remote address requires an IPv6 zone: {address}")
+            }
             Self::InvalidRemoteAddress(field0) => write!(f, "invalid remote address: {field0}"),
             Self::NoDefaultClientConfig => f.write_str("no default client config"),
             Self::Crypto(error) => write!(f, "initialize cryptographic session: {error}"),
@@ -2796,6 +2833,7 @@ impl Accepting {
             )),
         };
         let FourTuple { remote, local } = reservation.addresses;
+        let local = local.map(SocketAddress::into_std);
         let transport = server_config.transport.clone();
         let result = tls
             .and_then(|tls| {
@@ -2913,6 +2951,8 @@ pub enum RetryRefused {
     /// The configured retry token lifetime cannot be represented on the clock that would bound
     /// the return route, so no Retry is issued and the attempt is kept
     LifetimeUnrepresentable,
+    /// The peer address requires a known zone before it can be validated.
+    UnresolvedScope,
 }
 
 impl core::fmt::Display for RetryError {
@@ -2927,6 +2967,7 @@ impl core::fmt::Display for RetryError {
             RetryRefused::IntegrityProtection => {
                 f.write_str("retry packet could not be authenticated")
             }
+            RetryRefused::UnresolvedScope => f.write_str("retry peer has no resolved zone"),
             RetryRefused::LifetimeUnrepresentable => {
                 f.write_str("retry token lifetime exceeds the clock")
             }
@@ -2993,15 +3034,28 @@ impl ResetTokenTable {
 ///
 /// Including the local ensures good behavior when the host has multiple IP addresses on the same
 /// subnet and zero-length connection IDs are in use.
-#[derive(Hash, Eq, PartialEq, Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 struct FourTuple {
     remote: Peer,
-    /// The receiving local socket address (ip and port); an endpoint may own several sockets.
-    local: Option<SocketAddr>,
+    local: Option<SocketAddress>,
+}
+
+impl FourTuple {
+    fn new(remote: Peer, local: Option<SocketAddr>) -> Self {
+        Self {
+            remote,
+            local: local.map(SocketAddress::from_std),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    use rama_net::address::SocketAddressV6;
     use std::net::SocketAddr;
 
     #[cfg(any(
@@ -3015,13 +3069,17 @@ mod tests {
     };
     use super::{
         ConnectionHandle, ConnectionId, ConnectionIndex, ConnectionMeta, FourTuple, FxHashMap,
-        Installed, RESET_TOKEN_SIZE, ResetToken, Side, UsedResetTokens, cid_space_exhausted,
+        Installed, RESET_TOKEN_SIZE, ResetToken, Side, SocketAddress, UsedResetTokens,
+        cid_space_exhausted,
     };
     #[cfg(any(
         feature = "boring",
         all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
     ))]
-    use crate::proto::tests::util::{client_config, server_config};
+    use crate::proto::{
+        cid_generator::RandomConnectionIdGenerator,
+        tests::util::{client_config, server_config},
+    };
     #[cfg(any(
         feature = "boring",
         all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
@@ -3145,6 +3203,40 @@ mod tests {
             remote: addr(1).into(),
             local: None,
         };
+        let unzoned = FourTuple::new(
+            "[fe80::1]:443".parse::<SocketAddress>().unwrap().into(),
+            None,
+        );
+        let mut refused = Vec::new();
+        assert_eq!(
+            endpoint
+                .retry_packet(&server_config, unzoned, &header, &mut refused)
+                .unwrap_err(),
+            super::RetryRefused::UnresolvedScope,
+        );
+        assert!(refused.is_empty());
+        let legacy = super::Token::new(
+            super::TokenPayload::Retry {
+                address: super::RetryBinding::Network(unzoned.remote.network_address().into()),
+                orig_dst_cid: header.dst_cid,
+                issued: server_config.time_source.now(),
+                version: Version::V1,
+            },
+            &mut endpoint.rng,
+        )
+        .encode(&*server_config.token_key)
+        .unwrap();
+        let replay = InitialHeader {
+            token: legacy.into(),
+            ..header.clone()
+        };
+        super::IncomingToken::from_header(
+            &replay,
+            &server_config,
+            super::RetryBinding::from(unzoned.remote.network_address()),
+        )
+        .unwrap_err();
+
         let mut bytes = Vec::new();
         let transmit = endpoint
             .retry_packet(&server_config, addresses, &header, &mut bytes)
@@ -3167,7 +3259,9 @@ mod tests {
             for replaced in [false, true] {
                 let mut index = ConnectionIndex::default();
                 let addresses = FourTuple {
-                    remote: crate::proto::Peer::Network("127.0.0.1:1234".parse().unwrap()),
+                    remote: crate::proto::Peer::from(
+                        "127.0.0.1:1234".parse::<SocketAddress>().unwrap(),
+                    ),
                     local: Some("127.0.0.1:5678".parse().unwrap()),
                 };
                 let cid = ConnectionId::new(&[]);
@@ -3196,6 +3290,46 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
+    ))]
+    #[test]
+    fn zero_cid_server_routes_use_endpoint_identity_for_the_local_address() {
+        let mut config = EndpointConfig::try_with_rand_key().unwrap();
+        config.set_cid_generator(Arc::new(|| {
+            Box::new(RandomConnectionIdGenerator::new(0).unwrap())
+        }));
+        let mut endpoint = Endpoint::new(Arc::new(config), None, true, None);
+        let remote = addr(1).into();
+        let tuple = |flow, zone| FourTuple {
+            remote,
+            local: Some(SocketAddress::from(SocketAddressV6::new(
+                "fe80::1".parse().unwrap(),
+                443,
+                flow,
+                zone,
+            ))),
+        };
+        let cid = ConnectionId::new(&[]);
+        let handle = ConnectionHandle(0);
+        endpoint
+            .index
+            .insert_conn(tuple(7, 3), cid, handle, Side::Server);
+        assert_eq!(
+            endpoint.index.get_parts(
+                remote,
+                tuple(8, 3).local.map(SocketAddress::into_std),
+                &cid,
+                false,
+                &[],
+            ),
+            Some(RouteDatagramTo::Connection(handle))
+        );
+        assert!(endpoint.zero_cid_incoming_route_in_use(&tuple(8, 3)));
+        assert!(!endpoint.zero_cid_incoming_route_in_use(&tuple(8, 4)));
+    }
+
     fn addr(last: u8) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, last], 4433))
     }
@@ -3211,54 +3345,54 @@ mod tests {
     fn a_route_is_released_only_by_the_installation_that_owns_it() {
         let mut routes = UsedResetTokens::default();
         assert_eq!(
-            routes.insert(1, crate::proto::Peer::Network(addr(1)), token(1), 10),
+            routes.insert(1, crate::proto::Peer::from(addr(1)), token(1), 10),
             Installed::New,
             "a new route"
         );
         assert_eq!(
-            routes.insert(1, crate::proto::Peer::Network(addr(1)), token(1), 11),
+            routes.insert(1, crate::proto::Peer::from(addr(1)), token(1), 11),
             Installed::Refreshed,
             "the same pair again is not a second route"
         );
         assert!(
-            !routes.release(1, crate::proto::Peer::Network(addr(1)), 10),
+            !routes.release(1, crate::proto::Peer::from(addr(1)), 10),
             "a release naming the installation that was replaced does nothing"
         );
         assert_eq!(routes.iter().count(), 1, "so the live route is still there");
         assert!(
-            routes.release(1, crate::proto::Peer::Network(addr(1)), 11),
+            routes.release(1, crate::proto::Peer::from(addr(1)), 11),
             "the installation that owns it can release it"
         );
         assert_eq!(routes.iter().count(), 0);
         assert!(
-            !routes.release(1, crate::proto::Peer::Network(addr(1)), 11),
+            !routes.release(1, crate::proto::Peer::from(addr(1)), 11),
             "and releasing it twice is not a route"
         );
 
         // The same identifier at two addresses is two routes, and one does not remove the other.
         assert_eq!(
-            routes.insert(2, crate::proto::Peer::Network(addr(1)), token(2), 20),
+            routes.insert(2, crate::proto::Peer::from(addr(1)), token(2), 20),
             Installed::New
         );
         assert_eq!(
-            routes.insert(2, crate::proto::Peer::Network(addr(2)), token(2), 21),
+            routes.insert(2, crate::proto::Peer::from(addr(2)), token(2), 21),
             Installed::New
         );
         assert_eq!(routes.iter().count(), 2);
-        assert!(routes.release(2, crate::proto::Peer::Network(addr(1)), 20));
+        assert!(routes.release(2, crate::proto::Peer::from(addr(1)), 20));
         assert_eq!(routes.iter().count(), 1);
         assert!(
-            routes.iter().any(|(remote, _)| remote == addr(2)),
+            routes.iter().any(|(remote, _)| remote == addr(2).into()),
             "the other address keeps its route"
         );
 
         // Retirement takes every route the identifier had, at every address.
         assert_eq!(
-            routes.insert(3, crate::proto::Peer::Network(addr(3)), token(3), 30),
+            routes.insert(3, crate::proto::Peer::from(addr(3)), token(3), 30),
             Installed::New
         );
         assert_eq!(
-            routes.insert(3, crate::proto::Peer::Network(addr(4)), token(3), 31),
+            routes.insert(3, crate::proto::Peer::from(addr(4)), token(3), 31),
             Installed::New
         );
         let removed = routes.remove_range(3..4).count();
@@ -3283,7 +3417,7 @@ mod tests {
             assert_eq!(
                 routes.insert(
                     step as u64,
-                    crate::proto::Peer::Network(addr(1)),
+                    crate::proto::Peer::from(addr(1)),
                     token(step as u8),
                     step as u64
                 ),
@@ -3293,7 +3427,7 @@ mod tests {
         }
         assert_eq!(routes.iter().count(), slots, "the table is full");
         assert_eq!(
-            routes.insert(9_999, crate::proto::Peer::Network(addr(2)), token(7), 9_999),
+            routes.insert(9_999, crate::proto::Peer::from(addr(2)), token(7), 9_999),
             Installed::Full,
             "one more route is refused, not squeezed in"
         );
@@ -3303,9 +3437,9 @@ mod tests {
             "and nothing live was evicted to make room"
         );
         // Releasing one makes room again, so a refusal is about the moment, not the connection.
-        assert!(routes.release(0, crate::proto::Peer::Network(addr(1)), 0));
+        assert!(routes.release(0, crate::proto::Peer::from(addr(1)), 0));
         assert_eq!(
-            routes.insert(9_999, crate::proto::Peer::Network(addr(2)), token(7), 9_999),
+            routes.insert(9_999, crate::proto::Peer::from(addr(2)), token(7), 9_999),
             Installed::New
         );
     }
@@ -3319,7 +3453,7 @@ mod tests {
         let slots = super::CidQueue::INLINE_PRESENT * super::RemCid::REMOTES;
         let home = addr(1);
         assert_eq!(
-            routes.insert(1, crate::proto::Peer::Network(home), token(1), 0),
+            routes.insert(1, crate::proto::Peer::from(home), token(1), 0),
             Installed::New
         );
         // One identifier, forty different addresses, two of them always live.
@@ -3328,13 +3462,13 @@ mod tests {
             let remote = addr(10 + step as u8);
             let generation = step + 1;
             assert_eq!(
-                routes.insert(1, crate::proto::Peer::Network(remote), token(1), generation),
+                routes.insert(1, crate::proto::Peer::from(remote), token(1), generation),
                 Installed::New,
                 "step {step} installs"
             );
             if let Some((old, old_generation)) = previous.replace((remote, generation)) {
                 assert!(
-                    routes.release(1, crate::proto::Peer::Network(old), old_generation),
+                    routes.release(1, crate::proto::Peer::from(old), old_generation),
                     "step {step} releases the one it displaced"
                 );
             }
@@ -3344,7 +3478,7 @@ mod tests {
                 routes.iter().count()
             );
         }
-        assert!(routes.iter().any(|(remote, _)| remote == home));
+        assert!(routes.iter().any(|(remote, _)| remote == home.into()));
     }
 
     #[test]

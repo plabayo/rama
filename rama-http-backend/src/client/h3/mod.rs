@@ -1085,7 +1085,7 @@ mod concrete_transport_tests {
                 // A directly dialable target: only the route keeps the request off it.
                 input
                     .extensions()
-                    .insert(ConnectorTarget(HostWithPort::local_ipv4(9)));
+                    .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(9)));
                 input
                     .extensions()
                     .insert(TargetHttpVersion(Version::HTTP_3));
@@ -1241,7 +1241,9 @@ mod concrete_transport_tests {
                         .with_application_protocol(Protocol::HTTPS);
                 input
                     .extensions()
-                    .insert(ConnectorTarget(HostWithPort::local_ipv4(address.port())));
+                    .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(
+                        address.port(),
+                    )));
                 input.extensions().insert(profile.clone());
                 let mut settings = Settings::new();
                 settings.set(SettingId::FIRST_RESERVED, 17).unwrap();

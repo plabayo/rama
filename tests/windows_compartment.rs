@@ -9,8 +9,8 @@
 #![cfg(all(windows, feature = "tcp", feature = "udp"))]
 
 use rama::{
-    error::BoxError,
-    net::{socket::SocketOptions, stream::Socket as _},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _},
+    net::{address::SocketAddress, socket::SocketOptions, stream::Socket as _},
     tcp::client::TcpStreamConnector as _,
     udp::{
         DatagramFeature, DatagramSenderExt as _, DatagramSocket as _, DatagramSocketExt as _,
@@ -35,11 +35,12 @@ use tokio::{
 const LIMIT: Duration = Duration::from_secs(5);
 const PAYLOAD: &[u8] = b"rama compartment";
 
-fn fixture<T: FromStr>(name: &str) -> T {
+fn fixture<T: FromStr>(name: &str) -> Result<T, BoxError> {
     env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| panic!("set {name} to a valid fixture value"))
+        .ok_or_else(|| BoxError::from_static_str("missing or invalid fixture value"))
+        .context_field("variable", name.to_owned())
 }
 
 async fn tcp_echo(options: SocketOptions, peer: SocketAddr) -> Result<IpAddr, BoxError> {
@@ -48,7 +49,7 @@ async fn tcp_echo(options: SocketOptions, peer: SocketAddr) -> Result<IpAddr, Bo
     stream.write_all(PAYLOAD).await?;
     stream.read_exact(&mut reply).await?;
     assert_eq!(&reply, PAYLOAD);
-    Ok(stream.local_addr()?.ip_addr)
+    Ok(stream.local_addr()?.ip_addr())
 }
 
 async fn udp_echo(
@@ -69,24 +70,24 @@ async fn udp_echo(
     let mut reply = [0; PAYLOAD.len()];
     let received = socket.recv(&mut reply).await?;
     assert_eq!(&reply[..received.len], PAYLOAD);
-    assert_eq!(received.peer, peer);
-    Ok((received.local.ip_addr, received.interface_index))
+    assert_eq!(received.peer, SocketAddress::from(peer));
+    Ok((received.local.ip_addr(), received.interface_index))
 }
 
 #[test]
 #[ignore = "requires a foreign Windows compartment and route-specific echo peers"]
-fn foreign_compartment_connectors_reach_exclusive_peers() {
+fn foreign_compartment_connectors_reach_exclusive_peers() -> Result<(), BoxError> {
     if env::var_os("RAMA_TEST_WIN_COMPARTMENT").is_none() {
         eprintln!("set RAMA_TEST_WIN_COMPARTMENT and the peer fixture settings to run this test");
-        return;
+        return Ok(());
     }
-    let compartment = fixture::<NonZeroU32>("RAMA_TEST_WIN_COMPARTMENT");
-    let home = fixture::<IpAddr>("RAMA_TEST_WIN_HOME_IP");
-    let foreign = fixture::<IpAddr>("RAMA_TEST_WIN_FOREIGN_IP");
-    let home_index = fixture::<NonZeroU32>("RAMA_TEST_WIN_HOME_INDEX");
-    let foreign_index = fixture::<NonZeroU32>("RAMA_TEST_WIN_ROUTE_INDEX");
-    let tcp_peer = fixture::<SocketAddr>("RAMA_TEST_WIN_TCP_PEER");
-    let udp_peer = fixture::<SocketAddr>("RAMA_TEST_WIN_UDP_PEER");
+    let compartment = fixture::<NonZeroU32>("RAMA_TEST_WIN_COMPARTMENT")?;
+    let home = fixture::<IpAddr>("RAMA_TEST_WIN_HOME_IP")?;
+    let foreign = fixture::<IpAddr>("RAMA_TEST_WIN_FOREIGN_IP")?;
+    let home_index = fixture::<NonZeroU32>("RAMA_TEST_WIN_HOME_INDEX")?;
+    let foreign_index = fixture::<NonZeroU32>("RAMA_TEST_WIN_ROUTE_INDEX")?;
+    let tcp_peer = fixture::<SocketAddr>("RAMA_TEST_WIN_TCP_PEER")?;
+    let udp_peer = fixture::<SocketAddr>("RAMA_TEST_WIN_UDP_PEER")?;
     assert_ne!(home_index, foreign_index);
     assert_ne!(home, foreign);
     for ip in [home, tcp_peer.ip(), udp_peer.ip()] {
@@ -190,4 +191,5 @@ fn foreign_compartment_connectors_reach_exclusive_peers() {
     })
     .join()
     .unwrap();
+    Ok(())
 }

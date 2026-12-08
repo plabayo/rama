@@ -729,7 +729,7 @@ impl Proxy {
             }
         };
         let address = SocketAddress::from(listener.local_addr().unwrap());
-        *port.lock() = address.port;
+        *port.lock() = address.port();
         let trust = TlsClientConfig::default_http()
             .try_with_server_trust_anchors(auth_chain)
             .unwrap()
@@ -752,7 +752,8 @@ impl Proxy {
     }
 
     fn localhost(&self) -> ProxyAddress {
-        ProxyAddress::try_from(format!("https://localhost:{}", self.address.port).as_str()).unwrap()
+        ProxyAddress::try_from(format!("https://localhost:{}", self.address.port()).as_str())
+            .unwrap()
     }
 
     fn masque(&self, version: Version) -> ProxyAddress {

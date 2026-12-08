@@ -155,7 +155,7 @@ where
             .context_debug_field("protocol", proxy.protocol.clone()));
         }
 
-        let target = input.connector_target().ok_or_else(|| {
+        let target = input.connector_authority().ok_or_else(|| {
             ConnectionError::local(
                 BoxError::from_static_str("http proxy connector: destination missing from input"),
                 ConnectionErrorKind::InvalidInput,
@@ -980,7 +980,7 @@ mod tests {
             input.extensions.insert(PlaintextHttpProxyMode::Forward);
             input
                 .extensions
-                .insert(ConnectorTarget(destination.parse().unwrap()));
+                .insert(ConnectorTarget::Authority(destination.parse().unwrap()));
             assert!(forwarding_proxy(&input).is_none());
             assert!(HttpTunnelRoute::new().is_proxied(&input));
 

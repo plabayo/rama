@@ -5,9 +5,13 @@ use rama::http::conn::{HttpServiceCandidate, HttpServiceCandidates, HttpServiceS
 use rama::{
     dns::client::{DnsAddressSource, resolver::DnsAddressResolver},
     futures::{Stream, stream},
-    net::{address::Domain, client::ConnectorTargetStream, mode::DnsResolveIpMode},
+    net::{
+        address::{Domain, Ipv6AddrWithOptZone},
+        client::ConnectorTargetStream,
+        mode::DnsResolveIpMode,
+    },
 };
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 #[derive(Clone, Default)]
 struct CountingResolver(Arc<AtomicUsize>);
@@ -27,7 +31,7 @@ impl DnsAddressResolver for CountingResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Infallible>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
         panic!("the current request selects IPv4 only");
         #[expect(unreachable_code)]
         stream::empty()

@@ -25,7 +25,6 @@ use rama_crypto::{
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 use rama_net::{
-    address::HostWithPort,
     client::ConnectorTarget,
     http::{TargetHttpVersion, Version},
     tls::{ApplicationProtocol, ServerName},
@@ -217,8 +216,7 @@ impl<Issuer> QuicMitmRelay<Issuer> {
         let scope = scope.into();
         // Datagrams stay off until both hops are configured for them: advertising them on one
         // hop only would promise what the relay cannot carry.
-        let transport =
-            Arc::new(TransportConfig::default().maybe_with_datagram_receive_buffer_size(None));
+        let transport = Arc::new(TransportConfig::default().without_datagram_receive_buffer_size());
         Self {
             issuer,
             scope,
@@ -571,7 +569,7 @@ impl<Issuer: BoringMitmCertIssuer<Error: Into<BoxError>> + Clone> QuicMitmRelay<
                     BoxError::from_static_str("QUIC MITM needs a server name or a target")
                 })
                 .and_then(|target| {
-                    ServerName::try_from(&target.0.host)
+                    ServerName::try_from(&target.as_authority().host)
                         .context("connector target host is not a TLS server name")
                 })
                 .map_err(|error| errors.make(Config, error))?,
@@ -975,12 +973,8 @@ where
             .origin_on(builder)
             .map_err(|error| config_error("origin-endpoint", error))?;
         let target = self.route.clone().or_else(|| {
-            peer.address().map(|address| {
-                Arc::new(ConnectorTarget(HostWithPort::new(
-                    address.ip().into(),
-                    address.port(),
-                )))
-            })
+            peer.address()
+                .map(|address| Arc::new(ConnectorTarget::from(address)))
         });
         let egress_errors = RelayErrors::new(target.as_deref(), egress_sni.as_ref());
         let ip_name;

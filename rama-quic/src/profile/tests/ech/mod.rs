@@ -138,7 +138,7 @@ async fn real_ech_replay_uses_the_effective_parameter_tuple_and_reports_outer_lo
             let request = ConnectRequest::new(target).with_application_protocol(Protocol::HTTPS);
             request
                 .extensions()
-                .insert(ConnectorTarget(server_address.into()));
+                .insert(ConnectorTarget::Authority(server_address.into()));
             request.extensions().insert(TargetEchConfig::new(
                 server_address.into(),
                 keys.retry_configs().to_vec(),
@@ -444,7 +444,7 @@ async fn late_ech_discovery_reprepares_the_drawn_quic_offer_in_both_directions()
             .with_application_protocol(Protocol::HTTPS);
             request
                 .extensions()
-                .insert(ConnectorTarget(server_address.into()));
+                .insert(ConnectorTarget::Authority(server_address.into()));
             request
         };
         let add_config = |input: &ConnectRequest| {

@@ -1,6 +1,5 @@
 //! A server probes its preferred local address without interrupting the original path.
 
-use crate::proto::Peer;
 use std::net::SocketAddr;
 
 use rama_quic_proto::{
@@ -17,7 +16,9 @@ use super::{
     qlog::path::MigrationState,
     timer::Timer,
 };
-use crate::proto::{Duration, Instant, MIN_INITIAL_SIZE, Transmit, cid_queue::Retired};
+use crate::proto::{
+    Duration, Instant, MIN_INITIAL_SIZE, Peer, Transmit, cid_queue::Retired, matches_path_endpoints,
+};
 
 // A one-sided firewall must not consume a new peer CID on every delayed packet.
 const MAX_CANDIDATE_ATTEMPTS: u8 = 3;
@@ -46,6 +47,11 @@ pub(super) struct ServerCandidate {
 }
 
 impl ServerCandidate {
+    #[inline]
+    pub(super) fn matches_endpoints(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
+        matches_path_endpoints(self.remote, self.local, remote, local)
+    }
+
     pub(super) fn send_capacity(&self) -> usize {
         if self.validated {
             return usize::from(MIN_INITIAL_SIZE);
@@ -114,8 +120,7 @@ impl Connection {
                 self.timers.set(Timer::PathProbe, deadline);
             }
             if let Some(candidate) = self.server_candidate.as_mut()
-                && candidate.remote == remote
-                && candidate.local == local
+                && candidate.matches_endpoints(remote, local)
             {
                 candidate.received = candidate.received.saturating_add(received as u64);
                 if non_probing && number == self.spaces[SpaceId::Data].rx_packet {

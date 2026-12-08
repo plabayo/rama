@@ -7,13 +7,16 @@ use rama_dns::{
     client::resolver::ServiceBindingRecord,
     wire::{Name, ServiceBinding},
 };
-use rama_net::address::Domain;
-use rama_net::{ConnectorTargetInputExt as _, client::EstablishedClientConnection};
+use rama_net::{
+    ConnectorTargetInputExt as _,
+    address::{Domain, Ipv6AddrWithOptZone},
+    client::EstablishedClientConnection,
+};
 use rama_tls::client::{
     ServerVerifyMode, TlsEncryptedClientHello, TlsServerVerify, resolve_target_ech,
     target_ech_required,
 };
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 #[derive(Clone, Default)]
 struct Resolver {
@@ -76,7 +79,7 @@ impl DnsAddressResolver for Resolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, BoxError>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, BoxError>> + Send + '_ {
         self.queries.lock().push(format!("AAAA {domain}"));
         stream::empty()
     }
@@ -244,9 +247,9 @@ async fn explicit_target_and_ech_knowledge_bypass_dns() {
         let layer = setup(true);
         let request = input();
         if target {
-            request
-                .extensions()
-                .insert(ConnectorTarget("elsewhere.example:443".parse().unwrap()));
+            request.extensions().insert(ConnectorTarget::Authority(
+                "elsewhere.example:443".parse().unwrap(),
+            ));
         } else {
             request.extensions().insert(TargetEchConfig::new(
                 request.authority.clone(),
@@ -342,7 +345,8 @@ async fn alt_svc_and_https_intersect_protocols_and_preserve_advertisements() {
         let extensions = snapshot.candidate_extensions(index).unwrap();
         let endpoint = extensions
             .get_ref::<ConnectorTarget>()
-            .map_or(&candidate.target, |target| &target.0);
+            .map(ConnectorTarget::as_authority);
+        let endpoint = endpoint.as_deref().unwrap_or(&candidate.target);
         attempts.push((
             candidate.protocol.to_string(),
             endpoint.host.to_string().trim_end_matches('.').to_owned(),
@@ -351,8 +355,8 @@ async fn alt_svc_and_https_intersect_protocols_and_preserve_advertisements() {
         let selection = extensions.get_ref::<HttpServiceSelection>().unwrap();
         assert_eq!(selection.candidates.get(selection.index), Some(candidate));
         if let Some(target) = extensions.get_ref::<ConnectorTarget>() {
-            assert!(!target.0.to_string().starts_with("alt2b"));
-            if target.0.to_string() == "alt3.example.:9443" {
+            assert!(!target.to_string().starts_with("alt2b"));
+            if target.to_string() == "alt3.example.:9443" {
                 redirected = true;
                 assert_eq!(candidate.protocol, ApplicationProtocol::HTTP_3);
                 assert_eq!(candidate.target.to_string(), "origin.example:8443");
@@ -498,7 +502,7 @@ async fn empty_dns_composes_with_a_separately_configured_selector_cache() {
     let inner = rama_core::service::service_fn({
         let targets = targets.clone();
         move |input: ConnectRequest| {
-            targets.lock().push(input.connector_target().unwrap());
+            targets.lock().push(input.connector_authority().unwrap());
             async {
                 Err::<
                     rama_net::client::EstablishedClientConnection<
@@ -566,7 +570,7 @@ async fn final_profile_intent_controls_origin_fallback_without_extra_dials() {
                     if let Some(ech) = ech {
                         request.extensions().insert(TlsEncryptedClientHello(ech));
                     }
-                    let target = request.connector_target().unwrap();
+                    let target = request.connector_authority().unwrap();
                     resolve_target_ech(request.extensions(), &target, true).map_err(|error| {
                         ConnectionError::local(error, ConnectionErrorKind::Unavailable)
                     })?;
@@ -631,7 +635,7 @@ async fn consume_with_inner_resolver(input: ConnectRequest, resolver: Resolver) 
             .extensions()
             .get_ref::<ConnectorTargetStream>()
             .unwrap();
-        assert!(source.matches_target(&input.connector_target().unwrap()));
+        assert!(source.matches_target(&input.connector_authority().unwrap()));
         assert_eq!(
             source
                 .stream(input.extensions())
@@ -713,7 +717,7 @@ async fn bare_alias_and_advertisement_keep_discovery_resolver_lazy() {
             .insert(rama_net::mode::DnsResolveIpMode::SingleIpV4);
         attempt
             .extensions()
-            .insert(ConnectorTarget(candidate.target.clone()));
+            .insert(ConnectorTarget::Authority(candidate.target.clone()));
         attempt
             .extensions()
             .extend(candidates.candidate_extensions(index).unwrap());
@@ -920,7 +924,7 @@ async fn same_origin_alternative_reuses_origin_https_answer() {
                 candidate.target.to_string(),
                 extensions
                     .get_ref::<ConnectorTarget>()
-                    .map(|target| target.0.to_string()),
+                    .map(|target| target.to_string()),
                 extensions
                     .get_ref::<TargetEchServiceBinding>()
                     .unwrap()

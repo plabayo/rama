@@ -1,17 +1,16 @@
 //! Moving to the address a server advertised: probing the candidate with the identifier
 //! reserved for it, and giving up when it never answers.
 
-use crate::proto::Peer;
 use std::net::{IpAddr, SocketAddr};
 
 use rama_core::telemetry::tracing::{debug, trace};
 
-use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr};
+use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
 
 use rand::RngExt;
 
 use crate::proto::{
-    Duration, Instant, MIN_INITIAL_SIZE, SendPermit, Transmit,
+    Duration, Instant, MIN_INITIAL_SIZE, Peer, SendPermit, Transmit,
     config::{PreferredAddressPolicy, ServerConfig},
     connection::{
         Connection, ConnectionSide, migration::PreviousPath, packet_builder::PacketBuilder,
@@ -28,7 +27,13 @@ impl Connection {
     pub(super) fn is_preferred_local(config: &ServerConfig, local: Option<SocketAddr>) -> bool {
         match local {
             Some(SocketAddr::V4(local)) => config.preferred_address_v4 == Some(local),
-            Some(SocketAddr::V6(local)) => config.preferred_address_v6 == Some(local),
+            Some(local @ SocketAddr::V6(_)) => {
+                config
+                    .preferred_address_v6
+                    .map(SocketAddr::V6)
+                    .map(SocketAddress::from_std)
+                    == Some(SocketAddress::from_std(local))
+            }
             None => false,
         }
     }
@@ -53,27 +58,27 @@ impl Connection {
             trace!("zero-length connection IDs: this connection cannot move");
             return;
         }
-        // By the family of the address in use, canonically: an IPv4-mapped IPv6 address is an
-        // IPv4 peer, and the address advertised for IPv4 is the one it can reach. Whether the
-        // local socket can reach the chosen family is not knowable here; a family it cannot reach
-        // ends as a failed probe, which leaves the connection where it is.
-        let Some(address) = self.path.remote.address() else {
+        let Some(remote) = self.path.remote.address() else {
             return;
         };
-        let remote = SocketAddress::from(address).into_canonical_ip_addr();
-        let advertised = match remote.ip_addr {
+        let remote = SocketAddress::from_std(remote);
+        let advertised = match remote.into_canonical_ip_addr().ip_addr() {
             IpAddr::V4(_) => info.address_v4.map(SocketAddr::V4),
             IpAddr::V6(_) => info.address_v6.map(SocketAddr::V6),
         };
         match advertised {
-            Some(remote) if remote != address => {
-                trace!(%remote, "the server prefers another address");
-                self.preferred_address = Some(remote);
+            Some(advertised) if SocketAddress::from_std(advertised) != remote => {
+                trace!(remote = %advertised, "the server prefers another address");
+                self.preferred_address = Some(advertised);
                 self.preferred_state = PreferredAddressState::Armed;
             }
             Some(_) => trace!("the preferred address is the one in use"),
             None => trace!("no preferred address for the family in use"),
         }
+    }
+
+    pub(crate) fn set_preferred_address_interface(&mut self, interface: u32) {
+        self.preferred_address_interface = interface;
     }
 
     /// Reserve an identifier for the candidate path and queue its first probe. The identifier the
@@ -83,7 +88,18 @@ impl Connection {
         let Some(remote) = self.preferred_address else {
             return;
         };
-        let remote = Peer::Network(remote);
+        let remote =
+            SocketAddress::from_std(remote).with_interface_zone(self.preferred_address_interface);
+        if remote.needs_interface_zone() {
+            debug!(%remote, "preferred address requires an IPv6 zone");
+            self.preferred_state = PreferredAddressState::Failed;
+            return;
+        }
+        let remote = Peer::from(remote);
+        if remote == self.path.remote {
+            self.preferred_state = PreferredAddressState::Unused;
+            return;
+        }
         let Some(cid) = self
             .rem_cids
             .reserve_seq(PREFERRED_ADDRESS_CID_SEQ)

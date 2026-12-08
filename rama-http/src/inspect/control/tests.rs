@@ -665,7 +665,9 @@ fn http_message_rules_use_the_resolved_authority() {
             .uri(uri)
             .header(header::HOST, host_header)
             .extension(protocol)
-            .extension(ConnectorTarget("127.0.0.1:3128".parse().unwrap()))
+            .extension(ConnectorTarget::Authority(
+                "127.0.0.1:3128".parse().unwrap(),
+            ))
             .body(())
             .unwrap()
             .into_parts();

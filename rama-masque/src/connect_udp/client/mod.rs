@@ -227,16 +227,20 @@ where
             )
             .context_debug_field("protocol", proxy.protocol.clone()));
         }
-        let port = NonZeroU16::new(input.authority.port).ok_or_else(|| {
-            ConnectionError::local(
-                BoxError::from_static_str("connect-udp target port is zero"),
-                ConnectionErrorKind::InvalidInput,
-            )
-        })?;
-        let target = ConnectUdpTarget::new(input.authority.host.clone(), port);
+        let target = tunnel_target(&input)?;
         let conn = self.open(&proxy, target, &input.extensions).await?;
         Ok(EstablishedClientConnection { input, conn })
     }
+}
+
+fn tunnel_target(input: &ConnectRequest) -> Result<ConnectUdpTarget, ConnectionError> {
+    let port = NonZeroU16::new(input.authority.port).ok_or_else(|| {
+        ConnectionError::local(
+            BoxError::from_static_str("connect-udp target port is zero"),
+            ConnectionErrorKind::InvalidInput,
+        )
+    })?;
+    Ok(ConnectUdpTarget::new(input.authority.host.clone(), port))
 }
 
 fn refusal(status: StatusCode, error: impl Into<BoxError>) -> ConnectionError {

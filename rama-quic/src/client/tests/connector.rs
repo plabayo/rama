@@ -267,7 +267,9 @@ mod out_of_band {
                     ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));
                 input
                     .extensions()
-                    .insert(ConnectorTarget(HostWithPort::local_ipv4(address.port())));
+                    .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(
+                        address.port(),
+                    )));
                 if !offer {
                     input.extensions().insert(TlsAlpn::empty());
                 }

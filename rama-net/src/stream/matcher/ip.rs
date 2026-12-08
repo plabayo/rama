@@ -46,7 +46,7 @@ where
     fn matches(&self, _ext: Option<&Extensions>, stream: &Socket) -> bool {
         stream
             .peer_addr()
-            .map(|addr| self.net.contains(&IpNet::from(addr.ip_addr)))
+            .map(|addr| self.net.contains(&IpNet::from(addr.ip_addr())))
             .unwrap_or(self.optional)
     }
 }

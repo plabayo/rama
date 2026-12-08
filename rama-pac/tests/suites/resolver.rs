@@ -10,7 +10,7 @@ use rama_core::error::{BoxError, CauseExt as _, ErrorExt as _, extra::OpaqueErro
 use rama_core::graceful::{Cause, Scope};
 use rama_core::{Layer, Service, service::service_fn};
 use rama_js::{JsError, JsErrorKind, JsRuntimeBuilder};
-use rama_net::uri::Uri;
+use rama_net::{address::Ipv6AddrWithOptZone, uri::Uri};
 use rama_pac::{
     PacDirective, PacResolver, PacScript, PacScriptCacheLayer, PacUrlSanitize, StaticPacScript,
 };
@@ -1522,7 +1522,7 @@ fn counting_dns_resolver(
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::iter([])
         }
     }
@@ -1581,7 +1581,7 @@ async fn host_function_blocking_is_bounded_in_wall_clock() {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::pending()
         }
     }
@@ -1708,8 +1708,10 @@ async fn a_classic_lookup_does_not_answer_for_an_ex_one() {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
-            stream::iter([Ok(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))])
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+            stream::iter([Ok(
+                std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into()
+            )])
         }
     }
 

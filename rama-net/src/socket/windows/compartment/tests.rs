@@ -13,9 +13,12 @@
 //! Run `foreign_compartment_direct_round_trip --ignored --nocapture` to probe
 //! `SO_COMPARTMENT_ID`; optionally set `RAMA_TEST_WIN_DIRECT_OK` to assert the outcome.
 
-use super::super::{fixture_var, interface::scope_link_local};
+use super::super::fixture_var;
 use super::*;
-use crate::socket::{SocketOptions, core::Socket};
+use crate::{
+    address::SocketAddress,
+    socket::{SocketOptions, core::Socket},
+};
 use std::{
     net::{IpAddr, SocketAddr},
     os::windows::io::AsRawSocket as _,
@@ -83,15 +86,23 @@ fn foreign_fixture() -> Option<(NonZeroU32, SocketAddr)> {
         current(),
         "fixture must be in a foreign compartment"
     );
-    let address = SocketAddr::new(ip, 0);
-    let scoped = matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+    let address = SocketAddress::new(ip, 0);
+    let scoped = address.is_scope_dependent();
     let address = if scoped {
         let index = fixture_var("RAMA_TEST_WIN_ROUTE_INDEX")
             .expect("set RAMA_TEST_WIN_ROUTE_INDEX to the foreign IPv6 interface index");
-        scope_link_local(address, Some(index))
+        let resolved = SocketOptions {
+            interface_index: Some(index),
+            ..SocketOptions::default_udp()
+        }
+        .resolve_interface_zone(address)
+        .unwrap();
+        assert_eq!(resolved.scope_id(), index.get());
+        resolved
     } else {
         address
-    };
+    }
+    .into_std();
     for options in [SocketOptions::default_udp(), SocketOptions::default_tcp()] {
         let socket = options.try_build_socket(address.into()).unwrap();
         let error = socket.bind(&address.into()).unwrap_err();

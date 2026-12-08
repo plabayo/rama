@@ -47,7 +47,7 @@ fn configured(
         ConnectRequest::new(origin.authority().clone()).with_application_protocol(Protocol::HTTPS);
     let extensions = input.extensions();
     extensions.insert(TargetHttpVersion(Version::HTTP_3));
-    extensions.insert(ConnectorTarget(candidate.target.clone()));
+    extensions.insert(ConnectorTarget::Authority(candidate.target.clone()));
     extensions.insert(SelectedHttpService::new(origin, candidate));
     if let Some(group) = group {
         extensions.insert_arc(group);
@@ -224,14 +224,18 @@ fn canonical_targets_keep_the_coalescing_pool_identity() {
     );
     let identifier = HttpConnIdentifier::new();
     let address = identifier.id(&input).unwrap();
-    input.extensions().insert(ConnectorTarget(HostWithPort::new(
-        Host::Name(Domain::from_static("127.0.0.1")),
-        443,
-    )));
+    input
+        .extensions()
+        .insert(ConnectorTarget::Authority(HostWithPort::new(
+            Host::Name(Domain::from_static("127.0.0.1")),
+            443,
+        )));
     assert_eq!(identifier.id(&input).unwrap(), address);
-    input.extensions().insert(ConnectorTarget(HostWithPort::new(
-        Host::Name(Domain::from_static("127.0.0.1.")),
-        443,
-    )));
+    input
+        .extensions()
+        .insert(ConnectorTarget::Authority(HostWithPort::new(
+            Host::Name(Domain::from_static("127.0.0.1.")),
+            443,
+        )));
     assert_ne!(identifier.id(&input).unwrap(), address);
 }

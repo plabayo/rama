@@ -127,7 +127,7 @@ use rama::{
     },
     layer::{ArcLayer, ConsumeErrLayer},
     net::{
-        address::{Domain, SocketAddress},
+        address::{Domain, HostWithPort, SocketAddress},
         stream::Socket as _,
         tls::ApplicationProtocol,
     },
@@ -248,8 +248,9 @@ async fn main() -> Result<(), BoxError> {
         EcnPolicy::Discard,
     );
 
-    let terminate = DatagramToProxyBridge::new(terminate, args.upstream);
-    let forward = DatagramToProxyBridge::new(forward, args.upstream);
+    let upstream = HostWithPort::from(args.upstream);
+    let terminate = DatagramToProxyBridge::new(terminate, upstream.clone());
+    let forward = DatagramToProxyBridge::new(forward, upstream);
     let intercept: Arc<[Domain]> = args.intercept.into();
     let route_forward = forward.clone();
     let supervisor = ingress.clone();

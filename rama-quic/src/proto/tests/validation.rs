@@ -407,7 +407,7 @@ fn a_fallback_keeps_its_identifier_and_carries_traffic() {
     }
     assert_eq!(
         pair.server_conn_mut(server_ch).remote_address(),
-        proven,
+        proven.into(),
         "the connection returned to the path it had proven"
     );
     assert!(!pair.server_conn_mut(server_ch).is_closed());

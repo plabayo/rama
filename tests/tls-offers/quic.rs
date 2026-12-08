@@ -99,7 +99,9 @@ async fn peer_offers() -> Result<(), BoxError> {
                     .with_application_protocol(Protocol::HTTPS);
             input
                 .extensions()
-                .insert(ConnectorTarget(HostWithPort::local_ipv4(address.port())));
+                .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(
+                    address.port(),
+                )));
             expected.push(match offer {
                 Some(offer) => {
                     // Compare the independently parsed wire identifiers, not

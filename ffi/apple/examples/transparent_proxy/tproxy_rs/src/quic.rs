@@ -160,9 +160,8 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
         .extensions()
         .get_ref::<TransparentProxyFlowMeta>()
         .filter(|meta| {
-            meta.local_endpoint.as_ref().is_some_and(|local| {
-                local.port != 0 && matches!(&local.host, Host::Address(ip) if !ip.is_unspecified())
-            })
+            meta.local_socket_address()
+                .is_some_and(|local| local.port() != 0 && !local.ip_addr().is_unspecified())
         })
         .and_then(|meta| meta.source_app_audit_token);
     let migration_ingress = audit.and_then(|identity| migration.get_or_create(identity));
@@ -199,7 +198,7 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
                 .as_ref()
                 .filter(|name| !exclusions.is_excluded(*name))
                 .and_then(|name| {
-                    let port = input.input.local_addr().map_or(0, |local| local.port);
+                    let port = input.input.local_addr().map_or(0, |local| local.port());
                     limiter
                         .try_reserve(
                             port,
@@ -257,13 +256,10 @@ pub(super) async fn serve(flow: UdpFlow, path: QuicPath, scope: WeakScope) {
                             .ok_or_else(|| {
                                 BoxError::from_static_str("missing QUIC connector target")
                             })?
-                            .0
                             .clone();
                         let egress_connector = UdpConnector::new();
-                        let request = ConnectRequest::new_with_extensions(
-                            target,
-                            input.input.extensions().fork(),
-                        );
+                        let request =
+                            ConnectRequest::for_target(target, input.input.extensions().fork());
                         // Replacements reuse the egress connector, its configuration included.
                         let policy =
                             QuicEgressMigration::from_connector(egress_connector.clone(), request)

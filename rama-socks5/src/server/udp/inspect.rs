@@ -7,7 +7,6 @@ use rama_core::telemetry::tracing;
 use rama_core::{Service, error::BoxError};
 use rama_net::address::SocketAddress;
 use rama_udp::UdpSocket;
-use std::net::IpAddr;
 
 #[cfg(feature = "dns")]
 use super::MaybeDnsResolver;
@@ -25,7 +24,7 @@ pub(super) trait UdpPacketProxy: Send + Sync + 'static {
         south_read_buf_size: usize,
         #[cfg(feature = "dns")] dns_resolver: MaybeDnsResolver,
         unspecified_client_udp_address_policy: UnspecifiedClientUdpAddressPolicy,
-        tcp_peer_ip: Option<IpAddr>,
+        tcp_peer: Option<SocketAddress>,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
@@ -45,7 +44,7 @@ impl UdpPacketProxy for DirectUdpRelay {
         south_read_buf_size: usize,
         #[cfg(feature = "dns")] dns_resolver: MaybeDnsResolver,
         unspecified_client_udp_address_policy: UnspecifiedClientUdpAddressPolicy,
-        tcp_peer_ip: Option<IpAddr>,
+        tcp_peer: Option<SocketAddress>,
     ) -> Result<(), Error> {
         let relay = UdpSocketRelay::new(
             client_address,
@@ -54,7 +53,7 @@ impl UdpPacketProxy for DirectUdpRelay {
             south,
             south_read_buf_size,
         )
-        .with_unspecified_client_address_policy(unspecified_client_udp_address_policy, tcp_peer_ip);
+        .with_unspecified_client_address_policy(unspecified_client_udp_address_policy, tcp_peer);
 
         #[cfg(feature = "dns")]
         let relay = relay.with_dns_resolver(&_extensions, dns_resolver);
@@ -131,7 +130,7 @@ where
         south_read_buf_size: usize,
         #[cfg(feature = "dns")] dns_resolver: MaybeDnsResolver,
         unspecified_client_udp_address_policy: UnspecifiedClientUdpAddressPolicy,
-        tcp_peer_ip: Option<IpAddr>,
+        tcp_peer: Option<SocketAddress>,
     ) -> Result<(), Error> {
         let relay = UdpSocketRelay::new(
             client_address,
@@ -140,7 +139,7 @@ where
             south,
             south_read_buf_size,
         )
-        .with_unspecified_client_address_policy(unspecified_client_udp_address_policy, tcp_peer_ip);
+        .with_unspecified_client_address_policy(unspecified_client_udp_address_policy, tcp_peer);
 
         #[cfg(feature = "dns")]
         let relay = relay.with_dns_resolver(&extensions, dns_resolver);
@@ -306,7 +305,7 @@ where
         south_read_buf_size: usize,
         #[cfg(feature = "dns")] dns_resolver: MaybeDnsResolver,
         unspecified_client_udp_address_policy: UnspecifiedClientUdpAddressPolicy,
-        tcp_peer_ip: Option<IpAddr>,
+        tcp_peer: Option<SocketAddress>,
     ) -> Result<(), Error> {
         let relay = UdpSocketRelay::new(
             client_address,
@@ -315,7 +314,7 @@ where
             south,
             south_read_buf_size,
         )
-        .with_unspecified_client_address_policy(unspecified_client_udp_address_policy, tcp_peer_ip);
+        .with_unspecified_client_address_policy(unspecified_client_udp_address_policy, tcp_peer);
 
         #[cfg(feature = "dns")]
         let relay = relay.with_dns_resolver(&_extensions, dns_resolver);

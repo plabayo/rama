@@ -5,7 +5,7 @@ use std::{
 };
 
 use rama_core::graceful::{Cause, Scope};
-use rama_net::stream::Socket as _;
+use rama_net::{address::SocketAddressV6, stream::Socket as _};
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 use super::*;
@@ -168,12 +168,20 @@ fn gro_backpressure_drops_the_suffix_and_continues_to_the_next_peer() {
             &routes,
             || None,
             &mut sender,
-            blocked,
+            blocked.into(),
             None,
             NonZeroUsize::new(2),
             &payload,
         );
-        dispatch(&routes, || None, &mut sender, ready, None, None, b"ready");
+        dispatch(
+            &routes,
+            || None,
+            &mut sender,
+            ready.into(),
+            None,
+            None,
+            b"ready",
+        );
         assert_eq!(sender.polls, [blocked, blocked, ready]);
         assert_eq!(sender.delivered, [b"aa".to_vec(), b"ready".to_vec()]);
     }
@@ -201,7 +209,7 @@ async fn unmatched_replies_expose_metadata_only_to_the_filter() {
             WeakScope::detached(),
             SharedPortEgressConfig::default().with_reply_filter(app, move |packet| {
                 observed.send(*packet).unwrap();
-                packet.peer == other_address
+                packet.peer == SocketAddress::from(other_address)
             }),
         )
         .unwrap(),
@@ -223,7 +231,7 @@ async fn unmatched_replies_expose_metadata_only_to_the_filter() {
             .unwrap();
         let packet = metadata.recv().await.unwrap();
         assert_eq!(packet.local, bound);
-        assert_eq!(packet.peer, other_address);
+        assert_eq!(packet.peer, SocketAddress::from(other_address));
         assert_eq!((packet.len, packet.original_len), (5, 5));
         assert_eq!(
             rx.recv().await.unwrap(),
@@ -357,13 +365,13 @@ fn scoped_registration_churn_and_filter_are_generation_safe() {
         replies: tx,
     };
     let v4: SocketAddr = "127.0.0.1:90".parse().unwrap();
-    let mapped: SocketAddr = "[::ffff:127.0.0.1%5]:90".parse().unwrap();
-    assert_eq!(scoped_peer(mapped, None), v4);
-    let global: SocketAddr = "[2001:db8::1%5]:90".parse().unwrap();
-    assert_eq!(
-        scoped_peer(global, Some(9)),
-        "[2001:db8::1]:90".parse::<SocketAddr>().unwrap()
-    );
+    let mapped = "[::ffff:127.0.0.1%5]:90".parse().unwrap();
+    let raw = sys::RecvMeta {
+        addr: mapped,
+        ..Default::default()
+    };
+    assert_eq!(ReceiveEndpoints::peer(&raw), SocketAddress::from_std(v4));
+    let global: SocketAddr = "[2001:db8::1]:90".parse().unwrap();
     let filter: Option<(SocketAddress, Box<ReplyFilter>)> =
         Some((app, Box::new(|meta| meta.len == 1)));
     let metadata = DatagramMetadata {
@@ -380,40 +388,77 @@ fn scoped_registration_churn_and_filter_are_generation_safe() {
     assert!(first.replaced.is_cancelled());
     let old = first.generation;
     drop(first);
-    dispatch(&routes, unmatched, &mut sender, v4, Some(old), None, b"x");
+    dispatch(
+        &routes,
+        unmatched,
+        &mut sender,
+        v4.into(),
+        Some((v4.into(), old)),
+        None,
+        b"x",
+    );
     assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
+    let ip = "fe80::1".parse().unwrap();
     for i in 1..128 {
-        let zone = scoped_peer("[fe80::1]:90".parse().unwrap(), Some(i));
-        assert_eq!(
-            zone,
-            scoped_peer(format!("[fe80::1%{i}]:90").parse().unwrap(), Some(i + 1))
-        );
-        assert_ne!(
-            zone,
-            scoped_peer("[fe80::1]:90".parse().unwrap(), Some(i + 1))
-        );
+        let peer = SocketAddress::from(SocketAddressV6::new(ip, 90, 7, i));
+        let zone = peer.into_std();
+        let other_flow = SocketAddress::from(SocketAddressV6::new(ip, 90, 8, i)).into_std();
+        let other_zone = SocketAddress::from(SocketAddressV6::new(ip, 90, 8, i + 1)).into_std();
         let registration = Registration::new(&routes, zone, app, None);
-        dispatch(
-            &routes,
-            || None,
-            &mut sender,
-            zone,
-            Some(registration.generation),
-            None,
-            b"x",
-        );
-        assert_eq!(rx.try_recv().unwrap(), (app, zone, b"x".to_vec()));
+        for address in [other_zone, other_flow] {
+            dispatch(
+                &routes,
+                || None,
+                &mut sender,
+                address.into(),
+                Some((registration.peer, registration.generation)),
+                None,
+                b"x",
+            );
+        }
+        assert_eq!(rx.try_recv().unwrap(), (app, other_flow, b"x".to_vec()));
+        rx.try_recv().unwrap_err();
     }
 
+    let global_with_scope = "[2001:db8::1%5]:90".parse().unwrap();
+    let global_registration = Registration::new(&routes, global_with_scope, app, None);
+    dispatch(
+        &routes,
+        || None,
+        &mut sender,
+        global.into(),
+        None,
+        None,
+        b"r",
+    );
+    assert_eq!(rx.try_recv().unwrap(), (app, global, b"r".to_vec()));
+    drop(global_registration);
+
     let guard = routes.lock();
-    dispatch(&routes, unmatched, &mut sender, v4, None, None, b"x");
+    dispatch(&routes, unmatched, &mut sender, v4.into(), None, None, b"x");
     drop(guard);
     assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    dispatch(&routes, unmatched, &mut sender, global, None, None, b"x");
+    dispatch(
+        &routes,
+        unmatched,
+        &mut sender,
+        global.into(),
+        None,
+        None,
+        b"x",
+    );
     assert_eq!(rx.try_recv().unwrap(), (app, global, b"x".to_vec()));
     drop(second);
-    dispatch(&routes, unmatched, &mut sender, global, None, None, b"x");
+    dispatch(
+        &routes,
+        unmatched,
+        &mut sender,
+        global.into(),
+        None,
+        None,
+        b"x",
+    );
     assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 }
 
@@ -467,7 +512,7 @@ async fn shared_segments_keep_empty_datagrams_and_short_tails() {
     assert!(!send_to_app(
         &mut reject,
         app,
-        peer.into(),
+        peer,
         metadata.segment_size,
         b"abcdefg"
     ));
@@ -475,17 +520,11 @@ async fn shared_segments_keep_empty_datagrams_and_short_tails() {
     assert!(send_to_app(
         &mut reject,
         app,
-        peer.into(),
+        peer,
         metadata.segment_size,
         b"abcdefg"
     ));
-    assert!(send_to_app(
-        &mut sender.clone(),
-        app,
-        peer.into(),
-        None,
-        b""
-    ));
+    assert!(send_to_app(&mut sender.clone(), app, peer, None, b""));
     timeout(Duration::from_secs(3), async {
         let mut payload = [0; 64];
         let mut received = Vec::new();
@@ -519,7 +558,7 @@ async fn only_an_accepted_reply_extends_the_registered_associations_idle_timeout
     for accepted in [false, true] {
         let routes = Mutex::new(Routes::default());
         let (replies, mut rx) = mpsc::unbounded_channel();
-        let pending = if accepted { 0 } else { peer.port };
+        let pending = if accepted { 0 } else { peer.port() };
         let mut sender = App {
             pending: Arc::new(AtomicU16::new(pending)),
             replies,
@@ -544,8 +583,8 @@ async fn only_an_accepted_reply_extends_the_registered_associations_idle_timeout
             &routes,
             || panic!("a registered peer must bypass the unmatched filter"),
             &mut sender,
-            peer.into(),
-            Some(registration.generation),
+            peer,
+            Some((registration.peer, registration.generation)),
             None,
             b"reply",
         );

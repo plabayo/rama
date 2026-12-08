@@ -1,5 +1,4 @@
 use std::{
-    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,7 +18,7 @@ use rama_net::{address::Domain, mode::DnsResolveIpMode};
 use rama_utils::collections::NonEmptyVec;
 use tokio::time::Instant;
 
-use crate::client::resolver::DnsAddressResolver;
+use crate::client::resolver::{DnsAddressResolver, ResolvedIpAddr};
 
 use super::HostResolution;
 
@@ -36,7 +35,7 @@ struct HostEntry {
 }
 
 struct ResolvedSnapshot {
-    ips: Arc<NonEmptyVec<IpAddr>>,
+    ips: Arc<NonEmptyVec<ResolvedIpAddr>>,
     fetched_at: Instant,
 }
 
@@ -187,7 +186,7 @@ where
         });
     }
 
-    async fn resolve(&self, host: &Domain) -> Result<NonEmptyVec<IpAddr>, BoxError> {
+    async fn resolve(&self, host: &Domain) -> Result<NonEmptyVec<ResolvedIpAddr>, BoxError> {
         let mut ips = Vec::new();
         match self.mode {
             DnsResolveIpMode::SingleIpV4 => self.collect_v4(host, &mut ips).await,
@@ -207,11 +206,11 @@ where
         })
     }
 
-    async fn collect_v4(&self, host: &Domain, out: &mut Vec<IpAddr>) {
+    async fn collect_v4(&self, host: &Domain, out: &mut Vec<ResolvedIpAddr>) {
         let mut stream = std::pin::pin!(self.resolver.lookup_ipv4(host.clone()));
         while let Some(item) = stream.next().await {
             match item {
-                Ok(ip) => out.push(IpAddr::V4(ip)),
+                Ok(ip) => out.push(ResolvedIpAddr::V4(ip)),
                 Err(err) => {
                     tracing::debug!(%host, err = %err.into_box_error(), "dns lb: ipv4 lookup error",)
                 }
@@ -219,11 +218,11 @@ where
         }
     }
 
-    async fn collect_v6(&self, host: &Domain, out: &mut Vec<IpAddr>) {
+    async fn collect_v6(&self, host: &Domain, out: &mut Vec<ResolvedIpAddr>) {
         let mut stream = std::pin::pin!(self.resolver.lookup_ipv6(host.clone()));
         while let Some(item) = stream.next().await {
             match item {
-                Ok(ip) => out.push(IpAddr::V6(ip)),
+                Ok(ip) => out.push(ResolvedIpAddr::V6(ip)),
                 Err(err) => {
                     tracing::debug!(%host, err = %err.into_box_error(), "dns lb: ipv6 lookup error")
                 }
@@ -239,6 +238,7 @@ mod tests {
         extensions::Extension,
         futures::{Stream, future::join_all, stream},
     };
+    use rama_net::address::Ipv6AddrWithOptZone;
     use std::{
         convert::Infallible,
         net::{Ipv4Addr, Ipv6Addr},
@@ -291,7 +291,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::empty()
         }
     }
@@ -299,7 +299,7 @@ mod tests {
     #[derive(Clone)]
     struct DualResolver {
         v4: Vec<Ipv4Addr>,
-        v6: Vec<Ipv6Addr>,
+        v6: Vec<Ipv6AddrWithOptZone>,
     }
 
     impl DnsAddressResolver for DualResolver {
@@ -315,7 +315,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::iter(self.v6.clone().into_iter().map(Ok))
         }
     }
@@ -344,7 +344,7 @@ mod tests {
         let second = cache.lookup(&host).await.unwrap();
         assert_eq!(first.ips, second.ips);
         assert_eq!(first.ips.len(), 1);
-        assert_eq!(first.ips[0], IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(first.ips[0], ResolvedIpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         assert_eq!(resolver.call_count(), 1);
     }
 
@@ -502,13 +502,13 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(60)).await;
         let stale = cache.lookup(&host).await.unwrap();
-        assert_eq!(stale.ips[0], IpAddr::V4(ip));
+        assert_eq!(stale.ips[0], ResolvedIpAddr::V4(ip));
         drain_spawned().await;
 
         // Refresh failed; the cached snapshot is unchanged.
         assert_eq!(resolver.call_count(), 2);
         let after = cache.lookup(&host).await.unwrap();
-        assert_eq!(after.ips[0], IpAddr::V4(ip));
+        assert_eq!(after.ips[0], ResolvedIpAddr::V4(ip));
     }
 
     #[tokio::test]
@@ -541,7 +541,7 @@ mod tests {
     async fn dual_mode_collects_both_families() {
         let resolver = DualResolver {
             v4: vec![Ipv4Addr::new(10, 0, 0, 1)],
-            v6: vec![Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)],
+            v6: vec![Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into()],
         };
 
         // dual prefers ipv6
@@ -559,8 +559,8 @@ mod tests {
         assert_eq!(
             entry.ips.iter().collect::<Vec<_>>(),
             vec![
-                &IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
-                &IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                &ResolvedIpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into()),
+                &ResolvedIpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             ]
         );
 
@@ -579,8 +579,8 @@ mod tests {
         assert_eq!(
             entry.ips.iter().collect::<Vec<_>>(),
             vec![
-                &IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                &IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                &ResolvedIpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                &ResolvedIpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into()),
             ]
         );
     }

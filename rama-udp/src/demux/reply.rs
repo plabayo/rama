@@ -10,7 +10,7 @@ use rama_core::{
 use rama_net::address::SocketAddress;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{DemuxDrops, DropCause, OpeningPacket, ReceiveBatch, ReplyAddress};
+use super::{DemuxDrops, DropCause, OpeningPacket, ReceiveBatch};
 use crate::{
     DatagramCapabilities, DatagramSocket, QueueBudgetReservation, RetainedDatagram,
     SharedQueueBudget, channel::budget::QueueBudgets, sys,
@@ -27,13 +27,17 @@ pub(super) type ReplyLease<T> = Arc<Bound<T>>;
 pub(super) struct ReplySockets<S: DatagramSocket> {
     pub(super) bind: BoxService<SocketAddress, S, BoxError>,
     // Only the listener writes the table. The reader retires its entry after closing.
-    pub(super) bound: HashMap<ReplyAddress, Weak<Bound<S::Sender>>>,
+    pub(super) bound: HashMap<SocketAddress, Weak<Bound<S::Sender>>>,
     pub(super) reader: Reader,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "queue reply packets without a separate allocation"
+)]
 pub(super) enum ReplyEvent {
     Datagram(OpeningPacket, QueueBudgetReservation),
-    Retired(ReplyAddress),
+    Retired(SocketAddress),
 }
 
 #[derive(Clone)]
@@ -49,7 +53,7 @@ pub(super) struct Reader {
 impl<S: DatagramSocket> ReplySockets<S> {
     pub(super) fn install(
         &mut self,
-        address: ReplyAddress,
+        address: SocketAddress,
         socket: S,
         scope: &Scope,
     ) -> ReplyLease<S::Sender> {
@@ -71,11 +75,11 @@ impl<S: DatagramSocket> ReplySockets<S> {
 
 async fn read<S: DatagramSocket>(
     mut socket: S,
-    address: ReplyAddress,
+    address: SocketAddress,
     reader: &Reader,
     stopped: &mut oneshot::Receiver<()>,
 ) {
-    let local = address.local;
+    let local = address;
     let mut buffer = ReceiveBatch::new(
         reader.receive_bytes,
         socket.capabilities().max_receive_batch,
@@ -87,8 +91,8 @@ async fn read<S: DatagramSocket>(
             _ = &mut *stopped => return,
             () = reader.incoming.closed() => return,
         };
-        let count = match received {
-            Ok(count) => count,
+        let batch = match received {
+            Ok(batch) => batch,
             Err(error) if sys::is_datagram_receive_error(&error) => {
                 tracing::trace!(%error, %local, "ignored error of an earlier reply");
                 continue;
@@ -103,7 +107,7 @@ async fn read<S: DatagramSocket>(
                 return;
             }
         };
-        for (mut metadata, payload) in buffer.entries(count) {
+        for (metadata, payload) in buffer.entries(batch) {
             if let Err(error) = metadata.validate(payload.len()) {
                 tracing::trace!(%error, %local, peer = %metadata.peer, "dropped invalid datagram");
                 reader.drops.record(DropCause::Invalid, 1);
@@ -122,13 +126,11 @@ async fn read<S: DatagramSocket>(
                     continue;
                 }
             };
-            metadata.local = local;
-            metadata.interface_index = address.zone.or(metadata.interface_index);
-            metadata.original_destination = Some(local);
             let packet = OpeningPacket {
+                bound: Some(local),
                 datagram: RetainedDatagram {
                     payload: Bytes::copy_from_slice(&payload[..metadata.len]),
-                    metadata,
+                    metadata: *metadata,
                 },
                 charge,
             };

@@ -201,7 +201,7 @@ impl MitmPolicy {
     pub fn should_peek_target(&self, extensions: &Extensions) -> bool {
         extensions
             .get_ref::<ConnectorTarget>()
-            .is_none_or(|target| !self.is_denied(&target.0.host))
+            .is_none_or(|target| !self.is_denied(&target.as_authority().host))
     }
 
     /// Decide when peeking did not reveal a more useful domain.
@@ -220,7 +220,8 @@ impl MitmPolicy {
         let runtime = self.0.runtime.load();
         let target = extensions
             .get_ref::<ConnectorTarget>()
-            .map(|target| &target.0.host);
+            .map(ConnectorTarget::as_authority);
+        let target = target.as_deref().map(|target| &target.host);
         self.should_inspect_observed_hosts(&runtime, target.into_iter().chain(host))
     }
 
@@ -311,11 +312,13 @@ mod tests {
     fn unmatched_targets_reach_sni_peeking_but_unknown_hosts_fail_closed() {
         let policy = MitmPolicy::try_new(&["example.test".to_owned()], &[]).unwrap();
         let extensions = Extensions::new();
-        extensions.insert(ConnectorTarget("192.0.2.1:443".parse().unwrap()));
+        extensions.insert(ConnectorTarget::Authority("192.0.2.1:443".parse().unwrap()));
         assert!(policy.should_peek_target(&extensions));
         assert!(!policy.should_inspect_target(&extensions));
         let unmatched = Extensions::new();
-        unmatched.insert(ConnectorTarget("other.test:443".parse().unwrap()));
+        unmatched.insert(ConnectorTarget::Authority(
+            "other.test:443".parse().unwrap(),
+        ));
         assert!(policy.should_peek_target(&unmatched));
         assert!(!policy.should_inspect_target(&unmatched));
         let unknown = Extensions::new();
@@ -371,7 +374,7 @@ mod tests {
 
         let denied_ip = MitmPolicy::try_new(&[], &["192.0.2.1".to_owned()]).unwrap();
         let extensions = Extensions::new();
-        extensions.insert(ConnectorTarget("192.0.2.1:443".parse().unwrap()));
+        extensions.insert(ConnectorTarget::Authority("192.0.2.1:443".parse().unwrap()));
         assert!(!denied_ip.should_peek_target(&extensions));
     }
 }

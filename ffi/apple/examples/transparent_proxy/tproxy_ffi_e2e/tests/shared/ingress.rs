@@ -288,7 +288,7 @@ async fn serve_one_ingress_connection(
     };
 
     let session = {
-        let remote_host = remote_addr.ip().to_string().into_bytes();
+        let remote_host = super::ffi_endpoint_host(remote_addr);
         let meta = bindings::RamaTransparentProxyFlowMeta {
             protocol: bindings::RamaTransparentProxyFlowProtocol_RAMA_FLOW_PROTOCOL_TCP,
             remote_endpoint: bindings::RamaTransparentProxyFlowEndpoint {

@@ -322,12 +322,12 @@ where
             ConnectionError::local(error, ConnectionErrorKind::Internal)
                 .context("PROXY client (v1): read peer address")
         })?;
-        let addresses = match (src.ip_addr, peer_addr.ip_addr) {
+        let addresses = match (src.ip_addr(), peer_addr.ip_addr()) {
             (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => {
-                v1::Addresses::new_tcp4(src_ip, dst_ip, src.port, peer_addr.port)
+                v1::Addresses::new_tcp4(src_ip, dst_ip, src.port(), peer_addr.port())
             }
             (IpAddr::V6(src_ip), IpAddr::V6(dst_ip)) => {
-                v1::Addresses::new_tcp6(src_ip, dst_ip, src.port, peer_addr.port)
+                v1::Addresses::new_tcp6(src_ip, dst_ip, src.port(), peer_addr.port())
             }
             (_, _) => {
                 return Err(ConnectionError::local(
@@ -375,16 +375,16 @@ where
             ConnectionError::local(error, ConnectionErrorKind::Internal)
                 .context("PROXY client (v2): read peer address")
         })?;
-        let builder = match (src.ip_addr, peer_addr.ip_addr) {
+        let builder = match (src.ip_addr(), peer_addr.ip_addr()) {
             (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => v2::Builder::with_addresses(
                 v2::Version::Two | v2::Command::Proxy,
                 P::v2_protocol(),
-                v2::IPv4::new(src_ip, dst_ip, src.port, peer_addr.port),
+                v2::IPv4::new(src_ip, dst_ip, src.port(), peer_addr.port()),
             ),
             (IpAddr::V6(src_ip), IpAddr::V6(dst_ip)) => v2::Builder::with_addresses(
                 v2::Version::Two | v2::Command::Proxy,
                 P::v2_protocol(),
-                v2::IPv6::new(src_ip, dst_ip, src.port, peer_addr.port),
+                v2::IPv6::new(src_ip, dst_ip, src.port(), peer_addr.port()),
             ),
             (_, _) => {
                 return Err(ConnectionError::local(
@@ -529,7 +529,7 @@ mod tests {
         service::service_fn,
     };
     use rama_net::{
-        address::SocketAddress,
+        address::{SocketAddress, SocketAddressV6},
         forwarded::{ForwardedElement, ForwardedSide, NodeId},
     };
     use std::{convert::Infallible, pin::Pin};
@@ -604,6 +604,16 @@ mod tests {
     #[tokio::test]
     async fn test_v1_tcp() {
         for (expected_line, ext, target_addr) in [
+            (
+                "PROXY TCP6 fe80::1 fe80::2 80 443\r\n",
+                {
+                    let ext = Extensions::new();
+                    let scoped = SocketAddressV6::new("fe80::1".parse().unwrap(), 80, 7, 3);
+                    ext.insert(SocketInfo::new(None, scoped.into()));
+                    ext
+                },
+                "[fe80::2%4]:443",
+            ),
             (
                 "PROXY TCP4 127.0.1.2 192.168.1.101 80 443\r\n",
                 {
@@ -731,7 +741,8 @@ mod tests {
             let source: SocketAddress = client.parse().unwrap();
             let expected = format!(
                 "PROXY TCP4 {} 192.168.1.101 {} 443\r\n",
-                source.ip_addr, source.port
+                source.ip_addr(),
+                source.port()
             );
             let conn_extensions = Extensions::new();
             if let Some(on_conn) = on_conn {
@@ -1040,9 +1051,13 @@ mod tests {
                 let ext = Extensions::new();
                 ext.insert(SocketInfo::new(
                     None,
-                    "[1234:5678:90ab:cdef:fedc:ba09:8765:4321]:80"
-                        .parse()
-                        .unwrap(),
+                    SocketAddressV6::new(
+                        "1234:5678:90ab:cdef:fedc:ba09:8765:4321".parse().unwrap(),
+                        80,
+                        7,
+                        3,
+                    )
+                    .into(),
                 ));
                 ext
             },
@@ -1060,9 +1075,13 @@ mod tests {
                     Ok::<_, Infallible>(EstablishedClientConnection {
                         input,
                         conn: SocketConnection {
-                            socket: "[4321:8765:ba09:fedc:cdef:90ab:5678:1234]:443"
-                                .parse()
-                                .unwrap(),
+                            socket: SocketAddressV6::new(
+                                "4321:8765:ba09:fedc:cdef:90ab:5678:1234".parse().unwrap(),
+                                443,
+                                8,
+                                4,
+                            )
+                            .into(),
                             extensions: Extensions::new(),
                             conn: Builder::new()
                                 .write(&[

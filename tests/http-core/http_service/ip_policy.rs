@@ -88,7 +88,9 @@ async fn h3_rejects_disallowed_literal_and_custom_candidates_before_sending() {
             } else {
                 address.into()
             };
-            input.extensions().insert(ConnectorTarget(target));
+            input
+                .extensions()
+                .insert(ConnectorTarget::Authority(target));
             let error = timeout(TEST_TIMEOUT, connector.serve(input))
                 .await
                 .unwrap()

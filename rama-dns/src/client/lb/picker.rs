@@ -1,18 +1,15 @@
-use std::{
-    net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use rama_core::{error::BoxError, extensions::Extension};
 use rama_net::address::Domain;
 use rand::RngExt as _;
 
-use super::HostResolution;
+use super::{HostResolution, ResolvedIpAddr};
 
-/// Strategy that selects one [`IpAddr`] from a [`HostResolution`].
+/// Strategy that selects one [`ResolvedIpAddr`] from a [`HostResolution`].
 ///
 /// Pickers should mostly be stateless themselves, any per-host state (e.g. a
 /// round-robin cursor) should live in the [`HostResolution::state`] extensions
@@ -23,14 +20,22 @@ pub trait DnsIpPicker: Send + Sync + 'static {
     ///
     /// Should return None if no IP has been picked. In that case the request
     /// will be forwarded to the inner service without any specific IP configured.
-    fn pick(&self, host: &Domain, resolution: &HostResolution) -> Result<Option<IpAddr>, BoxError>;
+    fn pick(
+        &self,
+        host: &Domain,
+        resolution: &HostResolution,
+    ) -> Result<Option<ResolvedIpAddr>, BoxError>;
 }
 
 impl<T> DnsIpPicker for Box<T>
 where
     T: DnsIpPicker,
 {
-    fn pick(&self, host: &Domain, resolution: &HostResolution) -> Result<Option<IpAddr>, BoxError> {
+    fn pick(
+        &self,
+        host: &Domain,
+        resolution: &HostResolution,
+    ) -> Result<Option<ResolvedIpAddr>, BoxError> {
         (**self).pick(host, resolution)
     }
 }
@@ -39,7 +44,11 @@ impl<T> DnsIpPicker for Arc<T>
 where
     T: DnsIpPicker,
 {
-    fn pick(&self, host: &Domain, resolution: &HostResolution) -> Result<Option<IpAddr>, BoxError> {
+    fn pick(
+        &self,
+        host: &Domain,
+        resolution: &HostResolution,
+    ) -> Result<Option<ResolvedIpAddr>, BoxError> {
         (**self).pick(host, resolution)
     }
 }
@@ -64,7 +73,7 @@ impl DnsIpPicker for RoundRobinPicker {
         &self,
         _host: &Domain,
         resolution: &HostResolution,
-    ) -> Result<Option<IpAddr>, BoxError> {
+    ) -> Result<Option<ResolvedIpAddr>, BoxError> {
         let cursor = resolution
             .state
             .get_ref_or_insert(RoundRobinCursor::default);
@@ -94,7 +103,7 @@ impl DnsIpPicker for RandomPicker {
         &self,
         _host: &Domain,
         resolution: &HostResolution,
-    ) -> Result<Option<IpAddr>, BoxError> {
+    ) -> Result<Option<ResolvedIpAddr>, BoxError> {
         let idx = rand::rng().random_range(0..resolution.ips.len());
         Ok(Some(resolution.ips[idx]))
     }
@@ -112,15 +121,15 @@ mod tests {
         Domain::from_static("example.com")
     }
 
-    fn ips() -> Vec<IpAddr> {
+    fn ips() -> Vec<ResolvedIpAddr> {
         vec![
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+            ResolvedIpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            ResolvedIpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            ResolvedIpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
         ]
     }
 
-    fn resolution(ips: Vec<IpAddr>) -> HostResolution {
+    fn resolution(ips: Vec<ResolvedIpAddr>) -> HostResolution {
         HostResolution {
             ips: Arc::new(NonEmptyVec::from_vec(ips).expect("test ips must be non-empty")),
             fetched_at: Instant::now(),

@@ -54,10 +54,10 @@ final class UdpPeerScopeRoundTripTests: XCTestCase {
 
         let echoed = peer.toNetworkExtensionEndpoint()
         XCTAssertEqual(
-            echoed.hostname, "fe80::1%\(ifname)",
+            echoed?.hostname, "fe80::1%\(ifname)",
             "hostname must reattach the zone suffix on the way out"
         )
-        XCTAssertEqual(echoed.port, "5353")
+        XCTAssertEqual(echoed?.port, "5353")
     }
 
     /// Non-scoped IPv6 must round-trip with `scopeId = 0` and no
@@ -72,8 +72,8 @@ final class UdpPeerScopeRoundTripTests: XCTestCase {
         XCTAssertEqual(peer.scopeId, 0)
 
         let echoed = peer.toNetworkExtensionEndpoint()
-        XCTAssertEqual(echoed.hostname, "2001:db8::1")
-        XCTAssertFalse(echoed.hostname.contains("%"))
+        XCTAssertEqual(echoed?.hostname, "2001:db8::1")
+        XCTAssertEqual(echoed?.hostname.contains("%"), false)
     }
 
     /// IPv4 must always carry `scopeId = 0` and survive the round-
@@ -88,18 +88,10 @@ final class UdpPeerScopeRoundTripTests: XCTestCase {
         XCTAssertEqual(peer.scopeId, 0)
 
         let echoed = peer.toNetworkExtensionEndpoint()
-        XCTAssertEqual(echoed.hostname, "192.0.2.1")
+        XCTAssertEqual(echoed?.hostname, "192.0.2.1")
     }
 
-    /// An unknown interface name (no matching index in the kernel)
-    /// must NOT crash — `if_nametoindex` returns `0`, which the FFI
-    /// treats as "no scope". The hostname round-trip then drops the
-    /// suffix, which is the correct best-effort behaviour: the kernel
-    /// would refuse such an endpoint anyway.
-    /// A numeric zone (RFC 4007) is the interface index itself; it
-    /// must not be looked up as a name and dropped. NWHostEndpoint
-    /// names the zone itself, but the KVC fallback for newer
-    /// endpoint classes hands over whatever string it has.
+    /// Keep a numeric zone in the endpoint through conversion.
     func testIpv6NumericZoneKeepsItsScope() {
         guard let ifname = loopbackInterfaceName() else {
             XCTFail("interface index 1 has no name — unexpected on macOS")
@@ -111,22 +103,57 @@ final class UdpPeerScopeRoundTripTests: XCTestCase {
         }
         XCTAssertEqual(peer.host, "fe80::1")
         XCTAssertEqual(peer.scopeId, 1)
-        XCTAssertEqual(peer.toNetworkExtensionEndpoint().hostname, "fe80::1%\(ifname)")
+        XCTAssertEqual(peer.toNetworkExtensionEndpoint()?.hostname, "fe80::1%\(ifname)")
     }
 
-    func testIpv6UnknownZoneNameDegradesGracefully() {
-        let original = NWHostEndpoint(hostname: "fe80::1%nonexistent999", port: "5353")
-        guard let peer = ramaUdpPeer(from: original) else {
-            XCTFail("ramaUdpPeer should still produce a peer with degraded scope")
-            return
+    func testUnknownInterfaceIsDroppedBeforeFallback() throws {
+        let invalid = RawPeerEndpoint(hostname: "fe80::1%nonexistent999", port: "5353")
+        let known = NWHostEndpoint(hostname: "127.0.0.1", port: "5353")
+        XCTAssertNil(ramaUdpPeer(from: invalid))
+        let generation = UdpIngressGenerationStagingBudget(
+            policy: UdpIngressStagingPolicy(
+                maxItemsPerFlow: 4, maxItemsPerGeneration: 4,
+                maxBytesPerFlow: 4, maxBytesPerGeneration: 4),
+            automaticScheduling: false)
+        let staging = UdpIngressFlowStaging(generation: generation)
+        let batch = try XCTUnwrap(staging.stage(
+            datagrams: [Data([1]), Data([2]), Data([3])], endpoints: [invalid, known]).batch)
+        var delivered: [Data] = []
+        var hosts: [String?] = []
+        _ = batch.forward { data, peer in
+            delivered.append(data)
+            hosts.append(peer?.host)
         }
-        XCTAssertEqual(peer.host, "fe80::1")
-        XCTAssertEqual(peer.scopeId, 0, "unknown zone resolves to 0 (no scope)")
-
-        let echoed = peer.toNetworkExtensionEndpoint()
-        XCTAssertEqual(
-            echoed.hostname, "fe80::1",
-            "with scopeId = 0 the round-trip emits the bare IP"
-        )
+        XCTAssertEqual(delivered, [Data([2]), Data([3])])
+        XCTAssertEqual(hosts, ["127.0.0.1", nil])
     }
+
+    func testApplicableNumericZonesSurviveReplyFormatting() throws {
+        let group = try XCTUnwrap(ramaUdpPeer(hostname: "ff05::123%7", portString: "5353"))
+        let groupEndpoint = try XCTUnwrap(group.toNetworkExtensionEndpoint())
+        XCTAssertEqual(ramaUdpPeer(from: groupEndpoint), group)
+        XCTAssertNil(ramaUdpPeer(hostname: "ff05::123%lo0", portString: "5353"))
+        XCTAssertNil(ramaUdpPeer(hostname: "ff05::123%4294967296", portString: "5353"))
+        let gone = RamaUdpPeer(host: "fe80::1", port: 5353, scopeId: UInt32.max)
+        let goneEndpoint = try XCTUnwrap(gone.toNetworkExtensionEndpoint())
+        XCTAssertEqual(ramaUdpPeer(from: goneEndpoint), gone)
+        let global = RamaUdpPeer(host: "2001:db8::1", port: 5353, scopeId: 7)
+        let address = try XCTUnwrap(global.ipv6SocketAddress())
+        XCTAssertEqual(address.sin6_scope_id, 7)
+        XCTAssertEqual(ramaUdpPeer(from: address), global)
+        XCTAssertEqual(ramaUdpPeer(hostname: "2001:db8::1%7", portString: "5353"), global)
+    }
+}
+
+private final class RawPeerEndpoint: NWEndpoint {
+    @objc let hostname: String
+    @objc let port: String
+
+    init(hostname: String, port: String) {
+        self.hostname = hostname
+        self.port = port
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { nil }
 }

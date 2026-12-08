@@ -31,7 +31,7 @@ async fn main() -> Result<(), BoxError> {
         .next()
         .ok_or("expected HTTPS URL, IP:port and ECHConfigList file")?;
     let endpoint: SocketAddress = args.next().ok_or("missing IP:port")?.parse()?;
-    let target: HostWithPort = endpoint.to_string().parse()?;
+    let target = HostWithPort::from(endpoint);
     let ech = Bytes::from(std::fs::read(
         args.next().ok_or("missing ECHConfigList file")?,
     )?);

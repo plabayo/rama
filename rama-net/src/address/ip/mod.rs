@@ -74,6 +74,7 @@ pub mod private;
 pub mod scope;
 
 #[doc(inline)]
+pub(crate) use scope::ipv6_scope_dependent;
 pub use scope::{IpScopes, has_interface_zone, ip_scope, ipv4_scope, ipv6_scope, scope_cidrs};
 
 /// An IPv4 address with the address pointing to localhost: `127.0.0.1`

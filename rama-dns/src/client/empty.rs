@@ -1,11 +1,8 @@
 use crate::client::resolver::ServiceBindingRecord;
 use rama_core::futures::{Stream, stream};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 
-use std::{
-    convert::Infallible,
-    net::{Ipv4Addr, Ipv6Addr},
-};
+use std::{convert::Infallible, net::Ipv4Addr};
 
 use super::resolver::{
     DnsAddressResolver, DnsCnameResolver, DnsResolver, DnsServiceBindingResolver, DnsTxtResolver,
@@ -58,7 +55,7 @@ impl DnsAddressResolver for EmptyDnsResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::empty()
     }
 
@@ -66,7 +63,7 @@ impl DnsAddressResolver for EmptyDnsResolver {
     fn lookup_ipv6_first(
         &self,
         _: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         std::future::ready(None)
     }
 
@@ -74,7 +71,7 @@ impl DnsAddressResolver for EmptyDnsResolver {
     fn lookup_ipv6_rand(
         &self,
         _: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         std::future::ready(None)
     }
 }

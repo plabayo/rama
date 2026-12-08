@@ -552,7 +552,7 @@ async fn icaps_endpoint_uses_direct_tls_for_options_reqmod_and_respmod() {
         async move {
             assert_eq!(input.authority.to_string(), "icap.test:11344");
             assert_eq!(
-                input.connector_target().unwrap().to_string(),
+                input.connector_authority().unwrap().to_string(),
                 "127.0.0.1:31344",
             );
             transport.serve(input).await
@@ -566,7 +566,9 @@ async fn icaps_endpoint_uses_direct_tls_for_options_reqmod_and_respmod() {
     );
     let client = crate::client::Client::new(tls);
     let mut endpoint = ServiceEndpoint::new("icaps://icap.test/scan").unwrap();
-    endpoint.insert_connection_extension(ConnectorTarget("127.0.0.1:31344".parse().unwrap()));
+    endpoint.insert_connection_extension(ConnectorTarget::Authority(
+        "127.0.0.1:31344".parse().unwrap(),
+    ));
 
     let options_request = endpoint.options_request().unwrap();
     assert_eq!(options_request.service_uri(), endpoint.uri());
@@ -2629,13 +2631,15 @@ async fn allow_204_is_offered_only_for_a_body_within_replay_bounds() {
 #[test]
 fn connector_target_does_not_replace_logical_service_authority() {
     let mut endpoint = ServiceEndpoint::new("icaps://icap.test/scan").unwrap();
-    endpoint.insert_connection_extension(ConnectorTarget("127.0.0.1:31344".parse().unwrap()));
+    endpoint.insert_connection_extension(ConnectorTarget::Authority(
+        "127.0.0.1:31344".parse().unwrap(),
+    ));
 
     let adaptation = endpoint.connect_request();
     assert_eq!(adaptation.authority.to_string(), "icap.test:11344");
     assert_eq!(adaptation.protocol(), Some(&Protocol::ICAPS));
     assert_eq!(
-        adaptation.connector_target().unwrap().to_string(),
+        adaptation.connector_authority().unwrap().to_string(),
         "127.0.0.1:31344",
     );
 
@@ -2647,7 +2651,7 @@ fn connector_target_does_not_replace_logical_service_authority() {
     assert_eq!(
         options
             .connect_request()
-            .connector_target()
+            .connector_authority()
             .unwrap()
             .to_string(),
         "127.0.0.1:31344",

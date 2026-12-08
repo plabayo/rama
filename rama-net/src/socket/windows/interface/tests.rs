@@ -9,7 +9,7 @@
 use super::super::fixture_var;
 use super::*;
 use crate::{address::SocketAddress, socket::SocketOptions};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::{net::UdpSocket, time::timeout};
 use windows_sys::Win32::{
@@ -52,16 +52,20 @@ fn encodes_family_specific_index_and_scopes_only_unzoned_link_local() {
     let ipv6 = UnicastInterface::new(Domain::IPv6, index).unwrap();
     assert_eq!(ipv6.value, index.get());
 
+    let options = SocketOptions {
+        interface_index: Some(index),
+        ..SocketOptions::default_udp()
+    };
     for (input, expected) in [
         ("[fe90::1]:81", "[fe90::1%1193046]:81"),
         ("[fe80::1%2]:81", "[fe80::1%2]:81"),
         ("[2001:db8::1]:81", "[2001:db8::1]:81"),
         ("127.0.0.1:81", "127.0.0.1:81"),
     ] {
-        assert_eq!(
-            scope_link_local(input.parse().unwrap(), Some(index)),
-            expected.parse::<SocketAddr>().unwrap()
-        );
+        let address = options
+            .resolve_interface_zone(input.parse().unwrap())
+            .unwrap();
+        assert!(address.eq_exact(&expected.parse().unwrap()));
     }
 }
 
@@ -74,7 +78,9 @@ fn indexed_udp_socket(address: SocketAddr, index: NonZeroU32, prebind: bool) -> 
         options.try_build_socket(domain)
     } else {
         let socket = options.try_build_socket(domain)?;
-        socket.bind(&scope_link_local(address, Some(index)).into())?;
+        options.interface_index = Some(index);
+        let address = options.resolve_interface_zone(address.into())?;
+        socket.bind(&address.into())?;
         UnicastInterface::new(domain, index)?.apply(&socket)?;
         Ok(socket)
     }

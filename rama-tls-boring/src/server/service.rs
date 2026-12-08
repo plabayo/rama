@@ -178,7 +178,9 @@ where
                     stream
                         .extensions()
                         .get_ref::<ConnectorTarget>()
-                        .and_then(|target| CertificateIdentity::try_from(&target.0.host).ok())
+                        .and_then(|target| {
+                            CertificateIdentity::try_from(&target.as_authority().host).ok()
+                        })
                 });
 
             // Certificate callbacks may run more than once per handshake, so they share

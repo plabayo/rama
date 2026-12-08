@@ -24,7 +24,8 @@ use rama_crypto::{
     pki_types::CertificateDer,
 };
 use rama_net::{
-    address::{Domain, HostWithPort},
+    ConnectorTargetInputExt as _,
+    address::{Domain, HostWithPort, SocketAddress, SocketAddressV6},
     client::{
         ConnectRequest, ConnectionError, ConnectionErrorKind, ConnectorTarget,
         EstablishedClientConnection, pool::ConnectionReuse,
@@ -312,9 +313,9 @@ async fn endpoint_ech_is_accepted_and_required_pool_reuse_works() {
                 let io = io.clone();
                 async move {
                     if rewrite_transport_target {
-                        input
-                            .extensions()
-                            .insert(ConnectorTarget("proxy.example:8443".parse().unwrap()));
+                        input.extensions().insert(ConnectorTarget::Authority(
+                            "proxy.example:8443".parse().unwrap(),
+                        ));
                     }
                     Ok::<_, ConnectionError>(EstablishedClientConnection {
                         input,
@@ -498,12 +499,16 @@ fn retry_test_server(
 
 #[tokio::test]
 async fn connector_retries_authenticated_rejection_once_on_fresh_transport() {
-    for (trusted, insecure, reject_twice) in [
-        (true, false, false),
-        (true, false, true),
-        (false, false, false),
-        (true, true, false),
+    for (trusted, insecure, reject_twice, scoped) in [
+        (true, false, false, false),
+        (true, false, true, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, false, true),
     ] {
+        let native = scoped.then(|| {
+            SocketAddress::from(SocketAddressV6::new("fe80::1".parse().unwrap(), 443, 7, 3))
+        });
         let (first, first_ca) = retry_test_server("ech.com", 1);
         let (second, second_ca) = retry_test_server(
             if reject_twice { "ech.com" } else { ORIGIN },
@@ -514,8 +519,24 @@ async fn connector_retries_authenticated_rejection_once_on_fresh_transport() {
         let transport = service_fn({
             let calls = calls.clone();
             move |input: ConnectRequest| {
-                let server = servers[calls.fetch_add(1, Ordering::SeqCst)].clone();
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                let server = servers[attempt].clone();
                 async move {
+                    if let Some(native) = native {
+                        assert!(
+                            input
+                                .connector_target()
+                                .unwrap()
+                                .socket_address()
+                                .unwrap()
+                                .eq_exact(&native)
+                        );
+                        if attempt == 0 {
+                            input
+                                .extensions()
+                                .insert(ConnectorTarget::Authority(native.with_port(444).into()));
+                        }
+                    }
                     let (client, server_io) = tokio::io::duplex(65536);
                     tokio::spawn(async move {
                         drop(rama_boring_tokio::accept(&server, server_io).await);
@@ -539,8 +560,11 @@ async fn connector_retries_authenticated_rejection_once_on_fresh_transport() {
             base.set_server_verify(ServerVerifyMode::Disable);
         }
         let input = ConnectRequest::new("origin.example:443".parse().unwrap());
+        if let Some(native) = native {
+            input.extensions().insert(ConnectorTarget::Socket(native));
+        }
         input.extensions().insert(TargetEchConfig::new(
-            input.authority.clone(),
+            input.connector_authority().unwrap(),
             Bytes::from_static(ECH_CONFIG_LIST),
         ));
         if !insecure {
@@ -653,9 +677,9 @@ async fn relay_consumes_endpoint_ech_and_enforces_required_before_io() {
         let (client, ingress) = tokio::io::duplex(65536);
         let (egress, mut upstream) = tokio::io::duplex(65536);
         let ingress = ServiceInput::new(ingress);
-        ingress
-            .extensions()
-            .insert(ConnectorTarget(format!("{ORIGIN}:443").parse().unwrap()));
+        ingress.extensions().insert(ConnectorTarget::Authority(
+            format!("{ORIGIN}:443").parse().unwrap(),
+        ));
         let mut list = (SERVER_ECH_CONFIG.len() as u16).to_be_bytes().to_vec();
         list.extend_from_slice(SERVER_ECH_CONFIG);
         ingress.extensions().insert(TargetEchConfig::new(
@@ -798,7 +822,9 @@ async fn relay_rejection_ends_the_single_stream_without_retry() {
     let (egress, upstream) = tokio::io::duplex(65536);
     let ingress = ServiceInput::new(ingress);
     let target: HostWithPort = format!("{ORIGIN}:443").parse().unwrap();
-    ingress.extensions().insert(ConnectorTarget(target.clone()));
+    ingress
+        .extensions()
+        .insert(ConnectorTarget::Authority(target.clone()));
     ingress.extensions().insert(TargetEchConfig::new(
         target,
         Bytes::from_static(ECH_CONFIG_LIST),

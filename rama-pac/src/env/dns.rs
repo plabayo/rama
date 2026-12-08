@@ -138,7 +138,7 @@ impl PacDnsBridge {
                     let budget = MAX_LOOKUP_ADDRESSES.saturating_sub(addresses.len());
                     let mut stream = std::pin::pin!(resolver.lookup_ipv6(domain).take(budget));
                     while let Some(Ok(ip)) = stream.next().await {
-                        addresses.push(IpAddr::V6(ip));
+                        addresses.push(IpAddr::V6(ip.ip));
                     }
                 }
             }
@@ -170,6 +170,8 @@ impl PacDnsBridge {
 
 #[cfg(test)]
 mod tests {
+    use rama_net::address::Ipv6AddrWithOptZone;
+
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -198,8 +200,8 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
-            rama_core::futures::stream::iter(self.ipv6.map(Ok))
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+            rama_core::futures::stream::iter(self.ipv6.map(|ip| Ok(ip.into())))
         }
     }
 
@@ -220,9 +222,9 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             rama_core::futures::stream::iter(
-                (0..self.0).map(|index| Ok(std::net::Ipv6Addr::from(u128::from(index)))),
+                (0..self.0).map(|index| Ok(std::net::Ipv6Addr::from(u128::from(index)).into())),
             )
         }
     }
@@ -245,9 +247,9 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             self.ipv6_lookups.fetch_add(1, Ordering::Relaxed);
-            rama_core::futures::stream::iter([Ok(std::net::Ipv6Addr::LOCALHOST)])
+            rama_core::futures::stream::iter([Ok(std::net::Ipv6Addr::LOCALHOST.into())])
         }
     }
 

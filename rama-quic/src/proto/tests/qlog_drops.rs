@@ -35,7 +35,7 @@ fn deliver_from(pair: &mut Pair, client: ConnectionHandle, packet: BytesMut, rem
         .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
             DatagramConnectionEvent {
                 now,
-                remote: crate::proto::Peer::Network(remote),
+                remote: crate::proto::Peer::from(remote),
                 local,
                 ecn: None,
                 first_decode,
@@ -193,7 +193,7 @@ fn packet_from_unrecognized_peer_is_rejected_before_authentication() {
     );
     assert_eq!(
         pair.client_conn_mut(client).remote_address(),
-        legitimate_remote
+        legitimate_remote.into()
     );
     assert!(!pair.client_conn_mut(client).is_closed());
 
@@ -362,7 +362,7 @@ fn replay_after_zero_rtt_key_discard_keeps_early_packet_type() {
         .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
             DatagramConnectionEvent {
                 now,
-                remote: crate::proto::Peer::Network(remote),
+                remote: crate::proto::Peer::from(remote),
                 local,
                 ecn: None,
                 first_decode,

@@ -262,8 +262,8 @@ impl From<&SocketAddr> for NodeId {
 impl From<SocketAddress> for NodeId {
     fn from(addr: SocketAddress) -> Self {
         Self {
-            name: NodeName::Ip(addr.ip_addr),
-            port: Some(NodePort::Num(addr.port)),
+            name: NodeName::Ip(addr.ip_addr()),
+            port: Some(NodePort::Num(addr.port())),
         }
     }
 }
@@ -271,8 +271,8 @@ impl From<SocketAddress> for NodeId {
 impl From<&SocketAddress> for NodeId {
     fn from(addr: &SocketAddress) -> Self {
         Self {
-            name: NodeName::Ip(addr.ip_addr),
-            port: Some(NodePort::Num(addr.port)),
+            name: NodeName::Ip(addr.ip_addr()),
+            port: Some(NodePort::Num(addr.port())),
         }
     }
 }

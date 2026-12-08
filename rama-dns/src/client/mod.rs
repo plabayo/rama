@@ -1,3 +1,17 @@
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    all(test, target_family = "unix")
+))]
+use std::net::{IpAddr, Ipv6Addr};
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    all(test, target_family = "unix")
+))]
+use rama_net::address::{Ipv6AddrWithOptZone, ip::has_interface_zone};
+
 pub mod resolver;
 
 mod in_flight;
@@ -135,5 +149,19 @@ pub use global::{GlobalDnsResolver, init_global_dns_resolver, try_init_global_dn
 mod chain;
 mod tuple;
 mod variant;
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    all(test, target_family = "unix")
+))]
+fn ipv6_with_interface_zone(ip: Ipv6Addr, interface: u32) -> Ipv6AddrWithOptZone {
+    let scope_id = if interface != 0 && has_interface_zone(IpAddr::V6(ip)) {
+        interface
+    } else {
+        0
+    };
+    Ipv6AddrWithOptZone::new(ip, scope_id)
+}
 
 pub mod lb;

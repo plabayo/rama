@@ -3,7 +3,6 @@
 use std::{
     fmt,
     io::{self, IoSliceMut},
-    net::IpAddr,
     num::NonZeroUsize,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -24,10 +23,7 @@ use rama_core::{
     telemetry::tracing,
 };
 use rama_net::{
-    address::{
-        HostWithPort, SocketAddress,
-        ip::{IntoCanonicalIpAddr, has_interface_zone},
-    },
+    address::{SocketAddress, ip::IntoCanonicalIpAddr as _},
     client::ConnectorTarget,
     stream::Socket,
 };
@@ -40,7 +36,7 @@ use crate::{
     DatagramCapabilities, DatagramChannelConfig, DatagramChannelSocket, DatagramError,
     DatagramIngress, DatagramMetadata, DatagramSender, DatagramSocket, RetainedDatagram,
     SendDatagram, SharedQueueBudget,
-    channel::budget::{Charge, QueueBudgets},
+    channel::budget::{AdmissionError, Charge, QueueBudgets},
     meta::validate_slots,
     sys,
 };
@@ -79,40 +75,39 @@ pub struct DemuxConfig {
 struct Addresses {
     local: SocketAddress,
     peer: SocketAddress,
-    /// The zone a link-local address is only meaningful with: the same address on
-    /// two links is two associations.
-    interface: Option<u32>,
 }
 
 impl Addresses {
-    fn new(local: SocketAddress, peer: SocketAddress, interface: Option<u32>) -> Self {
-        let local = local.into_canonical_ip_addr();
-        let peer = peer.into_canonical_ip_addr();
-        // Elsewhere the arrival interface is routing, not identity.
-        let interface = interface
-            .filter(|_| has_interface_zone(local.ip_addr) || has_interface_zone(peer.ip_addr));
+    #[inline(always)]
+    fn new(local: SocketAddress, peer: SocketAddress) -> Self {
         Self {
-            local,
-            peer,
-            interface,
+            local: local.into_canonical_ip_addr(),
+            peer: peer.into_canonical_ip_addr(),
         }
     }
 
     #[inline(always)]
-    fn reply_address(self) -> ReplyAddress {
-        ReplyAddress {
-            local: self.local,
-            zone: self
-                .interface
-                .filter(|_| has_interface_zone(self.local.ip_addr)),
-        }
+    fn interface(&self) -> Option<u32> {
+        self.local.interface_zone()
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ReplyAddress {
-    local: SocketAddress,
-    zone: Option<u32>,
+    #[inline]
+    fn needs_host_lookup(
+        &self,
+        listening: SocketAddress,
+        has_target: bool,
+        via_reply: bool,
+    ) -> bool {
+        via_reply
+            || (has_target
+                && self.local.port() == listening.port()
+                && listening.ip_addr().is_unspecified())
+    }
+
+    #[inline(always)]
+    fn reply_address(&self) -> SocketAddress {
+        self.local
+    }
 }
 
 #[derive(Debug)]
@@ -218,8 +213,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
     /// Associations addressed to one destination share its socket, which closes with the
     /// last of them and is read too, since redirection may deliver to it. The first
     /// datagram waits for a new bind and later datagrams to that destination are dropped
-    /// while the bind is pending. Destinations that require an IPv6 zone cannot
-    /// be opened by this binder. On Linux, a
+    /// while the bind is pending. Link-local destinations require a scope ID. On Linux, a
     /// [`UdpSocketFactory`](crate::UdpSocketFactory) binds such sockets when its
     /// [`SocketOptions`](rama_net::socket::SocketOptions) set `ip_transparent`,
     /// `ip_transparent_v6` and `reuse_address`.
@@ -244,7 +238,11 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         S::Sender: Clone,
         Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
     {
-        let listening = self.socket.local_addr().map_err(DatagramError::Io)?;
+        let listening = self
+            .socket
+            .local_addr()
+            .map_err(DatagramError::Io)?
+            .into_canonical_ip_addr();
         let capabilities = self.socket.capabilities();
         let bytes = self.config.bytes;
         let budgets = QueueBudgets {
@@ -289,21 +287,21 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         loop {
             let input = tokio::select! {
                 received = buffer.recv(&mut self.socket) => {
-                    let count = match received {
-                        Ok(count) => count,
+                    let batch = match received {
+                        Ok(batch) => batch,
                         Err(error) if sys::is_datagram_receive_error(&error) => {
                             tracing::trace!(%error, "ignored error of an earlier reply");
                             continue;
                         }
                         Err(error) => return Err(error),
                     };
-                    for (metadata, payload) in buffer.entries(count) {
+                    for (metadata, payload) in buffer.entries(batch) {
                         if let Err(error) = metadata.validate(payload.len()) {
                             tracing::trace!(%error, peer = %metadata.peer, "dropped invalid datagram");
                             self.drops.record(DropCause::Invalid, 1);
                             continue;
                         }
-                        self.route_counted(Packet::Borrowed(metadata, &payload[..metadata.len]), reply.as_ref(), &mut pending, &budgets, &context);
+                        self.route_counted(Packet::Borrowed { metadata, payload: &payload[..metadata.len] }, reply.as_ref(), &mut pending, &budgets, &context);
                     }
                     continue;
                 }
@@ -358,12 +356,14 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         S::Sender: Clone,
         Svc: Service<DemuxedSocket<S::Sender>, Error: Into<BoxError>> + Clone,
     {
-        let metadata = packet.metadata();
+        let &DatagramMetadata {
+            len, segment_size, ..
+        } = packet.metadata();
         if let Err(cause) = self.route(packet, reply, pending, budgets, context) {
             let count = if matches!(cause, DropCause::Invalid) {
                 1
             } else {
-                metadata.segment_count()
+                DatagramMetadata::segment_count_for(len, segment_size)
             };
             self.drops.record(cause, count);
         }
@@ -383,14 +383,20 @@ impl<S: DatagramSocket> DatagramDemux<S> {
     {
         let metadata = packet.metadata();
         let listening = context.listening;
-        let local = metadata.original_destination.unwrap_or_else(|| {
-            if metadata.local.ip_addr.is_unspecified() {
-                listening
-            } else {
-                metadata.local
-            }
-        });
-        let addresses = Addresses::new(local, metadata.peer, metadata.interface_index);
+        let local = match &packet {
+            // A reply socket's datagrams belong to the destination it serves.
+            Packet::Staged(packet) => packet
+                .bound
+                .or(metadata.original_destination)
+                .unwrap_or(metadata.local),
+            Packet::Borrowed { .. } => metadata.original_destination.unwrap_or(metadata.local),
+        };
+        let local = if metadata.original_destination.is_none() && local.ip_addr().is_unspecified() {
+            listening
+        } else {
+            local
+        };
+        let addresses = Addresses::new(local, metadata.peer);
         let ingress = {
             let registry = self.registry.try_lock().ok_or(DropCause::RegistryBusy)?;
             match registry.associations.get(&addresses) {
@@ -402,37 +408,32 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             }
         };
         if let Some(ingress) = ingress {
-            return match packet {
-                Packet::Borrowed(metadata, payload) => {
+            match packet {
+                Packet::Borrowed { metadata, payload } => {
                     ingress.deliver_validated(metadata, None, || Bytes::copy_from_slice(payload))
                 }
                 Packet::Staged(packet) => packet.deliver(&ingress),
             }
-            .map_err(DropCause::from);
+            .map_err(DropCause::from)?;
+            return Ok(());
         }
 
-        let from_listener = full_source(context.capabilities)
-            || (addresses.local.port == listening.port
-                && (addresses.local.ip_addr == listening.ip_addr.into_canonical_ip_addr()
-                    || (listening.ip_addr.is_unspecified()
-                        && context.capabilities.send_source_ip)));
-        let via_reply = matches!(packet, Packet::Staged(_)) || !from_listener;
-        if via_reply && (metadata.original_destination.is_none() || reply.is_none()) {
+        let from_listener = context.can_reply_from(listening, addresses.local);
+        let redirected = matches!(packet, Packet::Staged(_));
+        let via_reply = redirected || !from_listener;
+        if via_reply
+            && (reply.is_none() || (!redirected && metadata.original_destination.is_none()))
+        {
             return Err(DropCause::Unanswerable);
         }
 
-        let mut target = metadata
-            .original_destination
-            .map(IntoCanonicalIpAddr::into_canonical_ip_addr);
+        let mut target =
+            (via_reply || metadata.original_destination.is_some()).then_some(addresses.local);
         let needs_host = if let Some(destination) = target {
-            let same_port = destination.port == listening.port;
-            if same_port
-                && (destination.ip_addr.is_unspecified()
-                    || destination.ip_addr == listening.ip_addr.into_canonical_ip_addr())
-            {
+            if context.is_listener_destination(listening, destination) {
                 target = None;
             }
-            via_reply || (target.is_some() && same_port && listening.ip_addr.is_unspecified())
+            addresses.needs_host_lookup(listening, target.is_some(), via_reply)
         } else {
             false
         };
@@ -441,7 +442,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             return Err(DropCause::ReplyPending);
         }
         let host = if needs_host {
-            match self.host.contains(addresses.local.ip_addr) {
+            match self.host.contains(addresses.local) {
                 Ok(true) if via_reply => return Err(DropCause::RedirectedFromHost),
                 Ok(true) => {
                     target = None;
@@ -464,7 +465,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         };
         if let Some(snapshot) = host {
             return pending.start(opening, async move {
-                JobResult::Host(snapshot.wait(addresses.local.ip_addr).await)
+                JobResult::Host(snapshot.wait(addresses.local).await)
             });
         }
         self.open_or_bind(opening, reply, pending, context)
@@ -493,7 +494,7 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             JobResult::Bound(result) => {
                 let address = opening.addresses.reply_address();
                 let socket = result.map_err(|error| {
-                    tracing::debug!(%error, local = %address.local, "no datagram reply socket at destination");
+                    tracing::debug!(%error, local = %address, "no datagram reply socket at destination");
                     DropCause::NoReplySocket
                 })?;
                 let reply = reply.ok_or(DropCause::Unanswerable)?;
@@ -523,16 +524,12 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             let lease = bound.upgrade().ok_or(DropCause::ReplyPending)?;
             return self.open(opening, Some(lease), context);
         }
-        // The reply binder takes a SocketAddress, which cannot carry an IPv6 zone.
-        if has_interface_zone(address.local.ip_addr) {
-            return Err(DropCause::NoReplySocket);
-        }
         if reply.bound.len() + pending.openings.len() >= self.config.associations.get() {
             return Err(DropCause::ReplyPending);
         }
         let bind = reply.bind.clone();
         pending.start(opening, async move {
-            JobResult::Bound(bind.serve(address.local).await)
+            JobResult::Bound(bind.serve(address).await)
         })
     }
 
@@ -560,10 +557,10 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                 |lease| lease.sender.lock().clone(),
             ),
             peer: addresses.peer,
-            source: (full_source || (listener && context.listening.ip_addr.is_unspecified()))
-                .then_some(addresses.local.ip_addr),
-            source_port: full_source.then_some(addresses.local.port),
-            source_interface: addresses.interface,
+            source: (full_source || (listener && context.listening.ip_addr().is_unspecified()))
+                .then_some(addresses.local),
+            full_source,
+            source_interface: addresses.interface(),
         };
         let mut receive = context.capabilities;
         if let Some(lease) = &reply {
@@ -607,11 +604,11 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         if let Some(destination) = target {
             channel
                 .extensions()
-                .insert(ConnectorTarget(HostWithPort::from(destination)));
+                .insert(ConnectorTarget::Socket(destination));
         }
         let socket = DemuxedSocket {
             channel,
-            interface: addresses.interface,
+            interface: addresses.interface(),
             idle: IdleGuard::new(self.config.idle_timeout),
             release: Some(Release {
                 registry: self.registry.clone(),
@@ -639,26 +636,67 @@ struct ServeContext<Svc> {
     service: Svc,
 }
 
+impl<Svc> ServeContext<Svc> {
+    #[inline]
+    fn can_reply_from(&self, listening: SocketAddress, local: SocketAddress) -> bool {
+        if full_source(self.capabilities) || local == listening {
+            return true;
+        }
+        self.capabilities.send_source_ip && Self::listener_accepts_source(listening, local)
+    }
+
+    fn listener_accepts_source(listening: SocketAddress, local: SocketAddress) -> bool {
+        if listening.ip_addr().is_unspecified() {
+            return local.port() == listening.port();
+        }
+        !listening.has_scope() && listening.eq_ip_port(&local)
+    }
+
+    fn is_listener_destination(
+        &self,
+        listening: SocketAddress,
+        destination: SocketAddress,
+    ) -> bool {
+        if destination.ip_addr().is_unspecified() {
+            return destination.port() == listening.port();
+        }
+        destination == listening
+            || (!listening.ip_addr().is_unspecified()
+                && self.capabilities.send_source_ip
+                && Self::listener_accepts_source(listening, destination))
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "queue reply packets without a separate allocation"
+)]
 enum Packet<'a> {
-    Borrowed(DatagramMetadata, &'a [u8]),
+    Borrowed {
+        metadata: &'a DatagramMetadata,
+        payload: &'a [u8],
+    },
     Staged(OpeningPacket),
 }
 
 impl Packet<'_> {
     #[inline(always)]
-    fn metadata(&self) -> DatagramMetadata {
+    fn metadata(&self) -> &DatagramMetadata {
         match self {
-            Self::Borrowed(metadata, _) => *metadata,
-            Self::Staged(packet) => packet.datagram.metadata,
+            Self::Borrowed { metadata, .. } => metadata,
+            Self::Staged(packet) => &packet.datagram.metadata,
         }
     }
 
     fn stage(self, budgets: &QueueBudgets) -> Result<OpeningPacket, DropCause> {
         match self {
-            Self::Borrowed(metadata, payload) => Ok(OpeningPacket {
+            Self::Borrowed {
+                metadata, payload, ..
+            } => Ok(OpeningPacket {
                 charge: budgets.reserve(metadata.len)?,
+                bound: None,
                 datagram: RetainedDatagram {
-                    metadata,
+                    metadata: *metadata,
                     payload: Bytes::copy_from_slice(payload),
                 },
             }),
@@ -668,18 +706,17 @@ impl Packet<'_> {
 }
 
 struct OpeningPacket {
+    bound: Option<SocketAddress>,
     datagram: RetainedDatagram,
     charge: Charge,
 }
 
 impl OpeningPacket {
     #[inline(always)]
-    fn deliver(
-        self,
-        ingress: &DatagramIngress,
-    ) -> Result<(), crate::channel::budget::AdmissionError> {
-        let Self { datagram, charge } = self;
-        ingress.deliver_validated(datagram.metadata, Some(charge), || datagram.payload)
+    fn deliver(self, ingress: &DatagramIngress) -> Result<(), AdmissionError> {
+        ingress.deliver_validated(&self.datagram.metadata, Some(self.charge), || {
+            self.datagram.payload
+        })
     }
 }
 
@@ -697,7 +734,7 @@ enum JobResult<S> {
 
 struct Pending<S> {
     limit: usize,
-    destinations: HashSet<ReplyAddress>,
+    destinations: HashSet<SocketAddress>,
     openings: HashMap<Id, Opening>,
     jobs: JoinSet<JobResult<S>>,
 }
@@ -752,12 +789,13 @@ impl Release {
     fn release(&self) {
         let entry = {
             let mut registry = self.registry.lock();
+            let key = self.addresses;
             if registry
                 .associations
-                .get(&self.addresses)
+                .get(&key)
                 .is_some_and(|entry| entry.generation == self.generation)
             {
-                registry.associations.remove(&self.addresses)
+                registry.associations.remove(&key)
             } else {
                 None
             }
@@ -820,12 +858,10 @@ impl<T: DatagramSender + Clone> DemuxedSocket<T> {
 }
 
 impl<T: Send + 'static> Socket for DemuxedSocket<T> {
-    #[inline(always)]
     fn local_addr(&self) -> io::Result<SocketAddress> {
         self.channel.local_addr()
     }
 
-    #[inline(always)]
     fn peer_addr(&self) -> io::Result<SocketAddress> {
         self.channel.peer_addr()
     }
@@ -881,8 +917,8 @@ const fn full_source(capabilities: DatagramCapabilities) -> bool {
 pub struct DemuxedSender<T> {
     inner: T,
     peer: SocketAddress,
-    source: Option<IpAddr>,
-    source_port: Option<u16>,
+    source: Option<SocketAddress>,
+    full_source: bool,
     source_interface: Option<u32>,
 }
 
@@ -892,21 +928,26 @@ impl<T: DatagramSender> DatagramSender for DemuxedSender<T> {
         cx: &mut Context<'_>,
         datagram: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
-        if datagram.destination().into_canonical_ip_addr() != self.peer {
-            return Poll::Ready(Err(DatagramError::ForeignDestination(
-                datagram.destination(),
-            )));
+        let destination = datagram.destination().into_canonical_ip_addr();
+        if destination != self.peer {
+            return Poll::Ready(Err(DatagramError::ForeignDestination(destination)));
         }
         let mut datagram = *datagram;
-        if let (None, Some(source)) = (datagram.source_ip(), self.source) {
-            datagram = datagram.with_source_ip(source);
+        if let Some(source) = self.source {
+            let port = datagram
+                .source_port()
+                .or_else(|| self.full_source.then_some(source.port()));
+            if datagram.source_ip().is_none() {
+                let interface = datagram.source_interface();
+                datagram.set_source_addr(source.into_std());
+                if let Some(interface) = interface {
+                    datagram.set_source_interface(interface);
+                }
+            }
+            datagram.maybe_set_source_port(port);
         }
-        if let (None, Some(port)) = (datagram.source_port(), self.source_port) {
-            datagram = datagram.with_source_port(port);
-        }
-        // Replies on a link travel back over that link.
         if let (None, Some(interface)) = (datagram.source_interface(), self.source_interface) {
-            datagram = datagram.with_source_interface(interface);
+            datagram.set_source_interface(interface);
         }
         self.inner.poll_send(cx, &datagram)
     }

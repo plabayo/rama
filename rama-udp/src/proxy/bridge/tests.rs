@@ -14,7 +14,10 @@ use rama_core::{
     io::{Bridge, DatagramIo},
     service::service_fn,
 };
-use rama_net::{address::SocketAddress, stream::Socket as _};
+use rama_net::{
+    address::{HostWithPort, SocketAddress},
+    stream::Socket as _,
+};
 use tokio::time::timeout;
 
 use super::*;
@@ -95,7 +98,7 @@ async fn the_udp_connector_dials_the_connector_target_over_the_authority() {
     let request = ConnectRequest::new(HostWithPort::try_from("example.com:443").unwrap());
     request
         .extensions
-        .insert(ConnectorTarget(HostWithPort::from(target)));
+        .insert(ConnectorTarget::Authority(HostWithPort::from(target)));
     let EstablishedClientConnection { conn, .. } =
         UdpConnector::new().serve(request).await.unwrap();
     assert_eq!(conn.peer_addr().unwrap(), target);
@@ -150,7 +153,7 @@ async fn a_custom_connector_gets_the_extension_target_and_the_associations_exten
         let (_client, ingress) = association();
         ingress
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(7001)));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(7001)));
         ingress.extensions().insert(Marker);
         assert_eq!(
             bridge.serve(ingress).await.unwrap(),

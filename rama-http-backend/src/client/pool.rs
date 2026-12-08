@@ -40,7 +40,6 @@ use super::{
 #[cfg(feature = "quic")]
 use {
     super::h3::{Http3Coalescing, coalescing::pool_group},
-    rama_net::client::ConnectorTarget,
     rama_quic_proto::profile::QuicProfile,
     std::sync::Arc,
 };
@@ -167,9 +166,9 @@ impl ReqToConnID<ConnectRequest> for HttpConnIdentifier {
         let coalescing = pool_group(input);
         #[cfg(feature = "quic")]
         if coalescing.is_some()
-            && let Some(ConnectorTarget(target)) = &network.connector_target
+            && let Some(target) = &network.connector_target
         {
-            network.authority = target.clone().into();
+            network.authority = target.as_authority().into_owned().into();
         }
         Ok(HttpConnId {
             // A forwarded request travels on its proxy's connection, which that proxy's
@@ -601,7 +600,7 @@ mod tests {
         let secure = plaintext.fork();
         secure
             .extensions()
-            .insert(rama_net::client::ConnectorTarget(
+            .insert(rama_net::client::ConnectorTarget::Authority(
                 "alt.example:443".parse().unwrap(),
             ));
         let ids = HttpConnIdentifier::new();

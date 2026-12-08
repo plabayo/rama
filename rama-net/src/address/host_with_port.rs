@@ -284,7 +284,7 @@ impl From<&SocketAddr> for HostWithPort {
 
 impl From<SocketAddress> for HostWithPort {
     fn from(addr: SocketAddress) -> Self {
-        let SocketAddress { ip_addr, port } = addr;
+        let (ip_addr, port) = (addr.ip_addr(), addr.port());
         Self {
             host: Host::Address(ip_addr),
             port,
@@ -295,8 +295,8 @@ impl From<SocketAddress> for HostWithPort {
 impl From<&SocketAddress> for HostWithPort {
     fn from(addr: &SocketAddress) -> Self {
         Self {
-            host: Host::Address(addr.ip_addr),
-            port: addr.port,
+            host: Host::Address(addr.ip_addr()),
+            port: addr.port(),
         }
     }
 }

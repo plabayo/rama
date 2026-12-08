@@ -93,6 +93,7 @@ use rama_http_types::{
 use rama_net::address::HostRef;
 use rama_net::{
     Protocol,
+    address::HostWithPort,
     client::{
         ConnectRequest, ConnectionError, ConnectionErrorDomain, ConnectionErrorKind,
         ConnectionPolicyScope, ConnectorService, ConnectorTarget, ConnectorTransportProtocol,
@@ -333,7 +334,13 @@ pub(crate) fn dials_another_endpoint(input: &ConnectRequest) -> bool {
     input
         .extensions()
         .get_ref::<ConnectorTarget>()
-        .is_some_and(|target| target.0 != input.authority)
+        .is_some_and(|target| match target {
+            ConnectorTarget::Authority(authority) => *authority != input.authority,
+            // A zone or flow label pins the dial to that socket, whatever the authority says.
+            ConnectorTarget::Socket(address) => {
+                !address.is_plain() || HostWithPort::from(*address) != input.authority
+            }
+        })
 }
 
 /// WebSocket handshakes use HTTP: map WS/WSS to HTTP/HTTPS for learning and selection,
@@ -751,7 +758,7 @@ where
                 let attempt = input.fork();
                 attempt
                     .extensions()
-                    .insert(ConnectorTarget(candidate.target.clone()));
+                    .insert(ConnectorTarget::Authority(candidate.target.clone()));
                 if let Some(extensions) = snapshot.candidate_extensions(index) {
                     attempt.extensions().extend(extensions);
                 }

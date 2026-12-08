@@ -45,7 +45,7 @@ impl<'a> RelayErrors<'a> {
         TlsMitmRelayError::new(
             kind,
             source,
-            self.target.map(|target| target.0.clone()),
+            self.target.map(|target| target.as_authority().into_owned()),
             self.sni.cloned(),
         )
     }

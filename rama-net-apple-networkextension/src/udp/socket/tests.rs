@@ -1,7 +1,12 @@
-use std::{num::NonZeroUsize, sync::atomic::AtomicUsize, time::Duration};
+use std::{
+    net::{SocketAddr, SocketAddrV6},
+    num::NonZeroUsize,
+    sync::atomic::AtomicUsize,
+    time::Duration,
+};
 
 use parking_lot::Mutex;
-use rama_core::{error::BoxError, graceful::WeakScope, service::service_fn};
+use rama_core::{bytes::Bytes, error::BoxError, graceful::WeakScope, service::service_fn};
 use rama_udp::{
     DatagramDemux, DatagramSenderExt as _, DatagramSocketExt as _, DemuxBytes, DemuxConfig,
     DemuxedSocket,
@@ -13,8 +18,8 @@ use tokio::{
 };
 
 use super::*;
-use crate::Datagram;
-use rama_core::bytes::Bytes;
+use crate::{Datagram, tproxy::TransparentProxyFlowProtocol};
+use rama_net::address::{Host, HostWithPort};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -228,8 +233,8 @@ async fn a_reply_crosses_families_as_the_app_addressed_it() {
             .create_sender()
             .send(
                 SendDatagram::new(app, b"reply")
-                    .with_source_ip(source.ip_addr)
-                    .with_source_port(source.port),
+                    .with_source_ip(source.ip_addr())
+                    .with_source_port(source.port()),
             )
             .await
             .unwrap_or_else(|error| panic!("app {app}, source {source}: {error}"));
@@ -241,8 +246,145 @@ async fn a_reply_crosses_families_as_the_app_addressed_it() {
     }
 }
 
-/// A link-local destination is only reachable through its zone. The socket hands it on as
-/// the interface it names, and a reply names the zone of its source; none is guessed.
+#[tokio::test]
+async fn a_reply_keeps_its_source_address_across_families() {
+    let v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let v6: SocketAddr = "[::1]:443".parse().unwrap();
+    let mapped: SocketAddr = "[::ffff:127.0.0.1]:443".parse().unwrap();
+    for (app, source, expected) in [
+        (SocketAddress::local_ipv6(5000), v4, mapped),
+        (SocketAddress::local_ipv4(5000), v6, v6),
+        (SocketAddress::local_ipv6(5000), mapped, mapped),
+    ] {
+        let (flow, _incoming, written, _demands) = flow();
+        UdpFlowSocket::with_app(flow, app)
+            .create_sender()
+            .send(SendDatagram::new(app, b"reply").with_source_addr(source))
+            .await
+            .unwrap();
+        assert_eq!(written.lock()[0].peer, Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn the_public_sender_validates_reply_and_app_zones_independently() {
+    let app: SocketAddress = "[fe80::a%3]:5000".parse().unwrap();
+    let egress_peer: SocketAddress = "[fe80::b%4]:443".parse().unwrap();
+    let (flow, _incoming, written, _demands) = flow();
+    let mut sender = UdpFlowSocket::with_app(flow, app).create_sender();
+    sender
+        .send(SendDatagram::new(app, b"reply").with_source_addr(egress_peer.into_std()))
+        .await
+        .unwrap();
+    for wrong in ["[fe80::a]:5000", "[fe80::a%4]:5000"] {
+        let wrong: SocketAddress = wrong.parse().unwrap();
+        let error = sender
+            .send(SendDatagram::new(wrong, b"wrong link").with_source_addr(egress_peer.into_std()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DatagramError::ForeignDestination(address) if address == wrong));
+    }
+    let written = written.lock();
+    assert_eq!(written.len(), 1);
+    assert!(written.iter().all(
+        |datagram| datagram.peer == Some(egress_peer.into_std()) && datagram.payload == "reply"
+    ));
+}
+
+#[tokio::test]
+async fn the_flow_socket_uses_its_initial_bound_interface() {
+    let (flow, incoming, _, _) = flow();
+    let flow_meta =
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp).with_is_bound(true);
+    flow.extensions()
+        .insert(flow_meta.clone().with_local_interface_index(3));
+    let mut socket = UdpFlowSocket::new(flow);
+    socket
+        .extensions()
+        .insert(flow_meta.with_local_interface_index(4));
+    let destination: SocketAddr = "[fe80::1]:5353".parse().unwrap();
+    incoming
+        .send(Datagram::new(Bytes::from_static(b"query"), destination))
+        .await
+        .unwrap();
+
+    let mut buffer = [0; 16];
+    let metadata = socket.recv(&mut buffer).await.unwrap();
+    assert_eq!(metadata.interface_index, Some(3));
+    assert_eq!(
+        metadata.local,
+        SocketAddress::from_std(destination).with_interface_zone(3)
+    );
+}
+
+#[tokio::test]
+async fn a_bound_flow_accepts_a_reply_to_its_unzoned_link_local_app() {
+    let (flow, _incoming, written, _demands) = flow();
+    flow.extensions().insert(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp)
+            .with_is_bound(true)
+            .with_local_interface_index(3),
+    );
+    let app: SocketAddress = "[fe80::a%3]:5000".parse().unwrap();
+    let unzoned: SocketAddress = "[fe80::a]:5000".parse().unwrap();
+    let source: SocketAddr = "[fe80::b%3]:443".parse().unwrap();
+    let mut sender = UdpFlowSocket::with_app(flow, app).create_sender();
+    sender
+        .send(SendDatagram::new(unzoned, b"reply").with_source_addr(source))
+        .await
+        .unwrap();
+    assert_eq!(written.lock()[0].peer, Some(source));
+    let other_link: SocketAddress = "[fe80::a%4]:5000".parse().unwrap();
+    let error = sender
+        .send(SendDatagram::new(other_link, b"wrong link").with_source_addr(source))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DatagramError::ForeignDestination(_)));
+}
+
+#[tokio::test]
+async fn a_multicast_zone_does_not_replace_the_app_interface() {
+    let (flow, incoming, _, _) = flow();
+    let app = "[fe80::a%3]:5000".parse().unwrap();
+    let mut socket = UdpFlowSocket::with_app(flow, app);
+    let destination: SocketAddr = "[ff05::123%7]:5353".parse().unwrap();
+    incoming
+        .send(Datagram::new(Bytes::from_static(b"query"), destination))
+        .await
+        .unwrap();
+
+    let mut buffer = [0; 16];
+    let metadata = socket.recv(&mut buffer).await.unwrap();
+    assert!(!metadata.truncated);
+    assert_eq!(&buffer[..metadata.len], b"query");
+    assert_eq!(metadata.interface_index, None);
+    assert_eq!(metadata.peer, app);
+    assert_eq!(metadata.local, SocketAddress::from(destination));
+    assert_eq!(metadata.original_destination, Some(destination.into()));
+}
+
+#[tokio::test]
+async fn a_demuxed_reply_preserves_the_multicast_sources_own_zone_and_flow() {
+    let (flow, incoming, written, _) = flow();
+    let app = "[fe80::a%3]:5000".parse().unwrap();
+    let mut associations = demux(UdpFlowSocket::with_app(flow, app));
+    let mut source: SocketAddrV6 = "[ff05::123%7]:5353".parse().unwrap();
+    source.set_flowinfo(123);
+    incoming
+        .send(Datagram::new(Bytes::from_static(b"query"), source.into()))
+        .await
+        .unwrap();
+
+    let association = timeout(LIMIT, associations.recv()).await.unwrap().unwrap();
+    association
+        .create_sender()
+        .send(SendDatagram::new(app, b"reply"))
+        .await
+        .unwrap();
+    assert_eq!(written.lock()[0].peer, Some(source.into()));
+}
+
+/// Keep the native destination zone separate from the reported packet interface.
 #[tokio::test]
 async fn a_link_local_zone_survives_the_round_trip() {
     timeout(LIMIT, async {
@@ -251,24 +393,22 @@ async fn a_link_local_zone_survives_the_round_trip() {
         let app = socket.peer_addr().unwrap();
         let scoped: SocketAddr = "[fe80::1%4]:5353".parse().unwrap();
         let multicast: SocketAddr = "[ff02::fb%7]:5353".parse().unwrap();
-        for (destination, scope) in [(scoped, 4), (multicast, 7)] {
+        for destination in [scoped, multicast] {
             incoming
                 .send(Datagram::new(Bytes::from_static(b"query"), destination))
                 .await
                 .unwrap();
             let mut buffer = [0; 64];
             let metadata = socket.recv(&mut buffer).await.unwrap();
-            assert_eq!(metadata.interface_index, Some(scope), "{destination}");
+            assert_eq!(metadata.interface_index, None, "{destination}");
             assert_eq!(metadata.local, SocketAddress::from(destination));
         }
 
         let mut sender = socket.create_sender();
         // (source, interface the reply names, sent by)
-        let replies: [(&str, Option<u32>, SocketAddr); 4] = [
+        let replies: [(&str, Option<u32>, SocketAddr); 3] = [
             ("fe80::1", Some(4), "[fe80::1%4]:5353".parse().unwrap()),
             ("fe80::99", Some(7), "[fe80::99%7]:5353".parse().unwrap()),
-            // Named no zone: none is invented.
-            ("fe80::1", None, "[fe80::1]:5353".parse().unwrap()),
             // A global source has no zone, whatever the reply names.
             (
                 "2001:db8::1",
@@ -287,6 +427,17 @@ async fn a_link_local_zone_survives_the_round_trip() {
                 .await
                 .unwrap();
         }
+        let error = sender
+            .send(
+                SendDatagram::new(app, b"missing zone")
+                    .with_source_addr("[fe80::1]:5353".parse().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DatagramError::Io(error) if error.kind() == io::ErrorKind::InvalidInput)
+        );
+
         let sent_by: Vec<_> = written
             .lock()
             .iter()
@@ -362,100 +513,17 @@ async fn each_receive_asks_for_one_read() {
 }
 
 #[test]
-fn only_link_local_unicast_and_multicast_sources_need_scopes() {
+fn link_local_and_non_global_multicast_sources_use_interface_zones() {
     for address in [
-        "fe80::1", "febf::1", "ff01::1", "ff11::1", "ff02::fb", "ff12::fb", "ff32::1",
+        "fe80::1", "febf::1", "ff01::1", "ff11::1", "ff02::fb", "ff12::fb", "ff32::1", "ff05::1",
     ] {
-        assert!(needs_scope(address.parse().unwrap()), "{address}");
+        let address = SocketAddress::new(address.parse().unwrap(), 0);
+        assert!(address.is_scope_dependent(), "{address}");
     }
-    for address in [
-        "fe7f::1",
-        "fec0::1",
-        "ff05::1",
-        "ff0e::1",
-        "2001:db8::1",
-        "::1",
-    ] {
-        assert!(!needs_scope(address.parse().unwrap()), "{address}");
+    for address in ["fe7f::1", "fec0::1", "ff0e::1", "2001:db8::1", "::1"] {
+        let address = SocketAddress::new(address.parse().unwrap(), 0);
+        assert!(!address.is_scope_dependent(), "{address}");
     }
-}
-
-/// The same link-local address on two links is two destinations: each is an association
-/// of its own, and each one's replies (a multicast responder's too) go back over its link.
-#[tokio::test]
-async fn scoped_destinations_on_two_interfaces_are_distinct_associations() {
-    timeout(LIMIT, async {
-        let (flow, incoming, written, _demands) = flow();
-        let mut associations = demux(UdpFlowSocket::new(flow));
-        let destinations: [(SocketAddr, u32); 5] = [
-            ("[fe80::1%4]:443".parse().unwrap(), 4),
-            ("[fe80::1%7]:443".parse().unwrap(), 7),
-            ("[ff02::fb%7]:5353".parse().unwrap(), 7),
-            ("[ff01::123%4]:5353".parse().unwrap(), 4),
-            ("[ff01::123%7]:5353".parse().unwrap(), 7),
-        ];
-        let mut opened = Vec::new();
-        for (destination, scope) in destinations {
-            incoming
-                .send(Datagram::new(Bytes::from_static(b"query"), destination))
-                .await
-                .unwrap();
-            let mut association = timeout(Duration::from_millis(500), associations.recv())
-                .await
-                .unwrap_or_else(|_| panic!("{destination} must open an association of its own"))
-                .unwrap();
-            let mut buffer = [0; 64];
-            assert_eq!(
-                association.recv(&mut buffer).await.unwrap().interface_index,
-                Some(scope)
-            );
-            assert_eq!(association.interface_index(), Some(scope));
-            opened.push(association);
-        }
-
-        let app = opened[0].peer_addr().unwrap();
-        // The two unicast associations answer as themselves.
-        for association in &opened[..2] {
-            association
-                .create_sender()
-                .send(SendDatagram::new(app, b"answer"))
-                .await
-                .unwrap();
-        }
-        // The multicast association relays a responder's answer from its own address.
-        opened[2]
-            .create_sender()
-            .send(
-                SendDatagram::new(app, b"answer")
-                    .with_source_ip("fe80::99".parse::<IpAddr>().unwrap())
-                    .with_source_port(5353),
-            )
-            .await
-            .unwrap();
-        // Each interface-local group answers on its own interface.
-        for association in &opened[3..] {
-            association
-                .create_sender()
-                .send(SendDatagram::new(app, b"answer"))
-                .await
-                .unwrap();
-        }
-        let sent_by: Vec<_> = written
-            .lock()
-            .iter()
-            .map(|datagram| datagram.peer)
-            .collect();
-        let expected: [SocketAddr; 5] = [
-            "[fe80::1%4]:443".parse().unwrap(),
-            "[fe80::1%7]:443".parse().unwrap(),
-            "[fe80::99%7]:5353".parse().unwrap(),
-            "[ff01::123%4]:5353".parse().unwrap(),
-            "[ff01::123%7]:5353".parse().unwrap(),
-        ];
-        assert_eq!(sent_by, expected.map(Some));
-    })
-    .await
-    .unwrap();
 }
 
 /// Independent NE flows can feed one transport socket. A reply keeps its original server
@@ -463,7 +531,8 @@ async fn scoped_destinations_on_two_interfaces_are_distinct_associations() {
 #[tokio::test]
 async fn grouped_ne_flows_preserve_reply_identity_after_the_old_flow_closes() {
     timeout(LIMIT, async {
-        let destination = destination(1, 443);
+        let destination: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:443".parse().unwrap();
         let local = SocketAddress::from(destination);
         let (mut grouped, group) = rama_udp::DatagramSocketGroup::new(
             local,
@@ -503,13 +572,7 @@ async fn grouped_ne_flows_preserve_reply_identity_after_the_old_flow_closes() {
             .await
             .unwrap();
         assert_eq!(written_a.lock()[0].peer, Some(destination));
-        assert_eq!(
-            written_b.lock()[0].peer,
-            Some(SocketAddr::new(
-                IpAddr::V6("::ffff:198.51.100.1".parse().unwrap()),
-                443
-            ))
-        );
+        assert_eq!(written_b.lock()[0].peer, Some(mapped));
         assert_eq!(written_a.lock()[0].payload, b"old-reply"[..]);
         assert_eq!(written_b.lock()[0].payload, b"new-reply"[..]);
         drop(input_a);
@@ -533,6 +596,7 @@ async fn grouped_ne_flows_preserve_reply_identity_after_the_old_flow_closes() {
             .send(SendDatagram::new(app_b, b"still-replies"))
             .await
             .unwrap();
+        assert_eq!(written_b.lock()[1].peer, Some(mapped));
         assert_eq!(written_b.lock()[1].payload, b"still-replies"[..]);
         assert_eq!(written_a.lock().len(), 1);
         drop(grouped);
@@ -540,4 +604,16 @@ async fn grouped_ne_flows_preserve_reply_identity_after_the_old_flow_closes() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn the_socket_and_flow_metadata_agree_on_encoded_app_addresses() {
+    let (flow, _, _, _) = flow();
+    let endpoint = HostWithPort::new(Host::try_from("%31%32%37.0.0.1").unwrap(), 5000);
+    flow.extensions().insert(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp)
+            .with_local_endpoint(endpoint),
+    );
+    let socket = UdpFlowSocket::new(flow);
+    assert_eq!(socket.peer_addr().unwrap(), SocketAddress::local_ipv4(5000));
 }

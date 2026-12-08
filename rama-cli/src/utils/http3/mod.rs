@@ -201,8 +201,8 @@ impl HttpListeners {
                     {
                         tracing::error!(
                             %error,
-                            network.local.address = %addr.ip_addr,
-                            network.local.port = addr.port,
+                            network.local.address = %addr.ip_addr(),
+                            network.local.port = addr.port(),
                             "HTTP/3 unavailable: serving HTTP/1.1 and h2 only",
                         );
                         None

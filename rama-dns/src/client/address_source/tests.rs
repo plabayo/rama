@@ -4,7 +4,10 @@ use crate::client::{
     resolver::{BoundedDnsResolver, DnsAddresssResolverOverwrite, DnsAnswerLimitReached},
 };
 use rama_core::futures::{FutureExt as _, Stream, stream};
-use rama_net::mode::{ConnectIpMode, DnsResolveIpMode};
+use rama_net::{
+    address::Ipv6AddrWithOptZone,
+    mode::{ConnectIpMode, DnsResolveIpMode},
+};
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, Ipv6Addr},
@@ -32,10 +35,35 @@ impl DnsAddressResolver for Resolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Infallible>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        stream::iter((1..=self.count).map(|i| Ok(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i))))
+        stream::iter(
+            (1..=self.count).map(|i| Ok(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i).into())),
+        )
     }
+}
+
+#[tokio::test]
+async fn connector_source_retains_two_links_for_the_same_ipv6_address() {
+    let endpoints = [3, 4].map(|scope| Ipv6AddrWithOptZone::new("fe80::1".parse().unwrap(), scope));
+    let target = rama_net::address::HostWithPort::new(domain().into(), 443);
+    let source = rama_net::client::ConnectorTargetStream::new_endpoints(
+        target,
+        DnsAddressSource::new((endpoints[0], endpoints[1]), domain()),
+    );
+    let extensions = Extensions::new();
+    let addresses: Vec<_> = source
+        .endpoints(&extensions)
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(addresses.len(), 2);
+    assert!(
+        addresses
+            .iter()
+            .zip(endpoints)
+            .all(|(actual, expected)| actual.eq_exact(&expected.into_socket_address(443)))
+    );
 }
 
 fn domain() -> Domain {
@@ -144,8 +172,8 @@ impl DnsAddressResolver for DelayedResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Infallible>> + Send + '_ {
-        stream::iter([Ok(Ipv6Addr::LOCALHOST)])
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
+        stream::iter([Ok(Ipv6Addr::LOCALHOST.into())])
     }
 }
 
@@ -284,7 +312,7 @@ impl DnsAddressResolver for RepeatingResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Infallible>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
         stream::empty()
     }
 }
@@ -330,7 +358,7 @@ impl DnsAddressResolver for PendingResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Infallible>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
         stream::empty()
     }
 }
@@ -365,7 +393,7 @@ impl DnsAddressResolver for ErrorThenPendingResolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::iter([Err(std::io::Error::other("test DNS failure"))])
     }
 }

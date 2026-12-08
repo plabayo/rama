@@ -102,8 +102,8 @@ async fn main() {
     scope.spawn_task(async move {
         let socket_address = SocketAddress::default_ipv4(12026);
         tracing::info!(
-            network.local.address = %socket_address.ip_addr,
-            network.local.port = %socket_address.port,
+            network.local.address = %socket_address.ip_addr(),
+            network.local.port = %socket_address.port(),
             "[tcp] spawn sni router: bind and go",
         );
         TcpListener::bind_address(socket_address, weak_scope.clone())
@@ -166,8 +166,8 @@ where
 
         tracing::debug!(
             server.address = ?sni,
-            network.local.address = %fwd_interface.ip_addr,
-            network.local.port = %fwd_interface.port,
+            network.local.address = %fwd_interface.ip_addr(),
+            network.local.port = %fwd_interface.port(),
             "forward incoming connection",
         );
 
@@ -192,8 +192,8 @@ fn spawn_https_server(scope: &Scope, name: &'static str, socket_address: SocketA
     scope.spawn_task(async move {
         tracing::info!(
             host.name = %name,
-            network.local.address = %socket_address.ip_addr,
-            network.local.port = %socket_address.port,
+            network.local.address = %socket_address.ip_addr(),
+            network.local.port = %socket_address.port(),
             "[tcp] spawn https server: bind and go",
         );
         TcpListener::bind_address(socket_address, weak_scope.clone())

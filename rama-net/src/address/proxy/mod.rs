@@ -18,7 +18,7 @@ use crate::{
     transport::TransportProtocol,
     user::ProxyCredential,
 };
-use rama_utils::str::smol_str::SmolStr;
+use rama_utils::{macros::serde_str::impl_serde_str, str::smol_str::SmolStr};
 pub use template::{ProxyPathProtocolTemplate, ProxyPathTemplate, ProxyPathTemplateError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,6 +38,17 @@ pub struct ProxyAddress {
 
     /// [`ProxyCredential`] of the proxy.
     pub credential: Option<ProxyCredential>,
+}
+
+impl ProxyAddress {
+    /// Tests whether the reached proxy matches the protocol and requested endpoint.
+    #[inline]
+    pub fn matches_reached_endpoint(&self, reached: Option<&Self>) -> bool {
+        let Some(reached) = reached else {
+            return false;
+        };
+        self.protocol == reached.protocol && self.address == reached.address
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -410,8 +421,6 @@ impl Display for ProxyAddress {
         Ok(())
     }
 }
-
-use rama_utils::macros::serde_str::impl_serde_str;
 
 impl_serde_str!(display ProxyAddress);
 

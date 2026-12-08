@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::WaitForCancellationFutureOwned;
 
 use super::*;
-use crate::packet_socket::WeakPacketSender;
+use crate::packet_socket::{ReceiveEndpoints, WeakPacketSender};
 
 #[derive(Debug)]
 pub(super) struct Config {
@@ -34,7 +34,7 @@ pub(super) struct Leg {
 
 struct Reader {
     socket: UdpPacketSocket,
-    peer: SocketAddr,
+    peer: SocketAddress,
     ready: Arc<ReadyLeg>,
     waker: Waker,
     stop: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -115,7 +115,7 @@ impl Opener {
         self.queue
             .try_send(Reader {
                 socket,
-                peer,
+                peer: registration.peer,
                 waker: Waker::from(ready.clone()),
                 ready,
                 stop: Box::pin(stop.clone().cancelled_owned()),
@@ -170,7 +170,7 @@ impl Readers {
     pub(super) fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        mut dispatch: impl FnMut(SocketAddr, u64, Option<NonZeroUsize>, &[u8]),
+        mut dispatch: impl FnMut(SocketAddress, SocketAddress, u64, Option<NonZeroUsize>, &[u8]),
     ) -> bool {
         let installed = if let Poll::Ready(Some(reader)) = self.queue.poll_recv(cx) {
             let generation = reader.ready.generation;
@@ -203,10 +203,14 @@ impl Readers {
                 Poll::Pending => false,
                 Poll::Ready(Ok(1)) => {
                     let raw = &metadata[0];
-                    if let Some(payload) = complete_payload(scratch, raw)
-                        && scoped_peer(raw.addr, raw.interface_index) == reader.peer
-                    {
-                        dispatch(reader.peer, ready.generation, raw.segment_size(), payload);
+                    if let Some(payload) = complete_payload(scratch, raw) {
+                        dispatch(
+                            reader.peer,
+                            ReceiveEndpoints::peer(raw),
+                            ready.generation,
+                            raw.segment_size(),
+                            payload,
+                        );
                     }
                     // More packets can already be queued. Give other ready legs a turn first.
                     ready.wake_by_ref();

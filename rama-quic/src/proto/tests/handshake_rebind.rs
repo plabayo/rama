@@ -28,7 +28,10 @@ fn handshake_rebind_finishes_and_validates_new_path() {
         });
     }
     pair.drive_server();
-    assert_eq!(pair.server_conn_mut(server).remote_address(), original);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        original.into()
+    );
     for incoming in &packets {
         pair.server.inbound.push_back(Inbound {
             at: incoming.at,
@@ -43,10 +46,13 @@ fn handshake_rebind_finishes_and_validates_new_path() {
         incoming.from = Some(rebound);
     }
     pair.drive_server();
-    assert_eq!(pair.server_conn_mut(server).remote_address(), rebound);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        rebound.into()
+    );
     assert_eq!(
         pair.server_conn_mut(server).validated_remote_address(),
-        original
+        original.into()
     );
     assert!(!pair.server_conn_mut(server).path_validated());
     let received: u64 = packets.iter().map(|p| p.packet.len() as u64).sum();
@@ -68,14 +74,17 @@ fn handshake_rebind_finishes_and_validates_new_path() {
         });
     }
     pair.drive_server();
-    assert_eq!(pair.server_conn_mut(server).remote_address(), rebound);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        rebound.into()
+    );
     pair.drive();
     assert!(!pair.client_conn_mut(client).is_handshaking());
     assert!(!pair.server_conn_mut(server).is_handshaking());
     assert!(pair.server_conn_mut(server).path_validated());
     assert_eq!(
         pair.server_conn_mut(server).validated_remote_address(),
-        rebound
+        rebound.into()
     );
 }
 
@@ -104,14 +113,14 @@ fn handshake_rebind_initial_cannot_move_the_server() {
     pair.drive_server();
     assert_eq!(
         pair.server_conn_mut(server).remote_address(),
-        pair.client.addr
+        pair.client.addr.into()
     );
     pair.drive();
     assert!(!pair.client_conn_mut(client).is_handshaking());
     assert!(pair.server_conn_mut(server).path_validated());
     assert_eq!(
         pair.server_conn_mut(server).validated_remote_address(),
-        pair.client.addr
+        pair.client.addr.into()
     );
 }
 
@@ -138,7 +147,10 @@ fn handshake_rebind_failed_validation_does_not_validate_a_later_finished() {
             to: Some(pair.server.addr),
         });
         pair.drive_server();
-        assert_eq!(pair.server_conn_mut(server).remote_address(), rebound);
+        assert_eq!(
+            pair.server_conn_mut(server).remote_address(),
+            rebound.into()
+        );
         assert!(!pair.server_conn_mut(server).path_validated());
         // No packet sent to the spoofed address is ever delivered to the client.
         // The address challenge expires before the absolute handshake deadline.
@@ -164,7 +176,7 @@ fn handshake_rebind_failed_validation_does_not_validate_a_later_finished() {
         );
         assert_eq!(
             pair.server_conn_mut(server).validated_remote_address(),
-            original
+            original.into()
         );
         let sent: usize = pair
             .server_sent
@@ -201,7 +213,10 @@ fn handshake_rebind_is_rejected_when_migration_is_disabled() {
         });
     }
     pair.drive_server();
-    assert_eq!(pair.server_conn_mut(server).remote_address(), original);
+    assert_eq!(
+        pair.server_conn_mut(server).remote_address(),
+        original.into()
+    );
     assert!(pair.server_conn_mut(server).is_handshaking());
     assert!(!pair.server_conn_mut(server).path_validated());
     pair.server.inbound.extend(finished);
