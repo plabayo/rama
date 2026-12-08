@@ -1729,7 +1729,7 @@ mod tests {
                 async move {
                     assert_eq!(
                         input.extensions.get_ref::<ConnectorTarget>(),
-                        Some(&ConnectorTarget::Authority(proxy.address.clone())),
+                        Some(&proxy.address.clone()),
                     );
                     assert_eq!(
                         input.extensions.get_ref::<ProxyRoute>(),

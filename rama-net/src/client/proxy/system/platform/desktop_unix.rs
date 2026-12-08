@@ -1121,7 +1121,7 @@ org.gnome.system.proxy.http port 8080\n",
         .unwrap()
         .unwrap();
         let proxy = config.http.unwrap();
-        assert_eq!(proxy.address.host.to_str(), "proxy-west.example");
+        assert_eq!(proxy.address.host().to_str(), "proxy-west.example");
         let Some(ProxyCredential::Basic(basic)) = proxy.credential else {
             panic!("GNOME HTTP proxy credentials were not loaded")
         };

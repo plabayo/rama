@@ -63,7 +63,7 @@ impl PacDirective {
         };
         Some(ProxyAddress {
             protocol,
-            address: address.clone(),
+            address: address.clone().into(),
             credential: None,
         })
     }

@@ -631,7 +631,7 @@ mod tests {
 
         let proxy_address = ProxyAddress {
             protocol: ProxyProtocol::HTTP,
-            address: HostWithPort::example_domain_http(),
+            address: HostWithPort::example_domain_http().into(),
             credential: None,
         };
         request
@@ -930,7 +930,7 @@ mod tests {
                     let route = input.extensions.get_ref::<ProxyRoute>().unwrap();
                     let name = route
                         .proxy_address()
-                        .map(|proxy| proxy.address.host.to_string())
+                        .map(|proxy| proxy.address.host().to_string())
                         .unwrap_or_else(|| "DIRECT".to_owned());
                     attempts.lock().push(name.clone());
 

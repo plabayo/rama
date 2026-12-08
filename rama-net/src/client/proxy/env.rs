@@ -69,7 +69,7 @@ fn parse_proxy_environment_address(value: &str) -> Result<ProxyAddress, BoxError
     let port = port.as_u16().unwrap_or(Protocol::HTTP_PROXY_DEFAULT_PORT);
     Ok(ProxyAddress {
         protocol: ProxyProtocol::HTTP,
-        address: HostWithPort::new(host, port),
+        address: HostWithPort::new(host, port).into(),
         credential: user_info
             .and_then(|user_info| user_info.to_basic().ok())
             .map(ProxyCredential::Basic),
@@ -772,7 +772,7 @@ mod tests {
     fn proxy_host(route: Option<&ProxyRoute>) -> Option<String> {
         route
             .and_then(ProxyRoute::proxy_address)
-            .map(|address| address.address.host.to_string())
+            .map(|address| address.address.host().to_string())
     }
 
     #[test]
@@ -792,7 +792,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .address
-                .host
+                .host()
                 .to_str(),
             "proxy.example"
         );
@@ -825,14 +825,14 @@ mod tests {
         ] {
             let proxy = parse_proxy_address_env_value(Some(value)).unwrap().unwrap();
             assert_eq!(proxy.protocol, ProxyProtocol::from(protocol), "{value}");
-            assert_eq!(proxy.address.port, port, "{value}");
+            assert_eq!(proxy.address.port(), port, "{value}");
         }
 
         let proxy = parse_proxy_address_env_value(Some("user:pass@proxy.example:3128"))
             .unwrap()
             .unwrap();
         assert_eq!(proxy.protocol, ProxyProtocol::HTTP);
-        assert_eq!(proxy.address.port, 3128);
+        assert_eq!(proxy.address.port(), 3128);
         let Some(ProxyCredential::Basic(basic)) = proxy.credential else {
             panic!("expected Basic proxy credentials")
         };
@@ -846,7 +846,7 @@ mod tests {
         ] {
             let expected = value.rsplit_once(':').unwrap().1.parse::<u16>().unwrap();
             let proxy = parse_proxy_address_env_value(Some(value)).unwrap().unwrap();
-            assert_eq!(proxy.address.port, expected, "{value}");
+            assert_eq!(proxy.address.port(), expected, "{value}");
         }
     }
 

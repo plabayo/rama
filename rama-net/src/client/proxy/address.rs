@@ -332,8 +332,8 @@ where
 
         if let Some(proxy_info) = proxy_info {
             tracing::trace!(
-                server.address = %proxy_info.address.host,
-                server.port = proxy_info.address.port,
+                server.address = %proxy_info.address.host(),
+                server.port = proxy_info.address.port(),
                 "setting lazily resolved proxy address",
             );
             input
@@ -363,8 +363,8 @@ where
                     && !input.extensions().contains::<ProxyRoutes>()))
         {
             tracing::trace!(
-                server.address = %proxy_info.address.host,
-                server.port = proxy_info.address.port,
+                server.address = %proxy_info.address.host(),
+                server.port = proxy_info.address.port(),
                 "setting proxy address",
             );
             input

@@ -96,7 +96,7 @@ impl IntoCanonicalIpAddr for ProxyAddress {
     fn into_canonical_ip_addr(self) -> Self {
         Self {
             protocol: self.protocol,
-            address: self.address.into_canonical_ip_addr(),
+            address: self.address.canonicalize(),
             credential: self.credential,
         }
     }

@@ -1153,12 +1153,12 @@ fn proxy_address(proxy_kind: ProxyKind, proxy_addr: std::net::SocketAddr) -> Opt
         ProxyKind::None => return None,
         ProxyKind::Http => ProxyAddress {
             protocol: ProxyProtocol::HTTP,
-            address: HostWithPort::from(proxy_addr),
+            address: HostWithPort::from(proxy_addr).into(),
             credential: None,
         },
         ProxyKind::Socks5 => ProxyAddress {
             protocol: ProxyProtocol::SOCKS5,
-            address: HostWithPort::from(proxy_addr),
+            address: HostWithPort::from(proxy_addr).into(),
             credential: None,
         },
     };

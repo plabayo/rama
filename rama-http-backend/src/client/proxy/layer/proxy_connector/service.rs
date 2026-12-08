@@ -227,8 +227,8 @@ where
         tunnel.set_extensions(tunnel_extensions);
 
         tracing::trace!(
-            server.address = %proxy.address.host,
-            server.port = proxy.address.port,
+            server.address = %proxy.address.host(),
+            server.port = proxy.address.port(),
             "http proxy connector: tunnel established",
         );
 
@@ -1474,7 +1474,7 @@ mod tests {
                 .extensions
                 .get_ref::<ProxyRoute>()
                 .and_then(ProxyRoute::proxy_address)
-                .map(|proxy| proxy.address.clone()),
+                .and_then(|proxy| proxy.address.socket_address()),
             Some(live_addr.into()),
         );
         drop(established.conn);

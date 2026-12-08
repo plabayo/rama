@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::{DialedProxyConnection, ProxyLeg};
 use crate::{
-    address::{HostWithPort, ProxyAddress, ProxyProtocol},
+    address::{ConnectorTarget, ProxyAddress, ProxyProtocol},
     client::{
         ProxyRoute,
         pool::{ConnectionReuse, ConnectionReusePolicy, PoolPartition, ReuseKey},
@@ -45,7 +45,7 @@ struct ProxyConnectionReuse {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProxyEndpoint {
     protocol: ProxyProtocol,
-    address: HostWithPort,
+    address: ConnectorTarget,
 }
 
 impl ProxyEndpoint {
@@ -113,7 +113,7 @@ mod tests {
     use super::*;
 
     use crate::{
-        address::{HostWithPort, ProxyAddress},
+        address::{HostWithPort, ProxyAddress, SocketAddressV6},
         client::{
             ConnectRequest, ConnectorService as _, EstablishedClientConnection,
             ProxyConnectionExtensions, ProxyDialRequest, ProxyDialer,
@@ -175,6 +175,30 @@ mod tests {
             origin.insert(ProxyConnectionExtensions(bag));
         }
         origin
+    }
+
+    #[test]
+    fn proxy_and_hop_reuse_include_the_zone() {
+        let proxy = |flow_info, scope_id| {
+            let mut proxy = socks_proxy();
+            proxy.address = ConnectorTarget::Socket(
+                SocketAddressV6::new("fe80::1".parse().unwrap(), 1080, flow_info, scope_id).into(),
+            );
+            proxy
+        };
+        let a = proxy(7, 3);
+        let same = proxy(8, 3);
+        let other = proxy(7, 4);
+        let no_hops = routed_through(&a, &[]);
+        let reuse = tunnel_over(&a, &no_hops);
+        assert!(reuse.matches(&routed_through(&same, &[])));
+        assert!(!reuse.matches(&routed_through(&other, &[])));
+
+        let end = socks_proxy();
+        let via = |hop| routed_through(&end, std::slice::from_ref(hop));
+        let reuse = tunnel_over(&end, &via(&a));
+        assert!(reuse.matches(&via(&same)));
+        assert!(!reuse.matches(&via(&other)));
     }
 
     #[test]

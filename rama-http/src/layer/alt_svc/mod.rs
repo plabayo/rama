@@ -249,7 +249,7 @@ fn request_origin<B>(connection: &impl ExtensionsRef, request: &Request<B>) -> O
         } else {
             Protocol::HTTP
         };
-        return HttpOrigin::new(protocol, proxy.address.clone()).ok();
+        return HttpOrigin::new(protocol, proxy.address.as_authority().into_owned()).ok();
     }
     let protocol = match request.target_protocol()? {
         protocol if protocol == &Protocol::WS => Protocol::HTTP,

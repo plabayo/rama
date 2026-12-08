@@ -109,7 +109,7 @@ pub fn connect_udp_request(
     };
     let mut uri = String::with_capacity(96);
     uri.push_str("https://");
-    uri.push_str(&proxy.address.to_string());
+    uri.push_str(&proxy.address.as_authority().to_string());
     if template.is_connect_udp_default() {
         ProxyPathTemplate::expand_connect_udp_default_to(&mut uri, &target.host, target.port.get());
     } else {
@@ -121,7 +121,7 @@ pub fn connect_udp_request(
         .body(Body::empty())
         .map_err(|_error| ConnectUdpRequestError::InvalidUri)?;
     if version == Version::HTTP_11 {
-        let host = HeaderValue::try_from(proxy.address.to_string())
+        let host = HeaderValue::try_from(proxy.address.as_authority().to_string())
             .map_err(|_error| ConnectUdpRequestError::InvalidUri)?;
         request.headers_mut().insert(header::HOST, host);
     }

@@ -1697,7 +1697,7 @@ mod tests {
         fn http_proxy_ext() -> Extensions {
             let ext = Extensions::new();
             ext.insert(EstablishedProxyRoute::Forward(ProxyAddress {
-                address: HostWithPort::example_domain_http(),
+                address: HostWithPort::example_domain_http().into(),
                 credential: None,
                 protocol: ProxyProtocol::HTTP,
             }));
@@ -1707,7 +1707,7 @@ mod tests {
         fn http_proxy_route_ext() -> Extensions {
             let ext = Extensions::new();
             ext.insert(ProxyRoute::Proxy(ProxyAddress {
-                address: HostWithPort::example_domain_http(),
+                address: HostWithPort::example_domain_http().into(),
                 credential: None,
                 protocol: ProxyProtocol::HTTP,
             }));
@@ -1841,7 +1841,7 @@ mod tests {
         // arm — and the feature wiring it needs — is guarded by the `tls` test below.)
         let ext = Extensions::new();
         ext.insert(EstablishedProxyRoute::Forward(ProxyAddress {
-            address: HostWithPort::example_domain_http(),
+            address: HostWithPort::example_domain_http().into(),
             credential: None,
             protocol: ProxyProtocol::HTTP,
         }));
@@ -1882,7 +1882,7 @@ mod tests {
 
         let ext = Extensions::new();
         ext.insert(EstablishedProxyRoute::Forward(ProxyAddress {
-            address: HostWithPort::example_domain_http(),
+            address: HostWithPort::example_domain_http().into(),
             credential: None,
             protocol: ProxyProtocol::HTTP,
         }));

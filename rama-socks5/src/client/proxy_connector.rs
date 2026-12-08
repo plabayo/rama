@@ -398,8 +398,8 @@ where
             .conn;
 
         tracing::trace!(
-            network.peer.address = %proxy.address.host,
-            network.peer.port = proxy.address.port,
+            network.peer.address = %proxy.address.host(),
+            network.peer.port = proxy.address.port(),
             server.address = %target.host,
             server.port = target.port,
             "socks5 proxy connector: connected to proxy",
@@ -410,8 +410,8 @@ where
         match &proxy.credential {
             Some(ProxyCredential::Basic(basic)) => {
                 tracing::trace!(
-                    network.peer.address = %proxy.address.host,
-                    network.peer.port = proxy.address.port,
+                    network.peer.address = %proxy.address.host(),
+                    network.peer.port = proxy.address.port(),
                     server.address = %target.host,
                     server.port = target.port,
                     "socks5 proxy connector: continue handshake with authorisation",
@@ -420,8 +420,8 @@ where
             }
             Some(ProxyCredential::Bearer(_)) | None => {
                 tracing::trace!(
-                    network.peer.address = %proxy.address.host,
-                    network.peer.port = proxy.address.port,
+                    network.peer.address = %proxy.address.host(),
+                    network.peer.port = proxy.address.port(),
                     server.address = %target.host,
                     server.port = target.port,
                     "socks5 proxy connector: continue handshake without authorisation",
@@ -432,8 +432,8 @@ where
         match client.handshake_connect(&mut conn, &target).await {
             Ok(bind_addr) => {
                 tracing::trace!(
-                    network.peer.address = %proxy.address.host,
-                    network.peer.port = proxy.address.port,
+                    network.peer.address = %proxy.address.host(),
+                    network.peer.port = proxy.address.port(),
                     server.address = %target.host,
                     server.port = target.port,
                     %bind_addr,
