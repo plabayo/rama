@@ -2,14 +2,25 @@ use core::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    net::{Ipv6Addr, SocketAddrV6},
+    net::{IpAddr, Ipv6Addr, SocketAddrV6},
+    num::NonZeroU32,
     str::FromStr,
 };
 
 use rama_core::error::{BoxError, BoxErrorExt as _, ErrorContext as _};
 use rama_utils::macros::{generate_set_and_with, serde_str::impl_serde_str};
 
-use super::{SocketAddress, SocketAddressV6, ip::ipv6_scope_dependent};
+use super::{
+    SocketAddress, SocketAddressV6,
+    ip::{has_interface_zone, ipv6_scope_dependent},
+};
+
+/// Reject a named IPv6 zone without querying the system. Numeric zones bypass this callback.
+pub fn reject_named_zone(_: &str) -> Result<NonZeroU32, BoxError> {
+    Err(BoxError::from_static_str(
+        "named IPv6 zone requires a lookup",
+    ))
+}
 
 /// An IPv6 address with an optional numeric zone.
 /// Stored zones round-trip through text and take part in identity where applicable.
@@ -220,16 +231,40 @@ impl FromStr for Ipv6AddrWithOptZone {
 impl TryFrom<&str> for Ipv6AddrWithOptZone {
     type Error = BoxError;
 
+    #[inline]
     fn try_from(s: &str) -> Result<Self, Self::Error> {
+        Self::parse_with_zone_lookup(s, crate::address::reject_named_zone)
+    }
+}
+
+impl Ipv6AddrWithOptZone {
+    /// Parses like [`FromStr`], asking `lookup` for a zone that is not a number.
+    ///
+    /// A zone names an interface on the host that wrote it (`fe80::1%eth0`). The lookup is
+    /// only consulted for an address whose zone is an interface: link-local unicast, and
+    /// interface-local or link-local multicast.
+    pub fn parse_with_zone_lookup<E: Into<BoxError>>(
+        s: &str,
+        lookup: impl FnOnce(&str) -> Result<NonZeroU32, E>,
+    ) -> Result<Self, BoxError> {
         let Some((ip, zone)) = s.split_once('%') else {
             return Ok(Self::from_ip(s.parse().context("parse IPv6 address")?));
         };
-        let ip = ip.parse().context("parse IPv6 address")?;
-        if zone.is_empty() || !zone.bytes().all(|byte| byte.is_ascii_digit()) {
+        let ip: Ipv6Addr = ip.parse().context("parse IPv6 address")?;
+        if zone.is_empty() {
             return Err(BoxError::from_static_str("invalid IPv6 zone"));
         }
-        let scope_id = zone.parse().context("parse numeric IPv6 zone")?;
-        Ok(Self::new(ip, scope_id))
+        if zone.bytes().all(|byte| byte.is_ascii_digit()) {
+            let scope_id = zone.parse().context("parse numeric IPv6 zone")?;
+            return Ok(Self::new(ip, scope_id));
+        }
+        if !has_interface_zone(IpAddr::V6(ip)) {
+            return Err(BoxError::from_static_str(
+                "an interface name is not a zone of this IPv6 address",
+            ));
+        }
+        let scope_id = lookup(zone).map_err(Into::into)?;
+        Ok(Self::new(ip, scope_id.get()))
     }
 }
 

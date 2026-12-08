@@ -52,7 +52,7 @@ pub use user_info::{UserInfo, UserInfoRef};
 
 mod ipv6_addr_with_opt_zone;
 #[doc(inline)]
-pub use ipv6_addr_with_opt_zone::Ipv6AddrWithOptZone;
+pub use ipv6_addr_with_opt_zone::{Ipv6AddrWithOptZone, reject_named_zone};
 
 mod socket_address;
 #[doc(inline)]

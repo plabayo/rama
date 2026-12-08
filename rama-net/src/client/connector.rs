@@ -3,6 +3,7 @@ use std::{
     fmt,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroU32,
     str::FromStr,
 };
 
@@ -220,12 +221,25 @@ impl FromStr for ConnectorTarget {
     type Err = BoxError;
 
     /// Parses `host:port`; an IP literal, zoned or not, gives a socket address.
+    #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_with_zone_lookup(s, crate::address::reject_named_zone)
+    }
+}
+
+impl ConnectorTarget {
+    /// Parses like [`FromStr`], asking `lookup` for an IPv6 zone that is not a number.
+    ///
+    /// See [`SocketAddress::parse_with_zone_lookup`].
+    pub fn parse_with_zone_lookup<E: Into<BoxError>>(
+        s: &str,
+        lookup: impl FnOnce(&str) -> Result<NonZeroU32, E>,
+    ) -> Result<Self, BoxError> {
         match s.as_bytes() {
             // A bracketed future-version literal has no socket form and stays an authority.
             [b'[', b'v' | b'V', ..] => s.parse().map(Self::Authority),
             // Only a bracketed IPv6 literal can carry a zone.
-            [b'[', ..] => s.parse::<SocketAddress>().map(Self::Socket),
+            [b'[', ..] => SocketAddress::parse_with_zone_lookup(s, lookup).map(Self::Socket),
             [byte, ..] if byte.is_ascii_digit() => match s.parse::<SocketAddrV4>() {
                 Ok(address) => Ok(Self::Socket(SocketAddress::from_std(address.into()))),
                 Err(_) => s.parse().map(Self::Authority),

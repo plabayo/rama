@@ -19,6 +19,7 @@ pub struct CliCommandTcp {
     /// The target to connect to
     ///
     /// e.g. "127.0.0.1:443", "example.com:8443" or "[fe80::1%3]:443"
+    #[arg(value_parser = crate::cmd::parse_connector_target)]
     authority: ConnectorTarget,
 }
 

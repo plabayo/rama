@@ -24,6 +24,8 @@ ignored = ["bindgen", "cc"]
 
 [features]
 default = []
+# Reuse the last successful named IPv6 zone lookup on each FFI decoder thread for one minute.
+interface-index-cache = []
 # Optional [dial9] runtime telemetry support.
 #
 # `--cfg tokio_unstable` widens dial9's task coverage.

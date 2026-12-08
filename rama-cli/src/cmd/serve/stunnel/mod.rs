@@ -29,10 +29,7 @@ use rama::{
     Layer,
     error::{BoxError, ErrorContext as _},
     graceful::WeakScope,
-    net::{
-        address::{HostWithPort, SocketAddress},
-        proxy::IoForwardService,
-    },
+    net::{address::SocketAddress, client::ConnectorTarget, proxy::IoForwardService},
     tcp::{client::service::TcpConnector, proxy::IoToProxyBridgeIoLayer, server::TcpListener},
     telemetry::tracing,
     tls::boring::{
@@ -102,7 +99,8 @@ pub struct EntryNodeArgs {
     ///   localhost:8443
     ///   example.com:8443
     ///   192.168.1.100:8443
-    pub connect: HostWithPort,
+    #[arg(value_parser = crate::cmd::parse_connector_target)]
+    pub connect: ConnectorTarget,
 
     #[arg(long, conflicts_with = "insecure")]
     /// path to CA certificate bundle for server verification (PEM format)
@@ -188,7 +186,13 @@ async fn run_entry_node(scope: WeakScope, cfg: EntryNodeArgs) -> Result<(), BoxE
                 connect_authority
             );
 
-            let tcp_service = IoToProxyBridgeIoLayer::new(connect_authority)
+            let bridge = match connect_authority {
+                ConnectorTarget::Authority(authority) => IoToProxyBridgeIoLayer::new(authority),
+                ConnectorTarget::Socket(address) => {
+                    IoToProxyBridgeIoLayer::new_socket_address(address)
+                }
+            };
+            let tcp_service = bridge
                 .with_connector(
                     TlsConnectorLayer::secure()
                         .with_base_config(tls_connector_data)

@@ -5,6 +5,7 @@
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use rama_core::error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _};
@@ -407,6 +408,34 @@ impl Interface {
     #[must_use]
     pub fn device_name(&self) -> Option<super::DeviceName> {
         super::DeviceName::try_from(self.name.as_str()).ok()
+    }
+}
+
+/// Resolve an interface name to its local numeric zone.
+///
+/// This blocks the calling thread. Unix queries the interface index directly.
+/// Windows enumerates local adapters. Async services doing frequent uncached
+/// lookups should resolve names on a blocking worker at the input boundary.
+pub fn interface_index_by_name(name: &str) -> io::Result<NonZeroU32> {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; libc::IF_NAMESIZE];
+        if name.is_empty() || name.len() >= buffer.len() || name.as_bytes().contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        buffer[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: the name is NUL-terminated and lives through the call.
+        let index = unsafe { libc::if_nametoindex(buffer.as_ptr().cast()) };
+        NonZeroU32::new(index).ok_or_else(io::Error::last_os_error)
+    }
+    #[cfg(not(unix))]
+    {
+        interfaces()?
+            .into_iter()
+            .find(|interface| interface.name() == name)
+            .and_then(|interface| interface.index())
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 }
 

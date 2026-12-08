@@ -2,6 +2,7 @@ use core::{
     fmt,
     hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroU32,
     str::{FromStr, from_utf8},
 };
 
@@ -606,13 +607,27 @@ impl TryFrom<&String> for SocketAddress {
 impl TryFrom<&str> for SocketAddress {
     type Error = BoxError;
 
+    #[inline]
     fn try_from(s: &str) -> Result<Self, Self::Error> {
+        Self::parse_with_zone_lookup(s, crate::address::reject_named_zone)
+    }
+}
+
+impl SocketAddress {
+    /// Parses like [`FromStr`], asking `lookup` for an IPv6 zone that is not a number.
+    ///
+    /// See [`Ipv6AddrWithOptZone::parse_with_zone_lookup`].
+    pub fn parse_with_zone_lookup<E: Into<BoxError>>(
+        s: &str,
+        lookup: impl FnOnce(&str) -> Result<NonZeroU32, E>,
+    ) -> Result<Self, BoxError> {
         let (host, port) = split_port_from_str(s)?;
         // Only an IPv6 literal is bracketed, and only a bracketed one can carry a zone.
         if let Some(literal) = host.strip_prefix('[') {
-            let address = literal
+            let literal = literal
                 .strip_suffix(']')
-                .and_then(|literal| literal.parse::<Ipv6AddrWithOptZone>().ok())
+                .context("parse ip address from socket address")?;
+            let address = Ipv6AddrWithOptZone::parse_with_zone_lookup(literal, lookup)
                 .context("parse ip address from socket address")?;
             return Ok(Self::V6(address.with_port(port)));
         }
