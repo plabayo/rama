@@ -504,6 +504,33 @@ fn embedded_profile(user_agent: &str) -> crate::profile::model::ua::UserAgentPro
         .unwrap()
 }
 
+/// Whether the profile of `user_agent` was recorded with `version` and the TLS it runs over.
+fn records(user_agent: &str, version: Version) -> bool {
+    let profile = embedded_profile(user_agent);
+    let components = &profile.captured.as_ref().unwrap().components;
+    match version {
+        Version::HTTP_3 => components.h3.is_some() && components.tls_quic.is_some(),
+        Version::HTTP_2 => components.h2.is_some() && components.tls_tcp.is_some(),
+        _ => components.h1.is_some() && components.tls_tcp.is_some(),
+    }
+}
+
+/// How a profile refuses `version`: at the handshake, or at selection when it was recorded
+/// without the TLS of that transport.
+fn refuses(user_agent: &str, version: Version, error: &str) -> bool {
+    let transport_recorded = {
+        let profile = embedded_profile(user_agent);
+        let components = &profile.captured.as_ref().unwrap().components;
+        match version {
+            Version::HTTP_3 => components.tls_quic.is_some(),
+            _ => components.tls_tcp.is_some(),
+        }
+    };
+    error.contains(&format!(
+        "incompatible with negotiated protocol {version:?}"
+    )) || (!transport_recorded && error.contains("no profile has the required capabilities"))
+}
+
 /// Whether the profile of `user_agent` serves a request of `initiator` that the caller
 /// targets at `version`; a target is never served by another profile.
 async fn holds(user_agent: &str, initiator: RequestInitiator, version: Version) -> bool {
@@ -516,8 +543,10 @@ async fn holds(user_agent: &str, initiator: RequestInitiator, version: Version) 
             true
         }
         Err(error) => {
+            // A profile recorded without TLS or without that version cannot serve the request;
+            // one that has both is only refused for lacking the flow.
             assert!(
-                error.to_string().contains("flow"),
+                !records(user_agent, version) || error.to_string().contains("flow"),
                 "{user_agent} {initiator:?} {version:?}: {error}"
             );
             false
@@ -585,12 +614,7 @@ async fn a_negotiated_version_serves_a_navigation_only_where_its_profile_holds_o
             if !held {
                 // Refused at the handshake, before any request is drawn or sent.
                 let error = emitted.unwrap_err().to_string();
-                assert!(
-                    error.contains(&format!(
-                        "incompatible with negotiated protocol {version:?}"
-                    )),
-                    "{context}: {error}"
-                );
+                assert!(refuses(&user_agent, version, &error), "{context}: {error}");
                 continue;
             }
             let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -626,12 +650,7 @@ async fn an_alternative_serves_a_navigation_only_where_its_profile_holds_one() {
             let context = format!("{user_agent} {version:?}");
             if !held {
                 let error = emitted.unwrap_err().to_string();
-                assert!(
-                    error.contains(&format!(
-                        "incompatible with negotiated protocol {version:?}"
-                    )),
-                    "{context}: {error}"
-                );
+                assert!(refuses(&user_agent, version, &error), "{context}: {error}");
                 continue;
             }
             let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
