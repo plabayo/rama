@@ -132,6 +132,10 @@ fn assert_negotiated_tls(page: &str, alpn: &str) {
 }
 
 fn assert_report_identity_and_sections(response: &str) {
+    assert_eq!(
+        response.matches(r#"<table id="request-headers">"#).count(),
+        1
+    );
     let identity = response
         .lines()
         .find_map(|line| {

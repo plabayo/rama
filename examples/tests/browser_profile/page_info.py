@@ -12,14 +12,13 @@ class RequestTables(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.tables, self.rows, self.cells, self.text = [], None, None, None
-        self.headings, self.heading, self.heading_text = [], None, None
+        self.table_ids = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "h2":
-            self.heading_text = []
-        elif tag == "table":
+        if tag == "table":
             if self.rows is not None:
                 raise ValueError("nested page table")
+            self.table_ids.append(dict(attrs).get("id"))
             self.rows = []
         elif self.rows is not None and tag == "tr":
             self.cells = []
@@ -27,16 +26,11 @@ class RequestTables(HTMLParser):
             self.text = []
 
     def handle_data(self, text):
-        if self.heading_text is not None:
-            self.heading_text.append(text)
         if self.text is not None:
             self.text.append(text)
 
     def handle_endtag(self, tag):
-        if tag == "h2" and self.heading_text is not None:
-            self.heading = "".join(self.heading_text)
-            self.heading_text = None
-        elif tag == "td" and self.text is not None:
+        if tag == "td" and self.text is not None:
             self.cells.append("".join(self.text))
             self.text = None
         elif tag == "tr" and self.cells is not None:
@@ -44,7 +38,6 @@ class RequestTables(HTMLParser):
             self.cells = None
         elif tag == "table" and self.rows is not None:
             self.tables.append(self.rows)
-            self.headings.append(self.heading)
             self.rows = None
 
 
@@ -102,8 +95,8 @@ def request_headers(page):
     parser.close()
     candidates = [
         table
-        for heading, table in zip(parser.headings, parser.tables)
-        if heading == "🚗 Http Headers"
+        for table_id, table in zip(parser.table_ids, parser.tables)
+        if table_id == "request-headers"
     ]
     if len(candidates) != 1 or parser.rows is not None:
         raise ValueError("missing or ambiguous native Http Headers table")

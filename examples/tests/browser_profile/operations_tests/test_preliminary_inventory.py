@@ -44,9 +44,9 @@ def encoded_main_fixture(directory, *, compressed=True):
         ("Socket Address", "127.0.0.1:10000"),
     ]
 
-    def table(rows):
+    def table(rows, attributes=""):
         return (
-            "<table>"
+            f"<table{attributes}>"
             + "".join(
                 "<tr><td>"
                 + html.escape(name)
@@ -61,8 +61,8 @@ def encoded_main_fixture(directory, *, compressed=True):
     body = (
         "<h2>Request Info</h2>"
         + table(info)
-        + "<h2>🚗 Http Headers</h2>"
-        + table(regular)
+        + "<h2>Http Headers</h2>"
+        + table(regular, ' id="request-headers"')
         + '<script type="application/json" id="rama-h3-observation">'
         + json.dumps(dict(request_stream_id=head.stream))
         + "</script>"

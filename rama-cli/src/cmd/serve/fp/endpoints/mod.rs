@@ -990,16 +990,18 @@ fn render_tables(tables: Vec<Table>) -> impl IntoHtml {
     tables
         .into_iter()
         .map(|t| {
-            let rows = t
-                .rows
-                .into_iter()
-                .map(|(key, value)| tr!(td!(class = "key", key), td!(code!(value)),));
             div!(
                 class = "report-table",
                 h2!(t.title),
-                table!(rows.collect::<Vec<_>>())
+                table!(render_table_rows(t.rows))
             )
         })
+        .collect::<Vec<_>>()
+}
+
+fn render_table_rows(rows: Vec<(String, String)>) -> impl IntoHtml {
+    rows.into_iter()
+        .map(|(key, value)| tr!(td!(class = "key", key), td!(code!(value))))
         .collect::<Vec<_>>()
 }
 
