@@ -15,7 +15,7 @@ use super::{
         Initiator, ResourceType, get_akamai_h2_info, get_http_info_and_capture, get_ja4h_info,
         get_request_info, get_user_agent_info,
     },
-    State, Table, geo_report, h2_report, http3, render_tables, tls,
+    State, Table, geo_report, h2_report, http3, render_table_rows, render_tables, tls,
 };
 
 pub(super) async fn sections(
@@ -168,12 +168,14 @@ pub(super) async fn sections(
 
     let h3_data = http3::http3_observation_data(http.h3.as_ref());
     let h2 = http.h2_settings.map(h2_report);
-    let mut headers = vec![Table {
-        title: "Http Headers".to_owned(),
-        rows: http.headers,
-    }];
+    let headers = div!(
+        class = "report-table",
+        h2!("Http Headers"),
+        table!(id = "request-headers", render_table_rows(http.headers))
+    );
+    let mut fingerprints = Vec::new();
     if let Some(fp) = ja4h {
-        headers.push(Table {
+        fingerprints.push(Table {
             title: "Ja4H".to_owned(),
             rows: vec![
                 ("HTTP Client Fingerprint".to_owned(), fp.hash),
@@ -184,7 +186,7 @@ pub(super) async fn sections(
     if parts.version == Version::HTTP_2
         && let Some(fp) = get_akamai_h2_info(&parts.extensions)
     {
-        headers.push(Table {
+        fingerprints.push(Table {
             title: "Akamai h2".to_owned(),
             rows: vec![
                 ("Akamai h2 Client Fingerprint".to_owned(), fp.hash),
@@ -200,7 +202,8 @@ pub(super) async fn sections(
             h2,
             h3_data,
             h3.then(|| http3::http3_report(http.h3.as_ref())),
-            render_tables(headers),
+            headers,
+            render_tables(fingerprints),
         ),
     );
     let security = tls.map(|view| {

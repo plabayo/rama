@@ -12,7 +12,7 @@ from operations_tests.admission_fixtures import ORIGIN, admission_fixture
 
 def header_page(headers):
     return (
-        "<h2>🚗 Http Headers</h2><table>"
+        '<h2>Request headers</h2><table id="request-headers">'
         + "".join(
             "<tr><td>" + escape(name) + "</td><td>" + escape(value) + "</td></tr>"
             for name, value in headers
@@ -164,7 +164,7 @@ class ClientHintNavigationTests(unittest.TestCase):
         )
         for html in (
             page["report_html"] * 2,
-            page["report_html"].replace("🚗 Http Headers", "Other"),
+            page["report_html"].replace("request-headers", "other"),
             page["report_html"].replace("user-agent", "bad name"),
         ):
             with self.subTest(html=html), self.assertRaises(ValueError):
