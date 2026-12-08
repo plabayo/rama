@@ -133,7 +133,7 @@ mod tests {
                 Some(ResolveArg {
                     host: None,
                     port: None,
-                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr()],
                 }),
             ),
             (
@@ -141,7 +141,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::example()),
                     port: None,
-                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr()],
                 }),
             ),
             (
@@ -149,7 +149,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::example()),
                     port: Some(42),
-                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr()],
                 }),
             ),
             (
@@ -157,7 +157,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::tld_localhost()),
                     port: Some(42),
-                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr()],
                 }),
             ),
             (
@@ -165,7 +165,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::from_static("venndb.internal")),
                     port: Some(42),
-                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv4(0).ip_addr()],
                 }),
             ),
             (
@@ -173,7 +173,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::from_static("www.example.com")),
                     port: Some(8080),
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -181,7 +181,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::from_static("www.example.co.uk")),
                     port: Some(8080),
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -189,7 +189,7 @@ mod tests {
                 Some(ResolveArg {
                     host: None,
                     port: Some(8080),
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -197,7 +197,7 @@ mod tests {
                 Some(ResolveArg {
                     host: Some(Domain::from_static("www.example.com")),
                     port: None,
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -205,7 +205,7 @@ mod tests {
                 Some(ResolveArg {
                     host: None,
                     port: None,
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -213,7 +213,7 @@ mod tests {
                 Some(ResolveArg {
                     host: None,
                     port: None,
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -221,7 +221,7 @@ mod tests {
                 Some(ResolveArg {
                     host: None,
                     port: None,
-                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr],
+                    addresses: vec![SocketAddress::local_ipv6(0).ip_addr()],
                 }),
             ),
             (
@@ -230,8 +230,8 @@ mod tests {
                     host: Some(Domain::from_static("www.example.com")),
                     port: Some(8080),
                     addresses: vec![
-                        SocketAddress::local_ipv6(0).ip_addr,
-                        SocketAddress::local_ipv4(0).ip_addr,
+                        SocketAddress::local_ipv6(0).ip_addr(),
+                        SocketAddress::local_ipv4(0).ip_addr(),
                         [127, 0, 0, 2].into(),
                     ],
                 }),

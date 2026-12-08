@@ -372,7 +372,7 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
             .target_protocol()
             .is_some_and(|protocol| protocol.is_secure())
             && let Some(config) = req.extensions().get_ref::<TargetEchConfig>()
-            && let Some(target) = req.connector_target()
+            && let Some(target) = req.connector_authority()
             && config.matches_target(&target)
         {
             request.client.ech_ready = Some(

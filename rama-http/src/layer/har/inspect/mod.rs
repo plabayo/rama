@@ -222,7 +222,7 @@ fn entry_metadata(
             .metadata
             .upstream
             .get_ref::<SocketAddresses>()
-            .map(|socket| socket.peer_address.ip_addr),
+            .map(|socket| socket.peer_address.ip_addr()),
         connection: (details.summary.connection_display_id != 0)
             .then(|| details.summary.connection_display_id.to_string().into()),
         comment: Some(format!("Rama Proxy Inspector request #{}", details.summary.id).into()),

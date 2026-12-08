@@ -51,7 +51,7 @@ impl Service<ConnectRequest> for UdpConnector {
     async fn serve(&self, request: ConnectRequest) -> Result<Self::Output, Self::Error> {
         let target = request
             .connector_target()
-            .unwrap_or_else(|| request.authority.clone());
+            .unwrap_or_else(|| ConnectorTarget::Authority(request.authority.clone()));
         let peer = udp_connect_target(target, Some(&request.extensions))?;
         let conn = self
             .config
@@ -244,12 +244,13 @@ impl<S, C> DatagramToProxyBridge<S, C> {
         let target = match &self.address_provider {
             AddressProvider::Static(target) => target.clone(),
             AddressProvider::ExtensionConnectorTarget => {
-                let Some(ConnectorTarget(target)) = ingress.extensions().get_ref().cloned() else {
+                let Some(target) = ingress.extensions().get_ref::<ConnectorTarget>() else {
                     return Err(BoxError::from_static_str(
                         "datagram bridge needs a ConnectorTarget in the association's extensions",
                     ));
                 };
-                target
+                // The fork inherits the target, so the dial still sees its socket address.
+                target.as_authority().into_owned()
             }
         };
         tracing::trace!("connect the egress of a datagram association: target = {target}");

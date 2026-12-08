@@ -229,10 +229,10 @@ pub(super) async fn http_request_to_fastcgi(
     param!(cgi::SERVER_PORT, server.port);
 
     if let Some(peer) = peer {
-        param!(cgi::REMOTE_ADDR, peer.peer_address.ip_addr.to_string());
-        param!(cgi::REMOTE_PORT, peer.peer_address.port.to_string());
+        param!(cgi::REMOTE_ADDR, peer.peer_address.ip_addr().to_string());
+        param!(cgi::REMOTE_PORT, peer.peer_address.port().to_string());
         if let Some(local) = peer.local_address {
-            param!(cgi::SERVER_ADDR, local.ip_addr.to_string());
+            param!(cgi::SERVER_ADDR, local.ip_addr().to_string());
         }
     }
 

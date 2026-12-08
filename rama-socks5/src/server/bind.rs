@@ -221,8 +221,8 @@ impl Acceptor for TcpListener {
     async fn accept(self) -> Result<(Self::Stream, SocketAddress), Error> {
         let (stream, addr) = Self::accept(&self).await.map_err(Error::io)?;
         tracing::trace!(
-            network.peer.port = %addr.port,
-            network.peer.address = %addr.ip_addr,
+            network.peer.port = %addr.port(),
+            network.peer.address = %addr.ip_addr(),
             "accepted incoming TCP connection"
         );
         Ok((stream, addr))

@@ -1905,9 +1905,9 @@ final class UdpIngressStagedBatch: @unchecked Sendable {
     /// explicitly kept alive until every temporary forwarding alias has left
     /// this nonescaping scope.
     func forward(
-        to session: RamaUdpSessionHandle,
-        resolvePeer: (NWEndpoint) -> RamaUdpPeer? = ramaUdpPeer(from:),
-        onMatchedEndpoint: ((NWEndpoint) -> Void)? = nil
+        resolvePeer: (NWEndpoint) -> UdpPeerAttribution = udpPeerAttribution(from:),
+        onMatchedEndpoint: ((NWEndpoint) -> Void)? = nil,
+        send: (Data, RamaUdpPeer?) -> Void
     ) -> (datagrams: Int, endpoints: Int)? {
         withExtendedLifetime(self) {
             guard let payload else {
@@ -1925,13 +1925,18 @@ final class UdpIngressStagedBatch: @unchecked Sendable {
                 let endpoint = payload.endpoints.flatMap { endpoints in
                     index < endpoints.count ? endpoints[index] : nil
                 }
-                let peer = endpoint.flatMap(resolvePeer)
+                let peer: RamaUdpPeer?
+                switch endpoint.map(resolvePeer) ?? .absent {
+                case .invalid: continue
+                case .absent: peer = nil
+                case .peer(let resolved): peer = resolved
+                }
                 #if DEBUG || RAMA_TESTING
                     if peer != nil, let endpoint {
                         onMatchedEndpoint?(endpoint)
                     }
                 #endif
-                session.onClientDatagram(datagram, peer: peer)
+                send(datagram, peer)
             }
             return mismatch
         }

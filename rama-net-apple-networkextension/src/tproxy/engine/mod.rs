@@ -34,7 +34,7 @@ use rama_core::{
     rt::{IdleGuard, OwnedRuntimeHandle},
     service::Service,
 };
-use rama_net::{client::ConnectorTarget, proxy::BridgeCloseReason};
+use rama_net::proxy::BridgeCloseReason;
 use rama_utils::octets::{kib, mib};
 
 use atomic_waker::AtomicWaker;
@@ -1240,7 +1240,7 @@ impl TransparentProxyTcpSession {
 
         let paused_drain_wait =
             tcp_paused_drain_max_wait.unwrap_or(DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT);
-        let remote_endpoint = meta.remote_endpoint.clone();
+        let remote_target = meta.remote_target();
         let meta_arc = Arc::new(meta);
 
         // ── ingress stream ──
@@ -1268,8 +1268,8 @@ impl TransparentProxyTcpSession {
         // the flow runs in its scope, as inputs of the TCP and QUIC servers do
         attach_scope(ingress_stream.extensions(), &flow_scope);
         ingress_stream.extensions().insert_arc(meta_arc);
-        if let Some(remote) = remote_endpoint {
-            ingress_stream.extensions().insert(ConnectorTarget(remote));
+        if let Some(remote) = remote_target {
+            ingress_stream.extensions().insert(remote);
         }
         // Service-initiated hand-off back to Swift; see [`PromoteHandle`].
         // The handle is backed by the session's `PromoteRegistry` so
@@ -2258,8 +2258,8 @@ where
     // the flow runs in its scope, as inputs of the TCP and QUIC servers do
     attach_scope(flow.extensions(), &flow_scope);
     flow.extensions().insert_arc(meta_arc.clone());
-    if let Some(remote) = meta_arc.remote_endpoint.clone() {
-        flow.extensions().insert(ConnectorTarget(remote));
+    if let Some(remote) = meta_arc.remote_target() {
+        flow.extensions().insert(remote);
     }
 
     // Service task waits for activation; calls closed_sink when done.

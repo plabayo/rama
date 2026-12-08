@@ -152,18 +152,24 @@ impl SocketInfo {
         *self.0.lock()
     }
 
-    /// The connection moved to another path. Returns whether its addresses changed.
+    /// Record the current addresses and return whether the endpoint identity changed.
     pub fn set_current(&self, local_addr: Option<SocketAddress>, peer_addr: SocketAddress) -> bool {
         let current = SocketAddresses {
             local_address: local_addr,
             peer_address: peer_addr,
         };
         let mut addresses = self.0.lock();
-        if *addresses == current {
+        let same_local = match (addresses.local_address, local_addr) {
+            (Some(previous), Some(local)) => previous.eq_exact(&local),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_local && addresses.peer_address.eq_exact(&peer_addr) {
             return false;
         }
+        let changed = *addresses != current;
         *addresses = current;
-        true
+        changed
     }
 
     /// The [`SocketInfo`] of the connection `extensions` arrived on, never an outbound
@@ -226,6 +232,17 @@ mod tests {
                 peer_address: peer,
             }
         );
+    }
+
+    #[test]
+    fn current_path_records_the_latest_observation() {
+        let local = SocketAddress::local_ipv6(443);
+        let native = SocketAddress::from_std("[::1%3]:1234".parse().unwrap());
+        let next = SocketAddress::local_ipv6(1234);
+        let info = SocketInfo::new(Some(local), native);
+
+        assert!(!info.set_current(Some(local), next));
+        assert!(info.peer_addr().eq_exact(&next));
     }
 
     fn view(peer: &str) -> Extensions {

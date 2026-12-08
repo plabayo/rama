@@ -96,7 +96,7 @@ async fn main() {
     ] {
         // a proxied host is never resolved locally (the proxy is dialled
         // instead), so the body proves which path the request took
-        let uri = format!("http://{host}:{}/", ORIGIN_ADDRESS.port);
+        let uri = format!("http://{host}:{}/", ORIGIN_ADDRESS.port());
         let body = client
             .serve(Request::get(uri).body(Body::empty()).unwrap())
             .await

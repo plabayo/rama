@@ -688,14 +688,6 @@ fn default_bind() -> SocketAddress {
     SocketAddress::local_ipv4(8080)
 }
 
-fn bind_addresses_overlap(left: std::net::SocketAddr, right: std::net::SocketAddr) -> bool {
-    let left_ip = left.ip();
-    let right_ip = right.ip();
-    left.port() == right.port()
-        && left_ip.is_ipv4() == right_ip.is_ipv4()
-        && (left_ip == right_ip || left_ip.is_unspecified() || right_ip.is_unspecified())
-}
-
 #[derive(Debug, Clone)]
 struct MitmTargetPolicyService<I, P> {
     inspect: I,
@@ -797,8 +789,10 @@ fn observe_target(
     let Some(connection) = extensions.get_ref::<ControlConnection>() else {
         return;
     };
-    let target = extensions.get_ref::<rama::net::client::ConnectorTarget>();
-    let host = sni.or_else(|| target.as_ref().map(|t| &t.0.host));
+    let target = extensions
+        .get_ref::<rama::net::client::ConnectorTarget>()
+        .map(rama::net::client::ConnectorTarget::as_authority);
+    let host = sni.or_else(|| target.as_deref().map(|target| &target.host));
     if let Some(host) = host {
         control.observe(
             connection,
@@ -1726,7 +1720,7 @@ async fn run_with_dashboard_token(
         dashboard_auth_token.clone(),
     ) && !bound
         .iter()
-        .any(|(_, address, _, _)| bind_addresses_overlap(*address, ui_address.into()))
+        .any(|(_, address, _, _)| SocketAddress::from(*address).overlaps(&ui_address))
     {
         let listener = TcpListener::build(scope.clone())
             .bind_address(ui_address)
@@ -1797,8 +1791,8 @@ async fn run_with_dashboard_token(
             };
             (matcher, service)
         });
-        let dashboard_here = mitm_address
-            .is_some_and(|address| bind_addresses_overlap(address.into(), local_address));
+        let dashboard_here =
+            mitm_address.is_some_and(|address| address.overlaps(&local_address.into()));
         let plain_http_route = http_enabled || dashboard_here;
         let proxy_client = new_proxy_client(ProxyClientConfig {
             scope: scope.clone(),
@@ -2087,7 +2081,7 @@ async fn bind_proxy_listener(
         Ok::<_, BoxError>((listener, endpoint))
     };
 
-    let (listener, endpoint) = if address.port != 0 || masque_tls.is_none() {
+    let (listener, endpoint) = if address.port() != 0 || masque_tls.is_none() {
         bind(address).await?
     } else {
         // TCP and UDP have their own reserved ranges (Windows), so neither allocator's
@@ -2096,7 +2090,7 @@ async fn bind_proxy_listener(
         let mut attempt = 1;
         loop {
             let port = rng.next_range(49152..65536) as u16;
-            match bind(SocketAddress::new(address.ip_addr, port)).await {
+            match bind(address.with_port(port)).await {
                 Ok(bound) => break bound,
                 Err(error) if attempt < EPHEMERAL_MASQUE_BIND_ATTEMPTS && bind_conflict(&error) => {
                     attempt += 1;
@@ -2354,12 +2348,9 @@ fn request_targets_dashboard(request: &Request, dashboard_address: SocketAddress
     if request.method() == Method::CONNECT {
         return false;
     }
-    let dashboard_address: std::net::SocketAddr = dashboard_address.into();
-    let local_address = SocketInfo::ingress(request.extensions())
-        .and_then(SocketInfo::local_addr)
-        .map(Into::<std::net::SocketAddr>::into);
-    if !dashboard_address.ip().is_unspecified()
-        && local_address.is_none_or(|local_address| local_address != dashboard_address)
+    let local_address = SocketInfo::ingress(request.extensions()).and_then(SocketInfo::local_addr);
+    if !dashboard_address.ip_addr().is_unspecified()
+        && local_address.is_none_or(|local_address| dashboard_address != local_address)
     {
         return false;
     }
@@ -2381,14 +2372,16 @@ fn request_targets_dashboard(request: &Request, dashboard_address: SocketAddress
         || local_address.is_some_and(|address| authority_targets_socket(authority.view(), address))
 }
 
-fn authority_targets_socket(authority: AuthorityRef<'_>, address: std::net::SocketAddr) -> bool {
+fn authority_targets_socket(authority: AuthorityRef<'_>, address: SocketAddress) -> bool {
     if authority.port_u16().unwrap_or(80) != address.port() {
         return false;
     }
     match authority.host().try_as_ip() {
-        Ok(ip) => ip == address.ip() || (address.ip().is_unspecified() && ip.is_loopback()),
+        Ok(ip) => {
+            ip == address.ip_addr() || (address.ip_addr().is_unspecified() && ip.is_loopback())
+        }
         Err(_) => {
-            address.ip().is_loopback()
+            address.ip_addr().is_loopback()
                 && authority.host().to_str().eq_ignore_ascii_case("localhost")
         }
     }

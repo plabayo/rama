@@ -245,7 +245,7 @@ impl<E> QuicConnector<E> {
         let extensions = tls.as_extensions();
         let (requirement, _) = EchRequirement::effective(extensions)
             .map_err(|error| ConnectionError::local(error, InvalidInput))?;
-        let target = input.connector_target().ok_or_else(|| {
+        let target = input.connector_authority().ok_or_else(|| {
             ConnectionError::local(
                 BoxError::from_static_str("QUIC connector target is missing"),
                 InvalidInput,
@@ -292,7 +292,7 @@ impl<E> QuicConnector<E> {
         )
     ))]
     async fn prepare(&self, input: &ConnectRequest) -> Result<Prepared, ConnectionError> {
-        let target = input.connector_target().ok_or_else(|| {
+        let target = input.connector_authority().ok_or_else(|| {
             ConnectionError::local(
                 BoxError::from_static_str("QUIC connector target is missing"),
                 InvalidInput,
@@ -317,7 +317,8 @@ impl<E> QuicConnector<E> {
             } else {
                 Unavailable
             };
-        tls.as_extensions().insert(ConnectorTarget(target.clone()));
+        tls.as_extensions()
+            .insert(ConnectorTarget::Authority(target.clone()));
         let peer = match tls.as_extensions().get_ref::<ServerName>() {
             Some(name) => name.clone(),
             None => ServerName::try_from(&input.authority.host).map_err(|_error| {
@@ -672,7 +673,8 @@ where
                 InvalidInput,
             )
         })?;
-        let preparation = PreparationState::install(self, &attempt, target.clone(), prepared);
+        let preparation =
+            PreparationState::install(self, &attempt, target.as_authority().into_owned(), prepared);
         let EstablishedClientConnection {
             conn: endpoint,
             input: connected,
@@ -695,7 +697,7 @@ where
             .extensions()
             .get_arc::<ConnectionAttempt>()
             .unwrap_or_default();
-        let target = Arc::new(ConnectorTarget(target));
+        let target = Arc::new(target);
         connected.extensions().insert_arc(target.clone());
         let prepared = preparation.finish(&connected).await?;
         let (_endpoint, connection) = self
@@ -723,12 +725,19 @@ where
         input: &ConnectRequest,
         prepared: &Arc<Prepared>,
     ) -> Result<Connected, ConnectionError> {
-        let target = input.connector_target().ok_or_else(|| {
+        let selected = input.connector_target().ok_or_else(|| {
             ConnectionError::local(
                 BoxError::from_static_str("QUIC connector target is missing"),
                 InvalidInput,
             )
         })?;
+        let native_target = match selected {
+            ConnectorTarget::Socket(address) => Some(address),
+            ConnectorTarget::Authority(_) => None,
+        };
+        let selected = Arc::new(selected);
+        let selected = &selected;
+        let target = selected.as_authority().into_owned();
         let attempt = input
             .extensions()
             .get_arc::<ConnectionAttempt>()
@@ -742,7 +751,7 @@ where
                 let request = input.fork();
                 request
                     .extensions()
-                    .insert(ConnectorTarget(HostWithPort::from(address)));
+                    .insert(ConnectorTarget::Socket(address.into()));
                 let preparation =
                     PreparationState::install(self, &request, target.clone(), prepared.clone());
                 // Erased: a deep endpoint connector stack would otherwise overflow the
@@ -753,9 +762,8 @@ where
                     conn: endpoint,
                     input: connected,
                 } = connect.await?;
-                // Endpoint routing must not replace the physical TLS service target.
-                let target = Arc::new(ConnectorTarget(target.clone()));
-                connected.extensions().insert_arc(target.clone());
+                // Preserve the physical TLS service target through endpoint routing.
+                let target = connected.extensions().insert_arc(selected.clone());
                 let prepared = preparation.finish(&connected).await?;
                 let endpoint = endpoint.ready(&connected).await?;
                 let (endpoint, connection) = self.dial(endpoint, address.into(), &prepared).await?;
@@ -781,12 +789,11 @@ where
             let ip = mode
                 .validate_ip(ip)
                 .map_err(|error| ConnectionError::local(error, InvalidInput))?;
-            race_connect(
-                stream::once(async move { Ok(SocketAddr::new(ip, target.port)) }),
-                1,
-                dial,
-            )
-            .await
+            let address = native_target.map_or_else(
+                || SocketAddr::new(ip, target.port),
+                |address| address.with_ip(ip).into_std(),
+            );
+            race_connect(stream::once(async move { Ok(address) }), 1, dial).await
         } else {
             let _domain = target.host.try_as_domain().map_err(|_error| {
                 ConnectionError::local(
@@ -809,10 +816,10 @@ where
             // Resolution policy chooses which records to query; connection
             // policy independently constrains every result, including custom
             // candidate sources and IPv4-mapped IPv6 answers.
-            let addresses = candidates.stream(input.extensions()).map(|result| {
-                result.and_then(|ip| {
-                    mode.validate_ip(ip)
-                        .map(|ip| SocketAddr::new(ip, target.port))
+            let addresses = candidates.endpoints(input.extensions()).map(|result| {
+                result.and_then(|address| {
+                    mode.validate_ip(address.ip_addr())
+                        .map(|ip| address.with_ip(ip).with_port(target.port).into_std())
                         .map_err(|error| ConnectionError::local(error, InvalidInput).into())
                 })
             });
@@ -840,7 +847,7 @@ where
         ConnectionError,
     > {
         self.check_attempt_policy(input)?;
-        let target = input.connector_target().ok_or_else(|| {
+        let target = input.connector_authority().ok_or_else(|| {
             ConnectionError::local(
                 BoxError::from_static_str("QUIC connector target is missing"),
                 InvalidInput,
@@ -906,7 +913,7 @@ where
             Ok(established) => Ok(established),
             Err(error) => {
                 if let Some(retry) = error.find_cause::<EchRetryConfig>()
-                    && let Some(target) = input.connector_target()
+                    && let Some(target) = input.connector_authority()
                 {
                     // Fresh QUIC connection, within this same caller deadline.
                     // ECH preparation disables early data, so nothing is replayed.

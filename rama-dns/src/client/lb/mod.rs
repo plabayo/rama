@@ -10,9 +10,12 @@
 //! Example use case: rotating GPRC requests between different IPs of
 //! a headless service.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use crate::client::{GlobalDnsResolver, resolver::DnsAddressResolver};
+use crate::client::{
+    GlobalDnsResolver,
+    resolver::{DnsAddressResolver, ResolvedIpAddr},
+};
 use rama_core::{
     Layer, Service,
     error::{BoxError, ErrorContext},
@@ -20,10 +23,7 @@ use rama_core::{
     telemetry::tracing,
 };
 use rama_net::{
-    ConnectorTargetInputExt,
-    address::{Host, HostWithPort},
-    client::ConnectorTarget,
-    mode::DnsResolveIpMode,
+    ConnectorTargetInputExt, address::Host, client::ConnectorTarget, mode::DnsResolveIpMode,
 };
 use rama_utils::collections::NonEmptyVec;
 use tokio::time::Instant;
@@ -140,7 +140,7 @@ where
 pub struct HostResolution {
     /// Resolved IPs for the host. Guaranteed non-empty by construction
     /// (the cache only stores resolutions that produced at least one IP).
-    pub ips: Arc<NonEmptyVec<IpAddr>>,
+    pub ips: Arc<NonEmptyVec<ResolvedIpAddr>>,
     /// When the resolution was last fetched
     pub fetched_at: Instant,
     /// Per-host state
@@ -223,8 +223,8 @@ where
     type Error = BoxError;
 
     async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
-        let Some(authority) = input.connector_target() else {
-            tracing::trace!("dns lb: no authority/port resolvable, skipping");
+        let Some(ConnectorTarget::Authority(authority)) = input.connector_target() else {
+            tracing::trace!("dns lb: no name to resolve, skipping");
             return self.inner.serve(input).await.map_err(Into::into);
         };
 
@@ -233,11 +233,10 @@ where
                 let entry = self.cache.lookup(&domain).await?;
                 let picked = self.picker.pick(&domain, &entry).context("pick ip")?;
                 if let Some(picked) = picked {
-                    tracing::trace!(%picked, port = authority.port, %domain, "dns lb: picked ip");
-                    input.extensions().insert(ConnectorTarget(HostWithPort::new(
-                        Host::Address(picked),
-                        authority.port,
-                    )));
+                    tracing::trace!(picked = %picked.ip_addr(), port = authority.port, %domain, "dns lb: picked ip");
+                    input
+                        .extensions()
+                        .insert(ConnectorTarget::Socket(picked.with_port(authority.port)));
                 } else {
                     tracing::debug!("dns lb: picker returned no address for {domain}");
                 }
@@ -265,15 +264,13 @@ mod tests {
         extensions::Extensions,
         futures::{Stream, stream},
     };
+    use rama_net::address::{HostWithPort, Ipv6AddrWithOptZone};
     use rama_net::{
         AuthorityInputExt, Protocol, ProtocolInputExt, TransportProtocolInputExt,
         address::{Domain, HostWithOptPort},
         transport::TransportProtocol,
     };
-    use std::{
-        convert::Infallible,
-        net::{Ipv4Addr, Ipv6Addr},
-    };
+    use std::{convert::Infallible, net::Ipv4Addr};
 
     #[derive(Clone)]
     struct StaticResolver {
@@ -293,7 +290,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::empty()
         }
     }
@@ -324,7 +321,7 @@ mod tests {
 
     #[derive(Default, Clone)]
     struct CapturingInner {
-        captured: Arc<Mutex<Vec<Option<HostWithPort>>>>,
+        captured: Arc<Mutex<Vec<Option<ConnectorTarget>>>>,
     }
 
     impl Service<FakeRequest> for CapturingInner {
@@ -332,10 +329,7 @@ mod tests {
         type Error = Infallible;
 
         async fn serve(&self, input: FakeRequest) -> Result<Self::Output, Self::Error> {
-            let target = input
-                .extensions()
-                .get_ref::<ConnectorTarget>()
-                .map(|t| t.0.clone());
+            let target = input.extensions().get_ref::<ConnectorTarget>().cloned();
             self.captured.lock().push(target);
             Ok(())
         }
@@ -404,13 +398,18 @@ mod tests {
 
         let request = req("example.com", 443);
         let manual = HostWithPort::new(Host::Address(Ipv4Addr::new(192, 168, 1, 1).into()), 8443);
-        request.extensions.insert(ConnectorTarget(manual.clone()));
+        request
+            .extensions
+            .insert(ConnectorTarget::Authority(manual.clone()));
 
         svc.serve(request).await.unwrap();
 
         let captured = inner.captured.lock();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].as_ref().unwrap(), &manual);
+        assert_eq!(
+            captured[0].as_ref().unwrap(),
+            &ConnectorTarget::Authority(manual)
+        );
     }
 
     #[tokio::test]
@@ -440,11 +439,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_balancer_publishes_both_scoped_candidates() {
+        let endpoints =
+            [3, 4].map(|scope| Ipv6AddrWithOptZone::new("fe80::1".parse().unwrap(), scope));
+        let inner = CapturingInner::default();
+        let config = DnsLoadBalancerConfig {
+            mode: DnsResolveIpMode::SingleIpV6,
+            ..DnsLoadBalancerConfig::from_parts(
+                (endpoints[0], endpoints[1]),
+                RoundRobinPicker::new(),
+            )
+        };
+        let service = DnsLoadBalancer::new(inner.clone(), config);
+        for _ in endpoints {
+            Box::pin(service.serve(req("example.com", 443)))
+                .await
+                .unwrap();
+        }
+        let targets = inner.captured.lock();
+        for (target, endpoint) in targets.iter().zip(endpoints) {
+            let address = target.as_ref().unwrap().socket_address().unwrap();
+            assert!(address.eq_exact(&endpoint.into_socket_address(443)));
+        }
+        assert_eq!(targets.len(), 2);
+    }
+
+    #[tokio::test]
     async fn picker_returning_none_does_not_set_target() {
         #[derive(Clone, Copy)]
         struct NonePicker;
         impl DnsIpPicker for NonePicker {
-            fn pick(&self, _: &Domain, _: &HostResolution) -> Result<Option<IpAddr>, BoxError> {
+            fn pick(
+                &self,
+                _: &Domain,
+                _: &HostResolution,
+            ) -> Result<Option<ResolvedIpAddr>, BoxError> {
                 Ok(None)
             }
         }

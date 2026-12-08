@@ -15,7 +15,7 @@ use rama_core::{
     futures::{Stream, async_stream::stream_fn},
     telemetry::tracing,
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use tokio::sync::mpsc;
 
 use super::{LinuxDnsResolverError, LookupEvent, NativeConfig, dns_name_from_domain};
@@ -33,8 +33,13 @@ pub(super) fn lookup_ipv6_stream(
     domain: Domain,
     timeout: Duration,
     native: NativeConfig,
-) -> impl Stream<Item = Result<LookupEvent<Ipv6Addr>, BoxError>> + Send {
-    lookup_address_stream(domain, timeout, native, lookup_addresses_impl::<Ipv6Addr>)
+) -> impl Stream<Item = Result<LookupEvent<Ipv6AddrWithOptZone>, BoxError>> + Send {
+    lookup_address_stream(
+        domain,
+        timeout,
+        native,
+        lookup_addresses_impl::<Ipv6AddrWithOptZone>,
+    )
 }
 
 fn lookup_address_stream<T, F>(
@@ -214,7 +219,7 @@ trait FromSockAddr: Sized {
     /// The caller must ensure that `addr` points to a socket address of
     /// family [`Self::FAMILY`] whose first `size_of::<Self::SockAddr>()`
     /// bytes are readable and within one allocation for the duration of the
-    /// call, with the address field initialized. `addr` need not be aligned.
+    /// call, with its native address fields initialized. `addr` need not be aligned.
     unsafe fn from_sockaddr(addr: *const Self::SockAddr) -> Self;
     fn clone_key(&self) -> Self::Key;
 }
@@ -240,20 +245,23 @@ impl FromSockAddr for Ipv4Addr {
     }
 }
 
-impl FromSockAddr for Ipv6Addr {
+impl FromSockAddr for Ipv6AddrWithOptZone {
     const FAMILY: c_int = AF_INET6;
     type SockAddr = sockaddr_in6;
     type Key = Self;
 
     unsafe fn from_sockaddr(addr: *const sockaddr_in6) -> Self {
-        let field = addr
+        let ip = addr
             .wrapping_byte_add(offset_of!(sockaddr_in6, sin6_addr))
             .cast::<in6_addr>();
-        // SAFETY: `ptr::read_unaligned`: `sin6_addr` lies within the readable
-        // `sockaddr_in6` (this function's contract), is initialized, and an
-        // `in6_addr` is a `[u8; 16]`, valid for any initialized bytes.
-        let addr = unsafe { field.read_unaligned() };
-        Self::from(addr.s6_addr)
+        let scope = addr
+            .wrapping_byte_add(offset_of!(sockaddr_in6, sin6_scope_id))
+            .cast::<u32>();
+        // SAFETY: The resolver initialized the address field of its sockaddr.
+        let ip = unsafe { ip.read_unaligned() };
+        // SAFETY: The resolver initialized the scope field of its sockaddr.
+        let scope = unsafe { scope.read_unaligned() };
+        Self::new(Ipv6Addr::from(ip.s6_addr), scope)
     }
 
     fn clone_key(&self) -> Self::Key {
@@ -273,6 +281,29 @@ impl Drop for AddrInfoGuard {
             // SAFETY: freeaddrinfo(3) frees a list returned by getaddrinfo(3):
             // the field invariant, and the guard drops once.
             unsafe { libc::freeaddrinfo(self.0) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nss_sockaddr_retains_the_observed_zone() {
+        for ip in ["fe80::1".parse::<Ipv6Addr>().unwrap(), Ipv6Addr::LOCALHOST] {
+            let native = sockaddr_in6 {
+                sin6_family: AF_INET6 as _,
+                sin6_port: 443_u16.to_be(),
+                sin6_flowinfo: 7,
+                sin6_addr: in6_addr {
+                    s6_addr: ip.octets(),
+                },
+                sin6_scope_id: 3,
+            };
+            // SAFETY: the fixture contains a complete, initialized IPv6 sockaddr.
+            let address = unsafe { Ipv6AddrWithOptZone::from_sockaddr(&raw const native) };
+            assert!(address.eq_exact(&Ipv6AddrWithOptZone::new(ip, 3)));
         }
     }
 }

@@ -153,6 +153,8 @@ macro_rules! __transparent_proxy_ffi_emit {
             $crate::ffi::tproxy::TransparentProxyTcpSessionCallbacks;
         pub type RamaTransparentProxyUdpSessionCallbacks =
             $crate::ffi::tproxy::TransparentProxyUdpSessionCallbacks;
+        pub type RamaTransparentProxyUdpSessionCallbacksV2 =
+            $crate::ffi::tproxy::TransparentProxyUdpSessionCallbacksV2;
         pub type RamaNwEgressParameters = $crate::ffi::tproxy::NwEgressParameters;
         pub type RamaTcpEgressConnectOptions = $crate::ffi::tproxy::TcpEgressConnectOptions;
         pub type RamaTransparentProxyTcpEgressCallbacks =
@@ -990,6 +992,59 @@ macro_rules! __transparent_proxy_ffi_emit {
             meta: *const RamaTransparentProxyFlowMeta,
             callbacks: RamaTransparentProxyUdpSessionCallbacks,
         ) -> RamaTransparentProxyUdpSessionResult {
+            let context = callbacks.context as usize;
+            let on_server_datagram = callbacks.on_server_datagram;
+            // SAFETY: the caller upholds the same engine, metadata and callback contract.
+            unsafe {
+                rama_new_udp_session(
+                    engine, meta, context, callbacks.on_client_read_demand, callbacks.on_server_closed,
+                    move |bytes, peer| {
+                        if let Some(callback) = on_server_datagram {
+                            let scratch = $crate::ffi::UdpPeerScratch::new(peer);
+                            callback(context as *mut ::std::ffi::c_void, bytes, scratch.as_view());
+                        }
+                    },
+                )
+            }
+        }
+
+        /// # Safety
+        ///
+        /// The engine, metadata and callbacks follow the contract of
+        /// `rama_transparent_proxy_engine_new_udp_session`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_engine_new_udp_session_v2(
+            engine: *mut RamaTransparentProxyEngine,
+            meta: *const RamaTransparentProxyFlowMeta,
+            callbacks: RamaTransparentProxyUdpSessionCallbacksV2,
+        ) -> RamaTransparentProxyUdpSessionResult {
+            let context = callbacks.context as usize;
+            let on_server_datagram = callbacks.on_server_datagram;
+            // SAFETY: the caller upholds the same engine, metadata and callback contract.
+            unsafe {
+                rama_new_udp_session(
+                    engine, meta, context, callbacks.on_client_read_demand, callbacks.on_server_closed,
+                    move |bytes, peer| {
+                        if let Some(callback) = on_server_datagram {
+                            let scratch = $crate::ffi::UdpPeerScratch::new(peer);
+                            callback(context as *mut ::std::ffi::c_void, bytes, scratch.as_view_v2());
+                        }
+                    },
+                )
+            }
+        }
+
+        /// # Safety
+        ///
+        /// The caller must uphold the engine, metadata and callback contracts.
+        unsafe fn rama_new_udp_session(
+            engine: *mut RamaTransparentProxyEngine,
+            meta: *const RamaTransparentProxyFlowMeta,
+            context: usize,
+            on_client_read_demand: Option<unsafe extern "C" fn(*mut ::std::ffi::c_void, u64)>,
+            on_server_closed: Option<unsafe extern "C" fn(*mut ::std::ffi::c_void)>,
+            on_server_datagram: impl Fn($crate::ffi::BytesView, Option<::std::net::SocketAddr>) + Send + Sync + 'static,
+        ) -> RamaTransparentProxyUdpSessionResult {
             // No config to consult: block, as declining a UDP flow can panic the kernel.
             if engine.is_null() {
                 return RamaTransparentProxyUdpSessionResult {
@@ -1033,13 +1088,6 @@ macro_rules! __transparent_proxy_ffi_emit {
                 }
             };
 
-            // Kept as an integer so the closures are `Send + Sync`; *Callbacks*
-            // lets `context` be used from any thread.
-            let context = callbacks.context as usize;
-            let on_server_datagram = callbacks.on_server_datagram;
-            let on_client_read_demand = callbacks.on_client_read_demand;
-            let on_server_closed = callbacks.on_server_closed;
-
             // SAFETY: as in `rama_transparent_proxy_get_config`.
             let engine = unsafe { &*engine };
             // Safety-usable invariant of `new_udp_session`: as for TCP, ending
@@ -1049,32 +1097,10 @@ macro_rules! __transparent_proxy_ffi_emit {
                 typed_meta,
                 ::std::sync::Arc::new(
                     move |bytes: &[u8], peer: ::std::option::Option<::std::net::SocketAddr>| {
-                        let Some(callback) = on_server_datagram else {
-                            return;
-                        };
-                        // Do NOT short-circuit on `bytes.is_empty()`: a
-                        // zero-length UDP datagram is valid per RFC 768
-                        // (DTLS heartbeats, NAT-binding probes, keep-
-                        // alives rely on them). The analogous TCP filter
-                        // is correct because an empty TCP read carries
-                        // no semantic information.
-                        let peer_scratch = $crate::ffi::UdpPeerScratch::new(peer);
-                        // SAFETY: as for TCP `on_server_bytes`; the peer view
-                        // points into `peer_scratch`, which stays unmoved and
-                        // alive across the call (`as_view` safety-usable
-                        // invariant).
-                        unsafe {
-                            callback(
-                                context as *mut ::std::ffi::c_void,
-                                $crate::ffi::BytesView {
-                                    ptr: bytes.as_ptr(),
-                                    len: bytes.len(),
-                                },
-                                peer_scratch.as_view(),
-                            );
-                        }
-                        // Keep `peer_scratch` alive past the call above.
-                        let _ = &peer_scratch;
+                        on_server_datagram(
+                            $crate::ffi::BytesView { ptr: bytes.as_ptr(), len: bytes.len() },
+                            peer,
+                        );
                     },
                 ),
                 ::std::sync::Arc::new(move |probe_id| {
@@ -1143,6 +1169,24 @@ macro_rules! __transparent_proxy_ffi_emit {
             session: *mut RamaTransparentProxyUdpSession,
             bytes: $crate::ffi::BytesView,
             peer: $crate::ffi::UdpPeerView,
+        ) {
+            // SAFETY: the v2 view borrows the same byte ranges.
+            unsafe {
+                rama_transparent_proxy_udp_session_on_client_datagram_v2(
+                    session, bytes, $crate::ffi::UdpPeerViewV2 { peer, flow_info: 0 },
+                )
+            }
+        }
+
+        /// # Safety
+        ///
+        /// The session and both views follow the contract of
+        /// `rama_transparent_proxy_udp_session_on_client_datagram`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_udp_session_on_client_datagram_v2(
+            session: *mut RamaTransparentProxyUdpSession,
+            bytes: $crate::ffi::BytesView,
+            peer: $crate::ffi::UdpPeerViewV2,
         ) {
             if session.is_null() {
                 return;

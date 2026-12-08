@@ -3,7 +3,7 @@ use std::{
     fmt,
     future::poll_fn,
     io::{self, IoSliceMut},
-    net::{SocketAddr, SocketAddrV6},
+    net::SocketAddr,
     num::NonZeroUsize,
     ops::ControlFlow,
     sync::{Arc, Weak},
@@ -13,17 +13,14 @@ use std::{
 use ahash::HashMap;
 use parking_lot::Mutex;
 use rama_core::graceful::WeakScope;
-use rama_net::address::{
-    SocketAddress,
-    ip::{IntoCanonicalIpAddr as _, has_interface_zone},
-};
+use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
 use rama_utils::octets::kib;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     DatagramActivity, DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender,
     DatagramSocket, SendDatagram, SendFailure, UdpPacketSender, UdpPacketSocket, UdpSocketConfig,
-    is_datagram_too_large, packet_socket::receive_metadata, sys,
+    is_datagram_too_large, packet_socket::ReceiveEndpoints, sys,
 };
 
 #[cfg(target_vendor = "apple")]
@@ -143,7 +140,7 @@ impl SharedPortEgress {
             unmatched: config.unmatched,
             slots: 1,
             full: false,
-            local,
+            receive: ReceiveEndpoints::new(local.into()),
             #[cfg(target_vendor = "apple")]
             connected: readers,
             _origin: origin,
@@ -195,7 +192,7 @@ impl SharedPortEgress {
     /// The caller authorizes the peer and owns ingress admission and idle policy. A new
     /// registration for the same scoped peer supersedes the older relay. Replies already
     /// on the network for an identical tuple can reach the new registration.
-    /// IPv6 peers with interface-local or link-local scope require a nonzero zone.
+    /// An IPv6 peer without a zone can use the bound interface.
     pub async fn relay(
         &self,
         mut ingress: impl DatagramSocket,
@@ -205,17 +202,13 @@ impl SharedPortEgress {
         if !self.is_live() {
             return Err(DatagramError::Closed);
         }
-        let peer = scoped_peer(peer, None);
-        if let SocketAddr::V6(peer) = peer
-            && peer.scope_id() == 0
-            && has_interface_zone((*peer.ip()).into())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "shared UDP egress requires an IPv6 zone for this peer",
-            )
-            .into());
-        }
+        let peer = peer.into_canonical_ip_addr();
+        let peer = if SocketAddress::from_std(peer).needs_interface_zone() {
+            let origin = self.origin.upgrade().ok_or(DatagramError::Closed)?;
+            origin.resolve_destination(peer.into())?.into_std()
+        } else {
+            peer
+        };
         if peer.is_ipv4() != self.local.is_ipv4() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -300,7 +293,7 @@ impl Drop for SharedPortEgress {
 
 #[derive(Debug, Default)]
 struct Routes {
-    peers: HashMap<SocketAddr, Route>,
+    peers: HashMap<SocketAddress, Route>,
     generation: u64,
 }
 
@@ -314,7 +307,7 @@ struct Route {
 
 struct Registration<'a> {
     routes: &'a Mutex<Routes>,
-    peer: SocketAddr,
+    peer: SocketAddress,
     generation: u64,
     replaced: CancellationToken,
 }
@@ -326,6 +319,7 @@ impl<'a> Registration<'a> {
         app: SocketAddress,
         activity: Option<Arc<DatagramActivity>>,
     ) -> Self {
+        let peer = SocketAddress::from_std(peer);
         let replaced = CancellationToken::new();
         let mut registry = routes.lock();
         registry.generation = registry.generation.wrapping_add(1);
@@ -371,7 +365,7 @@ struct ReplyPump<S> {
     unmatched: Option<(SocketAddress, Box<ReplyFilter>)>,
     slots: usize,
     full: bool,
-    local: SocketAddr,
+    receive: ReceiveEndpoints,
     #[cfg(target_vendor = "apple")]
     connected: Option<connected::Readers>,
     _origin: Arc<UdpPacketSender>,
@@ -384,13 +378,13 @@ impl<S: DatagramSender> ReplyPump<S> {
         #[cfg(target_vendor = "apple")]
         if let Some(readers) = &mut self.connected
             && !matches!(primary, Poll::Ready(Err(_)))
-            && readers.poll(cx, |peer, generation, stride, payload| {
+            && readers.poll(cx, |peer, observed, generation, stride, payload| {
                 dispatch(
                     &self.routes,
                     || None,
                     &mut self.to_app,
-                    peer,
-                    Some(generation),
+                    observed,
+                    Some((peer, generation)),
                     stride,
                     payload,
                 );
@@ -404,7 +398,7 @@ impl<S: DatagramSender> ReplyPump<S> {
     #[inline(always)]
     fn poll_primary(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), DatagramError>> {
         #[cfg(target_vendor = "apple")]
-        if self.local.is_ipv4() && self.unmatched.is_none() {
+        if self.receive.is_ipv4() && self.unmatched.is_none() {
             return self.poll_primary_ipv4(cx);
         }
         if self.slots == 1 {
@@ -425,7 +419,7 @@ impl<S: DatagramSender> ReplyPump<S> {
                         &self.routes,
                         || None,
                         &mut self.to_app,
-                        peer,
+                        SocketAddress::from_std(peer),
                         None,
                         None,
                         &scratch[..len],
@@ -483,15 +477,16 @@ impl<S: DatagramSender> ReplyPump<S> {
                 let Some(payload) = complete_payload(buffer, raw) else {
                     continue;
                 };
-                let peer = scoped_peer(raw.addr, raw.interface_index);
-                if peer.is_ipv4() != self.local.is_ipv4() {
+                let peer = ReceiveEndpoints::peer(raw);
+                if peer.is_ipv4() != self.receive.is_ipv4() {
                     continue;
                 }
                 dispatch(
                     &self.routes,
                     || {
                         let (app, filter) = self.unmatched.as_ref()?;
-                        filter(&receive_metadata(self.local, raw)).then_some(*app)
+                        let metadata = self.receive.metadata(raw, peer, 0);
+                        filter(&metadata).then_some(*app)
                     },
                     &mut self.to_app,
                     peer,
@@ -513,23 +508,6 @@ fn complete_payload<'a>(buffer: &'a [u8], raw: &sys::RecvMeta) -> Option<&'a [u8
     buffer.get(..raw.len)
 }
 
-fn scoped_peer(address: SocketAddr, interface: Option<u32>) -> SocketAddr {
-    let address = address.into_canonical_ip_addr();
-    match address {
-        SocketAddr::V6(v6) => {
-            let zone = if !has_interface_zone((*v6.ip()).into()) {
-                0
-            } else if v6.scope_id() != 0 {
-                v6.scope_id()
-            } else {
-                interface.unwrap_or(0)
-            };
-            SocketAddrV6::new(*v6.ip(), v6.port(), 0, zone).into()
-        }
-        SocketAddr::V4(_) => address,
-    }
-}
-
 fn with_scratch<T>(slots: usize, use_bytes: impl FnOnce(&mut [u8]) -> T) -> T {
     let len = slots * SLOT_BYTES;
     SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
@@ -549,19 +527,25 @@ fn dispatch(
     routes: &Mutex<Routes>,
     unmatched: impl FnOnce() -> Option<SocketAddress>,
     to_app: &mut impl DatagramSender,
-    peer: SocketAddr,
-    generation: Option<u64>,
+    peer: SocketAddress,
+    registration: Option<(SocketAddress, u64)>,
     stride: Option<NonZeroUsize>,
     payload: &[u8],
 ) {
+    if registration.is_some_and(|(key, _)| key != peer) {
+        return;
+    }
     let Some(registry) = routes.try_lock() else {
         return;
     };
-    let (app, activity) = match registry.peers.get(&peer) {
-        Some(route) if generation.is_none_or(|generation| generation == route.generation) => {
+    let route = registry.peers.get(&peer);
+    let (app, activity) = match route {
+        Some(route)
+            if registration.is_none_or(|(_, generation)| generation == route.generation) =>
+        {
             (route.app, route.activity.clone())
         }
-        None if generation.is_none() && !registry.peers.is_empty() => {
+        None if registration.is_none() && !registry.peers.is_empty() => {
             drop(registry);
             if let Some(app) = unmatched() {
                 send_to_app(to_app, app, peer, stride, payload);
@@ -581,11 +565,11 @@ fn dispatch(
 fn send_to_app(
     to_app: &mut impl DatagramSender,
     app: SocketAddress,
-    peer: SocketAddr,
+    peer: SocketAddress,
     stride: Option<NonZeroUsize>,
     payload: &[u8],
 ) -> bool {
-    let packet = |payload| SendDatagram::new(app, payload).with_source_addr(peer);
+    let packet = |payload| SendDatagram::new(app, payload).with_source_addr(peer.into_std());
     let mut cx = Context::from_waker(Waker::noop());
     let Some(stride) = stride else {
         return matches!(

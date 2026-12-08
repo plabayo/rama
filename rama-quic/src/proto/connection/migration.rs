@@ -1,7 +1,8 @@
 //! Path transitions: following a peer that moves, moving this side, and the identifiers and
 //! challenges each path carries while it is validated.
 
-use crate::proto::Peer;
+use rama_net::address::SocketAddress;
+
 use std::{
     cmp, mem,
     net::{IpAddr, SocketAddr},
@@ -12,7 +13,7 @@ use rama_core::telemetry::tracing::{debug, trace};
 use rand::RngExt;
 
 use crate::proto::{
-    Instant,
+    Instant, Peer,
     connection::{
         Connection, ConnectionSide,
         paths::{Challenge, PathData},
@@ -20,6 +21,7 @@ use crate::proto::{
         qlog::path::MigrationState,
         timer::Timer,
     },
+    matches_known_path_endpoints, matches_path_endpoints,
 };
 use rama_quic_proto::{ConnectionId, TransportError, packet::SpaceId};
 
@@ -43,8 +45,7 @@ impl Connection {
             return Some((self.rem_cids.active(), self.rem_cids.active_seq()));
         }
         if let Some(candidate) = self.server_candidate.as_ref()
-            && candidate.remote == remote
-            && candidate.local == local
+            && candidate.matches_endpoints(remote, local)
         {
             return Some((candidate.cid, candidate.seq));
         }
@@ -52,16 +53,12 @@ impl Connection {
             .path_cids
             .iter()
             .flatten()
-            .find(|bound| bound.remote == remote && bound.local == local)
+            .find(|bound| bound.matches_endpoints(remote, local))
         {
             return Some((bound.id, bound.seq));
         }
         if let Some(prev) = self.prev_path.as_ref()
-            && prev.path.remote == remote
-            && match (prev.path.local, local) {
-                (Some(theirs), Some(ours)) => theirs == ours,
-                _ => true,
-            }
+            && matches_known_path_endpoints(prev.path.remote, prev.path.local, remote, local)
         {
             match prev.cid {
                 PrevCid::Held => {
@@ -350,7 +347,9 @@ impl Connection {
     /// off the current path.
     pub(super) fn same_local(&self, local: Option<SocketAddr>) -> bool {
         match (local, self.path.local) {
-            (Some(arrived), Some(current)) => arrived == current,
+            (Some(arrived), Some(current)) => {
+                SocketAddress::from_std(arrived) == SocketAddress::from_std(current)
+            }
             _ => true,
         }
     }
@@ -682,4 +681,11 @@ pub(super) struct PathCid {
     pub(super) local: Option<SocketAddr>,
     id: ConnectionId,
     seq: u64,
+}
+
+impl PathCid {
+    #[inline]
+    fn matches_endpoints(&self, remote: Peer, local: Option<SocketAddr>) -> bool {
+        matches_path_endpoints(self.remote, self.local, remote, local)
+    }
 }

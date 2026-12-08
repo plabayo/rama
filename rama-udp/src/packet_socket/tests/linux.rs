@@ -68,7 +68,7 @@ async fn batch_descriptor_errors_leave_the_suffix_unsent() {
         let destination = receiver.local_addr().unwrap();
         let mut sender = source.create_sender();
         let prefix = SendDatagram::new(destination, b"prefix");
-        let invalid = prefix.with_source_port(destination.port);
+        let invalid = prefix.with_source_port(destination.port());
         let suffix = SendDatagram::new(destination, b"suffix");
 
         assert_eq!(

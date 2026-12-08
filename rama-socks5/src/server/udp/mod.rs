@@ -425,16 +425,15 @@ where
             return Err(Error::aborted("udp relay failed").with_context(reply_kind));
         };
         let client_address = SocketAddress::new(dest_addr, dest_port);
-        let tcp_peer_ip =
-            SocketInfo::ingress(stream.extensions()).map(|info| info.peer_addr().ip_addr);
+        let tcp_peer = SocketInfo::ingress(stream.extensions()).map(SocketInfo::peer_addr);
 
-        if !self
-            .declared_client_udp_address_policy
-            .accepts(client_address.ip_addr, tcp_peer_ip)
-        {
+        if !self.declared_client_udp_address_policy.accepts(
+            client_address.ip_addr(),
+            tcp_peer.map(|peer| peer.ip_addr()),
+        ) {
             tracing::debug!(
-                network.peer.address = %client_address.ip_addr,
-                network.peer.port = %client_address.port,
+                network.peer.address = %client_address.ip_addr(),
+                network.peer.port = %client_address.port(),
                 "udp associate: declared client address is not the tcp peer: refused by policy",
             );
             let reply_kind = ReplyKind::ConnectionNotAllowed;
@@ -450,10 +449,10 @@ where
             );
         }
 
-        if client_address.ip_addr.is_unspecified()
+        if client_address.ip_addr().is_unspecified()
             && self.unspecified_client_udp_address_policy
                 == UnspecifiedClientUdpAddressPolicy::PinToTcpPeerIp
-            && tcp_peer_ip.is_none()
+            && tcp_peer.is_none()
         {
             tracing::warn!(
                 "socks5 udp associate: PinToTcpPeerIp cannot enforce IP filtering \
@@ -554,7 +553,7 @@ where
             self.south_buffer_size,
             self.dns_resolver.clone(),
             self.unspecified_client_udp_address_policy,
-            tcp_peer_ip,
+            tcp_peer,
         );
 
         #[cfg(not(feature = "dns"))]
@@ -566,22 +565,22 @@ where
             socket_south,
             self.south_buffer_size,
             self.unspecified_client_udp_address_policy,
-            tcp_peer_ip,
+            tcp_peer,
         );
 
         tokio::select! {
             _ = &mut drop_stream_fut => {
                 tracing::trace!(
-                    network.peer.address = %client_address.ip_addr,
-                    network.peer.port = %client_address.port,
+                    network.peer.address = %client_address.ip_addr(),
+                    network.peer.port = %client_address.port(),
                     "socks5 server: udp associate: tcp stream dropped from client: drop relay",
                 );
             }
 
             _ = &mut timeout_fut => {
                 tracing::debug!(
-                    network.peer.address = %client_address.ip_addr,
-                    network.peer.port = %client_address.port,
+                    network.peer.address = %client_address.ip_addr(),
+                    network.peer.port = %client_address.port(),
                     "socks5 server: udp associate: timeout reached: drop relay",
                 );
                 return Err(Error::io(std::io::Error::new(std::io::ErrorKind::TimedOut, "relay timeout reached")));
@@ -589,8 +588,8 @@ where
 
             Err(err) = udp_relay => {
                 tracing::debug!(
-                    network.peer.address = %client_address.ip_addr,
-                    network.peer.port = %client_address.port,
+                    network.peer.address = %client_address.ip_addr(),
+                    network.peer.port = %client_address.port(),
                     "socks5 server: udp associate: udp relay: exit with an error",
                 );
                 return Err(err);
@@ -598,8 +597,8 @@ where
         }
 
         tracing::trace!(
-            network.peer.address = %client_address.ip_addr,
-            network.peer.port = %client_address.port,
+            network.peer.address = %client_address.ip_addr(),
+            network.peer.port = %client_address.port(),
             "socks5 server: udp associate: udp relay: done",);
         Ok(())
     }

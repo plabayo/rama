@@ -1,5 +1,4 @@
-use std::assert_matches;
-use std::{io, task::Waker};
+use std::{assert_matches, io, task::Waker};
 
 use super::*;
 

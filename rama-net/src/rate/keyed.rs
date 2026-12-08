@@ -497,7 +497,7 @@ mod tests {
                 Ok(input
                     .extensions()
                     .get_ref::<SocketInfo>()
-                    .map(|info| u64::from(info.peer_addr().port)))
+                    .map(|info| u64::from(info.peer_addr().port())))
             },
             Rate::per_sec(1),
         );

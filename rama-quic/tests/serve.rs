@@ -13,7 +13,7 @@ mod runtime;
 
 use std::{
     convert::Infallible,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,14 +22,26 @@ use std::{
 };
 
 use rama_core::{
+    Service,
     extensions::ExtensionsRef as _,
     futures::FutureExt as _,
     graceful::{Cause, Scope, WeakScope, scope_context},
     service::service_fn,
 };
-use rama_net::{address::SocketAddress, stream::SocketInfo};
-use rama_quic::{Connection, ConnectionError, Endpoint};
+#[cfg(target_os = "macos")]
+use rama_net::socket::interfaces;
+use rama_net::{
+    address::{HostWithPort, SocketAddress, SocketAddressV6},
+    client::{ConnectRequest, ConnectorTarget},
+    stream::SocketInfo,
+};
+use rama_quic::{
+    Connection, ConnectionError, Endpoint,
+    client::{QuicConnector, SharedQuicEndpoint},
+    tls::default_tls_provider,
+};
 use rama_quic_proto::{TransportErrorCode, VarInt};
+use rama_tls::client::TlsClientConfig;
 use runtime::{Identities, connect, exchange};
 use tokio::{
     sync::{Notify, mpsc, oneshot},
@@ -55,6 +67,97 @@ async fn client() -> Endpoint {
         .bind_address(localhost())
         .await
         .expect("the client binds")
+}
+
+#[tokio::test]
+async fn reusing_a_direct_dial_request_keeps_the_native_target() {
+    timeout(DEADLINE, async {
+        #[cfg(target_os = "macos")]
+        let (ip, zone) = {
+            let zone = interfaces()
+                .unwrap()
+                .iter()
+                .find(|interface| interface.name() == "lo0")
+                .and_then(|interface| interface.index())
+                .unwrap();
+            assert_ne!(zone, 0);
+            ("fe80::1".parse::<Ipv6Addr>().unwrap(), zone)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (ip, zone) = (Ipv6Addr::LOCALHOST, 0);
+        let identities = Identities::new();
+        let address = SocketAddress::from(SocketAddressV6::new(ip, 0, 7, zone));
+        let server =
+            Endpoint::bind_server(WeakScope::detached(), identities.server_config(), address)
+                .await
+                .unwrap();
+        let address = address.with_port(server.local_addr().unwrap().port());
+        let accept = server.clone();
+        let served = tokio::spawn(async move {
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                peers.push(
+                    accept
+                        .accept()
+                        .await
+                        .unwrap()
+                        .accept()
+                        .unwrap()
+                        .await
+                        .unwrap(),
+                );
+            }
+            peers
+        });
+        let tls = TlsClientConfig::new()
+            .try_with_server_trust_anchors([identities.anchor()])
+            .unwrap()
+            .with_alpn(
+                [b"rama-quic-runtime".as_slice().into()]
+                    .into_iter()
+                    .collect(),
+            );
+        let quic = QuicConnector::new(
+            SharedQuicEndpoint::supplied(
+                Endpoint::build(WeakScope::detached())
+                    .bind_address(address.with_port(0))
+                    .await
+                    .unwrap(),
+                WeakScope::detached(),
+            ),
+            tls,
+            default_tls_provider().unwrap(),
+        );
+        let input = ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));
+        input.extensions().insert(ConnectorTarget::Socket(address));
+
+        let first = Box::pin(quic.serve(input)).await.unwrap();
+        assert!(
+            first
+                .input
+                .extensions()
+                .get_ref::<ConnectorTarget>()
+                .unwrap()
+                .socket_address()
+                .unwrap()
+                .eq_exact(&address)
+        );
+        let second = Box::pin(quic.serve(first.input)).await.unwrap();
+        assert!(
+            second
+                .input
+                .extensions()
+                .get_ref::<ConnectorTarget>()
+                .unwrap()
+                .socket_address()
+                .unwrap()
+                .eq_exact(&address)
+        );
+        let _peers = served.await.unwrap();
+        server.close(0u32, b"test complete");
+    })
+    .await
+    .unwrap();
 }
 
 /// Echo one bidirectional stream, once `release` allows it, then wait for the peer to close.
@@ -102,7 +205,10 @@ async fn served_connections_carry_their_socket_info() {
             .await
             .unwrap()
             .expect("the connection carries its socket info");
-        assert_eq!(addresses.peer_address, client.local_addr().unwrap());
+        assert_eq!(
+            addresses.peer_address,
+            SocketAddress::from(client.local_addr().unwrap())
+        );
         assert_eq!(addresses.local_address, Some(SocketAddress::from(addr)));
         connection.close(VarInt::from(0u32), b"done");
     }

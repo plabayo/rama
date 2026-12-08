@@ -85,7 +85,7 @@ pub(super) fn connection_context(ext: &Extensions) -> ConnectionContext {
             .and_then(|observation| observation.first_flight.as_ref())
             .map(|flight| flight.token_len != 0),
         ip_family: SocketInfo::ingress(ext).map(|socket| {
-            if socket.peer_addr().ip_addr.is_ipv4() {
+            if socket.peer_addr().is_ipv4() {
                 ConnectionIpFamily::V4
             } else {
                 ConnectionIpFamily::V6

@@ -64,7 +64,7 @@ impl QuicClientConfig {
         let extensions = config.as_extensions();
         let resolution = extensions
             .get_ref::<ConnectorTarget>()
-            .map(|target| resolve_target_ech(extensions, &target.0, false))
+            .map(|target| resolve_target_ech(extensions, &target.as_authority(), false))
             .transpose()?;
         if let Some(resolution) = &resolution {
             TlsProfilePreparation::apply(resolution, extensions, extensions)?;
@@ -354,7 +354,7 @@ mod tests {
         let (client, _) = configs();
         client
             .as_extensions()
-            .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+            .insert(ConnectorTarget::Authority("localhost:443".parse().unwrap()));
         client
             .as_extensions()
             .insert(TlsProfilePreparation::new(|_, effective, request| {
@@ -382,7 +382,7 @@ mod tests {
         QuicClientConfig::from_rama(&client, configured_provider(), TlsOptions::default()).unwrap();
         client
             .as_extensions()
-            .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+            .insert(ConnectorTarget::Authority("localhost:443".parse().unwrap()));
         client.as_extensions().insert(TargetEchServiceBinding {
             target: "localhost:443".parse().unwrap(),
             reliant: false,

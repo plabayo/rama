@@ -14,7 +14,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rama_core::error::BoxError;
-use rama_net::address::HostWithPort;
+use rama_net::address::{HostWithPort, SocketAddress, SocketAddressV6};
 
 use super::common::*;
 use crate::tproxy::engine::passthrough::{SOLICITED_PEERS, SolicitedPeers};
@@ -173,7 +173,7 @@ fn open_flow<H: TransparentProxyHandler>(
 
 fn udp_meta(flow_id: u64, remote: SocketAddr) -> TransparentProxyFlowMeta {
     let mut meta = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp)
-        .with_remote_endpoint(HostWithPort::local_ipv4(remote.port()));
+        .with_remote_endpoint(HostWithPort::from(remote));
     meta.flow_id = flow_id;
     meta
 }
@@ -285,6 +285,25 @@ fn udp_relay_keeps_one_source_port_across_address_families() {
     engine.stop(0);
 }
 
+#[test]
+fn udp_relay_matches_a_v4_mapped_destination_to_its_v4_source() {
+    let peer = EchoPeers::one(b"");
+    let engine = passthrough_engine();
+    let mut flow =
+        open_flow(&engine, udp_meta(0xFA55_000E, peer.addr())).expect("relayed passthrough");
+    let mapped = SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        peer.addr().port(),
+    );
+    assert_eq!(
+        flow.roundtrip(b"mapped", mapped),
+        (b"mapped".to_vec(), peer.addr())
+    );
+    assert_eq!(engine.udp_drop_counts().passthrough_relay.unsolicited, 0);
+    flow.session.on_client_close();
+    engine.stop(0);
+}
+
 fn ipv6_loopback() -> bool {
     UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
@@ -311,7 +330,11 @@ fn flow_with_stranger(
 ) -> (RelayedFlow, EchoPeers, UdpSocket, SocketAddr) {
     let rendezvous = EchoPeers::spawn_on(IpAddr::V6(Ipv6Addr::LOCALHOST), 1, b"", false);
     let mut flow = open_flow(engine, udp_meta(flow_id, rendezvous.addr())).expect("relayed");
-    flow.roundtrip(b"where am i", rendezvous.addr());
+    flow.session.on_client_datagram(b"where am i", None);
+    assert_eq!(
+        flow.replies.recv_timeout(REPLY_TIMEOUT).unwrap(),
+        (b"where am i".to_vec(), Some(rendezvous.addr()))
+    );
     let egress = SocketAddr::from((
         Ipv4Addr::LOCALHOST,
         single_source_port(&rendezvous.sources()),
@@ -334,9 +357,9 @@ fn udp_relay_drops_a_peer_the_app_never_sent_to() {
 
     stranger.send_to(b"unasked", egress).expect("stranger send");
     await_unsolicited(&engine, 1);
-    assert!(
-        flow.replies.try_recv().is_err(),
-        "an unsolicited datagram reached the app"
+    assert_eq!(
+        flow.replies.try_recv().unwrap_err(),
+        mpsc::TryRecvError::Empty
     );
 
     // once the app sent to the stranger's address, the stranger is answered
@@ -390,33 +413,14 @@ fn udp_relay_opens_to_every_source_after_a_multicast_send() {
 }
 
 #[test]
-fn udp_relay_matches_a_v4_mapped_destination_to_its_v4_source() {
-    let peer = EchoPeers::one(b"");
-    let engine = passthrough_engine();
-    let mut flow =
-        open_flow(&engine, udp_meta(0xFA55_000E, peer.addr())).expect("relayed passthrough");
-    let mapped = SocketAddr::new(
-        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
-        peer.addr().port(),
-    );
-    assert_eq!(
-        flow.roundtrip(b"mapped", mapped),
-        (b"mapped".to_vec(), peer.addr())
-    );
-    assert_eq!(engine.udp_drop_counts().passthrough_relay.unsolicited, 0);
-    flow.session.on_client_close();
-    engine.stop(0);
-}
-
-#[test]
 fn solicited_peers_start_empty() {
     let peers = SolicitedPeers::default();
-    assert!(!peers.accepts(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!peers.accepts(SocketAddress::local_ipv4(0)));
 }
 
-fn nth_ip(n: usize) -> IpAddr {
+fn nth_ip(n: usize) -> SocketAddress {
     let n = u32::try_from(n).expect("small index");
-    IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + n))
+    SocketAddress::from((Ipv4Addr::from(0x0A00_0000 + n), 0))
 }
 
 #[test]
@@ -434,6 +438,23 @@ fn solicited_peers_forget_the_least_recently_sent_beyond_the_cap() {
         peers.accepts(nth_ip(SOLICITED_PEERS)),
         "the newest address works"
     );
+}
+
+#[test]
+fn scoped_and_ordinary_peers_share_the_recency_limit() {
+    let mut peers = SolicitedPeers::default();
+    let scoped: SocketAddress = "[fe80::1%3]:53".parse().unwrap();
+    peers.record(nth_ip(0));
+    peers.record(scoped);
+    for index in 1..SOLICITED_PEERS {
+        peers.record(nth_ip(index));
+    }
+    assert!(peers.accepts(scoped));
+    assert!(!peers.accepts(nth_ip(0)));
+    peers.record(nth_ip(SOLICITED_PEERS));
+    assert!(!peers.accepts(scoped));
+    assert!(peers.accepts(nth_ip(1)));
+    assert!(peers.accepts(nth_ip(SOLICITED_PEERS)));
 }
 
 #[test]
@@ -462,12 +483,34 @@ fn solicited_peers_open_on_a_multicast_or_broadcast_send() {
         IpAddr::V6("ff02::fb".parse().expect("multicast address")),
     ] {
         let mut peers = SolicitedPeers::default();
-        peers.record(group);
+        peers.record(SocketAddress::new(group, 0));
         assert!(
-            peers.accepts(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+            peers.accepts(SocketAddress::from(([192, 0, 2, 7], 53))),
             "{group}"
         );
     }
+}
+
+#[test]
+fn solicited_link_local_peer_is_fixed_to_its_zone_across_ports() {
+    let peer = SocketAddress::from(SocketAddressV6::new("fe80::1".parse().unwrap(), 53, 7, 3));
+    let mut peers = SolicitedPeers::default();
+    let ordinary = nth_ip(0);
+    peers.record(ordinary);
+    peers.record(peer);
+    assert!(peers.accepts(ordinary.with_port(53)));
+    assert!(peers.accepts(SocketAddress::from(SocketAddressV6::new(
+        "fe80::1".parse().unwrap(),
+        5353,
+        8,
+        3
+    ))));
+    assert!(!peers.accepts(SocketAddress::from(SocketAddressV6::new(
+        "fe80::1".parse().unwrap(),
+        5353,
+        8,
+        4
+    ))));
 }
 
 #[test]

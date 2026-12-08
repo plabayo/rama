@@ -33,7 +33,7 @@ use rama_http::{
 use rama_http_backend::server::HttpServer;
 use rama_http_core::client::conn as client_conn;
 use rama_net::{
-    address::ip::ipnet::IpNet,
+    address::{Ipv6AddrWithOptZone, ip::ipnet::IpNet},
     ip::{
         IpPacket, IpProtocol, Ipv4Header, Ipv6Header,
         icmp::{IcmpErrorKind, encode_icmp_error},
@@ -999,7 +999,7 @@ impl rama_dns::client::resolver::DnsAddressResolver for Resolver {
     fn lookup_ipv6(
         &self,
         _: rama_net::address::Domain,
-    ) -> impl rama_core::futures::Stream<Item = Result<std::net::Ipv6Addr, Infallible>> + Send + '_
+    ) -> impl rama_core::futures::Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_
     {
         rama_core::futures::stream::empty()
     }

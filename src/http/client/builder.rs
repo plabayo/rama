@@ -1951,12 +1951,12 @@ mod tests {
         rama_core::futures::{Stream, stream},
         rama_http::layer::http_service::HttpServiceAttempt,
         rama_net::{
-            address::{Domain, SocketAddress},
+            address::{Domain, Ipv6AddrWithOptZone, SocketAddress},
             client::ConnectionErrorKind,
             http::TargetHttpVersion as RequestedVersion,
         },
         std::{
-            net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+            net::{Ipv4Addr, SocketAddr},
             sync::{
                 Arc,
                 atomic::{AtomicUsize, Ordering},
@@ -2297,7 +2297,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             domain: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             assert_eq!(domain.as_str(), "private.invalid");
             self.calls.fetch_add(1, Ordering::Relaxed);
             stream::empty()
@@ -2489,7 +2489,7 @@ mod tests {
                 _: &'a rama_core::extensions::Extensions,
             ) -> stream::BoxStream<'a, Result<std::net::IpAddr, BoxError>> {
                 Box::pin(stream::iter([
-                    Ok(Ipv6Addr::LOCALHOST.into()),
+                    Ok(std::net::Ipv6Addr::LOCALHOST.into()),
                     Ok(Ipv4Addr::LOCALHOST.into()),
                 ]))
             }
@@ -2526,9 +2526,9 @@ mod tests {
     #[tokio::test]
     async fn default_https_discovery_accepts_a_custom_resolver_and_can_be_disabled() {
         use rama_core::futures::{Stream, stream};
-        use rama_net::address::Domain;
+        use rama_net::address::{Domain, Ipv6AddrWithOptZone};
         use std::{
-            net::{Ipv4Addr, Ipv6Addr},
+            net::Ipv4Addr,
             sync::{
                 Arc,
                 atomic::{AtomicUsize, Ordering},
@@ -2549,7 +2549,7 @@ mod tests {
             fn lookup_ipv6(
                 &self,
                 _: Domain,
-            ) -> impl Stream<Item = Result<Ipv6Addr, BoxError>> + Send + '_ {
+            ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, BoxError>> + Send + '_ {
                 stream::empty()
             }
         }

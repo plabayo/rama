@@ -155,9 +155,9 @@ fn peeked(ech: bool, sni: bool) -> InputWithClientHello<ServiceInput<()>> {
         ));
     }
     let input = ServiceInput::new(());
-    input
-        .extensions()
-        .insert(ConnectorTarget("origin.example:443".parse().unwrap()));
+    input.extensions().insert(ConnectorTarget::Authority(
+        "origin.example:443".parse().unwrap(),
+    ));
     InputWithClientHello {
         input,
         client_hello: ClientHello::new(ProtocolVersion::TLSv1_3, vec![], vec![], extensions),
@@ -179,7 +179,7 @@ async fn mirrored_discovery_binds_sni_knowledge_to_the_dialed_ip() {
         input
             .input
             .extensions()
-            .insert(ConnectorTarget(target.clone()));
+            .insert(ConnectorTarget::Authority(target.clone()));
         layer.prepare_client_hello(&input).await.unwrap();
         assert!(
             input

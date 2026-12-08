@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use rama_core::{
     bytes::{Bytes, BytesMut},
+    error::{BoxError, BoxErrorExt as _, ErrorExt as _},
     futures::FutureExt as _,
     graceful::WeakScope,
     telemetry::tracing::{Instrument, Span},
@@ -231,7 +232,7 @@ impl Endpoint {
     /// advertises as its preferred one (RFC 9000 §9.6). Datagrams for a connection that moved
     /// there leave from this socket.
     pub fn advertise_socket(&self, socket: UdpPacketSocket) -> Result<(), DatagramError> {
-        self.advertise_abstract(Socket::new(socket).map_err(DatagramError::from)?)
+        self.advertise_abstract(Socket::new(socket)?)
     }
 
     /// Take ownership of one socket bound to an address this endpoint advertises, given as our
@@ -577,7 +578,6 @@ impl Endpoint {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
-        let addr = SocketAddress::from(addr).into_canonical_ip_addr();
         self.connect_peer(config, addr.into(), server_name)
     }
 
@@ -596,6 +596,10 @@ impl Endpoint {
             // A server's preferred address is unreachable from a socket fixed to one peer.
             config.preferred_address_policy = PreferredAddressPolicy::Decline;
         }
+        let peer = match peer {
+            crate::proto::Peer::Network(address) => address.into_canonical_ip_addr().into(),
+            crate::proto::Peer::Connected => peer,
+        };
         if let Some(addr) = peer.address()
             && addr.is_ipv6()
             && !endpoint.ipv6
@@ -603,14 +607,18 @@ impl Endpoint {
             return Err(ConnectError::InvalidRemoteAddress(addr));
         }
 
-        // New connections send from the active socket; the sender registers its dependence.
-        let socket = endpoint
+        let sockets = endpoint
             .sockets
             .live_mut()
-            .and_then(|sockets| {
-                let id = sockets.active_id();
-                sockets.sender(id)
-            })
+            .ok_or(ConnectError::EndpointStopping)?;
+        let peer = sockets.active().resolve_dial_peer(peer).map_err(|_error| {
+            peer.address().map_or(
+                ConnectError::EndpointStopping,
+                ConnectError::InvalidRemoteAddress,
+            )
+        })?;
+        let socket = sockets
+            .sender(sockets.active_id())
             .ok_or(ConnectError::EndpointStopping)?;
         let now = now();
         // A first attempt may be restarted once in another version (RFC 9368 §2.1).
@@ -668,7 +676,7 @@ impl Endpoint {
         socket: UdpSocketConfig,
     ) -> Result<(), DatagramError> {
         let socket = UdpSocketFactory::new(socket).bind(address.into()).await?;
-        self.rebind_packet_socket(socket)
+        self.rebind_abstract(Socket::new(socket)?)
             .map_err(DatagramError::from)
     }
 
@@ -1105,13 +1113,17 @@ async fn bind_advertised(
             SocketAddr::V4(bound) => {
                 return Err(DatagramError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("the preferred IPv4 address bound as the unspecified {bound}"),
+                    BoxError::from_static_str(
+                        "the preferred IPv4 address bound as an unspecified address",
+                    )
+                    .context_field("bound", bound),
                 )));
             }
             SocketAddr::V6(bound) => {
-                return Err(DatagramError::Io(io::Error::other(format!(
-                    "the preferred IPv4 address bound as {bound}"
-                ))));
+                return Err(DatagramError::Io(io::Error::other(
+                    BoxError::from_static_str("the preferred IPv4 address bound as another family")
+                        .context_field("bound", bound),
+                )));
             }
         }
         sockets.push(socket);
@@ -1123,7 +1135,8 @@ async fn bind_advertised(
                 "a preferred address must be a concrete address a peer can reach, not a wildcard",
             )));
         }
-        let socket = factory.bind(SocketAddr::from(address)).await?;
+        let address = SocketAddress::from(address);
+        let socket = factory.bind(address).await?;
         match bound_address(&socket)? {
             SocketAddr::V6(bound) if !bound.ip().is_unspecified() => {
                 server_config.preferred_address_v6 = Some(bound);
@@ -1131,13 +1144,17 @@ async fn bind_advertised(
             SocketAddr::V6(bound) => {
                 return Err(DatagramError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("the preferred IPv6 address bound as the unspecified {bound}"),
+                    BoxError::from_static_str(
+                        "the preferred IPv6 address bound as an unspecified address",
+                    )
+                    .context_field("bound", bound),
                 )));
             }
             SocketAddr::V4(bound) => {
-                return Err(DatagramError::Io(io::Error::other(format!(
-                    "the preferred IPv6 address bound as {bound}"
-                ))));
+                return Err(DatagramError::Io(io::Error::other(
+                    BoxError::from_static_str("the preferred IPv6 address bound as another family")
+                        .context_field("bound", bound),
+                )));
             }
         }
         sockets.push(socket);
@@ -1159,15 +1176,18 @@ pub(crate) fn default_socket_config() -> UdpSocketConfig {
     UdpSocketConfig::default().with_min_buffer_size(DEFAULT_SOCKET_BUFFER_SIZE)
 }
 
+#[inline]
+fn can_request_dual_stack(address: SocketAddress) -> bool {
+    matches!(address.ip_addr(), IpAddr::V6(ip) if ip.is_unspecified() || ip.to_ipv4_mapped().is_some())
+}
+
 /// The socket configuration a client binds with: the endpoint defaults, plus a request for a
 /// dual-stack socket on the IPv6 wildcard or an IPv4-mapped address that the platform may
 /// refuse. A refusal leaves the platform's own `IPV6_V6ONLY` default in place and the socket bound.
 fn client_socket_config(address: SocketAddress) -> UdpSocketConfig {
     let mut config = default_socket_config();
     // A specific IPv6 address cannot carry IPv4, and Windows rejects IPv4 options on it.
-    if let IpAddr::V6(ip) = address.ip_addr
-        && (ip.is_unspecified() || ip.to_ipv4_mapped().is_some())
-    {
+    if can_request_dual_stack(address) {
         let mut options = config.socket_options().clone();
         options.only_v6_best_effort = Some(false);
         config.set_socket_options(options);
@@ -1233,8 +1253,7 @@ pub(crate) enum LocalSocket {
 }
 
 impl EndpointInner {
-    /// What this endpoint can offer for sending from `local`, given that the connection currently
-    /// sends from the socket named `current`.
+    /// Identify a sender that can use `local` from the current socket or an owned socket.
     pub(crate) fn socket_for_local(&self, local: SocketAddr, current: SocketId) -> LocalSocket {
         let mut state = self.state.lock();
         let Some(registry) = state.sockets.live_mut() else {
@@ -2488,15 +2507,7 @@ impl RecvState {
                         if data.is_empty() {
                             continue;
                         }
-                        let local = socket.local_addr().map(|bound| {
-                            SocketAddr::new(
-                                SocketAddress::from((meta.local.ip_addr, 0))
-                                    .into_canonical_ip_addr()
-                                    .ip_addr,
-                                bound.port(),
-                            )
-                        });
-                        let peer = meta.peer.into_canonical_ip_addr().into();
+                        let (peer, local) = socket.received_addresses(meta);
                         let ecn = meta.ecn.and_then(proto_ecn);
                         for segment in
                             data.chunks(meta.segment_size.map_or(data.len(), |size| size.get()))

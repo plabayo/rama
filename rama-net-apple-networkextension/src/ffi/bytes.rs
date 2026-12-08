@@ -1,7 +1,6 @@
-use std::ffi::c_void;
+use std::{ffi::c_void, io::Write as _};
 
-use rama_core::bytes::Bytes;
-use rama_core::error::BoxError;
+use rama_core::{bytes::Bytes, error::BoxError};
 
 /// Rust-allocated byte buffer handed to the foreign caller, released with
 /// [`BytesOwned::free`].
@@ -313,8 +312,7 @@ pub struct UdpPeerView {
     pub host_utf8_len: usize,
     /// UDP port, host byte order.
     pub port: u16,
-    /// IPv6 zone identifier (interface index, `0` = none). Always
-    /// `0` for IPv4. See [`std::net::SocketAddrV6::scope_id`].
+    /// IPv6 zone identifier, or zero when absent and for IPv4.
     pub scope_id: u32,
 }
 
@@ -346,6 +344,14 @@ impl UdpPeerView {
     /// [byte-range contract](BytesView#byte-range-contract) for the duration
     /// of this call. The result owns no borrowed data.
     pub unsafe fn into_socket_addr(self) -> Option<std::net::SocketAddr> {
+        // SAFETY: the caller supplies the peer host bytes for this call.
+        unsafe { self.decode(0) }
+    }
+
+    /// # Safety
+    ///
+    /// The caller must uphold the peer's [byte-range contract](BytesView#byte-range-contract).
+    unsafe fn decode(self, flow_info: u32) -> Option<std::net::SocketAddr> {
         if !self.present || self.host_utf8.is_null() || self.host_utf8_len == 0 {
             return None;
         }
@@ -364,10 +370,27 @@ impl UdpPeerView {
             std::net::IpAddr::V6(v6) => std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
                 v6,
                 self.port,
-                0, // flowinfo unused
+                flow_info,
                 self.scope_id,
             )),
         })
+    }
+}
+
+/// A borrowed UDP peer with its IPv6 flow information in host byte order.
+#[repr(C)]
+pub struct UdpPeerViewV2 {
+    pub peer: UdpPeerView,
+    pub flow_info: u32,
+}
+
+impl UdpPeerViewV2 {
+    /// # Safety
+    ///
+    /// The peer must meet the byte-range contract of [`UdpPeerView::into_socket_addr`].
+    pub unsafe fn into_socket_addr(self) -> Option<std::net::SocketAddr> {
+        // SAFETY: the caller supplies the peer host bytes for this call.
+        unsafe { self.peer.decode(self.flow_info.to_be()) }
     }
 }
 
@@ -389,6 +412,7 @@ pub struct UdpPeerScratch {
     len: usize,
     port: u16,
     scope_id: u32,
+    flow_info: u32,
     present: bool,
 }
 
@@ -407,6 +431,7 @@ impl UdpPeerScratch {
                 len: 0,
                 port: 0,
                 scope_id: 0,
+                flow_info: 0,
                 present: false,
             };
         };
@@ -416,7 +441,6 @@ impl UdpPeerScratch {
         // IPv6) — and crucially, `Ipv6Addr::Display` does not
         // include the scope id, which matches the contract here.
         let len_result: Option<usize> = {
-            use std::io::Write as _;
             let mut cursor = std::io::Cursor::new(&mut buf[..]);
             // `write!` only fails on capacity; we treat any error
             // as "fall back to absent" rather than truncate a
@@ -439,18 +463,20 @@ impl UdpPeerScratch {
                 len: 0,
                 port: 0,
                 scope_id: 0,
+                flow_info: 0,
                 present: false,
             };
         };
-        let scope_id = match addr {
-            std::net::SocketAddr::V6(v6) => v6.scope_id(),
-            std::net::SocketAddr::V4(_) => 0,
+        let (scope_id, flow_info) = match addr {
+            std::net::SocketAddr::V6(v6) => (v6.scope_id(), u32::from_be(v6.flowinfo())),
+            std::net::SocketAddr::V4(_) => (0, 0),
         };
         Self {
             buf,
             len,
             port: addr.port(),
             scope_id,
+            flow_info,
             present: true,
         }
     }
@@ -476,6 +502,15 @@ impl UdpPeerScratch {
             scope_id: self.scope_id,
         }
     }
+
+    /// Borrow the native peer for the lifetime described by [`Self::as_view`].
+    #[must_use]
+    pub fn as_view_v2(&self) -> UdpPeerViewV2 {
+        UdpPeerViewV2 {
+            peer: self.as_view(),
+            flow_info: self.flow_info,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -488,8 +523,35 @@ mod udp_peer_scope_id_roundtrip {
     //! interfaces — which is exactly the class of bug we keep
     //! shipping if we don't pin it.
     use super::*;
-    use std::assert_matches;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::{
+        assert_matches,
+        net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    };
+
+    use rama_net::socket::core::SockAddr;
+
+    #[test]
+    fn v2_flow_uses_host_order_and_sockaddr_uses_network_order() {
+        let flow = 0x0001_0203u32;
+        let native = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            5353,
+            flow.to_be(),
+            0,
+        ));
+        let scratch = UdpPeerScratch::new(Some(native));
+        assert_eq!(scratch.as_view_v2().flow_info, flow);
+        let view = UdpPeerViewV2 {
+            peer: scratch.as_view(),
+            flow_info: flow,
+        };
+        // SAFETY: the view borrows the live scratch.
+        let address = SockAddr::from(unsafe { view.into_socket_addr() }.unwrap());
+        // SAFETY: this IPv6 SockAddr owns an initialized sockaddr_in6.
+        let flow_bytes =
+            unsafe { (*address.as_ptr().cast::<libc::sockaddr_in6>()).sin6_flowinfo }.to_ne_bytes();
+        assert_eq!(flow_bytes, [0, 1, 2, 3]);
+    }
 
     /// `addr → UdpPeerScratch → UdpPeerView → SocketAddr` must be
     /// the identity for IPv6 link-local with a non-zero scope id.

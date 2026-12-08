@@ -810,7 +810,7 @@ async fn origin_connection(port: u16, proxy: Option<&str>) -> Connection<rama::q
     } else {
         request
             .extensions
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(port)));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(port)));
         QuicConnector::new(
             SharedQuicEndpoint::managed(WeakScope::detached()),
             tls,

@@ -50,7 +50,7 @@ where
     fn matches(&self, _ext: Option<&Extensions>, stream: &Socket) -> bool {
         stream
             .peer_addr()
-            .map(|addr| addr.ip_addr.is_loopback())
+            .map(|addr| addr.ip_addr().is_loopback())
             .unwrap_or(self.optional)
     }
 }

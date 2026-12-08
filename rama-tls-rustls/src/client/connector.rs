@@ -439,7 +439,7 @@ impl<S, K> TlsConnector<S, K> {
                 ConnectionErrorKind::InvalidInput,
             ));
         }
-        if secure && let Some(target) = input.connector_target() {
+        if secure && let Some(target) = input.connector_authority() {
             resolve_target_ech(&effective, &target, false)
                 .map_err(|error| ConnectionError::local(error, ConnectionErrorKind::Unavailable))?;
         }

@@ -258,7 +258,9 @@ async fn paired_only_context_offers_its_outer_with_grease_ech_over_quic() {
             let request =
                 ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()))
                     .with_application_protocol(Protocol::HTTPS);
-            request.extensions().insert(ConnectorTarget(address.into()));
+            request
+                .extensions()
+                .insert(ConnectorTarget::Authority(address.into()));
             request
         };
         let first = connector.serve(request()).await.unwrap().conn;
@@ -395,7 +397,7 @@ async fn quic_profile_replay_to_ip_honors_sni_policy() {
                 .with_application_protocol(Protocol::HTTPS);
             request
                 .extensions()
-                .insert(ConnectorTarget(server_address.into()));
+                .insert(ConnectorTarget::Authority(server_address.into()));
             request
         };
         let first = connector

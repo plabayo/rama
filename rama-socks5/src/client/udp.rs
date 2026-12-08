@@ -1,17 +1,22 @@
-use rama_core::bytes::{BufMut, BytesMut};
-use rama_core::error::BoxErrorExt as _;
-use rama_core::error::{BoxError, ErrorContext as _, ErrorExt as _};
-use rama_core::futures::Sink;
-use rama_core::futures::Stream;
-use rama_core::stream::codec::{Decoder, Encoder};
-use rama_core::telemetry::tracing;
-use rama_net::address::HostWithPort;
-use rama_net::address::SocketAddress;
+use rama_core::{
+    bytes::{BufMut, BytesMut},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
+    futures::{Sink, Stream},
+    stream::codec::{Decoder, Encoder},
+    telemetry::tracing,
+};
+use rama_net::{
+    address::{HostWithPort, SocketAddress},
+    socket::SocketOptions,
+};
 use rama_udp::{UdpSocket, bind_udp_with_address};
 use rama_utils::octets::kib;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
-use std::{fmt, io, net::SocketAddr};
+use std::{
+    fmt, io,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 use tokio::io::ReadBuf;
 
 use crate::proto::{Command, ProtocolVersion, ReplyKind, client::Request, server, udp::UdpHeader};
@@ -84,6 +89,8 @@ impl<S: rama_core::io::Io + Unpin> UdpSocketRelayBinder<S> {
             }
         };
 
+        let bind_address = SocketOptions::resolve_bound_socket_zone(&socket, bind_address)
+            .map_err(HandshakeError::other)?;
         socket
             .connect(bind_address.into_std())
             .await
@@ -526,7 +533,6 @@ mod tests {
 
     use super::*;
 
-    /// A relay socket connected to `relay`, as the association handshake leaves it.
     async fn relay_pair() -> (UdpSocketRelay<DuplexStream>, UdpSocket) {
         let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

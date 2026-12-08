@@ -22,6 +22,7 @@ impl UdpPacketSocket {
         WeakPacketSender {
             io: Arc::downgrade(&self.primary.io),
             socket_is_ipv6: self.primary.socket_is_ipv6,
+            bound_interface: self.primary.send_interface(),
         }
     }
 }
@@ -30,6 +31,7 @@ impl UdpPacketSocket {
 pub(crate) struct WeakPacketSender {
     io: std::sync::Weak<sys::PairedSocket>,
     socket_is_ipv6: bool,
+    bound_interface: u32,
 }
 
 impl WeakPacketSender {
@@ -40,7 +42,13 @@ impl WeakPacketSender {
         destination: SocketAddr,
     ) -> Result<(), DatagramError> {
         let io = self.io.upgrade().ok_or(DatagramError::Closed)?;
-        PacketSender::try_transmit(&io, self.socket_is_ipv6, datagram, destination)
+        PacketSender::try_transmit(
+            &io,
+            self.socket_is_ipv6,
+            self.bound_interface,
+            datagram,
+            destination.into(),
+        )
     }
 }
 

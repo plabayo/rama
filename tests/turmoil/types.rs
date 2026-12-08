@@ -18,7 +18,7 @@ where
 
     async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
         let address = input
-            .connector_target()
+            .connector_authority()
             .context("convert to host with port")?
             .to_string();
 

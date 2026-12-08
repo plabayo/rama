@@ -68,10 +68,10 @@ async fn main() {
     let http_socket_addr = spawn_http_server().await;
 
     tracing::info!(
-        network.peer.address = %proxy_socket_addr.ip_addr,
-        network.peer.port = %proxy_socket_addr.port,
-        server.address = %http_socket_addr.ip_addr,
-        server.port = %http_socket_addr.port,
+        network.peer.address = %proxy_socket_addr.ip_addr(),
+        network.peer.port = %proxy_socket_addr.port(),
+        server.address = %http_socket_addr.ip_addr(),
+        server.port = %http_socket_addr.port(),
         "local servers up and running",
     );
 

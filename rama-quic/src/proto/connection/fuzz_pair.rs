@@ -141,12 +141,10 @@ impl Peer {
         };
         // What waits for its route goes first, as built; nothing new is built behind it.
         if let Some(mut held) = self.held.take() {
-            match connection
-                .may_send_cid(held.sequence, crate::proto::Peer::Network(held.destination))
+            match connection.may_send_cid(held.sequence, crate::proto::Peer::from(held.destination))
             {
                 SendPermit::Sendable => {
-                    connection
-                        .cid_sent(held.sequence, crate::proto::Peer::Network(held.destination));
+                    connection.cid_sent(held.sequence, crate::proto::Peer::from(held.destination));
                     self.outgoing.push_back(held.packet);
                     self.waited[1] += 1;
                 }

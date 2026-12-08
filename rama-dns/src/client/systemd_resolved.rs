@@ -39,7 +39,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _, ErrorExt as _},
     telemetry::tracing,
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_unix::client::default_unix_connect;
 use rama_utils::{octets::kib, str::arcstr::ArcStr};
 use serde::{Deserialize, Serialize};
@@ -241,8 +241,10 @@ impl SystemdResolved {
         domain: &Domain,
         timeout: Duration,
     ) -> ResolvedLookup<Ipv4Addr> {
-        self.lookup_hostname(domain, AF_INET, timeout, |raw| {
-            <[u8; 4]>::try_from(raw).ok().map(Ipv4Addr::from)
+        self.lookup_hostname(domain, AF_INET, timeout, |entry| {
+            <[u8; 4]>::try_from(entry.address.as_slice())
+                .ok()
+                .map(Ipv4Addr::from)
         })
         .await
     }
@@ -251,9 +253,10 @@ impl SystemdResolved {
         self: &Arc<Self>,
         domain: &Domain,
         timeout: Duration,
-    ) -> ResolvedLookup<Ipv6Addr> {
-        self.lookup_hostname(domain, AF_INET6, timeout, |raw| {
-            <[u8; 16]>::try_from(raw).ok().map(Ipv6Addr::from)
+    ) -> ResolvedLookup<Ipv6AddrWithOptZone> {
+        self.lookup_hostname(domain, AF_INET6, timeout, |entry| {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(entry.address.as_slice()).ok()?);
+            Some(super::ipv6_with_interface_zone(ip, entry.ifindex))
         })
         .await
     }
@@ -372,7 +375,7 @@ impl SystemdResolved {
         domain: &Domain,
         family: i64,
         timeout: Duration,
-        decode: fn(&[u8]) -> Option<T>,
+        decode: fn(&AddressEntry) -> Option<T>,
     ) -> ResolvedLookup<T> {
         let started = Instant::now();
         let Some(claim) = self.claim_after_probe(timeout).await else {
@@ -394,7 +397,7 @@ impl SystemdResolved {
         name: String,
         family: i64,
         timeout: Duration,
-        decode: fn(&[u8]) -> Option<T>,
+        decode: fn(&AddressEntry) -> Option<T>,
     ) -> ResolvedLookup<T> {
         let envelope = match self
             .call(
@@ -428,7 +431,7 @@ impl SystemdResolved {
             if entry.family != family {
                 continue;
             }
-            let Some(value) = decode(&entry.address) else {
+            let Some(value) = decode(&entry) else {
                 return self.transport_failed(
                     claim,
                     TransportFailure::soft("invalid address payload in ResolveHostname reply"),
@@ -972,6 +975,8 @@ struct HostnameReply {
 #[derive(Deserialize)]
 struct AddressEntry {
     family: i64,
+    #[serde(default)]
+    ifindex: u32,
     address: Vec<u8>,
 }
 
@@ -1270,23 +1275,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_hostname_ipv6() {
+    async fn resolve_hostname_ipv6_preserves_each_link_and_ignores_global_ifindex() {
         let server = FakeResolved::spawn(vec![Behavior::Reply(hostname_reply(&json!([
-            { "family": 10, "address": [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+            { "ifindex": 3, "family": 10, "address": [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+            { "ifindex": 4, "family": 10, "address": [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+            { "ifindex": 4, "family": 10, "address": [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
         ])))]);
         let resolved = resolver(server.path.clone());
-        match resolved
+        let ResolvedLookup::Records(records) = resolved
             .lookup_ipv6(&domain(), Duration::from_secs(2))
             .await
-        {
-            ResolvedLookup::Records(records) => assert_eq!(
-                records,
-                vec![(
-                    "2001:db8::1".parse::<Ipv6Addr>().expect("valid ipv6"),
-                    Some(15)
-                )],
-            ),
-            _ => panic!("expected records"),
+        else {
+            panic!("expected records")
+        };
+        assert_eq!(records.len(), 3);
+        let expected = [("fe80::1", 3), ("fe80::1", 4), ("2001:db8::1", 0)];
+        for ((actual, ttl), (ip, scope)) in records.into_iter().zip(expected) {
+            let expected = Ipv6AddrWithOptZone::new(ip.parse().unwrap(), scope);
+            assert!(actual.eq_exact(&expected));
+            assert_eq!(ttl, Some(15));
         }
     }
 

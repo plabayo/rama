@@ -209,7 +209,7 @@ pub use self::{
         NwTcpConnectOptions, TransparentProxyConfig, TransparentProxyFlowAction,
         TransparentProxyFlowMeta, TransparentProxyFlowProtocol, TransparentProxyInitConfig,
         TransparentProxyNetworkRule, TransparentProxyRuleProtocol,
-        WRITER_MEMORY_UDP_SERVICE_RESERVE_BYTES,
+        WRITER_MEMORY_UDP_SERVICE_RESERVE_BYTES, endpoint_on_interface,
     },
 };
 pub use crate::process::AuditToken;

@@ -56,7 +56,7 @@ pub fn proxy_request(proxy: &ProxyAddress, origin: &Extensions) -> ConnectReques
     if !routed_by_bag {
         extensions.insert(ProxyRoute::Direct);
     }
-    extensions.insert(ConnectorTarget(proxy.address.clone()));
+    extensions.insert(ConnectorTarget::Authority(proxy.address.clone()));
     extensions.insert(ConnectorTransportProtocol(transport_protocol));
     if let Some(version) = version {
         extensions.insert(TargetHttpVersion(version));
@@ -174,9 +174,7 @@ where
                         .extensions()
                         .get_ref::<EstablishedProxyRoute>()
                         .and_then(EstablishedProxyRoute::proxy_address);
-                    if taken.is_none_or(|taken| {
-                        taken.address != hop.address || taken.protocol != hop.protocol
-                    }) {
+                    if !hop.matches_reached_endpoint(taken) {
                         return Err(ConnectionError::local(
                             BoxError::from_static_str(
                                 "connection to proxy did not go through the proxy it was routed through",
@@ -454,14 +452,17 @@ mod tests {
     fn origin_connector_overrides_do_not_decide_how_the_proxy_is_dialed() {
         let proxy: ProxyAddress = "http://proxy.example:8080".parse().unwrap();
         let origin = Extensions::new();
-        origin.insert(ConnectorTarget(
+        origin.insert(ConnectorTarget::Authority(
             HostWithPort::try_from("alternative.example:8443").unwrap(),
         ));
         origin.insert(ConnectorTransportProtocol(TransportProtocol::Udp));
         origin.insert(TargetHttpVersion(Version::HTTP_2));
 
         let request = proxy_request(&proxy, &origin);
-        assert_eq!(request.connector_target(), Some(proxy.address));
+        assert_eq!(
+            request.connector_target(),
+            Some(ConnectorTarget::Authority(proxy.address))
+        );
         assert_eq!(
             request.connector_transport_protocol(),
             Some(TransportProtocol::Tcp)
@@ -571,14 +572,17 @@ mod tests {
     fn the_route_still_decides_where_the_leg_dials() {
         let origin = Extensions::new();
         let bag = Extensions::new();
-        bag.insert(ConnectorTarget(
+        bag.insert(ConnectorTarget::Authority(
             HostWithPort::try_from("elsewhere.example:443").unwrap(),
         ));
         origin.insert(ProxyConnectionExtensions(bag));
 
         let proxy = socks_proxy();
         let request = proxy_request(&proxy, &origin);
-        assert_eq!(request.connector_target(), Some(proxy.address));
+        assert_eq!(
+            request.connector_target(),
+            Some(ConnectorTarget::Authority(proxy.address))
+        );
     }
 
     #[test]

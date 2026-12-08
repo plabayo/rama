@@ -9,13 +9,17 @@
 //! the bound is refused without changing anything. Retired sockets are handed back to the caller
 //! so their destructors run outside the endpoint lock.
 
+use rama_net::address::SocketAddress;
+
 use std::{io, task::Context};
 
-use crate::driver::{
-    Instant,
-    udp::{ResponseProgress, Sender, Socket},
+use crate::{
+    driver::{
+        Instant,
+        udp::{ResponseProgress, Sender, Socket},
+    },
+    proto::{self},
 };
-use crate::proto;
 
 /// Stable identity of a socket owned by an endpoint. Never reused within one endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,9 +283,11 @@ impl SocketRegistry {
     /// to a wildcard address is not a match: it receives datagrams addressed to many local
     /// addresses and its own is not one of them.
     pub(crate) fn id_for_local(&self, local: std::net::SocketAddr) -> Option<SocketId> {
-        self.entries()
-            .find(|entry| !entry.failed && entry.socket.local_addr() == Some(local))
-            .map(|entry| entry.id)
+        let local = SocketAddress::from_std(local);
+        self.entries().find_map(|entry| {
+            let bound = entry.socket.local_addr()?;
+            (!entry.failed && SocketAddress::from_std(bound) == local).then_some(entry.id)
+        })
     }
 
     /// Whether the socket named `id` can carry the path whose local address is `local`: it is

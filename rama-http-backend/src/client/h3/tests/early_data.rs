@@ -120,7 +120,7 @@ async fn connect(
         .with_application_protocol(Protocol::HTTPS);
     input
         .extensions()
-        .insert(ConnectorTarget(HostWithPort::local_ipv4(port)));
+        .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(port)));
     connector.serve(input).await.unwrap().conn
 }
 

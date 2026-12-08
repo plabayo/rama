@@ -9,7 +9,7 @@ use rama_core::error::BoxError;
 use rama_core::futures::{Stream, stream};
 use rama_dns::client::resolver::DnsAddressResolver;
 use rama_js::{JsValue, JsWorker};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_pac::{PacEnv, PacLocalAddresses};
 
 /// Resolver with a fixed answer, so tests never touch the network.
@@ -38,7 +38,7 @@ impl DnsAddressResolver for RecordingResolver {
     fn lookup_ipv6(
         &self,
         _domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::iter([])
     }
 }
@@ -56,8 +56,8 @@ impl DnsAddressResolver for StaticResolver {
     fn lookup_ipv6(
         &self,
         _domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
-        stream::iter(self.ipv6.map(Ok))
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+        stream::iter(self.ipv6.map(|ip| Ok(ip.into())))
     }
 }
 

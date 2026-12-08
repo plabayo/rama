@@ -16,6 +16,7 @@ use crate::{
         connection::{Connecting, Connection},
         endpoint::EndpointRef,
         sockets::Lease,
+        udp::known_local_address,
     },
     proto::{
         ClientHelloPeek, ConnectionError, RetryRefused, ServerConfig, ServerCrypto,
@@ -124,7 +125,7 @@ impl Incoming {
     pub fn local_address(&self) -> Option<SocketAddr> {
         let state = self.state();
         let bound = state.endpoint.socket_addr(state.lease.id())?;
-        crate::driver::udp::known_local_address(bound, state.inner.local_ip())
+        known_local_address(bound, state.inner.local_address())
     }
 
     /// The peer's UDP address
@@ -453,6 +454,7 @@ impl core::fmt::Display for RetryError {
             RetryRefused::AlreadyRetried => {
                 f.write_str("retry requires an active incoming attempt without a previous Retry")
             }
+            RetryRefused::UnresolvedScope => f.write_str("the retry peer has no resolved zone"),
             RetryRefused::NoServerConfig => f.write_str("retry requires a server configuration"),
             RetryRefused::CidsExhausted => {
                 f.write_str("no unique connection ID available for retry")

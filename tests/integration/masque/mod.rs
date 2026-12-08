@@ -777,7 +777,7 @@ async fn names_resolve_at_the_proxy() {
             )
             .await;
             let target =
-                HostWithPort::try_from(format!("localhost:{}", target.port).as_str()).unwrap();
+                HostWithPort::try_from(format!("localhost:{}", target.port()).as_str()).unwrap();
             let mut socket = open_tunnel(
                 WeakScope::detached(),
                 &proxy_address("h3+udp://", proxy),
@@ -804,7 +804,7 @@ async fn the_default_policy_refuses_loopback_with_proxy_status() {
         for carrier in Carrier::ALL {
             let request = connect_udp_request(
                 &proxy,
-                &ConnectUdpTarget::new(target.ip_addr.into(), target.port.try_into().unwrap()),
+                &ConnectUdpTarget::new(target.ip_addr().into(), target.port().try_into().unwrap()),
                 carrier.version(),
             )
             .unwrap();
@@ -1213,7 +1213,7 @@ async fn http3_runs_through_a_masque_proxy_on_every_carrier() {
             .await;
             let proxy = with_version(proxy_address("h3+udp://", proxy), carrier.version());
             let client = tunneling_client(WeakScope::detached());
-            for host in [origin.to_string(), format!("localhost:{}", origin.port)] {
+            for host in [origin.to_string(), format!("localhost:{}", origin.port())] {
                 assert_eq!(
                     get_through(&client, &host, &proxy).await,
                     "HTTP/3.0 origin",
@@ -1291,7 +1291,7 @@ async fn the_masque_builder_step_tunnels_masque_routes_only() {
         // Without a route the connection dials the origin over a UDP socket of its own.
         let request = Request::builder()
             .version(Version::HTTP_3)
-            .uri(format!("https://localhost:{}/", origin.port))
+            .uri(format!("https://localhost:{}/", origin.port()))
             .body(Body::empty())
             .unwrap();
         request
@@ -1369,7 +1369,8 @@ async fn quic_relay(
     let forward =
         DatagramForwardService::new(NonZeroUsize::new(kib(64)).unwrap(), EcnPolicy::Discard)
             .with_packet_errors(PacketErrorPolicy::DropPacketLocal);
-    let bridge = DatagramToProxyBridge::new(forward, target).with_connector(connector);
+    let bridge = DatagramToProxyBridge::new(forward, Into::<HostWithPort>::into(target))
+        .with_connector(connector);
     let service = AddInputExtensionLayer::new(ProxyRoute::Proxy(with_version(proxy, outer)))
         .into_layer(bridge);
     let demux = DatagramDemux::new(socket, demux_config());
@@ -1491,8 +1492,10 @@ async fn quic_mitm_with(
             forward.serve(input).await.map_err(BoxError::from)
         }),
     );
+    let bridge = DatagramToProxyBridge::new(inspect, Into::<HostWithPort>::into(upstream))
+        .with_connector(tunnels);
     let association = AddInputExtensionLayer::new(ProxyRoute::Proxy(with_version(proxy, outer)))
-        .into_layer(DatagramToProxyBridge::new(inspect, upstream).with_connector(tunnels));
+        .into_layer(bridge);
     let socket = UdpPacketSocket::bind(SocketAddress::local_ipv4(0))
         .await
         .unwrap();
@@ -1520,7 +1523,7 @@ async fn a_quic_mitm_egresses_through_masque_on_every_carrier() {
             // A name the MITM terminates, and an IP literal (no server name) it forwards. Each
             // from its own client socket: the MITM's association is the address pair.
             for (host, intercepted) in [
-                (format!("localhost:{}", mitm.port), true),
+                (format!("localhost:{}", mitm.port()), true),
                 (mitm.to_string(), false),
             ] {
                 let client = http_client(WeakScope::detached());
@@ -1665,7 +1668,7 @@ async fn a_mitm_egress_tunnel_too_small_for_quic_refuses_before_any_handshake() 
         let client = http_client(WeakScope::detached());
         let request = Request::builder()
             .version(Version::HTTP_3)
-            .uri(format!("https://localhost:{}/", mitm.port))
+            .uri(format!("https://localhost:{}/", mitm.port()))
             .body(Body::empty())
             .unwrap();
         request
@@ -1703,7 +1706,7 @@ async fn a_custom_relay_gets_the_tunnel_with_its_target() {
                         .ingress
                         .extensions()
                         .get_ref::<ConnectorTarget>()
-                        .map(|target| target.0.clone());
+                        .map(|target| target.as_authority().into_owned());
                     ConnectUdpRelay::new().serve(bridge).await
                 }
             },

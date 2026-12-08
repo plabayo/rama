@@ -174,7 +174,7 @@ async fn run_case(case: Case) {
     let target = match case.target {
         Target::Ipv4 | Target::Ipv6 => HostWithPort::from(origin),
         Target::Name => {
-            HostWithPort::try_from(format!("localhost:{}", origin.port).as_str()).unwrap()
+            HostWithPort::try_from(format!("localhost:{}", origin.port()).as_str()).unwrap()
         }
     };
     let stats = proxy_tasks.proxy.clone().unwrap();
@@ -215,7 +215,7 @@ async fn run_case(case: Case) {
             Some((address, _tasks)) => {
                 let host = match case.perspective {
                     // The MITM terminates the name it intercepts.
-                    Perspective::MitmEgress => format!("localhost:{}", address.port),
+                    Perspective::MitmEgress => format!("localhost:{}", address.port()),
                     _ => address.to_string(),
                 };
                 (http_client_on(scope, case.quic), host, None)

@@ -10,7 +10,7 @@ use rama_net::{
     address::SocketAddress,
     availability::{NetworkAvailability, NetworkState},
     client::{ConnectRequest, EstablishedClientConnection},
-    stream::Socket as _,
+    stream::Socket,
 };
 use std::{
     io::ErrorKind,

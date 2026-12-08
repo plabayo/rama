@@ -48,7 +48,7 @@ async fn assert_eager_connector_metadata(
         move |request: ConnectRequest| {
             assert_eq!(
                 request.extensions.get_ref::<ConnectorTarget>(),
-                Some(&ConnectorTarget(destination.clone()))
+                Some(&ConnectorTarget::Authority(destination.clone()))
             );
             connector_target_seen.store(true, Ordering::SeqCst);
 
@@ -56,7 +56,7 @@ async fn assert_eager_connector_metadata(
             // SOCKS target exposed through the ingress stream.
             request
                 .extensions
-                .insert(ConnectorTarget(HostWithPort::local_ipv4(9)));
+                .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(9)));
 
             let (stream, _) = tokio::io::duplex(64);
             let stream = MockSocket::new(stream);
@@ -83,7 +83,7 @@ async fn assert_eager_connector_metadata(
         >| {
             assert_eq!(
                 bridge.extensions().get_ref::<ConnectorTarget>(),
-                Some(&ConnectorTarget(destination.clone()))
+                Some(&ConnectorTarget::Authority(destination.clone()))
             );
             bridge_target_seen.store(true, Ordering::SeqCst);
             std::future::ready(Ok::<_, BoxError>(()))
@@ -239,7 +239,7 @@ async fn lazy_connector_remains_an_explicit_opt_in() {
         move |stream: NestedConnection<ServiceInput<tokio_test::io::Mock>>| {
             assert_eq!(
                 stream.extensions().get_ref::<ConnectorTarget>(),
-                Some(&ConnectorTarget(HostWithPort::local_ipv4(8080)))
+                Some(&ConnectorTarget::Authority(HostWithPort::local_ipv4(8080)))
             );
             delegated.store(true, Ordering::SeqCst);
             std::future::ready(Ok::<_, BoxError>(()))

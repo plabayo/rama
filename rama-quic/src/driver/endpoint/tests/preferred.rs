@@ -6,12 +6,16 @@ use super::lifecycle::{
     recording_socket, segmenting_socket_from, unblock_segments, uncredit_segments, wait_for,
 };
 use super::{DropObserver, TestSocket, probe_socket};
-use crate::driver::connection::{MAX_TRANSMIT_SEGMENTS, Outcome, RETAINED_DESCRIPTORS};
-use crate::driver::endpoint::*;
+use crate::driver::{
+    connection::{MAX_TRANSMIT_SEGMENTS, Outcome, RETAINED_DESCRIPTORS},
+    endpoint::*,
+};
 use rama_udp::UdpSocketConfig;
-use std::assert_matches;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::Ordering;
+use std::{
+    assert_matches,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    sync::atomic::Ordering,
+};
 
 fn localhost_v4() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)
@@ -476,7 +480,7 @@ async fn the_datagrams_of_each_path_leave_by_that_paths_socket() {
     )
     .await;
     let (waiting, destination, _) = s.held_transmit().expect("the descriptor is held");
-    assert_eq!(destination, client_addr);
+    assert_eq!(destination, client_addr.into());
     unblock_segments(&advertised_log);
     wait_for(
         "the exact descriptor leaves by the advertised socket",

@@ -423,7 +423,7 @@ macro_rules! test {
                 .get_ref::<HttpInfo>()
                 .expect("HttpConnector should set HttpInfo");
 
-            assert_eq!(extra.remote_addr, addr, "HttpInfo should have server addr");
+            assert_eq!(extra.remote_addr, SocketAddress::from(addr), "HttpInfo should have server addr");
 
             resp
         })

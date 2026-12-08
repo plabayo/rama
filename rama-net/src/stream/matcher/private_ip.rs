@@ -111,7 +111,7 @@ where
         stream
             .peer_addr()
             .map(|addr| {
-                let peer_ip = IpNet::from(addr.ip_addr);
+                let peer_ip = IpNet::from(addr.ip_addr());
                 self.matchers.iter().any(|ip_net| ip_net.contains(&peer_ip))
             })
             .unwrap_or(self.optional)

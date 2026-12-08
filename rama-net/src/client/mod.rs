@@ -20,7 +20,7 @@ mod connector;
 #[doc(inline)]
 pub use connector::{
     AddressCandidates, ConnectorTarget, ConnectorTargetStream, ConnectorTransportProtocol,
-    race_connect,
+    EndpointCandidates, race_connect,
 };
 
 mod abortable;

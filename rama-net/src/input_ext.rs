@@ -327,13 +327,22 @@ pub trait ConnectorTargetInputExt:
     ///
     /// NOTE that this method respects the extension [`ConnectorTarget`]
     /// as overwrite, used for proxy connections and similar bypasses.
-    fn connector_target(&self) -> Option<HostWithPort> {
-        if let Some(ConnectorTarget(target)) = self.extensions().get_ref() {
+    fn connector_target(&self) -> Option<ConnectorTarget> {
+        if let Some(target) = self.extensions().get_ref::<ConnectorTarget>() {
             return Some(target.clone());
         }
 
         self.target_authority_with_default_port(None)
+            .map(ConnectorTarget::Authority)
     }
+
+    /// The `host:port` of [`connector_target`](Self::connector_target), for callers that name
+    /// the target and do not dial it: a socket address gives its IP and port.
+    fn connector_authority(&self) -> Option<HostWithPort>;
+
+    /// Like [`connector_authority`](Self::connector_authority) but with `default_port` as
+    /// the ultimate fallback, as [`connector_target_with_default_port`](Self::connector_target_with_default_port).
+    fn connector_authority_with_default_port(&self, default_port: u16) -> Option<HostWithPort>;
 
     /// Like [`connector_target`](Self::connector_target) but with `default_port` as
     /// the ultimate fallback (ConnectorTarget → authority port → protocol default → `default_port`),
@@ -341,12 +350,13 @@ pub trait ConnectorTargetInputExt:
     ///
     /// NOTE that this method respects the extension [`ConnectorTarget`]
     /// as overwrite, used for proxy connections and similar bypasses.
-    fn connector_target_with_default_port(&self, default_port: u16) -> Option<HostWithPort> {
-        if let Some(ConnectorTarget(target)) = self.extensions().get_ref() {
+    fn connector_target_with_default_port(&self, default_port: u16) -> Option<ConnectorTarget> {
+        if let Some(target) = self.extensions().get_ref::<ConnectorTarget>() {
             return Some(target.clone());
         }
 
         self.target_authority_with_default_port(Some(default_port))
+            .map(ConnectorTarget::Authority)
     }
 }
 
@@ -354,6 +364,14 @@ pub trait ConnectorTargetInputExt:
 impl<T: AuthorityInputExt + ProtocolInputExt + ExtensionsRef + ?Sized> ConnectorTargetInputExt
     for T
 {
+    fn connector_authority(&self) -> Option<HostWithPort> {
+        self.connector_target().map(ConnectorTarget::into_authority)
+    }
+
+    fn connector_authority_with_default_port(&self, default_port: u16) -> Option<HostWithPort> {
+        self.connector_target_with_default_port(default_port)
+            .map(ConnectorTarget::into_authority)
+    }
 }
 
 #[cfg(test)]

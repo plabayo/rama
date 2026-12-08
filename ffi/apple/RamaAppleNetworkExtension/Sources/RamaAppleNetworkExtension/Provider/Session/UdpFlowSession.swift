@@ -880,27 +880,31 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
                 return
             }
 
-            let resolvePeer = { (endpoint: NWEndpoint) -> RamaUdpPeer? in
-                if let cached = ctx.lastReadPeer,
-                    cached.endpoint === endpoint || cached.endpoint.isEqual(endpoint)
-                {
-                    return cached.peer
+            let resolvePeer = { (endpoint: NWEndpoint) -> UdpPeerAttribution in
+                if let cached = ctx.lastReadPeer {
+                    if cached.endpoint === endpoint {
+                        return cached.attribution
+                    }
+                    if case .peer(let peer) = cached.attribution,
+                        !peer.host.contains(":"), cached.endpoint.isEqual(endpoint)
+                    {
+                        return cached.attribution
+                    }
                 }
-                let peer = ramaUdpPeer(from: endpoint)
-                ctx.lastReadPeer = (endpoint, peer)
-                return peer
+                let attribution = udpPeerAttribution(from: endpoint)
+                ctx.lastReadPeer = (endpoint, attribution)
+                return attribution
             }
             #if DEBUG || RAMA_TESTING
                 let mismatch = staged.forward(
-                    to: session,
                     resolvePeer: resolvePeer,
                     onMatchedEndpoint: { endpoint in
                         // Explicit test observation seam for strict endpoint
                         // pairing. Production Release omits this cache mutation.
                         ctx.writer?.setSentByEndpoint(endpoint)
-                    })
+                    }, send: session.onClientDatagram(_:peer:))
             #else
-                let mismatch = staged.forward(to: session, resolvePeer: resolvePeer)
+                let mismatch = staged.forward(resolvePeer: resolvePeer, send: session.onClientDatagram(_:peer:))
             #endif
             if let mismatch, !ctx.endpointMismatchLogged {
                 ctx.endpointMismatchLogged = true
@@ -960,7 +964,7 @@ final class UdpFlowSession<F: UdpFlowLike>: UdpFlowSessionAnchor, @unchecked Sen
     private func requestEngineSession(
         using lease: TransparentProxyCore.EngineFlowLease
     ) -> RamaTransparentProxyUdpSessionDecision? {
-        let decision = lease.engine.newUdpSession(
+        let decision = lease.engine.newUdpSessionV2(
             meta: meta,
             onServerDatagram: { [weak ctx] view, peerView in
                 // The writer records activity at callback entry before it

@@ -95,7 +95,7 @@ async fn main() {
                 private_key: client_priv_key,
             }))
             .with_server_verify(ServerVerifyMode::Disable)
-            .with_server_name(SERVER_AUTHORITY.ip_addr);
+            .with_server_name(SERVER_AUTHORITY.ip_addr());
 
         let (server_cert_chain, server_priv_key) = self_signed_client_auth().unwrap();
         let tls_server_data = TlsServerConfig::new()
@@ -130,8 +130,8 @@ async fn main() {
         );
 
         tracing::info!(
-            server.address = %SERVER_AUTHORITY.ip_addr,
-            server.port = %SERVER_AUTHORITY.port,
+            server.address = %SERVER_AUTHORITY.ip_addr(),
+            server.port = %SERVER_AUTHORITY.port(),
             "start mtls (https) web service",
         );
         TcpListener::bind_address(SERVER_AUTHORITY.to_string(), weak_scope)
@@ -147,8 +147,8 @@ async fn main() {
     let weak_scope = scope.clone_weak();
     scope.spawn_task(async move {
         tracing::info!(
-            server.address = %TUNNEL_AUTHORITY.ip_addr,
-            server.port = %TUNNEL_AUTHORITY.port,
+            server.address = %TUNNEL_AUTHORITY.ip_addr(),
+            server.port = %TUNNEL_AUTHORITY.port(),
             "start mTLS TCP Tunnel Proxy",
         );
 
@@ -156,7 +156,7 @@ async fn main() {
             TraceErrLayer::new(),
             IoToProxyBridgeIoLayer::new(SERVER_AUTHORITY).with_connector(
                 TlsConnectorLayer::secure()
-                    .with_base_config(tls_client_data.with_server_name(SERVER_AUTHORITY.ip_addr))
+                    .with_base_config(tls_client_data.with_server_name(SERVER_AUTHORITY.ip_addr()))
                     .into_layer(TcpConnector::new()),
             ),
         )

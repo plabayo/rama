@@ -61,10 +61,11 @@ pub(crate) async fn transparent(proxy: SocketAddress, intercepted: bool) -> (Soc
         }
     });
     let inspect = PeekQuicClientHelloService::new(BoringTlsProvider::new(), route);
-    let bridge =
-        AddInputExtensionLayer::new(ConnectorTarget(HostWithPort::from(proxy))).into_layer(
-            DatagramToProxyBridge::new(inspect, HostWithPort::from(proxy)),
-        );
+    let bridge = AddInputExtensionLayer::new(ConnectorTarget::Authority(HostWithPort::from(proxy)))
+        .into_layer(DatagramToProxyBridge::new(
+            inspect,
+            HostWithPort::from(proxy),
+        ));
     let (listener, socket) = loop {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         match UdpPacketSocket::bind(SocketAddress::from(listener.local_addr().unwrap())).await {
@@ -138,7 +139,8 @@ async fn own_masque_sessions_survive_transparent_interception_and_passthrough() 
                     eprintln!("carrier={carrier:?}, intercepted={intercepted}, run={run}");
                     let client = tunneling_client(WeakScope::detached());
                     assert_eq!(
-                        get_through(&client, &format!("localhost:{}", origin.port), &address).await,
+                        get_through(&client, &format!("localhost:{}", origin.port()), &address)
+                            .await,
                         "HTTP/3.0 origin"
                     );
                     drop(client);

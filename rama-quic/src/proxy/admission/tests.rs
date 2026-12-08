@@ -7,6 +7,7 @@ use std::{
 };
 
 use rama_core::service::service_fn;
+use rama_net::address::SocketAddressV6;
 use rama_udp::{
     DatagramCapabilities, DatagramError, DatagramMetadata,
     test_utils::{MemoryDatagramSender, MemoryDatagramSocket},
@@ -59,6 +60,22 @@ fn global_and_source_limits_hold_and_refusals_consume_nothing() {
     drop((a, b, c, d));
     assert_eq!(admission.0.state.lock().active, 0);
     admission.try_acquire(key(4, 1)).unwrap();
+}
+
+#[test]
+fn tuple_admission_ignores_flow_information_but_keeps_the_zone() {
+    let admission = admission(limits());
+    let ip = "fe80::2".parse().unwrap();
+    let route = |flow_info, scope_id| AssociationKey {
+        ingress: SocketAddress::local_ipv6(443),
+        peer: SocketAddress::from(SocketAddressV6::new(ip, 5000, flow_info, scope_id)),
+    };
+    let _held = admission.try_acquire(route(7, 3)).unwrap();
+    assert_eq!(
+        admission.try_acquire(route(8, 3)).unwrap_err(),
+        AdmissionError::TupleInUse
+    );
+    let _other_zone = admission.try_acquire(route(8, 4)).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -164,7 +181,7 @@ fn an_ipv6_source_is_its_64_and_ipv4_mapped_addresses_are_ipv4() {
         admission.try_acquire(v6(3, 1)).unwrap_err(),
         AdmissionError::SourceLimit
     );
-    let _other_prefix = admission.try_acquire(v6(1, 2)).unwrap();
+    drop(admission.try_acquire(v6(1, 2)).unwrap());
 
     let original = key(9, 1);
     let _ipv4 = admission.try_acquire(original).unwrap();

@@ -1,5 +1,3 @@
-use std::net::SocketAddr;
-
 use rama_core::{
     Service,
     error::{BoxError, BoxErrorExt as _},
@@ -7,21 +5,26 @@ use rama_core::{
     futures::StreamExt as _,
     telemetry::tracing,
 };
+use std::net::SocketAddr;
+
 use rama_net::{
     ConnectorTargetInputExt, ConnectorTransportProtocolInputExt,
     client::{
-        ConnectionError, ConnectionErrorDomain, ConnectionErrorKind, ConnectorTargetStream,
-        EstablishedClientConnection, EstablishedProxyRoute, ProxyRoute, race_connect,
+        ConnectionError, ConnectionErrorDomain, ConnectionErrorKind, ConnectorTarget,
+        ConnectorTargetStream, EstablishedClientConnection, EstablishedProxyRoute, ProxyRoute,
+        race_connect,
     },
     mode::ConnectIpMode,
-    stream::{Socket, SocketInfo},
+    stream::{Socket as _, SocketInfo},
     transport::TransportProtocol,
 };
 
 use rama_utils::macros::generate_set_and_with;
 
-use crate::TcpStream;
-use crate::client::connect::TcpStreamConnector;
+use crate::{
+    TcpStream,
+    client::connect::{TcpStreamConnector, tcp_connect},
+};
 
 /// Default number of resolved-candidate connection attempts raced concurrently.
 const DEFAULT_MAX_IN_FLIGHT_CONNECT_ATTEMPTS: usize = 3;
@@ -114,9 +117,11 @@ where
         let (conn, addr) = if let Some(candidates) = input
             .extensions()
             .get_ref::<ConnectorTargetStream>()
-            .filter(|candidates| candidates.matches_target(&authority))
+            .filter(|candidates| {
+                matches!(&authority, ConnectorTarget::Authority(authority) if candidates.matches_target(authority))
+            })
         {
-            let port = authority.port;
+            let port = authority.port();
             // A resolver chooses addresses, never permission to dial their
             // family. Apply the same policy as the IP-literal connection path.
             let mode = input
@@ -124,10 +129,16 @@ where
                 .get_ref::<ConnectIpMode>()
                 .copied()
                 .unwrap_or_default();
-            let stream = candidates.stream(input.extensions()).map(move |result| {
-                result.and_then(|ip| {
-                    mode.validate_ip(ip)
-                        .map(|ip| SocketAddr::new(ip, port))
+            let stream = candidates.endpoints(input.extensions()).map(move |result| {
+                result.and_then(|candidate| {
+                    mode.validate_ip(candidate.ip_addr())
+                        .map(|ip| {
+                            if ip.is_ipv4() == candidate.is_ipv4() {
+                                candidate.with_port(port).into_std()
+                            } else {
+                                SocketAddr::new(ip, port)
+                            }
+                        })
                         .map_err(|error| {
                             ConnectionError::local(error, ConnectionErrorKind::InvalidInput).into()
                         })
@@ -142,23 +153,20 @@ where
             })?;
             (conn, addr)
         } else {
-            crate::client::tcp_connect(input.extensions(), authority, &self.connector)
+            tcp_connect(input.extensions(), authority, &self.connector)
                 .await
                 .map_err(|error| {
                     classify_dial_error(error).context("tcp connector: connect to server")
                 })?
         };
 
-        let socket_info = SocketInfo::new(
-            conn.local_addr()
-                .inspect_err(|err| {
-                    tracing::debug!(
-                        "failed to receive local addr of established connection: {err:?}"
-                    )
-                })
-                .ok(),
-            addr.into(),
-        );
+        let local_address = conn
+            .local_addr()
+            .inspect_err(|err| {
+                tracing::debug!("failed to receive local addr of established connection: {err:?}");
+            })
+            .ok();
+        let socket_info = SocketInfo::new(local_address, addr.into());
         conn.extensions().insert(socket_info);
         if input.extensions().contains::<ProxyRoute>() {
             // TCP itself establishes no proxy protocol. A wrapping HTTP or
@@ -184,7 +192,7 @@ fn classify_dial_error(error: BoxError) -> ConnectionError {
 #[cfg(test)]
 mod tests {
     use std::{
-        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         sync::Arc,
     };
 
@@ -194,10 +202,10 @@ mod tests {
         futures::{Stream, stream},
     };
     use rama_net::{
-        address::{Domain, HostWithPort},
+        address::{Domain, HostWithPort, SocketAddress},
         client::{
             AddressCandidates, ConnectRequest, ConnectionErrorDomain, ConnectorTarget,
-            ConnectorTargetStream, ConnectorTransportProtocol,
+            ConnectorTargetStream, ConnectorTransportProtocol, EndpointCandidates,
         },
         transport::TransportProtocol,
     };
@@ -292,6 +300,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolved_candidates_dial_both_links_with_native_fields() {
+        struct ScopedCandidates(Domain, [SocketAddress; 2]);
+
+        impl EndpointCandidates for ScopedCandidates {
+            fn domain(&self) -> &Domain {
+                &self.0
+            }
+
+            fn endpoints<'a>(
+                &'a self,
+                _: &'a Extensions,
+                port: u16,
+            ) -> core::pin::Pin<Box<dyn Stream<Item = Result<SocketAddress, BoxError>> + Send + 'a>>
+            {
+                Box::pin(stream::iter(self.1.map(|addr| Ok(addr.with_port(port)))))
+            }
+        }
+
+        let addresses = [3, 4].map(|scope| {
+            SocketAddress::from(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                0,
+                7,
+                scope,
+            ))
+        });
+        let recorded = Arc::new(rama_utils::collections::AppendOnlyVec::<SocketAddr>::new());
+        let connector = TcpConnector::new().with_connector({
+            let recorded = recorded.clone();
+            move |addr| {
+                recorded.push(addr);
+                async { Err::<TcpStream, _>(std::io::Error::other("recorded")) }
+            }
+        });
+        let target = HostWithPort::example_domain_https();
+        let input = ConnectRequest::new(target.clone());
+        input
+            .extensions
+            .insert(ConnectorTargetStream::new_endpoints(
+                target,
+                ScopedCandidates(Domain::example(), addresses),
+            ));
+        let error = Box::pin(connector.serve(input)).await.unwrap_err();
+        assert_eq!(error.kind(), ConnectionErrorKind::Unavailable);
+        assert_eq!(
+            recorded.iter().copied().collect::<Vec<_>>(),
+            addresses.map(|address| address.with_port(443).into_std())
+        );
+    }
+
+    #[tokio::test]
     async fn connection_ip_mode_applies_to_custom_candidates_and_literals() {
         let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -380,7 +439,8 @@ mod tests {
             }
         });
         let req = ConnectRequest::new(HostWithPort::example_domain_https());
-        req.extensions.insert(ConnectorTarget(proxy_addr.into()));
+        req.extensions
+            .insert(ConnectorTarget::Authority(proxy_addr.into()));
         req.extensions.insert(ConnectorTargetStream::new(
             HostWithPort::example_domain_https(),
             OneCandidate {
@@ -410,10 +470,9 @@ mod tests {
             });
             let req = ConnectRequest::new(origin.clone());
             if target_port != origin.port {
-                req.extensions
-                    .insert(ConnectorTarget(HostWithPort::example_domain_with_port(
-                        target_port,
-                    )));
+                req.extensions.insert(ConnectorTarget::Authority(
+                    HostWithPort::example_domain_with_port(target_port),
+                ));
             }
             req.extensions.insert(ConnectorTargetStream::new(
                 HostWithPort::example_domain_with_port(target_port),

@@ -797,7 +797,7 @@ mod tests {
                     .status(StatusCode::FOUND)
                     .header(
                         LOCATION,
-                        format!("http://redirect.example:{}/final", target.port),
+                        format!("http://redirect.example:{}/final", target.port()),
                     )
                     .body(Body::empty())
                     .unwrap(),
@@ -812,7 +812,7 @@ mod tests {
             "--user",
             "someone:secret",
             "--resolve",
-            &format!("*:{}:127.0.0.1", target.port),
+            &format!("*:{}:127.0.0.1", target.port()),
             "--max-time",
             "10",
             "--output",
@@ -1431,12 +1431,12 @@ mod tests {
         });
         let system = SystemProxyConfig::default()
             .with_pac_uri("https://config.example/proxy.pac".parse().unwrap());
-        let uri = format!("http://origin.example:{}/direct", origin.port);
+        let uri = format!("http://origin.example:{}/direct", origin.port());
         let (_out_dir, out_path) = output_dir();
         let cfg = send_cfg(&[
             "--location",
             "--resolve",
-            &format!("origin.example:{}:127.0.0.1", origin.port),
+            &format!("origin.example:{}:127.0.0.1", origin.port()),
             "--output",
             &out_path,
             &uri,

@@ -193,7 +193,7 @@ async fn main() -> Result<(), BoxError> {
                 let addr: SocketAddress = raw_addr
                     .parse()
                     .context("parse raw addr as SocketAddress")?;
-                let connect_target = ConnectorTarget(addr.into());
+                let connect_target = ConnectorTarget::Socket(addr);
                 Ok::<_, BoxError>(AddInputExtensionLayer::new(connect_target))
             })
             .transpose()

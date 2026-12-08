@@ -1,7 +1,7 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 use rama_core::{error::extra::OpaqueError, extensions::Extension, futures::Stream};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 
 use super::{BoxDnsAddressResolver, DnsAddressResolver};
 
@@ -52,7 +52,7 @@ impl DnsAddressResolver for DnsAddresssResolverOverwrite {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         self.0.lookup_ipv6(domain)
     }
 
@@ -60,7 +60,7 @@ impl DnsAddressResolver for DnsAddresssResolverOverwrite {
     fn lookup_ipv6_first(
         &self,
         domain: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         self.0.lookup_ipv6_first(domain)
     }
 
@@ -68,7 +68,7 @@ impl DnsAddressResolver for DnsAddresssResolverOverwrite {
     fn lookup_ipv6_rand(
         &self,
         domain: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         self.0.lookup_ipv6_rand(domain)
     }
 

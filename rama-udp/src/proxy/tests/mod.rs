@@ -405,15 +405,14 @@ async fn forwarding_unpolled_service_drops_both_socket_owners() {
 #[tokio::test(start_paused = true)]
 async fn forwarding_takes_a_v4_mapped_peer_as_that_peer() {
     timeout(Duration::from_secs(1), async {
-        // A v4-mapped peer is the same peer, as everywhere the validator is used.
         for (segment_size, mapped_peer) in [(3, false), (3, true), (0, true)] {
             let (client, down) = pair(24000);
             let (up, mut origin) = pair(25000);
             let address = client.local_addr().unwrap();
             let mut metadata = DatagramMetadata::empty();
-            metadata.peer = match (mapped_peer, address.ip_addr) {
+            metadata.peer = match (mapped_peer, address.ip_addr()) {
                 (true, IpAddr::V4(ip)) => {
-                    SocketAddress::new(ip.to_ipv6_mapped().into(), address.port)
+                    SocketAddress::new(ip.to_ipv6_mapped().into(), address.port())
                 }
                 _ => address,
             };

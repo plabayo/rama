@@ -135,7 +135,7 @@ where
             connector_target: input
                 .extensions()
                 .get_ref::<ConnectorTarget>()
-                .map(|target| ConnectorTarget(target.0.clone().canonicalize())),
+                .map(|target| target.clone().canonicalize()),
             connector_transport_protocol: input.connector_transport_protocol(),
         })
     }
@@ -153,7 +153,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        address::{Domain, Host, HostWithPort},
+        address::{Domain, Host, HostWithPort, SocketAddress, SocketAddressV6},
         client::{
             ConnectRequest, EstablishedClientConnection, EstablishedProxyRoute,
             ProxyConnectionExtensions, ProxyRoute,
@@ -167,7 +167,7 @@ mod tests {
             let request = ConnectRequest::new(HostWithPort::new(host.clone(), 443));
             request
                 .extensions
-                .insert(ConnectorTarget(HostWithPort::new(host, 443)));
+                .insert(ConnectorTarget::Authority(HostWithPort::new(host, 443)));
             BasicConnIdentifier::new().id(&request).unwrap()
         };
         let address = id("192.0.2.1".parse().unwrap());
@@ -177,6 +177,20 @@ mod tests {
             id(Host::EXAMPLE_NAME),
             id(Host::from_static("EXAMPLE.com."))
         );
+    }
+
+    #[test]
+    fn scoped_connector_targets_partition_reuse() {
+        let ip = "fe80::1".parse().unwrap();
+        let id = |flow_info, scope_id| {
+            let native = SocketAddress::from(SocketAddressV6::new(ip, 443, flow_info, scope_id));
+            let request = ConnectRequest::new(native.into());
+            request.extensions.insert(ConnectorTarget::Socket(native));
+            BasicConnIdentifier::new().id(&request).unwrap()
+        };
+        assert_eq!(id(7, 3), id(8, 3));
+        assert_eq!(id(7, 0), id(0, 0));
+        assert_ne!(id(7, 3), id(7, 4));
     }
 
     #[test]
@@ -196,11 +210,11 @@ mod tests {
     fn separates_logical_and_physical_targets() {
         let authority = "icap.test:11344".parse::<HostWithPort>().unwrap();
         let first = ConnectRequest::new(authority.clone());
-        first.extensions.insert(ConnectorTarget(
+        first.extensions.insert(ConnectorTarget::Authority(
             "127.0.0.1:11344".parse::<HostWithPort>().unwrap(),
         ));
         let second = ConnectRequest::new(authority);
-        second.extensions.insert(ConnectorTarget(
+        second.extensions.insert(ConnectorTarget::Authority(
             "127.0.0.1:11345".parse::<HostWithPort>().unwrap(),
         ));
 

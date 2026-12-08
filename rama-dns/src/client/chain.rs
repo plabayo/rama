@@ -1,11 +1,11 @@
 use crate::client::resolver::ServiceBindingRecord;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 
 use rama_core::{
     error::{ErrorExt, ErrorList, extra::OpaqueError},
     futures::{Stream, StreamExt, async_stream::stream_fn, stream},
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::collections::NonEmptyVec;
 use rand::RngExt;
 
@@ -96,13 +96,16 @@ macro_rules! impl_chain_dns_address_resolver {
         fn lookup_ipv6(
             &self,
             domain: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::iter(self.iter())
                 .flat_map(move |resolver| resolver.lookup_ipv6(domain.clone()))
                 .map(|result| result.map_err(ErrorExt::into_opaque_error))
         }
 
-        async fn lookup_ipv6_first(&self, domain: Domain) -> Option<Result<Ipv6Addr, Self::Error>> {
+        async fn lookup_ipv6_first(
+            &self,
+            domain: Domain,
+        ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
             let mut errors = ErrorList::new();
             for resolver in self {
                 match resolver.lookup_ipv6_first(domain.clone()).await {
@@ -116,7 +119,10 @@ macro_rules! impl_chain_dns_address_resolver {
                 .map(|error| Err(error.into_opaque_error()))
         }
 
-        async fn lookup_ipv6_rand(&self, domain: Domain) -> Option<Result<Ipv6Addr, Self::Error>> {
+        async fn lookup_ipv6_rand(
+            &self,
+            domain: Domain,
+        ) -> Option<Result<Ipv6AddrWithOptZone, Self::Error>> {
             let mut errors = ErrorList::new();
             let n = self.len();
 
@@ -272,6 +278,8 @@ mod tests {
     use ahash::{HashSet, HashSetExt as _};
     use rama_core::bytes::Bytes;
     use rama_core::error::{BoxError, BoxErrorExt as _};
+
+    use std::net::Ipv6Addr;
 
     use super::*;
 

@@ -1,7 +1,7 @@
 use crate::client::resolver::ServiceBindingRecord;
 use crate::wire::ServiceBinding;
 use std::{
-    net::{Ipv4Addr, Ipv6Addr},
+    net::Ipv4Addr,
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use rama_core::{
     futures::{Stream, async_stream::stream_fn},
     telemetry::tracing,
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::{octets::kib, time::deadline_after as instant_deadline_after};
 
 use libc::c_int;
@@ -48,7 +48,7 @@ pub(super) fn lookup_ipv6_stream(
     domain: Domain,
     timeout: Duration,
     native: NativeConfig,
-) -> impl Stream<Item = Result<LookupEvent<Ipv6Addr>, BoxError>> + Send {
+) -> impl Stream<Item = Result<LookupEvent<Ipv6AddrWithOptZone>, BoxError>> + Send {
     lookup_record_stream(
         domain,
         timeout,
@@ -368,9 +368,12 @@ fn parse_a_response(packet: &[u8], emit: &mut dyn FnMut(Ipv4Addr, u32)) -> Resul
     })
 }
 
-fn parse_aaaa_response(packet: &[u8], emit: &mut dyn FnMut(Ipv6Addr, u32)) -> Result<(), BoxError> {
+fn parse_aaaa_response(
+    packet: &[u8],
+    emit: &mut dyn FnMut(Ipv6AddrWithOptZone, u32),
+) -> Result<(), BoxError> {
     parse_answers(packet, ffi::NS_T_AAAA, |packet, _owner, rdata, ttl| {
-        emit(parse_aaaa_rdata(&packet[rdata])?, ttl);
+        emit(parse_aaaa_rdata(&packet[rdata])?.into(), ttl);
         Ok(())
     })
 }

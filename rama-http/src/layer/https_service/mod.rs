@@ -501,7 +501,7 @@ impl<R: DnsServiceBindingResolver + DnsAddressResolver + Clone> HttpsServiceLaye
             if hints.peek().is_some() {
                 source.set_hints(hints.collect::<Arc<[IpAddr]>>());
             }
-            extensions.insert(ConnectorTargetStream::new(target.clone(), source));
+            extensions.insert(ConnectorTargetStream::new_endpoints(target.clone(), source));
         }
     }
 
@@ -548,7 +548,7 @@ impl<R: DnsServiceBindingResolver + DnsAddressResolver + Clone> HttpsServiceLaye
                     return Ok(());
                 }
                 let extensions = Extensions::new();
-                extensions.insert(ConnectorTarget(binding.target.clone()));
+                extensions.insert(ConnectorTarget::Authority(binding.target.clone()));
                 if let Some(config) = request
                     .get_ref::<TargetEchConfig>()
                     .filter(|config| config.matches_target(&binding.target))
@@ -606,7 +606,7 @@ impl<R: DnsServiceBindingResolver + DnsAddressResolver + Clone> HttpsServiceLaye
                     break;
                 }
                 let extensions = Extensions::new();
-                extensions.insert(ConnectorTarget(target.clone()));
+                extensions.insert(ConnectorTarget::Authority(target.clone()));
                 self.insert_address_source(&extensions, target, proxy, []);
                 extensions.insert(TargetEchServiceBinding {
                     target: target.clone(),

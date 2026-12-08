@@ -108,8 +108,8 @@ async fn main() -> Result<(), BoxError> {
         .with_grpc_service(health_service);
 
     tracing::info!(
-        network.local.address = %ADDR.ip_addr,
-        network.local.port = %ADDR.port,
+        network.local.address = %ADDR.ip_addr(),
+        network.local.port = %ADDR.port(),
         "HTTP and gRPC job service listening",
     );
 

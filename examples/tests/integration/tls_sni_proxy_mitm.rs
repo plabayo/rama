@@ -26,7 +26,7 @@ async fn test_tls_sni_proxy_mitm() {
 
     let resp_example_com = runner
         .get("https://example.com")
-        .extension(ConnectorTarget(HostWithPort::local_ipv4(12045)))
+        .extension(ConnectorTarget::Authority(HostWithPort::local_ipv4(12045)))
         .send()
         .await
         .unwrap();
@@ -48,7 +48,7 @@ async fn test_tls_sni_proxy_mitm() {
     ] {
         let resp_ramaproxy_org = runner
             .get(uri)
-            .extension(ConnectorTarget(HostWithPort::local_ipv4(12045)))
+            .extension(ConnectorTarget::Authority(HostWithPort::local_ipv4(12045)))
             .send()
             .await
             .unwrap();
@@ -63,7 +63,7 @@ async fn test_tls_sni_proxy_mitm() {
 
     let resp_plabayo_tech = runner
         .get("https://plabayo.tech")
-        .extension(ConnectorTarget(HostWithPort::local_ipv4(12045)))
+        .extension(ConnectorTarget::Authority(HostWithPort::local_ipv4(12045)))
         .send()
         .await
         .unwrap();

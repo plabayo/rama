@@ -62,7 +62,7 @@ where
             .context("get (proxy) connector target from input stream")?;
         input
             .extensions()
-            .insert(ConnectorTarget(proxy_target.into()));
+            .insert(ConnectorTarget::Socket(proxy_target));
         self.inner.serve(input).await.context("inner serve tcp")
     }
 }
@@ -164,9 +164,40 @@ fn ensure_sockaddr_len<T>(len: libc::socklen_t, kind: &'static str) -> io::Resul
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::net::{IpAddr, UdpSocket};
+
+    use rama_core::{extensions::Extensions, service::service_fn};
 
     use super::*;
+
+    #[tokio::test]
+    async fn layer_publishes_the_observed_mapped_ipv6_socket() {
+        #[derive(ExtensionsRef)]
+        struct Input {
+            socket: UdpSocket,
+            extensions: Extensions,
+        }
+
+        impl AsRawFd for Input {
+            fn as_raw_fd(&self) -> RawFd {
+                self.socket.as_raw_fd()
+            }
+        }
+
+        let socket = UdpSocket::bind("[::ffff:127.0.0.1]:0").unwrap();
+        let address = SocketAddress::from(socket.local_addr().unwrap());
+        let target = ConnectorTargetFromGetSocketnameLayer::new()
+            .layer(service_fn(async |input: Input| {
+                Ok::<_, io::Error>(input.extensions.get_ref::<ConnectorTarget>().cloned())
+            }))
+            .serve(Input {
+                socket,
+                extensions: Extensions::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(target, Some(ConnectorTarget::Socket(address)));
+    }
 
     #[test]
     fn sockaddr_storage_to_socket_addr_ipv4() {
@@ -187,20 +218,20 @@ mod tests {
         let addr =
             sockaddr_bytes_to_socket_addr(&storage, size_of::<libc::sockaddr_in>() as _).unwrap();
 
-        assert_eq!(addr.ip_addr, IpAddr::V4(ip));
-        assert_eq!(addr.port, port);
+        assert_eq!(addr.ip_addr(), IpAddr::V4(ip));
+        assert_eq!(addr.port(), port);
     }
 
     #[test]
     fn sockaddr_storage_to_socket_addr_ipv6() {
         let ip = Ipv6Addr::LOCALHOST;
         let port = 15001u16;
-        let flowinfo = 42;
+        let flow_info = 42;
         let scope_id = 7;
         let raw = libc::sockaddr_in6 {
             sin6_family: libc::AF_INET6 as _,
             sin6_port: port.to_be(),
-            sin6_flowinfo: flowinfo,
+            sin6_flowinfo: flow_info,
             sin6_addr: libc::in6_addr {
                 s6_addr: ip.octets(),
             },
@@ -213,8 +244,10 @@ mod tests {
         let addr =
             sockaddr_bytes_to_socket_addr(&storage, size_of::<libc::sockaddr_in6>() as _).unwrap();
 
-        assert_eq!(addr.ip_addr, IpAddr::V6(ip));
-        assert_eq!(addr.port, port);
+        assert_eq!(
+            addr.into_std(),
+            SocketAddr::V6(SocketAddrV6::new(ip, port, flow_info, scope_id))
+        );
     }
 
     #[test]

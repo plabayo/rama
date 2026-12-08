@@ -449,7 +449,7 @@ async fn replay_pair(captured: TlsCapture, outer: TlsCapture) {
         .unwrap();
     config
         .as_extensions()
-        .insert(ConnectorTarget("localhost:443".parse().unwrap()));
+        .insert(ConnectorTarget::Authority("localhost:443".parse().unwrap()));
     config.as_extensions().insert(TargetEchConfig::new(
         "localhost:443".parse().unwrap(),
         keys.retry_configs().to_vec(),

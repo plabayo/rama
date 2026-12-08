@@ -5,6 +5,7 @@ use std::{
     thread,
 };
 
+use crate::ReceiveTimestamp;
 use rama_utils::octets::kib;
 
 use super::*;
@@ -55,6 +56,70 @@ fn poll(
 }
 
 #[test]
+fn a_channel_keeps_the_packet_local_distinct_from_its_bind() {
+    let local: SocketAddress = "[ff05::1%3]:443".parse().unwrap();
+    let peer = SocketAddress::local_ipv6(5000);
+    let (socket, _) = MemoryDatagramSocket::pair(local, peer, n(2));
+    let (mut channel, ingress) = DatagramChannelSocket::new(
+        local,
+        peer,
+        socket.create_sender(),
+        DatagramChannelConfig::new(n(2), n(64)),
+    );
+    let observed = DatagramMetadata {
+        len: 1,
+        original_len: 1,
+        local: local.with_ipv6_scope_id(4),
+        peer,
+        ..DatagramMetadata::empty()
+    };
+    ingress.try_deliver_copy(observed, b"a").unwrap();
+    let mut buffer = [0; 2];
+    let Poll::Ready(Ok(received)) = poll(&mut channel, &mut buffer) else {
+        panic!("channel should deliver the packet");
+    };
+    assert_eq!(received.local, observed.local);
+    assert_eq!(channel.local_addr().unwrap(), local);
+}
+
+#[test]
+fn ipv6_receive_preserves_observed_flow_information() {
+    let local = SocketAddress::local_ipv6(443);
+    let peer = SocketAddress::local_ipv6(5000);
+    let SocketAddress::V6(mut native) = peer else {
+        panic!("expected an IPv6 peer");
+    };
+    native.flow_info = 7;
+    let (socket, _) = MemoryDatagramSocket::pair(local, peer, n(2));
+    let (mut channel, ingress) = DatagramChannelSocket::new(
+        local,
+        native.into(),
+        socket.create_sender(),
+        DatagramChannelConfig::new(n(2), n(64)).with_receive_coalescing(NonZeroU8::new(2).unwrap()),
+    );
+    let mut explicit = native;
+    explicit.flow_info = 9;
+    for (peer, flow, payload) in [(peer, 0, b"a"), (explicit.into(), 9, b"b")] {
+        ingress
+            .try_deliver_copy(
+                DatagramMetadata {
+                    len: 1,
+                    original_len: 1,
+                    local,
+                    peer,
+                    ..DatagramMetadata::empty()
+                },
+                payload,
+            )
+            .unwrap();
+        let Poll::Ready(Ok(received)) = poll(&mut channel, &mut [0; 2]) else {
+            panic!("channel should deliver the packet");
+        };
+        assert_eq!(received.peer.flow_info(), flow);
+    }
+}
+
+#[test]
 fn channel_admission_rollback_and_close() {
     use DatagramIngressError::{Budget, Closed, Full, Invalid};
 
@@ -72,7 +137,7 @@ fn channel_admission_rollback_and_close() {
     drop(held);
 
     let mut wrong = packet(1);
-    wrong.peer.port += 1;
+    wrong.peer.set_port(wrong.peer.port() + 1);
     assert_eq!(ingress.try_deliver(wrong, never), Err(Invalid));
     let mut bad_native = packet(2);
     bad_native.segment_size = Some(n(1));
@@ -90,6 +155,9 @@ fn channel_admission_rollback_and_close() {
 
     let mut mapped = packet(6);
     mapped.peer = "[::ffff:192.0.2.1]:8443".parse().unwrap();
+    let mut scoped_mapped = mapped;
+    scoped_mapped.peer = "[::ffff:192.0.2.1%5]:8443".parse().unwrap();
+
     other.try_deliver_copy(mapped, b"mapped").unwrap();
     assert_eq!(ingress.try_deliver(packet(1), never), Err(Budget));
     ingress.try_deliver_copy(packet(0), b"").unwrap();
@@ -102,6 +170,16 @@ fn channel_admission_rollback_and_close() {
     );
     assert_eq!(&buffer[..6], b"mapped");
     assert_eq!(budget.queued(), 0);
+    let Poll::Ready(Ok(empty)) = poll(&mut socket, &mut buffer) else {
+        panic!("queued empty packet should be delivered");
+    };
+    assert_eq!(empty.len, 0);
+    other.try_deliver_copy(scoped_mapped, b"mapped").unwrap();
+    let received = poll(&mut socket, &mut buffer);
+    let Poll::Ready(Ok(received)) = received else {
+        panic!("queued mapped packet should be delivered");
+    };
+    assert!(received.peer.eq_exact(&scoped_mapped.peer));
     other.try_deliver_copy(packet(1), b"a").unwrap();
     drop(socket);
     assert_eq!(budget.queued(), 0);
@@ -243,7 +321,7 @@ fn truncation_and_batching_preserve_boundaries() {
     ingress.try_deliver_copy(native, b"abcdef").unwrap();
     ingress.try_deliver_copy(packet(0), b"").unwrap();
     ingress.try_deliver_copy(packet(4), b"last").unwrap();
-    assert_eq!(socket.local_addr().unwrap().port, 443);
+    assert_eq!(socket.local_addr().unwrap().port(), 443);
     assert_ne!(socket.local_addr().unwrap(), native.local);
     let capabilities = socket.capabilities();
     assert_eq!(capabilities.max_receive_batch, 3);
@@ -378,7 +456,7 @@ fn discard_counts_owned_entries_and_releases_budget() {
     ingress.try_deliver_copy(native, b"abcdef").unwrap();
     ingress.try_deliver_copy(packet(0), b"").unwrap();
     ingress
-        .deliver_validated(truncated, None, || Bytes::from_static(b"gh"))
+        .deliver_validated(&truncated, None, || Bytes::from_static(b"gh"))
         .unwrap();
     assert_eq!(budget.queued(), 8);
 
@@ -434,7 +512,7 @@ fn coalescing_keeps_distinct_local_addresses_marks_timestamps_and_peer_forms() {
     let first = packet(2);
     for next in [
         DatagramMetadata {
-            local: ([203, 0, 113, 2], first.local.port).into(),
+            local: ([203, 0, 113, 2], first.local.port()).into(),
             ..first
         },
         DatagramMetadata {

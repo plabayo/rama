@@ -21,7 +21,7 @@ use rama_core::{
     futures::{Stream, StreamExt as _, async_stream::stream_fn, future::Either, stream},
     telemetry::tracing,
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::{macros::generate_set_and_with, str::arcstr::ArcStr};
 
 use parking_lot::Mutex;
@@ -386,7 +386,7 @@ impl DnsAddressResolver for WindowsDnsResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         self.address_lookup(domain)
     }
 }
@@ -479,29 +479,29 @@ trait HostAddress: fmt::Debug + Clone + Send + Sync + 'static {
     const PARSER: RecordParser<Self>;
 
     /// `ip` if it is of this family.
-    fn from_ip(ip: IpAddr) -> Option<Self>;
+    fn from_unicast(row: &UnicastAddress) -> Option<Self>;
 }
 
 impl HostAddress for Ipv4Addr {
     const RRTYPE: u16 = ffi::DNS_TYPE_A;
     const PARSER: RecordParser<Self> = parse_a_records;
 
-    fn from_ip(ip: IpAddr) -> Option<Self> {
-        match ip {
+    fn from_unicast(row: &UnicastAddress) -> Option<Self> {
+        match row.ip {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
         }
     }
 }
 
-impl HostAddress for Ipv6Addr {
+impl HostAddress for Ipv6AddrWithOptZone {
     const RRTYPE: u16 = ffi::DNS_TYPE_AAAA;
     const PARSER: RecordParser<Self> = parse_aaaa_records;
 
-    fn from_ip(ip: IpAddr) -> Option<Self> {
-        match ip {
+    fn from_unicast(row: &UnicastAddress) -> Option<Self> {
+        match row.ip {
             IpAddr::V4(_) => None,
-            IpAddr::V6(ip) => Some(ip),
+            IpAddr::V6(ip) => Some(Self::new(ip, row.scope_id)),
         }
     }
 }
@@ -522,7 +522,7 @@ fn own_name_stream<T: HostAddress>(
                 Ok(rows) => rows
                     .iter()
                     .filter(|row| row.answers_own_name())
-                    .filter_map(|row| T::from_ip(row.ip))
+                    .filter_map(T::from_unicast)
                     .map(Ok)
                     .collect(),
                 Err(err) => vec![Err(err)],
@@ -574,13 +574,14 @@ impl LocalHost {
 #[derive(Debug, Clone, Copy)]
 struct UnicastAddress {
     ip: IpAddr,
+    scope_id: u32,
     skip_as_source: bool,
     dad_state: ffi::NL_DAD_STATE,
 }
 
 impl UnicastAddress {
     /// getaddrinfo answers a computer name with the addresses that are not
-    /// `SkipAsSource`; IPv6 link-local ones would need a scope id.
+    /// `SkipAsSource` or is an IPv6 link-local address.
     fn answers_own_name(&self) -> bool {
         !self.skip_as_source
             && self.dad_state == ffi::IpDadStatePreferred
@@ -985,13 +986,15 @@ unsafe fn parse_a_records(
 /// See [`RecordParser`].
 unsafe fn parse_aaaa_records(
     records: *const ffi::DnsRecord,
-    emit: &mut dyn FnMut(Ipv6Addr),
+    emit: &mut dyn FnMut(Ipv6AddrWithOptZone),
 ) -> Result<(), BoxError> {
     let visit = |record| {
         // SAFETY: `walk_record_pointers` only visits nodes meeting its
         // contract, and any 16 initialized bytes are a valid `DNS_AAAA_DATA`.
         let data = unsafe { read_payload::<ffi::DNS_AAAA_DATA>(record) }?;
-        emit(Ipv6Addr::from(data.ip6_address.ip6_byte));
+        emit(Ipv6AddrWithOptZone::from_ip(Ipv6Addr::from(
+            data.ip6_address.ip6_byte,
+        )));
         Ok(())
     };
     // SAFETY: the walk contract is this function's own.
@@ -1981,7 +1984,7 @@ mod local_host {
         // SAFETY: a union field read: every member starts with the family,
         // and any initialized `u16` is valid.
         let family = unsafe { address.si_family };
-        let ip = match family {
+        let (ip, scope_id) = match family {
             ffi::AF_INET => {
                 // SAFETY: a union field read: the family says the union holds
                 // a `SOCKADDR_IN`, whose integer fields are initialized.
@@ -1990,7 +1993,7 @@ mod local_host {
                 // bytes; any of them form a valid `u32`.
                 let raw = unsafe { v4.sin_addr.S_un.S_addr };
                 // `S_addr` holds the address in network order
-                IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes()))
+                (IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())), 0)
             }
             ffi::AF_INET6 => {
                 // SAFETY: a union field read: the family says the union holds
@@ -1998,7 +2001,9 @@ mod local_host {
                 let v6 = unsafe { address.Ipv6 };
                 // SAFETY: a union field read of the 16 initialized address
                 // bytes; any of them form a valid `[u8; 16]`.
-                IpAddr::V6(Ipv6Addr::from(unsafe { v6.sin6_addr.u.Byte }))
+                let ip = Ipv6Addr::from(unsafe { v6.sin6_addr.u.Byte });
+                // SAFETY: both scope union views are initialized integer fields.
+                (IpAddr::V6(ip), unsafe { v6.Anonymous.sin6_scope_id })
             }
             _ => return None,
         };
@@ -2009,6 +2014,7 @@ mod local_host {
         let dad_state = unsafe { (*row).DadState };
         Some(UnicastAddress {
             ip,
+            scope_id,
             skip_as_source,
             dad_state,
         })
@@ -2445,7 +2451,8 @@ mod tests {
         // type covers their header plus `data_length` bytes, linked by `next`, with
         // NUL-terminated strings, and nothing writes them during the call.
         unsafe { parse_aaaa_records(&raw const aaaa, &mut |ip| out.push(ip)) }.unwrap();
-        assert_eq!(out, vec![addr]);
+        assert_eq!(out, vec![Ipv6AddrWithOptZone::from_ip(addr)]);
+        assert_eq!(out[0].scope_id(), 0);
     }
 
     #[test]
@@ -3552,6 +3559,7 @@ mod tests {
     fn unicast(ip: &str, skip_as_source: bool, dad_state: ffi::NL_DAD_STATE) -> UnicastAddress {
         UnicastAddress {
             ip: ip.parse().expect("ip"),
+            scope_id: 0,
             skip_as_source,
             dad_state,
         }
@@ -3570,7 +3578,10 @@ mod tests {
             .into(),
             addresses: vec![
                 unicast("192.0.2.10", false, preferred),
-                unicast("2001:db8::10", false, preferred),
+                UnicastAddress {
+                    scope_id: 3,
+                    ..unicast("2001:db8::10", false, preferred)
+                },
                 unicast("192.0.2.11", true, preferred),
                 unicast("2001:db8::11", true, preferred),
                 unicast("192.0.2.12", false, IpDadStateTentative),
@@ -3621,8 +3632,14 @@ mod tests {
                 [Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 20)],
                 "{name}"
             );
-            let v6 = addrs(own_name_lookup::<Ipv6Addr>(name, Some(fake_host()), &fake).await);
-            assert_eq!(v6, ["2001:db8::10".parse::<Ipv6Addr>().unwrap()], "{name}");
+            let v6 =
+                addrs(own_name_lookup::<Ipv6AddrWithOptZone>(name, Some(fake_host()), &fake).await);
+            assert_eq!(
+                v6,
+                ["2001:db8::10".parse::<Ipv6AddrWithOptZone>().unwrap()],
+                "{name}"
+            );
+            assert_eq!(v6[0].scope_id(), 3);
         }
         assert_eq!(fake.queries.load(Ordering::SeqCst), 0);
     }
@@ -3635,7 +3652,7 @@ mod tests {
             addresses: vec![unicast("192.0.2.10", false, ffi::IpDadStatePreferred)],
         }));
         assert!(
-            own_name_lookup::<Ipv6Addr>("desktop-rama", Some(host), &fake)
+            own_name_lookup::<Ipv6AddrWithOptZone>("desktop-rama", Some(host), &fake)
                 .await
                 .is_empty()
         );
@@ -3700,7 +3717,7 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            own_name_lookup::<Ipv6Addr>("DESKTOP-RAMA", None, &fake)
+            own_name_lookup::<Ipv6AddrWithOptZone>("DESKTOP-RAMA", None, &fake)
                 .await
                 .is_empty()
         );
@@ -3859,7 +3876,10 @@ mod tests {
             let resolved: BTreeSet<IpAddr> = v4
                 .into_iter()
                 .map(|item| item.map(IpAddr::from))
-                .chain(v6.into_iter().map(|item| item.map(IpAddr::from)))
+                .chain(
+                    v6.into_iter()
+                        .map(|item| item.map(|address| IpAddr::V6(address.ip))),
+                )
                 .collect::<Result<_, _>>()
                 .expect("own-name lookup");
             assert_eq!(resolved, expected, "{name}");

@@ -356,7 +356,7 @@ async fn provided_ca_issues_ip_leaf_from_target_without_sni() {
     let server_input = ServiceInput::new(stream_server);
     server_input
         .extensions
-        .insert(ConnectorTarget(HostWithPort::new(
+        .insert(ConnectorTarget::Authority(HostWithPort::new(
             Host::LOCALHOST_IPV4,
             443,
         )));

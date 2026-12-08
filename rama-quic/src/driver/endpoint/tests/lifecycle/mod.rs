@@ -5487,7 +5487,7 @@ async fn a_datagram_waits_for_its_route_and_is_neither_dropped_nor_replayed() {
         .expect("a datagram is held back for its route");
     let after = active_dcid(&c);
     assert_ne!(after, before, "the connection switched identifier");
-    assert_eq!(held_to, server.local_addr().unwrap());
+    assert_eq!(held_to, server.local_addr().unwrap().into());
     assert!(held_seq.is_some(), "the held datagram names its identifier");
 
     // The datagram carrying it is waiting, not gone: nothing on the wire carries the new
@@ -5900,7 +5900,7 @@ async fn an_accepted_prefix_is_reported_before_its_descriptor_completes() {
         .find(|d| {
             d.outcome == crate::driver::connection::Outcome::Pending
                 && d.cid_used == Some(seq)
-                && d.destination == server_addr
+                && d.destination == server_addr.into()
                 && d.bytes == rejected.bytes
         })
         .expect("the held descriptor is on record as Pending with its own bytes");
@@ -6014,7 +6014,7 @@ async fn an_accepted_prefix_is_reported_when_the_descriptor_then_fails() {
         })
         .expect("the failed offer is on record with its own bytes");
     assert_eq!(failed.cid_used, Some(seq));
-    assert_eq!(failed.destination, server_addr);
+    assert_eq!(failed.destination, server_addr.into());
     assert!(
         failed.reported,
         "the descriptor that failed after a prefix did not report its identifier: id {} size {}",

@@ -143,7 +143,7 @@ impl ForwardedSelectionPolicy {
         #[cfg(feature = "std")]
         {
             SocketInfo::ingress(extensions)
-                .is_some_and(|info| self.is_trusted_proxy(info.peer_addr().ip_addr))
+                .is_some_and(|info| self.is_trusted_proxy(info.peer_addr().ip_addr()))
         }
         #[cfg(not(feature = "std"))]
         {

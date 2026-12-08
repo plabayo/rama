@@ -111,6 +111,7 @@ impl ConnectionReusePolicy for ProxyConnectionReuse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::{
         address::{HostWithPort, ProxyAddress},
         client::{

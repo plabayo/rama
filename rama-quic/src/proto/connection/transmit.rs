@@ -983,7 +983,7 @@ impl Connection {
         let max_response_size = self
             .server_candidate
             .as_ref()
-            .filter(|c| c.remote == remote && c.local == local)
+            .filter(|c| c.matches_endpoints(remote, local))
             .map_or(max_response_size, |c| {
                 c.send_capacity().min(max_response_size)
             });
@@ -1023,8 +1023,7 @@ impl Connection {
         builder.pad_to(MIN_INITIAL_SIZE);
         builder.finish(self, now, buf)?;
         if let Some(candidate) = self.server_candidate.as_mut()
-            && candidate.remote == remote
-            && candidate.local == local
+            && candidate.matches_endpoints(remote, local)
         {
             candidate.sent = candidate.sent.saturating_add(buf.len() as u64);
         }

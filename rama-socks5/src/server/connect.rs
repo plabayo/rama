@@ -240,7 +240,7 @@ where
 
         ingress_stream
             .extensions()
-            .insert(ConnectorTarget(destination.clone()));
+            .insert(ConnectorTarget::Authority(destination.clone()));
 
         // Isolate connector-local routing metadata from the authoritative
         // target exposed by the ingress stream.
@@ -404,7 +404,9 @@ where
         );
 
         let stream = NestedConnection::new(stream, &self.extensions_transfer);
-        stream.extensions().insert(ConnectorTarget(destination));
+        stream
+            .extensions()
+            .insert(ConnectorTarget::Authority(destination));
 
         self.service
             .serve(stream)

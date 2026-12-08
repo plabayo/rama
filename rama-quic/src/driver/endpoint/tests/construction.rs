@@ -35,7 +35,6 @@ async fn exchange_both_ways(client: &Endpoint, server: &Endpoint, client_config:
     drop((c, s));
 }
 
-/// The default client and server bindings go through the shared factory and carry data.
 #[tokio::test]
 async fn default_bindings_carry_data() {
     let (client_config, server_config) = configs();
@@ -413,7 +412,7 @@ async fn an_ipv6_only_wildcard_receiver_does_not_cover_ipv4() {
     .unwrap()
     .unwrap();
     assert_eq!(received, 1);
-    assert_eq!(metadata[0].peer.ip_addr, Ipv6Addr::LOCALHOST);
+    assert_eq!(metadata[0].peer.ip_addr(), Ipv6Addr::LOCALHOST);
     let registry = SocketRegistry::new(socket);
     let ipv4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
     assert!(!registry.covers_local(registry.active_id(), ipv4));

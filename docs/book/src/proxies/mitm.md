@@ -240,7 +240,7 @@ one-retry recovery path.
 [`OnUpgrade`]: https://ramaproxy.org/docs/rama/http/io/upgrade/struct.OnUpgrade.html
 [`HttpDatagrams`]: https://ramaproxy.org/docs/rama/http/proto/ext/struct.HttpDatagrams.html
 [`ConnectUdpMitmLayer`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpMitmLayer.html
-[`ConnectorTarget`]: https://ramaproxy.org/docs/rama/net/client/struct.ConnectorTarget.html
+[`ConnectorTarget`]: https://ramaproxy.org/docs/rama/net/client/enum.ConnectorTarget.html
 
 [endpoint configuration]: https://ramaproxy.org/docs/rama/net/tls/struct.TargetEchConfig.html
 [discovery layer]: https://ramaproxy.org/docs/rama/tls/client/ech_discovery/struct.TargetEchConfigLayer.html

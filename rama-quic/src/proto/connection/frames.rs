@@ -11,7 +11,7 @@ use crate::proto::{
         Connection, ConnectionSide, Event, spaces::PacketSpace, stats::ConnectionStats,
         transmit::SentFrames,
     },
-    token::{Token, TokenPayload},
+    token::{Token, TokenPayload, validation_address},
 };
 use rama_quic_proto::{
     VarInt,
@@ -246,17 +246,19 @@ impl Connection {
                 panic!("NEW_TOKEN frames should not be enqueued by clients");
             };
 
-            if Some(remote_addr) != self.path.remote.address() {
-                // NEW_TOKEN frames contain tokens bound to a client's IP address, and are only
-                // useful if used from the same IP address.  Thus, we abandon enqueued NEW_TOKEN
-                // frames upon an path change. Instead, when the new path becomes validated,
-                // NEW_TOKEN frames may be enqueued for the new path instead.
+            if !self
+                .path
+                .remote
+                .address()
+                .is_some_and(|current| crate::proto::same_network_address(current, remote_addr))
+            {
+                // A NEW_TOKEN queued for a validated path belongs to that path.
                 continue;
             }
 
             let token = Token::new(
                 TokenPayload::Validation {
-                    ip: remote_addr.ip(),
+                    address: validation_address(remote_addr.into()),
                     issued: server_config.time_source.now(),
                     version: self.wire_version.version(),
                 },

@@ -1423,7 +1423,6 @@ mod http3_dispatch_tests {
                         .extensions()
                         .get_ref::<ConnectorTarget>()
                         .unwrap()
-                        .0
                         .to_string(),
                     "alternative.example:8443"
                 );
@@ -1447,9 +1446,9 @@ mod http3_dispatch_tests {
         input
             .extensions()
             .insert(TargetHttpVersion(Version::HTTP_3));
-        input
-            .extensions()
-            .insert(ConnectorTarget("alternative.example:8443".parse().unwrap()));
+        input.extensions().insert(ConnectorTarget::Authority(
+            "alternative.example:8443".parse().unwrap(),
+        ));
         input.extensions().insert(ProxyRoute::Proxy(
             "http://proxy.example:8080".parse().unwrap(),
         ));

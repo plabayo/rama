@@ -291,7 +291,7 @@ fn hand_to_the_server(
         .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
             DatagramConnectionEvent {
                 now,
-                remote: crate::proto::Peer::Network(remote),
+                remote: crate::proto::Peer::from(remote),
                 local: datagram.to,
                 ecn: datagram.ecn,
                 first_decode,

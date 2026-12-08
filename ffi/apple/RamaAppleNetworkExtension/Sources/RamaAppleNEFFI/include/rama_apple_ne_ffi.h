@@ -473,13 +473,7 @@ typedef struct {
 /// unconnected `tokio::net::UdpSocket::recv_from` also returns
 /// resolved IPs. `host_utf8` is NOT required to be NUL-terminated.
 ///
-/// `scope_id` carries the IPv6 zone identifier (interface index, as
-/// returned by `if_nametoindex(3)`) for link-local addresses like
-/// `fe80::1%en0`. `0` means "no scope". The textual `host_utf8` MUST
-/// NOT carry the `%zone` suffix — Swift converts between the zoned
-/// `"fe80::1%en0"` form and the numeric index in both directions.
-/// Scoping is meaningless for IPv4 and must be `0` there.
-///
+/// `scope_id` is the IPv6 zone identifier, or zero when absent and for IPv4.
 /// Borrowed for the duration of the call; the Swift side may stage
 /// the host bytes on the stack of the closure that issues the C call,
 /// and the Rust side does the same in reverse.
@@ -490,6 +484,12 @@ typedef struct {
     uint16_t port;
     uint32_t scope_id;
 } RamaUdpPeerView;
+
+/// UDP peer with IPv6 flow information in host byte order.
+typedef struct {
+    RamaUdpPeerView peer;
+    uint32_t flow_info;
+} RamaUdpPeerViewV2;
 
 typedef void (*RamaUdpServerDatagramFn)(void* _Nullable context, RamaBytesView bytes, RamaUdpPeerView peer);
 typedef void (*RamaUdpClientReadDemandFn)(void* _Nullable context, uint64_t probe_id);
@@ -515,6 +515,16 @@ typedef struct {
     RamaUdpClientReadDemandFn on_client_read_demand;
     RamaUdpServerClosedFn on_server_closed;
 } RamaTransparentProxyUdpSessionCallbacks;
+
+typedef void (*RamaUdpServerDatagramFnV2)(void* _Nullable context, RamaBytesView bytes, RamaUdpPeerViewV2 peer);
+
+/// Same callback contract as RamaTransparentProxyUdpSessionCallbacks.
+typedef struct {
+    void* context;
+    RamaUdpServerDatagramFnV2 on_server_datagram;
+    RamaUdpClientReadDemandFn on_client_read_demand;
+    RamaUdpServerClosedFn on_server_closed;
+} RamaTransparentProxyUdpSessionCallbacksV2;
 
 // ── Egress (NWConnection) options ────────────────────────────────────────────
 
@@ -669,6 +679,8 @@ _Static_assert(offsetof(RamaTransparentProxyTcpSessionCallbacks, on_client_read_
 _Static_assert(sizeof(RamaTransparentProxyUdpSessionCallbacks) == 32, "RamaTransparentProxyUdpSessionCallbacks ABI drift");
 _Static_assert(offsetof(RamaTransparentProxyUdpSessionCallbacks, on_server_closed) == 24, "RamaTransparentProxyUdpSessionCallbacks.on_server_closed offset drift");
 #endif
+_Static_assert(sizeof(RamaUdpPeerViewV2) == 40, "RamaUdpPeerViewV2 ABI drift");
+_Static_assert(offsetof(RamaUdpPeerViewV2, flow_info) == 32, "RamaUdpPeerViewV2.flow_info offset drift");
 _Static_assert(sizeof(RamaUdpPeerView) == 32, "RamaUdpPeerView ABI drift");
 _Static_assert(offsetof(RamaUdpPeerView, host_utf8) == 8, "RamaUdpPeerView.host_utf8 offset drift");
 _Static_assert(offsetof(RamaUdpPeerView, host_utf8_len) == 16, "RamaUdpPeerView.host_utf8_len offset drift");
@@ -1144,6 +1156,12 @@ RamaTransparentProxyUdpSessionResult rama_transparent_proxy_engine_new_udp_sessi
     RamaTransparentProxyUdpSessionCallbacks callbacks
 );
 
+RamaTransparentProxyUdpSessionResult rama_transparent_proxy_engine_new_udp_session_v2(
+    RamaTransparentProxyEngine* engine,
+    const RamaTransparentProxyFlowMeta* _Nullable meta,
+    RamaTransparentProxyUdpSessionCallbacksV2 callbacks
+);
+
 /// Free a UDP session.
 ///
 /// NULL is allowed and ignored.
@@ -1163,6 +1181,12 @@ void rama_transparent_proxy_udp_session_on_client_datagram(
     RamaTransparentProxyUdpSession* session,
     RamaBytesView bytes,
     RamaUdpPeerView peer
+);
+
+void rama_transparent_proxy_udp_session_on_client_datagram_v2(
+    RamaTransparentProxyUdpSession* session,
+    RamaBytesView bytes,
+    RamaUdpPeerViewV2 peer
 );
 
 /// ACK completion of the Apple read associated with `probe_id`. An exact ACK

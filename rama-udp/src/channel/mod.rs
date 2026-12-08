@@ -5,7 +5,6 @@ use std::{
     fmt,
     future::Future as _,
     io::{self, IoSliceMut},
-    net::IpAddr,
     num::{NonZeroU8, NonZeroUsize},
     pin::Pin,
     sync::{Arc, Weak},
@@ -29,7 +28,7 @@ pub use budget::{QueueBudgetReservation, SharedQueueBudget};
 
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
-    EcnCodepoint, ReceiveTimestamp, meta::validate_slots,
+    meta::validate_slots,
 };
 
 /// Entry and payload limits and the receive profile of a [`DatagramChannelSocket`].
@@ -142,85 +141,36 @@ struct Queued {
 }
 
 #[derive(Clone, Copy)]
-struct QueuedMetadata {
-    original_len: usize,
-    segment_size: Option<NonZeroUsize>,
-    local: SocketAddress,
-    original_destination: Option<SocketAddress>,
-    interface_index: Option<u32>,
-    mark: Option<u32>,
-    ecn: Option<EcnCodepoint>,
-    timestamp: Option<ReceiveTimestamp>,
-    truncated: bool,
-    mapped_peer: bool,
-}
+struct QueuedMetadata(DatagramMetadata);
 
 impl QueuedMetadata {
     #[inline]
-    fn new(metadata: DatagramMetadata, channel_peer: SocketAddress) -> Self {
-        let DatagramMetadata {
-            len: _,
-            original_len,
-            segment_size,
-            peer,
-            local,
-            original_destination,
-            interface_index,
-            mark,
-            ecn,
-            timestamp,
-            truncated,
-        } = metadata;
-        debug_assert!(peer == channel_peer || metadata.is_from(channel_peer));
-        Self {
-            original_len,
-            segment_size,
-            local,
-            original_destination,
-            interface_index,
-            mark,
-            ecn,
-            timestamp,
-            truncated,
-            mapped_peer: peer != channel_peer,
-        }
-    }
-
-    #[inline]
-    fn restore(&self, len: usize, mut peer: SocketAddress) -> DatagramMetadata {
-        // Admission accepts either representation of an IPv4 peer. Preserve the
-        // caller's representation so mapped and unmapped packets still group separately.
-        if self.mapped_peer
-            && let IpAddr::V4(ip) = peer.ip_addr
-        {
-            peer.ip_addr = ip.to_ipv6_mapped().into();
-        }
+    fn restore(&self, len: usize, original_len: usize) -> DatagramMetadata {
         DatagramMetadata {
             len,
-            original_len: self.original_len,
-            segment_size: self.segment_size,
-            peer,
-            local: self.local,
-            original_destination: self.original_destination,
-            interface_index: self.interface_index,
-            mark: self.mark,
-            ecn: self.ecn,
-            timestamp: self.timestamp,
-            truncated: self.truncated,
+            original_len,
+            truncated: self.0.truncated || len != original_len,
+            ..self.0
         }
     }
 
     #[inline(always)]
     fn can_coalesce(&self, next: &Self) -> bool {
-        next.segment_size.is_none()
-            && self.mapped_peer == next.mapped_peer
-            && self.local == next.local
-            && self.original_destination == next.original_destination
-            && self.interface_index == next.interface_index
-            && self.mark == next.mark
-            && self.ecn == next.ecn
-            && self.timestamp == next.timestamp
-            && self.truncated == next.truncated
+        let left = &self.0;
+        let right = &next.0;
+        right.segment_size.is_none()
+            && left.peer.eq_exact(&right.peer)
+            && left.local.eq_exact(&right.local)
+            && match (left.original_destination, right.original_destination) {
+                (Some(left), Some(right)) => left.eq_exact(&right),
+                (None, None) => true,
+                _ => false,
+            }
+            && left.interface_index == right.interface_index
+            && left.mark == right.mark
+            && left.ecn == right.ecn
+            && left.timestamp == right.timestamp
+            && left.truncated == right.truncated
     }
 }
 
@@ -268,7 +218,7 @@ impl DatagramIngress {
         {
             return Err(DatagramIngressError::Invalid);
         }
-        self.deliver_validated(metadata, None, payload)
+        self.deliver_validated(&metadata, None, payload)
             .map_err(DatagramIngressError::from)
     }
 
@@ -298,7 +248,7 @@ impl DatagramIngress {
     #[inline]
     pub(crate) fn deliver_validated(
         &self,
-        metadata: DatagramMetadata,
+        metadata: &DatagramMetadata,
         charge: Option<Charge>,
         payload: impl FnOnce() -> Bytes,
     ) -> Result<(), AdmissionError> {
@@ -325,7 +275,7 @@ impl DatagramIngress {
         let queued = Queued {
             _charge: charge,
             payload,
-            metadata: QueuedMetadata::new(metadata, self.0.peer),
+            metadata: QueuedMetadata(*metadata),
         };
         // Publication can wake the receiver before send returns.
         local.budget = None;
@@ -490,7 +440,7 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
                     max: buffer.len(),
                 }));
             }
-            *output = receive(queue, cx, buffer, entry, self.coalesce, self.peer);
+            *output = receive(queue, cx, buffer, entry, self.coalesce);
             count += 1;
         }
         Poll::Ready(Ok(count))
@@ -587,23 +537,20 @@ fn receive(
     buffer: &mut [u8],
     entry: Queued,
     max_segments: u8,
-    peer: SocketAddress,
 ) -> DatagramMetadata {
     let payload_len = entry.payload.len();
     let len = payload_len.min(buffer.len());
     if len == payload_len
         && max_segments > 1
-        && entry.metadata.segment_size.is_none()
+        && entry.metadata.0.segment_size.is_none()
         && let Some(stride) = NonZeroUsize::new(len)
     {
-        return coalesce(queue, cx, buffer, entry, stride, max_segments, peer);
+        return coalesce(queue, cx, buffer, entry, stride, max_segments);
     }
 
     queue.release(1, payload_len);
     buffer[..len].copy_from_slice(&entry.payload[..len]);
-    let mut metadata = entry.metadata.restore(len, peer);
-    metadata.truncated |= len != payload_len;
-    metadata
+    entry.metadata.restore(len, entry.metadata.0.original_len)
 }
 
 #[inline]
@@ -614,7 +561,6 @@ fn coalesce(
     first: Queued,
     stride: NonZeroUsize,
     max_segments: u8,
-    peer: SocketAddress,
 ) -> DatagramMetadata {
     let mut consumed = LocalReservation {
         budget: Some(&queue.queue.local),
@@ -647,9 +593,13 @@ fn coalesce(
             break;
         }
     }
-    let mut metadata = first_metadata.restore(consumed.bytes, peer);
+    let original_len = if consumed.entries > 1 {
+        consumed.bytes
+    } else {
+        first_metadata.0.original_len
+    };
+    let mut metadata = first_metadata.restore(consumed.bytes, original_len);
     if consumed.entries > 1 {
-        metadata.original_len = consumed.bytes;
         metadata.segment_size = Some(stride);
     }
     metadata

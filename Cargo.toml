@@ -756,6 +756,11 @@ codegen-units = 1
 incremental = false
 
 [[bench]]
+name = "socket_address"
+harness = false
+required-features = ["net", "std", "udp"]
+
+[[bench]]
 name = "dial9"
 harness = false
 required-features = ["http", "net"]

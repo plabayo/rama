@@ -1,18 +1,17 @@
 mod address;
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::pin::Pin;
-use std::sync::Arc;
+use std::{net::Ipv4Addr, pin::Pin, sync::Arc};
 
-use rama_core::error::ErrorExt;
-use rama_core::error::extra::OpaqueError;
-use rama_core::futures::{FutureExt as _, Stream, TryStreamExt as _};
-use rama_net::address::Domain;
+use rama_core::{
+    error::{ErrorExt, extra::OpaqueError},
+    futures::{FutureExt as _, Stream, TryStreamExt as _},
+};
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 
 use crate::wire::{Name, Txt};
 
 pub use self::address::{
     BoxDnsAddressResolver, DnsAddressResolver, DnsAddresssResolverOverwrite,
-    HappyEyeballAddressResolver, HappyEyeballAddressResolverExt,
+    HappyEyeballAddressResolver, HappyEyeballAddressResolverExt, ResolvedIpAddr,
 };
 
 mod bounded;
@@ -64,17 +63,17 @@ trait DynDnsResolver {
     fn dyn_lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> Pin<Box<dyn Stream<Item = Result<Ipv6Addr, OpaqueError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Stream<Item = Result<Ipv6AddrWithOptZone, OpaqueError>> + Send + '_>>;
 
     fn dyn_lookup_ipv6_first(
         &self,
         domain: Domain,
-    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6Addr, OpaqueError>>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6AddrWithOptZone, OpaqueError>>> + Send + '_>>;
 
     fn dyn_lookup_ipv6_rand(
         &self,
         domain: Domain,
-    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6Addr, OpaqueError>>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6AddrWithOptZone, OpaqueError>>> + Send + '_>>;
 
     fn dyn_lookup_txt(
         &self,
@@ -138,7 +137,7 @@ where
     fn dyn_lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> Pin<Box<dyn Stream<Item = Result<Ipv6Addr, OpaqueError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<Ipv6AddrWithOptZone, OpaqueError>> + Send + '_>> {
         Box::pin(
             self.lookup_ipv6(domain)
                 .map_err(ErrorExt::into_opaque_error),
@@ -149,7 +148,8 @@ where
     fn dyn_lookup_ipv6_first(
         &self,
         domain: Domain,
-    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6Addr, OpaqueError>>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6AddrWithOptZone, OpaqueError>>> + Send + '_>>
+    {
         Box::pin(
             self.lookup_ipv6_first(domain)
                 .map(|output| output.map(|result| result.map_err(ErrorExt::into_opaque_error))),
@@ -160,7 +160,8 @@ where
     fn dyn_lookup_ipv6_rand(
         &self,
         domain: Domain,
-    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6Addr, OpaqueError>>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Option<Result<Ipv6AddrWithOptZone, OpaqueError>>> + Send + '_>>
+    {
         Box::pin(
             self.lookup_ipv6_rand(domain)
                 .map(|output| output.map(|result| result.map_err(ErrorExt::into_opaque_error))),
@@ -272,7 +273,7 @@ impl DnsAddressResolver for BoxDnsResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         self.inner.dyn_lookup_ipv6(domain)
     }
 
@@ -280,7 +281,7 @@ impl DnsAddressResolver for BoxDnsResolver {
     fn lookup_ipv6_first(
         &self,
         domain: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         self.inner.dyn_lookup_ipv6_first(domain)
     }
 
@@ -288,7 +289,7 @@ impl DnsAddressResolver for BoxDnsResolver {
     fn lookup_ipv6_rand(
         &self,
         domain: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         self.inner.dyn_lookup_ipv6_rand(domain)
     }
 
@@ -388,7 +389,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::empty()
         }
     }

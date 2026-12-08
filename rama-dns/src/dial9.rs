@@ -129,6 +129,7 @@ mod tests {
         futures::{StreamExt as _, stream},
         telemetry::dial9::{DiskBuffer, TokioAttachOptions, recorder_or_disabled},
     };
+    use rama_net::address::Ipv6AddrWithOptZone;
     use std::{
         collections::BTreeSet,
         convert::Infallible,
@@ -148,8 +149,8 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Infallible>> + Send + '_ {
-            stream::iter([Ok(Ipv6Addr::LOCALHOST)])
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
+            stream::iter([Ok(Ipv6Addr::LOCALHOST.into())])
         }
     }
 

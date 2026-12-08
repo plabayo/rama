@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use rama_core::error::{BoxError, BoxErrorExt as _, ErrorExt as _};
 use rama_net::socket::core::{SockAddr, SockAddrStorage, SockRef, socklen_t};
 use windows_sys::Win32::{Foundation::FALSE, Networking::WinSock};
 
@@ -307,11 +308,7 @@ impl UdpSocketState {
         // `ADDRESS_FAMILY`, `source` is initialized (zeroed, then written by `WSARecvMsg`), and
         // every `u16` is a valid family.
         let family = unsafe { source.si_family };
-        let source_len = match family {
-            WinSock::AF_INET => size_of::<WinSock::SOCKADDR_IN>(),
-            WinSock::AF_INET6 => size_of::<WinSock::SOCKADDR_IN6>(),
-            _ => 0,
-        };
+        let source_len = receive_name_len(family, wsa_msg.namelen)?;
         let initialize_address = |addr_storage: *mut SockAddrStorage, len: *mut socklen_t| {
             // SAFETY: `try_init` passes a pointer to its own live, writable length, which
             // this writes once.
@@ -830,6 +827,23 @@ fn receive_failure(error: io::Error) -> io::Result<()> {
         Some(WinSock::WSAENETRESET) => Err(io::Error::new(io::ErrorKind::ConnectionReset, error)),
         _ => Err(error),
     }
+}
+
+fn receive_name_len(family: WinSock::ADDRESS_FAMILY, length: socklen_t) -> io::Result<socklen_t> {
+    let required = match family {
+        WinSock::AF_INET => size_of::<WinSock::SOCKADDR_IN>(),
+        WinSock::AF_INET6 => size_of::<WinSock::SOCKADDR_IN6>(),
+        _ => 0,
+    } as socklen_t;
+    if required == 0 || length < required {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            BoxError::from_static_str("invalid UDP socket address length")
+                .context_field("family", family)
+                .context_field("length", length),
+        ));
+    }
+    Ok(required)
 }
 
 #[cfg(test)]

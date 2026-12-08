@@ -149,7 +149,7 @@ impl<P> BoundAuthority<P> {
             (HostRef::Address(left), HostRef::Address(right)) => left == right,
             _ => false,
         };
-        if !same_typed_host && host.canonicalize() != self.authority.host {
+        if !same_typed_host && host.canonicalize().view() != self.authority.host.view() {
             return None;
         }
         let port = authority.port();

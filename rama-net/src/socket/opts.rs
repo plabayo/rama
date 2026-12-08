@@ -13,6 +13,8 @@
     target_os = "windows",
 ))]
 use core::num::NonZeroU32;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+use std::ffi::CStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawSocket as _;
 use std::{
@@ -21,19 +23,29 @@ use std::{
     time::Duration,
 };
 
-use rama_core::telemetry::tracing;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+use libc::if_nametoindex;
+use rama_core::{
+    error::{BoxError, BoxErrorExt as _, ErrorExt as _},
+    telemetry::tracing,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Networking::WinSock::{
     SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
 };
 
-use super::core::{
-    Domain as SocketDomain, Protocol as SocketProtocol, SockAddr, Socket,
-    TcpKeepalive as SocketTcpKeepAlive, Type as SocketType,
-};
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+use super::device_name::DEVICE_MAX_LEN;
 #[cfg(target_os = "windows")]
 use super::windows::{compartment, interface};
+use super::{
+    AsSocketRef,
+    core::{
+        Domain as SocketDomain, Protocol as SocketProtocol, Socket,
+        TcpKeepalive as SocketTcpKeepAlive, Type as SocketType,
+    },
+};
 use crate::address::SocketAddress;
 
 /// Specification of the communication domain for a [`Socket`].
@@ -60,7 +72,7 @@ impl From<SocketAddr> for Domain {
 
 impl From<SocketAddress> for Domain {
     fn from(value: SocketAddress) -> Self {
-        if value.ip_addr.is_ipv4() {
+        if value.is_ipv4() {
             Self::IPv4
         } else {
             Self::IPv6
@@ -1181,6 +1193,107 @@ pub struct SocketOptions {
 }
 
 impl SocketOptions {
+    /// Supply a missing zone from this socket's configured local interface.
+    pub fn resolve_interface_zone(&self, address: SocketAddress) -> io::Result<SocketAddress> {
+        if !address.needs_interface_zone() {
+            return Ok(address);
+        }
+        let index = self.address.map_or(0, |local| local.scope_id());
+        if index != 0 {
+            return require_interface_zone(address, index);
+        }
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "illumos",
+            target_os = "linux",
+            target_os = "solaris",
+            target_os = "windows",
+        ))]
+        let index = self.interface_index.map_or(index, NonZeroU32::get);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+        let index = match &self.device {
+            Some(device) if index == 0 => device_index(device)?,
+            _ => index,
+        };
+        let index = if index == 0 && address.ip_addr().is_multicast() {
+            self.multicast_interface_v6.unwrap_or_default()
+        } else {
+            index
+        };
+        require_interface_zone(address, index)
+    }
+
+    /// Supply a missing destination zone from the bound socket.
+    #[cfg(any(unix, windows))]
+    pub fn resolve_bound_socket_zone(
+        socket: &impl AsSocketRef,
+        address: SocketAddress,
+    ) -> io::Result<SocketAddress> {
+        if !address.needs_interface_zone() {
+            return Ok(address);
+        }
+        let index = Self::bound_ipv6_interface(socket)?;
+        let index = if index == 0 && address.ip_addr().is_multicast() {
+            socket.as_socket_ref().multicast_if_v6()?
+        } else {
+            index
+        };
+        require_interface_zone(address, index)
+    }
+
+    /// Return the IPv6 interface reported by a bound socket, or zero when unset.
+    #[cfg(any(unix, windows))]
+    pub fn bound_ipv6_interface(socket: &impl AsSocketRef) -> io::Result<u32> {
+        let socket = socket.as_socket_ref();
+        let index = socket
+            .local_addr()
+            .ok()
+            .and_then(|address| address.as_socket_ipv6())
+            .map_or(0, |address| address.scope_id());
+        if index != 0 {
+            return Ok(index);
+        }
+        #[cfg(any(target_vendor = "apple", target_os = "illumos", target_os = "solaris"))]
+        let index = socket.device_index_v6()?.map_or(0, NonZeroU32::get);
+        // Kernels without the index option still report a device bound by name.
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let index = match socket.device_index_v6() {
+            Ok(index) => index.map_or(0, NonZeroU32::get),
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => 0,
+            Err(error) => return Err(error),
+        };
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if index != 0 {
+            return Ok(index);
+        }
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        let index = match socket.device()? {
+            Some(name) => {
+                let name = super::DeviceName::try_from(name)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                device_index(&name)?
+            }
+            None => 0,
+        };
+        #[cfg(windows)]
+        let index = interface::bound_ipv6_interface(&socket)?;
+        Ok(index)
+    }
+
+    /// Build a socket for a peer and return the effective peer address.
+    pub fn try_build_socket_for_peer(
+        &self,
+        peer: SocketAddress,
+    ) -> io::Result<(Socket, SocketAddress)> {
+        let socket = self.try_build_socket(peer.into())?;
+        #[cfg(any(unix, windows))]
+        let peer = Self::resolve_bound_socket_zone(&socket, peer)?;
+        #[cfg(not(any(unix, windows)))]
+        let peer = self.resolve_interface_zone(peer)?;
+        Ok((socket, peer))
+    }
+
     /// Create, configure and optionally bind a socket on the calling thread.
     ///
     /// If restoring a Windows network compartment fails, the build returns an error.
@@ -1189,6 +1302,14 @@ impl SocketOptions {
     /// land in the foreign compartment.
     #[inline]
     pub fn try_build_socket(&self, domain: Domain) -> io::Result<Socket> {
+        let local = self
+            .address
+            .map(|address| self.resolve_interface_zone(address))
+            .transpose()?;
+        self.build_socket(domain, local)
+    }
+
+    fn build_socket(&self, domain: Domain, local: Option<SocketAddress>) -> io::Result<Socket> {
         let socket_domain = domain.into();
         let socket_type = self.r#type.into();
         let protocol = self.protocol.map(Into::into);
@@ -1205,6 +1326,7 @@ impl SocketOptions {
         self.configure_socket(
             socket,
             domain,
+            local,
             #[cfg(target_os = "windows")]
             unicast_interface,
         )
@@ -1214,6 +1336,7 @@ impl SocketOptions {
         &self,
         socket: Socket,
         domain: Domain,
+        local: Option<SocketAddress>,
         #[cfg(target_os = "windows")] unicast_interface: Option<interface::UnicastInterface>,
     ) -> io::Result<Socket> {
         if let Some(broadcast) = self.broadcast {
@@ -1526,12 +1649,8 @@ impl SocketOptions {
             interface.apply(&socket)?;
         }
 
-        if let Some(addr) = self.address {
-            let std_addr: SocketAddr = addr.into();
-            #[cfg(target_os = "windows")]
-            let std_addr = interface::scope_link_local(std_addr, self.interface_index);
-            let socket_addr: SockAddr = std_addr.into();
-            socket.bind(&socket_addr)?;
+        if let Some(addr) = local {
+            socket.bind(&addr.into())?;
         }
 
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -1541,6 +1660,32 @@ impl SocketOptions {
 
         Ok(socket)
     }
+}
+
+fn require_interface_zone(address: SocketAddress, index: u32) -> io::Result<SocketAddress> {
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            BoxError::from_static_str("scoped IPv6 socket requires an interface zone")
+                .context_field("address", address),
+        ));
+    }
+    Ok(address.with_interface_zone(index))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+fn device_index(device: &super::DeviceName) -> io::Result<u32> {
+    let mut buffer = [0; DEVICE_MAX_LEN + 1];
+    let bytes = device.as_bytes();
+    buffer[..bytes.len()].copy_from_slice(bytes);
+    let name = CStr::from_bytes_until_nul(&buffer)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: the device name is NUL-terminated.
+    let index = unsafe { if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(index)
 }
 
 #[cfg(any(
@@ -1622,6 +1767,19 @@ mod tests {
             .try_build_socket(Domain::IPv4)
             .unwrap_err();
         wildcard(None).try_build_socket(Domain::IPv4).unwrap();
+    }
+
+    #[test]
+    fn peer_zone_cannot_qualify_the_local_bind() {
+        let options = SocketOptions {
+            address: Some("[fe80::2]:0".parse().unwrap()),
+            ..SocketOptions::default_tcp()
+        };
+        let peer = "[fe80::1%3]:443".parse().unwrap();
+        assert_eq!(
+            options.try_build_socket_for_peer(peer).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+        );
     }
 
     std::thread_local! {

@@ -14,7 +14,7 @@
 
 use std::{
     convert::Infallible,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -33,7 +33,7 @@ use rama::{
     http::{client::EasyHttpWebClient, server::HttpServer},
     layer::GetInputExtensionRefLayer,
     net::{
-        address::{Domain, Host},
+        address::{Domain, Host, Ipv6AddrWithOptZone},
         client::ConnectorTarget,
         test_utils::client::MockConnectorService,
         uri::Uri,
@@ -62,7 +62,7 @@ impl DnsAddressResolver for StaticV4Resolver {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::empty()
     }
 }
@@ -89,7 +89,7 @@ async fn dns_lb_rotates_and_pool_reuses() {
     let captured_on_transport = Arc::new(Mutex::new(Vec::new()));
     let captured_on_transport_cl = captured_on_transport.clone();
     let transport = GetInputExtensionRefLayer::new(move |target: &ConnectorTarget| {
-        if let Host::Address(ip) = &target.0.host {
+        if let Host::Address(ip) = &target.as_authority().host {
             captured_on_transport_cl.lock().push(*ip);
         }
     })
@@ -108,7 +108,7 @@ async fn dns_lb_rotates_and_pool_reuses() {
     let captured_on_http = Arc::new(Mutex::new(Vec::new()));
     let captured_on_http_cl = captured_on_http.clone();
     let http_client = GetInputExtensionRefLayer::new(move |target: &ConnectorTarget| {
-        if let Host::Address(ip) = &target.0.host {
+        if let Host::Address(ip) = &target.as_authority().host {
             captured_on_http_cl.lock().push(*ip);
         }
     })

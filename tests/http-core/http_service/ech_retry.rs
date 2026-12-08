@@ -31,7 +31,7 @@ use rama::{
     extensions::ExtensionsRef,
     net::{
         ConnectorTargetInputExt as _,
-        address::Domain,
+        address::{Domain, Ipv6AddrWithOptZone},
         client::{ConnectRequest, ConnectionError, EstablishedClientConnection, ProxyRoute},
     },
     tls::{
@@ -73,7 +73,7 @@ impl rama::dns::client::resolver::DnsAddressResolver for ForbiddenDns {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl rama::futures::Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_
+    ) -> impl rama::futures::Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_
     {
         self.0.fetch_add(1, Ordering::SeqCst);
         rama::futures::stream::empty()
@@ -146,7 +146,7 @@ async fn authenticated_retry_preserves_http_connect_and_socks5h_routes() {
             let calls = calls.clone();
             move |input: ConnectRequest| {
                 assert_eq!(
-                    input.connector_target().unwrap().to_string(),
+                    input.connector_authority().unwrap().to_string(),
                     "proxy.example:3128"
                 );
                 let server = servers[calls.fetch_add(1, Ordering::SeqCst)].clone();
@@ -311,7 +311,7 @@ impl rama::dns::client::resolver::DnsAddressResolver for SlowAlternativeDns {
     fn lookup_ipv6(
         &self,
         _: Domain,
-    ) -> impl rama::futures::Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_
+    ) -> impl rama::futures::Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_
     {
         rama::futures::stream::empty()
     }
@@ -361,7 +361,7 @@ async fn slow_alt_dns_retains_primary_real_ech_connection() {
         let transport = rama::service::service_fn(move |input: ConnectRequest| {
             let server = server.clone();
             assert_eq!(
-                input.connector_target().unwrap().host,
+                input.connector_authority().unwrap().host,
                 rama::net::address::Host::from_static(ORIGIN)
             );
             async move {

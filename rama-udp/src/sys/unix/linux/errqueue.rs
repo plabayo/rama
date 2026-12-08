@@ -229,7 +229,7 @@ pub(crate) fn recv(socket: &impl AsFd) -> io::Result<IcmpErrorReport> {
             continue;
         }
         // SAFETY: the aligned address storage is zeroed before `recvmsg` writes into it.
-        let destination = unsafe { decode_socket_addr(&name) }.ok();
+        let destination = unsafe { decode_socket_addr(&name, hdr.msg_namelen as usize) }.ok();
         // The kernel wrote `hdr` back: point it at `ctrl` again, within its length.
         hdr.msg_control = ctrl.0.as_mut_ptr().cast();
         hdr.msg_controllen = hdr.msg_controllen.min(CONTROL_LEN as _);

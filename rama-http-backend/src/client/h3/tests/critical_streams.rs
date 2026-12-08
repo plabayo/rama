@@ -100,7 +100,9 @@ async fn request_startup_preferences_reach_the_peer_without_ua() {
                     .with_application_protocol(Protocol::HTTPS);
             input
                 .extensions()
-                .insert(ConnectorTarget(HostWithPort::local_ipv4(address.port())));
+                .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(
+                    address.port(),
+                )));
             if let Some(preferences) = preferences {
                 input.extensions().insert(preferences);
             }
@@ -227,7 +229,9 @@ async fn final_preparation_settings_and_qpack_preferences_reach_the_peer() {
             .with_application_protocol(Protocol::HTTPS);
         input
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(address.port())));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(
+                address.port(),
+            )));
         input.extensions().insert(early);
         let expected = final_settings.clone();
         input

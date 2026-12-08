@@ -23,7 +23,7 @@ use crate::client::resolver::ServiceBindingRecord;
 use std::{
     ffi::CString,
     fmt, fs,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::Ipv4Addr,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -33,7 +33,7 @@ use rama_core::{
     futures::{Stream, StreamExt as _, async_stream::stream_fn, future::Either, stream},
     telemetry::tracing,
 };
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::{
     macros::{error::static_str_error, generate_set_and_with},
     str::arcstr::ArcStr,
@@ -480,7 +480,7 @@ impl DnsAddressResolver for LinuxDnsResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         let native = self.native.clone();
         let resolved = self.systemd_resolved.clone();
         lookup_cached_stream(
@@ -799,7 +799,7 @@ fn lookup_ipv6_uncached_stream(
     domain: Domain,
     timeout: Duration,
     native: NativeConfig,
-) -> impl Stream<Item = Result<LookupEvent<Ipv6Addr>, BoxError>> + Send {
+) -> impl Stream<Item = Result<LookupEvent<Ipv6AddrWithOptZone>, BoxError>> + Send {
     let varlink = resolved.map(|resolved| {
         let domain = domain.clone();
         async move { resolved.lookup_ipv6(&domain, timeout).await }
@@ -944,7 +944,7 @@ fn native_lookup_ipv6_stream(
     domain: Domain,
     timeout: Duration,
     native: NativeConfig,
-) -> impl Stream<Item = Result<LookupEvent<Ipv6Addr>, BoxError>> + Send {
+) -> impl Stream<Item = Result<LookupEvent<Ipv6AddrWithOptZone>, BoxError>> + Send {
     res_nsearch::lookup_ipv6_stream(domain, timeout, native)
 }
 
@@ -953,7 +953,7 @@ fn native_lookup_ipv6_stream(
     domain: Domain,
     timeout: Duration,
     native: NativeConfig,
-) -> impl Stream<Item = Result<LookupEvent<Ipv6Addr>, BoxError>> + Send {
+) -> impl Stream<Item = Result<LookupEvent<Ipv6AddrWithOptZone>, BoxError>> + Send {
     legacy::lookup_ipv6_stream(domain, timeout, native)
 }
 

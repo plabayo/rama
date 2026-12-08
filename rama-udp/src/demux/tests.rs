@@ -16,7 +16,7 @@ use rama_core::{
         test_utils::prepare_for_captures,
     },
 };
-use rama_net::{address::HostWithPort, client::ConnectorTarget, stream::Socket};
+use rama_net::{address::SocketAddressV6, client::ConnectorTarget, stream::Socket};
 use rama_utils::octets::kib;
 use tokio::{
     sync::{mpsc::UnboundedReceiver, oneshot},
@@ -84,7 +84,9 @@ fn serve(listener: MemoryDatagramSocket, config: DemuxConfig) -> Sockets {
 }
 
 /// Serve `demux`, handing every association to the test.
-fn serve_demux(demux: DatagramDemux<MemoryDatagramSocket>) -> Sockets {
+fn serve_demux(
+    demux: DatagramDemux<impl DatagramSocket<Sender = MemoryDatagramSender> + Send + 'static>,
+) -> Sockets {
     let (sockets, received) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(demux.serve(
         WeakScope::detached(),
@@ -150,14 +152,14 @@ async fn each_peer_gets_its_own_association_in_order() {
     .unwrap();
 }
 
-/// A listener whose first receive reports the asynchronous error of an earlier reply.
 #[derive(Debug)]
-struct ReportsEarlierError {
+struct TestListener {
     socket: MemoryDatagramSocket,
     report: Option<io::Error>,
+    send_source_ip: bool,
 }
 
-impl Socket for ReportsEarlierError {
+impl Socket for TestListener {
     fn local_addr(&self) -> io::Result<SocketAddress> {
         self.socket.local_addr()
     }
@@ -167,7 +169,7 @@ impl Socket for ReportsEarlierError {
     }
 }
 
-impl DatagramSocket for ReportsEarlierError {
+impl DatagramSocket for TestListener {
     type Sender = MemoryDatagramSender;
 
     fn create_sender(&self) -> Self::Sender {
@@ -187,8 +189,29 @@ impl DatagramSocket for ReportsEarlierError {
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
-        self.socket.capabilities()
+        DatagramCapabilities {
+            send_source_ip: self.send_source_ip,
+            ..self.socket.capabilities()
+        }
     }
+}
+
+#[test]
+fn an_unzoned_listener_can_select_the_observed_source_zone() {
+    let listening = "[ff05::1]:443".parse().unwrap();
+    let local = "[ff05::1%3]:443".parse().unwrap();
+    let context = ServeContext {
+        listening,
+        capabilities: DatagramCapabilities {
+            send_source_ip: true,
+            ..DatagramCapabilities::portable()
+        },
+        channel: DatagramChannelConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+        scope: Scope::new(),
+        service: (),
+    };
+    assert!(context.can_reply_from(listening, local));
+    assert!(context.is_listener_destination(listening, local));
 }
 
 // Winsock reports an ICMP port unreachable on UDP as a reset.
@@ -210,9 +233,10 @@ async fn serves_after_reporting(error: io::Error) {
         inject(&listener, peer(1), b"after");
         let (sockets, mut received) = tokio::sync::mpsc::unbounded_channel();
         let demux = DatagramDemux::new(
-            ReportsEarlierError {
+            TestListener {
                 socket: listener,
                 report: Some(error),
+                send_source_ip: true,
             },
             config(),
         );
@@ -720,7 +744,7 @@ async fn only_a_redirected_association_carries_a_target() {
         let redirected = sockets.recv().await.unwrap();
         assert_eq!(
             redirected.extensions().get_ref::<ConnectorTarget>(),
-            Some(&ConnectorTarget(HostWithPort::from(elsewhere)))
+            Some(&ConnectorTarget::Socket(elsewhere))
         );
     })
     .await
@@ -786,7 +810,7 @@ async fn a_datagram_to_the_proxy_itself_is_not_bridged_back_to_it() {
 async fn target_for(
     listening: SocketAddress,
     destination: SocketAddress,
-    host: fn() -> io::Result<Vec<IpAddr>>,
+    host: fn() -> io::Result<Vec<SocketAddress>>,
 ) -> Option<ConnectorTarget> {
     let (client, listener) =
         MemoryDatagramSocket::pair(peer(1), listening, NonZeroUsize::new(64).unwrap());
@@ -811,11 +835,11 @@ async fn target_for(
 const HOST_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 const OTHER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
 
-fn host_addresses() -> io::Result<Vec<IpAddr>> {
-    Ok(vec![HOST_IP])
+fn host_addresses() -> io::Result<Vec<SocketAddress>> {
+    Ok(vec![SocketAddress::new(HOST_IP, 0)])
 }
 
-fn unknown_host_addresses() -> io::Result<Vec<IpAddr>> {
+fn unknown_host_addresses() -> io::Result<Vec<SocketAddress>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -831,14 +855,14 @@ async fn only_a_destination_beyond_this_listener_is_a_target() {
         let own: [(
             SocketAddress,
             SocketAddress,
-            fn() -> io::Result<Vec<IpAddr>>,
+            fn() -> io::Result<Vec<SocketAddress>>,
         ); 7] = [
             (specific, specific, host_addresses),
+            (wildcard_v6, mapped_host, host_addresses),
             (specific, SocketAddress::default_ipv4(443), host_addresses),
             (wildcard, SocketAddress::local_ipv4(443), host_addresses),
             (wildcard, SocketAddress::new(HOST_IP, 443), host_addresses),
             (wildcard_v6, SocketAddress::local_ipv6(443), host_addresses),
-            (wildcard_v6, mapped_host, host_addresses),
             // Unknown host addresses count as its own: a lost target beats a loop.
             (
                 wildcard,
@@ -861,7 +885,7 @@ async fn only_a_destination_beyond_this_listener_is_a_target() {
             let target = target_for(listening, destination, host_addresses).await;
             assert_eq!(
                 target,
-                Some(ConnectorTarget(HostWithPort::from(destination))),
+                Some(ConnectorTarget::Socket(destination)),
                 "{destination} to {listening}"
             );
         }
@@ -882,7 +906,7 @@ async fn a_datagram_to_a_wildcard_listener_is_not_bridged_back_to_it() {
             .await
             .unwrap();
         assert!(listener.capabilities().receive_original_destination);
-        let port = listener.local_addr().unwrap().port;
+        let port = listener.local_addr().unwrap().port();
         let demux = DatagramDemux::new(
             listener,
             DemuxConfig {
@@ -1040,13 +1064,14 @@ fn inject_redirected(
 }
 
 #[tokio::test]
-async fn scoped_reply_destinations_are_distinct_and_cannot_use_an_unscoped_binder() {
+async fn reply_binds_in_each_observed_zone() {
     timeout(LIMIT, async {
         let (client, listener) = listener();
         let local: SocketAddress = "[fe80::abcd]:8443".parse().unwrap();
         let peer = client.local_addr().unwrap();
-        let mut keys = HashSet::default();
+
         for index in [1, 2] {
+            let local = local.with_interface_zone(index);
             let metadata = DatagramMetadata {
                 peer,
                 local,
@@ -1054,22 +1079,91 @@ async fn scoped_reply_destinations_are_distinct_and_cannot_use_an_unscoped_binde
                 interface_index: Some(index),
                 ..DatagramMetadata::empty()
             };
-            assert!(
-                keys.insert(Addresses::new(local, peer, metadata.interface_index).reply_address())
-            );
-            listener.inject_received(Vec::new(), metadata).unwrap();
+            listener
+                .inject_received(b"first".to_vec(), metadata)
+                .unwrap();
         }
         let binder = MemoryBinder::new(peer);
         let mut demux = DatagramDemux::new(listener, config()).with_reply_sockets(binder.clone());
         demux.host = HostAddresses::with_source(|| Ok(Vec::new()));
-        let (mut sockets, drops) = serve_counted(demux);
-        settle(&drops, 2).await;
-        assert_eq!(drops.counts().no_reply_socket, 2);
-        assert!(binder.take().is_empty());
+        let mut sockets = serve_demux(demux);
+        let mut first = sockets.recv().await.unwrap();
+        let mut second = sockets.recv().await.unwrap();
+        assert_eq!(next(&mut first).await, b"first");
+        assert_eq!(next(&mut second).await, b"first");
+        let mut bound: Vec<_> = binder
+            .take()
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        bound.sort_unstable();
         assert_eq!(
-            sockets.try_recv().unwrap_err(),
-            mpsc::error::TryRecvError::Empty
+            bound.as_slice(),
+            [local.with_interface_zone(1), local.with_interface_zone(2)],
         );
+        assert_ne!(first.local_addr().unwrap(), second.local_addr().unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_host_lookup_distinguishes_redirects_on_another_link() {
+    fn addresses() -> io::Result<Vec<SocketAddress>> {
+        Ok(vec!["[fe80::1%3]:0".parse::<SocketAddress>().unwrap()])
+    }
+
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let peer = client.local_addr().unwrap();
+        let local: SocketAddress = "[fe80::1%3]:8443".parse().unwrap();
+        let remote: SocketAddress = "[fe80::1%4]:8443".parse().unwrap();
+        inject_redirected(&listener, peer, local, b"host");
+        inject_redirected(&listener, peer, remote, b"remote");
+        let binder = MemoryBinder::new(peer);
+        let mut demux = DatagramDemux::new(listener, config()).with_reply_sockets(binder.clone());
+        demux.host = HostAddresses::with_source(addresses);
+        let (mut sockets, drops) = serve_counted(demux);
+        let mut association = sockets.recv().await.unwrap();
+        assert_eq!(association.local_addr().unwrap(), remote);
+        assert_eq!(next(&mut association).await, b"remote");
+        settle(&drops, 1).await;
+        assert_eq!(drops.counts().redirected_from_host, 1);
+        assert_eq!(binder.take()[0].0, remote);
+    })
+    .await
+    .unwrap();
+
+    let mut host = HostAddresses::with_source(addresses);
+    let local: SocketAddress = "[fe80::1%3]:443".parse().unwrap();
+    let remote: SocketAddress = "[fe80::1%4]:443".parse().unwrap();
+    assert!(host.contains(local).unwrap_err().wait(local).await);
+    assert_eq!(host.contains(local).ok(), Some(true));
+    assert_eq!(host.contains(remote).ok(), Some(false));
+}
+
+#[tokio::test]
+async fn different_flow_information_reuses_an_association() {
+    timeout(LIMIT, async {
+        let (_client, listener) = listener();
+        let ip = "fe80::2".parse().unwrap();
+        let peer = |flow_info| SocketAddress::from(SocketAddressV6::new(ip, 5000, flow_info, 3));
+        inject(&listener, peer(7), b"first");
+        inject(&listener, peer(8), b"second");
+        let mut sockets = serve(
+            listener,
+            DemuxConfig {
+                associations: NonZeroUsize::MIN,
+                ..config()
+            },
+        );
+        let mut socket = sockets.recv().await.unwrap();
+        let mut buf = [0; 8];
+        for (flow_info, payload) in [(7, b"first".as_slice()), (8, b"second".as_slice())] {
+            let received = socket.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..received.len], payload);
+            assert_eq!(received.peer.into_std(), peer(flow_info).into_std());
+        }
     })
     .await
     .unwrap();
@@ -1119,6 +1213,52 @@ async fn a_redirected_association_replies_from_a_socket_bound_at_its_destination
     .unwrap();
 }
 
+/// A reply socket's datagrams belong to the destination it was requested for, wherever it is bound.
+#[tokio::test]
+async fn a_reply_socket_bound_elsewhere_still_serves_its_destination() {
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let client_address = client.local_addr().unwrap();
+        let destination = SocketAddress::new(OTHER_IP, 443);
+        let bound_at = SocketAddress::local_ipv4(9);
+        inject_redirected(&listener, client_address, destination, b"hello");
+        let far = Arc::new(Mutex::new(None));
+        let kept = far.clone();
+        let binder = service_fn(move |_: SocketAddress| {
+            let (socket, far) = MemoryDatagramSocket::pair(
+                bound_at,
+                client_address,
+                NonZeroUsize::new(64).unwrap(),
+            );
+            *kept.lock() = Some(far);
+            inject_redirected(&socket, client_address, bound_at, b"queued");
+            async move { Ok::<_, BoxError>(socket) }
+        });
+        let mut sockets =
+            serve_demux(DatagramDemux::new(listener, config()).with_reply_sockets(binder));
+        let mut association = sockets.recv().await.unwrap();
+        assert_eq!(next(&mut association).await, b"hello");
+        association
+            .create_sender()
+            .send(SendDatagram::new(client_address, b"reply"))
+            .await
+            .unwrap();
+        let mut far = far.lock().take().unwrap();
+        let mut buffer = [0; 64];
+        let metadata = far.recv(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..metadata.len], b"reply");
+        assert_eq!(next(&mut association).await, b"queued");
+        far.create_sender()
+            .send(SendDatagram::new(bound_at, b"again"))
+            .await
+            .unwrap();
+        assert_eq!(next(&mut association).await, b"again");
+        assert_eq!(association.local_addr().unwrap(), destination);
+    })
+    .await
+    .unwrap();
+}
+
 /// Associations addressed to one destination share its socket, which closes with the last of
 /// them; one opened by a datagram that socket received is a redirected association too.
 #[tokio::test]
@@ -1153,7 +1293,7 @@ async fn associations_share_their_destinations_reply_socket_until_the_last_ends(
         assert_eq!(joined.peer_addr().unwrap(), client_address);
         assert_eq!(
             joined.extensions().get_ref::<ConnectorTarget>(),
-            Some(&ConnectorTarget(HostWithPort::from(first)))
+            Some(&ConnectorTarget::Socket(first))
         );
         assert_eq!(next(&mut joined).await, b"from the socket");
         assert!(
@@ -1179,6 +1319,59 @@ async fn associations_share_their_destinations_reply_socket_until_the_last_ends(
             far_first.recv(&mut buffer).await,
             Err(DatagramError::Closed)
         ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_packets_keep_their_interface_metadata_on_both_readers() {
+    timeout(LIMIT, async {
+        let (client, listener) = listener();
+        let peer = client.local_addr().unwrap();
+        let destination = SocketAddress::new(OTHER_IP, 8443);
+        let metadata = DatagramMetadata {
+            peer,
+            local: destination,
+            original_destination: Some(destination),
+            interface_index: Some(0),
+            ..DatagramMetadata::empty()
+        };
+        listener
+            .inject_received(b"first".to_vec(), metadata)
+            .unwrap();
+        let binder = MemoryBinder::new(peer);
+        let bind = service_fn({
+            let binder = binder.clone();
+            move |local| {
+                let binder = binder.clone();
+                async move {
+                    let socket = binder.serve(local).await?;
+                    socket.inject_received(
+                        b"reply socket".to_vec(),
+                        DatagramMetadata {
+                            original_destination: None,
+                            ..metadata
+                        },
+                    )?;
+                    Ok::<_, BoxError>(socket)
+                }
+            }
+        });
+        let mut sockets =
+            serve_demux(DatagramDemux::new(listener, config()).with_reply_sockets(bind));
+        let mut association = sockets.recv().await.unwrap();
+        let mut payload = [0; 32];
+        for (expected, original) in [
+            (b"first".as_slice(), Some(destination)),
+            (b"reply socket", None),
+        ] {
+            let observed = association.recv(&mut payload).await.unwrap();
+            assert_eq!(&payload[..observed.len], expected);
+            assert_eq!(observed.interface_index, metadata.interface_index);
+            assert_eq!(observed.local, destination);
+            assert_eq!(observed.original_destination, original);
+        }
     })
     .await
     .unwrap();
@@ -2012,16 +2205,19 @@ async fn a_dropped_coalesced_receive_counts_each_datagram() {
 #[test]
 fn only_a_link_local_association_is_keyed_by_its_interface() {
     let at = |address: &str| address.parse::<SocketAddress>().unwrap();
-    let local = at("[fe80::1]:443");
-    let peer = at("[fe80::10]:5000");
+    let on = |address: SocketAddress, interface| address.with_interface_zone(interface);
+    let (local, peer) = (at("[fe80::1]:443"), at("[fe80::10]:5000"));
     assert_ne!(
-        Addresses::new(local, peer, Some(4)),
-        Addresses::new(local, peer, Some(7))
+        Addresses::new(on(local, 4), on(peer, 4)),
+        Addresses::new(on(local, 7), on(peer, 7))
     );
-    assert_eq!(Addresses::new(local, peer, Some(4)).interface, Some(4));
-    let multicast = at("[ff02::fb]:5353");
     assert_eq!(
-        Addresses::new(multicast, at("[2001:db8::10]:5000"), Some(7)).interface,
+        Addresses::new(on(local, 4), on(peer, 4)).interface(),
+        Some(4)
+    );
+    let multicast = on(at("[ff02::fb]:5353"), 7);
+    assert_eq!(
+        Addresses::new(multicast, at("[2001:db8::10]:5000")).interface(),
         Some(7)
     );
 
@@ -2032,16 +2228,16 @@ fn only_a_link_local_association_is_keyed_by_its_interface() {
     ] {
         let (local, peer) = (at(local), at(peer));
         assert_eq!(
-            Addresses::new(local, peer, Some(4)),
-            Addresses::new(local, peer, Some(7)),
+            Addresses::new(on(local, 4), on(peer, 4)),
+            Addresses::new(on(local, 7), on(peer, 7)),
             "{local} {peer}"
         );
-        assert_eq!(Addresses::new(local, peer, Some(4)).interface, None);
+        assert_eq!(Addresses::new(on(local, 4), on(peer, 4)).interface(), None);
     }
 }
 
 #[derive(Debug, Clone, Default)]
-struct RecordingSender(Arc<parking_lot::Mutex<Vec<(Option<IpAddr>, Option<u32>)>>>);
+struct RecordingSender(Arc<parking_lot::Mutex<Vec<(SocketAddress, Option<IpAddr>, Option<u32>)>>>);
 
 impl DatagramSender for RecordingSender {
     fn poll_send(
@@ -2049,9 +2245,11 @@ impl DatagramSender for RecordingSender {
         _cx: &mut std::task::Context<'_>,
         datagram: &SendDatagram<'_>,
     ) -> std::task::Poll<Result<(), DatagramError>> {
-        self.0
-            .lock()
-            .push((datagram.source_ip(), datagram.source_interface()));
+        self.0.lock().push((
+            datagram.destination(),
+            datagram.source_ip(),
+            datagram.source_interface(),
+        ));
         std::task::Poll::Ready(Ok(()))
     }
 
@@ -2060,16 +2258,51 @@ impl DatagramSender for RecordingSender {
     }
 }
 
-/// A reply on a link-local association goes back over its link, unless it names one itself.
 #[tokio::test]
 async fn a_reply_carries_its_associations_zone() {
     let peer: SocketAddress = "[fe80::10]:5000".parse().unwrap();
+    let scoped_peer = peer.with_interface_zone(4);
+    let recorded = RecordingSender::default();
+    let mut sender = DemuxedSender {
+        inner: recorded.clone(),
+        peer: scoped_peer,
+        source: Some("[fe80::1%4]:443".parse().unwrap()),
+        full_source: true,
+        source_interface: Some(4),
+    };
+    sender
+        .send(SendDatagram::new(scoped_peer, b"one"))
+        .await
+        .unwrap();
+    let error = sender
+        .send(SendDatagram::new(peer, b"unresolved"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DatagramError::ForeignDestination(address) if address == peer));
+    sender
+        .send(SendDatagram::new(scoped_peer, b"two").with_source_interface(4))
+        .await
+        .unwrap();
+    let recorded = recorded.0.lock();
+    assert_eq!(recorded.len(), 2);
+    for (peer, ip, interface) in recorded.iter() {
+        assert_eq!(*peer, scoped_peer);
+        assert_eq!(*ip, Some("fe80::1".parse().unwrap()));
+        assert_eq!(*interface, Some(4));
+    }
+}
+
+/// A reply on an ordinary association leaves by its interface, unless it names one itself.
+#[tokio::test]
+async fn a_reply_can_name_another_interface_than_its_associations() {
+    let peer: SocketAddress = "[2001:db8::10]:5000".parse().unwrap();
+    let source: SocketAddress = "[2001:db8::1]:443".parse().unwrap();
     let recorded = RecordingSender::default();
     let mut sender = DemuxedSender {
         inner: recorded.clone(),
         peer,
-        source: Some("fe80::1".parse().unwrap()),
-        source_port: Some(443),
+        source: Some(source),
+        full_source: true,
         source_interface: Some(4),
     };
     sender.send(SendDatagram::new(peer, b"one")).await.unwrap();
@@ -2080,21 +2313,9 @@ async fn a_reply_carries_its_associations_zone() {
     assert_eq!(
         *recorded.0.lock(),
         [
-            (Some("fe80::1".parse().unwrap()), Some(4)),
-            (Some("fe80::1".parse().unwrap()), Some(9)),
+            (peer, Some(source.ip_addr()), Some(4)),
+            (peer, Some(source.ip_addr()), Some(9)),
         ]
-    );
-}
-
-/// RFC 4007 interface-local multicast has one zone per interface, even with a
-/// global source: the same group on two interfaces is two associations.
-#[test]
-fn interface_local_multicast_keeps_distinct_zones() {
-    let local = "[ff01::123]:5353".parse().unwrap();
-    let peer = "[2001:db8::10]:5000".parse().unwrap();
-    assert_ne!(
-        Addresses::new(local, peer, Some(4)),
-        Addresses::new(local, peer, Some(7))
     );
 }
 
@@ -2233,19 +2454,20 @@ async fn receive_scratch_pressure_preserves_one_slot_and_batching_resumes_afterw
         let held = scratch.try_reserve(stride).unwrap();
 
         let mut single = ReceiveBatch::new(stride, 2, &scratch);
-        assert_eq!(single.recv(&mut listener).await.unwrap(), 1);
-        let (metadata, slot) = single.entries(1).next().unwrap();
+        let received = single.recv(&mut listener).await.unwrap();
+        assert_eq!(received, 1);
+        let (metadata, slot) = single.entries(received).next().unwrap();
         assert_eq!(metadata.peer, peer(1));
         assert_eq!(&slot[..metadata.len], b"a");
         drop(held);
 
         let mut batch = ReceiveBatch::new(stride, 2, &scratch);
         assert_eq!(scratch.queued(), stride);
-        let count = batch.recv(&mut listener).await.unwrap();
-        assert_eq!(count, 2);
+        let received = batch.recv(&mut listener).await.unwrap();
+        assert_eq!(received, 2);
         assert!(
             batch
-                .entries(count)
+                .entries(received)
                 .map(|(metadata, slot)| (metadata.peer, &slot[..metadata.len]))
                 .eq([(peer(2), b"bc".as_slice()), (peer(3), b"def")])
         );
@@ -2280,7 +2502,7 @@ async fn reply_staging_drops_a_full_batch_without_waiting() {
         socket.inject_received(b"staged".to_vec(), metadata).unwrap();
         metadata.segment_size = NonZeroUsize::new(2);
         socket.inject_received(b"group".to_vec(), metadata).unwrap();
-        let address = ReplyAddress { local, zone: None };
+        let address = local;
         let lease = replies.install(address, socket, &Scope::detached());
         let mut sender = far.create_sender();
         settle(&replies.reader.drops, 3).await;
@@ -2308,13 +2530,13 @@ async fn host_refresh_bounds_pending_opens_without_blocking_unrelated_associatio
     static ENTERED: Notify = Notify::const_new();
     static RELEASE: AtomicBool = AtomicBool::new(false);
 
-    fn slow_addresses() -> io::Result<Vec<IpAddr>> {
+    fn slow_addresses() -> io::Result<Vec<SocketAddress>> {
         ENTERED.notify_one();
         let start = std::time::Instant::now();
         while !RELEASE.load(AtomicOrdering::Relaxed) && start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(vec![HOST_IP])
+        Ok(vec![SocketAddress::new(HOST_IP, 0)])
     }
 
     timeout(LIMIT, async {
@@ -2324,7 +2546,7 @@ async fn host_refresh_bounds_pending_opens_without_blocking_unrelated_associatio
         inject_redirected(
             &listener,
             peer(2),
-            SocketAddress::new(OTHER_IP, destination.port),
+            SocketAddress::new(OTHER_IP, destination.port()),
             b"excess",
         );
         let binder = MemoryBinder::new(client.local_addr().unwrap());
@@ -2357,21 +2579,23 @@ async fn host_refresh_bounds_pending_opens_without_blocking_unrelated_associatio
 #[tokio::test(start_paused = true)]
 async fn host_addresses_reuse_the_snapshot_until_its_refresh_deadline() {
     let mut host = HostAddresses::with_source(host_addresses);
-    for local in ["0.0.0.0", "127.0.0.1", "::", "::1"] {
+    for local in ["0.0.0.0:0", "127.0.0.1:0", "[::]:0", "[::1]:0"] {
         assert!(matches!(host.contains(local.parse().unwrap()), Ok(true)));
     }
 
-    let first = host.contains(HOST_IP).unwrap_err();
-    assert!(first.wait(HOST_IP).await);
-    assert!(!first.wait(OTHER_IP).await);
+    let host_ip = SocketAddress::new(HOST_IP, 443);
+    let other_ip = SocketAddress::new(OTHER_IP, 443);
+    let first = host.contains(host_ip).unwrap_err();
+    assert!(first.wait(host_ip).await);
+    assert!(!first.wait(other_ip).await);
     advance(Duration::from_secs(4)).await;
-    assert!(matches!(host.contains(HOST_IP), Ok(true)));
-    assert!(matches!(host.contains(OTHER_IP), Ok(false)));
+    assert!(matches!(host.contains(host_ip), Ok(true)));
+    assert!(matches!(host.contains(other_ip), Ok(false)));
 
     advance(Duration::from_secs(1)).await;
-    let refreshed = host.contains(OTHER_IP).unwrap_err();
+    let refreshed = host.contains(other_ip).unwrap_err();
     assert!(!Arc::ptr_eq(&first, &refreshed));
-    assert!(!refreshed.wait(OTHER_IP).await);
+    assert!(!refreshed.wait(other_ip).await);
 }
 
 #[tokio::test]
@@ -2410,6 +2634,45 @@ async fn a_busy_registry_drops_without_waiting() {
         let mut socket = sockets.recv().await.unwrap();
         assert_eq!(next(&mut socket).await, b"ready");
     })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_source_demux_reply_keeps_the_native_destination_flow() {
+    Box::pin(timeout(LIMIT, async {
+        let bound = SocketAddress::local_ipv6(443);
+        let source = SocketAddress::from(SocketAddressV6::new(
+            "2001:db8::1".parse().unwrap(),
+            8443,
+            79,
+            0,
+        ));
+        let peer = SocketAddress::local_ipv6(5000);
+        let (mut client, listener) =
+            MemoryDatagramSocket::pair(peer, bound, NonZeroUsize::new(2).unwrap());
+        listener.set_send_source_port(true);
+        listener
+            .inject_received(
+                b"request".to_vec(),
+                DatagramMetadata {
+                    local: bound,
+                    peer,
+                    original_destination: Some(source),
+                    ..DatagramMetadata::empty()
+                },
+            )
+            .unwrap();
+        let mut sockets = serve(listener, config());
+        let association = sockets.recv().await.unwrap();
+        association
+            .create_sender()
+            .send(SendDatagram::new(peer, b"reply"))
+            .await
+            .unwrap();
+        let received = client.recv(&mut [0; 8]).await.unwrap();
+        assert!(received.peer.eq_exact(&source));
+    }))
     .await
     .unwrap();
 }

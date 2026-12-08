@@ -14,7 +14,7 @@ use rama_net::{
     ConnectorTargetInputExt, Protocol,
     client::{
         ConnectRequest, ConnectionErrorDomain, ConnectionErrorKind, ConnectorService,
-        ConnectorTarget, EstablishedClientConnection,
+        EstablishedClientConnection,
     },
 };
 
@@ -73,15 +73,15 @@ where
     type Error = Response;
 
     async fn serve(&self, req: Request<Body>) -> Result<Self::Output, Self::Error> {
-        let Some(authority) = req.connector_target_with_default_port(Protocol::HTTP_DEFAULT_PORT)
+        let Some(target) = req.connector_target_with_default_port(Protocol::HTTP_DEFAULT_PORT)
         else {
             tracing::error!("http proxy, error extracting connector target");
             return Err(StatusCode::BAD_REQUEST.into_response());
         };
 
         tracing::info!(
-            server.address = %authority.host,
-            server.port = authority.port,
+            server.address = %target.host(),
+            server.port = target.port(),
             "accept CONNECT: establish egress connection",
         );
 
@@ -90,19 +90,19 @@ where
             conn: egress,
         } = match self
             .connector
-            .connect(ConnectRequest::new_with_extensions(
-                authority.clone(),
+            .connect(ConnectRequest::for_target(
+                target.clone(),
                 req.extensions().fork(),
             ))
             .await
         {
             Ok(established) => established,
-            Err(err) => return Err(connect_error_response(&authority, &err)),
+            Err(err) => return Err(connect_error_response(&target.as_authority(), &err)),
         };
 
         let relay_service = self.relay_service.clone();
         Ok(UpgradeResponse::new(req, StatusCode::OK.into_response())
-            .with_extension(ConnectorTarget(authority))
+            .with_extension(target)
             .with_handler(move |upgraded| async move {
                 relay_service
                     .serve(Bridge::io(upgraded, egress))
@@ -148,7 +148,7 @@ mod tests {
         Layer, ServiceInput, error::BoxErrorExt as _, layer::TimeoutLayer, service::service_fn,
     };
     use rama_http_types::Body;
-    use rama_net::client::{ConnectionError, EstablishedClientConnection};
+    use rama_net::client::{ConnectionError, ConnectorTarget, EstablishedClientConnection};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
@@ -363,7 +363,9 @@ mod tests {
                 );
                 assert_eq!(
                     bridge.ingress.extensions().get_ref::<ConnectorTarget>(),
-                    Some(&ConnectorTarget("example.com:443".parse().unwrap())),
+                    Some(&ConnectorTarget::Authority(
+                        "example.com:443".parse().unwrap()
+                    )),
                 );
                 relayed.store(true, Ordering::SeqCst);
                 std::future::ready(Ok::<_, BoxError>(()))

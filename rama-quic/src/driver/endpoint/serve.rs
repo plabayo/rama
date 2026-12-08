@@ -62,8 +62,8 @@ impl Endpoint {
                     let span = tracing::trace_root_span!(
                         "quic::serve_graceful",
                         otel.kind = "server",
-                        network.local.port = trace_local_addr.port,
-                        network.local.address = %trace_local_addr.ip_addr,
+                        network.local.port = trace_local_addr.port(),
+                        network.local.address = %trace_local_addr.ip_addr(),
                         network.peer.port = %peer_addr.port(),
                         network.peer.address = %peer_addr.ip(),
                         network.protocol.name = "quic",

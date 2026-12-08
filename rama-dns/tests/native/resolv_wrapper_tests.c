@@ -166,11 +166,13 @@ int rama_res_test_contract(void) {
   copy.sin6_family = AF_INET6;
   copy.sin6_port = htons(853);
   copy.sin6_scope_id = 7;
+  copy.sin6_flowinfo = 42;
   const unsigned char ipv6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0,    0,
                                   0,    0,    0, 0, 0, 0, 0x12, 0x34};
   memcpy(&copy.sin6_addr, ipv6, sizeof(ipv6));
   CHECK(test_res_nameserver(resolver, 0, &server) == 1);
-  CHECK(server.family == 6 && server.port == 853 && server.scope_id == 7);
+  CHECK(server.family == 6 && server.port == 853 && server.scope_id == 7 &&
+        server.flow_info == 42);
   CHECK(memcmp(server.address, ipv6, sizeof(ipv6)) == 0);
   copy.sin6_family = AF_UNSPEC;
   CHECK(test_res_nameserver(resolver, 0, &server) == 0);
@@ -262,6 +264,7 @@ int rama_res_test_override_nameservers(
       v6->sin6_family = AF_INET6;
       v6->sin6_port = htons(servers[i].port);
       v6->sin6_scope_id = servers[i].scope_id;
+      v6->sin6_flowinfo = servers[i].flow_info;
       memcpy(&v6->sin6_addr, servers[i].address, 16);
       state->_u._ext.nsaddrs[i] = v6;
     } else {
@@ -293,6 +296,7 @@ size_t rama_res_test_layout(size_t index) {
       offsetof(struct rama_res_nameserver, address),
       offsetof(struct rama_res_nameserver, port),
       offsetof(struct rama_res_nameserver, scope_id),
+      offsetof(struct rama_res_nameserver, flow_info),
   };
   return index < sizeof(layout) / sizeof(layout[0]) ? layout[index]
                                                     : (size_t)-1;

@@ -57,7 +57,7 @@ async fn connector_egress_binds_the_relay_to_the_verified_host_and_target_port()
                     provider.clone(),
                 );
                 let input = ConnectRequest::new("localhost:8443".parse::<HostWithPort>().unwrap());
-                let target = ConnectorTarget(origin_addr.into());
+                let target = ConnectorTarget::Authority(origin_addr.into());
                 input.extensions().insert(target.clone());
                 let (established, origin) = tokio::join!(connector.serve(input), async {
                     origin_endpoint.accept().await.unwrap().await.unwrap()
@@ -154,7 +154,7 @@ async fn egress_authority_fails_before_settings_without_own_verified_identity_an
             let (_browser_endpoint, _ingress_endpoint, browser, ingress) = hop().await;
             let (_egress_endpoint, _origin_endpoint, egress, origin) = hop().await;
             let identity = || TlsServerAuthentication(Some("localhost".parse().unwrap()));
-            let target = || ConnectorTarget("endpoint.invalid:443".parse().unwrap());
+            let target = || ConnectorTarget::Authority("endpoint.invalid:443".parse().unwrap());
             match case {
                 "inherited" => {
                     let inherited = Extensions::new();
@@ -170,7 +170,7 @@ async fn egress_authority_fails_before_settings_without_own_verified_identity_an
                     egress.extensions().insert(identity());
                     egress
                         .extensions()
-                        .insert(ConnectorTarget("localhost:0".parse().unwrap()));
+                        .insert(ConnectorTarget::Authority("localhost:0".parse().unwrap()));
                 }
                 "missing-port" => {
                     egress.extensions().insert(identity());

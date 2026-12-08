@@ -20,7 +20,7 @@ fn shared_port_gro_pressure(bencher: divan::Bencher, segments: usize) {
         let sink = ReplySink {
             receiver: receiver.clone(),
             payload_bytes: BYTES,
-            blocked: Some(blocked_addr.port),
+            blocked: Some(blocked_addr.port()),
         };
         direct_replies(
             origin,

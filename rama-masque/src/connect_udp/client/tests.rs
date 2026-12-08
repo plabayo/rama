@@ -11,7 +11,7 @@ use rama_core::service::service_fn;
 use rama_http::Version;
 use rama_net::{
     ConnectorTargetInputExt as _, TargetHttpVersionInputExt as _,
-    address::{HostWithPort, ProxyPathTemplate, ProxyProtocol, SocketAddress},
+    address::{HostWithPort, ProxyPathTemplate, ProxyProtocol, SocketAddress, SocketAddressV6},
     client::{MaybeProxied, MaybeProxiedConnector, ProxiedRoute},
 };
 use rama_udp::test_utils::MemoryDatagramSocket;
@@ -126,6 +126,25 @@ async fn a_route_to_any_other_proxy_is_refused_never_bypassed() {
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn the_tunnel_keeps_the_native_literal_out_of_the_uri() {
+    let native = SocketAddress::from(SocketAddressV6::new("fe80::2".parse().unwrap(), 443, 7, 3));
+    let input = ConnectRequest::for_target(native.into(), Extensions::new());
+    let target = tunnel_target(&input).unwrap();
+    assert!(
+        target
+            .socket_peer()
+            .unwrap()
+            .eq_exact(&SocketAddress::new(native.ip_addr(), native.port()))
+    );
+    let proxy = ProxyAddress::try_from("h3+udp://proxy.example:443").unwrap();
+    let request = connect_udp_request(&proxy, &target, Version::HTTP_3).unwrap();
+    assert_eq!(
+        request.uri().to_string(),
+        "https://proxy.example:443/.well-known/masque/udp/fe80%3A%3A2/443/",
+    );
+}
+
 #[tokio::test]
 async fn a_tunnel_to_port_zero_is_refused_before_the_proxy_is_asked() {
     let connector = HttpConnectUdpProxyConnector::new(no_proxy(), WeakScope::detached());
@@ -208,7 +227,7 @@ async fn a_tunnel_asks_the_proxy_connector_for_the_proxy_in_its_own_version() {
             let seen = seen.clone();
             move |input: ConnectRequest| {
                 seen.lock()
-                    .push((input.connector_target(), input.target_http_version()));
+                    .push((input.connector_authority(), input.target_http_version()));
                 async move {
                     Err::<EstablishedClientConnection<RefusingConnection, _>, _>(
                         ConnectionError::local(

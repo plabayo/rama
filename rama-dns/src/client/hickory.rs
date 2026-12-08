@@ -1,10 +1,6 @@
 //! dns using the [`hickory_resolver`] crate
 
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 pub use hickory_resolver as resolver;
 #[cfg(any(target_family = "unix", target_os = "windows"))]
@@ -27,7 +23,7 @@ use rama_core::{
     futures::Stream,
 };
 use rama_core::{futures::async_stream::stream_fn, telemetry::tracing};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 use rama_utils::macros::generate_set_and_with;
 
 use super::resolver::{
@@ -264,7 +260,7 @@ impl DnsAddressResolver for HickoryDnsResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, BoxError>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, BoxError>> + Send + '_ {
         stream_fn(async |mut yielder| {
             let name = try_or_yield!(
                 yielder,
@@ -286,7 +282,7 @@ impl DnsAddressResolver for HickoryDnsResolver {
                     _ => None,
                 })
             {
-                yielder.yield_item(Ok(ip)).await;
+                yielder.yield_item(Ok(ip.into())).await;
             }
         })
     }
@@ -559,6 +555,7 @@ mod tests {
     };
     use rama_core::futures::StreamExt as _;
     use std::iter;
+    use std::net::Ipv6Addr;
 
     #[tokio::test]
     async fn negative_service_binding_answers_are_empty_but_lookup_failures_propagate() {

@@ -136,8 +136,8 @@ impl<S: Io + Unpin> Binder<S> {
         };
 
         tracing::trace!(
-            network.local.address = %self.selected_bind_address.ip_addr,
-            network.local.port = %self.selected_bind_address.port,
+            network.local.address = %self.selected_bind_address.ip_addr(),
+            network.local.port = %self.selected_bind_address.port(),
             server.address = %server.host,
             server.port = %server.port,
             "socks5: bind handshake complete",

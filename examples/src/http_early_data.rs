@@ -225,7 +225,7 @@ async fn run(args: Args) -> Result<(), BoxError> {
             .expect("local request");
         request
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(port)));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(port)));
         request
     };
     let warm = client.serve(request("warm")).await?;

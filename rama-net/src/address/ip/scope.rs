@@ -316,14 +316,28 @@ pub fn scope_cidrs(scopes: IpScopes) -> Vec<IpNet> {
     out
 }
 
-/// Whether an address is in an IPv6 scope whose zone is a single interface or link
-/// (RFC 4007 §6). An interface index can identify the zone for link-local unicast
-/// and for interface-local and link-local multicast.
+/// Whether an IPv6 zone can be inferred from an interface index.
 #[must_use]
 #[inline(always)]
 pub const fn has_interface_zone(ip: IpAddr) -> bool {
     let IpAddr::V6(ip) = ip else { return false };
-    ip.is_unicast_link_local() || matches!(ip.segments()[0] & 0xff0f, 0xff01 | 0xff02)
+    is_link_local_or_multicast_through(ip, 2)
+}
+
+#[inline(always)]
+pub(crate) const fn ipv6_scope_dependent(ip: Ipv6Addr) -> bool {
+    is_link_local_or_multicast_through(ip, 13)
+}
+
+#[inline]
+const fn is_link_local_or_multicast_through(ip: Ipv6Addr, max_scope: u8) -> bool {
+    let octets = ip.octets();
+    let scope = octets[1] & 0x0f;
+    if octets[0] == 0xff {
+        scope != 0 && scope <= max_scope
+    } else {
+        octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+    }
 }
 
 #[cfg(test)]

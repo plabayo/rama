@@ -2,6 +2,7 @@
 use super::*;
 use crate::{ConnectedDatagramSender, ConnectedDatagrams};
 use rama_core::io::MessageIo;
+use rama_net::address::ip::IntoCanonicalIpAddr as _;
 use std::task::{Context, Poll};
 
 /// The network side of a fixed-peer association still addresses every send.

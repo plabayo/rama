@@ -2,6 +2,8 @@ use super::*;
 use crate::client::resolver::ServiceBindingRecord;
 use crate::wire::ServiceBinding;
 use rama_core::futures::{StreamExt as _, TryStreamExt as _, stream};
+use rama_net::address::Ipv6AddrWithOptZone;
+use std::net::Ipv6Addr;
 use std::{
     convert::Infallible,
     sync::{
@@ -46,8 +48,8 @@ impl DnsAddressResolver for RepeatingResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
-        self.answers(1, domain, Ipv6Addr::LOCALHOST)
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+        self.answers(1, domain, Ipv6AddrWithOptZone::from(Ipv6Addr::LOCALHOST))
     }
 }
 
@@ -194,11 +196,21 @@ async fn partial_resolvers_and_first_address_helpers_stay_supported() {
     let domain = || Domain::from_static("example.com");
     assert!(resolver.lookup_ipv4_first(domain()).await.is_none());
     assert_eq!(
-        resolver.lookup_ipv6_first(domain()).await.unwrap().unwrap(),
+        resolver
+            .lookup_ipv6_first(domain())
+            .await
+            .unwrap()
+            .unwrap()
+            .ip,
         Ipv6Addr::LOCALHOST
     );
     assert_eq!(
-        resolver.lookup_ipv6_rand(domain()).await.unwrap().unwrap(),
+        resolver
+            .lookup_ipv6_rand(domain())
+            .await
+            .unwrap()
+            .unwrap()
+            .ip,
         Ipv6Addr::LOCALHOST
     );
 }

@@ -83,7 +83,7 @@ async fn endpoint_discovery_reprepares_the_drawn_offer_in_both_directions() {
                 .with_application_protocol(Protocol::HTTPS);
             input
                 .extensions()
-                .insert(ConnectorTarget(server_address.into()));
+                .insert(ConnectorTarget::Authority(server_address.into()));
             input
         };
         let input = request();

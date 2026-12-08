@@ -692,7 +692,7 @@ async fn refusing_gates_never_hide_a_send_error() {
     // Datagrams disabled here, so unsupported by this peer for the other end.
     let (client, client_connection, server, server_connection) = pair_with_server_transport(
         &identities,
-        TransportConfig::default().maybe_with_datagram_receive_buffer_size(None),
+        TransportConfig::default().without_datagram_receive_buffer_size(),
     )
     .await;
     let data = Bytes::from_static(b"x");

@@ -20,6 +20,7 @@ use rama_core::{
 };
 use rama_crypto::dep::boring::{pkey::PKey, x509::X509};
 use rama_net::{
+    address::HostWithPort,
     client::ConnectorTarget,
     http::{TargetHttpVersion, Version},
     tls::ApplicationProtocol,
@@ -1541,9 +1542,9 @@ async fn relay_preserves_ip_literal_sni_and_absence_in_both_egress_forms() {
                     egress,
                     origin,
                 } = sockets(&origin_identity, 24700);
-                ingress
-                    .extensions()
-                    .insert(ConnectorTarget("fallback.example:443".parse().unwrap()));
+                ingress.extensions().insert(ConnectorTarget::Authority(
+                    "fallback.example:443".parse().unwrap(),
+                ));
                 let policy = TlsClientConfig::new()
                     .with_alpn([ApplicationProtocol::from(ALPN)].into_iter().collect())
                     .with_server_verify(ServerVerifyMode::Disable);
@@ -1624,9 +1625,9 @@ async fn relay_keeps_the_sni_policy_its_egress_configuration_names() {
                 egress,
                 origin,
             } = sockets(&origin_identity, 24790);
-            ingress
-                .extensions()
-                .insert(ConnectorTarget("fallback.example:443".parse().unwrap()));
+            ingress.extensions().insert(ConnectorTarget::Authority(
+                "fallback.example:443".parse().unwrap(),
+            ));
             let policy = TlsClientConfig::new()
                 .with_alpn([ApplicationProtocol::from(ALPN)].into_iter().collect())
                 .with_server_verify(ServerVerifyMode::Disable);
@@ -1710,9 +1711,9 @@ async fn relay_names_the_origin_with_or_without_the_root_dot_as_the_client_did()
                     )
                     .unwrap(),
                 ));
-                ingress
-                    .extensions()
-                    .insert(ConnectorTarget("fallback.example:443".parse().unwrap()));
+                ingress.extensions().insert(ConnectorTarget::Authority(
+                    "fallback.example:443".parse().unwrap(),
+                ));
                 let policy = TlsClientConfig::new()
                     .with_alpn([ApplicationProtocol::from(ALPN)].into_iter().collect())
                     .with_server_verify(ServerVerifyMode::Disable);
@@ -1810,9 +1811,9 @@ async fn mitm_publishes_verified_dns_and_ip_identities_with_logical_route() {
                 } = sockets(&certificate, port);
                 let name: ServerName = name.parse().unwrap();
                 let route = if port == 24800 {
-                    ConnectorTarget("127.0.0.1:24803".parse().unwrap())
+                    ConnectorTarget::Socket("127.0.0.1:24803".parse().unwrap())
                 } else {
-                    let route = ConnectorTarget(HostWithPort::new((&name).into(), 7443));
+                    let route = ConnectorTarget::Authority(HostWithPort::new((&name).into(), 7443));
                     ingress.extensions().insert(route.clone());
                     route
                 };

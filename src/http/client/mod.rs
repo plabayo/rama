@@ -497,7 +497,7 @@ mod tests {
     use std::{
         convert::Infallible,
         fmt::Debug,
-        net::{Ipv4Addr, Ipv6Addr},
+        net::Ipv4Addr,
         num::NonZeroUsize,
         sync::{
             Arc,
@@ -521,7 +521,7 @@ mod tests {
     use rama_http::{Body, BodyExtractExt, Version, proxy::ProxyRequestBody};
     use rama_http_backend::server::HttpServer;
     use rama_net::{
-        address::{ProxyAddress, ProxyProtocol},
+        address::{Ipv6AddrWithOptZone, ProxyAddress, ProxyProtocol},
         client::{
             ConnectRequest, ConnectionError, ConnectionErrorDomain, ConnectionErrorKind,
             ConnectorService, ConnectorTarget, EstablishedProxyRoute, PlaintextProxyOnly,
@@ -624,7 +624,7 @@ mod tests {
         MockConnectorService::new(move |input: &ConnectRequest| {
             let created_connections = created_connections.clone();
             let conn = created_connections.fetch_add(1, Ordering::Relaxed);
-            let target = input.connector_target().unwrap().to_string();
+            let target = input.connector_authority().unwrap().to_string();
 
             // count responses created on this specific connection
             let created_response = Arc::new(AtomicUsize::new(0));
@@ -1407,7 +1407,7 @@ mod tests {
         fn lookup_ipv6(
             &self,
             _: Domain,
-        ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::empty()
         }
     }
@@ -1729,7 +1729,7 @@ mod tests {
                 async move {
                     assert_eq!(
                         input.extensions.get_ref::<ConnectorTarget>(),
-                        Some(&ConnectorTarget(proxy.address.clone())),
+                        Some(&ConnectorTarget::Authority(proxy.address.clone())),
                     );
                     assert_eq!(
                         input.extensions.get_ref::<ProxyRoute>(),

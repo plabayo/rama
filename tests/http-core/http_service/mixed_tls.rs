@@ -16,7 +16,7 @@ use rama::{
         Request, Response, Version, client::EasyHttpWebClient, conn::TargetHttpVersion,
         layer::alt_svc::AltSvcCache,
     },
-    net::address::SocketAddress,
+    net::address::{HostWithPort, SocketAddress},
     quic::{
         Endpoint,
         client::SharedQuicEndpoint,
@@ -235,7 +235,7 @@ async fn conditional_ech_reliance_uses_each_selected_backend_capability() {
             (ApplicationProtocol::HTTP_2, origin.address),
         ]
         .map(|(protocol, address)| {
-            let target = address.to_string().parse().unwrap();
+            let target = HostWithPort::from(address);
             let candidate = HttpServiceCandidate::new(protocol, target);
             let facts = Extensions::new();
             facts.insert(TargetEchServiceBinding {

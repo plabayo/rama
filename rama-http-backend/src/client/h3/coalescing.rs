@@ -102,7 +102,7 @@ impl Http3Coalescing {
 fn configured(extensions: &Extensions) -> Option<(Arc<Http3Coalescing>, &SelectedHttpService)> {
     let group = extensions.get_arc::<Http3Coalescing>()?;
     let selected = extensions.get_ref::<SelectedHttpService>()?;
-    let ConnectorTarget(target) = extensions.get_ref::<ConnectorTarget>()?;
+    let target = extensions.get_ref::<ConnectorTarget>()?.as_authority();
     let candidate = &selected.candidate;
     let target_host = target.host.canonical_identity();
     (candidate.source == HttpServiceSource::Configured

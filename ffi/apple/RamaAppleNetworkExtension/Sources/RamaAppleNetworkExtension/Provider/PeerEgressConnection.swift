@@ -20,51 +20,82 @@
 import Foundation
 import NetworkExtension
 import RamaAppleNEFFI
+import func RamaAppleNetwork.rama_nw_legacy_ipv6_address
+import func RamaAppleNetwork.rama_nw_legacy_ipv6_endpoint
 
 extension RamaUdpPeer {
-    /// Build a `NetworkExtension.NWHostEndpoint` suitable for
-    /// `flow.writeDatagrams(_:sentBy:)`. `NWHostEndpoint` is the
-    /// concrete IP+port subclass of `NWEndpoint` we always emit.
-    ///
-    /// For IPv6 link-local peers carrying a `scopeId`, the
-    /// numeric interface index is resolved back to the textual
-    /// interface name (`en0`, `lo0`, …) via `if_indextoname(3)`
-    /// and appended to the hostname as `%name`, matching the
-    /// kernel-supplied form. If the resolution fails (interface
-    /// gone, name buffer too small), the hostname is emitted
-    /// without the scope suffix — the datagram still flows but
-    /// the kernel may drop it as unscoped link-local.
-    func toNetworkExtensionEndpoint() -> NWHostEndpoint {
-        let hostname: String
-        if scopeId != 0, let name = interfaceNameForIndex(scopeId) {
-            hostname = "\(host)%\(name)"
-        } else {
-            hostname = host
+    @inline(__always)
+    var hasNativeIPv6Fields: Bool { scopeId != 0 || flowInfo != 0 }
+
+    /// Preserve IPv6 scope and flow information in the socket address.
+    func toNetworkExtensionEndpoint() -> NWHostEndpoint? {
+        guard var address = ipv6SocketAddress() else {
+            return NWHostEndpoint(hostname: host, port: "\(port)")
         }
-        return NWHostEndpoint(hostname: hostname, port: "\(port)")
+        return rama_nw_legacy_ipv6_endpoint(&address) as? NWHostEndpoint
+    }
+
+    func ipv6SocketAddress() -> sockaddr_in6? {
+        guard hasNativeIPv6Fields, let ip = ipv6PeerAddress(host) else { return nil }
+        var address = sockaddr_in6()
+        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        address.sin6_family = sa_family_t(AF_INET6)
+        address.sin6_port = port.bigEndian
+        address.sin6_addr = ip
+        address.sin6_scope_id = scopeId
+        address.sin6_flowinfo = flowInfo.bigEndian
+        return address
     }
 }
 
-/// `if_indextoname(3)` Swift wrapper. Returns the kernel-visible
-/// textual interface name for a numeric scope id, or `nil` on
-/// failure.
-private func interfaceNameForIndex(_ index: UInt32) -> String? {
-    // `IF_NAMESIZE` is 16 on Darwin (includes NUL terminator).
-    // The buffer pointer is only valid inside the closure.
-    var buf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-    return buf.withUnsafeMutableBufferPointer { buf in
-        guard let ptr = buf.baseAddress, if_indextoname(index, ptr) != nil else { return nil }
-        return String(cString: ptr)
+private enum IPv6PeerZoneKind {
+    case interface
+    case numeric
+    case unscoped
+
+    @inline(__always)
+    func acceptsInterfaceName(_ zone: String) -> Bool {
+        self == .interface && !zone.isEmpty && !zone.utf8.contains(0)
+            && !zone.utf8.allSatisfy { (0x30...0x39).contains($0) }
     }
 }
 
-/// `if_nametoindex(3)` Swift wrapper. Returns the numeric scope
-/// id for a textual interface name, or `0` on failure (matches
-/// the libc convention and the "no scope" sentinel). A numeric
-/// zone (RFC 4007, `fe80::1%4`) already is the index.
-private func interfaceIndexForName(_ name: String) -> UInt32 {
-    if let index = UInt32(name) { return index }
-    return name.withCString { ptr in if_nametoindex(ptr) }
+private func ipv6PeerAddress(_ host: String) -> in6_addr? {
+    var address = in6_addr()
+    return host.withCString { inet_pton(AF_INET6, $0, &address) } == 1 ? address : nil
+}
+
+private func ipv6PeerZoneKind(_ address: in6_addr) -> IPv6PeerZoneKind {
+    withUnsafeBytes(of: address) { bytes in
+        if bytes[0] == 0xfe, bytes[1] & 0xc0 == 0x80 { return .interface }
+        guard bytes[0] == 0xff else { return .unscoped }
+        switch bytes[1] & 0x0f {
+        case 1, 2: return .interface
+        case 3...13: return .numeric
+        default: return .unscoped
+        }
+    }
+}
+
+func ramaUdpPeer(from native: sockaddr_in6) -> RamaUdpPeer? {
+    var address = native
+    let scopeId = address.sin6_scope_id
+    let flowInfo = UInt32(bigEndian: address.sin6_flowinfo)
+    guard scopeId != 0 || flowInfo != 0 else { return nil }
+
+    var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+    guard inet_ntop(AF_INET6, &address.sin6_addr, &buffer, socklen_t(buffer.count)) != nil else {
+        return nil
+    }
+    return RamaUdpPeer(
+        host: String(cString: buffer), port: UInt16(bigEndian: address.sin6_port),
+        scopeId: scopeId, flowInfo: flowInfo)
+}
+
+enum UdpPeerAttribution {
+    case absent
+    case invalid
+    case peer(RamaUdpPeer)
 }
 
 /// Extract a `RamaUdpPeer` from a kernel-side `NWEndpoint`.
@@ -82,8 +113,23 @@ private func interfaceIndexForName(_ name: String) -> UInt32 {
 private let unexpectedEndpointLoggedFlag = Locked(false)
 
 func ramaUdpPeer(from neEndpoint: NWEndpoint) -> RamaUdpPeer? {
+    guard case .peer(let peer) = udpPeerAttribution(from: neEndpoint) else { return nil }
+    return peer
+}
+
+func udpPeerAttribution(from neEndpoint: NWEndpoint) -> UdpPeerAttribution {
+    // A native endpoint can retain a scope whose interface no longer has a name.
+    var address = sockaddr_in6()
+    if rama_nw_legacy_ipv6_address(neEndpoint, &address),
+        let peer = ramaUdpPeer(from: address)
+    {
+        return .peer(peer)
+    }
     if let (hostname, portString) = hostnameAndPort(of: neEndpoint) {
-        return ramaUdpPeer(hostname: hostname, portString: portString)
+        guard let peer = ramaUdpPeer(hostname: hostname, portString: portString) else {
+            return hostname.contains("%") ? .invalid : .absent
+        }
+        return .peer(peer)
     }
     // The endpoint isn't an NWHostEndpoint *and* doesn't respond to
     // the documented `hostname` / `port` KVC keys either — record
@@ -99,7 +145,7 @@ func ramaUdpPeer(from neEndpoint: NWEndpoint) -> RamaUdpPeer? {
             "udp readDatagrams returned an NWEndpoint subclass that exposes neither NWHostEndpoint nor a `hostname`/`port` KVC pair (\(type(of: neEndpoint))); peer attribution dropped for affected datagrams. This is the first occurrence in this process."
         )
     }
-    return nil
+    return .absent
 }
 
 /// Extract the documented `hostname: String` / `port: String` pair
@@ -133,14 +179,19 @@ private func hostnameAndPort(of endpoint: NWEndpoint) -> (String, String)? {
 /// across the FFI).
 func ramaUdpPeer(hostname: String, portString: String) -> RamaUdpPeer? {
     guard !hostname.isEmpty, let port = UInt16(portString) else { return nil }
-    if let percent = hostname.firstIndex(of: "%") {
-        let ip = String(hostname[..<percent])
-        let zone = String(hostname[hostname.index(after: percent)...])
-        // If zone-name resolution fails (interface gone), we still
-        // pass the IP through without scope — the sending side will
-        // likely fail, which is the same failure mode the kernel
-        // would have surfaced.
-        return RamaUdpPeer(host: ip, port: port, scopeId: interfaceIndexForName(zone))
+    guard let percent = hostname.firstIndex(of: "%") else {
+        return RamaUdpPeer(host: hostname, port: port)
     }
-    return RamaUdpPeer(host: hostname, port: port)
+    let ip = String(hostname[..<percent])
+    let zone = String(hostname[hostname.index(after: percent)...])
+    guard let address = ipv6PeerAddress(ip) else { return nil }
+    let scopeId: UInt32
+    if let numeric = UInt32(zone) {
+        scopeId = numeric
+    } else {
+        guard ipv6PeerZoneKind(address).acceptsInterfaceName(zone) else { return nil }
+        scopeId = zone.withCString { if_nametoindex($0) }
+        guard scopeId != 0 else { return nil }
+    }
+    return RamaUdpPeer(host: ip, port: port, scopeId: scopeId)
 }

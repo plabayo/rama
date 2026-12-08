@@ -5,6 +5,7 @@ use std::{
 
 use rama_core::bytes::{Buf, BufMut, Bytes};
 use rama_crypto::hmac::HmacSha2;
+use rama_net::address::{SocketAddress, SocketAddressV6};
 use rand::{Rng, RngExt};
 
 use crate::proto::{Duration, ServerConfig, SystemTime, UNIX_EPOCH, crypto::HandshakeTokenKey};
@@ -174,15 +175,41 @@ impl TokenStore for NoneTokenStore {
 
 /// What an encrypted Retry token proves the peer can receive on. A tunnel
 /// binding belongs to one endpoint, even if several share a token key.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryBinding {
-    Network(SocketAddr),
+    Network(SocketAddress),
     Association(u128),
+}
+
+impl RetryBinding {
+    #[inline]
+    fn matches_token(self, address: Self, version: Version, received: Version) -> bool {
+        self == address && self.is_resolved() && version == received
+    }
+
+    #[inline]
+    fn matches_validation_binding(
+        self,
+        address: SocketAddress,
+        version: Version,
+        received: Version,
+    ) -> bool {
+        matches!(self, Self::Network(remote) if validation_address(remote) == address)
+            && !address.needs_interface_zone()
+            && version == received
+    }
+
+    pub(crate) fn is_resolved(self) -> bool {
+        match self {
+            Self::Network(address) => !super::unresolved_scope(address),
+            Self::Association(_) => true,
+        }
+    }
 }
 
 impl From<SocketAddr> for RetryBinding {
     fn from(address: SocketAddr) -> Self {
-        Self::Network(address)
+        Self::Network(address.into())
     }
 }
 
@@ -236,7 +263,7 @@ impl IncomingToken {
                 version,
             } => {
                 // The Initial carrying a Retry token keeps the Retry's version (RFC 9369 §4.1).
-                if address != binding || version != header.version.version() {
+                if !binding.matches_token(address, version, header.version.version()) {
                     return Err(InvalidRetryTokenError);
                 }
                 // An expiry the clock cannot represent cannot validate the token.
@@ -254,15 +281,13 @@ impl IncomingToken {
                 })
             }
             TokenPayload::Validation {
-                ip,
+                address,
                 issued,
                 version,
             } => {
                 // A token belongs to the version of the connection that issued it
                 // (RFC 9369 §5); one from another version leaves the address unvalidated.
-                if !matches!(binding, RetryBinding::Network(remote) if remote.ip() == ip)
-                    || version != header.version.version()
-                {
+                if !binding.matches_validation_binding(address, version, header.version.version()) {
                     return Ok(unvalidated);
                 }
                 if issued
@@ -340,14 +365,17 @@ impl Token {
                 buf.put_u32(version.as_u32());
             }
             TokenPayload::Validation {
-                ip,
+                address,
                 issued,
                 version,
             } => {
                 buf.put_u8(TokenType::Validation as u8);
-                encode_ip(&mut buf, ip);
+                encode_ip(&mut buf, address.ip_addr());
                 encode_unix_secs(&mut buf, issued);
                 buf.put_u32(version.as_u32());
+                if address.has_scope() {
+                    buf.put_u32(address.scope_id());
+                }
             }
         }
 
@@ -387,11 +415,22 @@ impl Token {
                 issued: decode_unix_secs(&mut reader)?,
                 version: decode_version(&mut reader)?,
             },
-            TokenType::Validation => TokenPayload::Validation {
-                ip: decode_ip(&mut reader)?,
-                issued: decode_unix_secs(&mut reader)?,
-                version: decode_version(&mut reader)?,
-            },
+            TokenType::Validation => {
+                let ip = decode_ip(&mut reader)?;
+                let issued = decode_unix_secs(&mut reader)?;
+                let version = decode_version(&mut reader)?;
+                let address = SocketAddress::new(ip, 0);
+                let address = if address.is_scope_dependent() && !reader.is_empty() {
+                    address.with_ipv6_scope_id((&mut reader).get().ok()?)
+                } else {
+                    address
+                };
+                TokenPayload::Validation {
+                    address,
+                    issued,
+                    version,
+                }
+            }
         };
 
         if !reader.is_empty() {
@@ -418,8 +457,8 @@ pub(crate) enum TokenPayload {
     },
     /// Token originating from a NEW_TOKEN frame
     Validation {
-        /// The client's IP address (its port is likely to change between sessions)
-        ip: IpAddr,
+        /// The client's IP and zone (its port may change between sessions).
+        address: SocketAddress,
         /// The time at which this token was issued
         issued: SystemTime,
         /// The negotiated version of the connection that issued it (RFC 9369 §5)
@@ -443,15 +482,43 @@ impl TokenType {
     }
 }
 
-fn encode_addr(buf: &mut Vec<u8>, address: SocketAddr) {
-    encode_ip(buf, address.ip());
-    buf.put_u16(address.port());
+pub(crate) fn validation_address(address: SocketAddress) -> SocketAddress {
+    if let SocketAddress::V6(mut native) = address
+        && native.is_scope_dependent()
+    {
+        native.port = 0;
+        native.flow_info = 0;
+        native.into()
+    } else {
+        SocketAddress::new(address.ip_addr(), 0)
+    }
 }
 
-fn decode_addr<B: Buf>(buf: &mut B) -> Option<SocketAddr> {
+fn encode_addr(buf: &mut Vec<u8>, address: SocketAddress) {
+    if let SocketAddress::V6(address) = address
+        && address.identity_scope() != 0
+    {
+        buf.put_u8(3);
+        buf.put_slice(&address.ip.octets());
+        buf.put_u16(address.port);
+        buf.put_u32(address.scope_id);
+    } else {
+        encode_ip(buf, address.ip_addr());
+        buf.put_u16(address.port());
+    }
+}
+
+fn decode_addr(buf: &mut &[u8]) -> Option<SocketAddress> {
+    if buf.first() == Some(&3) {
+        buf.advance(1);
+        let ip = buf.get().ok()?;
+        let port = buf.get().ok()?;
+        let scope_id = buf.get().ok()?;
+        return Some(SocketAddressV6::new(ip, port, 0, scope_id).into());
+    }
     let ip = decode_ip(buf)?;
     let port = buf.get().ok()?;
-    Some(SocketAddr::new(ip, port))
+    Some(SocketAddress::new(ip, port))
 }
 
 fn encode_ip(buf: &mut Vec<u8>, ip: IpAddr) {
@@ -593,7 +660,7 @@ mod test {
             .into_key();
         let token = Token::new(
             TokenPayload::Validation {
-                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                address: SocketAddress::local_ipv4(0),
                 issued: crate::proto::UNIX_EPOCH,
                 version: Version::V1,
             },
@@ -643,24 +710,76 @@ mod test {
             panic!("token decoded as wrong variant");
         };
 
-        assert_eq!(RetryBinding::Network(address_1), address_2);
+        assert_eq!(RetryBinding::from(address_1), address_2);
         assert_eq!(orig_dst_cid_1, orig_dst_cid_2);
         assert_eq!(issued_1, issued_2);
         assert_eq!(version_2, Version::V2);
     }
 
     #[test]
+    fn scoped_retry_round_trip_checks_the_link_and_ignores_flow_information() {
+        let ip = "fe80::1".parse().unwrap();
+        let original = SocketAddressV6::new(ip, 4433, 7, 3);
+        let token = token_round_trip(TokenPayload::Retry {
+            address: RetryBinding::Network(original.into()),
+            orig_dst_cid: ConnectionId::new(&[1, 2, 3]),
+            issued: UNIX_EPOCH + Duration::from_secs(42),
+            version: Version::V1,
+        });
+        let TokenPayload::Retry {
+            address: RetryBinding::Network(decoded),
+            ..
+        } = token
+        else {
+            panic!("expected a network Retry token");
+        };
+        let observed = SocketAddressV6 {
+            flow_info: 8,
+            ..original
+        };
+        let other_link = SocketAddressV6 {
+            scope_id: 4,
+            ..observed
+        };
+        assert_eq!(
+            RetryBinding::Network(decoded),
+            RetryBinding::Network(observed.into())
+        );
+        assert_ne!(
+            RetryBinding::Network(decoded),
+            RetryBinding::Network(other_link.into())
+        );
+        assert_eq!(decoded.flow_info(), 0);
+    }
+
+    #[test]
+    fn validation_token_retains_an_explicit_non_interface_zone() {
+        let address: SocketAddress = "[ff05::1%4]:4433".parse().unwrap();
+        let TokenPayload::Validation {
+            address: decoded, ..
+        } = token_round_trip(TokenPayload::Validation {
+            address: validation_address(address),
+            issued: UNIX_EPOCH,
+            version: Version::V1,
+        })
+        else {
+            panic!("expected a validation token");
+        };
+        assert_eq!(decoded, address.with_port(0));
+    }
+
+    #[test]
     fn validation_token_sanity() {
-        let ip_1 = Ipv6Addr::LOCALHOST.into();
+        let ip_1 = "[fe80::1%4]:0".parse().unwrap();
         let issued_1 = UNIX_EPOCH + Duration::from_secs(42); // Fractional seconds would be lost
 
         let payload_1 = TokenPayload::Validation {
-            ip: ip_1,
+            address: ip_1,
             issued: issued_1,
             version: Version::V2,
         };
         let TokenPayload::Validation {
-            ip: ip_2,
+            address: ip_2,
             issued: issued_2,
             version: version_2,
         } = token_round_trip(payload_1)

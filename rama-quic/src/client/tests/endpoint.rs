@@ -307,7 +307,7 @@ async fn quic_endpoint_connector_dials_the_socket_peer() {
         // The race address is not the socket's peer: the connection follows the socket.
         input
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(9)));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(9)));
         let connection = quic.serve(input).await.unwrap().conn;
         assert_eq!(connection.remote_address(), Some(peer));
         let accepted = serve.await.unwrap();
@@ -348,7 +348,7 @@ async fn a_profile_dials_over_a_socket_smaller_than_its_receive_size() {
         input.extensions().insert(profile);
         input
             .extensions()
-            .insert(ConnectorTarget(HostWithPort::local_ipv4(9)));
+            .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(9)));
         let connection = quic.serve(input).await.unwrap().conn;
         let accepted = serve.await.unwrap();
         connection.close(0u32, b"test complete");

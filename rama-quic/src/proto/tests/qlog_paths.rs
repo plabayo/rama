@@ -57,7 +57,7 @@ fn qlog_paths_follow_actual_migration_and_mtu_changes() {
     pair.drive();
     assert_eq!(
         pair.server_conn_mut(server_ch).remote_address(),
-        pair.client.addr
+        pair.client.addr.into()
     );
     let migrations = capture.events("quic:migration_state_updated");
     let states: Vec<_> = migrations
@@ -133,7 +133,10 @@ fn qlog_paths_preferred_address_records_success_and_abandonment() {
             .map(|event| event["data"]["new"].as_str().unwrap())
             .collect();
         if reachable {
-            assert_eq!(pair.client_conn_mut(client_ch).remote_address(), preferred);
+            assert_eq!(
+                pair.client_conn_mut(client_ch).remote_address(),
+                preferred.into()
+            );
             assert_eq!(
                 states,
                 [
@@ -144,7 +147,10 @@ fn qlog_paths_preferred_address_records_success_and_abandonment() {
                 ]
             );
         } else {
-            assert_ne!(pair.client_conn_mut(client_ch).remote_address(), preferred);
+            assert_ne!(
+                pair.client_conn_mut(client_ch).remote_address(),
+                preferred.into()
+            );
             assert_eq!(states, ["probing_started", "probing_abandoned"]);
         }
         let tuples = capture.events("quic:tuple_assigned");
@@ -229,7 +235,7 @@ fn qlog_paths_failed_migration_restores_both_connection_ids() {
     pair.client.addr = original_address;
     assert_eq!(
         pair.server_conn_mut(server_ch).remote_address(),
-        unreachable
+        unreachable.into()
     );
     assert_ne!(
         pair.server_conn_mut(server_ch).active_rem_cid(),
@@ -237,7 +243,7 @@ fn qlog_paths_failed_migration_restores_both_connection_ids() {
     );
 
     for _ in 0..64 {
-        if pair.server_conn_mut(server_ch).remote_address() != unreachable {
+        if pair.server_conn_mut(server_ch).remote_address() != unreachable.into() {
             break;
         }
         pair.server.outbound.clear();
@@ -250,7 +256,7 @@ fn qlog_paths_failed_migration_restores_both_connection_ids() {
     }
     assert_eq!(
         pair.server_conn_mut(server_ch).remote_address(),
-        original_address
+        original_address.into()
     );
     assert_eq!(
         pair.server_conn_mut(server_ch).active_rem_cid(),
@@ -390,7 +396,7 @@ fn qlog_paths_validation_timeout_without_fallback_keeps_current_path() {
         connection.challenge_token().is_none(),
         "validation timed out"
     );
-    assert_eq!(connection.remote_address(), moved_to);
+    assert_eq!(connection.remote_address(), moved_to.into());
     assert!(!connection.is_closed());
     let migrations = capture.events("quic:migration_state_updated");
     assert_eq!(

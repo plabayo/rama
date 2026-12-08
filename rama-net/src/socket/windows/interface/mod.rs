@@ -1,8 +1,8 @@
-use std::{io, net::SocketAddr, num::NonZeroU32, os::windows::io::AsRawSocket as _};
+use std::{io, num::NonZeroU32, os::windows::io::AsRawSocket as _};
 
 use windows_sys::Win32::Networking::WinSock::{
     IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET_ERROR, WSAGetLastError,
-    setsockopt,
+    getsockopt, setsockopt,
 };
 
 use crate::socket::{SocketOptions, core::Socket, opts::Domain};
@@ -90,20 +90,24 @@ fn dual_stack_error() -> io::Error {
     )
 }
 
-#[inline(always)]
-pub(in crate::socket) fn scope_link_local(
-    address: SocketAddr,
-    index: Option<NonZeroU32>,
-) -> SocketAddr {
-    match (address, index) {
-        (SocketAddr::V6(mut addr), Some(index))
-            if addr.scope_id() == 0 && addr.ip().is_unicast_link_local() =>
-        {
-            addr.set_scope_id(index.get());
-            addr.into()
-        }
-        _ => address,
+pub(in crate::socket) fn bound_ipv6_interface(socket: &Socket) -> io::Result<u32> {
+    let mut index = 0u32;
+    let mut len = size_of::<u32>() as i32;
+    // SAFETY: the borrowed socket and writable option buffer are valid for this call.
+    if unsafe {
+        getsockopt(
+            socket.as_raw_socket() as _,
+            IPPROTO_IPV6,
+            IPV6_UNICAST_IF,
+            (&raw mut index).cast(),
+            &raw mut len,
+        )
+    } == SOCKET_ERROR
+    {
+        // SAFETY: this reads the error from the preceding Winsock call.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
+    Ok(index)
 }
 
 #[cfg(test)]

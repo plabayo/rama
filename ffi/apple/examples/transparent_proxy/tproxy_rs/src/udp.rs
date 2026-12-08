@@ -15,11 +15,13 @@ use rama::{
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     extensions::ExtensionsRef as _,
     net::{
+        address::SocketAddress,
         apple::networkextension::{
             Datagram, UdpFlow,
             tproxy::{
                 TransparentProxyFlowMeta, TransparentProxyNetworkPath,
                 TransparentProxyNetworkStatus, TransparentProxyServiceContext,
+                endpoint_on_interface,
             },
         },
         availability::{NetworkAvailability, NetworkChanges, NetworkState},
@@ -165,7 +167,7 @@ pub(super) async fn try_new_service(
             let port = flow
                 .extensions()
                 .get_ref::<ConnectorTarget>()
-                .map(|ConnectorTarget(target)| target.port);
+                .map(ConnectorTarget::port);
             if crate::quic::serves_port(&quic_ports, port) {
                 crate::quic::serve(flow, path, weak_scope).await;
                 Ok(())
@@ -223,23 +225,10 @@ async fn service(mut ingress: UdpFlow, udp_policy_scope: UdpPolicyScope) -> Resu
     let bound_if = flow_meta
         .as_deref()
         .and_then(TransparentProxyFlowMeta::bound_interface_index);
-    let initial_target_hwp = ingress
-        .extensions()
-        .get_ref()
-        .cloned()
-        .map(|ConnectorTarget(addr)| addr);
-
-    // The NE kernel surfaces UDP remote endpoints as already-resolved
-    // IPs (transparent proxy intercepts post-connect / per-datagram
-    // sendto traffic), so the cast is the common case. If a non-IP
-    // host ever sneaks through, fallback is simply unavailable for
-    // that flow.
-    let initial_target: Option<SocketAddr> = initial_target_hwp.as_ref().and_then(|hwp| {
-        hwp.host
-            .try_as_ip()
-            .ok()
-            .map(|ip| SocketAddr::new(ip, hwp.port))
-    });
+    let initial_target_hwp = ingress.extensions().get_ref::<ConnectorTarget>();
+    let initial_target = initial_target_hwp
+        .and_then(ConnectorTarget::socket_address)
+        .map(SocketAddress::into_std);
 
     tracing::info!(
         initial_target = ?initial_target_hwp,
@@ -265,7 +254,7 @@ async fn service(mut ingress: UdpFlow, udp_policy_scope: UdpPolicyScope) -> Resu
         tokio::select! {
             maybe_datagram = ingress.recv() => {
                 let Some(datagram) = maybe_datagram else { break };
-                let Some(peer) = datagram.peer.or(initial_target) else {
+                let Some(peer) = forwarding_peer(datagram.peer, initial_target, bound_if) else {
                     // No per-datagram peer (rare kernel-attribution gap)
                     // and no initial target either — nowhere to send.
                     continue;
@@ -293,7 +282,7 @@ async fn service(mut ingress: UdpFlow, udp_policy_scope: UdpPolicyScope) -> Resu
                             // The first non-probe datagram returns to ordinary
                             // forwarding with its original payload and peer.
                             datagram = next;
-                            let Some(next_peer) = datagram.peer.or(initial_target) else {
+                            let Some(next_peer) = forwarding_peer(datagram.peer, initial_target, bound_if) else {
                                 continue;
                             };
                             peer = next_peer;
@@ -362,6 +351,17 @@ async fn service(mut ingress: UdpFlow, udp_policy_scope: UdpPolicyScope) -> Resu
     Ok(())
 }
 
+fn forwarding_peer(
+    peer: Option<SocketAddr>,
+    initial: Option<SocketAddr>,
+    interface: Option<NonZeroU32>,
+) -> Option<SocketAddr> {
+    let peer = SocketAddress::from_std(peer.or(initial)?);
+    endpoint_on_interface(peer, interface)
+        .ok()
+        .map(SocketAddress::into_std)
+}
+
 #[cfg(any(test, feature = "e2e"))]
 #[derive(Default)]
 struct E2ePressureRetention {
@@ -409,7 +409,8 @@ async fn hold_and_sink_e2e_pressure_flow(
             }
             next = ingress.recv() => {
                 let datagram = next?;
-                let Some(peer) = datagram.peer.or(initial_target) else {
+                let interface = meta.and_then(TransparentProxyFlowMeta::bound_interface_index);
+                let Some(peer) = forwarding_peer(datagram.peer, initial_target, interface) else {
                     return Some(datagram);
                 };
                 if !should_hold_e2e_pressure_flow(
@@ -443,10 +444,11 @@ fn should_hold_e2e_pressure_flow(
     if meta.source_app_bundle_identifier.as_deref() != Some("com.apple.python3") {
         return false;
     }
-    let Some(remote) = meta.remote_endpoint.as_ref() else {
-        return false;
-    };
-    if remote.port != peer.port() || remote.host.try_as_ip().ok() != Some(peer.ip()) {
+    let peer = SocketAddress::from(peer);
+    if !meta
+        .remote_socket_address()
+        .is_some_and(|remote| remote == peer)
+    {
         return false;
     }
     let Some(declared) = payload.strip_prefix(E2E_PRESSURE_MARKER) else {
@@ -458,7 +460,8 @@ fn should_hold_e2e_pressure_flow(
     std::str::from_utf8(&declared[..terminator])
         .ok()
         .and_then(|value| value.parse::<SocketAddr>().ok())
-        == Some(peer)
+        .map(SocketAddress::from)
+        .is_some_and(|declared| declared == peer)
 }
 
 /// Lazily bind a per-family egress socket on first use. Returns
@@ -816,7 +819,9 @@ mod tests {
 
     fn meta(endpoint: &str, bundle_identifier: &str) -> TransparentProxyFlowMeta {
         let mut meta = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp);
-        meta.remote_endpoint = Some(endpoint.parse().expect("valid endpoint"));
+        meta.remote_endpoint = Some(
+            SocketAddress::from(endpoint.parse::<SocketAddr>().expect("valid endpoint")).into(),
+        );
         meta.source_app_bundle_identifier = Some(
             bundle_identifier
                 .parse()
@@ -1070,6 +1075,20 @@ mod tests {
         assert!(
             !matches!(result_rx.try_recv(), Ok(Some(_))),
             "cancellation must not forward the consumed diagnostic marker"
+        );
+    }
+
+    #[test]
+    fn scoped_egress_uses_the_bound_interface_and_rejects_another_zone() {
+        let bound = NonZeroU32::new(4);
+        let unscoped = "[fe80::1]:443".parse().unwrap();
+        let scoped = "[fe80::1%4]:443".parse().unwrap();
+        let different_zone = "[fe80::1%5]:443".parse().unwrap();
+        assert_eq!(forwarding_peer(Some(unscoped), None, bound), Some(scoped));
+        assert_eq!(forwarding_peer(Some(different_zone), None, bound), None);
+        assert_eq!(
+            forwarding_peer(Some(different_zone), None, None),
+            Some(different_zone)
         );
     }
 

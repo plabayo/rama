@@ -1,17 +1,15 @@
 use crate::{
-    AuthorityInputExt, Protocol, ProtocolInputExt, TransportProtocolInputExt,
+    AuthorityInputExt, HttpVersionInputExt, Protocol, ProtocolInputExt, TargetHttpVersionInputExt,
+    TransportProtocolInputExt,
     address::{HostWithOptPort, HostWithPort},
+    client::ConnectorTarget,
+    http::{HttpRequestVersion, TargetHttpVersion, Version},
     transport::TransportProtocol,
 };
 
 use rama_core::{
     Fork,
     extensions::{Extensions, ExtensionsMut, ExtensionsRef},
-};
-
-use crate::{
-    HttpVersionInputExt, TargetHttpVersionInputExt,
-    http::{HttpRequestVersion, TargetHttpVersion, Version},
 };
 
 #[non_exhaustive]
@@ -45,6 +43,21 @@ impl ConnectRequest {
             application_protocol: None,
             transport_protocol: None,
         }
+    }
+
+    /// Create a new [`ConnectRequest`] for a [`ConnectorTarget`] with given [`Extensions`].
+    ///
+    /// A socket address target is also set as the connector target, so its zone reaches the dial.
+    #[must_use]
+    pub fn for_target(target: ConnectorTarget, extensions: Extensions) -> Self {
+        let authority = match target {
+            ConnectorTarget::Authority(authority) => authority,
+            ConnectorTarget::Socket(address) => {
+                extensions.insert(target);
+                HostWithPort::from(address)
+            }
+        };
+        Self::new_with_extensions(authority, extensions)
     }
 
     rama_utils::macros::generate_set_and_with! {

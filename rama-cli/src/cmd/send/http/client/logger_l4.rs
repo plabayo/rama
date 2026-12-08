@@ -32,7 +32,7 @@ where
         {
             let quic = ec.conn.extensions().get_ref::<QuicConnectionInfo>();
             let transport = if quic.is_some() { "QUIC/UDP" } else { "TCP" };
-            match socket.peer_addr().ip_addr {
+            match socket.peer_addr().ip_addr() {
                 IpAddr::V4(addr) => {
                     eprintln!("* Connection established over {transport} to peer with IPv4: {addr}")
                 }

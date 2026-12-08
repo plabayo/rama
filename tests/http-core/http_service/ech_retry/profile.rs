@@ -76,7 +76,7 @@ async fn discovered_ech_survives_browser_compilation_and_pool_reuse() {
                     .extensions()
                     .get_ref::<TargetEchConfig>()
                     .unwrap()
-                    .matches_target(&input.connector_target().unwrap())
+                    .matches_target(&input.connector_authority().unwrap())
             );
             let server = server.clone();
             async move {

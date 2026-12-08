@@ -105,7 +105,9 @@ async fn proxy_connect_authority(derive_authority: bool) {
             move |mut bridge: BridgeIo<Upgraded, Upgraded>| {
                 assert_eq!(
                     bridge.ingress.extensions().get_ref::<ConnectorTarget>(),
-                    Some(&ConnectorTarget("echo.invalid:443".parse().unwrap())),
+                    Some(&ConnectorTarget::Authority(
+                        "echo.invalid:443".parse().unwrap()
+                    )),
                 );
                 calls.fetch_add(1, Ordering::Relaxed);
                 async move {
@@ -123,7 +125,7 @@ async fn proxy_connect_authority(derive_authority: bool) {
             egress
                 .extensions()
                 .insert(TlsServerAuthentication(Some("localhost".parse().unwrap())));
-            egress.extensions().insert(ConnectorTarget(
+            egress.extensions().insert(ConnectorTarget::Authority(
                 "physical-route.invalid:443".parse().unwrap(),
             ));
             relay.with_egress_bound_authority(policy, true)

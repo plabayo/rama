@@ -412,7 +412,7 @@ async fn qlog_recovery_metrics_emit_initial_snapshot_then_changes() {
         .unwrap();
     let sink = ConnectionQlog::from(Some(stream.clone()));
     let mut path = PathData::new(
-        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
+        crate::proto::Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -527,7 +527,7 @@ async fn rejected_recovery_snapshot_is_retried_and_unchanged_metrics_remain_supp
     let start = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
+        crate::proto::Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -648,7 +648,7 @@ async fn recording_toggles_refresh_recovery_snapshot_without_redundant_state_upd
     let now = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
+        crate::proto::Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -717,7 +717,7 @@ async fn dynamic_filter_generation_refreshes_previously_suppressed_recovery_snap
     let now = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
+        crate::proto::Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -782,7 +782,7 @@ fn post_build_recovery_snapshot_rejection_retries_complete_snapshot() {
     let now = Instant::now();
     let group = ConnectionId::new(&[1]);
     let mut path = PathData::new(
-        crate::proto::Peer::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
+        crate::proto::Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 443))),
         None,
         false,
         None,
@@ -847,7 +847,7 @@ async fn migration_with_unusable_fallback_does_not_log_abandonment() {
     let moved_to = SocketAddr::from(([127, 0, 0, 7], 443));
     connection.migrate(
         now,
-        crate::proto::Peer::Network(moved_to),
+        crate::proto::Peer::from(moved_to),
         None,
         PreviousPath::Keep(PrevCid::Gone),
     );
@@ -855,7 +855,7 @@ async fn migration_with_unusable_fallback_does_not_log_abandonment() {
     while connection.rem_cids.next().is_some() {}
 
     assert!(!connection.abandon_current_path(now));
-    assert_eq!(connection.remote_address(), moved_to);
+    assert_eq!(connection.remote_address(), moved_to.into());
     assert!(!connection.is_closed());
     recorder.shutdown().await.unwrap();
     let migrations: Vec<_> = trace

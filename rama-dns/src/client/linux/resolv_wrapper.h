@@ -24,6 +24,7 @@ struct rama_res_nameserver {
   uint8_t address[16];
   uint16_t port; /* host byte order */
   uint32_t scope_id;
+  uint32_t flow_info;
 };
 
 struct rama_resolver;

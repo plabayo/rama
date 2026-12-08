@@ -1,11 +1,8 @@
 use crate::client::resolver::ServiceBindingRecord;
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    sync::OnceLock,
-};
+use std::{net::Ipv4Addr, sync::OnceLock};
 
 use rama_core::{error::extra::OpaqueError, futures::Stream, telemetry::tracing};
-use rama_net::address::Domain;
+use rama_net::address::{Domain, Ipv6AddrWithOptZone};
 
 use crate::client::resolver::{
     BoxDnsResolver, DnsAddressResolver, DnsCnameResolver, DnsResolver, DnsServiceBindingResolver,
@@ -69,7 +66,7 @@ impl DnsAddressResolver for GlobalDnsResolver {
     fn lookup_ipv6(
         &self,
         domain: Domain,
-    ) -> impl Stream<Item = Result<Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         let resolver = global_dns_resolver();
         resolver.lookup_ipv6(domain)
     }
@@ -77,7 +74,7 @@ impl DnsAddressResolver for GlobalDnsResolver {
     fn lookup_ipv6_first(
         &self,
         domain: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         let resolver = global_dns_resolver();
         resolver.lookup_ipv6_first(domain)
     }
@@ -85,7 +82,7 @@ impl DnsAddressResolver for GlobalDnsResolver {
     fn lookup_ipv6_rand(
         &self,
         domain: Domain,
-    ) -> impl Future<Output = Option<Result<Ipv6Addr, Self::Error>>> + Send + '_ {
+    ) -> impl Future<Output = Option<Result<Ipv6AddrWithOptZone, Self::Error>>> + Send + '_ {
         let resolver = global_dns_resolver();
         resolver.lookup_ipv6_rand(domain)
     }

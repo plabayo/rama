@@ -1,7 +1,8 @@
 use std::{
     fmt, io,
     io::IoSliceMut,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, SocketAddrV6},
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -11,7 +12,7 @@ use std::{
 
 use rama_core::{extensions::ExtensionsRef, telemetry::tracing};
 use rama_net::{
-    address::{Host, SocketAddress, ip::IntoCanonicalIpAddr as _},
+    address::{SocketAddress, ip::IntoCanonicalIpAddr as _},
     stream::Socket,
 };
 use rama_udp::{
@@ -20,7 +21,7 @@ use rama_udp::{
 };
 
 use super::UdpFlow;
-use crate::tproxy::TransparentProxyFlowMeta;
+use crate::tproxy::{TransparentProxyFlowMeta, endpoint_on_interface};
 
 /// A [`UdpFlow`] as a rama-udp [`DatagramSocket`], so a datagram demux can split it into one
 /// association per destination the app addressed.
@@ -35,6 +36,7 @@ pub struct UdpFlowSocket {
     #[extensions_ref]
     flow: UdpFlow,
     app: SocketAddress,
+    bound_interface: Option<NonZeroU32>,
     dropped_without_destination: Arc<AtomicU64>,
 }
 
@@ -42,26 +44,28 @@ impl UdpFlowSocket {
     /// Wrap `flow`, whose app endpoint comes from its [`TransparentProxyFlowMeta`] when known.
     #[must_use]
     pub fn new(flow: UdpFlow) -> Self {
-        let app = Self::app_endpoint(&flow);
-        Self::with_app(flow, app)
-    }
-
-    fn app_endpoint(flow: &UdpFlow) -> SocketAddress {
-        flow.extensions()
-            .get_ref::<TransparentProxyFlowMeta>()
-            .and_then(|meta| meta.local_endpoint.as_ref())
-            .and_then(|endpoint| match endpoint.host {
-                Host::Address(ip) => Some(SocketAddress::new(ip, endpoint.port)),
-                _ => None,
-            })
-            .unwrap_or(SocketAddress::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-    }
-
-    fn with_app(flow: UdpFlow, app: SocketAddress) -> Self {
+        let meta = flow.extensions().get_ref::<TransparentProxyFlowMeta>();
+        let bound_interface = meta.and_then(TransparentProxyFlowMeta::bound_interface_index);
+        let app = Self::app_endpoint(meta)
+            .with_interface_zone(bound_interface.map_or(0, NonZeroU32::get));
         Self {
             flow,
             app,
+            bound_interface,
             dropped_without_destination: Arc::default(),
+        }
+    }
+
+    fn app_endpoint(meta: Option<&TransparentProxyFlowMeta>) -> SocketAddress {
+        meta.and_then(TransparentProxyFlowMeta::local_socket_address)
+            .unwrap_or(SocketAddress::default_ipv4(0))
+    }
+
+    #[cfg(test)]
+    fn with_app(flow: UdpFlow, app: SocketAddress) -> Self {
+        Self {
+            app,
+            ..Self::new(flow)
         }
     }
 
@@ -98,6 +102,7 @@ impl DatagramSocket for UdpFlowSocket {
         UdpFlowSender {
             outgoing: self.flow.outgoing.clone(),
             app: self.app,
+            bound_interface: self.bound_interface,
         }
     }
 
@@ -122,30 +127,30 @@ impl DatagramSocket for UdpFlowSocket {
                 Poll::Ready(None) => return Poll::Ready(Err(DatagramError::Closed)),
                 Poll::Pending => return Poll::Pending,
             };
-            if let Some(destination) = datagram.peer {
-                break (datagram, destination);
-            }
-            self.dropped_without_destination
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::debug!("NE UDP flow datagram without a destination dropped");
+            let Some(destination) = datagram.peer else {
+                self.dropped_without_destination
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!("NE UDP flow datagram without a destination dropped");
+                continue;
+            };
+            break (
+                datagram,
+                SocketAddress::from_std(destination)
+                    .into_canonical_ip_addr()
+                    .with_interface_zone(self.bound_interface.map_or(0, NonZeroU32::get)),
+            );
         };
-        // Too large for the buffer: what fits, reported truncated, as a kernel socket does.
         let original_len = datagram.payload.len();
         let len = original_len.min(buffer.len());
         buffer[..len].copy_from_slice(&datagram.payload[..len]);
-        // SocketAddress has no zone: the scope travels as the interface it names.
-        let interface_index = match destination {
-            SocketAddr::V6(v6) if v6.scope_id() != 0 => Some(v6.scope_id()),
-            _ => None,
-        };
-        let destination = SocketAddress::from(destination).into_canonical_ip_addr();
         let mut received = DatagramMetadata::empty();
         received.len = len;
         received.original_len = original_len;
         received.peer = self.app;
         received.local = destination;
         received.original_destination = Some(destination);
-        received.interface_index = interface_index;
+        received.interface_index = self.bound_interface.map(NonZeroU32::get);
+        received.truncated = len < original_len;
         metadata[0] = received;
         Poll::Ready(Ok(1))
     }
@@ -161,6 +166,7 @@ impl DatagramSocket for UdpFlowSocket {
 /// the reply callback, whose downstream writer controls admission.
 #[derive(Clone)]
 pub struct UdpFlowSender {
+    bound_interface: Option<NonZeroU32>,
     outgoing: super::UdpReplySink,
     app: SocketAddress,
 }
@@ -168,15 +174,27 @@ pub struct UdpFlowSender {
 impl UdpFlowSender {
     /// A sender writing to `flow`'s app, as [`UdpFlowSocket::create_sender`] would.
     pub(crate) fn for_flow(flow: &UdpFlow) -> Self {
+        let meta = flow.extensions().get_ref::<TransparentProxyFlowMeta>();
         Self {
             outgoing: flow.outgoing.clone(),
-            app: UdpFlowSocket::app_endpoint(flow),
+            app: UdpFlowSocket::app_endpoint(meta),
+            bound_interface: meta.and_then(TransparentProxyFlowMeta::bound_interface_index),
         }
     }
 
-    /// The app endpoint every reply is addressed to.
-    pub(crate) fn app(&self) -> SocketAddress {
-        self.app
+    /// Deliver a validated reply to this flow using the observed network source.
+    pub(crate) fn send_reply(
+        &self,
+        payload: &[u8],
+        source: SocketAddress,
+    ) -> Result<(), DatagramError> {
+        let source = match (source, self.app.ip_addr()) {
+            (SocketAddress::V4(source), IpAddr::V6(app)) if app.to_ipv4_mapped().is_none() => {
+                SocketAddrV6::new(source.ip.to_ipv6_mapped(), source.port, 0, 0).into()
+            }
+            (source, _) => source.into_std(),
+        };
+        (self.outgoing)(super::UdpReply::Borrowed(payload, source))
     }
 }
 
@@ -198,7 +216,15 @@ impl DatagramSender for UdpFlowSender {
         if let Err(error) = datagram.without_source_ip().validate(flow_capabilities()) {
             return Poll::Ready(Err(error));
         }
-        if datagram.destination().into_canonical_ip_addr() != self.app.into_canonical_ip_addr() {
+        // The flow's own interface names the link of an unzoned destination.
+        let destination = match self.bound_interface {
+            Some(interface) if datagram.destination().needs_interface_zone() => {
+                datagram.destination().with_interface_zone(interface.get())
+            }
+            _ => datagram.destination(),
+        };
+        let app = self.app;
+        if destination.into_canonical_ip_addr() != app.into_canonical_ip_addr() {
             return Poll::Ready(Err(DatagramError::ForeignDestination(
                 datagram.destination(),
             )));
@@ -209,36 +235,19 @@ impl DatagramSender for UdpFlowSender {
                 "a flow reply needs its source: a destination its app addressed",
             ))));
         };
-        // An IPv6 app socket addressed an IPv4 server in its v4-mapped form. NE delivers
-        // either form to v6 and v4 sockets alike (macOS 26.5); this keeps the app's own.
-        let sent_by = match (source, self.app.ip_addr) {
-            (SocketAddr::V4(source), IpAddr::V6(app)) if app.to_ipv4_mapped().is_none() => {
-                SocketAddrV6::new(source.ip().to_ipv6_mapped(), source.port(), 0, 0).into()
-            }
-            // Only a scoped source needs a zone, which the demuxed association names.
-            (SocketAddr::V6(mut source), _) if !needs_scope(*source.ip()) => {
-                source.set_scope_id(0);
-                source.into()
-            }
-            _ => source,
-        };
-        // Validation admits no segmented descriptor: one datagram, one write.
-        Poll::Ready((self.outgoing)(super::UdpReply::Borrowed(
-            datagram.payload(),
-            sent_by,
-        )))
+        let source = SocketAddress::from_std(source);
+        let interface = datagram
+            .source_interface()
+            .and_then(NonZeroU32::new)
+            .or(self.bound_interface);
+        let source = endpoint_on_interface(source, interface)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Poll::Ready(self.send_reply(datagram.payload(), source))
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
         flow_capabilities()
     }
-}
-
-/// Link-local unicast (fe80::/10), or interface- or link-local multicast (ffx1::/16,
-/// ffx2::/16): the addresses whose zone is one interface.
-fn needs_scope(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    first & 0xffc0 == 0xfe80 || matches!(first & 0xff0f, 0xff01 | 0xff02)
 }
 
 /// One datagram at a time, each answered from a source the reply names.

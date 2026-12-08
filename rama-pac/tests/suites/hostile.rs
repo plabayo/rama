@@ -14,8 +14,10 @@ use rama_core::error::{BoxError, CauseExt as _};
 use rama_core::futures::{Stream, stream};
 use rama_dns::client::resolver::DnsAddressResolver;
 use rama_js::{JsError, JsErrorKind};
-use rama_net::address::Domain;
-use rama_net::uri::Uri;
+use rama_net::{
+    address::{Domain, Ipv6AddrWithOptZone},
+    uri::Uri,
+};
 use rama_pac::{PacEnv, PacResolver, PacResolverBuilder, PacUrlSanitize};
 use rama_utils::octets::kib;
 
@@ -36,7 +38,7 @@ impl DnsAddressResolver for OfflineResolver {
     fn lookup_ipv6(
         &self,
         _domain: Domain,
-    ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
         stream::iter([])
     }
 }
@@ -1017,7 +1019,6 @@ async fn a_script_cannot_spend_unbounded_dns_queries_on_one_request() {
     use rama_core::error::BoxError;
     use rama_core::futures::{Stream, stream};
     use rama_dns::client::resolver::DnsAddressResolver;
-    use rama_net::address::Domain;
     use rama_pac::PacEnv;
 
     /// Counts what a script actually spends.
@@ -1038,7 +1039,7 @@ async fn a_script_cannot_spend_unbounded_dns_queries_on_one_request() {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::iter([])
         }
     }
@@ -1091,7 +1092,6 @@ async fn spending_the_dns_budget_does_not_disarm_the_next_request() {
     use rama_core::error::BoxError;
     use rama_core::futures::{Stream, stream};
     use rama_dns::client::resolver::DnsAddressResolver;
-    use rama_net::address::Domain;
 
     #[derive(Debug, Clone)]
     struct FixedResolver;
@@ -1109,7 +1109,7 @@ async fn spending_the_dns_budget_does_not_disarm_the_next_request() {
         fn lookup_ipv6(
             &self,
             _domain: Domain,
-        ) -> impl Stream<Item = Result<std::net::Ipv6Addr, Self::Error>> + Send + '_ {
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
             stream::iter([])
         }
     }

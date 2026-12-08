@@ -55,7 +55,7 @@ where
 
         if info.port.is_none()
             || input
-                .connector_target()
+                .connector_authority()
                 .map(|hwp| info.port == Some(hwp.port))
                 .unwrap_or_default()
         {

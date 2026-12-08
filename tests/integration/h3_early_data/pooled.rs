@@ -52,7 +52,7 @@ fn pooled_request(port: u16) -> Request<Body> {
         .unwrap();
     request
         .extensions()
-        .insert(ConnectorTarget(HostWithPort::local_ipv4(port)));
+        .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(port)));
     request
 }
 
@@ -273,7 +273,7 @@ async fn pooled_recovery(provider: Provider, scenario: Scenario) {
             *request.version_mut() = HttpVersion::HTTP_3;
             request
                 .extensions()
-                .insert(ConnectorTarget(HostWithPort::local_ipv4(port)));
+                .insert(ConnectorTarget::Authority(HostWithPort::local_ipv4(port)));
             request
         } else {
             pooled_request(port)

@@ -491,7 +491,8 @@ where
             .as_ref()
             .and_then(|origin| alternative_for_request(&self.inner, &request, origin));
         if let Some((service, _)) = &alternative {
-            let alt_used = AltUsed::from(service.candidate.target.clone());
+            let target = &service.candidate.target;
+            let alt_used = AltUsed::from(target.clone());
             if self.send_alt_used || request.extensions().contains::<SendAltUsed>() {
                 request.headers_mut().typed_insert(alt_used);
             } else if request.headers().contains_key(AltUsed::name())

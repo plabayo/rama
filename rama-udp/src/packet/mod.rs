@@ -1,12 +1,33 @@
 //! Outgoing datagram descriptors.
 
 use std::{
-    net::{IpAddr, SocketAddr, SocketAddrV6},
-    num::{NonZeroU32, NonZeroUsize},
+    io,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
 };
 
 use crate::{DatagramCapabilities, DatagramError, DatagramFeature, EcnCodepoint};
-use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr as _};
+use rama_core::error::{BoxError, BoxErrorExt as _, ErrorExt as _};
+use rama_net::address::{SocketAddress, ip::IntoCanonicalIpAddr};
+
+#[inline]
+pub(crate) fn resolve_destination_zone(
+    destination: SocketAddress,
+    interface: u32,
+) -> Result<SocketAddress, DatagramError> {
+    if destination.has_interface_conflict(interface)
+        || (interface == 0 && destination.needs_interface_zone())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            BoxError::from_static_str("missing or conflicting UDP destination zone")
+                .context_field("destination", destination)
+                .context_field("interface", interface),
+        )
+        .into());
+    }
+    Ok(destination.with_interface_zone(interface))
+}
 
 /// Per-packet options explicitly set on a [`SendDatagram`].
 ///
@@ -73,12 +94,8 @@ pub struct SendDatagram<'a> {
     /// ECN codepoint to place in the IP traffic class.
     ecn: Option<EcnCodepoint>,
     mark: Option<u32>,
-    /// Source IP to select for this datagram.
-    source_ip: Option<IpAddr>,
-    /// Source port to select for this datagram.
-    source_port: Option<u16>,
-    /// Interface of the selected source: the zone of an IPv6 link-local address.
-    source_interface: Option<u32>,
+    source: SocketAddress,
+    source_interface: u32,
     /// Size of each datagram except possibly the last when using segmentation.
     ///
     /// A segmented descriptor must represent at least two datagrams, so this
@@ -97,9 +114,8 @@ impl<'a> SendDatagram<'a> {
             options: SendDatagramOptions::default(),
             ecn: None,
             mark: None,
-            source_ip: None,
-            source_port: None,
-            source_interface: None,
+            source: SocketAddress::default_ipv4(0),
+            source_interface: 0,
             segment_size: None,
         }
     }
@@ -165,58 +181,75 @@ impl<'a> SendDatagram<'a> {
     #[must_use]
     #[inline(always)]
     pub const fn source_ip(&self) -> Option<IpAddr> {
-        self.source_ip
+        if self.options.contains(SendDatagramOptions::SOURCE_IP) {
+            Some(self.source.ip_addr())
+        } else {
+            None
+        }
     }
 
     /// Selected source port.
     #[must_use]
     #[inline(always)]
     pub const fn source_port(&self) -> Option<u16> {
-        self.source_port
+        if self.options.contains(SendDatagramOptions::SOURCE_PORT) {
+            Some(self.source.port())
+        } else {
+            None
+        }
     }
 
     /// Interface of the selected source.
     #[must_use]
     #[inline(always)]
     pub const fn source_interface(&self) -> Option<u32> {
-        self.source_interface
+        if self.options.contains(SendDatagramOptions::SOURCE_INTERFACE) {
+            Some(self.source_interface)
+        } else {
+            None
+        }
+    }
+
+    /// The native source address whenever a source IP is selected.
+    #[must_use]
+    #[inline]
+    pub(crate) fn source_address(&self) -> Option<SocketAddress> {
+        self.options
+            .contains(SendDatagramOptions::SOURCE_IP)
+            .then_some(self.source)
     }
 
     /// The selected source endpoint when both its IP and port are set.
-    ///
-    /// An IPv6 endpoint includes the source interface as its scope ID, if set.
     #[must_use]
     #[inline(always)]
     pub fn source_addr(&self) -> Option<SocketAddr> {
-        let ip = self.source_ip?;
-        let port = self.source_port?;
-        Some(match (ip, self.source_interface) {
-            (IpAddr::V6(ip), Some(scope)) => SocketAddrV6::new(ip, port, 0, scope).into(),
-            _ => SocketAddr::new(ip, port),
-        })
+        self.options
+            .contains(SendDatagramOptions::SOURCE_ENDPOINT)
+            .then(|| {
+                self.source
+                    .with_interface_zone(self.source_interface().unwrap_or(0))
+                    .into_std()
+            })
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Select the source IP, port and IPv6 zone from one socket address.
-        ///
-        /// IPv4-mapped IPv6 addresses are canonicalized to IPv4. An address
-        /// without a zone clears any previously selected source interface.
+        /// Select the source endpoint and replace the selected interface with its zone.
         #[inline(always)]
         pub fn source_addr(mut self, address: SocketAddr) -> Self {
-            let address = address.into_canonical_ip_addr();
-            self.source_ip = Some(address.ip());
-            self.source_port = Some(address.port());
-            self.source_interface = match address {
-                SocketAddr::V6(v6) => NonZeroU32::new(v6.scope_id()).map(NonZeroU32::get),
-                SocketAddr::V4(_) => None,
-            };
+            let address = SocketAddress::from_std(address).into_canonical_ip_addr();
+            self.source = address;
             self.options.set(SendDatagramOptions::SOURCE_ENDPOINT, true);
-            self.options.set(
-                SendDatagramOptions::SOURCE_INTERFACE,
-                self.source_interface.is_some(),
-            );
+            self.set_source_interface_from_address();
             self
         }
+    }
+
+    #[inline(always)]
+    fn set_source_interface_from_address(&mut self) {
+        let interface = std::num::NonZeroU32::new(self.source.scope_id());
+        self.options
+            .set(SendDatagramOptions::SOURCE_INTERFACE, interface.is_some());
+        self.source_interface = interface.map_or(0, std::num::NonZeroU32::get);
     }
 
     /// Configured segment size.
@@ -241,7 +274,13 @@ impl<'a> SendDatagram<'a> {
         #[inline(always)]
         pub fn source_ip(mut self, source_ip: Option<IpAddr>) -> Self {
             self.options.set(SendDatagramOptions::SOURCE_IP, source_ip.is_some());
-            self.source_ip = source_ip.map(|ip| ip.into_canonical_ip_addr());
+            let ip = source_ip.map(IntoCanonicalIpAddr::into_canonical_ip_addr);
+            if ip != Some(self.source.ip_addr()) {
+                self.source = match ip {
+                    Some(ip) => SocketAddress::new(ip, self.source.port()),
+                    None => SocketAddress::default_ipv4(self.source.port()),
+                };
+            }
             self
         }
     }
@@ -251,23 +290,17 @@ impl<'a> SendDatagram<'a> {
         #[inline(always)]
         pub fn source_port(mut self, source_port: Option<u16>) -> Self {
             self.options.set(SendDatagramOptions::SOURCE_PORT, source_port.is_some());
-            self.source_port = source_port;
+            self.source.set_port(source_port.unwrap_or(0));
             self
         }
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Select the interface of the source IP: an IPv6 link-local source (or
-        /// destination) only means something with its zone. A socket applies it
-        /// with an IPv6 source and ignores it otherwise.
-        ///
-        /// It rides along with the source IP, so without one it is dropped
-        /// silently: to reach a link-local destination over a chosen
-        /// interface, also select the source IP on it.
+        /// Select the interface for the IPv6 source address.
         #[inline(always)]
         pub fn source_interface(mut self, source_interface: Option<u32>) -> Self {
             self.options.set(SendDatagramOptions::SOURCE_INTERFACE, source_interface.is_some());
-            self.source_interface = source_interface;
+            self.source_interface = source_interface.unwrap_or(0);
             self
         }
     }
@@ -297,7 +330,12 @@ impl<'a> SendDatagram<'a> {
     /// Check this descriptor against what a socket with `capabilities` can send.
     #[inline(always)]
     pub fn validate(self, capabilities: DatagramCapabilities) -> Result<(), DatagramError> {
-        self.validate_with_source_ip(&capabilities, self.source_ip)
+        self.validate_with_source_ip(&capabilities, self.source_ip())
+    }
+
+    #[inline]
+    fn source_in_destination_family(&self, source: IpAddr) -> bool {
+        source.is_ipv4() == self.destination.is_ipv4()
     }
 
     #[inline]
@@ -306,6 +344,17 @@ impl<'a> SendDatagram<'a> {
         capabilities: &DatagramCapabilities,
         source_ip: Option<IpAddr>,
     ) -> Result<(), DatagramError> {
+        if self.is_plain() && source_ip.is_none() {
+            let max = capabilities.max_payload_for(self.destination);
+            return if self.payload.len() <= max {
+                Ok(())
+            } else {
+                Err(DatagramError::PayloadTooLarge {
+                    len: self.payload.len(),
+                    max,
+                })
+            };
+        }
         if self.mark.is_some() && !capabilities.send_mark {
             return Err(DatagramError::Unsupported(DatagramFeature::SendMark));
         }
@@ -315,11 +364,11 @@ impl<'a> SendDatagram<'a> {
         if source_ip.is_some() && !capabilities.send_source_ip {
             return Err(DatagramError::Unsupported(DatagramFeature::SendSourceIp));
         }
-        if self.source_port.is_some() && !capabilities.send_source_port {
+        if self.source_port().is_some() && !capabilities.send_source_port {
             return Err(DatagramError::Unsupported(DatagramFeature::SendSourcePort));
         }
         if let Some(source_ip) = source_ip
-            && source_ip.is_ipv4() != self.destination.ip_addr.is_ipv4()
+            && !self.source_in_destination_family(source_ip)
         {
             return Err(DatagramError::SourceAddressFamilyMismatch {
                 source: source_ip,

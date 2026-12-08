@@ -459,7 +459,7 @@ impl From<HostWithPort> for HostWithOptPort {
 impl From<SocketAddress> for HostWithOptPort {
     #[inline(always)]
     fn from(addr: SocketAddress) -> Self {
-        let SocketAddress { ip_addr, port } = addr;
+        let (ip_addr, port) = (addr.ip_addr(), addr.port());
         Self::new_with_port(Host::Address(ip_addr), port)
     }
 }
@@ -467,7 +467,7 @@ impl From<SocketAddress> for HostWithOptPort {
 impl From<&SocketAddress> for HostWithOptPort {
     #[inline(always)]
     fn from(addr: &SocketAddress) -> Self {
-        Self::new_with_port(Host::Address(addr.ip_addr), addr.port)
+        Self::new_with_port(Host::Address(addr.ip_addr()), addr.port())
     }
 }
 

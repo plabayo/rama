@@ -166,7 +166,10 @@ where
             }
         }
 
-        if let Some(ConnectorTarget(target)) = bridge_io.extensions().get_ref().cloned()
+        if let Some(target) = bridge_io
+            .extensions()
+            .get_ref::<ConnectorTarget>()
+            .map(|target| target.as_authority().into_owned())
             && self
                 .cache
                 .get(&PolicyKey::Target(target.host.clone()))

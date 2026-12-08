@@ -148,7 +148,7 @@ async fn coin_page(State(state): State<Arc<AppState>>, ext: Extensions) -> impl 
         .get_ref::<SocketInfo>()
         .unwrap()
         .peer_addr()
-        .ip_addr
+        .ip_addr()
         .is_loopback()
     {
         rama::http::protocols::html::Either::A(a!(href = "/home", "🏠"))
