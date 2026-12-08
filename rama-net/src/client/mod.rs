@@ -16,11 +16,14 @@ mod error;
 #[doc(inline)]
 pub use error::{ConnectionError, ConnectionErrorDomain, ConnectionErrorKind};
 
+#[doc(inline)]
+pub use crate::address::ConnectorTarget;
+
 mod connector;
 #[doc(inline)]
 pub use connector::{
-    AddressCandidates, ConnectorTarget, ConnectorTargetStream, ConnectorTransportProtocol,
-    EndpointCandidates, race_connect,
+    AddressCandidates, ConnectorTargetStream, ConnectorTransportProtocol, EndpointCandidates,
+    race_connect,
 };
 
 mod abortable;

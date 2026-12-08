@@ -372,7 +372,7 @@ mod tests {
                 .proxy_address()
                 .unwrap()
                 .address
-                .host
+                .host()
                 .to_string(),
             "first.example"
         );

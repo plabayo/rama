@@ -2120,7 +2120,7 @@ mod conn {
         // route, so its caller must supply that connection fact explicitly.
         req.extensions()
             .insert(EstablishedProxyRoute::Forward(ProxyAddress {
-                address: HostWithPort::example_domain_http(),
+                address: HostWithPort::example_domain_http().into(),
                 credential: None,
                 protocol: ProxyProtocol::HTTP,
             }));

@@ -1050,7 +1050,7 @@ mod tests {
 
         parts.extensions.insert(ProxyRoute::Proxy(ProxyAddress {
             protocol: ProxyProtocol::HTTP,
-            address: HostWithPort::local_ipv4(8080),
+            address: HostWithPort::local_ipv4(8080).into(),
             credential: None,
         }));
 
@@ -1139,7 +1139,7 @@ mod tests {
 
         parts.extensions.insert(ProxyRoute::Proxy(ProxyAddress {
             protocol: ProxyProtocol::HTTP,
-            address: HostWithPort::local_ipv4(8080),
+            address: HostWithPort::local_ipv4(8080).into(),
             credential: Some(ProxyCredential::Basic(basic!("john"))),
         }));
 
@@ -1163,7 +1163,7 @@ mod tests {
 
         parts.extensions.insert(ProxyRoute::Proxy(ProxyAddress {
             protocol: ProxyProtocol::HTTP,
-            address: HostWithPort::local_ipv4(8080),
+            address: HostWithPort::local_ipv4(8080).into(),
             credential: Some(ProxyCredential::Basic(basic!("john", "secret"))),
         }));
 
@@ -1187,7 +1187,7 @@ mod tests {
 
         parts.extensions.insert(ProxyRoute::Proxy(ProxyAddress {
             protocol: ProxyProtocol::HTTP,
-            address: HostWithPort::local_ipv4(8080),
+            address: HostWithPort::local_ipv4(8080).into(),
             credential: Some(ProxyCredential::Bearer(bearer!("abc123"))),
         }));
 
@@ -1273,7 +1273,7 @@ mod tests {
 
         parts.extensions.insert(ProxyRoute::Proxy(ProxyAddress {
             protocol: ProxyProtocol::SOCKS5,
-            address: HostWithPort::local_ipv4(8080),
+            address: HostWithPort::local_ipv4(8080).into(),
             credential: Some(ProxyCredential::Basic(basic!("user", "pass"))),
         }));
 

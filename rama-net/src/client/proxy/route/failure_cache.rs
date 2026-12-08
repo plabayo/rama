@@ -17,7 +17,7 @@ use rama_utils::{macros::define_inner_service_accessors, time::now_monotonic_nan
 use crate::{
     AuthorityInputExt, ConnectorTargetInputExt, ConnectorTransportProtocolInputExt, Protocol,
     ProtocolInputExt,
-    address::{HostWithPort, ProxyProtocol},
+    address::ProxyProtocol,
     client::{
         ConnectionError, ConnectionErrorDomain, ConnectionErrorKind, ConnectionPolicyScope,
         ConnectorService, ConnectorTarget, EstablishedClientConnection,
@@ -108,7 +108,7 @@ impl ProxyRouteFailureCacheConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FailureCacheKey {
     protocol: ProxyProtocol,
-    proxy: HostWithPort,
+    proxy: ConnectorTarget,
     basic_username: Option<String>,
     bearer_credential: bool,
     destination_protocol: Option<Protocol>,
@@ -296,7 +296,7 @@ impl ProxyRouteFailureCache {
                 match self.config.scope {
                     ProxyRouteFailureCacheScope::PerDestination => (
                         input.target_protocol(),
-                        FailureDestination::Origin(input.connector_target()?),
+                        FailureDestination::Origin(input.connector_target()?.canonicalize()),
                     ),
                     ProxyRouteFailureCacheScope::PerProxy => (None, FailureDestination::Proxy),
                 }
@@ -308,7 +308,7 @@ impl ProxyRouteFailureCache {
         };
         let key = Arc::new(FailureCacheKey {
             protocol: proxy.protocol.clone(),
-            proxy: proxy.address.clone(),
+            proxy: proxy.address.clone().canonicalize(),
             basic_username: basic_username.map(ToOwned::to_owned),
             bearer_credential,
             destination_protocol: destination_protocol.cloned(),
@@ -631,6 +631,7 @@ mod tests {
     use rama_core::{ServiceInput, error::CauseExt as _, service::service_fn};
     use tokio::sync::{Barrier, Notify};
 
+    use crate::address::SocketAddressV6;
     use crate::client::{
         ConnectRequest, ConnectorTransportProtocol, ProxyRoute, ProxyRoutes, ProxyRoutesConnector,
     };
@@ -1402,6 +1403,33 @@ mod tests {
         failure_cache.entries.run_pending_tasks();
 
         assert_eq!(failure_cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn failing_proxy_blocks_only_a_matching_zone() {
+        let cache = ProxyRouteFailureCache::default();
+        let request_for = |flow_info, scope_id| {
+            let ProxyRoute::Proxy(mut address) = proxy(None) else {
+                panic!("expected a proxy");
+            };
+            address.address = ConnectorTarget::Socket(
+                SocketAddressV6::new("fe80::1".parse().unwrap(), 1080, flow_info, scope_id).into(),
+            );
+            request("origin.example:443", ProxyRoute::Proxy(address))
+        };
+        let Some(CacheDecision::Attempt(mut permit)) = cache.begin(&request_for(7, 3)) else {
+            panic!("expected a fresh attempt");
+        };
+        cache.mark_failure(&mut permit, ConnectionErrorKind::Unavailable);
+        drop(permit);
+        assert!(matches!(
+            cache.begin(&request_for(8, 3)),
+            Some(CacheDecision::Blocked { .. })
+        ));
+        assert!(matches!(
+            cache.begin(&request_for(7, 4)),
+            Some(CacheDecision::Attempt(_))
+        ));
     }
 
     #[test]

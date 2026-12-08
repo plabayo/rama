@@ -116,7 +116,7 @@ pub(crate) fn parse_csv_row(row: &str) -> Option<Proxy> {
 
     Some(Proxy {
         id,
-        address,
+        address: address.into_authority(),
         credential,
         protocols,
         ip_category: kind,

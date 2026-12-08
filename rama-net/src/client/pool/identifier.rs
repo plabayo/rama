@@ -153,6 +153,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        TransportProtocolInputExt,
         address::{Domain, Host, HostWithPort, SocketAddress, SocketAddressV6},
         client::{
             ConnectRequest, EstablishedClientConnection, EstablishedProxyRoute,
@@ -160,6 +161,45 @@ mod tests {
             pool::{LruDropPool, PooledConnector},
         },
     };
+
+    #[test]
+    fn portless_scoped_authorities_partition_reuse() {
+        struct HttpsInput(ServiceInput<HostWithOptPort>);
+
+        impl ExtensionsRef for HttpsInput {
+            fn extensions(&self) -> &Extensions {
+                self.0.extensions()
+            }
+        }
+
+        impl AuthorityInputExt for HttpsInput {
+            fn authority(&self) -> Option<HostWithOptPort> {
+                Some(self.0.input.clone())
+            }
+        }
+
+        impl ProtocolInputExt for HttpsInput {
+            fn protocol(&self) -> Option<&Protocol> {
+                Some(&Protocol::HTTPS)
+            }
+        }
+
+        impl TransportProtocolInputExt for HttpsInput {
+            fn transport_protocol(&self) -> Option<TransportProtocol> {
+                Some(TransportProtocol::Tcp)
+            }
+        }
+
+        let id = |address: &str| {
+            let target: SocketAddress = address.parse().unwrap();
+            let input = HttpsInput(ServiceInput::new(HostWithOptPort::new(Host::Address(
+                target.ip_addr(),
+            ))));
+            input.extensions().insert(ConnectorTarget::Socket(target));
+            BasicConnIdentifier::new().id(&input).unwrap()
+        };
+        assert_ne!(id("[fe80::1%3]:443"), id("[fe80::1%4]:443"));
+    }
 
     #[test]
     fn canonical_identity_unifies_numeric_authorities_and_physical_targets() {

@@ -215,9 +215,9 @@ fn proxy_route_targets_listener(route: &ProxyRoute, listeners: &[SocketAddr]) ->
     let ProxyRoute::Proxy(proxy) = route else {
         return false;
     };
-    let proxy_host = proxy.address.host.view();
+    let proxy_host = proxy.address.host();
     listeners.iter().any(|listener| {
-        if listener.port() != proxy.address.port {
+        if listener.port() != proxy.address.port() {
             return false;
         }
         match proxy_host.try_as_ip() {

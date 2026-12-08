@@ -155,8 +155,8 @@ where
             .unwrap_or(Version::HTTP_11);
 
         tracing::trace!(
-            server.address = %proxy.address.host,
-            server.port = proxy.address.port,
+            server.address = %proxy.address.host(),
+            server.port = proxy.address.port(),
             "http forward proxy connector: forwarding over the connection to the proxy",
         );
 

@@ -38,8 +38,8 @@ fn route_error_context(
         ProxyRoute::Direct => error.context_field("proxy_route", "DIRECT"),
         ProxyRoute::Proxy(proxy) => error
             .context_field("proxy_route", "PROXY")
-            .context_field("proxy_host", proxy.address.host.clone())
-            .context_field("proxy_port", proxy.address.port),
+            .context_field("proxy_host", proxy.address.host().to_string())
+            .context_field("proxy_port", proxy.address.port()),
     }
 }
 
@@ -395,8 +395,8 @@ impl<S> ProxyRoutesConnector<S> {
                             ProxyRoute::Proxy(proxy) => tracing::debug!(
                                 route.index = index,
                                 route.kind = "proxy",
-                                server.address = %proxy.address.host,
-                                server.port = proxy.address.port,
+                                server.address = %proxy.address.host(),
+                                server.port = proxy.address.port(),
                                 error = ?error,
                                 "proxy route failed; trying next route",
                             ),
@@ -564,7 +564,7 @@ mod tests {
     fn route_name(route: &ProxyRoute) -> String {
         match route {
             ProxyRoute::Direct => "DIRECT".to_owned(),
-            ProxyRoute::Proxy(address) => address.address.host.to_string(),
+            ProxyRoute::Proxy(address) => address.address.host().to_string(),
         }
     }
 
@@ -766,7 +766,7 @@ mod tests {
                             .extensions
                             .get_ref::<ProxyRoute>()
                             .and_then(ProxyRoute::proxy_address)
-                            .map(|address| address.address.host.to_string()),
+                            .map(|address| address.address.host().to_string()),
                         Some(if attempt == 0 {
                             "first.example".to_owned()
                         } else {

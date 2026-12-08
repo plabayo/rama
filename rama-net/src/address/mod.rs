@@ -58,6 +58,10 @@ mod socket_address;
 #[doc(inline)]
 pub use socket_address::{SocketAddress, SocketAddressV4, SocketAddressV6};
 
+mod connector_target;
+#[doc(inline)]
+pub use connector_target::ConnectorTarget;
+
 mod proxy;
 
 pub(crate) mod parse_utils;

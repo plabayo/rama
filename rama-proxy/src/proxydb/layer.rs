@@ -184,7 +184,7 @@ fn prepare_proxy<F: UsernameFormatter>(
 ) -> Result<PreparedProxy, BoxError> {
     let mut proxy_address = ProxyAddress {
         protocol: select_protocol(&proxy, transport_protocol)?,
-        address: proxy.address.clone(),
+        address: proxy.address.clone().into(),
         credential: proxy.credential.clone(),
     };
 
@@ -603,7 +603,7 @@ mod tests {
         } = address.parse().unwrap();
         Proxy {
             id: id.try_into().unwrap(),
-            address,
+            address: address.into_authority(),
             credential,
             protocols: ProxyProtocols::from([ProxyProtocol::HTTP]),
             ip_category: IpCategory::Datacenter,
@@ -1352,7 +1352,7 @@ mod tests {
         let proxy_address = selected_proxy_address(&established.input).unwrap();
         assert_eq!(
             proxy_address.address,
-            HostWithPort::from(([12, 34, 12, 34], 8080))
+            HostWithPort::from(([12, 34, 12, 34], 8080)).into()
         );
         assert_eq!(
             established
@@ -1416,7 +1416,7 @@ mod tests {
         let proxy_address = selected_proxy_address(&output).unwrap();
         assert_eq!(
             proxy_address.address,
-            HostWithPort::from(([12, 34, 12, 34], 8080))
+            HostWithPort::from(([12, 34, 12, 34], 8080)).into()
         );
         assert!(output.extensions().get_ref::<ProxyRoutes>().is_none());
         assert_eq!(
@@ -1559,7 +1559,7 @@ mod tests {
         let proxy_address = selected_proxy_address(&output).unwrap();
         assert_eq!(
             proxy_address.address,
-            HostWithPort::from(([12, 34, 12, 34], 8080))
+            HostWithPort::from(([12, 34, 12, 34], 8080)).into()
         );
     }
 
@@ -1662,7 +1662,7 @@ mod tests {
 
             assert_eq!(
                 maybe_proxy_address.map(|p| p.address.clone()),
-                expected_authority.map(|s| HostWithPort::try_from(s).unwrap())
+                expected_authority.map(|s| HostWithPort::try_from(s).unwrap().into())
             );
         }
     }
@@ -1849,7 +1849,7 @@ mod tests {
                         selected_proxy_address(&proxy_address_result.unwrap())
                             .unwrap()
                             .address,
-                        HostWithPort::try_from(expected_address).unwrap()
+                        HostWithPort::try_from(expected_address).unwrap().into()
                     );
                 }
                 None => {
@@ -1949,7 +1949,7 @@ mod tests {
                         selected_proxy_address(&proxy_result.unwrap())
                             .unwrap()
                             .address,
-                        HostWithPort::try_from(expected_address).unwrap()
+                        HostWithPort::try_from(expected_address).unwrap().into()
                     );
                 }
                 None => {
