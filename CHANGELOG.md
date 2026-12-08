@@ -520,6 +520,18 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   migration, so it is no longer `Clone`. Copy `info.address_pair()` (a
   `SocketAddresses` value) where you cloned it before; `local_addr()` and
   `peer_addr()` are unchanged (#1260).
+* **`SocketAddress`** is an enum over Rama's own `SocketAddressV4` and
+  `SocketAddressV6`, both with public fields; the latter carries `flow_info`
+  and `scope_id`, so converting from and to `std::net::SocketAddr` is lossless
+  and a zoned literal such as `[fe80::1%3]:443` parses. Equality, hashing and
+  ordering use the IP and port, plus the scope for link-local and scoped
+  multicast IPv6 only; `eq_ip_port` and `eq_exact` are the explicit
+  alternatives. `DnsAddressResolver::lookup_ipv6*` yields
+  `Ipv6AddrWithOptZone`, an IPv6 address with an optional zone that turns into
+  a `SocketAddressV6` with `with_port`. `connector_target()` and
+  `ProxyAddress.address` now carry a `ConnectorTarget`, either an authority
+  or a socket address. Use `connector_authority()` for the host and port
+  when naming a peer (#1402).
 * **TLS clients and the MITM relay**: the ECH switch moved from
   `BoringClientConfigExt` to `TlsClientConfig::with_encrypted_client_hello`
   (`TlsEncryptedClientHello`); left unset, a capable client now offers real ECH
@@ -852,8 +864,9 @@ as a compiled, compressed binary, so loading it only decodes.
     compatible version negotiation, streams and RFC 9221 datagrams, session
     resumption, 0-RTT, connection migration, path MTU discovery, graceful
     shutdown, qlog, OpenTelemetry metrics and dial9 coverage. `Endpoint::serve`
-    serves accepted connections through a Rama `Service` (#1172, #1191, #1249,
-    #1287, #1288, #1299, #1337).
+    serves accepted connections through a Rama `Service`, and
+    `Connection::ping` restarts the peer's idle timer on demand (#1172, #1191,
+    #1249, #1287, #1288, #1299, #1337, #1402).
   * It runs on BoringSSL or Rustls (`ring` or `aws-lc`), with injectable TLS
     providers for other backends. Every backend runs the QUIC interop-runner
     cases as client and server, and in the benchmark matrix
@@ -960,7 +973,9 @@ as a compiled, compressed binary, so loading it only decodes.
     where supported. `PrefixedDatagramSocket::activity()` reaches the
     activity handle through a peeked idle socket.
   * Windows `SocketOptions::interface_index` selects the outbound unicast
-    interface and scopes link-local IPv6 binds. `SocketOptions::compartment`
+    interface and scopes link-local IPv6 binds. The TCP and TLS probes,
+    `serve stunnel entry --connect`, and Apple flow metadata resolve named
+    IPv6 interface zones at input (#1402). `SocketOptions::compartment`
     with `try_build_socket` opens IP sockets in another network compartment by
     switching the calling thread only for socket creation. The UDP packet
     socket factory and configured TCP and UDP connectors support this option.
@@ -1201,8 +1216,8 @@ as a compiled, compressed binary, so loading it only decodes.
   * Added one idle-timeout primitive, `rama::rt::{IdleGuard, IdleActivity,
     IdleProgress}`, whose timer is only re-armed when it fires, and
     `HeaderMap::try_insert_map`, `try_insert_lines` and `try_append_map` for
-    fallible merges, with `retain_names` and `retain_values` for removals, that
-    keep header order, casing and reserved positions.
+    fallible merges, with `retain`, `retain_names` and `retain_values` for
+    removals, that keep header order, casing and reserved positions.
   * Added connection-scoped extensions and child connections
     (`#[extension(scope(connection))]`, `Extensions::fork_connection`,
     `parent_connection`, `ExtensionsTransfer`, `DefaultExtensionsTransfer`,
@@ -1370,6 +1385,8 @@ as a compiled, compressed binary, so loading it only decodes.
 * ICAP response adaptation preserves validated origin upgrades and rejects changes to the selected protocol.
 * The first consumer to poll a pending HTTP upgrade now keeps exclusive access
   to its stream. Dropping that consumer while pending lets another handle retry.
+  A pending HTTP/1 upgrade is cancelled even when its rejecting response fails
+  to encode (#1402).
 * Fixed undefined behaviour found by a workspace-wide audit, which also gave
   every `unsafe` block a documented safety proof enforced by lints: a
   use-after-free in the `Debug` output of partially consumed `HeaderMap`
@@ -1389,14 +1406,21 @@ as a compiled, compressed binary, so loading it only decodes.
   (#1384).
 * Hardened HTTP servers against slow or abusive clients with adaptive
   header-read and idle deadlines, and fixed `Content-Length`/`Transfer-Encoding`
-  and CONNECT framing per RFC 9112 (#1241).
+  and CONNECT framing per RFC 9112. The header-read deadline also applies while
+  a server detects the protocol version, and a direct HTTP/2 server checks its
+  preface deadline before reading buffered bytes (#1241, #1402).
 * Hardened HTTP parsing and framing: invalid field names and values are
   malformed on every version, bare LF in chunked framing is rejected, an HPACK
   table can no longer desynchronise on a self-dependent stream, `100 Continue`
   no longer stalls a pipelined response, and oversized field counts, gRPC
-  metadata, HAR headers, FastCGI records and HTTP/1 trailers fail instead of
-  panicking. HTTP/2 and HTTP/3 trim leading and trailing whitespace from the
-  field values they send and refuse values they forbid (#1321, #1355, #1366).
+  metadata, HAR headers, FastCGI records, HTTP/1 trailers and nested path
+  parameters fail instead of panicking. An HTTP/2 header block keeps its
+  decoded size and validation state across `CONTINUATION` frames, an HTTP/2
+  reset with `NO_ERROR` before the end of a body is a body error, and the
+  FastCGI bridge strips hop-by-hop fields, including those named by
+  `Connection`. HTTP/2 and HTTP/3 trim leading and trailing whitespace from the
+  field values they send and refuse values they forbid (#1321, #1355, #1366,
+  #1402).
 * Fixed HTTP/1, HTTP/2 and HTTP/3 clients adding `content-length: 0` to
   `OPTIONS` and `TRACE` requests without a body.
 * Fixed HTTP/2 adaptive flow control (`adaptive_window`) stopping after the
@@ -1464,7 +1488,10 @@ as a compiled, compressed binary, so loading it only decodes.
   characters (#1296), and an unbracketed IPv6 authority such as `::1` now
   parses as a host without a port, except in strict parsing, which requires
   brackets (#1355). `Forwarded` pair names and unquoted values must be tokens,
-  and a parameter may occur once per element.
+  and a parameter may occur once per element. A `SocketAddress` keeps its IPv6
+  zone and flow label: zoned link-local targets can be dialed, bound and
+  answered over TCP and UDP, a missing zone is taken from the socket's bound
+  device or interface, and OS resolvers keep the zone of their answers (#1402).
 * Fixed Apple Network Extension upload corruption: Network.framework can read
   send buffers after the send completion fires, so payloads now stay alive until
   it releases them. Also fixed close and FIN ordering, stranded UDP read demand,
@@ -1472,7 +1499,8 @@ as a compiled, compressed binary, so loading it only decodes.
   interface an app bound its socket to (#1166, #1272, #1291, #1296, #1312,
   #1323).
 * Fixed `localhost` and `*.localhost` lookups depending on the resolver: they
-  now resolve to loopback as RFC 6761 asks (#1140).
+  now resolve to loopback as RFC 6761 asks (#1140), and the Linux resolver
+  rejects truncated TCP replies (#1402).
 * Fixed proxy database filters: an empty value list now matches no proxy, a
   wildcard filter only selects wildcard rows, and indexed and ID lookups agree
   (#1359).
