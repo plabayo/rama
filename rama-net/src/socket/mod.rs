@@ -15,11 +15,11 @@ mod device_name;
 #[doc(inline)]
 pub use device_name::DeviceName;
 
-mod interfaces;
+pub mod interfaces;
 #[doc(inline)]
 pub use interfaces::{
-    HardwareAddress, Interface, InterfaceAddress, InterfaceFlags, interfaces, local_addresses,
-    route_source_address,
+    HardwareAddress, Interface, InterfaceAddress, InterfaceFlags, interface_index_by_name,
+    interfaces, local_addresses, route_source_address,
 };
 
 pub mod opts;

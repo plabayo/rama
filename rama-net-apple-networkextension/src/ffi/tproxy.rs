@@ -1,12 +1,21 @@
 use std::{
     ffi::{c_char, c_void},
-    net::Ipv6Addr,
     num::NonZeroU32,
     path::PathBuf,
     ptr,
 };
 
-use rama_net::address::{Host, HostWithPort, Ipv6AddrWithOptZone, ip::has_interface_zone};
+#[cfg(feature = "interface-index-cache")]
+use std::{
+    cell::RefCell,
+    io,
+    time::{Duration, Instant},
+};
+
+use rama_net::{
+    address::{Host, HostWithPort, Ipv6AddrWithOptZone},
+    socket::interface_index_by_name,
+};
 use rama_utils::str::NonEmptyStr;
 
 use crate::{
@@ -115,6 +124,37 @@ pub struct TransparentFlowEndpoint {
     pub port: u16,
 }
 
+#[cfg(feature = "interface-index-cache")]
+struct InterfaceIndexCache {
+    name: Box<str>,
+    index: NonZeroU32,
+    recorded: Instant,
+}
+
+#[cfg(feature = "interface-index-cache")]
+impl InterfaceIndexCache {
+    fn lookup(name: &str) -> io::Result<NonZeroU32> {
+        thread_local! {
+            static LAST: RefCell<Option<InterfaceIndexCache>> = const { RefCell::new(None) };
+        }
+        LAST.with_borrow_mut(|last| {
+            if let Some(entry) = last
+                && entry.name.as_ref() == name
+                && entry.recorded.elapsed() < Duration::from_secs(60)
+            {
+                return Ok(entry.index);
+            }
+            let index = interface_index_by_name(name)?;
+            *last = Some(Self {
+                name: name.into(),
+                index,
+                recorded: Instant::now(),
+            });
+            Ok(index)
+        })
+    }
+}
+
 impl TransparentFlowEndpoint {
     /// # Safety
     ///
@@ -147,34 +187,16 @@ impl TransparentFlowEndpoint {
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host);
-        let endpoint = |ip: Ipv6Addr| HostWithPort::new(Host::Address(ip.into()), self.port);
-        if let Ok(address) = literal.parse::<Ipv6AddrWithOptZone>() {
-            return Some((endpoint(address.ip), NonZeroU32::new(address.scope_id)));
-        }
-        // The system names the interface of a link; only such a zone is looked up.
-        let (ip, zone) = literal.rsplit_once('%')?;
-        let ip = ip.parse::<Ipv6Addr>().ok()?;
-        if !has_interface_zone(ip.into()) || zone.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        Some((endpoint(ip), NonZeroU32::new(interface_index(zone)?)))
+        #[cfg(feature = "interface-index-cache")]
+        let lookup = InterfaceIndexCache::lookup;
+        #[cfg(not(feature = "interface-index-cache"))]
+        let lookup = interface_index_by_name;
+        let address = Ipv6AddrWithOptZone::parse_with_zone_lookup(literal, lookup).ok()?;
+        Some((
+            HostWithPort::new(Host::Address(address.ip.into()), self.port),
+            NonZeroU32::new(address.scope_id),
+        ))
     }
-}
-
-#[inline]
-fn is_valid_for_lookup(name: &str) -> bool {
-    !name.is_empty() && name.len() < libc::IF_NAMESIZE && !name.as_bytes().contains(&0)
-}
-
-fn interface_index(name: &str) -> Option<u32> {
-    let mut buffer = [0u8; libc::IF_NAMESIZE];
-    if !is_valid_for_lookup(name) {
-        return None;
-    }
-    buffer[..name.len()].copy_from_slice(name.as_bytes());
-    // SAFETY: buffer contains a NUL-terminated interface name for the call.
-    let index = unsafe { libc::if_nametoindex(buffer.as_ptr().cast()) };
-    (index != 0).then_some(index)
 }
 
 #[repr(C)]

@@ -13,8 +13,6 @@
     target_os = "windows",
 ))]
 use core::num::NonZeroU32;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-use std::ffi::CStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawSocket as _;
 use std::{
@@ -23,8 +21,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-use libc::if_nametoindex;
 use rama_core::{
     error::{BoxError, BoxErrorExt as _, ErrorExt as _},
     telemetry::tracing,
@@ -35,8 +31,6 @@ use windows_sys::Win32::Networking::WinSock::{
     SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, setsockopt,
 };
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-use super::device_name::DEVICE_MAX_LEN;
 #[cfg(target_os = "windows")]
 use super::windows::{compartment, interface};
 use super::{
@@ -1675,17 +1669,7 @@ fn require_interface_zone(address: SocketAddress, index: u32) -> io::Result<Sock
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
 fn device_index(device: &super::DeviceName) -> io::Result<u32> {
-    let mut buffer = [0; DEVICE_MAX_LEN + 1];
-    let bytes = device.as_bytes();
-    buffer[..bytes.len()].copy_from_slice(bytes);
-    let name = CStr::from_bytes_until_nul(&buffer)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    // SAFETY: the device name is NUL-terminated.
-    let index = unsafe { if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(index)
+    super::interface_index_by_name(device.as_str()).map(core::num::NonZeroU32::get)
 }
 
 #[cfg(any(

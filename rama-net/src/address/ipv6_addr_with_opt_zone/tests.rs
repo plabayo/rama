@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 
 use ahash::HashSet;
 
+#[cfg(all(feature = "std", any(target_vendor = "apple", target_os = "linux")))]
+use crate::socket::interface_index_by_name;
+
 use super::*;
 use crate::test_hash::hash;
 
@@ -146,4 +149,21 @@ fn rejects_malformed_ipv6_addresses_and_zones() {
         serde_json::from_str::<Ipv6AddrWithOptZone>(&json).unwrap_err();
     }
     serde_json::from_str::<Ipv6AddrWithOptZone>("3").unwrap_err();
+}
+
+#[cfg(all(feature = "std", any(target_vendor = "apple", target_os = "linux")))]
+#[test]
+fn interface_names_resolve_only_in_interface_zones() {
+    let name = if cfg!(target_vendor = "apple") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let parse = |s: &str| Ipv6AddrWithOptZone::parse_with_zone_lookup(s, interface_index_by_name);
+    let index = interface_index_by_name(name).unwrap().get();
+    assert_eq!(parse(&format!("fe80::1%{name}")).unwrap().scope_id, index);
+    assert_eq!(parse("fe80::1%17").unwrap().scope_id, 17);
+    parse("fe80::1%rama-missing").unwrap_err();
+    parse(&format!("2001:db8::1%{name}")).unwrap_err();
+    parse(&format!("ff05::1%{name}")).unwrap_err();
 }

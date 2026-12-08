@@ -179,6 +179,39 @@ async fn run(cmds: CliCommands) -> Result<(), BoxError> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn tcp_probe_accepts_a_named_zone() {
+        let target = if cfg!(target_vendor = "apple") {
+            "[fe80::1%lo0]:443"
+        } else {
+            "[fe80::1%lo]:443"
+        };
+        parse_commands(["rama", "probe", "tcp", target]).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn tls_probe_accepts_a_named_zone() {
+        let target = if cfg!(target_vendor = "apple") {
+            "[fe80::1%lo0]:443"
+        } else {
+            "[fe80::1%lo]:443"
+        };
+        parse_commands(["rama", "probe", "tls", target]).unwrap();
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn stunnel_accepts_a_named_zone() {
+        let target = if cfg!(target_vendor = "apple") {
+            "[fe80::1%lo0]:443"
+        } else {
+            "[fe80::1%lo]:443"
+        };
+        parse_commands(["rama", "serve", "stunnel", "entry", "--connect", target]).unwrap();
+    }
+
     #[test]
     fn cli_arguments_are_well_formed() {
         Cli::command().debug_assert();
