@@ -12,7 +12,9 @@ import os
 import time
 
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchDriverException, WebDriverException
+from selenium.common.exceptions import (
+    NoSuchDriverException, SessionNotCreatedException, WebDriverException,
+)
 from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.selenium_manager import SeleniumManager
 from selenium.webdriver.edge.service import Service as EdgeService
@@ -29,8 +31,7 @@ OPTION_TYPES = {
 
 
 def launch(factory, attempts=3, delay=2.0, transient=(NoSuchDriverException,)):
-    """Start a driver; Selenium Manager fetches it over the network and
-    occasionally fails transiently (seen in CI)."""
+    """Retry transient errors while starting a WebDriver session."""
     for attempt in range(attempts):
         try:
             return factory()
@@ -202,8 +203,12 @@ def local_session(
     else:
         # SafariDriver isolates Automation windows and storage itself. TLS secrets
         # come from the local fp server, since Safari exposes no key-log option.
-        driver = webdriver.Safari(
-            options=options, service=SafariService(env=environment)
+        # Starting desktop Safari can time out on a busy runner.
+        driver = launch(
+            lambda: webdriver.Safari(
+                options=options, service=SafariService(env=environment)
+            ),
+            transient=(SessionNotCreatedException,),
         )
     try:
         yield driver
