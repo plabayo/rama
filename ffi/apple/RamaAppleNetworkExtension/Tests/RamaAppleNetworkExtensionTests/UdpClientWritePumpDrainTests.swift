@@ -821,16 +821,19 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
                 XCTAssertTrue(rama_nw_legacy_ipv6_address(native, &reported))
                 nativeLabels.append(UInt32(bigEndian: reported.sin6_flowinfo))
             }
-            Array(host.utf8).withUnsafeBufferPointer { hostBytes in
-                payload.withUnsafeBufferPointer { bytes in
-                    for label in labels {
-                        pump.enqueueBorrowed(
-                            RamaBytesView(ptr: bytes.baseAddress, len: bytes.count),
-                            peerView: RamaUdpPeerViewV2(
-                                peer: RamaUdpPeerView(
-                                    present: true, host_utf8: hostBytes.baseAddress,
-                                    host_utf8_len: hostBytes.count, port: 5353, scope_id: zone),
-                                flow_info: label))
+            // Keep the drain from contending with borrowed admission in this test.
+            queue.sync {
+                Array(host.utf8).withUnsafeBufferPointer { hostBytes in
+                    payload.withUnsafeBufferPointer { bytes in
+                        for label in labels {
+                            pump.enqueueBorrowed(
+                                RamaBytesView(ptr: bytes.baseAddress, len: bytes.count),
+                                peerView: RamaUdpPeerViewV2(
+                                    peer: RamaUdpPeerView(
+                                        present: true, host_utf8: hostBytes.baseAddress,
+                                        host_utf8_len: hostBytes.count, port: 5353, scope_id: zone),
+                                    flow_info: label))
+                        }
                     }
                 }
             }

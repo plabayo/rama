@@ -48,6 +48,26 @@ class SessionTests(unittest.TestCase):
                 self.assertNotIn("SSLKEYLOGFILE", arguments["service"].env)
                 self.assertFalse(arguments["options"].accept_insecure_certs)
 
+    def test_local_safari_retries_session_creation(self):
+        slow = SessionNotCreatedException("timed out while connecting to a Safari instance")
+        driver = MagicMock()
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "browser_automation.drivers.time.sleep"
+        ) as sleep, patch(
+            "browser_automation.drivers.webdriver.Safari", side_effect=[slow, driver]
+        ) as start:
+            with local_session(
+                "safari", profile=Path(directory) / "profile",
+                safari_accept_insecure_certs=True,
+            ) as session:
+                self.assertIs(session, driver)
+        self.assertEqual(start.call_count, 2)
+        first, second = (call.kwargs for call in start.call_args_list)
+        self.assertIsNot(first["service"], second["service"])
+        self.assertTrue(second["options"].accept_insecure_certs)
+        sleep.assert_called_once()
+        driver.quit.assert_called_once_with()
+
     def test_existing_profile_is_never_reused(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch("browser_automation.drivers.webdriver.Chrome") as start:
@@ -121,7 +141,7 @@ class SessionTests(unittest.TestCase):
             with device_session("ios-simulator", "26.2") as session:
                 self.assertIs(session, driver)
         self.assertEqual(start.call_count, 2)
-        # Only the simulator showed slow Safari launches; desktop errors stay failures.
+        # The desktop device collector uses a single startup attempt.
         with patch(
             "browser_automation.drivers.webdriver.Safari", side_effect=slow
         ) as start, self.assertRaises(SessionNotCreatedException):
