@@ -313,8 +313,10 @@ impl UnixListener {
                             attach_scope(socket.extensions(), &scope);
 
                             // Ended at the hard phase, whatever the service does by then.
+                            // Boxed in the task: spawning moves the task future several
+                            // times, which then copies a pointer, not the service's state.
                             scope.spawn_task(async move {
-                                _ = service.serve(socket).await;
+                                _ = Box::pin(service.serve(socket)).await;
                             }.instrument(serve_span));
                         }
                         Err(err) => match accept_backoff.on_error(&err) {

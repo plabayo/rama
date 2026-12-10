@@ -618,8 +618,10 @@ impl<S: DatagramSocket> DatagramDemux<S> {
             reply,
         };
         let service = context.service.clone();
+        // Boxed in the task: spawning moves the task future several
+        // times, which then copies a pointer, not the service's state.
         context.scope.spawn_task(async move {
-            if let Err(error) = service.serve(socket).await {
+            if let Err(error) = Box::pin(service.serve(socket)).await {
                 let error: BoxError = error.into();
                 tracing::debug!(%error, "datagram association ended with an error");
             }
