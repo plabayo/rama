@@ -1,7 +1,4 @@
-use crate::headers::encoding::{
-    SupportedEncodings, accept_encoding_qualities, parse_accept_encoding_headers,
-    parse_accept_encoding_wildcard_quality,
-};
+use crate::headers::encoding::{AcceptEncodingPreferences, SupportedEncodings};
 use crate::layer::set_status::SetStatus;
 use crate::mime::Mime;
 use crate::service::web::response::IntoResponse;
@@ -482,13 +479,10 @@ impl<F> ServeDir<F> {
         // The request stays whole, body and extensions included, for the fallback.
         let (parts, body) = req.into_parts();
         let supported = self.precompressed_variants.unwrap_or_default();
-        let accepted: Vec<_> = parse_accept_encoding_headers(&parts.headers, supported).collect();
-        let negotiated_encodings: Vec<_> = accept_encoding_qualities(
-            &accepted,
-            parse_accept_encoding_wildcard_quality(&parts.headers),
-            supported,
-        )
-        .collect();
+        let negotiated_encodings =
+            AcceptEncodingPreferences::from_headers(&parts.headers, supported)
+                .qualities()
+                .collect();
         let file_request = open_file::FileRequest::new(
             &parts,
             negotiated_encodings,

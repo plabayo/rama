@@ -7,10 +7,7 @@ use super::CompressionLevel;
 use super::body::StreamCompressionBody;
 use crate::HeaderValue;
 use crate::StreamingBody;
-use crate::headers::encoding::{
-    AcceptEncoding, Encoding, maybe_preferred_encoding_with_wildcard,
-    parse_accept_encoding_headers, parse_accept_encoding_wildcard_quality,
-};
+use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
 use crate::layer::compression::predicate::{
     DefaultStreamPredicate, Predicate, PreferredEncoding, should_compress_as_get,
 };
@@ -22,9 +19,7 @@ use rama_core::extensions::ExtensionsRef;
 use rama_core::telemetry::tracing;
 use rama_http_headers::HeaderMapExt;
 use rama_http_headers::TransferEncoding;
-use rama_http_headers::specifier::{Quality, QualityValue};
 use rama_http_types::{Method, header::content_type::extract_essence};
-use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::define_inner_service_accessors;
 use rama_utils::str::{starts_with_ignore_ascii_case, submatch_ignore_ascii_case};
 
@@ -149,10 +144,7 @@ where
 
     #[allow(unreachable_code, unused_mut, unused_variables, unreachable_patterns)]
     async fn serve(&self, req: Request<ReqBody>) -> Result<Self::Output, Self::Error> {
-        let accepted_encodings: SmallVec<[QualityValue<Encoding>; 4]> =
-            parse_accept_encoding_headers(req.headers(), self.accept).collect();
-        let wildcard_quality = parse_accept_encoding_wildcard_quality(req.headers());
-        let accept_encoding_given = req.headers().contains_key(header::ACCEPT_ENCODING);
+        let preferences = AcceptEncodingPreferences::from_headers(req.headers(), self.accept);
         let req_method = req.method().clone();
 
         let mut res = self.inner.serve(req).await?;
@@ -179,23 +171,16 @@ where
         };
 
         let negotiated = negotiate_response_encoding(
-            &accepted_encodings,
-            wildcard_quality,
-            self.accept,
+            &preferences,
             res.extensions().get_ref::<PreferredEncoding>().copied(),
         )
         // A body sent as is keeps its coding, which the client may refuse as well.
         .filter(|&encoding| {
             let sent_as_is = !should_compress || encoding == Encoding::Identity;
             !(body_allowed
-                && accept_encoding_given
+                && preferences.is_present()
                 && sent_as_is
-                && refuses_present_coding(
-                    res.headers(),
-                    &accepted_encodings,
-                    wildcard_quality,
-                    self.accept,
-                ))
+                && refuses_present_coding(res.headers(), &preferences, self.accept))
         });
 
         // RFC 9110 §12.5.3: when the client's `Accept-Encoding` rejects every available
@@ -277,20 +262,16 @@ where
 /// Picks the response encoding, returning `None` when the client's `Accept-Encoding` rejects
 /// every available representation (406 Not Acceptable per RFC 9110 §12.5.3).
 fn negotiate_response_encoding(
-    accepted_encodings: &[QualityValue<Encoding>],
-    wildcard_quality: Option<Quality>,
-    supported: AcceptEncoding,
+    preferences: &AcceptEncodingPreferences<AcceptEncoding>,
     preferred: Option<PreferredEncoding>,
 ) -> Option<Encoding> {
     if let Some(preferred) = preferred.map(PreferredEncoding::as_encoding)
-        && accepted_encodings
-            .iter()
-            .any(|qval| qval.value == preferred && qval.quality.as_u16() > 0)
+        && preferences.explicitly_accepts(preferred)
     {
         return Some(preferred);
     }
 
-    maybe_preferred_encoding_with_wildcard(accepted_encodings, wildcard_quality, supported)
+    preferences.preferred()
 }
 
 /// Appends `Vary: accept-encoding` unless an equivalent value is already present.

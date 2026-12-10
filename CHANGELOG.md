@@ -568,7 +568,10 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   `IoBufMut::as_uninit` method was replaced by `as_mut_slice` and `spare_mut`.
   `WebSocketRequestBuilder::new` and `new_with_service` are now `new_h1` and
   `new_h1_with_service`; use `new_auto` to let the client pick the version
-  (#1169, #1216, #1291).
+  (#1169, #1216, #1291). Callers driving `WebSocketContext` directly now
+  queue messages with `write` or `close`, then drive `read_step`, `write_step`
+  or `flush_step` and perform the requested transport operation. The blocking
+  `WebSocket` and async `AsyncWebSocket` drive these steps for you (#1404).
 * **Strict and case-sensitive values**: closed-set enums built with
   `enum_builder!` can now be strict. `CrossOriginEmbedderPolicyValue`,
   `CrossOriginOpenerPolicyValue`, `CrossOriginResourcePolicy`,
@@ -1094,7 +1097,8 @@ as a compiled, compressed binary, so loading it only decodes.
     proxy-auth labels (#1135, #1258, #1313).
   * Added profile capture from desktop Safari, iOS simulators and Firefox on
     Android, same-site and cross-site captures in fp, and a guide to capturing
-    your own profiles (#1282, #1286, #1320).
+    your own profiles (#1282, #1286, #1320). The desktop Safari runner retries
+    transient session startup failures (#1403).
   * The echo and fp services report HTTP/3 SETTINGS, QPACK and pseudo-header
     order, the QUIC first flight and transport parameters, TLS over QUIC, ECH
     acceptance, and how JA3, JA4 and PeetPrint compare with the recorded
@@ -1200,6 +1204,15 @@ as a compiled, compressed binary, so loading it only decodes.
     (`redirect_to_trailing_slash`, `ignore_multi_range_requests`,
     `with_enforce_not_acceptable`) and a Rama-owned HTTP-date formatter and
     parser (`rama::http::utils::http_date`) (#1139, #1321, #1355).
+    `ServeDir` and `ServeFile` default to the blocking pool. For files on a
+    warm local disk, `ServeDirFileIo::Worker` opens files and reads small files
+    on the serving worker. Large files still stream through the pool (#1404).
+  * Both compression layers skip WOFF fonts, audio and video by default. When
+    serving an already-encoded body as received, they return `406 Not Acceptable`
+    by default if the client refuses its supported coding (#1404). They share
+    a single-pass `AcceptEncodingPreferences` parser with the file services.
+    Their default predicates read the response's `Content-Type` once for all
+    media-type checks.
   * Added `rama::http::utils::request_signals_upgrade` and
     `request_adaptable_upgrade`, and `HttpServiceConnector::with_http3_upgrades`
     (`set_http3_upgrades` in the web client's `configure_http_service`) to let
@@ -1207,12 +1220,15 @@ as a compiled, compressed binary, so loading it only decodes.
     it does not by default.
   * Added the encode-only `DateNow` typed header, which writes the current
     `Date` from bytes shared per second per thread, and `Server::default()`.
+    Common typed `ContentType` constructors such as `json()` and `html()` are
+    now usable in constants (#1404).
 * **Core, errors and utilities**:
   * Added graceful scopes (`rama::graceful::{Scope, WeakScope}`), `ScopeLayer`
     for per-input scopes with a maximum age and grace, `AbortableIo`, and
     `rama::rt::spawn`. HTTP/1.1, HTTP/2, HTTP/3 and ttRPC drain in the graceful
     phase, relays run until the hard phase, and pooled connections are drained
-    rather than reused once their scope is cancelled (#1317).
+    rather than reused once their scope is cancelled. An aborted `ScopeLayer`
+    skips the inner service (#1317, #1404).
   * Added one idle-timeout primitive, `rama::rt::{IdleGuard, IdleActivity,
     IdleProgress}`, whose timer is only re-armed when it fires, and
     `HeaderMap::try_insert_map`, `try_insert_lines` and `try_append_map` for
@@ -1268,12 +1284,17 @@ as a compiled, compressed binary, so loading it only decodes.
   connections report capacity and health changes to the pool, and idle or
   broken connections are trimmed lazily. The pull request measured up to five
   times faster multi-origin load than the previous pool with far fewer
-  connections. `Extensions` clone and fork are now constant time (#1239, folding
-  in work from closed PRs by Attila Nagy, Brecht Stamper and Abdelkader Boudih;
-  #1349).
+  connections. Connections pinned to HTTP/1 can share a pool across HTTP/2
+  wire preferences (#1404). `Extensions` clone and fork are now constant time
+  (#1239, folding in work from closed PRs by Attila Nagy, Brecht Stamper and
+  Abdelkader Boudih; #1349). An index locates connection wrappers without
+  scanning unrelated entries. `Reactive` creates its watch channel when the
+  first subscriber calls `watch()` (#1404).
 * HTTP servers apply shared header-read and idle deadlines on HTTP/1.1, HTTP/2
   and HTTP/3; HTTP/2 answers abuse with `GOAWAY ENHANCE_YOUR_CALM` and HTTP/3
-  with `H3_REQUEST_REJECTED` (#1241, #1297).
+  with `H3_REQUEST_REJECTED` (#1241, #1297). HTTP/1 reuses read-buffer space
+  across small request heads. HTTP/2 polls each handler once on the connection
+  task and batches ready replies into the next write (#1404).
 * A body sent with a `Content-Length` that disagrees with its known length has
   the header corrected; a streamed body that runs longer or shorter than
   declared is never sent past its length nor ended cleanly: HTTP/1 closes the
@@ -1284,7 +1305,12 @@ as a compiled, compressed binary, so loading it only decodes.
   framing, routing and connection fields are never sent (#1232).
 * SSE, JSON and WebSocket text use SIMD UTF-8 validation and a vectorized JSON
   string scanner, and HTTP/1, HTML attributes, FastCGI and ICAP search bytes
-  instead of scanning them one by one (#1395).
+  instead of scanning them one by one (#1395). URI and IPv4 authority parsing
+  take fewer passes, and header map operations do less hashing and copying.
+  `Uri::from_origin_form_parts` builds an HTTP/2 or HTTP/3 request URI from
+  its path, scheme and authority without an intermediate URI.
+  The WebSocket echo service flushes replies together when several messages
+  arrive in one burst (#1404).
 * An HTTP CONNECT proxy answers `403 Forbidden` when its own policy rejects the
   target, `504` on a timeout and `502` otherwise.
 * Peeking no longer depends on timers: scopes and the other side of a bridge
@@ -1345,7 +1371,8 @@ as a compiled, compressed binary, so loading it only decodes.
 * dial9 moved to 0.5 and no longer requires `tokio_unstable` (#1147, by Julián
   Montes de Oca).
 * Reduced copies and allocations across the stack: large HTTP/1 bodies are no
-  longer copied, gRPC messages decode without copying, WebSocket payloads are
+  longer copied, gRPC messages decode without copying and successful replies
+  avoid extra boxing for bodies and trailers (#1404), WebSocket payloads are
   written without a copy, small files are served from one blocking call, SSE
   decoding and encoding were rewritten, the HTML rewriter streams text-mode
   element bodies, MITM certificates are issued off the runtime, HTTP/3 request

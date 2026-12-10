@@ -197,71 +197,65 @@ where
 ///
 /// [`Compression`]: super::Compression
 /// [`CompressionLayer`]: super::CompressionLayer
-#[derive(Debug, Clone)]
-pub struct DefaultPredicate(And<DefaultStreamPredicate, And<NotForContentType, NotForContentType>>);
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DefaultPredicate;
 
 impl DefaultPredicate {
     /// Create a new `DefaultPredicate`.
     #[must_use]
     pub fn new() -> Self {
-        let inner =
-            DefaultStreamPredicate::new().and(NotForContentType::GRPC.and(NotForContentType::SSE));
-        Self(inner)
-    }
-}
-
-impl Default for DefaultPredicate {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 impl Predicate for DefaultPredicate {
-    fn should_compress<B>(&self, response: &mut rama_http_types::Response<B>) -> bool
-    where
-        B: StreamingBody,
-    {
-        self.0.should_compress(response)
+    fn should_compress<B: StreamingBody>(
+        &self,
+        response: &mut rama_http_types::Response<B>,
+    ) -> bool {
+        default_should_compress(response, false)
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct DefaultStreamPredicate(
-    And<
-        And<SizeAbove, NotForContentType>,
-        And<And<NotForContentType, NotForContentType>, NotForContentType>,
-    >,
-);
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DefaultStreamPredicate;
 
 impl DefaultStreamPredicate {
     /// Create a new `DefaultStreamPredicate`.
     #[must_use]
     pub fn new() -> Self {
-        // Formats that are compressed already only cost CPU to compress again.
-        let inner = SizeAbove::new(SizeAbove::DEFAULT_MIN_SIZE)
-            .and(NotForContentType::IMAGES)
-            .and(
-                NotForContentType::WOFF
-                    .and(NotForContentType::AUDIO)
-                    .and(NotForContentType::VIDEO),
-            );
-        Self(inner)
-    }
-}
-
-impl Default for DefaultStreamPredicate {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 impl Predicate for DefaultStreamPredicate {
-    fn should_compress<B>(&self, response: &mut rama_http_types::Response<B>) -> bool
-    where
-        B: StreamingBody,
-    {
-        self.0.should_compress(response)
+    fn should_compress<B: StreamingBody>(
+        &self,
+        response: &mut rama_http_types::Response<B>,
+    ) -> bool {
+        default_should_compress(response, true)
     }
+}
+
+fn default_should_compress<B: StreamingBody>(
+    response: &mut rama_http_types::Response<B>,
+    streaming: bool,
+) -> bool {
+    if !SizeAbove::default().should_compress(response) {
+        return false;
+    }
+    let Some(essence) = extract_essence(response.headers().get_all(header::CONTENT_TYPE)) else {
+        return true;
+    };
+    NotForContentType::IMAGES.allows(&essence)
+        && NotForContentType::WOFF.allows(&essence)
+        && NotForContentType::AUDIO.allows(&essence)
+        && NotForContentType::VIDEO.allows(&essence)
+        && (streaming
+            || (NotForContentType::GRPC.allows(&essence)
+                && NotForContentType::SSE.allows(&essence)))
 }
 
 /// Preferred response encoding requested by a compression predicate.
@@ -403,6 +397,16 @@ impl NotForContentType {
             exception: None,
         }
     }
+
+    fn allows(&self, essence: &str) -> bool {
+        if let Some(except) = &self.exception
+            && starts_with_ignore_ascii_case(essence, except.as_str())
+        {
+            return true;
+        }
+
+        !starts_with_ignore_ascii_case(essence, self.content_type.as_str())
+    }
 }
 
 impl Predicate for NotForContentType {
@@ -412,13 +416,7 @@ impl Predicate for NotForContentType {
     {
         let essence = extract_essence(response.headers().get_all(header::CONTENT_TYPE));
         let essence = essence.as_deref().unwrap_or_default();
-        if let Some(except) = &self.exception
-            && starts_with_ignore_ascii_case(essence, except.as_str())
-        {
-            return true;
-        }
-
-        !starts_with_ignore_ascii_case(essence, self.content_type.as_str())
+        self.allows(essence)
     }
 }
 

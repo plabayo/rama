@@ -340,9 +340,11 @@ pub(super) fn encodings<S: SupportedEncodings>(map: &HeaderMap, supported: S) {
         sink((qv.value.to_file_extension(), HeaderValue::from(qv.value)));
     }
     let wildcard = parse_accept_encoding_wildcard_quality(map);
-    sink(maybe_preferred_encoding_with_wildcard(
-        &accepted, wildcard, supported,
-    ));
+    let preferences = crate::encoding::AcceptEncodingPreferences::from_headers(map, supported);
+    assert_eq!(
+        preferences.preferred(),
+        maybe_preferred_encoding_with_wildcard(&accepted, wildcard, supported)
+    );
     sink(Encoding::maybe_preferred_encoding(accepted.into_iter()));
     sink(AcceptEncoding::default().maybe_to_header_value());
 }
