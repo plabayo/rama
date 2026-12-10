@@ -14,6 +14,7 @@ use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
 use crate::{
     Layer, Service,
     extensions::ExtensionsRef,
+    futures::{FutureExt as _, future},
     graceful::{Cause, Scope, ScopeClosed, WeakScope, enter_scope, enter_scope_with},
 };
 
@@ -143,7 +144,9 @@ where
 
     async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
         let scope = self.layer.scope_for(&input)?;
-        match scope.run_until_aborted(self.inner.serve(input)).await {
+        // Lazy: a layer below may do its work when called, which an aborted scope skips.
+        let serve = future::lazy(|_| self.inner.serve(input)).flatten();
+        match scope.run_until_aborted(serve).await {
             Some(result) => result.into_box_error(),
             None => Err(ScopeAborted {
                 cause: scope.abort_cause(),
@@ -326,6 +329,26 @@ mod tests {
         let err = serving.await.unwrap().unwrap_err();
         let aborted = err.downcast_ref::<ScopeAborted>().unwrap();
         assert!(matches!(aborted.cause(), Some(Cause::Reason("stop"))));
+    }
+
+    #[derive(Debug, Clone, Copy, crate::extensions::Extension)]
+    struct Marker;
+
+    /// A layer below that does its work when called still does none in an aborted scope.
+    #[tokio::test]
+    async fn aborted_scope_calls_no_inner_service() {
+        let parent = Scope::new();
+        parent.abort(Cause::Reason("stop"));
+        let input = Extensions::new();
+        attach_scope(&input, &parent);
+        let observer = input.clone();
+        let service = ScopeLayer::new().into_layer(
+            crate::layer::AddInputExtensionLayer::new(Marker)
+                .into_layer(service_fn(async |_: Extensions| Ok::<_, Infallible>(()))),
+        );
+        let err = service.serve(input).await.unwrap_err();
+        assert!(err.downcast_ref::<ScopeAborted>().is_some(), "{err}");
+        assert!(observer.get_ref::<Marker>().is_none());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use tokio::sync::{Notify, watch};
 
@@ -875,13 +875,13 @@ impl ReactiveRepr for usize {
 /// independent subscribers.
 ///
 /// The value is held in the atomic (for lock-free reads) *and* carried on the
-/// `watch` (so `changed()` can return it without a separate read). `set` stores
-/// the atomic and then `send`s, which is a no-op when nobody is subscribed, so
-/// an idle value costs nothing beyond the atomic store.
+/// `watch` (so `changed()` can return it without a separate read). The `watch`
+/// is created by the first [`Reactive::watch`], so a value nobody watches never
+/// allocates or tears one down, and `set` then costs only the atomic store.
 #[derive(Debug)]
 pub struct Reactive<T> {
     value: AtomicUsize,
-    signal: watch::Sender<usize>,
+    signal: OnceLock<watch::Sender<usize>>,
     changes: ChangeSignal,
     _repr: PhantomData<fn() -> T>,
 }
@@ -890,12 +890,9 @@ impl<T: ReactiveRepr> Reactive<T> {
     /// Create a new [`Reactive`] holding `value`.
     #[must_use]
     pub fn new(value: T) -> Self {
-        let bits = value.to_usize();
-        // Drop the initial receiver: no watchers until someone calls `watch`.
-        let (signal, _) = watch::channel(bits);
         Self {
-            value: AtomicUsize::new(bits),
-            signal,
+            value: AtomicUsize::new(value.to_usize()),
+            signal: OnceLock::new(),
             changes: ChangeSignal::new(),
             _repr: PhantomData,
         }
@@ -916,12 +913,14 @@ impl<T: ReactiveRepr> Reactive<T> {
     pub fn set_change(&self, value: T, change: Change) {
         let bits = value.to_usize();
         // Publish to the atomic first (lock-free reads see it immediately), then
-        // signal. `send` is a no-op when there are no watchers, so an idle value
-        // pays only the atomic store.
-        self.value.store(bits, Ordering::Release);
-        // `send` errors only when there are no receivers, that's the idle case we
-        // intentionally treat as a no-op.
-        let _unused = self.signal.send(bits);
+        // signal. `SeqCst` orders this store before the check for a `watch`, against
+        // the reread in `Self::watch` after it creates one: one of both sends it.
+        self.value.store(bits, Ordering::SeqCst);
+        if let Some(signal) = self.signal.get() {
+            // Sends what the atomic holds under the channel's lock, not `bits`: of two
+            // racing setters the later send then never carries the older value.
+            signal.send_modify(|seen| *seen = self.value.load(Ordering::SeqCst));
+        }
         self.changes.notify(change);
     }
 
@@ -936,8 +935,25 @@ impl<T: ReactiveRepr> Reactive<T> {
     /// persistent, so no edge is missed (unlike re-subscribing per await).
     #[must_use]
     pub fn watch(&self) -> Changed<T> {
+        let mut created = false;
+        let signal = self.signal.get_or_init(|| {
+            created = true;
+            watch::channel(self.value.load(Ordering::SeqCst)).0
+        });
+        // A `set` that stored before the `watch` existed did not send: its creator
+        // catches up, reading under the channel's lock so a concurrent `send` is never
+        // undone. Later watchers leave it alone. A `set` racing this catch-up can wake
+        // a watcher that subscribed meanwhile twice.
+        if created {
+            signal.send_if_modified(|seen| {
+                let current = self.value.load(Ordering::SeqCst);
+                let modified = *seen != current;
+                *seen = current;
+                modified
+            });
+        }
         Changed {
-            rx: self.signal.subscribe(),
+            rx: signal.subscribe(),
             _repr: PhantomData,
         }
     }
@@ -1219,6 +1235,16 @@ mod tests {
         assert_eq!(r.get(), 3);
         r.set(7);
         assert_eq!(r.get(), 7);
+    }
+
+    #[tokio::test]
+    async fn first_watch_starts_from_sets_made_before_it() {
+        let r = Reactive::<usize>::new(0);
+        r.set(5);
+        let mut w = r.watch();
+        r.set(6);
+        assert_eq!(w.changed().await, Some(6));
+        assert_eq!(r.get(), 6);
     }
 
     #[tokio::test]

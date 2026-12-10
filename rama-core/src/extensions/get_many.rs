@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::std::{boxed::Box, sync::Arc};
 
-use super::store::type_slot;
+use super::store::{Reach, Store, type_slot};
 use super::{Egress, Extension, ExtensionScope, Extensions, Ingress, TypeErasedExtension};
 
 /// One requested type of a multi-type lookup: its identity and its
@@ -54,7 +54,7 @@ pub struct Targets<const N: usize> {
     head: [u16; usize::BITS as usize],
     /// Per target: the same for the target before it in its slot.
     next: [u16; N],
-    /// The [`type_bit`] of every target, see [`Store::may_contain`].
+    /// The [`Store::seen_bit`] of every target, see [`Store::reach`].
     bits: usize,
     /// Per target: whether it is [`ExtensionScope::Connection`] scoped and so
     /// stops at a [`Extensions::fork_connection`] boundary.
@@ -81,7 +81,7 @@ impl<const N: usize> Targets<N> {
             let slot = type_slot(target.id);
             plan.next[i] = plan.head[slot];
             plan.head[slot] = i as u16 + 1;
-            plan.bits |= 1 << slot;
+            plan.bits |= Store::seen_bit(target.id);
             plan.any_connection_scoped |= plan.connection_scoped[i];
         }
         plan
@@ -262,52 +262,79 @@ impl Extensions {
             return;
         }
         let store = self.store();
-        if store.may_contain(targets.bits) {
-            let egress_id = TypeId::of::<Egress<Self>>();
-            let ingress_id = TypeId::of::<Ingress<Self>>();
-            let chunks = store.entries.chunks();
-            // Read after the chunks (see `AppendOnlyVec::push_tagged`): every entry they
-            // yield has its bit in here.
-            let has_wrappers = store.has_wrappers();
-            for chunk in chunks.rev() {
-                for ext in chunk.iter().rev() {
-                    let current = *rank;
+        match store.reach(targets.bits) {
+            Reach::Skip => {}
+            Reach::Wrappers(wrappers) => {
+                for ext in wrappers {
+                    // A wrapper takes a rank like any entry, keeping ranks in scan order.
                     *rank += 1;
+                    if let Some(inner) = Self::wrapped(ext) {
+                        inner.get_many_erased_ranked(targets, out, rank, remaining, past_boundary);
+                        if *remaining == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+            Reach::Scan => {
+                let egress_id = TypeId::of::<Egress<Self>>();
+                let ingress_id = TypeId::of::<Ingress<Self>>();
+                let chunks = store.entries.chunks();
+                // Read after the chunks (see `AppendOnlyVec::push_tagged`): every entry they
+                // yield has its bit in here.
+                let has_wrappers = store.has_wrappers();
+                for chunk in chunks.rev() {
+                    for ext in chunk.iter().rev() {
+                        let current = *rank;
+                        *rank += 1;
 
-                    // Most entries are none of the targets: their slot has none.
-                    let mut target = targets.head[type_slot(ext.type_id)];
-                    while target != 0 {
-                        let i = usize::from(target) - 1;
-                        if out[i].is_none()
-                            && ext.type_id == targets.ids[i]
-                            && !(past_boundary && targets.connection_scoped[i])
+                        // Most entries are none of the targets: their slot has none.
+                        let mut target = targets.head[type_slot(ext.erased_type_id())];
+                        while target != 0 {
+                            let i = usize::from(target) - 1;
+                            if out[i].is_none()
+                                && ext.erased_type_id() == targets.ids[i]
+                                && !(past_boundary && targets.connection_scoped[i])
+                            {
+                                out[i] = Some((ext, current));
+                                *remaining -= 1;
+
+                                if *remaining == 0 {
+                                    return;
+                                }
+                            }
+                            target = targets.next[i];
+                        }
+
+                        if !has_wrappers {
+                            continue;
+                        }
+                        if ext.erased_type_id() == egress_id
+                            && let Some(eg) = ext.downcast_ref::<Egress<Self>>()
                         {
-                            out[i] = Some((ext, current));
-                            *remaining -= 1;
-
+                            eg.0.get_many_erased_ranked(
+                                targets,
+                                out,
+                                rank,
+                                remaining,
+                                past_boundary,
+                            );
                             if *remaining == 0 {
                                 return;
                             }
-                        }
-                        target = targets.next[i];
-                    }
-
-                    if !has_wrappers {
-                        continue;
-                    }
-                    if ext.type_id == egress_id
-                        && let Some(eg) = ext.downcast_ref::<Egress<Self>>()
-                    {
-                        eg.0.get_many_erased_ranked(targets, out, rank, remaining, past_boundary);
-                        if *remaining == 0 {
-                            return;
-                        }
-                    } else if ext.type_id == ingress_id
-                        && let Some(ig) = ext.downcast_ref::<Ingress<Self>>()
-                    {
-                        ig.0.get_many_erased_ranked(targets, out, rank, remaining, past_boundary);
-                        if *remaining == 0 {
-                            return;
+                        } else if ext.erased_type_id() == ingress_id
+                            && let Some(ig) = ext.downcast_ref::<Ingress<Self>>()
+                        {
+                            ig.0.get_many_erased_ranked(
+                                targets,
+                                out,
+                                rank,
+                                remaining,
+                                past_boundary,
+                            );
+                            if *remaining == 0 {
+                                return;
+                            }
                         }
                     }
                 }

@@ -9,6 +9,7 @@ use crate::std::sync::Arc;
 use crate::{
     Layer, Service,
     extensions::{Extension, ExtensionsRef},
+    futures::FutureExt as _,
 };
 use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
 
@@ -141,13 +142,17 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn`, so the returned future does not also keep the input.
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         if self.overwrite {
             input.extensions().insert_arc(self.value.clone());
         } else {
             input.extensions().get_arc_or_insert(|| self.value.clone());
         }
-        self.inner.serve(input).await
+        self.inner.serve(input)
     }
 }
 
@@ -243,10 +248,17 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
-        let res = self.inner.serve(input).await?;
-        res.extensions().insert_arc(self.value.clone());
-        Ok(res)
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the input nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        self.inner.serve(input).map(move |res| {
+            let res = res?;
+            res.extensions().insert_arc(self.value.clone());
+            Ok(res)
+        })
     }
 }
 

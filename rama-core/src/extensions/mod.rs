@@ -31,7 +31,13 @@
 //! assert_eq!(ext.get_ref::<MyExt>(), Some(&MyExt(5)));
 //! ```
 
-use core::{any::TypeId, fmt};
+use core::{
+    any::{Any, TypeId},
+    fmt,
+    mem::ManuallyDrop,
+    ptr,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+};
 
 pub use rama_macros::{Extension, ExtensionsRef, FromExtensions};
 use rama_utils::collections::AppendOnlyVec;
@@ -51,10 +57,9 @@ pub use extension::{
 };
 pub use get_many::{FromExtensionsGroup, GetManyArc, GetManyRef, Target, TargetPlan, Targets};
 pub use refs::{ExtensionsMut, ExtensionsRef};
-use store::{Node, Store, type_bit};
+use store::{Node, Reach, Store};
 pub use wrappers::{Egress, Ingress};
 
-#[derive(Clone)]
 /// A type map of protocol extensions.
 ///
 /// [`Extension`]s are internally stored in a type erased [`Arc`]. Since values
@@ -81,7 +86,56 @@ pub use wrappers::{Egress, Ingress};
 /// [`ExtensionScope::Connection`] types stop there instead of resolving a fact
 /// about the parent connection, see [`Extension::scope`].
 pub struct Extensions {
-    node: Arc<Node>,
+    /// The level, from [`Arc::into_raw`]. Null for a level made by [`Self::new`]
+    /// until it first stores an entry or is cloned, reading as [`EMPTY`] till then.
+    // Safety invariant: null, or one strong count of an `Arc<Node>` this handle
+    // owns. Once non-null it does not change until the handle drops.
+    node: AtomicPtr<Node>,
+}
+
+/// What a level without storage of its own reads as. Never written: entries
+/// only go into a level that [`Extensions::node_or_alloc`] returned.
+static EMPTY: Node = Node {
+    view_of: None,
+    parent: None,
+    connection_boundary: false,
+    entries: Store {
+        entries: AppendOnlyVec::new(),
+        wrappers: AtomicUsize::new(0),
+    },
+};
+
+// `AtomicPtr` would make the handle `Send + Sync` for any `Node`; the shared
+// level is what has to be.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Node>();
+};
+
+impl Clone for Extensions {
+    fn clone(&self) -> Self {
+        // Both handles have to see what either stores: the level needs its storage now.
+        let node = self.node_ptr_or_alloc();
+        // SAFETY: `increment_strong_count` needs a pointer from `Arc::into_raw` of an
+        // `Arc<Node>` with a strong count kept alive meanwhile: `node` is the one this
+        // handle owns (type invariant). The new handle owns the count added here.
+        unsafe { Arc::increment_strong_count(node) };
+        Self {
+            node: AtomicPtr::new(node),
+        }
+    }
+}
+
+impl Drop for Extensions {
+    fn drop(&mut self) {
+        let node = *self.node.get_mut();
+        if !node.is_null() {
+            // SAFETY: `Arc::from_raw` needs a pointer from `Arc::into_raw` of an
+            // `Arc<Node>`, here the strong count this handle owns (type invariant),
+            // released once as the handle drops.
+            drop(unsafe { Arc::from_raw(node) });
+        }
+    }
 }
 
 impl Default for Extensions {
@@ -94,8 +148,71 @@ impl Extensions {
     /// Create an empty [`Extensions`] store with no parent.
     #[inline(always)]
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_parent(None, false)
+    pub const fn new() -> Self {
+        Self {
+            node: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// A handle owning one strong count of `node`.
+    #[inline(always)]
+    fn from_arc(node: Arc<Node>) -> Self {
+        Self {
+            node: AtomicPtr::new(Arc::into_raw(node).cast_mut()),
+        }
+    }
+
+    /// This level: [`EMPTY`] while it has no storage of its own.
+    #[inline(always)]
+    fn node(&self) -> &Node {
+        let node = self.node.load(Ordering::Acquire);
+        if node.is_null() {
+            &EMPTY
+        } else {
+            // SAFETY: a non-null `node` is a strong count this handle owns (type
+            // invariant), so the `Node` outlives the borrow of `self`.
+            unsafe { &*node }
+        }
+    }
+
+    /// This level, given storage of its own first if it had none.
+    #[inline(always)]
+    fn node_or_alloc(&self) -> &Node {
+        // SAFETY: `node_ptr_or_alloc` returns the strong count this handle owns
+        // (type invariant), so the `Node` outlives the borrow of `self`.
+        unsafe { &*self.node_ptr_or_alloc() }
+    }
+
+    #[inline(always)]
+    fn node_ptr_or_alloc(&self) -> *mut Node {
+        let node = self.node.load(Ordering::Acquire);
+        if node.is_null() {
+            self.alloc_node()
+        } else {
+            node
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_node(&self) -> *mut Node {
+        let fresh = ManuallyDrop::new(Self::with_parent(None, false));
+        let fresh = fresh.node.load(Ordering::Relaxed);
+        match self.node.compare_exchange(
+            ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(installed) => {
+                // Another thread stored first: its level stays, ours is still empty.
+                drop(Self {
+                    node: AtomicPtr::new(fresh),
+                });
+                installed
+            }
+        }
     }
 
     #[inline(always)]
@@ -129,27 +246,38 @@ impl Extensions {
         // SAFETY: `init_in_place` needs `entries` valid for writes and aligned: a
         // field of the `Node` slot (P). Nothing there is dropped.
         unsafe { AppendOnlyVec::init_in_place(entries) };
+        // SAFETY: as for `view_of`: P.
+        let wrappers = unsafe { &raw mut (*node).entries.wrappers };
+        // SAFETY: as for `view_of.write`: P.
+        unsafe { wrappers.write(AtomicUsize::new(0)) };
         // SAFETY: `Arc::from_raw` needs a pointer from `Arc::<U>::into_raw` with `U`
         // of `Node`'s size and alignment (P, `U = MaybeUninit<Node>`), and the value
         // valid for `Node`: every field is written above except the inline entry
         // storage of `entries`, which is `MaybeUninit` and may stay uninitialized.
         // Takes over the one strong count `into_raw` released.
         let node = unsafe { Arc::from_raw(node) };
-        Self { node }
+        Self::from_arc(node)
     }
 
     /// The entries of this level.
     #[inline(always)]
     fn store(&self) -> &Store {
-        match &self.node.view_of {
-            None => &self.node.entries,
-            Some(owner) => &owner.node.entries,
+        self.node().store()
+    }
+
+    /// The entries of this level, to store into.
+    #[inline(always)]
+    fn store_or_alloc(&self) -> &Store {
+        let node = self.node_or_alloc();
+        match &node.view_of {
+            None => &node.entries,
+            Some(owner) => &owner.node_or_alloc().entries,
         }
     }
 
     /// The handle of the level that owns the entries of this one.
     fn owner(&self) -> &Self {
-        self.node.view_of.as_ref().unwrap_or(self)
+        self.node().view_of.as_ref().unwrap_or(self)
     }
 
     /// Snapshot the current entries and connection boundaries, sharing stored values.
@@ -158,7 +286,7 @@ impl Extensions {
     pub fn snapshot(&self) -> Self {
         let snapshot = Self::with_parent(
             self.parent().map(Self::snapshot),
-            self.node.connection_boundary,
+            self.node().connection_boundary,
         );
         snapshot.extend(self);
         snapshot
@@ -203,21 +331,14 @@ impl Extensions {
     /// Whether this level was created by [`Self::fork_connection`].
     #[inline(always)]
     fn is_connection_boundary(&self) -> bool {
-        self.node.connection_boundary
-    }
-
-    /// Whether a lookup of `T` stops at this level instead of continuing into
-    /// the parent chain.
-    #[inline(always)]
-    fn ends_scope_of<T: Extension>(&self) -> bool {
-        T::scope().is_connection() && self.is_connection_boundary()
+        self.node().connection_boundary
     }
 
     /// The parent [`Extensions`] this blob was forked from, if any.
     #[inline(always)]
     #[must_use]
     pub fn parent(&self) -> Option<&Self> {
-        self.node.parent.as_ref()
+        self.node().parent.as_ref()
     }
 
     /// The extensions of the parent connection: the parent of the nearest
@@ -262,7 +383,7 @@ impl Extensions {
     }
 
     fn view_over(&self, base: &Self, connection_defaults_pending: bool) -> Self {
-        let boundary = self.node.connection_boundary;
+        let boundary = self.node().connection_boundary;
         let splice = connection_defaults_pending && boundary;
         let parent = match self.parent() {
             Some(parent) => parent.view_over(base, connection_defaults_pending && !boundary),
@@ -275,14 +396,12 @@ impl Extensions {
         } else {
             parent
         };
-        Self {
-            node: Arc::new(Node {
-                view_of: Some(self.owner().clone()),
-                parent: Some(parent),
-                connection_boundary: boundary && !splice,
-                entries: Store::default(),
-            }),
-        }
+        Self::from_arc(Arc::new(Node {
+            view_of: Some(self.owner().clone()),
+            parent: Some(parent),
+            connection_boundary: boundary && !splice,
+            entries: Store::default(),
+        }))
     }
 
     // The connection-scoped entries of `base` a connection lookup on it reaches,
@@ -295,7 +414,7 @@ impl Extensions {
         }
         for entry in base.store().entries.iter() {
             if entry.scope().is_connection() {
-                self.store().push(entry.clone());
+                self.store_or_alloc().push(entry.clone());
             }
         }
     }
@@ -307,17 +426,28 @@ impl Extensions {
     /// If the value you are inserting is an `Arc<T>`, prefer using
     /// [`Self::insert_arc`] to prevent the double indirection of storing
     /// an `Arc<Arc<T>>`.
+    ///
+    /// An [`Egress`] or [`Ingress`] of the level the newest entry already wraps
+    /// in the same way is not stored again: no lookup could tell the two apart.
     pub fn insert<T: Extension>(&self, val: T) -> &T {
+        let store = self.store_or_alloc();
+        if (TypeId::of::<T>() == TypeId::of::<Egress<Self>>()
+            || TypeId::of::<T>() == TypeId::of::<Ingress<Self>>())
+            && let Some((idx, newest)) = Self::newest_if_same_wrapper(store, &val)
+            && let Some(newest) = newest.downcast_ref::<T>()
+        {
+            // Its pusher may not have indexed it yet: lookups after this return see it.
+            store.index_wrapper(idx);
+            return newest;
+        }
         let extension = TypeErasedExtension::new(val);
-        let idx = self
-            .store()
-            .push_with_bit(extension, Store::seen_bit_of::<T>());
+        let idx = store.push_with_bit(extension, Store::seen_bit_of::<T>());
 
         #[expect(
             clippy::unwrap_used,
             reason = "`downcast_ref` can only be none if TypeId doesn't match, but we just inserted this type"
         )]
-        self.store().entries[idx].downcast_ref::<T>().unwrap()
+        store.entries[idx].downcast_ref::<T>().unwrap()
     }
 
     /// Insert a type `Arc<T>` into this [`Extensions]` store.
@@ -328,20 +458,19 @@ impl Extensions {
     /// need a cloned `Arc<T>` prefer using [`Self::insert()`]
     pub fn insert_arc<T: Extension>(&self, val: Arc<T>) -> Arc<T> {
         let extension = TypeErasedExtension::new_arc(val);
-        let idx = self
-            .store()
-            .push_with_bit(extension, Store::seen_bit_of::<T>());
+        let store = self.store_or_alloc();
+        let idx = store.push_with_bit(extension, Store::seen_bit_of::<T>());
 
         #[expect(
             clippy::unwrap_used,
             reason = "`cloned_downcast` can only be none if TypeId doesn't match, but we just inserted this type"
         )]
-        self.store().entries[idx].cloned_downcast::<T>().unwrap()
+        store.entries[idx].cloned_downcast::<T>().unwrap()
     }
 
     /// Insert an already erased extension, retaining its original type identity.
     pub fn insert_erased(&self, extension: TypeErasedExtension) {
-        self.store().push(extension);
+        self.store_or_alloc().push(extension);
     }
 
     /// Extend this [`Extensions`] store with the other [`Extensions`].
@@ -349,7 +478,7 @@ impl Extensions {
     /// The other [`Extensions`]s will be appended behind the current ones
     pub fn extend(&self, other: &Self) {
         for ext in other.store().entries.iter() {
-            self.store().push(ext.clone());
+            self.store_or_alloc().push(ext.clone());
         }
     }
 
@@ -374,7 +503,7 @@ impl Extensions {
         }
         for entry in other.store().entries.iter() {
             if !past_boundary || !entry.scope().is_connection() {
-                self.store().push(entry.clone());
+                self.store_or_alloc().push(entry.clone());
             }
         }
     }
@@ -401,7 +530,7 @@ impl Extensions {
             .entries
             .iter()
             .rev()
-            .any(|item| item.type_id == type_id)
+            .any(|item| item.erased_type_id() == type_id)
     }
 
     #[must_use]
@@ -448,7 +577,7 @@ impl Extensions {
             .entries
             .iter()
             .rev()
-            .find(|item| item.type_id == type_id)
+            .find(|item| item.erased_type_id() == type_id)
             .and_then(|ext| ext.downcast_ref())
     }
 
@@ -464,41 +593,124 @@ impl Extensions {
             .and_then(TypeErasedExtension::cloned_downcast)
     }
 
+    /// The newest entry of `store` and its index, if it is a wrapper of the same kind and
+    /// level as `val`.
+    fn newest_if_same_wrapper<'a>(
+        store: &'a Store,
+        val: &dyn Any,
+    ) -> Option<(usize, &'a TypeErasedExtension)> {
+        let idx = store.entries.len().checked_sub(1)?;
+        let newest = store.entries.get(idx)?;
+        let (stored, inserted) = if newest.erased_type_id() == TypeId::of::<Egress<Self>>() {
+            (
+                newest.downcast_ref::<Egress<Self>>()?.0.level_ptr(),
+                val.downcast_ref::<Egress<Self>>()?.0.level_ptr(),
+            )
+        } else if newest.erased_type_id() == TypeId::of::<Ingress<Self>>() {
+            (
+                newest.downcast_ref::<Ingress<Self>>()?.0.level_ptr(),
+                val.downcast_ref::<Ingress<Self>>()?.0.level_ptr(),
+            )
+        } else {
+            return None;
+        };
+        // A level without storage yet has no identity to compare.
+        (!stored.is_null() && stored == inserted).then_some((idx, newest))
+    }
+
+    /// The storage of this level, null while it has none, see [`Self::node`].
+    #[inline(always)]
+    fn level_ptr(&self) -> *const Node {
+        self.node.load(Ordering::Acquire)
+    }
+
+    /// The level an [`Egress`] or [`Ingress`] entry wraps, `None` for any other entry.
+    #[inline(always)]
+    fn wrapped(ext: &TypeErasedExtension) -> Option<&Self> {
+        if ext.erased_type_id() == TypeId::of::<Egress<Self>>() {
+            ext.downcast_ref::<Egress<Self>>().map(|eg| &eg.0)
+        } else if ext.erased_type_id() == TypeId::of::<Ingress<Self>>() {
+            ext.downcast_ref::<Ingress<Self>>().map(|ig| &ig.0)
+        } else {
+            None
+        }
+    }
+
     /// The entry [`Self::get_ref`] and [`Self::get_arc`] resolve `T` to, see
     /// [`Self::get_ref`] for the search order.
+    #[inline(always)]
     fn find<T: Extension>(&self) -> Option<&TypeErasedExtension> {
         let target = TypeId::of::<T>();
-        let egress_id = TypeId::of::<Egress<Self>>();
-        let ingress_id = TypeId::of::<Ingress<Self>>();
-        let store = self.store();
-        if store.may_contain(type_bit(target)) {
-            let chunks = store.entries.chunks();
-            // Read after the chunks (see `AppendOnlyVec::push_tagged`).
-            let has_wrappers = store.has_wrappers();
-            for chunk in chunks.rev() {
-                for ext in chunk.iter().rev() {
-                    if ext.type_id == target {
-                        return Some(ext);
-                    } else if has_wrappers
-                        && ext.type_id == egress_id
-                        && let Some(eg) = ext.downcast_ref::<Egress<Self>>()
-                        && let Some(found) = eg.0.find::<T>()
-                    {
-                        return Some(found);
-                    } else if has_wrappers
-                        && ext.type_id == ingress_id
-                        && let Some(ig) = ext.downcast_ref::<Ingress<Self>>()
-                        && let Some(found) = ig.0.find::<T>()
-                    {
-                        return Some(found);
-                    }
+        self.find_erased(target, Store::seen_bit(target), T::scope().is_connection())
+    }
+
+    /// [`Self::find`] for the type with this [`TypeId`] and [`Store::seen_bit`].
+    ///
+    /// Not generic, and with the rare paths outlined: lookups are frequent and
+    /// most levels are skipped by their filter, so the walk itself is kept small.
+    fn find_erased(
+        &self,
+        target: TypeId,
+        bit: usize,
+        connection_scoped: bool,
+    ) -> Option<&TypeErasedExtension> {
+        let mut level = self;
+        loop {
+            let node = level.node();
+            let store = node.store();
+            let found = match store.reach(bit) {
+                Reach::Skip => None,
+                Reach::Wrappers(wrappers) => {
+                    Self::find_in_wrappers(wrappers, target, bit, connection_scoped)
+                }
+                Reach::Scan => Self::find_in_level(store, target, bit, connection_scoped),
+            };
+            if found.is_some() {
+                return found;
+            }
+            // The level ends the scope of the type, see `Extension::scope`.
+            if connection_scoped && node.connection_boundary {
+                return None;
+            }
+            level = node.parent.as_ref()?;
+        }
+    }
+
+    #[inline(never)]
+    fn find_in_wrappers(
+        wrappers: store::IndexedWrappers<'_>,
+        target: TypeId,
+        bit: usize,
+        connection_scoped: bool,
+    ) -> Option<&TypeErasedExtension> {
+        wrappers
+            .filter_map(Self::wrapped)
+            .find_map(|inner| inner.find_erased(target, bit, connection_scoped))
+    }
+
+    #[inline(never)]
+    fn find_in_level(
+        store: &Store,
+        target: TypeId,
+        bit: usize,
+        connection_scoped: bool,
+    ) -> Option<&TypeErasedExtension> {
+        let chunks = store.entries.chunks();
+        // Read after the chunks (see `AppendOnlyVec::push_tagged`).
+        let has_wrappers = store.has_wrappers();
+        for chunk in chunks.rev() {
+            for ext in chunk.iter().rev() {
+                if ext.erased_type_id() == target {
+                    return Some(ext);
+                } else if has_wrappers
+                    && let Some(found) = Self::wrapped(ext)
+                        .and_then(|inner| inner.find_erased(target, bit, connection_scoped))
+                {
+                    return Some(found);
                 }
             }
         }
-        if self.ends_scope_of::<T>() {
-            return None;
-        }
-        self.parent().and_then(Self::find::<T>)
+        None
     }
 
     /// Raw flat [`Self::get_arc`]: returns the most recently inserted `T`
@@ -511,7 +723,7 @@ impl Extensions {
             .entries
             .iter()
             .rev()
-            .find(|item| item.type_id == type_id)
+            .find(|item| item.erased_type_id() == type_id)
             .and_then(|ext| ext.cloned_downcast())
     }
 
@@ -583,7 +795,7 @@ impl Extensions {
         self.store()
             .entries
             .iter()
-            .find(|item| item.type_id == type_id)
+            .find(|item| item.erased_type_id() == type_id)
             .and_then(|ext| ext.downcast_ref())
     }
 
@@ -595,7 +807,7 @@ impl Extensions {
         self.store()
             .entries
             .iter()
-            .find(|item| item.type_id == type_id)
+            .find(|item| item.erased_type_id() == type_id)
             .and_then(|ext| ext.cloned_downcast())
     }
 
@@ -611,7 +823,7 @@ impl Extensions {
             .entries
             .iter()
             .rev()
-            .filter(move |item| item.type_id == type_id)
+            .filter(move |item| item.erased_type_id() == type_id)
             .filter_map(TypeErasedExtension::downcast_ref::<T>)
     }
 
@@ -627,7 +839,7 @@ impl Extensions {
             .entries
             .iter()
             .rev()
-            .filter(move |item| item.type_id == type_id)
+            .filter(move |item| item.erased_type_id() == type_id)
             .filter_map(TypeErasedExtension::cloned_downcast::<T>)
     }
 
@@ -679,17 +891,17 @@ impl Extensions {
         let ingress_id = TypeId::of::<Ingress<Self>>();
         let local = self.store().entries.iter().rev().flat_map(
             move |ext| -> Box<dyn Iterator<Item = &T> + '_> {
-                if ext.type_id == target {
+                if ext.erased_type_id() == target {
                     match ext.downcast_ref::<T>() {
                         Some(v) => Box::new(core::iter::once(v)),
                         None => Box::new(core::iter::empty()),
                     }
-                } else if ext.type_id == egress_id {
+                } else if ext.erased_type_id() == egress_id {
                     match ext.downcast_ref::<Egress<Self>>() {
                         Some(e) => e.0.iter_ref_inner::<T>(),
                         None => Box::new(core::iter::empty()),
                     }
-                } else if ext.type_id == ingress_id {
+                } else if ext.erased_type_id() == ingress_id {
                     match ext.downcast_ref::<Ingress<Self>>() {
                         Some(i) => i.0.iter_ref_inner::<T>(),
                         None => Box::new(core::iter::empty()),
@@ -714,17 +926,17 @@ impl Extensions {
         let ingress_id = TypeId::of::<Ingress<Self>>();
         let local = self.store().entries.iter().rev().flat_map(
             move |ext| -> Box<dyn Iterator<Item = Arc<T>> + '_> {
-                if ext.type_id == target {
+                if ext.erased_type_id() == target {
                     match ext.cloned_downcast::<T>() {
                         Some(v) => Box::new(core::iter::once(v)),
                         None => Box::new(core::iter::empty()),
                     }
-                } else if ext.type_id == egress_id {
+                } else if ext.erased_type_id() == egress_id {
                     match ext.downcast_ref::<Egress<Self>>() {
                         Some(e) => e.0.iter_arc_inner::<T>(),
                         None => Box::new(core::iter::empty()),
                     }
-                } else if ext.type_id == ingress_id {
+                } else if ext.erased_type_id() == ingress_id {
                     match ext.downcast_ref::<Ingress<Self>>() {
                         Some(i) => i.0.iter_arc_inner::<T>(),
                         None => Box::new(core::iter::empty()),
@@ -797,7 +1009,7 @@ impl Extensions {
 impl fmt::Debug for Extensions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Extensions");
-        s.field("connection_boundary", &self.node.connection_boundary);
+        s.field("connection_boundary", &self.node().connection_boundary);
         if let Some(parent) = self.parent() {
             s.field("parent", parent);
         }
@@ -807,7 +1019,7 @@ impl fmt::Debug for Extensions {
                 .store()
                 .entries
                 .iter()
-                .map(|e| &e.value)
+                .map(TypeErasedExtension::debug_value)
                 .collect::<Vec<_>>(),
         );
 
@@ -983,6 +1195,53 @@ mod tests {
         let ext = Extensions::new();
         ext.insert_arc(Arc::new(WorkerId(99)));
         assert_eq!(ext.get_ref::<WorkerId>(), Some(&WorkerId(99)));
+    }
+
+    #[test]
+    fn a_clone_of_a_new_level_shares_what_either_stores() {
+        let ext = Extensions::new();
+        let clone = ext.clone();
+        ext.insert(RetryBudget(1));
+        clone.insert(WorkerId(2));
+        assert_eq!(clone.get_ref::<RetryBudget>(), Some(&RetryBudget(1)));
+        assert_eq!(ext.get_ref::<WorkerId>(), Some(&WorkerId(2)));
+    }
+
+    #[test]
+    fn a_fork_of_a_new_level_sees_later_parent_entries() {
+        let parent = Extensions::new();
+        let child = parent.fork();
+        parent.insert(RetryBudget(7));
+        assert_eq!(child.get_ref::<RetryBudget>(), Some(&RetryBudget(7)));
+        assert!(child.parent().is_some());
+    }
+
+    #[test]
+    fn a_new_level_reads_as_empty() {
+        let ext = Extensions::new();
+        assert!(!ext.contains::<RetryBudget>());
+        assert!(ext.parent().is_none());
+        assert_eq!(ext.iter_ref::<RetryBudget>().count(), 0);
+        assert!(ext.snapshot().get_ref::<RetryBudget>().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn first_inserts_racing_on_a_new_level_all_land() {
+        for _ in 0..64 {
+            let ext = Extensions::new();
+            std::thread::scope(|s| {
+                for i in 0..4 {
+                    let ext = &ext;
+                    s.spawn(move || {
+                        ext.insert(WorkerId(i));
+                    });
+                }
+            });
+            let mut seen: Vec<_> = ext.iter_ref::<WorkerId>().map(|w| w.0).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 1, 2, 3]);
+        }
     }
 
     #[test]
@@ -1820,9 +2079,12 @@ mod tests {
     #[test]
     fn views_of_views_share_one_owner() {
         fn assert_views_own_nothing(ext: &Extensions) {
-            if let Some(owner) = &ext.node.view_of {
-                assert!(owner.node.view_of.is_none(), "view of a view");
-                assert!(ext.node.entries.entries.is_empty(), "view has own entries");
+            if let Some(owner) = &ext.node().view_of {
+                assert!(owner.node().view_of.is_none(), "view of a view");
+                assert!(
+                    ext.node().entries.entries.is_empty(),
+                    "view has own entries"
+                );
             }
             if let Some(parent) = ext.parent() {
                 assert_views_own_nothing(parent);
@@ -1931,6 +2193,110 @@ mod tests {
         assert_eq!(request.get_ref::<Filler<10>>(), Some(&Filler::<10>(10)));
         assert!(request.egress().is_some());
         assert!(request.ingress().is_none());
+    }
+
+    #[test]
+    fn rewrapping_the_newest_wrapped_level_stores_nothing() {
+        let conn = Extensions::new();
+        conn.insert(Filler::<9>(9));
+        let request = Extensions::new();
+        request.insert(Egress(conn.clone()));
+        request.insert(Egress(conn.clone()));
+        assert_eq!(request.iter_ref::<Egress<Extensions>>().count(), 1);
+
+        // a different kind of wrapper, or an entry in between, is stored
+        request.insert(Ingress(conn.clone()));
+        request.insert(Filler::<10>(10));
+        request.insert(Egress(conn.clone()));
+        assert_eq!(request.iter_ref::<Egress<Extensions>>().count(), 2);
+        assert_eq!(request.iter_ref::<Ingress<Extensions>>().count(), 1);
+
+        // levels without storage are distinct levels
+        let bare = Extensions::new();
+        bare.insert(Egress(Extensions::new()));
+        bare.insert(Egress(Extensions::new()));
+        assert_eq!(bare.iter_ref::<Egress<Extensions>>().count(), 2);
+
+        // a fork of the wrapped level is another level
+        request.insert(Egress(conn.fork()));
+        assert_eq!(request.iter_ref::<Egress<Extensions>>().count(), 3);
+        assert_eq!(request.get_ref::<Filler<9>>(), Some(&Filler::<9>(9)));
+    }
+
+    #[test]
+    fn the_newest_wrapper_wins_when_only_wrappers_can_match() {
+        let (older, newer) = (Extensions::new(), Extensions::new());
+        older.insert(Filler::<9>(1));
+        newer.insert(Filler::<9>(2));
+        let request = Extensions::new();
+        request.insert(Egress(older));
+        request.insert(Ingress(newer));
+
+        assert_eq!(request.get_ref::<Filler<9>>(), Some(&Filler::<9>(2)));
+        let mut out = [None; 1];
+        request.get_many_erased(&[Target::of::<Filler<9>>()], &mut out);
+        assert_eq!(
+            out[0].and_then(|(e, _)| e.downcast_ref::<Filler<9>>()),
+            Some(&Filler::<9>(2))
+        );
+    }
+
+    #[test]
+    fn wrappers_beyond_the_indexed_positions_are_found() {
+        let request = Extensions::new();
+        let first = Extensions::new();
+        first.insert(Filler::<10>(10));
+        request.insert(Egress(first));
+        for _ in 0..usize::BITS {
+            request.insert(Egress(Extensions::new()));
+        }
+        let last = Extensions::new();
+        last.insert(Filler::<9>(9));
+        request.insert(Ingress(last));
+
+        assert_eq!(request.get_ref::<Filler<9>>(), Some(&Filler::<9>(9)));
+        assert_eq!(request.get_ref::<Filler<10>>(), Some(&Filler::<10>(10)));
+        assert!(request.get_ref::<Filler<11>>().is_none());
+    }
+
+    #[test]
+    fn lookups_see_the_wrappers_inserted_on_other_threads() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        const WRITERS: usize = 4;
+        // together past the positions the wrapper index has bits for
+        const PER_WRITER: usize = 18;
+
+        let ext = Extensions::new();
+        let done: [AtomicUsize; WRITERS] = core::array::from_fn(|_| AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (ext, done) = (&ext, &done);
+                scope.spawn(move || {
+                    for i in 0..PER_WRITER {
+                        let wrapped = Extensions::new();
+                        FILLERS[writer * PER_WRITER + i](&wrapped, 0);
+                        ext.insert(Egress(wrapped));
+                        done[writer].store(i + 1, Ordering::Release);
+                    }
+                });
+            }
+            loop {
+                let inserted: [usize; WRITERS] =
+                    core::array::from_fn(|w| done[w].load(Ordering::Acquire));
+                for (writer, inserted) in inserted.iter().enumerate() {
+                    for i in 0..*inserted {
+                        assert!(
+                            FILLER_FINDERS[writer * PER_WRITER + i](&ext),
+                            "writer {writer} wrapper {i} was done but is not found"
+                        );
+                    }
+                }
+                if inserted.iter().all(|n| *n == PER_WRITER) {
+                    break;
+                }
+            }
+        });
     }
 
     // A model of the documented semantics, independent of the storage: every

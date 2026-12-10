@@ -1,5 +1,6 @@
 use core::any::TypeId;
 use core::hash::{Hash, Hasher};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rama_utils::collections::AppendOnlyVec;
 
@@ -19,6 +20,17 @@ pub(super) struct Node {
     /// [`Extensions::fork_connection`].
     pub(super) connection_boundary: bool,
     pub(super) entries: Store,
+}
+
+impl Node {
+    /// The entries of this level: those of the level it is a view of, if any.
+    #[inline(always)]
+    pub(super) fn store(&self) -> &Store {
+        match &self.view_of {
+            None => &self.entries,
+            Some(owner) => &owner.node().entries,
+        }
+    }
 }
 
 /// Entries an [`Extensions`] level holds without allocating storage of its
@@ -41,13 +53,21 @@ const SPILL_BIN_OFFSET: u32 = 4;
 #[derive(Default)]
 pub(super) struct Store {
     pub(super) entries: AppendOnlyVec<TypeErasedExtension, INLINE_ENTRIES, SPILL_BIN_OFFSET>,
+    /// Where the [`Egress`] and [`Ingress`] wrappers are among the entries:
+    /// bit `i` for entry `i`, and [`WRAPPERS_UNINDEXED`] once one sits past
+    /// the other bits. A bit is set only after its entry is published.
+    pub(super) wrappers: AtomicUsize,
 }
+
+/// Bit of [`Store::wrappers`] that marks a wrapper at a position it has no
+/// bit for, which leaves scanning the entries as the only way to find it.
+const WRAPPERS_UNINDEXED: usize = 1 << (usize::BITS - 1);
 
 /// Bit of the [`Store`] filter reserved for [`Egress`] and [`Ingress`] wrappers.
 ///
-/// Lookups recurse into these wrappers, so a level holding one can never be
-/// skipped, whatever the requested type. They get their own bit rather than a
-/// [`type_bit`] so this holds without any per-type bookkeeping.
+/// Lookups recurse into these wrappers, so a level holding one is never
+/// skipped whole: a lookup that misses its other entries still visits the
+/// wrappers, through [`Store::wrappers`] where it can.
 const WRAPPER_BIT: usize = 1 << (usize::BITS - 1);
 
 /// Number of slots a [`TypeId`] can hash to: every bit of the [`Store`]
@@ -89,7 +109,7 @@ pub(super) fn type_slot(id: TypeId) -> usize {
 
 /// The bit a [`TypeId`] sets in the [`Store`] filter, never [`WRAPPER_BIT`].
 #[inline(always)]
-pub(super) fn type_bit(id: TypeId) -> usize {
+fn type_bit(id: TypeId) -> usize {
     1 << type_slot(id)
 }
 
@@ -102,8 +122,10 @@ impl Store {
         Self::seen_bit(TypeId::of::<T>())
     }
 
+    /// The bit of the filter that an entry with this [`TypeId`] sets, also
+    /// the bit a lookup for it checks.
     #[inline(always)]
-    fn seen_bit(id: TypeId) -> usize {
+    pub(super) fn seen_bit(id: TypeId) -> usize {
         if id == TypeId::of::<Egress<Extensions>>() || id == TypeId::of::<Ingress<Extensions>>() {
             WRAPPER_BIT
         } else {
@@ -112,14 +134,38 @@ impl Store {
     }
 
     pub(super) fn push(&self, extension: TypeErasedExtension) -> usize {
-        let bit = Self::seen_bit(extension.type_id);
+        let bit = Self::seen_bit(extension.erased_type_id());
         self.push_with_bit(extension, bit)
     }
 
     /// Push an entry whose [`Self::seen_bit`] is already known.
     #[inline(always)]
     pub(super) fn push_with_bit(&self, extension: TypeErasedExtension, bit: usize) -> usize {
-        self.entries.push_tagged(extension, bit)
+        let idx = self.entries.push_tagged(extension, bit);
+        if bit == WRAPPER_BIT {
+            self.index_wrapper(idx);
+        }
+        idx
+    }
+
+    #[cold]
+    pub(super) fn index_wrapper(&self, idx: usize) {
+        let bit = if idx < usize::BITS as usize - 1 {
+            1 << idx
+        } else {
+            WRAPPERS_UNINDEXED
+        };
+        // `Release`: a reader that sees the bit also sees the entry published.
+        self.wrappers.fetch_or(bit, Ordering::Release);
+    }
+
+    /// The wrapper entries of this level, newest first, or `None` if finding
+    /// them takes a scan of the entries. A wrapper still being pushed may be
+    /// left out, as if pushed after this call.
+    #[inline(always)]
+    pub(super) fn indexed_wrappers(&self) -> Option<IndexedWrappers<'_>> {
+        let mask = self.wrappers.load(Ordering::Acquire);
+        (mask & WRAPPERS_UNINDEXED == 0).then_some(IndexedWrappers { store: self, mask })
     }
 
     /// Whether this level holds an [`Egress`] or [`Ingress`] wrapper. Read it
@@ -130,10 +176,54 @@ impl Store {
         self.entries.tags() & WRAPPER_BIT != 0
     }
 
-    /// Whether a lookup for `targets` (the OR of their [`type_bit`]s) has to
-    /// scan this level: false only if it can hold neither of them nor a wrapper.
+    /// What a lookup for `targets` (the OR of their [`Self::seen_bit`]s) has to look
+    /// at in this level.
     #[inline(always)]
-    pub(super) fn may_contain(&self, targets: usize) -> bool {
-        self.entries.tags() & (targets | WRAPPER_BIT) != 0
+    pub(super) fn reach(&self, targets: usize) -> Reach<'_> {
+        let tags = self.entries.tags();
+        if tags & targets != 0 {
+            Reach::Scan
+        } else if tags & WRAPPER_BIT == 0 {
+            Reach::Skip
+        } else {
+            match self.indexed_wrappers() {
+                Some(wrappers) => Reach::Wrappers(wrappers),
+                None => Reach::Scan,
+            }
+        }
+    }
+}
+
+/// See [`Store::reach`].
+pub(super) enum Reach<'a> {
+    /// The level holds none of the targets and no wrapper.
+    Skip,
+    /// The level holds none of the targets, only (maybe) these wrappers.
+    Wrappers(IndexedWrappers<'a>),
+    /// Any entry of the level may be a target or a wrapper.
+    Scan,
+}
+
+/// The entries [`Store::wrappers`] points at, newest first.
+pub(super) struct IndexedWrappers<'a> {
+    store: &'a Store,
+    mask: usize,
+}
+
+impl<'a> Iterator for IndexedWrappers<'a> {
+    type Item = &'a TypeErasedExtension;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.mask != 0 {
+            let idx = (usize::BITS - 1 - self.mask.leading_zeros()) as usize;
+            self.mask &= !(1 << idx);
+            // Published before its bit was set (`Store::index_wrapper`), so
+            // `get` only misses it if that ordering were broken.
+            if let Some(entry) = self.store.entries.get(idx) {
+                return Some(entry);
+            }
+        }
+        None
     }
 }
