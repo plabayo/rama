@@ -2,6 +2,7 @@ use crate::{
     Service,
     error::BoxError,
     extensions::{Extensions, ExtensionsRef},
+    futures::{FutureExt as _, future::Either},
     http::{
         Request, Response, client::proxy::HttpForwardRoute,
         layer::remove_header::remove_proxy_auth_request_headers,
@@ -92,7 +93,12 @@ where
     type Output = Response;
     type Error = BoxError;
 
-    async fn serve(&self, mut request: Request<Body>) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the request nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        mut request: Request<Body>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         match self {
             Self::Origin { conn } => {
                 // A Proxy-Authorization field belongs to an HTTP proxy hop. This connection
@@ -100,9 +106,11 @@ where
                 // already open. Inside EasyHttpWebClient its ConnectionEgress already keeps
                 // the field off this connection; this guards the connector on its own.
                 remove_proxy_auth_request_headers(request.headers_mut());
-                conn.serve(request).await.map_err(Into::into)
+                Either::Left(conn.serve(request).map(|result| result.map_err(Into::into)))
             }
-            Self::Forward { conn } => conn.serve(request).await.map_err(Into::into),
+            Self::Forward { conn } => {
+                Either::Right(conn.serve(request).map(|result| result.map_err(Into::into)))
+            }
         }
     }
 }
