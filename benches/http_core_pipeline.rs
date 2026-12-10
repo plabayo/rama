@@ -28,10 +28,18 @@ fn main() {
     divan::main();
 }
 
-const PIPELINED_REQUESTS: usize = 16;
-
+// Retain the original depth-16 series for historical comparisons.
 #[divan::bench]
 fn hello_world_16(b: divan::Bencher) {
+    pipeline(b, 16);
+}
+
+#[divan::bench(args = [1, 4, 32])]
+fn pipeline_depth(b: divan::Bencher, requests: usize) {
+    pipeline(b, requests);
+}
+
+fn pipeline(b: divan::Bencher, requests: usize) {
     let (_until_tx, until_rx) = oneshot::channel::<()>();
 
     let addr = {
@@ -76,7 +84,7 @@ fn hello_world_16(b: divan::Bencher) {
     };
 
     let mut pipelined_reqs = Vec::new();
-    for _ in 0..PIPELINED_REQUESTS {
+    for _ in 0..requests {
         pipelined_reqs.extend_from_slice(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     }
 
@@ -86,19 +94,23 @@ fn hello_world_16(b: divan::Bencher) {
             .unwrap();
         let mut buf = Vec::new();
         tcp.read_to_end(&mut buf).unwrap() - "connection: close\r\n".len()
-    } * PIPELINED_REQUESTS;
+    } * requests;
 
     let mut tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut buf = [0u8; 8192];
 
     let bytes_per_iter = (pipelined_reqs.len() + total_bytes) as u64;
-    let b = b.counter(divan::counter::BytesCount::u8(bytes_per_iter as usize));
+    let b = b
+        .counter(divan::counter::ItemsCount::new(requests))
+        .counter(divan::counter::BytesCount::u8(bytes_per_iter as usize));
     b.bench_local(|| {
         tcp.write_all(&pipelined_reqs).unwrap();
         let mut sum = 0;
         while sum < total_bytes {
-            sum += tcp.read(&mut buf).unwrap();
+            let read = tcp.read(&mut buf).unwrap();
+            assert_ne!(read, 0, "server closed before all responses arrived");
+            sum += read;
         }
         assert_eq!(sum, total_bytes);
     });

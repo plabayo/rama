@@ -838,6 +838,11 @@ required-features = ["http-full"]
 harness = false
 
 [[bench]]
+name = "ws_echo"
+required-features = ["ws"]
+harness = false
+
+[[bench]]
 name = "ws_write"
 required-features = ["http-full"]
 harness = false

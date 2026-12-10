@@ -108,6 +108,23 @@ fn http1_parallel_x10_res_10mb(b: divan::Bencher) {
 
 const HTTP2_MAX_WINDOW: u32 = u32::MAX >> 1;
 
+/// Concurrent streams on one warm connection. Keep the loopback client on its
+/// own runtime so a server-side scheduler profile excludes load generation.
+/// Both TCP endpoints use TCP_NODELAY for these small replies.
+/// With the dial9 feature, DIAL9_ENABLED and DIAL9_TRACE_DIR control recording.
+#[divan::bench(args = [1, 8, 32])]
+fn http2_multiplexed_small_response(b: divan::Bencher, streams: u32) {
+    let builder = rama::rt::blocking::RuntimeBuilder::new().with_worker_threads(2);
+    #[cfg(feature = "dial9")]
+    let builder = builder.with_dial9_from_env();
+    let server = builder.try_build().expect("server runtime");
+    opts()
+        .http2()
+        .parallel(streams)
+        .response_body(&[42; 128])
+        .bench_with_server(b, Some(&server));
+}
+
 #[divan::bench]
 fn http2_consecutive_x1_empty(b: divan::Bencher) {
     opts().http2().bench(b)
@@ -293,6 +310,10 @@ impl Opts {
     }
 
     fn bench(self, b: divan::Bencher) {
+        self.bench_with_server(b, None);
+    }
+
+    fn bench_with_server(self, b: divan::Bencher, server: Option<&rama::rt::blocking::Runtime>) {
         use std::sync::Arc;
         // Create a runtime of current thread.
         let rt = Arc::new(
@@ -310,7 +331,10 @@ impl Opts {
             req_len
         };
 
-        let addr = spawn_server(&rt, &self);
+        let addr = match server {
+            Some(server) => server.block_on_task(spawn_server(self.clone(), true)),
+            None => rt.block_on(spawn_server(self.clone(), false)),
+        };
 
         enum Client {
             Http1(Mutex<rama::http::core::client::conn::http1::SendRequest<BoxedBody>>),
@@ -320,6 +344,9 @@ impl Opts {
         let client = rt.block_on(async {
             if self.http2 {
                 let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                if server.is_some() {
+                    tcp.set_nodelay(true).unwrap();
+                }
                 let tcp = ServiceInput::new(tcp);
                 let (tx, conn) = {
                     let mut builder =
@@ -402,13 +429,19 @@ impl Opts {
                 res.status()
             );
             let mut body = res.into_body();
+            let mut received = 0;
             while let Some(frame) = body.frame().await {
-                frame.expect("read response body frame");
+                if let Ok(data) = frame.expect("read response body frame").into_data() {
+                    received += data.len();
+                }
             }
+            assert_eq!(received, self.response_body.len());
         };
 
         let bytes_per_iter = (req_len + self.response_body.len() as u64) * self.parallel_cnt as u64;
-        let b = b.counter(divan::counter::BytesCount::u8(bytes_per_iter as usize));
+        let b = b
+            .counter(divan::counter::ItemsCount::new(self.parallel_cnt))
+            .counter(divan::counter::BytesCount::u8(bytes_per_iter as usize));
 
         if self.parallel_cnt == 1 {
             b.bench_local(|| {
@@ -428,17 +461,18 @@ impl Opts {
     }
 }
 
-fn spawn_server(rt: &tokio::runtime::Runtime, opts: &Opts) -> SocketAddr {
+async fn spawn_server(opts: Opts, nodelay: bool) -> SocketAddr {
     let addr = "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap();
 
-    let listener = rt.block_on(async { TcpListener::bind(&addr).await.unwrap() });
+    let listener = TcpListener::bind(addr).await.unwrap();
 
     let addr = listener.local_addr().unwrap();
     let body = opts.response_body;
-    let opts = opts.clone();
-    rt.spawn(async move {
-        _ = &opts;
+    rama::rt::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
+            if nodelay {
+                sock.set_nodelay(true).unwrap();
+            }
             let sock = ServiceInput::new(sock);
             let service = RamaHttpService::new(service_fn(move |req: Request| async move {
                 let mut req_body = req.into_body();
@@ -450,7 +484,7 @@ fn spawn_server(rt: &tokio::runtime::Runtime, opts: &Opts) -> SocketAddr {
                 Ok(Response::new(Body::from(body)))
             }));
             if opts.http2 {
-                tokio::spawn({
+                rama::rt::spawn({
                     let mut builder =
                         rama::http::core::server::conn::http2::Builder::new(WeakScope::detached())
                             .with_adaptive_window(opts.http2_adaptive_window);
@@ -463,7 +497,7 @@ fn spawn_server(rt: &tokio::runtime::Runtime, opts: &Opts) -> SocketAddr {
                     builder.serve_connection(sock, service)
                 });
             } else {
-                tokio::spawn(
+                rama::rt::spawn(
                     rama::http::core::server::conn::http1::Builder::new()
                         .serve_connection(sock, service),
                 );

@@ -585,7 +585,7 @@ use HttpVersion::{Http1 as H1, Http2 as H2};
 use LoadMode::{Forward, MitmRelay, Reverse, ReverseH3, Tunnel};
 use Workload::{Large, Small, WebSocket};
 
-const LOAD_MATRIX: [LoadParameters; 32] = [
+const LOAD_MATRIX: [LoadParameters; 34] = [
     load(Forward, H1, Small, 1, 1),
     load(Forward, H1, Small, 64, 1),
     load(Forward, H1, Small, 64, 16),
@@ -612,11 +612,13 @@ const LOAD_MATRIX: [LoadParameters; 32] = [
     load(Reverse, H2, Small, 64, 1),
     load(Reverse, H2, Small, 64, 16),
     load(Reverse, H2, Small, 256, 16),
+    load(Reverse, H2, Large, 64, 1),
     load(Reverse, H2, Large, 64, 16),
     load(ReverseH3, H2, Small, 1, 1),
     load(ReverseH3, H2, Small, 64, 1),
     load(ReverseH3, H2, Small, 64, 16),
     load(ReverseH3, H2, Small, 256, 16),
+    load(ReverseH3, H2, Large, 64, 1),
     load(ReverseH3, H2, Large, 64, 16),
 ];
 
