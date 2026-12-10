@@ -2533,6 +2533,8 @@ impl<C: transport::Connection> Driver<C> {
                 if !ordered {
                     self.write_initial_control(&mut control).await?;
                 }
+                // One registration for the stream's lifetime, not one per wait.
+                let mut stopped = pin!(control.stopped());
                 loop {
                     let next = {
                         let mut state = self.shared.state.lock();
@@ -2576,7 +2578,7 @@ impl<C: transport::Connection> Driver<C> {
                     } else {
                         tokio::select! {
                             _ = self.shared.control_ready.notified() => (),
-                            _ = control.stopped() => return Err(Error::connection(Code::H3_CLOSED_CRITICAL_STREAM, "control stream stopped")),
+                            _ = &mut stopped => return Err(Error::connection(Code::H3_CLOSED_CRITICAL_STREAM, "control stream stopped")),
                         }
                     }
                 }

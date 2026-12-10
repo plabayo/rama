@@ -1,5 +1,6 @@
 use rama_core::bytes::Bytes;
 use rama_core::extensions::{Extensions, ExtensionsRef, Ingress};
+use rama_core::futures::FutureExt as _;
 use rama_core::telemetry::tracing::{Instrument, trace_root_span};
 use rama_core::{Service, error::BoxError};
 use rama_http::StreamingBody;
@@ -28,7 +29,13 @@ where
     type Output = Response;
     type Error = Infallible;
 
-    async fn serve(&self, req: Request<ReqBody>) -> Result<Response, Infallible> {
+    // Not an `async fn` but a map of the inner future: the request is handed to
+    // the inner service up front, so the returned future keeps neither it nor a
+    // second copy of the inner future in its state.
+    fn serve(
+        &self,
+        req: Request<ReqBody>,
+    ) -> impl Future<Output = Result<Response, Infallible>> + Send + '_ {
         let body_limit = req
             .extensions()
             .get_ref::<Ingress<Extensions>>()
@@ -57,19 +64,21 @@ where
             network.protocol.version = version_as_protocol_version(req.version()),
         );
 
-        let serve = |req| async move {
-            let response = self.svc.serve(req).instrument(span).await?.into_response();
-            Ok(match body_limit.and_then(|limit| limit.response()) {
-                Some(limit) => response.map(|body| Body::new(Limited::new(body, limit))),
-                None => response,
+        let serve = move |req| {
+            self.svc.serve(req).instrument(span).map(move |response| {
+                let response = response?.into_response();
+                Ok(match body_limit.and_then(|limit| limit.response()) {
+                    Some(limit) => response.map(|body| Body::new(Limited::new(body, limit))),
+                    None => response,
+                })
             })
         };
         #[cfg(feature = "dial9")]
         {
-            rama_http::layer::dial9::observe_request("http.server", req, serve).await
+            rama_http::layer::dial9::observe_request("http.server", req, serve)
         }
         #[cfg(not(feature = "dial9"))]
-        serve(req).await
+        serve(req)
     }
 }
 

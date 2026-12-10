@@ -267,3 +267,20 @@ async fn locally_detected_connection_error_is_never_refused() {
     assert!(cause.is_go_away() && cause.is_library(), "got: {err:?}");
     assert!(!err.is_refused(), "processed: {err:?}");
 }
+
+/// An abrupt shutdown closes the connection before streams already read but
+/// not yet accepted are handed out.
+#[tokio::test]
+async fn abrupt_shutdown_hands_out_no_queued_stream() {
+    let (client, mut origin, _conn) = connect().await;
+    let _first = send(&client, "GET", "");
+    let _second = send(&client, "GET", "");
+    // Both heads reach the origin's transport before it reads.
+    sleep(Duration::from_millis(50)).await;
+    let _accepted = next_stream(&mut origin).await;
+    origin.abrupt_shutdown(Reason::NO_ERROR);
+    let next = timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap();
+    assert!(next.is_none(), "queued stream handed out: {next:?}");
+}

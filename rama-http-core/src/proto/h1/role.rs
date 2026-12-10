@@ -1529,11 +1529,7 @@ fn header_slots(bytes: &[u8], max: usize) -> usize {
     let mut lines = 0;
     let mut start = 0;
     let mut content = false;
-    let newlines = bytes
-        .iter()
-        .enumerate()
-        .filter_map(|(at, byte)| (*byte == b'\n').then_some(at));
-    for end in newlines {
+    for end in memchr::memchr_iter(b'\n', bytes) {
         let line = &bytes[start..end];
         start = end + 1;
         let empty = line.is_empty() || line == b"\r";

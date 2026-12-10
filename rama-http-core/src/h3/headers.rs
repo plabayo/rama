@@ -324,9 +324,12 @@ pub(crate) fn request_head(
         .transpose()
         .map_err(|_error| malformed("invalid authority"))?;
     // The URI grammar's reg-name, raw UTF-8 included, as on HTTP/1 and HTTP/2.
-    if let Some(authority) = authority {
-        received_authority(authority).ok_or(malformed("invalid authority"))?;
-    }
+    let mut received = match authority {
+        Some(authority) => {
+            Some(received_authority(authority).ok_or(malformed("invalid authority"))?)
+        }
+        None => None,
+    };
     let mut asterisk_scheme = None;
     let uri = if method == Method::CONNECT && protocol.is_none() {
         if fields.scheme.is_some() || fields.path.is_some() || fields.authority.is_none() {
@@ -365,28 +368,21 @@ pub(crate) fn request_head(
         if path == "*" {
             asterisk_scheme = Some(scheme.clone());
         }
-        let mut uri = if path == "*" {
+        if path == "*" {
             Uri::parse("*").map_err(|_error| malformed("invalid asterisk target"))?
         } else if path.is_empty() {
-            Uri::default().without_path()
-        } else {
-            // The graceful parser, as on HTTP/1 and HTTP/2: peers send unescaped targets.
-            let uri = Uri::parse(path).map_err(|_error| malformed("invalid request path"))?;
-            // :path carries only the path and query (RFC 9114 §4.3.1).
-            if uri.scheme().is_some() || uri.authority().is_some() {
-                return Err(malformed("invalid request path"));
-            }
-            uri.without_fragment()
-        };
-        if path != "*" {
-            if let Some(authority) = authority {
-                uri.set_authority(
-                    received_authority(authority).ok_or(malformed("invalid authority"))?,
-                );
+            let mut uri = Uri::default().without_path();
+            if let Some(authority) = received.take() {
+                uri.set_authority(authority);
             }
             uri.set_scheme(scheme);
+            uri
+        } else {
+            // The graceful parser, as on HTTP/1 and HTTP/2: peers send unescaped targets.
+            // :path carries only the path and query (RFC 9114 §4.3.1).
+            Uri::from_origin_form_parts(path, Some(scheme), received.take())
+                .map_err(|_error| malformed("invalid request path"))?
         }
-        uri
     };
     let mut request = Request::new(());
     *request.method_mut() = method;

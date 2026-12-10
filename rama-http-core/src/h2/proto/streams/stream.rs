@@ -5,7 +5,6 @@ use super::*;
 use rama_core::extensions::Extensions;
 use rama_core::telemetry::tracing::{self, warn};
 use rama_http_types::conn::HttpOrigin;
-use rama_net::extensions::StreamMultiplexed;
 use std::fmt;
 use std::task::{Context, Waker};
 use std::time::Instant;
@@ -226,7 +225,7 @@ impl Stream {
         id: StreamId,
         init_send_window: WindowSize,
         init_recv_window: WindowSize,
-        connection_extensions: &Extensions,
+        stream_parent: &Extensions,
     ) -> Result<Self, Reason> {
         let mut send_flow = FlowControl::new();
         let mut recv_flow = FlowControl::new();
@@ -252,11 +251,8 @@ impl Stream {
             return Err(reason);
         }
 
-        // Create extensions for this specific stream
-        let extensions = connection_extensions.fork();
-        extensions.insert(StreamMultiplexed {
-            by: "rama-http-core::h2::stream",
-        });
+        // This stream's own level, below the connection's shared stream parent.
+        let extensions = stream_parent.fork();
 
         Ok(Self {
             id,

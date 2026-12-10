@@ -640,6 +640,14 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<(Request<RecvStream>, SendResponse<B>), crate::h2::Error>>> {
+        // Streams the last drive read go out first, so the replies made in between
+        // share the write of the next drive; a connection closing now drives that first.
+        if !self.connection.closes_now()
+            && let Some(accepted) = self.next_accepted()
+        {
+            return Poll::Ready(Some(Ok(accepted)));
+        }
+
         // Always try to advance the internal state. Getting Pending also is
         // needed to allow this function to return Pending.
         if self.poll_closed(cx)?.is_ready() {
@@ -648,18 +656,23 @@ where
             return Poll::Ready(None);
         }
 
-        if let Some(inner) = self.connection.next_incoming() {
-            tracing::trace!("received incoming");
-            let (head, _) = inner.take_request().into_parts();
-            let body = RecvStream::new(FlowControl::new(inner.clone_to_opaque()));
-
-            let request = Request::from_parts(head, body);
-            let respond = SendResponse { inner };
-
-            return Poll::Ready(Some(Ok((request, respond))));
+        // A connection closing now hands out no further stream, also while its close
+        // is still being written.
+        if self.connection.closes_now() {
+            return Poll::Pending;
         }
+        match self.next_accepted() {
+            Some(accepted) => Poll::Ready(Some(Ok(accepted))),
+            None => Poll::Pending,
+        }
+    }
 
-        Poll::Pending
+    fn next_accepted(&mut self) -> Option<(Request<RecvStream>, SendResponse<B>)> {
+        let inner = self.connection.next_incoming()?;
+        tracing::trace!("received incoming");
+        let (head, _) = inner.take_request().into_parts();
+        let body = RecvStream::new(FlowControl::new(inner.clone_to_opaque()));
+        Some((Request::from_parts(head, body), SendResponse { inner }))
     }
 
     rama_utils::macros::generate_set_and_with! {
@@ -2090,8 +2103,6 @@ impl proto::Peer for Peer {
         stream_id: StreamId,
         extensions: Extensions,
     ) -> Result<Self::Poll, Error> {
-        let mut b = Request::builder_with_extensions(extensions);
-
         macro_rules! malformed {
             ($($arg:tt)*) => {{
                 tracing::debug!($($arg)*);
@@ -2099,22 +2110,16 @@ impl proto::Peer for Peer {
             }}
         }
 
-        b = b.version(Version::HTTP_2);
-
-        let is_connect;
-        let is_options;
-        if let Some(method) = pseudo.method {
-            is_connect = method == Method::CONNECT;
-            is_options = method == Method::OPTIONS;
-            b = b.method(method);
-        } else {
+        let Some(method) = pseudo.method else {
             malformed!("malformed headers: missing method");
-        }
+        };
+        let is_connect = method == Method::CONNECT;
+        let is_options = method == Method::OPTIONS;
 
         let has_protocol = if let Some(protocol) = pseudo.protocol {
             if is_connect {
                 // Assert that we have the right type.
-                b = b.extension::<ext::Protocol>(protocol);
+                extensions.insert::<ext::Protocol>(protocol);
             } else {
                 malformed!("malformed headers: :protocol on non-CONNECT request");
             }
@@ -2235,34 +2240,17 @@ impl proto::Peer for Peer {
                 }
                 uri
             }
-            // origin-form: parse the path/query, then graft the typed authority and scheme.
-            Some(path) => {
-                let mut uri = match uri::Uri::parse(path) {
-                    // A fragment is never on the wire, as on HTTP/1 and HTTP/3.
-                    Ok(uri) => uri.without_fragment(),
-                    Err(why) => {
-                        malformed!("malformed headers: malformed path ({:?}): {}", path, why)
-                    }
-                };
-                // RFC 9113 §8.3.1: `:path` carries only the path/query of the
-                // target — the scheme and authority have their own pseudo-headers
-                // and MUST NOT appear here. Reject absolute-form values such as
-                // `https://evil/x`, which would otherwise inject an
-                // attacker-chosen authority when `:authority` is absent.
-                if uri.scheme().is_some() || uri.authority().is_some() {
-                    malformed!(
-                        "malformed headers: :path must be origin-form, not absolute-form ({:?})",
-                        path
-                    );
+            // origin-form, with the typed authority and scheme beside it. RFC 9113
+            // §8.3.1: `:path` carries only the path/query of the target; an
+            // absolute-form value such as `https://evil/x` would inject an
+            // attacker-chosen authority when `:authority` is absent, and is refused.
+            // A fragment is never on the wire, as on HTTP/1 and HTTP/3.
+            Some(path) => match uri::Uri::from_origin_form_parts(path, scheme, authority) {
+                Ok(uri) => uri,
+                Err(why) => {
+                    malformed!("malformed headers: malformed path ({:?}): {}", path, why)
                 }
-                if let Some(authority) = authority {
-                    uri.set_authority(authority);
-                }
-                if let Some(scheme) = scheme {
-                    uri.set_scheme(scheme);
-                }
-                uri
-            }
+            },
             // authority-form (CONNECT).
             None => match authority {
                 // The authority is already parsed; build the authority-form URI
@@ -2275,17 +2263,17 @@ impl proto::Peer for Peer {
             },
         };
 
-        b = b.uri(uri);
-
-        let mut request = match b.body(()) {
+        // Fields are set in place: a builder chain moves the request head at every step.
+        let mut request = match Request::builder_with_extensions(extensions).body(()) {
             Ok(request) => request,
             Err(e) => {
-                // TODO: Should there be more specialized handling for different
-                // kinds of errors
                 proto_err!(stream: "error building request: {}; stream={:?}", e, stream_id);
                 return Err(Error::library_reset(stream_id, Reason::PROTOCOL_ERROR));
             }
         };
+        *request.method_mut() = method;
+        *request.uri_mut() = uri;
+        *request.version_mut() = Version::HTTP_2;
 
         if let Some(scheme) = asterisk_scheme {
             request.extensions().insert(scheme);

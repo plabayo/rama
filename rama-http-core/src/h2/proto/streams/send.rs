@@ -7,7 +7,14 @@ use crate::h2::proto::{self, Error, Initiator, PeerSettingsState};
 
 use rama_core::bytes::Buf;
 use rama_core::telemetry::tracing;
-use rama_http_types::proto::h2::frame::{self, Reason};
+use rama_http_types::{
+    header::{
+        TE,
+        hop_by_hop::{is_connection_specific_header, is_te_trailers},
+        is_valid_h2_h3_field_value,
+    },
+    proto::h2::frame::{self, Reason},
+};
 use tokio::io::AsyncWrite;
 
 use std::cmp::Ordering;
@@ -88,30 +95,21 @@ impl Send {
     }
 
     fn check_headers(fields: &rama_http_types::HeaderMap) -> Result<(), UserError> {
-        // RFC 9113 Section 8.2.1: a field value must not contain NUL, CR or LF,
-        // or start or end with SP or HTAB. Checked constructors allow outer
-        // whitespace for HTTP/1, so validate again at the HTTP/2 boundary.
-        if fields.ordered_iter().any(|(_, value)| {
-            !rama_http_types::header::is_valid_h2_h3_field_value(value.as_bytes())
-        }) {
-            tracing::debug!("invalid HTTP/2 header field value found");
-            return Err(UserError::MalformedHeaders);
-        }
-
-        // RFC 9113 Section 8.2.2: Connection-Specific Header Fields.
-        if rama_http_types::header::hop_by_hop::CONNECTION_SPECIFIC_HEADERS
-            .into_iter()
-            .any(|name| fields.contains_key(name))
-        {
-            tracing::debug!("illegal connection-specific headers found");
-            return Err(UserError::MalformedHeaders);
-        } else if fields
-            .get_all(rama_http_types::header::TE)
-            .iter()
-            .any(|te| !rama_http_types::header::hop_by_hop::is_te_trailers(te.as_bytes()))
-        {
-            tracing::debug!("illegal connection-specific headers found");
-            return Err(UserError::MalformedHeaders);
+        for (name, value) in fields.ordered_iter() {
+            // RFC 9113 Section 8.2.1: a field value must not contain NUL, CR or LF,
+            // or start or end with SP or HTAB. Checked constructors allow outer
+            // whitespace for HTTP/1, so validate again at the HTTP/2 boundary.
+            if !is_valid_h2_h3_field_value(value.as_bytes()) {
+                tracing::debug!("invalid HTTP/2 header field value found");
+                return Err(UserError::MalformedHeaders);
+            }
+            // RFC 9113 Section 8.2.2: Connection-Specific Header Fields.
+            if is_connection_specific_header(name)
+                || name == TE && !is_te_trailers(value.as_bytes())
+            {
+                tracing::debug!("illegal connection-specific headers found");
+                return Err(UserError::MalformedHeaders);
+            }
         }
         Ok(())
     }
