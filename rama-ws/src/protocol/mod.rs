@@ -34,7 +34,7 @@ mod tests;
 
 use crate::protocol::{
     frame::{
-        Frame, FrameCodec, FrameMasking, Utf8Bytes,
+        Frame, FrameCodec, FrameMasking, OutChunk, Utf8Bytes,
         coding::{CloseCode, OpCode, OpCodeControl, OpCodeData},
     },
     message::{IncompleteMessage, IncompleteMessageType},
@@ -433,11 +433,6 @@ impl<Stream> WebSocket<Stream> {
         }
     }
 
-    /// Consumes the `WebSocket` and returns the underlying stream.
-    pub(crate) fn into_inner(self) -> Stream {
-        self.socket
-    }
-
     /// Returns a shared reference to the inner stream.
     pub fn get_ref(&self) -> &Stream {
         &self.socket
@@ -458,10 +453,6 @@ impl<Stream> WebSocket<Stream> {
     /// Read the configuration.
     pub fn get_config(&self) -> &WebSocketConfig {
         self.context.get_config()
-    }
-
-    pub(crate) fn role(&self) -> Role {
-        self.context.role
     }
 
     /// Check if it is possible to read messages.
@@ -495,7 +486,23 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     /// [`flush`](Self::flush) to drive the reply to the close frame until [`ProtocolError::Io`] (close)
     /// is returned. Once that happens it is safe to drop the underlying connection.
     pub fn read(&mut self) -> Result<Message, ProtocolError> {
-        self.context.read(&mut self.socket)
+        let mut write = true;
+        loop {
+            let need = match self.context.read_step(write)? {
+                Progress::Done(message) => return Ok(message),
+                Progress::Needs(need) => need,
+            };
+            match self.transport(need) {
+                Ok(()) => write |= need == TransportNeed::Read,
+                // A reply the stream cannot take yet waits: read on, and try it again later.
+                Err(ProtocolError::Io(err))
+                    if need != TransportNeed::Read && err.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    write = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Writes and immediately flushes a message.
@@ -540,7 +547,8 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     ///   (consider these fatal except for WouldBlock).
     /// - [`ProtocolError::Io`] if your message size is bigger than the configured max message size.
     pub fn write(&mut self, message: Message) -> Result<(), ProtocolError> {
-        self.context.write(&mut self.socket, message)
+        self.context.write(message)?;
+        self.drive(WebSocketContext::write_step)
     }
 
     /// Flush writes.
@@ -548,7 +556,8 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     /// Ensures all messages previously passed to [`write`](Self::write) and automatic
     /// queued pong responses are written & flushed into the underlying stream.
     pub fn flush(&mut self) -> Result<(), ProtocolError> {
-        self.context.flush(&mut self.socket)
+        self.context.require_transport_flush();
+        self.drive(WebSocketContext::flush_step)
     }
 
     /// Close the connection.
@@ -573,11 +582,69 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     /// It is thus safe to drop the underlying connection as soon as [`ProtocolError::Io`] (close)
     /// is returned from [`read`](Self::read) or [`flush`](Self::flush).
     pub fn close(&mut self, code: Option<CloseFrame>) -> Result<(), ProtocolError> {
-        self.context.close(&mut self.socket, code)
+        self.context.close(code)?;
+        self.flush()
+    }
+
+    /// Runs a write operation of the context until it is done.
+    fn drive(
+        &mut self,
+        mut step: impl FnMut(&mut WebSocketContext) -> Result<Progress<()>, ProtocolError>,
+    ) -> Result<(), ProtocolError> {
+        loop {
+            match step(&mut self.context)? {
+                Progress::Done(()) => return Ok(()),
+                Progress::Needs(need) => self.transport(need)?,
+            }
+        }
+    }
+
+    /// Performs one transport operation the context needs.
+    fn transport(&mut self, need: TransportNeed) -> Result<(), ProtocolError> {
+        let result = match need {
+            TransportNeed::Read => self
+                .socket
+                .read(self.context.read_buf())
+                .map(|size| self.context.filled(size)),
+            TransportNeed::Write => match self.context.out_chunk() {
+                Some(chunk) => match chunk.write_to(&mut self.socket) {
+                    Ok(size) => return self.context.written(size),
+                    Err(err) => Err(err),
+                },
+                None => Ok(()),
+            },
+            TransportNeed::Flush => self.socket.flush().map(|()| self.context.flushed()),
+        };
+        result.map_err(|err| self.context.transport_error(err))
     }
 }
 
-/// A context for managing WebSocket stream.
+/// The transport operation a [`WebSocketContext`] waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportNeed {
+    /// Read received bytes into [`WebSocketContext::read_buf`].
+    Read,
+    /// Write [`WebSocketContext::out_chunk`].
+    Write,
+    /// Flush what was written.
+    Flush,
+}
+
+/// Where an operation of a [`WebSocketContext`] stands.
+#[derive(Debug)]
+pub enum Progress<T> {
+    /// The operation completed.
+    Done(T),
+    /// The operation goes on once the transport did what is needed.
+    Needs(TransportNeed),
+}
+
+/// The WebSocket protocol, without IO of its own (sans-IO).
+///
+/// A driver feeds it the bytes it reads ([`Self::read_buf`], [`Self::filled`]) and writes
+/// what it queues ([`Self::out_chunk`], [`Self::written`]), as the [`Progress`] of each
+/// operation asks. [`WebSocket`] drives it over blocking IO, and the async `AsyncWebSocket`
+/// over a non-blocking transport.
 #[derive(Debug)]
 pub struct WebSocketContext {
     #[cfg(feature = "dial9")]
@@ -596,9 +663,15 @@ pub struct WebSocketContext {
     incomplete: Option<IncompleteMessage>,
     /// Send in addition to regular messages E.g. "pong" or "close".
     additional_send: Option<Frame>,
-    /// True indicates there is an additional message (like a pong)
-    /// that failed to flush previously and we should try again.
-    unflushed_additional: bool,
+    /// A queued pong or close reply still has to be flushed.
+    flush_due: bool,
+    /// The queue grew past its write length and has to be written out.
+    write_due: bool,
+    /// Bytes were written since the transport last flushed, or an explicit flush
+    /// asked for a transport flush.
+    io_flush_due: bool,
+    /// The transport's receive side ended.
+    transport_ended: bool,
     /// The configuration for the websocket session.
     config: WebSocketConfig,
 }
@@ -644,9 +717,16 @@ impl WebSocketContext {
                 .map(|cfg| PerMessageDeflateState::new(role, cfg)),
             incomplete: None,
             additional_send: None,
-            unflushed_additional: false,
+            flush_due: false,
+            write_due: false,
+            io_flush_due: false,
+            transport_ended: false,
             config,
         }
+    }
+
+    pub(crate) fn role(&self) -> Role {
+        self.role
     }
 
     /// Change the configuration.
@@ -682,38 +762,95 @@ impl WebSocketContext {
         self.state.is_active()
     }
 
-    /// Read a message from the provided stream, if possible.
+    /// Room to read received bytes into; report how many arrived with [`Self::filled`].
+    pub fn read_buf(&mut self) -> &mut [u8] {
+        self.frame.read_buf()
+    }
+
+    /// Takes in `size` bytes read into [`Self::read_buf`]; `0` reports the end of the
+    /// transport's receive side.
+    pub fn filled(&mut self, size: usize) {
+        if size == 0 {
+            self.transport_ended = true;
+        } else {
+            self.frame.filled(size);
+        }
+    }
+
+    /// The queued bytes to write next, or `None` when nothing is queued. Report what the
+    /// transport took with [`Self::written`].
+    pub fn out_chunk(&mut self) -> Option<OutChunk<'_>> {
+        self.frame.out_chunk()
+    }
+
+    /// Drops the `size` bytes the transport took of the last [`Self::out_chunk`].
     ///
-    /// This function sends pong and close responses automatically.
-    /// However, it never blocks on write.
-    pub fn read<Stream>(&mut self, stream: &mut Stream) -> Result<Message, ProtocolError>
-    where
-        Stream: Read + Write,
-    {
-        let result = self.read_inner(stream);
+    /// `0` reports a transport that takes no more bytes.
+    pub fn written(&mut self, size: usize) -> Result<(), ProtocolError> {
+        self.io_flush_due = true;
+        self.frame.advance_out(size)
+    }
+
+    /// Makes the next [`Self::flush_step`] flush the transport, also with nothing
+    /// written since its last flush: an explicit flush reaches bytes the transport
+    /// holds of its own, such as a handshake response.
+    pub fn require_transport_flush(&mut self) {
+        self.io_flush_due = true;
+    }
+
+    /// Reports that the transport flushed what it was given.
+    pub fn flushed(&mut self) {
+        self.io_flush_due = false;
+    }
+
+    /// Turns an error of the transport into the [`ProtocolError`] it ends the
+    /// operation with.
+    pub fn transport_error(&mut self, error: io::Error) -> ProtocolError {
+        let error = ProtocolError::Io(error);
         #[cfg(feature = "dial9")]
         self.dial9
-            .read(&result, self.state == WebSocketState::Terminated);
+            .result(Err(&error), self.state == WebSocketState::Terminated);
+        error
+    }
+
+    /// Tells if queued messages still have to be written (or flushed) by [`Self::write_step`].
+    pub fn write_pending(&self) -> bool {
+        self.write_due || self.flush_due
+    }
+
+    /// Reads the next message, from the bytes [`Self::filled`] in.
+    ///
+    /// Queued replies to pings and closes go out first, when `write` allows it: pass `false`
+    /// once the transport could not take them, to read on and try them again later.
+    ///
+    /// When the peer closes the connection this returns the close message with its
+    /// optional close frame. Keep reading (or flushing) to drive the reply to it, until
+    /// [`ProtocolError::Io`] (close) is returned: it is then safe to drop the transport.
+    pub fn read_step(&mut self, write: bool) -> Result<Progress<Message>, ProtocolError> {
+        let result = self.read_step_inner(write);
+        #[cfg(feature = "dial9")]
+        match &result {
+            Ok(Progress::Done(message)) => self.dial9.read(
+                &Ok(message.clone()),
+                self.state == WebSocketState::Terminated,
+            ),
+            Ok(Progress::Needs(_)) => {}
+            Err(error) => self
+                .dial9
+                .result(Err(error), self.state == WebSocketState::Terminated),
+        }
         result
     }
 
-    fn read_inner<Stream: Read + Write>(
-        &mut self,
-        stream: &mut Stream,
-    ) -> Result<Message, ProtocolError> {
+    fn read_step_inner(&mut self, write: bool) -> Result<Progress<Message>, ProtocolError> {
         // Do not read from already closed connections.
         self.state.check_not_terminated()?;
 
         loop {
-            if self.additional_send.is_some() || self.unflushed_additional {
+            if self.additional_send.is_some() || self.flush_due {
                 // Since we may get ping or close, we need to reply to the messages even during read.
-                match self.flush(stream) {
-                    Ok(_) => {}
-                    Err(ProtocolError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
-                        // If blocked continue reading, but try again later
-                        self.unflushed_additional = true;
-                    }
-                    Err(err) => return Err(err),
+                if write && let Progress::Needs(need) = self.flush_step_inner()? {
+                    return Ok(Progress::Needs(need));
                 }
             } else if self.role == Role::Server && !self.state.can_read() {
                 self.state = WebSocketState::Terminated;
@@ -723,47 +860,43 @@ impl WebSocketContext {
                 )));
             }
 
-            // If we get here, either write blocks or we have nothing to write.
-            // Thus if read blocks, just let it return WouldBlock.
-            if let Some(message) = self.read_message_frame(stream)? {
+            let Some(frame) = self.read_frame()? else {
+                return Ok(Progress::Needs(TransportNeed::Read));
+            };
+            if let Some(message) = self.read_message_frame(frame)? {
                 trace!("Received message {message}");
-                return Ok(message);
+                return Ok(Progress::Done(message));
             }
         }
     }
 
-    /// Write a message to the provided stream.
+    /// Queues a message for the transport.
     ///
-    /// A subsequent call should be made to [`flush`](Self::flush) to flush writes.
+    /// Drive the write with [`Self::write_step`] once [`Self::write_pending`]: the queue is
+    /// written once it grows past [`WebSocketConfig::write_buffer_size`], and queued pong
+    /// and close replies are flushed right away.
     ///
-    /// In the event of stream write failure the message frame will be stored
-    /// in the write buffer and will try again on the next call to [`write`](Self::write)
-    /// or [`flush`](Self::flush).
+    /// Upon receiving ping messages this context queues pong replies automatically. You can
+    /// however send pong frames yourself, for a unidirectional heartbeat as described in
+    /// [RFC 6455](https://tools.ietf.org/html/rfc6455#section-5.5.3). A pong you write
+    /// replaces a queued automatic one.
     ///
-    /// If the write buffer would exceed the configured [`WebSocketConfig::max_write_buffer_size`]
-    /// [`Err(WriteBufferFull(msg_frame))`](ProtocolError::WriteBufferFull) is returned.
-    pub fn write<Stream>(
-        &mut self,
-        stream: &mut Stream,
-        message: Message,
-    ) -> Result<(), ProtocolError>
-    where
-        Stream: Read + Write,
-    {
+    /// # Errors
+    /// - [`ProtocolError::WriteBufferFull`], along with the passed message frame, if the queue
+    ///   would exceed [`WebSocketConfig::max_write_buffer_size`].
+    /// - [`ProtocolError::SendAfterClosing`] once a close frame was sent or received.
+    /// - [`ProtocolError::Io`] once the connection ended.
+    pub fn write(&mut self, message: Message) -> Result<(), ProtocolError> {
         #[cfg(feature = "dial9")]
         let size = self.dial9.message_size(&message);
-        let result = self.write_inner(stream, message);
+        let result = self.write_inner(message);
         #[cfg(feature = "dial9")]
         self.dial9
             .written(size, &result, self.state == WebSocketState::Terminated);
         result
     }
 
-    fn write_inner<Stream: Read + Write>(
-        &mut self,
-        stream: &mut Stream,
-        message: Message,
-    ) -> Result<(), ProtocolError> {
+    fn write_inner(&mut self, message: Message) -> Result<(), ProtocolError> {
         // When terminated, return AlreadyClosed.
         self.state.check_not_terminated()?;
 
@@ -810,84 +943,51 @@ impl WebSocketContext {
             Message::Ping(data) => Frame::ping(data),
             Message::Pong(data) => {
                 self.set_additional(Frame::pong(data));
-                // Note: user pongs can be user flushed so no need to flush here
-                return self._write(stream, None).map(drop);
+                // A pong you write is not flushed right away, unlike an automatic one.
+                return self.queue_additional(false);
             }
-            Message::Close(code) => return self.close(stream, code),
+            Message::Close(code) => return self.close(code),
             Message::Frame(f) => f,
         };
 
-        let should_flush = self._write(stream, Some(frame))?;
-        if should_flush {
-            self.flush(stream)?;
+        if self.buffer_frame(frame)? {
+            self.write_due = true;
         }
-        Ok(())
+        self.queue_additional(true)
     }
 
-    /// Flush writes.
-    ///
-    /// Ensures all messages previously passed to [`write`](Self::write) and automatically
-    /// queued pong responses are written & flushed into the `stream`.
-    #[inline]
-    pub fn flush<Stream>(&mut self, stream: &mut Stream) -> Result<(), ProtocolError>
-    where
-        Stream: Read + Write,
-    {
-        let result = (|| {
-            self._write(stream, None)?;
-            self.frame.write_out_buffer(stream)?;
-            stream.flush()?;
-            self.unflushed_additional = false;
-            Ok(())
-        })();
+    /// Writes the queue as far as [`Self::write`] made it due.
+    pub fn write_step(&mut self) -> Result<Progress<()>, ProtocolError> {
+        if self.write_due {
+            if self.frame.out_pending() {
+                return Ok(Progress::Needs(TransportNeed::Write));
+            }
+            self.write_due = false;
+        }
+        if self.flush_due {
+            return self.flush_step();
+        }
+        Ok(Progress::Done(()))
+    }
+
+    /// Writes and flushes all queued messages, automatic pong and close replies included.
+    pub fn flush_step(&mut self) -> Result<Progress<()>, ProtocolError> {
+        let result = self.flush_step_inner();
         #[cfg(feature = "dial9")]
-        self.dial9.result(
-            result.as_ref().map(|_| ()),
-            self.state == WebSocketState::Terminated,
-        );
+        match &result {
+            Ok(Progress::Needs(_)) => {}
+            Ok(Progress::Done(())) => self
+                .dial9
+                .result(Ok(()), self.state == WebSocketState::Terminated),
+            Err(error) => self
+                .dial9
+                .result(Err(error), self.state == WebSocketState::Terminated),
+        }
         result
     }
 
-    /// Writes any data in the out_buffer, `additional_send` and given `data`.
-    ///
-    /// Does **not** flush.
-    ///
-    /// Returns true if the write contents indicate we should flush immediately.
-    fn _write<Stream>(
-        &mut self,
-        stream: &mut Stream,
-        data: Option<Frame>,
-    ) -> Result<bool, ProtocolError>
-    where
-        Stream: Read + Write,
-    {
-        if let Some(data) = data {
-            self.buffer_frame(stream, data)?;
-        }
-
-        // Upon receipt of a Ping frame, an endpoint MUST send a Pong frame in
-        // response, unless it already received a Close frame. It SHOULD
-        // respond with Pong frame as soon as is practical. (RFC 6455)
-        let should_flush = if let Some(msg) = self.additional_send.take() {
-            trace!("Sending pong/close");
-            match self.buffer_frame(stream, msg) {
-                Err(ProtocolError::WriteBufferFull(msg)) => {
-                    // if an system message would exceed the buffer put it back in
-                    // `additional_send` for retry. Otherwise returning this error
-                    // may not make sense to the user, e.g. calling `flush`.
-                    if let Message::Frame(msg) = msg {
-                        self.set_additional(msg);
-                        false
-                    } else {
-                        unreachable!();
-                    }
-                }
-                Err(err) => return Err(err),
-                Ok(_) => true,
-            }
-        } else {
-            self.unflushed_additional
-        };
+    fn flush_step_inner(&mut self) -> Result<Progress<()>, ProtocolError> {
+        self.queue_additional(true)?;
 
         // If we're closing and there is nothing to send anymore, we should close the connection.
         if self.role == Role::Server && !self.state.can_read() {
@@ -897,84 +997,121 @@ impl WebSocketContext {
             // maximum segment lifetimes (2MSL), while there is no corresponding
             // server impact as a TIME_WAIT connection is immediately reopened upon
             // a new SYN with a higher seq number). (RFC 6455)
-            self.frame.write_out_buffer(stream)?;
+            if self.frame.out_pending() {
+                return Ok(Progress::Needs(TransportNeed::Write));
+            }
+            // The close reply may still sit in a buffering transport.
+            if self.io_flush_due {
+                return Ok(Progress::Needs(TransportNeed::Flush));
+            }
             self.state = WebSocketState::Terminated;
-            Err(ProtocolError::Io(io::Error::new(
+            return Err(ProtocolError::Io(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 BoxError::from_static_str("Connection closed normally by me-the-server (EOF)"),
-            )))
-        } else {
-            Ok(should_flush)
+            )));
         }
+
+        if self.frame.out_pending() {
+            return Ok(Progress::Needs(TransportNeed::Write));
+        }
+        if self.io_flush_due {
+            return Ok(Progress::Needs(TransportNeed::Flush));
+        }
+        self.write_due = false;
+        self.flush_due = false;
+        Ok(Progress::Done(()))
     }
 
-    /// Close the connection.
+    /// Queues `additional_send`, the pong or close reply; `flush` makes a flush of it due.
+    fn queue_additional(&mut self, flush: bool) -> Result<(), ProtocolError> {
+        // Upon receipt of a Ping frame, an endpoint MUST send a Pong frame in
+        // response, unless it already received a Close frame. It SHOULD
+        // respond with Pong frame as soon as is practical. (RFC 6455)
+        if let Some(msg) = self.additional_send.take() {
+            trace!("Sending pong/close");
+            match self.buffer_frame(msg) {
+                Err(ProtocolError::WriteBufferFull(msg)) => {
+                    // if an system message would exceed the buffer put it back in
+                    // `additional_send` for retry. Otherwise returning this error
+                    // may not make sense to the user, e.g. calling `flush`.
+                    if let Message::Frame(msg) = msg {
+                        self.set_additional(msg);
+                    } else {
+                        unreachable!();
+                    }
+                }
+                Err(err) => return Err(err),
+                Ok(due) => {
+                    self.write_due |= due;
+                    self.flush_due |= flush;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues a close frame, starting the close handshake.
     ///
-    /// This function guarantees that the close frame will be queued.
-    /// There is no need to call it again. Calling this function is
-    /// the same as calling `send(Message::Close(..))`.
-    pub fn close<Stream>(
-        &mut self,
-        stream: &mut Stream,
-        code: Option<CloseFrame>,
-    ) -> Result<(), ProtocolError>
-    where
-        Stream: Read + Write,
-    {
-        let result = self.close_inner(stream, code);
-        #[cfg(feature = "dial9")]
-        self.dial9.result(
-            result.as_ref().map(|_| ()),
-            self.state == WebSocketState::Terminated,
-        );
-        result
-    }
-
-    fn close_inner<Stream: Read + Write>(
-        &mut self,
-        stream: &mut Stream,
-        code: Option<CloseFrame>,
-    ) -> Result<(), ProtocolError> {
+    /// The close frame is queued only once; drive it out with [`Self::flush_step`]. Calling
+    /// this function is the same as writing `Message::Close(..)`.
+    ///
+    /// The websocket RFC defines that the underlying connection should be closed
+    /// by the server: when both close frames crossed, [`Self::read_step`] and
+    /// [`Self::flush_step`] of a server return [`ProtocolError::Io`] (close). A client sees
+    /// it only once the server ended the transport.
+    pub fn close(&mut self, code: Option<CloseFrame>) -> Result<(), ProtocolError> {
         if self.state == WebSocketState::Active {
+            // Queued before the state moves on: a close without room is refused as it
+            // came, and stays to be sent.
+            let due = match self.buffer_frame(Frame::close(code.clone())) {
+                Ok(due) => due,
+                Err(ProtocolError::WriteBufferFull(_)) => {
+                    return Err(ProtocolError::WriteBufferFull(Message::Close(code)));
+                }
+                Err(err) => return Err(err),
+            };
             #[cfg(feature = "dial9")]
             if let Some(frame) = &code {
                 self.dial9.sent_close_code = u32::from(u16::from(frame.code));
             }
             self.state = WebSocketState::ClosedByUs;
-            let frame = Frame::close(code);
-            self._write(stream, Some(frame))?;
+            self.write_due |= due;
         }
-        self.flush(stream)
+        self.flush_due = true;
+        Ok(())
     }
 
-    /// Try to decode one message frame. May return None.
-    fn read_message_frame(
-        &mut self,
-        stream: &mut impl Read,
-    ) -> Result<Option<Message>, ProtocolError> {
+    /// Decodes the next frame, `None` until its bytes arrived.
+    #[inline]
+    fn read_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
         let masking = match self.role {
             Role::Server if self.config.accept_unmasked_frames => FrameMasking::UnmaskIfMasked,
             Role::Server => FrameMasking::RequireMask,
             Role::Client => FrameMasking::AsIs,
         };
-        let Some(frame) = self
-            .frame
-            .read_frame(stream, self.config.max_frame_size, masking)?
-        else {
-            // Connection closed by peer
-            return match std::mem::replace(&mut self.state, WebSocketState::Terminated) {
-                WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => {
-                    Err(ProtocolError::Io(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        BoxError::from_static_str("Connection closed normally by peer"),
-                    )))
-                }
-                WebSocketState::Active
-                | WebSocketState::ClosedByUs
-                | WebSocketState::Terminated => Err(ProtocolError::ResetWithoutClosingHandshake),
-            };
-        };
+        if let Some(frame) = self.frame.read_frame(self.config.max_frame_size, masking)? {
+            return Ok(Some(frame));
+        }
+        if !self.transport_ended {
+            return Ok(None);
+        }
+        // Connection closed by peer
+        trace!("no frame received");
+        match std::mem::replace(&mut self.state, WebSocketState::Terminated) {
+            WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => {
+                Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    BoxError::from_static_str("Connection closed normally by peer"),
+                )))
+            }
+            WebSocketState::Active | WebSocketState::ClosedByUs | WebSocketState::Terminated => {
+                Err(ProtocolError::ResetWithoutClosingHandshake)
+            }
+        }
+    }
 
+    /// Processes one received frame, returning the message it completes, if any.
+    fn read_message_frame(&mut self, frame: Frame) -> Result<Option<Message>, ProtocolError> {
         if !self.state.can_read() {
             return Err(ProtocolError::ReceivedAfterClosing);
         }
@@ -1257,15 +1394,9 @@ impl WebSocketContext {
         }
     }
 
-    /// Write a single frame into the write-buffer.
-    fn buffer_frame<Stream>(
-        &mut self,
-        stream: &mut Stream,
-        mut frame: Frame,
-    ) -> Result<(), ProtocolError>
-    where
-        Stream: Read + Write,
-    {
+    /// Queue a single frame in the write-buffer; `true` once the queue is due to be written.
+    #[inline]
+    fn buffer_frame(&mut self, mut frame: Frame) -> Result<bool, ProtocolError> {
         match self.role {
             Role::Server => {}
             Role::Client => {
@@ -1276,7 +1407,7 @@ impl WebSocketContext {
         }
 
         trace!("Sending frame: {frame:?}");
-        self.frame.buffer_frame(stream, frame)
+        self.frame.buffer_frame(frame)
     }
 
     /// Replace `additional_send` if it is currently a `Pong` message.

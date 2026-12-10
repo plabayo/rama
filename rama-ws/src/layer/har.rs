@@ -1022,7 +1022,7 @@ mod tests {
             .await
             .expect("pending socket ready");
         Sink::start_send(Pin::new(&mut pending), Message::text("queued"))
-            .expect("WouldBlock means the frame was accepted into the write buffer");
+            .expect("a transport that waits leaves the frame queued");
         std::future::poll_fn(|ctx| pending.poll_observation(ctx, ObservationSide::Write)).await;
         {
             let pending_messages = pending_sink.messages.lock();
