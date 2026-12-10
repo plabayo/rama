@@ -1258,7 +1258,10 @@ as a compiled, compressed binary, so loading it only decodes.
     (`MmdbFileReader`, `IpGeoDb::from_env_positional`) (#1291).
 * **Platforms and diagnostics**:
   * Added Linux GNU cross-builds from macOS and Windows with `cargo-zigbuild`
-    (#1149). Windows QUIC interop jobs install `just` through Chocolatey.
+    (#1149). Windows Rust checks and QUIC interop jobs install `just`
+    through Chocolatey.
+    Stable Linux runners check HTTP feature isolation and QUIC backend
+    combinations in parallel.
   * Added dial9 correlation across tasks, FFI, queues and pools, local trace
     exports and `Dial9Layer` for HTTP/1, HTTP/2 and HTTP/3 (#1249).
   * Added the `js-interpreter` feature to run PAC scripts through Wasmtime's
