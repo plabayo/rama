@@ -266,9 +266,7 @@ jobs:
           key: ${{ matrix.os }}-${{ matrix.toolchain }}
           # Match CI.yml: beta's per-crate build dirs overflow sccache's rustc argv (os error 206).
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: just
+      - uses: ./.github/actions/install-just
       - name: rustfmt
         run: |
           cargo fmt --all --check
@@ -761,9 +759,10 @@ jobs:
           # Match native/check jobs: Windows sccache can fail to spawn rustc.
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
           env-vars: RUST_TOOLCHAIN
+      - uses: ./.github/actions/install-just
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
-          tool: just,cargo-docs-rs@1.0.4
+          tool: cargo-docs-rs@1.0.4
       - name: docs.rs settings on the native target
         run: |
           just docsrs-check-native

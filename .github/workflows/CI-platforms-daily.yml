@@ -131,9 +131,7 @@ jobs:
           # sccache is a net loss on Windows (mozilla/sccache#2789: ~0% hits, every
           # write bounces) and its failed entries evict useful macOS/Linux ones.
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: just
+      - uses: ./.github/actions/install-just
       # Checks below keep going after a failed check, but never after a failed setup.
       - name: Setup complete
         id: setup
@@ -326,13 +324,7 @@ jobs:
         with:
           # Preserve the cache pruning policy from setup-uv v6.
           prune-cache: true
-      - name: Install just on Windows
-        if: runner.os == 'Windows'
-        run: choco install just --yes --no-progress
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        if: runner.os != 'Windows'
-        with:
-          tool: just
+      - uses: ./.github/actions/install-just
       - uses: ./.github/actions/rust-cache
         with:
           key: ${{ matrix.os }}-${{ matrix.toolchain }}-quic-interop-peers-${{ matrix.backends }}
@@ -701,9 +693,7 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-zigbuild@0.23.3
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: just
+      - uses: ./.github/actions/install-just
       - uses: ./.github/actions/rust-cache
         with:
           key: linux-gnu-cross-windows-latest-stable-x86_64-pc-windows-gnu-x86_64-unknown-linux-gnu.2.17

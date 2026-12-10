@@ -1,0 +1,14 @@
+name: Install just
+description: Install the just command runner on Windows, Linux and macOS
+runs:
+  using: composite
+  steps:
+    - name: Install just on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: choco install just --yes --no-progress
+    - name: Install just on Unix
+      if: runner.os != 'Windows'
+      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      with:
+        tool: just
