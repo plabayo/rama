@@ -1,5 +1,8 @@
 use std::{
+    any::Any,
     convert::Infallible,
+    mem,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -466,19 +469,46 @@ where
                 async move { service.serve(req).await }
             };
 
-            let fut = H2Stream::new(
-                serve_fut,
-                connect_parts,
-                respond,
-                self.options,
-                is_head,
-                weak_scope.clone(),
+            // Boxed so spawning moves a pointer, not the whole stream future.
+            let mut fut = Box::pin(
+                H2Stream::new(
+                    serve_fut,
+                    connect_parts,
+                    respond,
+                    self.options,
+                    is_head,
+                    weak_scope.clone(),
+                )
+                .instrument(serve_span),
             );
 
             // Refused, the dropped stream is reset.
             match weak_scope.try_hold() {
+                // As its task would, the aborted scope drops the stream unpolled.
+                Ok(scope) if scope.is_aborted() => {
+                    debug!("h2 stream not served: scope aborted");
+                }
                 Ok(scope) => {
-                    scope.into_spawn_task(fut.instrument(serve_span));
+                    // A stream done on its first poll joins this connection's next write;
+                    // only a pending one gets a task of its own. A handler panic resets
+                    // only its stream, as it would in that task.
+                    match catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+                        Ok(Poll::Pending) => {
+                            scope.into_spawn_task(fut);
+                        }
+                        done => {
+                            if let Err(payload) = done {
+                                warn!("h2 stream handler panicked; stream reset");
+                                forget_payload(payload);
+                            }
+                            // Its destructor runs here, contained as well.
+                            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(fut)))
+                            {
+                                warn!("h2 stream panicked while dropped");
+                                forget_payload(payload);
+                            }
+                        }
+                    }
                 }
                 Err(refused) => {
                     debug!(%refused, "h2 stream not served");
@@ -809,5 +839,18 @@ where
                 debug!("stream error: {:?}", _e);
             }
         })
+    }
+}
+
+/// Drops a caught panic payload without letting a panicking destructor of it
+/// unwind the connection; such a payload is leaked instead.
+#[cold]
+#[expect(
+    clippy::mem_forget,
+    reason = "a payload whose destructor panics is leaked, not run again"
+)]
+fn forget_payload(payload: Box<dyn Any + Send>) {
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        mem::forget(nested);
     }
 }

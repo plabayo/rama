@@ -294,10 +294,7 @@ where
         }
     };
     scope.into_spawn_task(
-        H2ClientFuture::Task {
-            task: ConnTask::new(conn, conn_drop_rx, cancel_tx, transport_end),
-        }
-        .instrument(task_span),
+        ConnTask::new(conn, conn_drop_rx, cancel_tx, transport_end).instrument(task_span),
     );
 
     Ok(ClientTask {
@@ -515,56 +512,6 @@ where
     }
 }
 
-pin_project! {
-    #[project = H2ClientFutureProject]
-    pub enum H2ClientFuture<B, T>
-    where
-        B: StreamingBody,
-        B: Send,
-        B: 'static,
-        B: Unpin,
-        B::Data: Send,
-        B::Data: 'static,
-        B::Error: Into<BoxError>,
-        T: AsyncRead,
-        T: AsyncWrite,
-        T: Unpin,
-        T: Send,
-        T: 'static,
-    {
-        Pipe {
-            #[pin]
-            pipe: PipeMap<B>,
-        },
-        Send {
-            #[pin]
-            send_when: SendWhen<B>,
-        },
-        Task {
-            #[pin]
-            task: ConnTask<T, B>,
-        },
-    }
-}
-
-impl<B, T> Future for H2ClientFuture<B, T>
-where
-    B: StreamingBody<Data: Send + 'static, Error: Into<BoxError>> + Send + 'static + Unpin,
-    T: AsyncRead + AsyncWrite + Unpin + Send + ExtensionsRef + 'static,
-{
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> std::task::Poll<Self::Output> {
-        let this = self.project();
-
-        match this {
-            H2ClientFutureProject::Pipe { pipe } => pipe.poll(cx),
-            H2ClientFutureProject::Send { send_when } => send_when.poll(cx),
-            H2ClientFutureProject::Task { task } => task.poll(cx),
-        }
-    }
-}
-
 struct FutCtx<B>
 where
     B: StreamingBody<Data: Send + 'static, Error: Into<BoxError>> + Send + 'static + Unpin,
@@ -760,12 +707,10 @@ where
                             network.protocol.version = version_as_protocol_version(Version::HTTP_2),
                         );
 
-                        // Clear send task
-                        let fut: H2ClientFuture<_, T> = H2ClientFuture::Pipe { pipe };
                         // Refused, the dropped pipe resets the stream.
                         match self.scope.try_hold() {
                             Ok(scope) => {
-                                scope.into_spawn_task(fut.instrument(pipe_span));
+                                scope.into_spawn_task(pipe.instrument(pipe_span));
                             }
                             Err(refused) => {
                                 debug!(%refused, "h2 request body not piped");
@@ -787,20 +732,18 @@ where
             network.protocol.version = version_as_protocol_version(Version::HTTP_2),
         );
 
-        let fut: H2ClientFuture<_, T> = H2ClientFuture::Send {
-            send_when: SendWhen {
-                when: ResponseFutMap {
-                    fut: f.fut,
-                    is_head: f.is_head,
-                    ping: Some(ping),
-                    send_stream: Some(send_stream),
-                    extended: f.extended,
-                    scope: self.scope.clone(),
-                    cancel_tx: Some(cancel_tx),
-                    h2_tx: self.h2_tx.clone(),
-                },
-                call_back: Some(f.cb),
+        let fut = SendWhen {
+            when: ResponseFutMap {
+                fut: f.fut,
+                is_head: f.is_head,
+                ping: Some(ping),
+                send_stream: Some(send_stream),
+                extended: f.extended,
+                scope: self.scope.clone(),
+                cancel_tx: Some(cancel_tx),
+                h2_tx: self.h2_tx.clone(),
             },
+            call_back: Some(f.cb),
         };
         // Refused, the dropped callback fails the request.
         match self.scope.try_hold() {

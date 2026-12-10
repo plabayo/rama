@@ -11,7 +11,7 @@ macro_rules! assert_closed {
 macro_rules! assert_headers {
     ($frame:expr) => {{
         match $frame {
-            rama_http_core::h2::frame::Frame::Headers(v) => v,
+            rama_http_core::h2::frame::Frame::Headers(v) => *v,
             f => panic!("expected HEADERS; actual={:?}", f),
         }
     }};

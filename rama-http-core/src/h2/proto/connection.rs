@@ -395,6 +395,11 @@ where
         self.inner.as_dyn().go_away_from_user(e)
     }
 
+    /// Whether a GOAWAY closes the connection once written, not once idle.
+    pub(crate) fn closes_now(&self) -> bool {
+        self.inner.go_away.closes_now()
+    }
+
     fn take_error(&mut self, ours: Reason, initiator: Initiator) -> Result<(), Error> {
         let (debug_data, theirs) = self
             .inner
@@ -750,7 +755,7 @@ where
         match frame {
             Some(Frame::Headers(frame)) => {
                 tracing::trace!("recv HEADERS: {frame:?}");
-                match self.streams.recv_headers(frame)? {
+                match self.streams.recv_headers(*frame)? {
                     streams::RecvOutcome::Processed => (),
                     streams::RecvOutcome::Refused(id) => return Ok(ReceivedFrame::Refused(id)),
                 }
@@ -765,7 +770,7 @@ where
             }
             Some(Frame::PushPromise(frame)) => {
                 tracing::trace!("recv PUSH_PROMISE: {frame:?}");
-                match self.streams.recv_push_promise(frame)? {
+                match self.streams.recv_push_promise(*frame)? {
                     streams::RecvOutcome::Processed => (),
                     streams::RecvOutcome::Refused(id) => return Ok(ReceivedFrame::Refused(id)),
                 }

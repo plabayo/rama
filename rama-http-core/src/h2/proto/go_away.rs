@@ -84,6 +84,11 @@ impl GoAway {
         self.go_away_now(f);
     }
 
+    /// Whether the connection closes once its GOAWAY is written, not once idle.
+    pub(super) fn closes_now(&self) -> bool {
+        self.close_now
+    }
+
     /// Return if a GOAWAY has ever been scheduled.
     pub(super) fn is_going_away(&self) -> bool {
         self.going_away.is_some()

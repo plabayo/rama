@@ -11,7 +11,7 @@ use rama_http_types::proto::h3::{
     Code, StreamType, VarInt, critical_streams::Startup, qpack::FieldSectionBase,
 };
 use rama_quic_proto::coding::Codec as _;
-use std::{future::Future, sync::Arc};
+use std::{future::Future, pin::pin, sync::Arc};
 
 pub(super) struct EncoderStream {
     stream: Box<dyn GeneratedWrite>,
@@ -117,12 +117,14 @@ pub(super) async fn write_decoder(
         write_prefix(&mut stream, StreamType::QPACK_DECODER).await?;
         started = true;
     }
+    // One registration for the stream's lifetime, not one per wait.
+    let mut stopped = pin!(stream.stopped());
     loop {
         let mut output = [shared.take_decoder_output()?];
         if output[0].is_empty() {
             tokio::select! {
                 _ = shared.decoder_output_ready.notified() => (),
-                _ = stream.stopped() => return Err(closed("decoder stream stopped")),
+                _ = &mut stopped => return Err(closed("decoder stream stopped")),
             }
             continue;
         }

@@ -1,7 +1,7 @@
 //! A response carrying [`ResetStream`] resets its h2 stream with that
 //! reason (the connection stays usable); h1 sends the response as is.
 
-#![expect(clippy::unwrap_used, reason = "test fixtures")]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "test fixtures")]
 
 use std::{convert::Infallible, time::Duration};
 
@@ -20,6 +20,7 @@ use rama_net::uri::Uri;
 use tokio::{io::duplex, time::timeout};
 
 const REFUSE_HEADER: &str = "x-refuse";
+const PANIC_HEADER: &str = "x-panic";
 
 async fn handler(req: Request) -> Result<Response, Infallible> {
     let refuse = req.headers().contains_key(REFUSE_HEADER);
@@ -73,6 +74,54 @@ async fn h2_server_resets_stream_with_requested_reason() {
 
     let ok = send(false).await.expect("connection must stay usable");
     assert_eq!(ok.status(), StatusCode::OK);
+}
+
+async fn panicking_handler(req: Request) -> Result<Response, Infallible> {
+    if req.headers().contains_key(PANIC_HEADER) {
+        panic!("handler panic on its first poll");
+    }
+    Ok(Response::new(Body::empty()))
+}
+
+#[tokio::test]
+async fn h2_server_handler_panic_resets_only_its_stream() {
+    let (client_io, server_io) = duplex(64 * 1024);
+    tokio::spawn(
+        server::conn::http2::Builder::new(WeakScope::detached()).serve_connection(
+            ServiceInput::new(server_io),
+            RamaHttpService::new(service_fn(panicking_handler)),
+        ),
+    );
+    let (client, conn) = h2_client::handshake(ServiceInput::new(client_io))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+
+    timeout(Duration::from_secs(5), async move {
+        let mut sender = client.ready().await.unwrap();
+        let panics = rama_http_types::Request::builder()
+            .uri("http://example.test/")
+            .version(Version::HTTP_2)
+            .header(PANIC_HEADER, "1")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(panics, true).unwrap();
+        response
+            .await
+            .expect_err("the panicked stream must be reset");
+
+        let mut sender = sender.ready().await.unwrap();
+        let get = rama_http_types::Request::builder()
+            .uri("http://example.test/")
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(get, true).unwrap();
+        let ok = response.await.expect("connection must stay usable");
+        assert_eq!(ok.status(), StatusCode::OK);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

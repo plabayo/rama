@@ -74,6 +74,7 @@ where
                 reading: Reading::Init,
                 writing: Writing::Init,
                 encoded_request_extensions: None,
+                next_request_extensions: None,
                 upgrade: None,
                 // We assume a modern world where the remote speaks HTTP/1.1.
                 // If they tell us otherwise, we'll downgrade in `read_head`.
@@ -270,9 +271,14 @@ where
                     })
         } else {
             // Server receiving a request
-            let ext = Extensions::new();
-            ext.insert(Ingress(self.io.extensions().clone()));
-            ext
+            self.state
+                .next_request_extensions
+                .take()
+                .unwrap_or_else(|| {
+                    let ext = Extensions::new();
+                    ext.insert(Ingress(self.io.extensions().clone()));
+                    ext
+                })
         };
         let mut prepared_extensions = Some(prepared);
 
@@ -292,6 +298,9 @@ where
             Poll::Ready(Ok(msg)) => msg,
             Poll::Ready(Err(e)) => return self.on_read_head_error(e),
             Poll::Pending => {
+                if !T::is_client() {
+                    self.state.next_request_extensions = prepared_extensions;
+                }
                 let bytes = self.io.read_buf().len() as u64;
                 let activity = if bytes == 0 {
                     Activity::Idle
@@ -1075,6 +1084,9 @@ struct State {
     writing: Writing,
     /// Last known request extensions encoded
     encoded_request_extensions: Option<rama_core::extensions::Extensions>,
+    /// Extensions for the next request head a server reads, kept while it has not
+    /// arrived yet, so a poll that finds no head allocates nothing.
+    next_request_extensions: Option<Extensions>,
     /// An expected pending HTTP upgrade.
     upgrade: Option<upgrade::Pending>,
     /// Either HTTP/1.0 or 1.1 connection.

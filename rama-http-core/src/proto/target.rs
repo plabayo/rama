@@ -111,6 +111,10 @@ fn replacement_host(
     let (Some(host), None) = (hosts.next(), hosts.next()) else {
         return None;
     };
+    // Without a URI authority, only userinfo in `Host` calls for a new one, and it needs an `@`.
+    if authority.is_none() && memchr::memchr(b'@', host.as_bytes()).is_none() {
+        return None;
+    }
     let parsed = AuthorityRef::parse(host.as_bytes()).ok();
     match (authority, parsed) {
         (Some(authority), parsed)
@@ -175,11 +179,16 @@ pub(crate) fn outgoing_host(headers: &HeaderMap) -> OutgoingHost<'_> {
 }
 
 pub(crate) fn normalized_outgoing_host(headers: &HeaderMap) -> Option<HeaderValue> {
-    let OutgoingHost::Usable {
+    normalized_host(&outgoing_host(headers))
+}
+
+/// The replacement a usable `Host` needs to be sent as parsed, if any.
+fn normalized_host(host: &OutgoingHost<'_>) -> Option<HeaderValue> {
+    let &OutgoingHost::Usable {
         bytes,
         value,
         parsed,
-    } = outgoing_host(headers)
+    } = host
     else {
         return None;
     };
@@ -195,6 +204,7 @@ pub(crate) fn normalized_outgoing_host(headers: &HeaderMap) -> Option<HeaderValu
     Some(trimmed)
 }
 
+#[cfg(feature = "quic")]
 pub(crate) fn normalize_outgoing_host(headers: &mut HeaderMap) {
     if let Some(value) = normalized_outgoing_host(headers) {
         set_host(headers, value);
@@ -204,7 +214,12 @@ pub(crate) fn normalize_outgoing_host(headers: &mut HeaderMap) {
 /// The HTTP/1 form of the H2/H3 rule that one authority reaches the wire: an unusable
 /// `Host` gives way to the URI authority. `false` when there is none to send instead.
 pub(crate) fn repair_outgoing_h1_host(uri: &Uri, headers: &mut HeaderMap) -> bool {
-    normalize_outgoing_host(headers);
+    // Normalizing keeps a usable `Host` usable, so one parse answers both questions.
+    let host = outgoing_host(headers);
+    let unusable = matches!(host, OutgoingHost::Unusable);
+    if let Some(value) = normalized_host(&host) {
+        set_host(headers, value);
+    }
     let nominated = headers.contains_key(header::CONNECTION)
         && connection_header_names(headers).any(|name| name == header::HOST);
     if nominated {
@@ -212,7 +227,7 @@ pub(crate) fn repair_outgoing_h1_host(uri: &Uri, headers: &mut HeaderMap) -> boo
         unnominate_host(headers);
     }
     let nominated = nominated && headers.contains_key(header::HOST);
-    if !nominated && !matches!(outgoing_host(headers), OutgoingHost::Unusable) {
+    if !nominated && !unusable {
         return true;
     }
     let sensitive = headers

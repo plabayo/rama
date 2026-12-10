@@ -26,6 +26,7 @@ use rama_http_types::proto::h2::alt_svc::AltSvcObserverExtension;
 use rama_http_types::proto::h2::frame::{self, Frame, Reason, Settings};
 use rama_http_types::{HeaderMap, Request, Response};
 use rama_net::conn::{ConnectionHealthWatcher, MaxConcurrency};
+use rama_net::extensions::StreamMultiplexed;
 use rama_net::{AuthorityInputExt, ProtocolInputExt};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
@@ -103,6 +104,9 @@ pub(crate) struct OpaqueStreamRef {
 #[derive(Debug)]
 struct Inner {
     extensions: Extensions,
+
+    /// Parent of every stream level: a fork of `extensions` marking them multiplexed.
+    stream_parent: Extensions,
 
     /// Tracks send & recv stream concurrency.
     counts: Counts,
@@ -498,7 +502,7 @@ where
             stream_id,
             me.actions.send.init_window_sz(),
             me.actions.recv.init_window_sz(),
-            &me.extensions,
+            &me.stream_parent,
         ).map_err(|err| {
             tracing::warn!("failed to create stream for id {stream_id:?} in send_request: {err}; library GO AWAY");
             Error::library_go_away(err)
@@ -682,9 +686,14 @@ impl Inner {
         config: Config,
         extensions: Extensions,
     ) -> Result<Arc<Mutex<Self>>, crate::h2::proto::Error> {
+        let stream_parent = extensions.fork();
+        stream_parent.insert(StreamMultiplexed {
+            by: "rama-http-core::h2::stream",
+        });
         Ok(Arc::new(Mutex::new(Self {
             counts: Counts::new(peer, &config),
             extensions,
+            stream_parent,
             actions: Actions {
                 recv: Recv::try_new(peer, &config)?,
                 send: Send::try_new(&config)?,
@@ -753,7 +762,7 @@ impl Inner {
                             stream_id,
                             self.actions.send.init_window_sz(),
                             self.actions.recv.init_window_sz(),
-                            &self.extensions,
+                            &self.stream_parent,
                         )
                         .map_err(|err| {
                             tracing::warn!("failed to create recv stream for id {stream_id:?}: {err}; library GO AWAY");
@@ -1161,7 +1170,7 @@ impl Inner {
                     promised_id,
                     self.actions.send.init_window_sz(),
                     self.actions.recv.init_window_sz(),
-                    &self.extensions,
+                    &self.stream_parent,
                 ).map_err(|err| {
                     tracing::warn!("failed to create pushed stream for promised id {promised_id:?}: {err}; library GO AWAY");
                     Error::library_go_away(err)
@@ -1330,7 +1339,7 @@ impl Inner {
                     self.actions.recv.maybe_reset_next_stream_id(id);
                 }
 
-                match Stream::try_new(id, 0, 0, &self.extensions) {
+                match Stream::try_new(id, 0, 0, &self.stream_parent) {
                     Ok(stream) => e.insert(stream),
                     Err(reason) => {
                         tracing::debug!(
@@ -1650,7 +1659,7 @@ impl<B> StreamRef<B> {
                     promised_id,
                     actions.send.init_window_sz(),
                     actions.recv.init_window_sz(),
-                    &me.extensions,
+                    &me.stream_parent,
                 ).map_err(|err| {
                     tracing::warn!("failed to create stream for promised id {promised_id:?} in send_push_promise: {err}; library GO AWAY");
                     Error::library_go_away(err)

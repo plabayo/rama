@@ -924,7 +924,7 @@ impl Prioritize {
                             }
                             Frame::PushPromise(pp)
                         }
-                        Some(Frame::Headers(frame)) => frame.into(),
+                        Some(Frame::Headers(frame)) => Frame::Headers(frame),
                         Some(Frame::Priority(frame)) => frame.into(),
                         Some(Frame::AltSvc(frame)) => frame.into(),
                         Some(Frame::Settings(frame)) => frame.into(),
