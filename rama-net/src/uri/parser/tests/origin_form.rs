@@ -184,3 +184,69 @@ fn control_bytes_are_reported_where_they_are() {
         );
     }
 }
+
+// ----------------------------------------------------------------------
+// Origin-form parts (HTTP/2 and HTTP/3 pseudo-headers)
+// ----------------------------------------------------------------------
+
+fn example_authority() -> crate::address::Authority {
+    crate::address::Authority::try_from("example.com:8443").unwrap()
+}
+
+#[test]
+fn origin_form_parts_match_parse_then_graft() {
+    for target in ["/", "/a/b?x=1&y", "/a?", "/caf%C3%A9/é?q=ü"] {
+        let built = crate::uri::Uri::from_origin_form_parts(
+            target,
+            Some(crate::Protocol::HTTPS),
+            Some(example_authority()),
+        )
+        .unwrap();
+        let grafted = parse_graceful(target)
+            .unwrap()
+            .with_authority(example_authority())
+            .with_scheme(crate::Protocol::HTTPS);
+        assert_eq!(built, grafted, "{target}");
+        assert_eq!(built.to_string(), grafted.to_string(), "{target}");
+    }
+}
+
+#[test]
+fn origin_form_parts_drop_the_fragment_and_keep_an_empty_query() {
+    let uri = crate::uri::Uri::from_origin_form_parts("/p?#frag", None, None).unwrap();
+    assert_eq!(uri.to_string(), "/p?");
+    assert!(uri.fragment().is_none());
+}
+
+#[test]
+fn origin_form_parts_refuse_other_forms() {
+    for target in ["", "https://evil/x", "*", "x/y", "example.com:443"] {
+        assert!(
+            crate::uri::Uri::from_origin_form_parts(target, None, None).is_err(),
+            "{target:?}"
+        );
+    }
+    assert_matches!(
+        crate::uri::Uri::from_origin_form_parts("/a\u{1}", None, None),
+        Err(ParseError::ControlCharInUri { .. })
+    );
+}
+
+#[test]
+fn origin_form_parts_keep_a_network_path_as_path() {
+    // `//host/x` in `:path` is a path, never an authority.
+    let uri = crate::uri::Uri::from_origin_form_parts("//evil/x", None, None).unwrap();
+    assert!(uri.authority().is_none());
+    assert_eq!(uri.path_or_root(), "//evil/x");
+}
+
+#[test]
+fn default_is_the_root_path() {
+    let uri = crate::uri::Uri::default();
+    assert_eq!(uri, parse_graceful("/").unwrap());
+    assert_eq!(uri.to_string(), "/");
+    let mut changed = uri.clone();
+    changed.set_path("/x");
+    assert_eq!(changed.to_string(), "/x");
+    assert_eq!(uri.to_string(), "/");
+}

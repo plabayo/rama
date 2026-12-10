@@ -104,7 +104,10 @@ impl fmt::Display for OptPort {
         match self {
             Self::Unset => Ok(()),
             Self::Empty => f.write_str(":"),
-            Self::Set(n) => write!(f, ":{n}"),
+            Self::Set(n) => {
+                f.write_str(":")?;
+                f.write_str(itoa::Buffer::new().format(*n))
+            }
         }
     }
 }

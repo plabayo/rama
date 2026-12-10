@@ -496,12 +496,31 @@ impl fmt::Display for HostWithOptPort {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.host {
             Host::Address(IpAddr::V6(ip)) => write!(f, "[{ip}]")?,
+            Host::Address(IpAddr::V4(ip)) => write_ipv4(f, *ip)?,
             other => other.fmt(f)?,
         }
         // `OptPort::Display` handles all three variants — Unset emits
         // nothing, Empty emits bare `:`, Set(n) emits `:n`.
         self.port.fmt(f)
     }
+}
+
+/// Dotted-quad rendering written at once: a request target or `Host` value is rendered per
+/// request, and the formatter's per-octet integer path costs several times more.
+fn write_ipv4(f: &mut fmt::Formatter<'_>, ip: Ipv4Addr) -> fmt::Result {
+    let mut buf = [0u8; 15];
+    let mut len = 0;
+    for (i, octet) in ip.octets().into_iter().enumerate() {
+        if i > 0 {
+            buf[len] = b'.';
+            len += 1;
+        }
+        let mut itoa = itoa::Buffer::new();
+        let digits = itoa.format(octet).as_bytes();
+        buf[len..len + digits.len()].copy_from_slice(digits);
+        len += digits.len();
+    }
+    f.write_str(core::str::from_utf8(&buf[..len]).map_err(|_err| fmt::Error)?)
 }
 
 impl core::str::FromStr for HostWithOptPort {
@@ -602,7 +621,7 @@ fn try_from_maybe_borrowed_str(maybe_borrowed: Cow<'_, str>) -> Result<HostWithO
             };
 
             // try ipv4 first, domain afterwards, then Uninterpreted via URI parser
-            host = if let Ok(ipv4) = first_part.parse::<Ipv4Addr>() {
+            host = if let Some(ipv4) = parse_utils::parse_ipv4_bytes(first_part.as_bytes()) {
                 Host::Address(IpAddr::V4(ipv4))
             } else {
                 let mut owned_vec = maybe_borrowed.into_owned().into_bytes();
@@ -656,6 +675,23 @@ impl_serde_str!(display HostWithOptPort);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_renders_every_octet_width_and_port_form() {
+        let render = |ip: [u8; 4], port| {
+            HostWithOptPort {
+                host: Host::Address(IpAddr::V4(Ipv4Addr::from(ip))),
+                port,
+            }
+            .to_string()
+        };
+        assert_eq!(render([0, 9, 10, 255], OptPort::Unset), "0.9.10.255");
+        assert_eq!(
+            render([10, 200, 3, 45], OptPort::Set(65535)),
+            "10.200.3.45:65535"
+        );
+        assert_eq!(render([127, 0, 0, 1], OptPort::Empty), "127.0.0.1:");
+    }
 
     #[test]
     fn canonicalize_normalizes_the_host_and_empty_port() {

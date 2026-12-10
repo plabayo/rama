@@ -635,7 +635,9 @@ fn try_from_maybe_borrowed_str(maybe_borrowed: Cow<'_, str>) -> Result<Authority
             };
 
             // try ipv4 first, domain afterwards, then Uninterpreted fallback
-            host = if let Ok(ipv4) = first_part.parse::<Ipv4Addr>() {
+            host = if let Some(ipv4) =
+                crate::address::parse_utils::parse_ipv4_bytes(first_part.as_bytes())
+            {
                 Host::Address(IpAddr::V4(ipv4))
             } else {
                 let mut owned_vec = if user_info.is_some() {

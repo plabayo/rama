@@ -50,9 +50,10 @@
 //! - [`tests`](mod@tests) — large multi-file corpus
 
 use super::lazy::{LazyAuthority, LazyUriRef};
-use super::{AbsoluteUriRef, Component, ParseError, Uri};
+use super::owned::OwnedUriRef;
+use super::{AbsoluteUriRef, Component, ParseError, Query, Uri};
 
-use rama_core::bytes::{ByteStr, Bytes};
+use rama_core::bytes::{ByteStr, Bytes, BytesMut};
 
 pub(crate) mod authority;
 mod path;
@@ -122,6 +123,35 @@ pub(super) fn parse(bytes: Bytes, mode: ParserMode) -> Result<Uri, ParseError> {
     // Use [`parse_uri_reference`] for relative refs or
     // [`parse_authority_form`] for HTTP CONNECT targets.
     Err(ParseError::InvalidComponent(Component::Scheme))
+}
+
+/// Origin-form `path [ "?" query ]` with the scheme and authority carried
+/// beside it, built straight into the owned form. A fragment is dropped.
+pub(super) fn parse_origin_form_parts(
+    bytes: &[u8],
+    scheme: Option<crate::Protocol>,
+    authority: Option<crate::address::Authority>,
+) -> Result<Uri, ParseError> {
+    if bytes.is_empty() {
+        return Err(ParseError::Empty);
+    }
+    if bytes.len() > MAX_URI_LEN {
+        return Err(ParseError::TooLong { len: bytes.len() });
+    }
+    if bytes[0] != b'/' {
+        return Err(ParseError::InvalidComponent(Component::Path));
+    }
+    let scan = path::scan_path_query_fragment(bytes, 0, ParserMode::Graceful)?;
+    let slice = |(start, end): (u16, u16)| &bytes[usize::from(start)..usize::from(end)];
+    Ok(Uri::from_owned(OwnedUriRef {
+        scheme,
+        authority,
+        path: BytesMut::from(slice((0, scan.path_end))),
+        query: scan.query.map(|range| Query {
+            bytes: BytesMut::from(slice(range)),
+        }),
+        fragment: None,
+    }))
 }
 
 /// Try the absolute-form (scheme-bearing) branch of RFC 3986 §3.

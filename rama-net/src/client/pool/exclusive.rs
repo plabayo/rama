@@ -22,6 +22,7 @@ use rama_core::Service;
 use rama_core::error::BoxErrorExt as _;
 use rama_core::error::{BoxError, ErrorContext, ErrorExt};
 use rama_core::extensions::{Extension, Extensions, ExtensionsMut, ExtensionsRef};
+use rama_core::futures::FutureExt as _;
 use rama_core::telemetry::tracing::trace;
 use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::{guard::DropGuard, macros::generate_set_and_with};
@@ -870,24 +871,31 @@ where
     type Output = C::Output;
     type Error = C::Error;
 
-    async fn serve(&self, mut input: Input) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the input nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        mut input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         if let Some(admission) = &self.admission {
             admission.bind(input.extensions_mut());
         }
 
         // Failure is sticky for the whole lease. A later successful call must
         // not make a connection reusable after another concurrent or earlier
-        // call failed or was cancelled.
+        // call failed or was cancelled. The map owns the guard, so dropping the
+        // future before it completes fires it.
         let failed_or_cancelled = &self.failed_or_cancelled;
         let mut failure_guard = DropGuard::new(move || {
             failed_or_cancelled.store(true, Ordering::Relaxed);
         });
-        let result = self.as_ref().serve(input).await;
-        if result.is_ok() {
-            self.got_response.store(true, Ordering::Relaxed);
-            failure_guard.disarm();
-        }
-        result
+        self.as_ref().serve(input).map(move |result| {
+            if result.is_ok() {
+                self.got_response.store(true, Ordering::Relaxed);
+                failure_guard.disarm();
+            }
+            result
+        })
     }
 }
 

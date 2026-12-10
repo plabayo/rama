@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rama_core::error::BoxErrorExt as _;
 use rama_core::error::{BoxError, ErrorContext};
@@ -10,6 +10,37 @@ pub(crate) fn split_port_from_str(s: &str) -> Result<(&str, u16), BoxError> {
     let port = parse_port_bytes(port.as_bytes())
         .ok_or_else(|| BoxError::from_static_str("parse port as u16"))?;
     Ok((host, port))
+}
+
+/// An [`Ipv4Addr`] from its dotted-decimal text, in one pass: accepts exactly
+/// what its `FromStr` accepts (four octets, at most three digits each and no
+/// leading zero).
+pub(crate) fn parse_ipv4_bytes(bytes: &[u8]) -> Option<Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut i = 0;
+    for (n, octet) in octets.iter_mut().enumerate() {
+        if n > 0 {
+            if bytes.get(i) != Some(&b'.') {
+                return None;
+            }
+            i += 1;
+        }
+        let start = i;
+        let mut value = 0u16;
+        while i - start < 3
+            && let Some(&b) = bytes.get(i)
+            && b.is_ascii_digit()
+        {
+            value = value * 10 + u16::from(b - b'0');
+            i += 1;
+        }
+        let digits = i - start;
+        if digits == 0 || (digits > 1 && bytes[start] == b'0') {
+            return None;
+        }
+        *octet = u8::try_from(value).ok()?;
+    }
+    (i == bytes.len()).then_some(Ipv4Addr::from(octets))
 }
 
 pub(crate) fn try_to_parse_str_to_ip(value: &str) -> Option<IpAddr> {
@@ -142,6 +173,59 @@ pub(crate) fn parse_bracketed_ipv6_with_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_parser_accepts_exactly_what_std_accepts() {
+        fn check(text: &[u8]) {
+            let std = core::str::from_utf8(text)
+                .ok()
+                .and_then(|text| text.parse::<Ipv4Addr>().ok());
+            assert_eq!(
+                parse_ipv4_bytes(text),
+                std,
+                "{:?}",
+                String::from_utf8_lossy(text)
+            );
+        }
+
+        // every string up to six bytes over digits, dots and a stray byte
+        const ALPHABET: &[u8] = b"0125.9a";
+        let mut text = Vec::new();
+        for len in 0..=6u32 {
+            for mut n in 0..ALPHABET.len().pow(len) {
+                text.clear();
+                for _ in 0..len {
+                    text.push(ALPHABET[n % ALPHABET.len()]);
+                    n /= ALPHABET.len();
+                }
+                check(&text);
+            }
+        }
+        for text in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "255.255.255.255",
+            "256.0.0.0",
+            "1.2.3.256",
+            "01.2.3.4",
+            "1.2.3.04",
+            "1.2.3.00",
+            "1234.1.1.1",
+            "1.2.3.4.",
+            ".1.2.3.4",
+            "1.2.3.4.5",
+            "1..2.3",
+            " 1.2.3.4",
+            "1.2.3.4 ",
+            "+1.2.3.4",
+            "1.2.3.4:80",
+            "999.999.999.999",
+            "1.2.3.4\u{0}",
+            "١.٢.٣.٤",
+        ] {
+            check(text.as_bytes());
+        }
+    }
 
     #[test]
     fn port_parser_accepts_only_ascii_decimal_digits() {
