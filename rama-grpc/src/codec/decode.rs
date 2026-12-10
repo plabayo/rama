@@ -14,6 +14,7 @@ use rama_core::{
     telemetry::tracing::{debug, trace},
 };
 use rama_http_types::{Body, HeaderMap, StatusCode, StreamingBody, body::util::BodyExt as _};
+use rama_utils::any::try_downcast;
 
 use super::compression::{CompressionEncoding, CompressionSettings, decompress};
 use super::{BufferSettings, DEFAULT_MAX_RECV_MESSAGE_SIZE, DecodeBuf, Decoder, HEADER_SIZE};
@@ -132,12 +133,15 @@ impl<T> Streaming<T> {
         Self {
             decoder: SyncWrapper::new(Box::new(decoder)),
             inner: StreamingInner {
-                body: SyncWrapper::new(Body::new(
-                    body.map_frame(|frame| {
-                        frame.map_data(|mut buf| buf.copy_to_bytes(buf.remaining()))
-                    })
-                    .map_err(|err| Status::map_error(err.into())),
-                )),
+                // A `Body` is kept as is: its errors become a `Status` where they are polled.
+                body: SyncWrapper::new(try_downcast(body).unwrap_or_else(|body: B| {
+                    Body::new(
+                        body.map_frame(|frame| {
+                            frame.map_data(|mut buf| buf.copy_to_bytes(buf.remaining()))
+                        })
+                        .map_err(|err| Status::map_error(err.into())),
+                    )
+                })),
                 state: State::ReadHeader,
                 direction,
                 chunk: Bytes::new(),
