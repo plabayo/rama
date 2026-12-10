@@ -23,6 +23,12 @@ use rama_core::bytes::{Bytes, BytesMut};
 
 use percent_encoding::percent_decode;
 
+// A process-local key for grouping form fields. Creating a fresh key for
+// each request would update ahash's shared seed counter on every worker.
+#[cfg(feature = "std")]
+static QUERY_HASHER: std::sync::LazyLock<ahash::RandomState> =
+    std::sync::LazyLock::new(ahash::RandomState::new);
+
 /// Owned query component. Cheaply mutable in-place via the
 /// [`QueryMut`](super::QueryMut) RAII guard.
 ///
@@ -280,7 +286,11 @@ impl<'a> QueryRef<'a> {
     {
         match self.as_encoded_str() {
             Cow::Borrowed(encoded) => {
-                serde_html_form::from_str(encoded).map_err(QueryDeserializeError)
+                T::deserialize(serde_html_form::Deserializer::from_bytes_with_hasher(
+                    encoded.as_bytes(),
+                    QUERY_HASHER.clone(),
+                ))
+                .map_err(QueryDeserializeError)
             }
             Cow::Owned(_) => Err(QueryDeserializeError(
                 <serde_html_form::de::Error as serde::de::Error>::custom(
