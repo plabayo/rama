@@ -6,6 +6,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _, ErrorContext, ErrorExt as _},
     extensions::{Extension, ExtensionsRef},
+    futures::FutureExt as _,
     telemetry::tracing,
 };
 use rama_http_headers::{
@@ -66,11 +67,17 @@ where
     type Output = EstablishedClientConnection<S::Connection, Request<Body>>;
     type Error = ConnectionError;
 
-    async fn serve(&self, req: Request<Body>) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the request nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        req: Request<Body>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        self.inner.connect(req).map(move |established| {
         let EstablishedClientConnection {
             conn,
             input: mut req,
-        } = self.inner.connect(req).await?;
+        } = established?;
 
         let version = req
             .extensions()
@@ -113,6 +120,7 @@ where
         }
 
         Ok(EstablishedClientConnection { input: req, conn })
+        })
     }
 }
 

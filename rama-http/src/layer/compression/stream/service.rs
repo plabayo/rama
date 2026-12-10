@@ -14,6 +14,7 @@ use crate::headers::encoding::{
 use crate::layer::compression::predicate::{
     DefaultStreamPredicate, Predicate, PreferredEncoding, should_compress_as_get,
 };
+use crate::layer::compression::refuses_present_coding;
 use crate::layer::remove_header::remove_payload_metadata_headers;
 use crate::{Request, Response, StatusCode, header};
 use rama_core::Service;
@@ -151,6 +152,7 @@ where
         let accepted_encodings: SmallVec<[QualityValue<Encoding>; 4]> =
             parse_accept_encoding_headers(req.headers(), self.accept).collect();
         let wildcard_quality = parse_accept_encoding_wildcard_quality(req.headers());
+        let accept_encoding_given = req.headers().contains_key(header::ACCEPT_ENCODING);
         let req_method = req.method().clone();
 
         let mut res = self.inner.serve(req).await?;
@@ -181,7 +183,20 @@ where
             wildcard_quality,
             self.accept,
             res.extensions().get_ref::<PreferredEncoding>().copied(),
-        );
+        )
+        // A body sent as is keeps its coding, which the client may refuse as well.
+        .filter(|&encoding| {
+            let sent_as_is = !should_compress || encoding == Encoding::Identity;
+            !(body_allowed
+                && accept_encoding_given
+                && sent_as_is
+                && refuses_present_coding(
+                    res.headers(),
+                    &accepted_encodings,
+                    wildcard_quality,
+                    self.accept,
+                ))
+        });
 
         // RFC 9110 §12.5.3: when the client's `Accept-Encoding` rejects every available
         // representation (e.g. `*;q=0` or a lone `identity;q=0`), respond 406 Not Acceptable.

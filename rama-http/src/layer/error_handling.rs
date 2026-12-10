@@ -48,7 +48,7 @@
 
 use crate::service::web::response::{ErrorResponse, IntoResponse};
 use crate::{Request, Response};
-use rama_core::{Layer, Service, extensions::ExtensionsRef};
+use rama_core::{Layer, Service, extensions::ExtensionsRef, futures::FutureExt as _};
 use rama_utils::macros::define_inner_service_accessors;
 use std::convert::Infallible;
 
@@ -130,11 +130,16 @@ where
     type Output = Response;
     type Error = Infallible;
 
-    async fn serve(&self, req: Request<Body>) -> Result<Self::Output, Self::Error> {
-        match self.inner.serve(req).await {
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the request nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        req: Request<Body>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        self.inner.serve(req).map(move |result| match result {
             Ok(response) => Ok(response.into_response()),
             Err(error) => Ok(error.into().into_response()),
-        }
+        })
     }
 }
 
@@ -148,10 +153,15 @@ where
     type Output = Response;
     type Error = Infallible;
 
-    async fn serve(&self, req: Request<Body>) -> Result<Self::Output, Self::Error> {
-        match self.inner.serve(req).await {
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the request nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        req: Request<Body>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        self.inner.serve(req).map(move |result| match result {
             Ok(response) => Ok(response.into_response()),
             Err(error) => Ok((self.error_mapper)(error).into_response()),
-        }
+        })
     }
 }

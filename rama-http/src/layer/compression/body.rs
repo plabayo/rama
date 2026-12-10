@@ -77,20 +77,16 @@ pin_project_cfg! {
         B: StreamingBody,
     {
         Gzip {
-            #[pin]
-            inner: GzipBody<B>,
+            inner: Pin<Box<GzipBody<B>>>,
         },
         Deflate {
-            #[pin]
-            inner: DeflateBody<B>,
+            inner: Pin<Box<DeflateBody<B>>>,
         },
         Brotli {
-            #[pin]
-            inner: BrotliBody<B>,
+            inner: Pin<Box<BrotliBody<B>>>,
         },
         Zstd {
-            #[pin]
-            inner: ZstdBody<B>,
+            inner: Pin<Box<ZstdBody<B>>>,
         },
         Identity {
             #[pin]
@@ -104,19 +100,27 @@ pin_project_cfg! {
 
 impl<B: StreamingBody> BodyInner<B> {
     pub(crate) fn gzip(inner: WrapBody<GzipEncoder<B>>) -> Self {
-        Self::Gzip { inner }
+        Self::Gzip {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn deflate(inner: WrapBody<ZlibEncoder<B>>) -> Self {
-        Self::Deflate { inner }
+        Self::Deflate {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn brotli(inner: WrapBody<BrotliEncoder<B>>) -> Self {
-        Self::Brotli { inner }
+        Self::Brotli {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn zstd(inner: WrapBody<ZstdEncoder<B>>) -> Self {
-        Self::Zstd { inner }
+        Self::Zstd {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn identity(inner: B) -> Self {
@@ -177,3 +181,17 @@ impl_decorate_async_read!(ZstdEncoder: |input, quality| {
         window.as_slice(),
     )
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rama_http_types::Body;
+
+    #[test]
+    fn coding_bodies_keep_encoder_state_off_the_response() {
+        // Uncompressed responses move and box the body: encoder state is boxed apart.
+        let limit = 4 * size_of::<Body>();
+        assert!(size_of::<CompressionBody<Body>>() <= limit);
+        assert!(size_of::<crate::layer::decompression::DecompressionBody<Body>>() <= limit);
+    }
+}

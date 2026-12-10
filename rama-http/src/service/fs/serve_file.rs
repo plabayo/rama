@@ -1,6 +1,6 @@
 //! Service that serves a file.
 
-use super::{ServeDir, ServeDirSymlinkPolicy};
+use super::{ServeDir, ServeDirFileIo, ServeDirSymlinkPolicy};
 use crate::mime::{Mime, guess as mime_guess};
 use crate::{Request, Response};
 use rama_core::Service;
@@ -138,6 +138,16 @@ impl ServeFile {
         /// Defaults to [`ServeDirSymlinkPolicy::RejectAll`].
         pub fn symlink_policy(mut self, policy: ServeDirSymlinkPolicy) -> Self {
             self.0.set_symlink_policy(policy);
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Set where the filesystem calls run that find, open and read the file.
+        ///
+        /// Defaults to [`ServeDirFileIo::BlockingPool`].
+        pub fn file_io(mut self, file_io: ServeDirFileIo) -> Self {
+            self.0.set_file_io(file_io);
             self
         }
     }
