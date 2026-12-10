@@ -1,3 +1,6 @@
+//! The loopback QUIC workloads need a TLS and certificate provider, for example
+//! `cargo bench --bench http3 --features http-full,rustls,aws-lc -- multiplexed_small_echo`.
+
 #![expect(
     clippy::unwrap_used,
     reason = "benchmark setup and protocol assertions"
@@ -88,8 +91,7 @@ fn pooled_streaming_round_trip<const BOXED: bool>(bencher: divan::Bencher, size:
     round_trip(
         bencher.counter(divan::counter::BytesCount::new(size)),
         size,
-        false,
-        0,
+        Traffic::Echo,
         false,
         BOXED,
     );
@@ -97,7 +99,7 @@ fn pooled_streaming_round_trip<const BOXED: bool>(bencher: divan::Bencher, size:
 
 #[divan::bench(sample_count = 20)]
 fn abandoned_response_churn(bencher: divan::Bencher) {
-    round_trip(bencher, kib(16), true, 0, false, false);
+    round_trip(bencher, kib(16), Traffic::Abandon, false, false);
 }
 
 // Retained responses keep scheduler entries alive without ready DATA. The
@@ -107,8 +109,7 @@ fn streaming_with_idle_responses(bencher: divan::Bencher, idle: usize) {
     round_trip(
         bencher.counter(divan::counter::BytesCount::new(kib(16))),
         kib(16),
-        false,
-        idle,
+        Traffic::Idle(idle),
         false,
         false,
     );
@@ -116,7 +117,7 @@ fn streaming_with_idle_responses(bencher: divan::Bencher, idle: usize) {
 
 #[divan::bench(args = [false, true], sample_count = 20)]
 fn observation_round_trip(bencher: divan::Bencher, observed: bool) {
-    round_trip(bencher, 0, false, 0, observed, false);
+    round_trip(bencher, 0, Traffic::Echo, observed, false);
 }
 
 // Each sample gets idle endpoints, a fixed trusted certificate and a fresh TLS
@@ -234,14 +235,27 @@ impl Drop for ObservedHandshake {
     }
 }
 
-fn round_trip(
-    bencher: divan::Bencher,
-    size: usize,
-    abandon: bool,
-    idle: usize,
-    observed: bool,
-    boxed: bool,
-) {
+/// Fully drain simultaneous small echoes on a single established QUIC connection.
+#[divan::bench(args = [1, 8, 32], sample_count = 20)]
+fn multiplexed_small_echo(bencher: divan::Bencher, streams: usize) {
+    round_trip(
+        bencher.counter(divan::counter::ItemsCount::new(streams)),
+        128,
+        Traffic::Concurrent(streams),
+        false,
+        false,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Traffic {
+    Echo,
+    Abandon,
+    Idle(usize),
+    Concurrent(usize),
+}
+
+fn round_trip(bencher: divan::Bencher, size: usize, traffic: Traffic, observed: bool, boxed: bool) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -257,7 +271,11 @@ fn round_trip(
             .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
         let mut transport = TransportConfig::default();
         let config = Config {
-            max_requests: Config::default().max_requests.max(idle + 1),
+            max_requests: Config::default().max_requests.max(match traffic {
+                Traffic::Idle(n) => n + 1,
+                Traffic::Concurrent(n) => n,
+                _ => 1,
+            }),
             observation: observed.then(Default::default),
             ..Config::default()
         };
@@ -298,8 +316,7 @@ fn round_trip(
     });
     let run = RoundTrip {
         size,
-        abandon,
-        idle,
+        traffic,
         config,
     };
     if boxed {
@@ -321,8 +338,7 @@ fn round_trip(
 
 struct RoundTrip {
     size: usize,
-    abandon: bool,
-    idle: usize,
+    traffic: Traffic,
     config: Config,
 }
 
@@ -336,10 +352,10 @@ impl RoundTrip {
     ) {
         let Self {
             size,
-            abandon,
-            idle,
+            traffic,
             config,
         } = self;
+        let idle = if let Traffic::Idle(n) = traffic { n } else { 0 };
         let (sender, retained) = rt.block_on(async {
             let (mut server, driver) = server::handshake(served, config.clone()).unwrap();
             tokio::spawn(driver.run());
@@ -381,33 +397,37 @@ impl RoundTrip {
             (sender, retained)
         });
         let payload = Bytes::from(vec![42; size]);
-        bencher.bench(|| {
-            rt.block_on(async {
-                let response = sender
-                    .clone()
-                    .send_request(
-                        Request::builder()
-                            .method(Method::POST)
-                            .uri("https://localhost/echo")
-                            .body(Body::from(payload.clone()))
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                if abandon {
-                    drop(response);
-                    return;
+        let exchange = || async {
+            let response = sender
+                .clone()
+                .send_request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("https://localhost/echo")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if matches!(traffic, Traffic::Abandon) {
+                drop(response);
+                return;
+            }
+            let mut body = response.into_body();
+            let mut received = 0;
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    received += data.len();
                 }
-                let mut body = response.into_body();
-                let mut received = 0;
-                while let Some(frame) = body.frame().await {
-                    if let Ok(data) = frame.unwrap().into_data() {
-                        received += data.len();
-                    }
-                }
-                assert_eq!(received, size);
-            })
-        });
+            }
+            assert_eq!(received, size);
+        };
+        match traffic {
+            Traffic::Concurrent(n) => bencher.bench(|| {
+                rt.block_on(rama::futures::future::join_all((0..n).map(|_| exchange())));
+            }),
+            _ => bencher.bench(|| rt.block_on(exchange())),
+        }
         drop(retained);
     }
 }

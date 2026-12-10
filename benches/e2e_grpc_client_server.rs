@@ -141,15 +141,17 @@ use Workload::{Large, Small, Stream};
 
 /// Low to high pressure: one caller, then bursts far beyond what one
 /// connection's streams take, on one origin and spread over several.
-const LOAD_MATRIX: [LoadParameters; 10] = [
+const LOAD_MATRIX: [LoadParameters; 12] = [
     load(Small, 1, 1),
     load(Small, 64, 1),
     load(Small, 256, 1),
     load(Small, 1024, 1),
     load(Small, 256, 16),
     load(Small, 1024, 16),
+    load(Large, 1, 1),
     load(Large, 64, 1),
     load(Large, 256, 16),
+    load(Stream, 1, 1),
     load(Stream, 64, 1),
     load(Stream, 256, 16),
 ];
