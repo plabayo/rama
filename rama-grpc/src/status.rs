@@ -562,6 +562,13 @@ impl Status {
         Ok(header_map)
     }
 
+    /// The trailers of a call that ended without error, as `Status::ok("")` encodes them.
+    pub(crate) fn ok_trailers() -> HeaderMap {
+        let mut header_map = HeaderMap::new();
+        header_map.insert(Self::GRPC_STATUS, Code::Ok.to_header_value());
+        header_map
+    }
+
     /// Collect the metadata fields eligible for a status response.
     fn metadata_headers(&self) -> HeaderMap {
         let mut metadata = self.0.metadata.as_ref().clone();
@@ -1042,6 +1049,17 @@ mod tests {
     use rama_core::error::BoxError;
 
     use super::*;
+
+    #[test]
+    fn ok_trailers_match_the_encoded_ok_status() {
+        let encoded = Status::ok("").to_header_map().unwrap();
+        let lines = |map: &HeaderMap| {
+            map.ordered_iter()
+                .map(|(name, value)| (name.as_str().to_owned(), value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(&Status::ok_trailers()), lines(&encoded));
+    }
 
     #[test]
     fn to_header_map_with_many_values_of_one_name_does_not_panic() {
