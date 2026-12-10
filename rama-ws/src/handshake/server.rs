@@ -2,7 +2,7 @@
 
 use std::{
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     ops::{Deref, DerefMut},
     pin::Pin,
     task::{Context, Poll},
@@ -930,13 +930,31 @@ where
     };
 
     loop {
-        let msg = socket
-            .next()
-            .await
-            .ok_or_else(|| BoxError::from_static_str("WebSocket closed while waiting for message"))?
-            .context("recv next msg")?;
+        // Echoes of messages already read are flushed together, once reading would wait.
+        let msg = match poll_fn(|cx| Poll::Ready(socket.poll_next_unpin(cx))).await {
+            Poll::Ready(msg) => msg,
+            Poll::Pending => {
+                socket.flush().await.context("flush echoed msgs")?;
+                socket.next().await
+            }
+        };
+        let msg = match msg {
+            Some(Ok(msg)) => msg,
+            end => {
+                // Echoes read before the end still go out.
+                if let Err(err) = socket.flush().await {
+                    tracing::debug!("flush echoes at the end of the stream: {err}");
+                }
+                return match end {
+                    Some(Err(err)) => Err::<(), _>(err).context("recv next msg"),
+                    _ => Err(BoxError::from_static_str(
+                        "WebSocket closed while waiting for message",
+                    )),
+                };
+            }
+        };
         if let Some(msg2) = transformer(msg) {
-            socket.send(msg2).await.context("echo msg back")?;
+            socket.feed(msg2).await.context("echo msg back")?;
         }
     }
 }
@@ -1027,6 +1045,40 @@ mod tests {
     use crate::layer::har::{HARWebSocket, HARWebSocketLayer};
     #[cfg(feature = "compression")]
     use rama_http::headers::sec_websocket_extensions::PerMessageDeflateIdentifier;
+
+    /// Replies that together outgrow the write buffer still all go out: a full
+    /// buffer first writes out what the transport takes.
+    #[tokio::test]
+    async fn echo_flushes_when_the_write_buffer_is_full() {
+        let (server_io, client_io) = tokio::io::duplex(1024);
+        let mut client = AsyncWebSocket::from_raw_socket(
+            ServiceInput::new(client_io),
+            crate::protocol::Role::Client,
+            None,
+        )
+        .await;
+        for text in ["one!", "two!"] {
+            client.feed(Message::text(text)).await.unwrap();
+        }
+        client.flush().await.unwrap();
+
+        // Each 6-byte echo fits on its own, two do not.
+        let config = WebSocketConfig::default()
+            .with_write_buffer_size(8)
+            .with_max_write_buffer_size(10);
+        let server = AsyncWebSocket::from_raw_socket(
+            ServiceInput::new(server_io),
+            crate::protocol::Role::Server,
+            Some(config),
+        )
+        .await;
+        let server = tokio::spawn(serve_echo_web_socket(server));
+        for text in ["one!", "two!"] {
+            let echo = client.next().await.unwrap().unwrap();
+            assert_eq!(echo, Message::text(text));
+        }
+        server.abort();
+    }
 
     #[derive(Default)]
     struct CaptureState {
@@ -1138,6 +1190,97 @@ mod tests {
         assert_eq!(messages[1].data.as_str(), "echo-hello");
         drop(messages);
         assert_eq!(state.closes.load(Ordering::Acquire), 1);
+    }
+
+    /// Server IO counting its writes.
+    struct CountWrites {
+        io: tokio::io::DuplexStream,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncRead for CountWrites {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for CountWrites {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// An echo server on counted IO, and the raw client side.
+    async fn raw_echo_server() -> (tokio::io::DuplexStream, Arc<AtomicUsize>) {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let io = CountWrites {
+            io: server_io,
+            writes: writes.clone(),
+        };
+        let socket =
+            AsyncWebSocket::from_raw_socket(ServiceInput::new(io), Role::Server, None).await;
+        tokio::spawn(serve_echo_web_socket(socket));
+        (client_io, writes)
+    }
+
+    /// Masked (with a zero key) client text frames, and the server's echo of them.
+    fn text_frames(count: u8) -> (Vec<u8>, Vec<u8>) {
+        let (mut masked, mut echoed) = (Vec::new(), Vec::new());
+        for i in 0..count {
+            masked.extend_from_slice(&[0x81, 0x81, 0, 0, 0, 0, b'a' + i]);
+            echoed.extend_from_slice(&[0x81, 0x01, b'a' + i]);
+        }
+        (masked, echoed)
+    }
+
+    #[tokio::test]
+    async fn echo_answers_pipelined_messages_in_one_write() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client, writes) = raw_echo_server().await;
+        let (masked, echoed) = text_frames(16);
+        client.write_all(&masked).await.unwrap();
+        let mut got = vec![0; echoed.len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, echoed);
+        assert!(
+            writes.load(Ordering::Relaxed) <= 2,
+            "one echo write per message"
+        );
+    }
+
+    #[tokio::test]
+    async fn echo_sends_what_it_read_before_the_peer_stopped() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client, _) = raw_echo_server().await;
+        let (masked, echoed) = text_frames(3);
+        client.write_all(&masked).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, echoed);
     }
 
     async fn assert_websocket_acceptor_bad_request(request: Request, acceptor: &WebSocketAcceptor) {

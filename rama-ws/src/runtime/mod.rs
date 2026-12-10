@@ -9,8 +9,6 @@ use rama_core::{
 
 use crate::{Message, ProtocolError};
 
-mod compat;
-mod handshake;
 mod stream;
 
 pub use stream::AsyncWebSocket;

@@ -6,7 +6,7 @@ use rama_core::{
     telemetry::tracing::trace,
 };
 use rama_utils::octets::{RETAINED_BUFFER_LEN, kib};
-use std::io::{self, Cursor, Error as IoError, ErrorKind as IoErrorKind, IoSlice, Read, Write};
+use std::io::{self, Error as IoError, ErrorKind as IoErrorKind, IoSlice, Read, Write};
 
 pub mod coding;
 
@@ -94,8 +94,17 @@ where
 {
     /// Read a frame from stream.
     pub fn read(&mut self, max_size: Option<usize>) -> Result<Option<Frame>, ProtocolError> {
-        self.codec
-            .read_frame(&mut self.stream, max_size, FrameMasking::AsIs)
+        loop {
+            if let Some(frame) = self.codec.read_frame(max_size, FrameMasking::AsIs)? {
+                return Ok(Some(frame));
+            }
+            let read = self.stream.read(self.codec.read_buf())?;
+            if read == 0 {
+                trace!("no frame received");
+                return Ok(None);
+            }
+            self.codec.filled(read);
+        }
     }
 }
 
@@ -118,13 +127,51 @@ where
     /// is returned.
     /// In order to handle WouldBlock or Incomplete, call [`flush`](Self::flush) afterwards.
     pub fn write(&mut self, frame: Frame) -> Result<(), ProtocolError> {
-        self.codec.buffer_frame(&mut self.stream, frame)
+        if self.codec.buffer_frame(frame)? {
+            write_out(&mut self.codec, &mut self.stream)?;
+        }
+        Ok(())
     }
 
     /// Flush writes.
     pub fn flush(&mut self) -> Result<(), ProtocolError> {
-        self.codec.write_out_buffer(&mut self.stream)?;
+        write_out(&mut self.codec, &mut self.stream)?;
         Ok(self.stream.flush()?)
+    }
+}
+
+/// Writes all bytes `codec` queued to a blocking `stream`.
+pub(super) fn write_out(
+    codec: &mut FrameCodec,
+    stream: &mut impl Write,
+) -> Result<(), ProtocolError> {
+    while let Some(chunk) = codec.out_chunk() {
+        let written = chunk.write_to(stream)?;
+        codec.advance_out(written)?;
+    }
+    Ok(())
+}
+
+/// Queued bytes for the transport: the buffered ones, then a payload going out from its own
+/// storage.
+#[derive(Debug, Clone, Copy)]
+pub struct OutChunk<'a> {
+    /// Bytes of `out_buffer` not yet written.
+    pub buffered: &'a [u8],
+    /// Payload written right after `buffered`, without a copy.
+    pub payload: Option<&'a [u8]>,
+}
+
+impl OutChunk<'_> {
+    /// Writes as much of the chunk as `stream` takes in one call.
+    pub fn write_to(self, stream: &mut impl Write) -> io::Result<usize> {
+        match self.payload {
+            None => stream.write(self.buffered),
+            Some(payload) if self.buffered.is_empty() => stream.write(payload),
+            Some(payload) => {
+                stream.write_vectored(&[IoSlice::new(self.buffered), IoSlice::new(payload)])
+            }
+        }
     }
 }
 
@@ -141,6 +188,8 @@ pub(super) struct FrameCodec {
     read_len: usize,
     /// Buffer to send packets to the network.
     out_buffer: BytesMut,
+    /// Bytes at the start of `out_buffer` already written.
+    out_pos: usize,
     /// Payload of the last buffered frame, written right after `out_buffer` without a copy.
     out_payload: Option<Bytes>,
     /// Mask `out_payload` still needs: it then goes through `out_buffer` in masked chunks.
@@ -166,6 +215,7 @@ impl FrameCodec {
             min_read_len: in_buf_len.max(FrameHeader::MAX_SIZE),
             read_len: in_buf_len.max(FrameHeader::MAX_SIZE),
             out_buffer: <_>::default(),
+            out_pos: 0,
             out_payload: None,
             out_payload_mask: None,
             max_out_buffer_len: usize::MAX,
@@ -182,6 +232,7 @@ impl FrameCodec {
             min_read_len: min_in_buf_len.max(FrameHeader::MAX_SIZE),
             read_len: min_in_buf_len.max(FrameHeader::MAX_SIZE),
             out_buffer: <_>::default(),
+            out_pos: 0,
             out_payload: None,
             out_payload_mask: None,
             max_out_buffer_len: usize::MAX,
@@ -201,56 +252,44 @@ impl FrameCodec {
         self.out_buffer_write_len = len;
     }
 
-    /// Read a frame from the provided stream.
+    /// Decodes a frame from the received bytes; `None` until enough of them arrived.
+    #[inline]
     pub(super) fn read_frame(
         &mut self,
-        stream: &mut impl Read,
         max_size: Option<usize>,
         masking: FrameMasking,
     ) -> Result<Option<Frame>, ProtocolError> {
         let max_size = max_size.unwrap_or(usize::MAX);
 
-        let len = loop {
-            if self.header.is_none() {
-                let mut cursor = Cursor::new(&self.in_buffer[..self.filled]);
-                self.header = FrameHeader::parse(&mut cursor)?;
-                let advanced = cursor.position() as usize;
-                self.in_buffer.advance(advanced);
-                self.filled -= advanced;
-
-                if let Some((_, len)) = &self.header {
-                    // Enforce frame size limit early. Compare in u64 before
-                    // narrowing so a length above usize::MAX can't wrap on
-                    // 32-bit/wasm32 targets and slip past the check.
-                    if *len > max_size as u64 {
-                        return Err(ProtocolError::MessageTooLong {
-                            size: *len as usize,
-                            max_size,
-                        });
-                    }
-                }
-            }
-
-            if let Some((_, len)) = &self.header {
-                let len = *len as usize;
-                if len <= self.filled {
-                    break len;
-                }
-            }
-
-            // Not enough data in buffer.
-            if self.read_in(stream)? == 0 {
-                trace!("no frame received");
+        let (mut header, len) = if let Some(parsed) = self.header.take() {
+            parsed
+        } else {
+            let Some((header, len, advanced)) =
+                FrameHeader::parse_slice(&self.in_buffer[..self.filled])?
+            else {
                 return Ok(None);
+            };
+            self.in_buffer.advance(advanced);
+            self.filled -= advanced;
+            // Enforce frame size limit early. Compare in u64 before
+            // narrowing so a length above usize::MAX can't wrap on
+            // 32-bit/wasm32 targets and slip past the check.
+            if len > max_size as u64 {
+                return Err(ProtocolError::MessageTooLong {
+                    size: len as usize,
+                    max_size,
+                });
             }
+            (header, len)
         };
-
-        #[expect(
-            clippy::expect_used,
-            reason = "we can only reach here in case header is Some (see payload loop)"
-        )]
-        let (mut header, length) = self.header.take().expect("Bug: no frame header");
-        debug_assert_eq!(len as u64, length);
+        // Within `max_size`, so it fits a usize.
+        let len_bytes = len as usize;
+        if len_bytes > self.filled {
+            // Not enough data in buffer.
+            self.header = Some((header, len));
+            return Ok(None);
+        }
+        let len = len_bytes;
 
         let mask = match masking {
             FrameMasking::AsIs => None,
@@ -293,8 +332,9 @@ impl FrameCodec {
         Ok(Some(frame))
     }
 
-    /// Read into the spare room of `in_buffer`, adding room first when it ran out.
-    fn read_in(&mut self, stream: &mut impl Read) -> io::Result<usize> {
+    /// Room to read received bytes into, added first when it ran out; report them with
+    /// [`Self::filled`].
+    pub(super) fn read_buf(&mut self) -> &mut [u8] {
         if self.filled == self.in_buffer.len() {
             if self.in_buffer.capacity() == self.filled {
                 // Doubles with what arrived: a declared frame length alone never sizes it.
@@ -303,21 +343,30 @@ impl FrameCodec {
             let len = self.in_buffer.capacity().min(self.filled + self.read_len);
             self.in_buffer.resize(len, 0);
         }
+        &mut self.in_buffer[self.filled..]
+    }
+
+    /// Takes in `size` bytes read into [`Self::read_buf`].
+    pub(super) fn filled(&mut self, size: usize) {
         let room = self.in_buffer.len() - self.filled;
-        let size = stream.read(&mut self.in_buffer[self.filled..])?;
-        self.filled += size;
+        debug_assert!(size <= room);
+        self.filled += size.min(room);
         // A full read doubles the room, a short one halves it.
-        if size == room {
+        if size >= room {
             self.read_len = (self.read_len * 2).min(MAX_READ_LEN.max(self.min_read_len));
         } else if size < room / 4 {
             self.read_len = (self.read_len / 2).max(self.min_read_len);
         }
-        Ok(size)
     }
 
     /// Bytes queued for the stream.
     fn out_len(&self) -> usize {
-        self.out_buffer.len() + self.out_payload.as_ref().map_or(0, Bytes::len)
+        self.out_buffer.len() - self.out_pos + self.out_payload.as_ref().map_or(0, Bytes::len)
+    }
+
+    /// Tells if bytes are queued for the stream.
+    pub(super) fn out_pending(&self) -> bool {
+        self.out_pos < self.out_buffer.len() || self.out_payload.is_some()
     }
 
     /// Empties the drained `out_buffer`, giving back storage that one outsized frame grew.
@@ -330,24 +379,16 @@ impl FrameCodec {
         } else {
             self.out_buffer.clear();
         }
+        self.out_pos = 0;
     }
 
     /// Queues a frame for the stream.
-    /// If the queued size is over the `out_buffer_write_len`, or the frame carries a payload
-    /// large enough to be written from its own storage, will also write what is queued into
-    /// the provided `stream`.
     ///
-    /// To ensure buffered frames are written call [`Self::write_out_buffer`].
-    ///
-    /// May write to the stream, will **not** flush.
-    pub(super) fn buffer_frame<Stream>(
-        &mut self,
-        stream: &mut Stream,
-        frame: Frame,
-    ) -> Result<(), ProtocolError>
-    where
-        Stream: Write,
-    {
+    /// Returns `true` once the queued size is over the `out_buffer_write_len`, or the frame
+    /// carries a payload large enough to be written from its own storage: the queue is then
+    /// due to be written out.
+    #[inline]
+    pub(super) fn buffer_frame(&mut self, frame: Frame) -> Result<bool, ProtocolError> {
         if frame.len() + self.out_len() > self.max_out_buffer_len {
             return Err(ProtocolError::WriteBufferFull(Message::Frame(frame)));
         }
@@ -355,28 +396,16 @@ impl FrameCodec {
         trace!("writing frame {frame}");
 
         if frame.payload_len() >= DIRECT_PAYLOAD_MIN_LEN || self.out_payload.is_some() {
-            return self.buffer_frame_around_payload(stream, frame);
+            return Ok(self.buffer_frame_around_payload(frame));
         }
 
         self.out_buffer.reserve(frame.len());
         frame.format_into_buf(&mut self.out_buffer);
-
-        if self.out_buffer.len() > self.out_buffer_write_len {
-            self.write_out_buffer(stream)
-        } else {
-            Ok(())
-        }
+        Ok(self.out_buffer.len() - self.out_pos > self.out_buffer_write_len)
     }
 
     /// [`Self::buffer_frame`] for a frame that follows a queued payload or brings a large one.
-    fn buffer_frame_around_payload<Stream>(
-        &mut self,
-        stream: &mut Stream,
-        frame: Frame,
-    ) -> Result<(), ProtocolError>
-    where
-        Stream: Write,
-    {
+    fn buffer_frame_around_payload(&mut self, frame: Frame) -> bool {
         // a payload the stream did not take yet goes on the wire before this frame
         self.stage_out_payload(usize::MAX);
 
@@ -384,58 +413,75 @@ impl FrameCodec {
             let (payload, mask) = frame.format_header_into_buf(&mut self.out_buffer);
             self.out_payload = Some(payload);
             self.out_payload_mask = mask;
-            return self.write_out_payload(stream);
+            return true;
         }
 
         self.out_buffer.reserve(frame.len());
         frame.format_into_buf(&mut self.out_buffer);
-
-        if self.out_buffer.len() > self.out_buffer_write_len {
-            self.write_out_buffer(stream)
-        } else {
-            Ok(())
-        }
+        self.out_buffer.len() - self.out_pos > self.out_buffer_write_len
     }
 
-    /// Writes what is queued to the provided stream: the `out_buffer`, then the `out_payload`.
-    ///
-    /// Does **not** flush.
-    pub(super) fn write_out_buffer<Stream>(
-        &mut self,
-        stream: &mut Stream,
-    ) -> Result<(), ProtocolError>
-    where
-        Stream: Write,
-    {
-        if self.out_payload.is_some() {
-            return self.write_out_payload(stream);
+    /// The queued bytes to write next, or `None` once all are written. Report what the
+    /// stream took with [`Self::advance_out`].
+    pub(super) fn out_chunk(&mut self) -> Option<OutChunk<'_>> {
+        if self.out_payload_mask.is_some()
+            && self.out_buffer.len() - self.out_pos < MASKED_CHUNK_LEN
+        {
+            self.out_buffer.advance(self.out_pos);
+            self.out_pos = 0;
+            self.stage_out_payload(MASKED_CHUNK_LEN);
         }
-
-        let mut pos = 0;
-        loop {
-            if pos == self.out_buffer.len() {
+        // A masked payload goes out through `out_buffer`, any other one from its own storage.
+        let direct = self.out_payload_mask.is_none() && self.out_payload.is_some();
+        if self.out_pos == self.out_buffer.len() && !direct {
+            if self.out_pos != 0 {
                 self.reset_out_buffer();
-                return Ok(());
             }
-            match stream.write(&self.out_buffer[pos..]) {
-                Ok(0) => {
-                    // Drop already-written bytes before returning so that
-                    // a retry starts from the correct position.
-                    self.out_buffer.advance(pos);
-                    return Err(IoError::new(
-                        IoErrorKind::ConnectionReset,
-                        "Connection reset while sending",
-                    )
-                    .into());
-                }
-                Ok(n) => pos += n,
-                Err(err) => {
-                    // Advance past the written prefix without moving the unwritten tail.
-                    self.out_buffer.advance(pos);
-                    return Err(err.into());
+            return None;
+        }
+        Some(OutChunk {
+            buffered: &self.out_buffer[self.out_pos..],
+            payload: if direct {
+                self.out_payload.as_deref()
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Drops the `written` bytes of the last [`Self::out_chunk`] from the queue.
+    pub(super) fn advance_out(&mut self, written: usize) -> Result<(), ProtocolError> {
+        if written == 0 {
+            return Err(IoError::new(
+                IoErrorKind::ConnectionReset,
+                "Connection reset while sending",
+            )
+            .into());
+        }
+        let buffered = self.out_buffer.len() - self.out_pos;
+        if written <= buffered {
+            self.out_pos += written;
+        } else {
+            self.out_pos = self.out_buffer.len();
+            if let Some(payload) = &mut self.out_payload {
+                payload.advance((written - buffered).min(payload.len()));
+                if payload.is_empty() {
+                    self.out_payload = None;
                 }
             }
         }
+        if self.out_pos == self.out_buffer.len() {
+            self.reset_out_buffer();
+        } else if self.out_pos >= self.out_buffer.len() - self.out_pos {
+            // Written bytes leave the buffer, so a stream that always leaves some
+            // unwritten cannot grow it. Moved down, not split off, the buffer keeps
+            // its allocation in view; the move is never longer than what was written.
+            let len = self.out_buffer.len();
+            self.out_buffer.copy_within(self.out_pos..len, 0);
+            self.out_buffer.truncate(len - self.out_pos);
+            self.out_pos = 0;
+        }
+        Ok(())
     }
 
     /// Moves up to `limit` bytes of the queued payload into `out_buffer`, masked when it
@@ -456,63 +502,6 @@ impl FrameCodec {
             self.out_payload_mask = None;
         }
     }
-
-    /// [`Self::write_out_buffer`] with a queued payload: one vectored write covers the
-    /// buffered bytes and the payload, and a payload that is shared goes out in masked chunks.
-    fn write_out_payload<Stream>(&mut self, stream: &mut Stream) -> Result<(), ProtocolError>
-    where
-        Stream: Write,
-    {
-        let mut pos = 0;
-        let result = loop {
-            if self.out_payload_mask.is_some() && self.out_buffer.len() - pos < MASKED_CHUNK_LEN {
-                self.out_buffer.advance(pos);
-                pos = 0;
-                self.stage_out_payload(MASKED_CHUNK_LEN);
-            }
-            let direct = match self.out_payload_mask {
-                None => self.out_payload.as_ref(),
-                Some(_) => None,
-            };
-            let buffered = &self.out_buffer[pos..];
-            let buffered_len = buffered.len();
-            let written = match (direct, buffered_len) {
-                (None, 0) => break Ok(()),
-                (None, _) => stream.write(buffered),
-                (Some(payload), 0) => stream.write(payload),
-                (Some(payload), _) => {
-                    stream.write_vectored(&[IoSlice::new(buffered), IoSlice::new(payload)])
-                }
-            };
-            match written {
-                Ok(0) => {
-                    break Err(IoError::new(
-                        IoErrorKind::ConnectionReset,
-                        "Connection reset while sending",
-                    ));
-                }
-                Ok(n) if n <= buffered_len => pos += n,
-                Ok(n) => {
-                    pos += buffered_len;
-                    if let Some(payload) = &mut self.out_payload {
-                        payload.advance(n - buffered_len);
-                        if payload.is_empty() {
-                            self.out_payload = None;
-                        }
-                    }
-                }
-                Err(err) => break Err(err),
-            }
-        };
-
-        // Drop the written prefix, so a retry starts from the correct position.
-        if pos == self.out_buffer.len() {
-            self.reset_out_buffer();
-        } else {
-            self.out_buffer.advance(pos);
-        }
-        result.map_err(Into::into)
-    }
 }
 
 #[cfg(test)]
@@ -527,6 +516,36 @@ mod tests {
 
     use rama_utils::octets::mib;
     use std::io::{self, Cursor};
+
+    /// Reads a frame from `stream` through `codec`, as a blocking driver does.
+    fn read_frame(
+        codec: &mut FrameCodec,
+        stream: &mut impl io::Read,
+        masking: FrameMasking,
+    ) -> Result<Option<Frame>, ProtocolError> {
+        loop {
+            if let Some(frame) = codec.read_frame(None, masking)? {
+                return Ok(Some(frame));
+            }
+            let read = stream.read(codec.read_buf())?;
+            if read == 0 {
+                return Ok(None);
+            }
+            codec.filled(read);
+        }
+    }
+
+    /// Queues a frame and writes the queue to `stream` once it is due, as a blocking driver does.
+    fn buffer_frame(
+        codec: &mut FrameCodec,
+        stream: &mut impl io::Write,
+        frame: Frame,
+    ) -> Result<(), ProtocolError> {
+        if codec.buffer_frame(frame)? {
+            super::write_out(codec, stream)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn read_frames() {
@@ -639,9 +658,8 @@ mod tests {
             let mut codec = FrameCodec::new(super::READ_BUF_LEN);
             for payload in &payloads {
                 let frame = loop {
-                    if let Some(frame) = codec
-                        .read_frame(&mut stream, None, FrameMasking::RequireMask)
-                        .unwrap()
+                    if let Some(frame) =
+                        read_frame(&mut codec, &mut stream, FrameMasking::RequireMask).unwrap()
                     {
                         break frame;
                     }
@@ -649,8 +667,7 @@ mod tests {
                 assert_eq!(frame.payload(), &payload[..], "step {step}");
             }
             assert!(
-                codec
-                    .read_frame(&mut stream, None, FrameMasking::RequireMask)
+                read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
                     .unwrap()
                     .is_none()
             );
@@ -666,8 +683,7 @@ mod tests {
         .concat();
         let mut stream = Cursor::new(wire);
         let mut codec = FrameCodec::new(super::READ_BUF_LEN);
-        let small = codec
-            .read_frame(&mut stream, None, FrameMasking::RequireMask)
+        let small = read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
             .unwrap()
             .unwrap();
         let buffer = codec.in_buffer.as_ptr_range();
@@ -675,9 +691,8 @@ mod tests {
         assert_eq!(small.payload(), b"small");
 
         let large = loop {
-            if let Some(frame) = codec
-                .read_frame(&mut stream, None, FrameMasking::RequireMask)
-                .unwrap()
+            if let Some(frame) =
+                read_frame(&mut codec, &mut stream, FrameMasking::RequireMask).unwrap()
             {
                 break frame;
             }
@@ -704,8 +719,7 @@ mod tests {
             let mut codec = FrameCodec::new(super::READ_BUF_LEN);
             let mut held = Vec::new();
             for expected in &payloads {
-                let frame = codec
-                    .read_frame(&mut stream, None, FrameMasking::RequireMask)
+                let frame = read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
                     .unwrap()
                     .unwrap();
                 assert_eq!(frame.payload(), expected.as_slice());
@@ -732,8 +746,7 @@ mod tests {
         assert_eq!(codec.in_buffer.capacity(), 0);
         let mut stream = Cursor::new(masked_frame(b"hi", [1, 2, 3, 4]));
         assert!(
-            codec
-                .read_frame(&mut stream, None, FrameMasking::RequireMask)
+            read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
                 .unwrap()
                 .is_some()
         );
@@ -745,8 +758,7 @@ mod tests {
         let mut codec = FrameCodec::new(super::READ_BUF_LEN);
         let payload = vec![0x5a; mib(1)];
         let mut stream = Cursor::new(masked_frame(&payload, [1, 2, 3, 4]));
-        let frame = codec
-            .read_frame(&mut stream, None, FrameMasking::RequireMask)
+        let frame = read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
             .unwrap()
             .unwrap();
         assert_eq!(frame.into_payload().len(), payload.len());
@@ -775,8 +787,7 @@ mod tests {
         let mut codec = FrameCodec::new(super::READ_BUF_LEN);
         let payload = vec![0x5a; mib(1)];
         let mut stream = Cursor::new(masked_frame(&payload, [1, 2, 3, 4]));
-        let frame = codec
-            .read_frame(&mut stream, None, FrameMasking::RequireMask)
+        let frame = read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
             .unwrap()
             .unwrap();
         drop(frame);
@@ -788,8 +799,7 @@ mod tests {
             max: 7,
         };
         for _ in 0..count {
-            let frame = codec
-                .read_frame(&mut stream, None, FrameMasking::RequireMask)
+            let frame = read_frame(&mut codec, &mut stream, FrameMasking::RequireMask)
                 .unwrap()
                 .unwrap();
             drop(frame);
@@ -966,6 +976,18 @@ mod tests {
     }
 
     #[test]
+    fn partly_written_queue_keeps_only_unwritten_bytes() {
+        let mut codec = FrameCodec::new(0);
+        codec.set_max_out_buffer_len(64);
+        for _ in 0..1_000 {
+            codec.buffer_frame(Frame::ping(vec![0; 8])).unwrap();
+            let queued = codec.out_chunk().unwrap().buffered.len();
+            codec.advance_out(queued - 1).unwrap();
+        }
+        assert!(codec.out_buffer.len() < 64, "{}", codec.out_buffer.len());
+    }
+
+    #[test]
     fn large_payload_is_written_without_passing_the_out_buffer() {
         for masked in [false, true] {
             let mut large = Frame::message(vec![7; 70_000], OpCode::Data(OpCodeData::Binary), true);
@@ -979,15 +1001,19 @@ mod tests {
             codec.set_max_out_buffer_len(100_000);
 
             // the queued payload stays in its own storage and counts towards the limit
-            assert!(!done_or_blocked(codec.buffer_frame(&mut Blocked, large)));
+            assert!(!done_or_blocked(buffer_frame(
+                &mut codec,
+                &mut Blocked,
+                large
+            )));
             assert!(codec.out_buffer.capacity() < 70_000);
             assert_matches!(
-                codec.buffer_frame(&mut Blocked, Frame::ping(vec![0; 30_000])),
+                buffer_frame(&mut codec, &mut Blocked, Frame::ping(vec![0; 30_000])),
                 Err(ProtocolError::WriteBufferFull(_))
             );
 
             let mut wire = Vec::new();
-            codec.write_out_buffer(&mut wire).unwrap();
+            super::write_out(&mut codec, &mut wire).unwrap();
             assert!(wire == expected);
         }
     }
@@ -1002,7 +1028,7 @@ mod tests {
 
         let mut codec = FrameCodec::new(0);
         let mut wire = Vec::new();
-        codec.buffer_frame(&mut wire, frame).unwrap();
+        buffer_frame(&mut codec, &mut wire, frame).unwrap();
         assert!(wire == expected);
         assert!(codec.out_buffer.capacity() < RETAINED_BUFFER_LEN);
         // the caller's copy is left as it was
@@ -1014,17 +1040,23 @@ mod tests {
         // a frame queued behind a payload the stream did not take copies that payload
         let large = Frame::message(vec![7; 1024 * 1024], OpCode::Data(OpCodeData::Binary), true);
         let mut codec = FrameCodec::new(0);
-        assert!(!done_or_blocked(codec.buffer_frame(&mut Blocked, large)));
-        assert!(!done_or_blocked(
-            codec.buffer_frame(&mut Blocked, Frame::ping(vec![0; 8]))
-        ));
+        assert!(!done_or_blocked(buffer_frame(
+            &mut codec,
+            &mut Blocked,
+            large
+        )));
+        assert!(!done_or_blocked(buffer_frame(
+            &mut codec,
+            &mut Blocked,
+            Frame::ping(vec![0; 8])
+        )));
         assert!(codec.out_buffer.capacity() >= 1024 * 1024);
-        codec.write_out_buffer(&mut io::sink()).unwrap();
+        super::write_out(&mut codec, &mut io::sink()).unwrap();
         assert_eq!(codec.out_buffer.capacity(), 0);
 
         // regular traffic keeps its buffer
         let small = Frame::message(vec![7; 1024], OpCode::Data(OpCodeData::Binary), true);
-        codec.buffer_frame(&mut io::sink(), small).unwrap();
+        buffer_frame(&mut codec, &mut io::sink(), small).unwrap();
         assert!(codec.out_buffer.capacity() >= 1024);
     }
 

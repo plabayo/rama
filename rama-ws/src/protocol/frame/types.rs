@@ -1,7 +1,7 @@
 use std::{
     default::Default,
     fmt,
-    io::{Cursor, ErrorKind, Read, Write},
+    io::{Cursor, Write},
     mem,
     result::Result as StdResult,
     str::Utf8Error,
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::protocol::{error::ProtocolError, frame::Utf8Bytes};
 use rama_core::{
-    bytes::{BufMut, Bytes, BytesMut},
+    bytes::{Bytes, BytesMut},
     telemetry::tracing::trace,
 };
 
@@ -77,14 +77,15 @@ impl FrameHeader {
     pub fn parse(
         cursor: &mut Cursor<impl AsRef<[u8]>>,
     ) -> Result<Option<(Self, u64)>, ProtocolError> {
-        let initial = cursor.position();
-        match Self::parse_internal(cursor) {
-            ret @ Ok(None) => {
-                cursor.set_position(initial);
-                ret
-            }
-            ret => ret,
-        }
+        let data = cursor.get_ref().as_ref();
+        let start = usize::try_from(cursor.position())
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let Some((header, length, used)) = Self::parse_slice(&data[start..])? else {
+            return Ok(None);
+        };
+        cursor.set_position((start + used) as u64);
+        Ok(Some((header, length)))
     }
 
     /// Get the size of the header formatted with given payload length.
@@ -95,35 +96,42 @@ impl FrameHeader {
 
     /// Format a header for given payload size.
     pub fn format(&self, length: u64, output: &mut impl Write) -> Result<(), ProtocolError> {
-        let mut buf = [0; Self::MAX_SIZE];
-        self.format_buf(length, &mut &mut buf[..]);
-        output.write_all(&buf[..self.len(length)])?;
+        let (buf, len) = self.encode(length);
+        output.write_all(&buf[..len])?;
         Ok(())
     }
 
-    fn format_buf(&self, length: u64, output: &mut impl BufMut) {
+    /// The header's wire bytes for a payload of `length` bytes, and how many of them are used.
+    fn encode(&self, length: u64) -> ([u8; Self::MAX_SIZE], usize) {
+        let mut buf = [0; Self::MAX_SIZE];
         let code: u8 = self.opcode.into();
-
-        output.put_u8(
-            code | if self.is_final { 0x80 } else { 0 }
-                | if self.rsv1 { 0x40 } else { 0 }
-                | if self.rsv2 { 0x20 } else { 0 }
-                | if self.rsv3 { 0x10 } else { 0 },
-        );
+        buf[0] = code
+            | if self.is_final { 0x80 } else { 0 }
+            | if self.rsv1 { 0x40 } else { 0 }
+            | if self.rsv2 { 0x20 } else { 0 }
+            | if self.rsv3 { 0x10 } else { 0 };
 
         let lenfmt = LengthFormat::for_length(length);
+        buf[1] = lenfmt.length_byte() | if self.mask.is_some() { 0x80 } else { 0 };
 
-        output.put_u8(lenfmt.length_byte() | if self.mask.is_some() { 0x80 } else { 0 });
-
+        let mut len = 2;
         match lenfmt {
             LengthFormat::U8(_) => (),
-            LengthFormat::U16 => output.put_u16(length as u16),
-            LengthFormat::U64 => output.put_u64(length),
+            LengthFormat::U16 => {
+                buf[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+                len = 4;
+            }
+            LengthFormat::U64 => {
+                buf[2..10].copy_from_slice(&length.to_be_bytes());
+                len = 10;
+            }
         }
 
-        if let Some(ref mask) = self.mask {
-            output.put_slice(mask);
+        if let Some(mask) = self.mask {
+            buf[len..len + 4].copy_from_slice(&mask);
+            len += 4;
         }
+        (buf, len)
     }
 
     /// Generate a random frame mask and store this in the header.
@@ -135,19 +143,12 @@ impl FrameHeader {
 }
 
 impl FrameHeader {
-    /// Internal parse engine.
-    /// Returns `None` if insufficient data.
-    /// Payload size is returned along with the header.
+    /// Parses a header from the start of `bytes`: `None` until all its bytes are there.
+    /// Returns the payload size and the header's own length along with it.
     #[inline]
-    fn parse_internal(cursor: &mut impl Read) -> Result<Option<(Self, u64)>, ProtocolError> {
-        let (first, second) = {
-            let mut head = [0u8; 2];
-            match cursor.read_exact(&mut head) {
-                Err(ref err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-                Err(err) => return Err(err.into()),
-                Ok(()) => (),
-            }
-            (head[0], head[1])
+    pub(super) fn parse_slice(bytes: &[u8]) -> Result<Option<(Self, u64, usize)>, ProtocolError> {
+        let [first, second, ..] = *bytes else {
+            return Ok(None);
         };
 
         let is_final = first & 0x80 != 0;
@@ -161,31 +162,27 @@ impl FrameHeader {
         let masked = second & 0x80 != 0;
         trace!("parsed frame head {first:08b} {second:08b}: opcode {opcode:?}, masked {masked}");
 
-        let length = {
-            let length_byte = second & 0x7F;
-            let length_length = LengthFormat::for_byte(length_byte).extra_bytes();
-            if length_length > 0 {
-                const SIZE: usize = mem::size_of::<u64>();
-                assert!(length_length <= SIZE, "length exceeded size of u64");
-                let start = SIZE - length_length;
-                let mut buffer = [0; SIZE];
-                match cursor.read_exact(&mut buffer[start..]) {
-                    Err(ref err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-                    Err(err) => return Err(err.into()),
-                    Ok(()) => u64::from_be_bytes(buffer),
-                }
-            } else {
-                u64::from(length_byte)
-            }
+        let length_byte = second & 0x7F;
+        let length_length = LengthFormat::for_byte(length_byte).extra_bytes();
+        let header_len = 2 + length_length + if masked { 4 } else { 0 };
+        let Some(rest) = bytes.get(2..header_len) else {
+            return Ok(None);
+        };
+        let (length_bytes, mask_bytes) = rest.split_at(length_length);
+
+        let length = if length_length > 0 {
+            const SIZE: usize = mem::size_of::<u64>();
+            let mut buffer = [0; SIZE];
+            buffer[SIZE - length_length..].copy_from_slice(length_bytes);
+            u64::from_be_bytes(buffer)
+        } else {
+            u64::from(length_byte)
         };
 
         let mask = if masked {
-            let mut mask_bytes = [0u8; 4];
-            match cursor.read_exact(&mut mask_bytes) {
-                Err(ref err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-                Err(err) => return Err(err.into()),
-                Ok(()) => Some(mask_bytes),
-            }
+            let mut mask = [0u8; 4];
+            mask.copy_from_slice(mask_bytes);
+            Some(mask)
         } else {
             None
         };
@@ -207,7 +204,7 @@ impl FrameHeader {
             mask,
         };
 
-        Ok(Some((hdr, length)))
+        Ok(Some((hdr, length, header_len)))
     }
 }
 
@@ -400,18 +397,14 @@ impl Frame {
             },
         };
 
-        let payload_len = payload.len() as u64;
-        let mut header = [0; FrameHeader::MAX_SIZE];
-        self.header.format_buf(payload_len, &mut &mut header[..]);
-        buf.extend_from_slice(&header[..self.header.len(payload_len)]);
+        let (header, header_len) = self.header.encode(payload.len() as u64);
+        buf.extend_from_slice(&header[..header_len]);
         (payload, mask)
     }
 
     pub(crate) fn format_into_buf(mut self, buf: &mut BytesMut) {
-        let payload_len = self.payload.len() as u64;
-        let mut header = [0; FrameHeader::MAX_SIZE];
-        self.header.format_buf(payload_len, &mut &mut header[..]);
-        buf.extend_from_slice(&header[..self.header.len(payload_len)]);
+        let (header, header_len) = self.header.encode(self.payload.len() as u64);
+        buf.extend_from_slice(&header[..header_len]);
 
         let len = buf.len();
         buf.extend_from_slice(&self.payload);
@@ -504,7 +497,7 @@ mod tests {
     use super::*;
 
     use crate::protocol::frame::coding::{OpCode, OpCodeData};
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
 
     #[test]
     fn parse() {
