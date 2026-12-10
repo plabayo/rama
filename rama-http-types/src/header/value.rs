@@ -499,13 +499,57 @@ impl From<HeaderName> for HeaderValue {
     }
 }
 
+/// Integers below this are served from [`SMALL_INTEGER_TEXT`].
+const SMALL_INTEGERS: usize = 10_000;
+
+/// The decimal text of `0..SMALL_INTEGERS`, left-aligned: lengths and counts
+/// this small are the common case and then need no allocation.
+static SMALL_INTEGER_TEXT: [[u8; 4]; SMALL_INTEGERS] = {
+    let mut table = [[0; 4]; SMALL_INTEGERS];
+    let mut n = 0;
+    while n < SMALL_INTEGERS {
+        let len = small_integer_len(n);
+        let mut rest = n;
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            table[n][i] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        n += 1;
+    }
+    table
+};
+
+#[inline]
+const fn small_integer_len(n: usize) -> usize {
+    match n {
+        0..10 => 1,
+        10..100 => 2,
+        100..1000 => 3,
+        _ => 4,
+    }
+}
+
+/// The static text of `n`, if below [`SMALL_INTEGERS`].
+#[inline]
+fn small_integer_text(n: Option<usize>) -> Option<Bytes> {
+    let n = n.filter(|n| *n < SMALL_INTEGERS)?;
+    Some(Bytes::from_static(
+        &SMALL_INTEGER_TEXT[n][..small_integer_len(n)],
+    ))
+}
+
 macro_rules! from_integers {
     ($($name:ident: $t:ident),*) => {$(
         impl From<$t> for HeaderValue {
             fn from(num: $t) -> HeaderValue {
-                // An exact copy is one allocation.
+                let inner = small_integer_text(usize::try_from(num).ok()).unwrap_or_else(|| {
+                    // An exact copy is one allocation.
+                    Bytes::copy_from_slice(::itoa::Buffer::new().format(num).as_bytes())
+                });
                 HeaderValue {
-                    inner: Bytes::copy_from_slice(::itoa::Buffer::new().format(num).as_bytes()),
+                    inner,
                     is_sensitive: false,
                 }
             }
@@ -513,9 +557,12 @@ macro_rules! from_integers {
 
         #[test]
         fn $name() {
-            let n: $t = 55;
-            let val = HeaderValue::from(n);
-            assert_eq!(val, &n.to_string());
+            for n in [0, 9, 10, 99, 100, 999, 1000, 9999, 10_000, 32_767] {
+                let n = <$t>::try_from(n).unwrap();
+                assert_eq!(HeaderValue::from(n), &n.to_string());
+            }
+            let n = <$t>::MIN;
+            assert_eq!(HeaderValue::from(n), &n.to_string());
 
             let n = <$t>::MAX;
             let val = HeaderValue::from(n);

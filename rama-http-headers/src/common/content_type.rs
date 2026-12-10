@@ -136,8 +136,9 @@ impl ContentType {
     /// A constructor to easily create a `Content-Type: application/json` header.
     #[inline]
     #[must_use]
-    pub fn json() -> Self {
-        Self::new(mime::APPLICATION_JSON)
+    pub const fn json() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("application/json");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor for the registered JSON-LD media type.
@@ -191,106 +192,122 @@ impl ContentType {
     /// A constructor to easily create a `Content-Type: text/plain` header.
     #[inline]
     #[must_use]
-    pub fn text() -> Self {
-        Self::new(mime::TEXT_PLAIN)
+    pub const fn text() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/plain");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/plain; charset=utf-8` header.
     #[inline]
     #[must_use]
-    pub fn text_utf8() -> Self {
-        Self::new(mime::TEXT_PLAIN_UTF_8)
+    pub const fn text_utf8() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/plain; charset=utf-8");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/event-stream` header.
     #[inline]
     #[must_use]
-    pub fn text_event_stream() -> Self {
-        Self::new(mime::TEXT_EVENT_STREAM)
+    pub const fn text_event_stream() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/event-stream");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/html` header.
     #[inline]
     #[must_use]
-    pub fn html() -> Self {
-        Self::new(mime::TEXT_HTML)
+    pub const fn html() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/html");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/html; charset=utf-8` header.
     #[inline]
     #[must_use]
-    pub fn html_utf8() -> Self {
-        Self::new(mime::TEXT_HTML_UTF_8)
+    pub const fn html_utf8() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/html; charset=utf-8");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/css` header.
     #[inline]
     #[must_use]
-    pub fn css() -> Self {
-        Self::new(mime::TEXT_CSS)
+    pub const fn css() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/css");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `text/css; charset=utf-8` header.
     #[inline]
     #[must_use]
-    pub fn css_utf8() -> Self {
-        Self::new(mime::TEXT_CSS_UTF_8)
+    pub const fn css_utf8() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/css; charset=utf-8");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/xml` header.
     #[inline]
     #[must_use]
-    pub fn xml() -> Self {
-        Self::new(mime::TEXT_XML)
+    pub const fn xml() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/xml");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/csv` header.
     #[inline]
     #[must_use]
-    pub fn csv() -> Self {
-        Self::new(mime::TEXT_CSV)
+    pub const fn csv() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/csv");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: text/csv; charset=utf-8` header.
     #[inline]
     #[must_use]
-    pub fn csv_utf8() -> Self {
-        Self::new(mime::TEXT_CSV_UTF_8)
+    pub const fn csv_utf8() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("text/csv; charset=utf-8");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/x-www-form-url-encoded` header.
     #[inline]
     #[must_use]
-    pub fn form_url_encoded() -> Self {
-        Self::new(mime::APPLICATION_WWW_FORM_URLENCODED)
+    pub const fn form_url_encoded() -> Self {
+        static VALUE: StaticContentType =
+            StaticContentType::new("application/x-www-form-urlencoded");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: image/jpeg` header.
     #[inline]
     #[must_use]
-    pub fn jpeg() -> Self {
-        Self::new(mime::IMAGE_JPEG)
+    pub const fn jpeg() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("image/jpeg");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: image/png` header.
     #[inline]
     #[must_use]
-    pub fn png() -> Self {
-        Self::new(mime::IMAGE_PNG)
+    pub const fn png() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("image/png");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/octet-stream` header.
     #[inline]
     #[must_use]
-    pub fn octet_stream() -> Self {
-        Self::new(mime::APPLICATION_OCTET_STREAM)
+    pub const fn octet_stream() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("application/octet-stream");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/javascript` header.
     #[inline]
     #[must_use]
-    pub fn javascript() -> Self {
-        Self::new(mime::APPLICATION_JAVASCRIPT)
+    pub const fn javascript() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("application/javascript");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/grpc` header.
@@ -331,8 +348,10 @@ impl ContentType {
     /// A constructor to easily create a `Content-Type: application/javascript; charset=utf-8` header.
     #[inline]
     #[must_use]
-    pub fn javascript_utf8() -> Self {
-        Self::new(mime::APPLICATION_JAVASCRIPT_UTF_8)
+    pub const fn javascript_utf8() -> Self {
+        static VALUE: StaticContentType =
+            StaticContentType::new("application/javascript; charset=utf-8");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/rss+xml` header.
@@ -378,8 +397,9 @@ impl ContentType {
     /// ```
     #[inline]
     #[must_use]
-    pub fn svg() -> Self {
-        Self::new(mime::IMAGE_SVG)
+    pub const fn svg() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("image/svg+xml");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/xml; charset=utf-8` header.
@@ -431,8 +451,9 @@ impl ContentType {
     /// ```
     #[inline]
     #[must_use]
-    pub fn woff2() -> Self {
-        Self::new(mime::FONT_WOFF2)
+    pub const fn woff2() -> Self {
+        static VALUE: StaticContentType = StaticContentType::new("font/woff2");
+        Self::from_static(&VALUE)
     }
 
     /// A constructor to easily create a `Content-Type: application/manifest+json` header.
@@ -694,6 +715,44 @@ mod tests {
             assert_eq!(content_type.to_string(), expected);
             assert_eq!(test_encode(content_type.clone())["content-type"], expected);
             assert_eq!(test_decode::<ContentType>(&[expected]), Some(content_type));
+        }
+    }
+
+    #[test]
+    fn helpers_encode_as_their_mime_constants() {
+        for (content_type, expected) in [
+            (ContentType::json(), mime::APPLICATION_JSON),
+            (ContentType::text(), mime::TEXT_PLAIN),
+            (ContentType::text_utf8(), mime::TEXT_PLAIN_UTF_8),
+            (ContentType::text_event_stream(), mime::TEXT_EVENT_STREAM),
+            (ContentType::html(), mime::TEXT_HTML),
+            (ContentType::html_utf8(), mime::TEXT_HTML_UTF_8),
+            (ContentType::css(), mime::TEXT_CSS),
+            (ContentType::css_utf8(), mime::TEXT_CSS_UTF_8),
+            (ContentType::xml(), mime::TEXT_XML),
+            (ContentType::csv(), mime::TEXT_CSV),
+            (ContentType::csv_utf8(), mime::TEXT_CSV_UTF_8),
+            (
+                ContentType::form_url_encoded(),
+                mime::APPLICATION_WWW_FORM_URLENCODED,
+            ),
+            (ContentType::jpeg(), mime::IMAGE_JPEG),
+            (ContentType::png(), mime::IMAGE_PNG),
+            (ContentType::octet_stream(), mime::APPLICATION_OCTET_STREAM),
+            (ContentType::javascript(), mime::APPLICATION_JAVASCRIPT),
+            (
+                ContentType::javascript_utf8(),
+                mime::APPLICATION_JAVASCRIPT_UTF_8,
+            ),
+            (ContentType::svg(), mime::IMAGE_SVG),
+            (ContentType::woff2(), mime::FONT_WOFF2),
+        ] {
+            assert_eq!(content_type.mime(), &expected);
+            assert_eq!(
+                test_encode(content_type.clone())["content-type"],
+                expected.as_ref()
+            );
+            assert_eq!(content_type, ContentType::new(expected));
         }
     }
 

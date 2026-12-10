@@ -130,11 +130,20 @@ macro_rules! standard_headers {
             ($konst:ident, $upcase:ident, $name_bytes:literal $(, $trailer:ident)?);
         )+
     ) => {
-        #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+        #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+        #[repr(u8)]
         pub enum StandardHeader {
             $(
                 $konst,
             )+
+        }
+
+        // One byte instead of the derived `isize` discriminant: header maps hash it per lookup.
+        impl Hash for StandardHeader {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                state.write_u8(*self as u8);
+            }
         }
 
         $(
