@@ -80,20 +80,16 @@ pin_project! {
         B: StreamingBody,
     {
         Gzip {
-            #[pin]
-            inner: GzipBody<B>,
+            inner: Pin<Box<GzipBody<B>>>,
         },
         Deflate {
-            #[pin]
-            inner: DeflateBody<B>,
+            inner: Pin<Box<DeflateBody<B>>>,
         },
         Brotli {
-            #[pin]
-            inner: BrotliBody<B>,
+            inner: Pin<Box<BrotliBody<B>>>,
         },
         Zstd {
-            #[pin]
-            inner: ZstdBody<B>,
+            inner: Pin<Box<ZstdBody<B>>>,
         },
         Identity {
             #[pin]
@@ -107,19 +103,27 @@ pin_project! {
 
 impl<B: StreamingBody> BodyInner<B> {
     pub(crate) fn gzip(inner: WrapBody<GzipDecoder<B>>) -> Self {
-        Self::Gzip { inner }
+        Self::Gzip {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn deflate(inner: WrapBody<ZlibDecoder<B>>) -> Self {
-        Self::Deflate { inner }
+        Self::Deflate {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn brotli(inner: BrotliBody<B>) -> Self {
-        Self::Brotli { inner }
+        Self::Brotli {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn zstd(inner: WrapBody<ZstdDecoder<B>>) -> Self {
-        Self::Zstd { inner }
+        Self::Zstd {
+            inner: Box::pin(inner),
+        }
     }
 
     pub(crate) fn identity(inner: B) -> Self {
@@ -150,10 +154,10 @@ where
                     None => Poll::Ready(None),
                 };
             }
-            BodyInnerProj::Gzip { inner } => ready!(inner.poll_frame(cx)),
-            BodyInnerProj::Deflate { inner } => ready!(inner.poll_frame(cx)),
-            BodyInnerProj::Brotli { inner } => ready!(inner.poll_frame(cx)),
-            BodyInnerProj::Zstd { inner } => ready!(inner.poll_frame(cx)),
+            BodyInnerProj::Gzip { inner } => ready!(inner.as_mut().poll_frame(cx)),
+            BodyInnerProj::Deflate { inner } => ready!(inner.as_mut().poll_frame(cx)),
+            BodyInnerProj::Brotli { inner } => ready!(inner.as_mut().poll_frame(cx)),
+            BodyInnerProj::Zstd { inner } => ready!(inner.as_mut().poll_frame(cx)),
         };
         if let (Some(budget), Some(Ok(frame))) = (this.decoded_budget.as_mut(), &decoded)
             && let Some(data) = frame.data_ref()

@@ -35,10 +35,10 @@ macro_rules! compressed_body_poll_frame {
     ($self:expr, $cx:expr) => {
         match $self.project().inner.project() {
             BodyInnerProj::Empty { .. } => Poll::Ready(None),
-            BodyInnerProj::Gzip { inner } => inner.poll_frame($cx),
-            BodyInnerProj::Deflate { inner } => inner.poll_frame($cx),
-            BodyInnerProj::Brotli { inner } => inner.poll_frame($cx),
-            BodyInnerProj::Zstd { inner } => inner.poll_frame($cx),
+            BodyInnerProj::Gzip { inner } => inner.as_mut().poll_frame($cx),
+            BodyInnerProj::Deflate { inner } => inner.as_mut().poll_frame($cx),
+            BodyInnerProj::Brotli { inner } => inner.as_mut().poll_frame($cx),
+            BodyInnerProj::Zstd { inner } => inner.as_mut().poll_frame($cx),
             BodyInnerProj::Identity { inner } => match ready!(inner.poll_frame($cx)) {
                 Some(Ok(frame)) => {
                     let frame = frame.map_data(|mut buf| buf.copy_to_bytes(buf.remaining()));

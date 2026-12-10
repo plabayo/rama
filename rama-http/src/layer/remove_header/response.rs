@@ -29,7 +29,7 @@
 //! ```
 
 use crate::{HeaderName, Request, Response};
-use rama_core::{Layer, Service, extensions::ExtensionsRef};
+use rama_core::{Layer, Service, extensions::ExtensionsRef, futures::FutureExt as _};
 use rama_utils::macros::define_inner_service_accessors;
 use rama_utils::str::smol_str::SmolStr;
 
@@ -193,33 +193,40 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, req: Request<ReqBody>) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn` but a map of the inner future, which then keeps
+    // neither the request nor a second copy of that future in its state.
+    fn serve(
+        &self,
+        req: Request<ReqBody>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let request_context = matches!(&self.mode, RemoveResponseHeaderMode::HopContextAware)
             .then(|| super::HopByHopHeaderContext::capture(req.headers(), req.version()));
-        let mut resp = self.inner.serve(req).await?;
-        match &self.mode {
-            RemoveResponseHeaderMode::HopContextAware => {
-                if let Some(request_context) = request_context.as_ref() {
-                    super::sanitize_hop_by_hop_response(&mut resp, request_context);
+        self.inner.serve(req).map(move |resp| {
+            let mut resp = resp?;
+            match &self.mode {
+                RemoveResponseHeaderMode::HopContextAware => {
+                    if let Some(request_context) = request_context.as_ref() {
+                        super::sanitize_hop_by_hop_response(&mut resp, request_context);
+                    }
+                }
+                RemoveResponseHeaderMode::HopStrict => {
+                    super::remove_hop_by_hop_response_headers(resp.headers_mut())
+                }
+                RemoveResponseHeaderMode::ProxyAuth => {
+                    super::remove_proxy_auth_response_headers(resp.headers_mut())
+                }
+                RemoveResponseHeaderMode::Sensitive => {
+                    super::remove_sensitive_response_headers(resp.headers_mut())
+                }
+                RemoveResponseHeaderMode::Prefix(prefix) => {
+                    super::remove_headers_by_prefix(resp.headers_mut(), prefix)
+                }
+                RemoveResponseHeaderMode::Exact(header) => {
+                    super::remove_headers_by_exact_name(resp.headers_mut(), header)
                 }
             }
-            RemoveResponseHeaderMode::HopStrict => {
-                super::remove_hop_by_hop_response_headers(resp.headers_mut())
-            }
-            RemoveResponseHeaderMode::ProxyAuth => {
-                super::remove_proxy_auth_response_headers(resp.headers_mut())
-            }
-            RemoveResponseHeaderMode::Sensitive => {
-                super::remove_sensitive_response_headers(resp.headers_mut())
-            }
-            RemoveResponseHeaderMode::Prefix(prefix) => {
-                super::remove_headers_by_prefix(resp.headers_mut(), prefix)
-            }
-            RemoveResponseHeaderMode::Exact(header) => {
-                super::remove_headers_by_exact_name(resp.headers_mut(), header)
-            }
-        }
-        Ok(resp)
+            Ok(resp)
+        })
     }
 }
 

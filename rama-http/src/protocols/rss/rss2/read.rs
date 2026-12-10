@@ -34,7 +34,7 @@ use crate::protocols::rss::parse_util::{
 /// Channel-level metadata of an RSS 2.0 feed — everything an [`Rss2Feed`]
 /// carries *except* its `items`. Re-combine with item events via
 /// [`Rss2Channel::into_feed_with_items`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rss2Channel {
     pub title: String,
     pub link: Uri,
@@ -52,29 +52,6 @@ pub struct Rss2Channel {
     pub image: Option<Rss2Image>,
     pub atom_links: Vec<AtomLink>,
     pub extensions: FeedExtensions,
-}
-
-impl Default for Rss2Channel {
-    fn default() -> Self {
-        Self {
-            title: String::new(),
-            link: Uri::from_static("/"),
-            description: String::new(),
-            language: None,
-            copyright: None,
-            managing_editor: None,
-            web_master: None,
-            pub_date: None,
-            last_build_date: None,
-            categories: Vec::new(),
-            generator: None,
-            docs: None,
-            ttl: None,
-            image: None,
-            atom_links: Vec::new(),
-            extensions: FeedExtensions::default(),
-        }
-    }
 }
 
 impl Rss2Channel {

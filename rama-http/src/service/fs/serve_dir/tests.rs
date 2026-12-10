@@ -3,7 +3,9 @@ use crate::header::ALLOW;
 #[cfg(unix)]
 use crate::service::fs::ServeDirSymlinkPolicy;
 use crate::service::fs::serve_dir::DirSource;
-use crate::service::fs::{DirectoryServeMode, ServeDir, ServeDirHiddenKinds, ServeFile};
+use crate::service::fs::{
+    DirectoryServeMode, ServeDir, ServeDirFileIo, ServeDirHiddenKinds, ServeFile,
+};
 use crate::{Body, HeaderValue, Request, StatusCode, StreamingBody};
 use crate::{Method, Response, header};
 use brotli::BrotliDecompress;
@@ -33,6 +35,26 @@ async fn basic() {
 async fn basic_embedded() {
     let svc = ServeDir::new_embedded(include_dir!("$CARGO_MANIFEST_DIR"));
     test_basic(svc).await;
+}
+
+#[tokio::test]
+async fn basic_on_worker() {
+    let svc = ServeDir::new("../rama-http").with_file_io(ServeDirFileIo::Worker);
+    test_basic(svc).await;
+}
+
+#[tokio::test]
+async fn precompressed_br_on_worker() {
+    let svc = ServeDir::new("../test-files")
+        .with_precompressed_br()
+        .with_file_io(ServeDirFileIo::Worker);
+    test_precompressed_br(svc).await;
+}
+
+#[tokio::test]
+async fn not_found_on_worker() {
+    let svc = ServeDir::new("../test-files").with_file_io(ServeDirFileIo::Worker);
+    test_not_found(svc).await;
 }
 
 async fn test_basic(svc: ServeDir) {

@@ -172,6 +172,7 @@ where
 ///
 /// - They're gRPC, which has its own protocol specific compression scheme.
 /// - It's an image as determined by the `content-type` starting with `image/`.
+/// - It's compressed already: WOFF fonts (`font/woff`, `font/woff2`), audio or video.
 /// - They're Server-Sent Events (SSE) as determined by the `content-type` being `text/event-stream`.
 /// - The response is less than 32 bytes.
 ///
@@ -197,18 +198,14 @@ where
 /// [`Compression`]: super::Compression
 /// [`CompressionLayer`]: super::CompressionLayer
 #[derive(Debug, Clone)]
-pub struct DefaultPredicate(
-    And<And<And<SizeAbove, NotForContentType>, NotForContentType>, NotForContentType>,
-);
+pub struct DefaultPredicate(And<DefaultStreamPredicate, And<NotForContentType, NotForContentType>>);
 
 impl DefaultPredicate {
     /// Create a new `DefaultPredicate`.
     #[must_use]
     pub fn new() -> Self {
-        let inner = SizeAbove::new(SizeAbove::DEFAULT_MIN_SIZE)
-            .and(NotForContentType::GRPC)
-            .and(NotForContentType::IMAGES)
-            .and(NotForContentType::SSE);
+        let inner =
+            DefaultStreamPredicate::new().and(NotForContentType::GRPC.and(NotForContentType::SSE));
         Self(inner)
     }
 }
@@ -229,13 +226,25 @@ impl Predicate for DefaultPredicate {
 }
 
 #[derive(Debug, Clone)]
-pub struct DefaultStreamPredicate(And<SizeAbove, NotForContentType>);
+pub struct DefaultStreamPredicate(
+    And<
+        And<SizeAbove, NotForContentType>,
+        And<And<NotForContentType, NotForContentType>, NotForContentType>,
+    >,
+);
 
 impl DefaultStreamPredicate {
     /// Create a new `DefaultStreamPredicate`.
     #[must_use]
     pub fn new() -> Self {
-        let inner = SizeAbove::new(SizeAbove::DEFAULT_MIN_SIZE).and(NotForContentType::IMAGES);
+        // Formats that are compressed already only cost CPU to compress again.
+        let inner = SizeAbove::new(SizeAbove::DEFAULT_MIN_SIZE)
+            .and(NotForContentType::IMAGES)
+            .and(
+                NotForContentType::WOFF
+                    .and(NotForContentType::AUDIO)
+                    .and(NotForContentType::VIDEO),
+            );
         Self(inner)
     }
 }
@@ -374,6 +383,15 @@ impl NotForContentType {
         exception: Some(arcstr!("image/svg+xml")),
     };
 
+    /// Predicate that won't compress WOFF and WOFF2 fonts, which are compressed already.
+    pub const WOFF: Self = Self::new(arcstr!("font/woff"));
+
+    /// Predicate that won't compress audio.
+    pub const AUDIO: Self = Self::new(arcstr!("audio/"));
+
+    /// Predicate that won't compress video.
+    pub const VIDEO: Self = Self::new(arcstr!("video/"));
+
     /// Predicate that won't compress Server-Sent Events (SSE) responses.
     pub const SSE: Self = Self::new(arcstr!("text/event-stream"));
 
@@ -422,6 +440,36 @@ mod tests {
     }
 
     /// The type is the one a browser extracts from several lines: the last valid one.
+    #[test]
+    fn defaults_skip_formats_that_are_compressed_already() {
+        for (content_type, compress) in [
+            ("font/woff2", false),
+            ("font/woff", false),
+            ("audio/ogg", false),
+            ("video/mp4", false),
+            ("image/webp", false),
+            ("image/svg+xml", true),
+            ("font/ttf", true),
+            ("text/css", true),
+        ] {
+            let mut response = Response::new(Body::from(vec![b'a'; 64]));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                rama_http_types::HeaderValue::from_static(content_type),
+            );
+            assert_eq!(
+                DefaultPredicate::new().should_compress(&mut response),
+                compress,
+                "{content_type}"
+            );
+            assert_eq!(
+                DefaultStreamPredicate::new().should_compress(&mut response),
+                compress,
+                "{content_type}"
+            );
+        }
+    }
+
     #[test]
     fn not_for_content_type_reads_every_line() {
         for (lines, compress) in [

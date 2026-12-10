@@ -1,6 +1,6 @@
 use super::{
-    DirSource, DirectoryServeMode, HiddenPathFilter, ServeDirSymlinkPolicy, ServeVariant,
-    headers::etag_from_metadata,
+    DirSource, DirectoryServeMode, HiddenPathFilter, ServeDirFileIo, ServeDirSymlinkPolicy,
+    ServeVariant, headers::etag_from_metadata,
 };
 use crate::headers::{
     ETag, HeaderMapExt as _, IfMatch, IfModifiedSince, IfNoneMatch, IfRange, IfUnmodifiedSince,
@@ -255,6 +255,7 @@ pub(super) async fn open_file(
     request: FileRequest,
     source: &DirSource,
     access: PathAccess<'_>,
+    file_io: ServeDirFileIo,
 ) -> io::Result<OpenFileOutput> {
     match source {
         DirSource::Filesystem(root) => {
@@ -263,10 +264,15 @@ pub(super) async fn open_file(
                 symlink_policy: access.symlink_policy,
                 hidden: access.hidden.clone(),
             };
-            // One blocking call resolves, opens and, when small, reads the file.
-            tokio::task::spawn_blocking(move || lookup.open(variant, path_to_file, &uri, &request))
+            // One call resolves, opens and, when small, reads the file.
+            match file_io {
+                ServeDirFileIo::BlockingPool => tokio::task::spawn_blocking(move || {
+                    lookup.open(variant, path_to_file, &uri, &request)
+                })
                 .await
-                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?,
+                ServeDirFileIo::Worker => lookup.open(variant, path_to_file, &uri, &request),
+            }
         }
         DirSource::Embedded(base) => {
             open_embedded(base, variant, path_to_file, &uri, &request, access.hidden)
@@ -489,17 +495,21 @@ impl FilesystemLookup {
         uri: &Uri,
         request: &FileRequest,
     ) -> io::Result<OpenFileOutput> {
+        let mut checked_file = None;
         let mime = match variant {
             ServeVariant::Directory {
                 serve_mode,
                 redirect_to_trailing_slash,
                 html_as_default_extension,
             } => {
-                let is_directory = match self.metadata(&path_to_file) {
-                    Ok(metadata) => Some(metadata.is_dir()),
+                let probed = match self.metadata(&path_to_file) {
+                    Ok(metadata) => Some(metadata),
                     Err(err) if is_missing_file_error(&err) => None,
                     Err(err) => return Err(err),
                 };
+                let is_directory = probed.as_ref().map(Metadata::is_dir);
+                // A regular file leaves `path_to_file` as is below, so its lookup is reused.
+                checked_file = probed.filter(Metadata::is_file);
                 match directory_step(
                     is_directory,
                     &mut path_to_file,
@@ -521,8 +531,10 @@ impl FilesystemLookup {
         };
 
         // HEAD opens the file like GET so both resolve to the same outcome.
-        let (mut file, maybe_encoding) =
-            match Self::with_fallback(path_to_file, request, |path| self.open_file(path)) {
+        let ((mut file, meta), maybe_encoding) =
+            match Self::with_fallback(path_to_file, request, |path, renamed| {
+                self.open_file(path, if renamed { None } else { checked_file.take() })
+            }) {
                 Ok(result) => result,
                 Err(err) if is_invalid_filename_error(&err) => {
                     return Ok(OpenFileOutput::InvalidFilename);
@@ -532,7 +544,6 @@ impl FilesystemLookup {
         if request.not_acceptable(maybe_encoding) {
             return Ok(OpenFileOutput::NotAcceptable);
         }
-        let meta = file.metadata()?;
         let mut decided = match request.decide(meta.len(), meta.modified().ok()) {
             Ok(decided) => decided,
             Err(output) => return Ok(output),
@@ -569,13 +580,14 @@ impl FilesystemLookup {
     fn with_fallback<T>(
         mut path: PathBuf,
         request: &FileRequest,
-        lookup: impl Fn(&Path) -> io::Result<T>,
+        mut lookup: impl FnMut(&Path, bool) -> io::Result<T>,
     ) -> io::Result<(T, Option<Encoding>)> {
         let mut negotiated_encoding = request.negotiated_encodings.clone();
         loop {
             // Get the preferred encoding among the negotiated ones.
             let encoding = preferred_encoding(&mut path, &negotiated_encoding);
-            match (lookup(&path), encoding) {
+            let renamed = encoding.and_then(Encoding::to_file_extension).is_some();
+            match (lookup(&path, renamed), encoding) {
                 (Ok(found), maybe_encoding) => return Ok((found, maybe_encoding)),
                 // Identity has no file extension to strip, so falling through to
                 // the strip-and-retry path would clobber the originally requested
@@ -597,26 +609,38 @@ impl FilesystemLookup {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        self.check_access(path)?;
-        std::fs::metadata(path)
+        match self.check_access(path)? {
+            Some(metadata) => Ok(metadata),
+            None => std::fs::metadata(path),
+        }
     }
 
     /// Opens `path` when it is a regular file; anything else is reported as missing.
-    fn open_file(&self, path: &Path) -> io::Result<File> {
-        self.check_access(path)?;
+    ///
+    /// `checked` is the metadata of `path` from a lookup that already passed
+    /// [`Self::check_access`]; the returned metadata is that of the opened file.
+    fn open_file(&self, path: &Path, checked: Option<Metadata>) -> io::Result<(File, Metadata)> {
+        let checked = match checked {
+            Some(metadata) => metadata,
+            None => self.metadata(path)?,
+        };
         // checked before opening, as opening a fifo or device can block or have side effects
-        if !std::fs::metadata(path)?.is_file() {
+        if !checked.is_file() {
             return Err(not_a_file_error());
         }
         let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
+        let opened = file.metadata()?;
+        if !opened.is_file() {
             return Err(not_a_file_error());
         }
-        Ok(file)
+        Ok((file, opened))
     }
 
     /// Enforces the symlink and hidden-entry policies on a request-supplied path.
-    fn check_access(&self, path: &Path) -> io::Result<()> {
+    ///
+    /// Returns the metadata of `path` when the symlink check looked it up: a
+    /// component that is not a symlink has the same metadata as what it resolves to.
+    fn check_access(&self, path: &Path) -> io::Result<Option<Metadata>> {
         let root = if path.strip_prefix(&self.root).is_ok() {
             self.root.as_path()
         } else {
@@ -626,10 +650,13 @@ impl FilesystemLookup {
                 .unwrap_or_else(|| Path::new("."))
         };
 
-        if self.symlink_policy != ServeDirSymlinkPolicy::AllowAll {
-            reject_symlinks_below_root(root, path, self.symlink_policy)?;
-        }
-        reject_hidden_resolved(root, path, &self.hidden)
+        let checked = if self.symlink_policy == ServeDirSymlinkPolicy::AllowAll {
+            None
+        } else {
+            reject_symlinks_below_root(root, path, self.symlink_policy)?
+        };
+        reject_hidden_resolved(root, path, &self.hidden)?;
+        Ok(checked)
     }
 }
 
@@ -637,7 +664,7 @@ fn reject_symlinks_below_root(
     root: &Path,
     path: &Path,
     symlink_policy: ServeDirSymlinkPolicy,
-) -> io::Result<()> {
+) -> io::Result<Option<Metadata>> {
     // The configured root (or single-file target) is operator-trusted and may
     // legitimately be a symlink — e.g. a blue-green `current -> releases/N`
     // deploy, or `ServeFile` pointed at `latest.log -> 2026-06-19.log`. The
@@ -647,22 +674,22 @@ fn reject_symlinks_below_root(
     if let Ok(relative_path) = path.strip_prefix(root) {
         let mut current_path = root.to_path_buf();
         let mut components = relative_path.components().peekable();
+        let mut last = None;
         while let Some(component) = components.next() {
             current_path.push(component);
             if symlink_policy == ServeDirSymlinkPolicy::AllowFinalComponent
                 && components.peek().is_none()
             {
-                break;
+                return Ok(None);
             }
-            reject_symlink(&current_path)?;
+            last = Some(reject_symlink(&current_path)?);
         }
+        Ok(last)
     } else {
         // Path is not under the configured root (unexpected); police it
         // defensively rather than trusting it.
-        reject_symlink(path)?;
+        reject_symlink(path).map(Some)
     }
-
-    Ok(())
 }
 
 /// Request names are checked before any lookup; only Windows can alias a
@@ -721,7 +748,7 @@ fn hidden_entry_error() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "hidden entries are not served")
 }
 
-fn reject_symlink(path: &Path) -> io::Result<()> {
+fn reject_symlink(path: &Path) -> io::Result<Metadata> {
     let meta = std::fs::symlink_metadata(path)?;
     if is_symlink_like(&meta) {
         Err(io::Error::new(
@@ -729,7 +756,7 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
             "symlink paths are not served",
         ))
     } else {
-        Ok(())
+        Ok(meta)
     }
 }
 

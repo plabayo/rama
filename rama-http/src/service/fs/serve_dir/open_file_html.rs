@@ -194,7 +194,7 @@ fn generate_directory_html(entries: Vec<DirEntry>, uri: &Uri) -> String {
     let uri_path = format!("/{}", canonical_uri.path_or_root().trim_start_matches('/'));
     let title_text = format!("Directory listing for .{uri_path}");
 
-    let base_link = Uri::from_static("/").with_path(PathRef::from_raw_str(&uri_path));
+    let base_link = Uri::default().with_path(PathRef::from_raw_str(&uri_path));
 
     let rows: Vec<_> = entries
         .into_iter()

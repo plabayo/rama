@@ -142,7 +142,7 @@ mod tests {
     use crate::layer::compression::predicate::MirrorDecompressed;
     use crate::layer::decompression::DecompressedFrom;
     use crate::{
-        Method, Request, Response,
+        Method, Request, Response, StatusCode,
         body::util::BodyExt,
         header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, VARY},
     };
@@ -468,6 +468,39 @@ mod tests {
             .unwrap();
         let res = service.serve(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_ACCEPTABLE);
+    }
+
+    // A body that already carries a coding is sent as is, so it is acceptable only when
+    // the client accepts that coding.
+    #[tokio::test]
+    async fn refused_present_coding_returns_406() {
+        let service =
+            StreamCompressionLayer::new().into_layer(service_fn(async |_: Request<Body>| {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header(CONTENT_ENCODING, "br")
+                        .body(Body::from("already brotli"))
+                        .unwrap(),
+                )
+            }));
+        for (accept, status) in [
+            (Some("gzip"), StatusCode::NOT_ACCEPTABLE),
+            (Some("gzip, br"), StatusCode::OK),
+            (None, StatusCode::OK),
+        ] {
+            let mut req = Request::builder();
+            if let Some(accept) = accept {
+                req = req.header(ACCEPT_ENCODING, accept);
+            }
+            let res = service
+                .serve(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{accept:?}");
+            if status == StatusCode::OK {
+                assert_eq!(res.headers()[CONTENT_ENCODING], "br");
+            }
+        }
     }
 
     // Disabling enforcement falls back to an uncompressed identity response instead of 406.

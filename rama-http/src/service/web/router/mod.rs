@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use rama_core::{
     Layer,
     extensions::{Extension, Extensions, ExtensionsRef},
+    futures::future::Either,
     layer::MapResult,
     matcher::Matcher,
     service::{BoxService, Service},
@@ -1017,7 +1018,39 @@ where
     type Output = O;
     type Error = E;
 
-    async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn`: a route's handler future is boxed already and returned
+    // as is, so only a request no route answers carries the state of the rest.
+    fn serve(
+        &self,
+        req: Request,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        match self.route(req) {
+            Ok(handled) => Either::Left(handled),
+            Err(unrouted) => Either::Right(Box::pin(self.serve_unrouted(unrouted))),
+        }
+    }
+}
+
+/// A request no route handler took, see [`Router::route`].
+struct Unrouted<'a, O, E> {
+    req: Request,
+    path_methods: PathMethods,
+    fallback_handlers: Option<&'a Vec<(HttpMatcher<Body>, BoxService<Request, O, E>)>>,
+}
+
+impl<State, L, O, E> Router<State, L, O, E>
+where
+    O: Send + 'static,
+    E: Send + From<RouterError> + 'static,
+    L: Send + Sync + 'static,
+    State: Send + Sync + Clone + 'static,
+{
+    /// The future of the route handler that takes `req`, else what the rest
+    /// of the router needs to answer it.
+    fn route(
+        &self,
+        req: Request,
+    ) -> Result<impl Future<Output = Result<O, E>> + Send + '_, Unrouted<'_, O, E>> {
         let path = req.uri().path_ref_or_root();
 
         // What the matched path takes, for a 405 once nothing else answered.
@@ -1047,7 +1080,7 @@ where
             for (matcher, service) in entry.handlers.iter() {
                 if matcher.matches(Some(&mext), &req) {
                     req.extensions().extend(&mext);
-                    return service.serve(req).await;
+                    return Ok(service.serve(req));
                 }
                 if mext.self_iter_all().next().is_some() {
                     mext = Extensions::new();
@@ -1061,6 +1094,19 @@ where
             fallback_handlers = Some(&entry.fallback_handlers);
         }
 
+        Err(Unrouted {
+            req,
+            path_methods,
+            fallback_handlers,
+        })
+    }
+
+    async fn serve_unrouted(&self, unrouted: Unrouted<'_, O, E>) -> Result<O, E> {
+        let Unrouted {
+            req,
+            mut path_methods,
+            fallback_handlers,
+        } = unrouted;
         let mut req = req;
         if let Some(mounts) = self.sub_services.as_ref() {
             // Mounts answer by longest prefix. One that hands the request back gives

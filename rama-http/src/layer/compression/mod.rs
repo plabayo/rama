@@ -76,6 +76,10 @@
 //! ```
 //!
 
+use crate::HeaderMap;
+use crate::headers::encoding::{AcceptEncoding, Encoding, accept_encoding_qualities};
+use rama_http_headers::specifier::{Quality, QualityValue};
+
 pub mod predicate;
 pub mod stream;
 
@@ -93,6 +97,21 @@ pub use self::{
 };
 #[doc(inline)]
 pub use crate::layer::util::compression::CompressionLevel;
+
+/// Whether a client that sent `Accept-Encoding` refuses the coding `headers` already carry
+/// (RFC 9110 §12.5.3). A coding the layer does not support is not judged.
+fn refuses_present_coding(
+    headers: &HeaderMap,
+    accepted: &[QualityValue<Encoding>],
+    wildcard_quality: Option<Quality>,
+    supported: AcceptEncoding,
+) -> bool {
+    Encoding::maybe_from_content_encoding_header(headers, supported).is_some_and(|coding| {
+        coding != Encoding::Identity
+            && !accept_encoding_qualities(accepted, wildcard_quality, supported)
+                .any(|qval| qval.value == coding && qval.quality.as_u16() > 0)
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1073,6 +1092,36 @@ mod tests {
         let res = svc.serve(req).await.unwrap();
 
         assert_eq!(res.status(), crate::StatusCode::NOT_ACCEPTABLE);
+    }
+
+    // A body that already carries a coding is sent as is, so it is acceptable only when
+    // the client accepts that coding.
+    #[tokio::test]
+    async fn refused_present_coding_returns_406() {
+        let svc = Compression::new(service_fn(async |_| {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header(CONTENT_ENCODING, "br")
+                    .body(Body::from("already brotli"))
+                    .unwrap(),
+            )
+        }))
+        .with_compress_predicate(Always);
+        for (accept, status) in [
+            (Some("gzip"), crate::StatusCode::NOT_ACCEPTABLE),
+            (Some("gzip, br"), crate::StatusCode::OK),
+            (None, crate::StatusCode::OK),
+        ] {
+            let mut req = Request::builder();
+            if let Some(accept) = accept {
+                req = req.header(ACCEPT_ENCODING, accept);
+            }
+            let res = svc.serve(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), status, "{accept:?}");
+            if status == crate::StatusCode::OK {
+                assert_eq!(res.headers()[CONTENT_ENCODING], "br");
+            }
+        }
     }
 
     #[tokio::test]

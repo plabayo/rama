@@ -81,7 +81,11 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, mut req: Request<ReqBody>) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn`, so the returned future does not also keep the request.
+    fn serve(
+        &self,
+        mut req: Request<ReqBody>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let full_uri = req.request_uri();
         if let Ok(uri) = self
             .match_replace
@@ -97,6 +101,6 @@ where
         {
             *req.uri_mut() = uri.into_owned()
         }
-        self.inner.serve(req).await
+        self.inner.serve(req)
     }
 }
