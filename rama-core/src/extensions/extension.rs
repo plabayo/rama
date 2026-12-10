@@ -10,8 +10,9 @@ use super::Extensions;
 ///
 /// Internally the value is stored inside an `Arc` so this is cheap to clone
 pub struct TypeErasedExtension {
-    pub(super) type_id: TypeId,
-    pub(super) value: Arc<dyn ErasedExtension>,
+    // Safety invariant: the `TypeId` of the concrete type of `*value`.
+    type_id: TypeId,
+    value: Arc<dyn ErasedExtension>,
 }
 
 pub(super) trait ErasedExtension: Any + Send + Sync + fmt::Debug {
@@ -32,6 +33,7 @@ impl TypeErasedExtension {
     /// an `Arc<Arc<T>>`. This happens because internally we use a type erased
     /// Arc to store the actual value.
     pub fn new<T: Extension>(value: T) -> Self {
+        // `value` holds a `T`: the safety invariant of `type_id`.
         Self {
             type_id: TypeId::of::<T>(),
             value: Arc::new(value),
@@ -44,6 +46,7 @@ impl TypeErasedExtension {
     /// If the value you are inserting is not an `Arc<T>` prefer using
     /// [`Self::new()`] instead.
     pub fn new_arc<T: Extension>(value: Arc<T>) -> Self {
+        // `value` holds a `T`: the safety invariant of `type_id`.
         Self {
             type_id: TypeId::of::<T>(),
             value,
@@ -55,7 +58,15 @@ impl TypeErasedExtension {
     }
 
     /// Get the [`TypeId`] for the internally stored type `Arc<T>`
+    #[inline(always)]
     pub fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
+    /// [`Self::type_id`], by a name that method resolution cannot mistake for
+    /// [`Any::type_id`] of a reference to this type.
+    #[inline(always)]
+    pub(super) fn erased_type_id(&self) -> TypeId {
         self.type_id
     }
 
@@ -72,9 +83,36 @@ impl TypeErasedExtension {
     ///
     /// This method will return `None`, if the internally stored
     /// type `S` doesn't match the requested type `T`
+    #[inline(always)]
     pub fn downcast_ref<T: Extension>(&self) -> Option<&T> {
-        let inner_any = self.value.as_ref() as &dyn Any;
-        (inner_any).downcast_ref::<T>()
+        // Compared here rather than by `dyn Any`, which asks the value for its
+        // `TypeId` through a virtual call.
+        if self.type_id != TypeId::of::<T>() {
+            return None;
+        }
+        // Drops the metadata of the wide pointer, keeping its address.
+        let ptr = Arc::as_ptr(&self.value).cast::<T>();
+        // SAFETY:
+        // Operation: `&*ptr`, a `&T` living as long as the borrow of `self`.
+        // Contract (Reference, reference validity): `ptr` is non-null, aligned
+        // for `T`, points to an initialized, valid `T` that stays allocated for
+        // that lifetime, and nothing mutates it then except through `UnsafeCell`.
+        // Evidence:
+        // - `Arc::as_ptr` points to the value the `Arc` owns (std docs): a live
+        //   allocation holding it, aligned for its concrete type, as `Arc::new`
+        //   or the `Arc<T>` of `new_arc` placed it, and never moved since.
+        // - Its concrete type has the `TypeId` `self.type_id` (field invariant),
+        //   equal to `TypeId::of::<T>()` (checked above). A `TypeId` is a globally
+        //   unique identifier for a type (std docs), so that type is `T`.
+        // - `self` holds a strong count for as long as the result is borrowed, so
+        //   the value stays allocated. An `Arc` hands out shared access only, and
+        //   `Arc::get_mut` needs the one count left, which `self` keeps from it.
+        Some(unsafe { &*ptr })
+    }
+
+    /// The stored value, for [`fmt::Debug`] output.
+    pub(super) fn debug_value(&self) -> &dyn fmt::Debug {
+        &*self.value
     }
 }
 

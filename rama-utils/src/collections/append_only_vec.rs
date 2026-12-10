@@ -142,6 +142,21 @@ impl<T, const INLINE: usize, const BIN_OFFSET: u32> AppendOnlyVec<T, INLINE, BIN
     /// // This should fail because the first bin is too large for usize
     /// _ = AppendOnlyVec::<usize, 0, 40>::new();
     /// ```
+    #[cfg(not(all(loom, test)))]
+    pub const fn new() -> Self {
+        const { Self::assert_params() }
+
+        Self {
+            count: AtomicUsize::new(0),
+            tags: AtomicUsize::new(0),
+            spill: AtomicPtr::new(ptr::null_mut()),
+            reserved: AtomicUsize::new(0),
+            inline: [const { UnsafeCell::new(MaybeUninit::uninit()) }; INLINE],
+        }
+    }
+
+    // Loom atomics have no const constructors.
+    #[cfg(all(loom, test))]
     pub fn new() -> Self {
         const { Self::assert_params() }
 
