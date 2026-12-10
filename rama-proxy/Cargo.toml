@@ -45,7 +45,6 @@ venndb = { workspace = true, optional = true }
 itertools = { workspace = true, default-features = true }
 rama-http-types = { workspace = true }
 rama-net = { workspace = true, features = ["std"] }
-serde_html_form = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

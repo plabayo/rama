@@ -89,7 +89,7 @@ where
             .as_ref()
             .and_then(|header| req.headers().get(header))
             .map(|header| header.as_bytes())
-            .and_then(|value| serde_html_form::from_bytes::<UserAgentOverwrites>(value).ok());
+            .and_then(|value| rama_net::codec::form::from_bytes::<UserAgentOverwrites>(value).ok());
 
         let mut user_agent = overwrites
             .as_ref()
@@ -270,7 +270,7 @@ mod tests {
             .get("http://www.example.com")
             .header(
                 "x-proxy-ua",
-                serde_html_form::to_string(&UserAgentOverwrites {
+                rama_net::codec::form::to_string(&UserAgentOverwrites {
                     ua: Some(UA.to_owned()),
                     ..Default::default()
                 })
@@ -305,7 +305,7 @@ mod tests {
             .get("http://www.example.com")
             .header(
                 "x-proxy-ua",
-                serde_html_form::to_string(&UserAgentOverwrites {
+                rama_net::codec::form::to_string(&UserAgentOverwrites {
                     ua: Some(UA.to_owned()),
                     http: Some(HttpAgent::Firefox),
                     tls: Some(TlsAgent::Boringssl),

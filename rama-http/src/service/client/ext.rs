@@ -7,7 +7,7 @@ use rama_core::{
 };
 use rama_http_headers::authorization::Credentials;
 use rama_http_types::StreamingBody;
-use rama_net::uri::Uri;
+use rama_net::{codec::form, uri::Uri};
 use std::time::Duration;
 
 /// Extends an Http Client with high level features,
@@ -700,7 +700,7 @@ impl<'a, S, Body, Mode> RequestBuilder<'a, S, Response<Body>, Mode> {
     #[must_use]
     pub fn form<T: serde::Serialize + ?Sized>(mut self, form: &T) -> Self {
         self.state = match self.state {
-            RequestBuilderState::PreBody(mut builder) => match serde_html_form::to_string(form) {
+            RequestBuilderState::PreBody(mut builder) => match form::to_string(form) {
                 Ok(body) => {
                     let len = body.len() as u64;
                     let builder = match builder.headers_mut() {
@@ -735,7 +735,7 @@ impl<'a, S, Body, Mode> RequestBuilder<'a, S, Response<Body>, Mode> {
                 }
                 Err(err) => RequestBuilderState::Error(BoxError::from(err)),
             },
-            RequestBuilderState::PostBody(mut req) => match serde_html_form::to_string(form) {
+            RequestBuilderState::PostBody(mut req) => match form::to_string(form) {
                 Ok(body) => {
                     let len = body.len() as u64;
                     if !req.headers().contains_key(crate::header::CONTENT_TYPE) {
@@ -1226,7 +1226,7 @@ mod test {
             .await
             .unwrap();
         let dump = dump_headers(resp).await;
-        // serde_html_form encodes `[("k", "vvv")]` as `k=vvv` (5 bytes).
+        // The form codec encodes `[("k", "vvv")]` as `k=vvv` (5 bytes).
         assert!(
             dump.contains("content-length: 5"),
             "expected content-length: 5 in:\n{dump}"

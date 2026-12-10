@@ -2591,7 +2591,6 @@ dependencies = [
  "rand 0.10.5",
  "rawzip",
  "serde",
- "serde_html_form",
  "serde_json",
  "tokio",
  "uuid",
@@ -2789,6 +2788,7 @@ dependencies = [
  "dial9",
  "dial9-trace-format",
  "idna",
+ "indexmap",
  "ipnet",
  "itertools 0.15.0",
  "itoa",
@@ -2811,6 +2811,7 @@ dependencies = [
  "serde_html_form",
  "socket2",
  "tokio",
+ "typeid",
  "windows-sys 0.101.0",
 ]
 
@@ -3026,7 +3027,6 @@ dependencies = [
  "rama-utils",
  "rand 0.10.5",
  "serde",
- "serde_html_form",
  "serde_json",
  "sha2",
 ]

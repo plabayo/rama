@@ -39,6 +39,8 @@ std = [
     "dep:parking_lot",
     "dep:lru-slab",
     "dep:serde_html_form",
+    "dep:indexmap",
+    "dep:typeid",
     "dep:socket2",
     "dep:tokio",
     "dep:libc",
@@ -82,6 +84,7 @@ csv = { workspace = true, optional = true }
 dial9 = { workspace = true, optional = true }
 dial9-trace-format = { workspace = true, optional = true }
 idna = { workspace = true, optional = true }
+indexmap = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["serde"] }
 # Keep default features (std) off for no_std builds.
 itertools = { workspace = true, default-features = false, features = ["use_alloc"] }
@@ -106,6 +109,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_html_form = { workspace = true, optional = true }
 socket2 = { workspace = true, features = ["all"], optional = true }
 tokio = { workspace = true, features = ["macros", "fs", "io-std", "io-util", "net", "process", "rt", "sync", "time"], optional = true }
+typeid = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "unix")'.dependencies]
 libc = { workspace = true, optional = true }

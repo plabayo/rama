@@ -37,8 +37,8 @@ where
     /// can be useful to combine this method as part of another extractor
     /// or otherwise impossible combination.
     pub fn parse_query_str(query: &str) -> Result<Self, FailedToDeserializeQueryString> {
-        let params =
-            serde_html_form::from_str(query).map_err(FailedToDeserializeQueryString::from_err)?;
+        let params = rama_net::codec::form::from_str(query)
+            .map_err(FailedToDeserializeQueryString::from_err)?;
         Ok(Self(params))
     }
 }

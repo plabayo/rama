@@ -1822,7 +1822,7 @@ mod memdb {
                     },
                 ),
             ] {
-                let filter: ProxyFilter = serde_html_form::from_str(input).unwrap();
+                let filter: ProxyFilter = rama_net::codec::form::from_str(input).unwrap();
                 assert_eq!(filter, expected_output);
             }
         }
@@ -1838,7 +1838,7 @@ mod memdb {
                 serde_json::from_str::<ProxyFilter>(input).unwrap_err();
             }
             for input in ["datacenter=true", "country=be&mobile=true"] {
-                serde_html_form::from_str::<ProxyFilter>(input).unwrap_err();
+                rama_net::codec::form::from_str::<ProxyFilter>(input).unwrap_err();
             }
         }
     }

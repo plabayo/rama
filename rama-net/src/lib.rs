@@ -28,6 +28,7 @@ pub mod availability;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod client;
 pub mod client_ip;
+pub mod codec;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]

@@ -1339,6 +1339,7 @@ dependencies = [
  "const_format",
  "core-foundation",
  "csv",
+ "indexmap",
  "ipnet",
  "itertools 0.15.0",
  "itoa",
@@ -1361,6 +1362,7 @@ dependencies = [
  "serde_html_form",
  "socket2",
  "tokio",
+ "typeid",
  "windows-sys 0.101.0",
 ]
 
@@ -2079,6 +2081,12 @@ dependencies = [
  "thread_local",
  "tracing-core",
 ]
+
+[[package]]
+name = "typeid"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
 
 [[package]]
 name = "typenum"

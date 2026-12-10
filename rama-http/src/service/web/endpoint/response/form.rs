@@ -78,7 +78,9 @@ where
 {
     fn into_response(self) -> Response {
         // Extracted into separate fn so it's only compiled once for all T.
-        fn make_response(ser_result: Result<String, serde_html_form::ser::Error>) -> Response {
+        fn make_response(
+            ser_result: Result<String, rama_net::codec::form::EncodeError>,
+        ) -> Response {
             match ser_result {
                 Ok(body) => {
                     (Headers::single(ContentType::form_url_encoded()), body).into_response()
@@ -89,7 +91,7 @@ where
                 }
             }
         }
-        make_response(serde_html_form::to_string(&self.0))
+        make_response(rama_net::codec::form::to_string(&self.0))
     }
 }
 
@@ -100,7 +102,7 @@ where
     type Error = BoxError;
 
     fn try_from(form: Form<T>) -> Result<Self, Self::Error> {
-        match serde_html_form::to_string(&form.0) {
+        match rama_net::codec::form::to_string(&form.0) {
             Ok(body) => Ok(body.into()),
             Err(err) => Err(BoxError::from(err)),
         }

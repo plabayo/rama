@@ -78,7 +78,7 @@ where
             }
 
             let bytes = body_bytes.await?;
-            Ok(Self(match serde_html_form::from_bytes(&bytes) {
+            Ok(Self(match rama_net::codec::form::from_bytes(&bytes) {
                 Ok(value) => value,
                 Err(err) => return Err(FailedToDeserializeForm::from_err(err).into()),
             }))

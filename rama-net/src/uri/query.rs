@@ -6,11 +6,11 @@
 //! and, with the `std` feature, [`QueryRef::deserialize`] to read straight into a typed value with
 //! `application/x-www-form-urlencoded` semantics.
 
+use crate::codec::form::{decode as form_decode, decode_bytes as form_decode_bytes};
 use core::fmt;
 use core::hash::Hash;
 
 use crate::std::borrow::Cow;
-use crate::std::string::String;
 use crate::std::vec::Vec;
 
 use super::component_input::IntoUriComponent;
@@ -22,12 +22,6 @@ use super::encode::{
 use rama_core::bytes::{Bytes, BytesMut};
 
 use percent_encoding::percent_decode;
-
-// A process-local key for grouping form fields. Creating a fresh key for
-// each request would update ahash's shared seed counter on every worker.
-#[cfg(feature = "std")]
-static QUERY_HASHER: std::sync::LazyLock<ahash::RandomState> =
-    std::sync::LazyLock::new(ahash::RandomState::new);
 
 /// Owned query component. Cheaply mutable in-place via the
 /// [`QueryMut`](super::QueryMut) RAII guard.
@@ -286,14 +280,10 @@ impl<'a> QueryRef<'a> {
     {
         match self.as_encoded_str() {
             Cow::Borrowed(encoded) => {
-                T::deserialize(serde_html_form::Deserializer::from_bytes_with_hasher(
-                    encoded.as_bytes(),
-                    QUERY_HASHER.clone(),
-                ))
-                .map_err(QueryDeserializeError)
+                crate::codec::form::from_str(encoded).map_err(QueryDeserializeError)
             }
             Cow::Owned(_) => Err(QueryDeserializeError(
-                <serde_html_form::de::Error as serde::de::Error>::custom(
+                <crate::codec::form::DecodeError as serde::de::Error>::custom(
                     "query contains component text that needs encoding before deserialization",
                 ),
             )),
@@ -411,7 +401,7 @@ impl Hash for QueryRef<'_> {
 #[derive(Debug)]
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub struct QueryDeserializeError(serde_html_form::de::Error);
+pub struct QueryDeserializeError(crate::codec::form::DecodeError);
 
 #[cfg(feature = "std")]
 impl fmt::Display for QueryDeserializeError {
@@ -695,70 +685,6 @@ impl<'a> Iterator for QueryValues<'a> {
 }
 
 impl core::iter::FusedIterator for QueryValues<'_> {}
-
-/// Form-urlencoded decode to bytes: `+` → ` `, `%XX` → byte.
-///
-/// Returns `Cow::Borrowed` when the input contains neither `+` nor `%`.
-/// Invalid `%XX` (non-hex or truncated) passes through as a literal `%`.
-///
-/// Name matching compares these decoded BYTES, not a lossy-UTF-8
-/// rendering — lossy decoding collapses every distinct invalid-UTF-8
-/// byte to U+FFFD, which would make unrelated names compare equal
-/// (mirrors `path::segment_eq`'s rationale).
-pub(super) fn form_decode_bytes(input: &[u8]) -> Cow<'_, [u8]> {
-    // Fast path: nothing to decode.
-    let Some(start) = memchr::memchr2(b'+', b'%', input) else {
-        return Cow::Borrowed(input);
-    };
-
-    let mut out = Vec::with_capacity(input.len());
-    out.extend_from_slice(&input[..start]);
-
-    let mut i = start;
-    while i < input.len() {
-        match input[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < input.len() => {
-                if let Some(byte) = rama_utils::hex::decode_pair(input[i + 1], input[i + 2]) {
-                    out.push(byte);
-                    i += 3;
-                } else {
-                    // Malformed `%XX` — emit the `%` literally and move on.
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                // Catches trailing `%` with < 2 chars remaining, and every
-                // ordinary byte.
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-
-    Cow::Owned(out)
-}
-
-/// Form-urlencoded decode: `+` → ` `, `%XX` → byte.
-///
-/// String view over [`form_decode_bytes`]. Invalid UTF-8 in the decoded
-/// bytes falls back to U+FFFD.
-fn form_decode(input: &[u8]) -> Cow<'_, str> {
-    match form_decode_bytes(input) {
-        // Checked like the owned branch: pair bytes are not assumed UTF-8.
-        Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes),
-        // Happy path: decoded bytes are valid UTF-8 — promote `Vec<u8>` →
-        // `String` without re-allocating. Otherwise fall back to lossy.
-        Cow::Owned(out) => match String::from_utf8(out) {
-            Ok(s) => Cow::Owned(s),
-            Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        },
-    }
-}
 
 impl fmt::Display for Query {
     #[inline(always)]
