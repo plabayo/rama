@@ -224,19 +224,15 @@ jobs:
       # The README's LoC badge reads this file from the published site.
       - name: Generate LoC badge
         run: just scripts/ci/loc-badge docs/www/static/badges/loc.json
-      - name: Report Pages payload size
-        run: |
-          set -eu
-          bytes="$(du -sb ./docs/www | cut -f1)"
-          files="$(find ./docs/www -type f | wc -l | tr -d ' ')"
-          echo "Pages payload: ${bytes} bytes across ${files} files"
-          if [ "${bytes}" -gt 1000000000 ]; then
-            echo "::warning::GitHub Pages published sites may be no larger than 1 GB; this payload is ${bytes} bytes before artifact compression."
-          fi
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - name: Pack rustdoc and check Pages tar size
+        run: uv run --frozen --project scripts/ci python scripts/ci/pack_pages.py docs/www "$RUNNER_TEMP/artifact.tar"
+      - name: Upload checked Pages tar
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ./docs/www
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
 
   # Deployment only runs from `main`. On feature branches & PRs the build job
   # still runs (so the Pages artifact is downloadable for debugging), but the
