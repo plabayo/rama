@@ -10,7 +10,8 @@ use crate::std::string::String;
 use super::component_input::IntoUriComponent;
 use super::encode;
 use super::owned::OwnedUriRef;
-use super::query::{Query, QueryPair, QueryPairRef, QueryRef, form_decode_bytes};
+use super::query::{Query, QueryPair, QueryPairRef, QueryRef};
+use crate::codec::form::decode_bytes as form_decode_bytes;
 
 use rama_core::bytes::{Bytes, BytesMut};
 

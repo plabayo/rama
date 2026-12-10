@@ -65,7 +65,7 @@ where
     G: HeaderValueGetter,
 {
     let value = request.header_str(header_name)?;
-    let config = serde_html_form::from_str::<T>(value)
+    let config = rama_net::codec::form::from_str::<T>(value)
         .map_err(|_e| HeaderValueErr::HeaderInvalid(header_name.as_str().to_owned()))?;
     Ok(config)
 }

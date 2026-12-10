@@ -286,6 +286,7 @@ tracing-tree = "0.4"
 trybuild = "1.0"
 tui-logger = { version = "0.18", features = ["tracing-support"] }
 turmoil = "0.7"
+typeid = "1"
 unicode-normalization = "0.1"
 uuid = "1.29"
 venndb = "0.7"

@@ -213,6 +213,9 @@ not be kept in sync with upstream — they are now part of `rama`.
 
 ## Relative Forks
 
+- [serde_html_form 0.4.2](https://codeberg.org/jplatte/serde_html_form/commit/4257a0ba694e00c73cd421f6e99f1ea34a92441f)
+  - Scalar and repeated-value Serde adapters in `rama_net::codec::form`. [MIT license](./licenses/serde_html_form).
+
 - <https://github.com/quinn-rs/quinn/tree/4b435cf674c41cea6998b492c44b30cd0e53681f/quinn-udp>
   - Generic UDP socket code adapted for Rama.
   - Reviewed against upstream `main` (`4b435cf`, 2026-12-06). Rama pairs the socket and its UDP

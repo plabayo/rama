@@ -451,7 +451,7 @@ impl Request {
                 // deserialized from that two-element wire shape directly.
                 // Keep the original body text even when a malformed form
                 // cannot be decoded into structured parameters.
-                serde_html_form::from_bytes::<Vec<(ArcStr, ArcStr)>>(payload)
+                rama_net::codec::form::from_bytes::<Vec<(ArcStr, ArcStr)>>(payload)
                     .ok()
                     .map(|params| {
                         params
