@@ -1308,6 +1308,8 @@ as a compiled, compressed binary, so loading it only decodes.
   string scanner, and HTTP/1, HTML attributes, FastCGI and ICAP search bytes
   instead of scanning them one by one (#1395). URI and IPv4 authority parsing
   take fewer passes, and header map operations do less hashing and copying.
+  Route matching compares decoded segment bytes directly and reuses them when
+  backtracking. Query extraction groups repeated names with a process-keyed hash.
   `Uri::from_origin_form_parts` builds an HTTP/2 or HTTP/3 request URI from
   its path, scheme and authority without an intermediate URI.
   The WebSocket echo service flushes replies together when several messages

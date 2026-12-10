@@ -451,6 +451,19 @@ impl<'a> PathSegment<'a> {
         encoded_segment(self.raw)
     }
 
+    /// Matching decoded bytes directly also preserves malformed percent escapes:
+    /// encoding a raw byte and immediately decoding it gives the original byte.
+    pub(super) fn match_bytes(self, decode: bool) -> Cow<'a, [u8]> {
+        if decode {
+            maybe_decode(self.raw, true)
+        } else {
+            match self.as_encoded_str() {
+                Cow::Borrowed(value) => Cow::Borrowed(value.as_bytes()),
+                Cow::Owned(value) => Cow::Owned(value.into_bytes()),
+            }
+        }
+    }
+
     /// Percent-decoded segment.
     ///
     /// `Cow::Borrowed` when the segment contains no `%`; `Cow::Owned`
@@ -881,6 +894,32 @@ pub(super) fn match_suffix_in_body(
 #[cfg(test)]
 mod segment_eq_fix_tests {
     use super::*;
+
+    #[test]
+    fn segment_match_bytes_agree_with_the_encoded_view() {
+        for raw in [
+            &b"users"[..],
+            b"",
+            b"a b",
+            b"raw%oops",
+            b"%%2F",
+            b"%252F",
+            b"a%2Fb",
+            b"%ff",
+            b"\xff",
+            "café".as_bytes(),
+        ] {
+            let segment = PathSegment::new(raw);
+            let encoded = segment.as_encoded_str();
+            for decode in [true, false] {
+                assert_eq!(
+                    segment.match_bytes(decode),
+                    maybe_decode(encoded.as_bytes(), decode),
+                    "{raw:?}, decode={decode}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn distinct_invalid_utf8_segments_do_not_coalesce() {

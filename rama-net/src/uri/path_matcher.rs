@@ -530,7 +530,13 @@ impl LiteralIndexNode {
         // An escaped byte is compared decoded, which no key spells.
         if bytes.contains(&b'%') {
             for edge in &self.children {
-                if match_segment(&edge.elems, 0, bytes, edge.opts, &mut Sink::Ignore) {
+                if match_segment(
+                    &edge.elems,
+                    0,
+                    &maybe_decode(bytes, edge.opts.percent_decode),
+                    edge.opts,
+                    &mut Sink::Ignore,
+                ) {
                     edge.child.collect(segments.clone(), found);
                 }
             }
@@ -963,7 +969,7 @@ impl<T> PathRouteNode<T> {
                         if match_segment(
                             elems,
                             *ambiguity,
-                            segment.as_ref().as_bytes(),
+                            &maybe_decode(segment.as_bytes(), edge.opts.percent_decode),
                             edge.opts,
                             &mut sink,
                         ) && let Some(candidate) = edge.child.match_prefix(segments, index + 1)
@@ -1438,7 +1444,7 @@ impl PathPattern {
                     if !match_segment(
                         elems,
                         *ambiguity,
-                        seg.as_encoded_str().as_ref().as_bytes(),
+                        &seg.match_bytes(self.opts.percent_decode),
                         self.opts,
                         &mut ignore,
                     ) {
@@ -1500,7 +1506,7 @@ impl PathPattern {
         // Leading literal segments match positionally, so a miss on one settles
         // the pattern before the path is split and collected.
         let mut segments = path.segments();
-        let mut all: SmallVec<[EncodedSegment<'p>; 8]> = SmallVec::new();
+        let mut all: SmallVec<[Cow<'p, [u8]>; 8]> = SmallVec::new();
         for segment in &self.segments {
             let PatternSegment::Normal {
                 elems,
@@ -1509,25 +1515,19 @@ impl PathPattern {
             else {
                 break;
             };
-            let candidate = segments.next()?.as_encoded_str();
-            if !match_segment(
-                elems,
-                0,
-                candidate.as_ref().as_bytes(),
-                self.opts,
-                &mut Sink::Ignore,
-            ) {
+            let candidate = segments.next()?.match_bytes(self.opts.percent_decode);
+            if !match_segment(elems, 0, &candidate, self.opts, &mut Sink::Ignore) {
                 return None;
             }
             all.push(candidate);
         }
         let matched = all.len();
-        all.extend(segments.map(|segment| segment.as_encoded_str()));
+        all.extend(segments.map(|segment| segment.match_bytes(self.opts.percent_decode)));
 
         // A prefix match ignores trailing segments + trailing-slash policy, so
         // it matches against all segments; a full match trims the trailing-`/`
         // marker and enforces the policy.
-        let segs: &[EncodedSegment<'p>] = if prefix {
+        let segs: &[Cow<'p, [u8]>] = if prefix {
             &all
         } else {
             self.check_trailing(&all)?
@@ -1556,10 +1556,7 @@ impl PathPattern {
     /// `/` (so `/a/` -> ["a", ""]); we consume that here rather than letting
     /// it leak into element matching. The bare root `/` is a lone empty
     /// segment that carries the root slash but no content.
-    fn check_trailing<'s, 'p>(
-        &self,
-        segs: &'s [EncodedSegment<'p>],
-    ) -> Option<&'s [EncodedSegment<'p>]> {
+    fn check_trailing<'s, 'p>(&self, segs: &'s [Cow<'p, [u8]>]) -> Option<&'s [Cow<'p, [u8]>]> {
         // Root `/` (lone empty segment) carries the slash but no content; a
         // final empty segment after real content is the trailing-`/` marker.
         let last_empty = segs.last().is_some_and(|s| s.is_empty());
@@ -1953,7 +1950,7 @@ impl SeqMemo {
 /// accepted (leading-run match) instead of requiring full consumption.
 fn match_sequence<'p>(
     pats: &[PatternSegment],
-    segs: &[EncodedSegment<'p>],
+    segs: &[Cow<'p, [u8]>],
     opts: PathMatchOptions,
     sink: &mut Sink<'_, 'p>,
     memo: &mut SeqMemo,
@@ -1986,7 +1983,7 @@ fn match_sequence<'p>(
         Some((PatternSegment::Normal { elems, ambiguity }, rest)) => {
             let mark = sink.len();
             if let Some((seg, segs_rest)) = segs.split_first()
-                && match_segment(elems, *ambiguity, seg.as_ref().as_bytes(), opts, sink)
+                && match_segment(elems, *ambiguity, seg, opts, sink)
                 && match_sequence(rest, segs_rest, opts, sink, memo, prefix)
             {
                 return true;
@@ -2064,7 +2061,7 @@ fn optional_whole_segment_binding(elems: &[Element]) -> Option<OptionalWholeSegm
 fn match_catch_all<'p>(
     name: Option<(usize, usize)>,
     rest: &[PatternSegment],
-    segs: &[EncodedSegment<'p>],
+    segs: &[Cow<'p, [u8]>],
     opts: PathMatchOptions,
     sink: &mut Sink<'_, 'p>,
     memo: &mut SeqMemo,
@@ -2074,7 +2071,7 @@ fn match_catch_all<'p>(
         let mark = sink.len();
         if match_sequence(rest, &segs[take..], opts, sink, memo, prefix) {
             // Record only once the tail matched, so discarded attempts cost nothing.
-            let value = join_decoded(&segs[..take], opts.percent_decode);
+            let value = join_decoded(&segs[..take]);
             let (name_start, name_len, is_glob) = match name {
                 Some((start, len)) => (start, len, false),
                 None => (0, 0, true),
@@ -2097,23 +2094,21 @@ fn match_catch_all<'p>(
 
 /// Match one pattern segment's elements against one path segment's bytes.
 ///
-/// The path segment is decoded once (per `percent_decode`) up front, then
-/// elements are matched against the decoded bytes via greedy backtracking.
+/// The caller supplies the segment spelling selected by its percent-decoding policy.
 /// `ambiguity` is the segment's precomputed backtrack-source count; >= 2
 /// switches on failure memoization.
 fn match_segment<'p>(
     elems: &[Element],
     ambiguity: usize,
-    raw_seg: &[u8],
+    decoded: &[u8],
     opts: PathMatchOptions,
     sink: &mut Sink<'_, 'p>,
 ) -> bool {
-    let decoded = maybe_decode(raw_seg, opts.percent_decode);
     if ambiguity >= 2 {
         let mut memo = ElemMemo::new(elems.len(), decoded.len());
-        match_elems(elems, &decoded, opts, sink, &mut Some(&mut memo))
+        match_elems(elems, decoded, opts, sink, &mut Some(&mut memo))
     } else {
-        match_elems(elems, &decoded, opts, sink, &mut None)
+        match_elems(elems, decoded, opts, sink, &mut None)
     }
 }
 
@@ -2262,7 +2257,7 @@ fn match_empty_capture<'p>(
 
 /// '/'-join decoded segment values into an owned string, in a single pass
 /// (no intermediate `Vec<String>`).
-fn join_decoded<'p>(segs: &[EncodedSegment<'p>], decode: bool) -> Cow<'p, str> {
+fn join_decoded<'p>(segs: &[Cow<'p, [u8]>]) -> Cow<'p, str> {
     // Decoded length ≤ raw length; pre-size for raw bytes plus separators.
     let cap = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len();
     let mut out = String::with_capacity(cap);
@@ -2270,10 +2265,7 @@ fn join_decoded<'p>(segs: &[EncodedSegment<'p>], decode: bool) -> Cow<'p, str> {
         if i > 0 {
             out.push('/');
         }
-        out.push_str(&String::from_utf8_lossy(&maybe_decode(
-            s.as_ref().as_bytes(),
-            decode,
-        )));
+        out.push_str(&String::from_utf8_lossy(s));
     }
     Cow::Owned(out)
 }
