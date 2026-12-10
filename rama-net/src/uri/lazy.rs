@@ -10,6 +10,52 @@ use crate::address::Host;
 
 use rama_core::bytes::{ByteStr, Bytes};
 
+use crate::std::sync::Arc;
+
+/// The `/` that [`Uri::default`](super::Uri) shares without allocating.
+pub(crate) static ROOT: LazyUriRef = LazyUriRef {
+    bytes: ByteStr::from_static("/"),
+    scheme: None,
+    authority: None,
+    path: (0, 1),
+    query: None,
+    fragment: None,
+};
+
+/// A [`LazyUriRef`] shared by reference count, or a static one that needs none.
+#[derive(Debug, Clone)]
+pub(crate) enum SharedLazy {
+    Arc(Arc<LazyUriRef>),
+    Static(&'static LazyUriRef),
+}
+
+impl SharedLazy {
+    /// Whether both handles share one [`LazyUriRef`].
+    #[inline]
+    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
+        core::ptr::eq::<LazyUriRef>(&raw const **a, &raw const **b)
+    }
+}
+
+impl core::ops::Deref for SharedLazy {
+    type Target = LazyUriRef;
+
+    #[inline]
+    fn deref(&self) -> &LazyUriRef {
+        match self {
+            Self::Arc(arc) => arc,
+            Self::Static(lazy) => lazy,
+        }
+    }
+}
+
+impl AsRef<LazyUriRef> for SharedLazy {
+    #[inline]
+    fn as_ref(&self) -> &LazyUriRef {
+        self
+    }
+}
+
 /// Parsed-once URI reference. Reads are zero-copy slices into `bytes`;
 /// mutation upgrades to [`OwnedUriRef`](super::owned::OwnedUriRef).
 #[derive(Debug, Clone)]

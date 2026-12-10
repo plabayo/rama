@@ -187,7 +187,7 @@ mod lazy;
 mod owned;
 pub(crate) mod parser;
 
-use lazy::{LazyAuthority, LazyUriRef};
+use lazy::{LazyAuthority, LazyUriRef, SharedLazy};
 use owned::OwnedUriRef;
 use parser::ParserMode;
 
@@ -463,7 +463,7 @@ pub(crate) enum UriInner {
     /// OPTIONS `*` request-target. No other components.
     Asterisk,
     /// Parsed-once form. Cheap clone, zero-copy reads.
-    Lazy(Arc<LazyUriRef>),
+    Lazy(SharedLazy),
     /// Mutated form. Decomposed components.
     Owned(Arc<OwnedUriRef>),
 }
@@ -656,6 +656,22 @@ impl Uri {
             fragment: None,
             bytes,
         })
+    }
+
+    /// Build an HTTP request target from an **origin-form** `path [ "?" query ]`
+    /// (RFC 9112 §3.2.1) and the scheme and authority that travel beside it,
+    /// as the HTTP/2 and HTTP/3 pseudo-headers carry them.
+    ///
+    /// The target is checked as [`parse`](Self::parse) checks an origin-form
+    /// input and must start with `/`. A fragment never travels on the wire and
+    /// is dropped. The target is copied once into the result, with no
+    /// intermediate URI.
+    pub fn from_origin_form_parts(
+        path_and_query: &str,
+        scheme: Option<crate::Protocol>,
+        authority: Option<crate::address::Authority>,
+    ) -> Result<Self, ParseError> {
+        parser::parse_origin_form_parts(path_and_query.as_bytes(), scheme, authority)
     }
 
     /// Project this URI to HTTP **authority-form** (`[userinfo@]host[:port]`),
@@ -1360,7 +1376,7 @@ impl Uri {
     /// Internal constructor for the lazy variant.
     pub(crate) fn from_lazy(lazy: LazyUriRef) -> Self {
         Self {
-            inner: UriInner::Lazy(Arc::new(lazy)),
+            inner: UriInner::Lazy(SharedLazy::Arc(Arc::new(lazy))),
         }
     }
 
@@ -2085,7 +2101,7 @@ impl PartialEq for Uri {
         match (&self.inner, &other.inner) {
             (UriInner::Asterisk, UriInner::Asterisk) => return true,
             (UriInner::Asterisk, _) | (_, UriInner::Asterisk) => return false,
-            (UriInner::Lazy(a), UriInner::Lazy(b)) if Arc::ptr_eq(a, b) => return true,
+            (UriInner::Lazy(a), UriInner::Lazy(b)) if SharedLazy::ptr_eq(a, b) => return true,
             (UriInner::Owned(a), UriInner::Owned(b)) if Arc::ptr_eq(a, b) => return true,
             _ => {}
         }
@@ -2103,8 +2119,11 @@ impl Eq for Uri {}
 
 /// `Uri::default()` is the implicit origin-form `/`, matching `http::Uri`.
 impl Default for Uri {
+    #[inline]
     fn default() -> Self {
-        Self::from_static("/")
+        Self {
+            inner: UriInner::Lazy(SharedLazy::Static(&lazy::ROOT)),
+        }
     }
 }
 

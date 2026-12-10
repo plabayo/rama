@@ -353,7 +353,11 @@ impl Iterator for EncodedBytes<'_> {
 /// every `is_allowed` caller passes a [`crate::byte_sets`] predicate, which
 /// is ASCII-only, so the extra `is_ascii` test changes nothing for them.
 fn encode_preserving_pct<'a>(input: &'a [u8], is_allowed: impl Fn(u8) -> bool) -> Cow<'a, str> {
-    let mut i = 0;
+    // A branch-light scan over the plain prefix, which usually is the whole input.
+    let mut i = input
+        .iter()
+        .position(|&b| b == b'%' || !(b.is_ascii() && is_allowed(b)))
+        .unwrap_or(input.len());
     let mut needs_encoding = false;
     while i < input.len() {
         match input[i] {
@@ -458,7 +462,8 @@ fn write_pct_encoded(f: &mut fmt::Formatter<'_>, b: u8) -> fmt::Result {
 }
 
 fn encoded_eq_preserving_pct(a: &[u8], b: &[u8], is_allowed: fn(u8) -> bool) -> bool {
-    EncodedBytes::new(a, is_allowed).eq(EncodedBytes::new(b, is_allowed))
+    // Identical bytes encode identically; only differing bytes need the byte walk.
+    a == b || EncodedBytes::new(a, is_allowed).eq(EncodedBytes::new(b, is_allowed))
 }
 
 fn encoded_cmp_preserving_pct(a: &[u8], b: &[u8], is_allowed: fn(u8) -> bool) -> Ordering {

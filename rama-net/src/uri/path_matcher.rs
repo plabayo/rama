@@ -528,7 +528,7 @@ impl LiteralIndexNode {
         let segment = segment.as_encoded_str();
         let bytes = segment.as_ref().as_bytes();
         // An escaped byte is compared decoded, which no key spells.
-        if self.children.len() <= LITERAL_INDEX_SCAN_LIMIT || bytes.contains(&b'%') {
+        if bytes.contains(&b'%') {
             for edge in &self.children {
                 if match_segment(&edge.elems, 0, bytes, edge.opts, &mut Sink::Ignore) {
                     edge.child.collect(segments.clone(), found);
@@ -537,6 +537,14 @@ impl LiteralIndexNode {
             return;
         }
         // Without escapes a literal matches exactly when its key spells the segment.
+        if self.children.len() <= LITERAL_INDEX_SCAN_LIMIT {
+            for edge in &self.children {
+                if literal_eq(&edge.key, bytes, edge.opts.ignore_ascii_case) {
+                    edge.child.collect(segments.clone(), found);
+                }
+            }
+            return;
+        }
         for edge in self.keyed(bytes) {
             edge.child.collect(segments.clone(), found);
         }
@@ -2358,6 +2366,30 @@ mod path_router_candidate_tests {
         let rank = |pattern: &str| path_router_specificity(&PathPattern::new(pattern));
         assert!(rank("/files/{name}.json") > rank("/files/{name}"));
         assert!(rank("/files/{}.json") > rank("/files/{name}"));
+    }
+
+    #[test]
+    fn a_few_literal_routes_match_by_case_and_escape_rules() {
+        let mut router = PathRouter::new();
+        let folded = PathMatchOptions {
+            ignore_ascii_case: true,
+            ..PathMatchOptions::default()
+        };
+        for (id, pattern) in ["/abc", "/b", "/c", "/d"].into_iter().enumerate() {
+            _ = router.get_or_insert_full_with(PathPattern::new(pattern), || id);
+        }
+        _ = router.get_or_insert_full_with(PathPattern::new_with_opts("/api", folded), || 4);
+        let found = |text| {
+            router
+                .match_full(PathRef::from_raw_str(text))
+                .map(|found| *found.value())
+        };
+        assert_eq!(found("/abc"), Some(0));
+        assert_eq!(found("/a%62c"), Some(0));
+        assert_eq!(found("/ABC"), None);
+        assert_eq!(found("/API"), Some(4));
+        assert_eq!(found("/%41pi"), Some(4));
+        assert_eq!(found("/apis"), None);
     }
 
     #[test]

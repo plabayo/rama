@@ -264,8 +264,13 @@ where
     type Output = EstablishedClientConnection<P::Connection, Input>;
     type Error = ConnectionError;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
-        let checkout = async {
+    // Not an `async fn`: the checkout future is returned as is, so the input
+    // is kept once and the checkout is not stored a second time to await it.
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let checkout = async move {
             let conn_id = self.req_to_conn_id.id(&input).map_err(|error| {
                 ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                     .context("pooled connector: derive connection id")
@@ -353,10 +358,10 @@ where
         };
         #[cfg(feature = "dial9")]
         {
-            rama_core::telemetry::dial9::record_result("pool.checkout", checkout).await
+            rama_core::telemetry::dial9::record_result("pool.checkout", checkout)
         }
         #[cfg(not(feature = "dial9"))]
-        checkout.await
+        checkout
     }
 }
 

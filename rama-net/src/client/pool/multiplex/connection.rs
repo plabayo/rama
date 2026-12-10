@@ -940,12 +940,16 @@ where
     type Output = C::Output;
     type Error = C::Error;
 
-    async fn serve(&self, mut input: Input) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn`, so the returned future does not also keep the input.
+    fn serve(
+        &self,
+        mut input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         if let Some(admission) = &self.admission {
             admission.bind(input.extensions_mut());
         }
 
-        self.inner.conn.serve(input).await
+        self.inner.conn.serve(input)
     }
 }
 

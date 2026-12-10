@@ -261,12 +261,15 @@ impl<'a> From<&'a str> for PathRef<'a> {
 
 impl PartialEq for PathRef<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.segments()
-            .zip_longest(other.segments())
-            .all(|segment_pair| {
-                let (segment_a, segment_b) = segment_pair.left_and_right();
-                segment_a == segment_b
-            })
+        // Identical bytes split into identical segments.
+        self.bytes == other.bytes
+            || self
+                .segments()
+                .zip_longest(other.segments())
+                .all(|segment_pair| {
+                    let (segment_a, segment_b) = segment_pair.left_and_right();
+                    segment_a == segment_b
+                })
     }
 }
 
@@ -719,7 +722,8 @@ fn segment_body_bounds(body: &[u8], target: usize) -> Option<(usize, usize)> {
 
 #[inline]
 pub(super) fn maybe_decode(bytes: &[u8], decode: bool) -> Cow<'_, [u8]> {
-    if decode {
+    // A byte search finds the common escape-free case faster than the decoder's byte walk.
+    if decode && memchr::memchr(b'%', bytes).is_some() {
         percent_decode(bytes).into()
     } else {
         Cow::Borrowed(bytes)

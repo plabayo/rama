@@ -294,7 +294,16 @@ pub(super) fn scan_authority(
     //      within the authority (this fn's safety-usable invariant).
     //      Strict mode rejects non-ASCII again in the host validators.
     let region = &bytes[..end];
-    let mut k = start;
+    // Printable ASCII, the common case, holds no control byte and is valid
+    // UTF-8 as is.
+    let mut k = if region
+        .get(start..)
+        .is_some_and(|tail| tail.iter().all(|&b| (0x20..0x7f).contains(&b)))
+    {
+        end
+    } else {
+        start
+    };
     while k < end {
         let b = region[k];
         if is_control_byte(b) {
@@ -441,9 +450,7 @@ fn scan_host_and_port(
     }
 
     let host_end = host_start + host_bytes_rel.len();
-    let host = if let Ok(host) = core::str::from_utf8(host_bytes_rel)
-        && let Ok(address) = host.parse::<Ipv4Addr>()
-    {
+    let host = if let Some(address) = parse_utils::parse_ipv4_bytes(host_bytes_rel) {
         ScannedHost::Ipv4(address)
     } else if DomainRef::try_from(host_bytes_rel).is_ok() {
         ScannedHost::Domain {
