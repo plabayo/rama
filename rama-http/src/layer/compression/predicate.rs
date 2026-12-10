@@ -101,11 +101,12 @@ where
     where
         B: StreamingBody,
     {
-        let status = response.status();
-        let version = response.version();
-        let headers = response.headers().clone();
-        let extensions = response.extensions();
-        self(status, version, &headers, extensions)
+        self(
+            response.status(),
+            response.version(),
+            response.headers(),
+            response.extensions(),
+        )
     }
 }
 

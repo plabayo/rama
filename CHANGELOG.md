@@ -1212,7 +1212,9 @@ as a compiled, compressed binary, so loading it only decodes.
     by default if the client refuses its supported coding (#1404). They share
     a single-pass `AcceptEncodingPreferences` parser with the file services.
     Their default predicates read the response's `Content-Type` once for all
-    media-type checks.
+    media-type checks. The HTTP compression layer skips negotiation for
+    ineligible responses when the request omits `Accept-Encoding`. Custom closure
+    predicates borrow the response headers.
   * Added `rama::http::utils::request_signals_upgrade` and
     `request_adaptable_upgrade`, and `HttpServiceConnector::with_http3_upgrades`
     (`set_http3_upgrades` in the web client's `configure_http_service`) to let

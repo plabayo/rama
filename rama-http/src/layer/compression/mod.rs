@@ -153,6 +153,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declined_response_preserves_predicate_edits_without_accept_encoding() {
+        #[derive(Clone)]
+        struct Decline;
+        impl predicate::Predicate for Decline {
+            fn should_compress<B: StreamingBody>(&self, response: &mut Response<B>) -> bool {
+                response
+                    .headers_mut()
+                    .insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+                response.extensions().insert(PreferredEncoding::Brotli);
+                false
+            }
+        }
+
+        let svc = Compression::new(service_fn(handle)).with_compress_predicate(Decline);
+        let res = svc.serve(Request::new(Body::empty())).await.unwrap();
+        assert_eq!(res.headers()[CONTENT_ENCODING], "br");
+        assert!(!res.headers().contains_key(VARY));
+        assert_eq!(
+            res.extensions().get_ref::<PreferredEncoding>(),
+            Some(&PreferredEncoding::Brotli)
+        );
+        assert_eq!(
+            res.into_body().collect().await.unwrap().to_bytes(),
+            "Hello, World!"
+        );
+    }
+
+    #[tokio::test]
     async fn gzip_works() {
         let svc = service_fn(handle);
         let svc = Compression::new(svc).with_compress_predicate(Always);
