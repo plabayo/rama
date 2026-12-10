@@ -75,8 +75,15 @@ fn static_typed_content_types_encode_without_allocating() {
         headers.typed_insert(ContentType::grpc_web_proto());
         headers.typed_insert(ContentType::grpc_web_text_proto());
         headers.typed_insert(ContentType::protobuf());
+        headers.typed_insert(ContentType::json());
+        headers.typed_insert(ContentType::html_utf8());
+        headers.typed_insert(ContentType::octet_stream());
+        headers.typed_insert(ContentType::text_utf8());
     });
 
     assert_eq!(allocations, 0, "static typed encoding allocated");
-    assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "application/x-protobuf");
+    assert_eq!(
+        headers.get(CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
 }

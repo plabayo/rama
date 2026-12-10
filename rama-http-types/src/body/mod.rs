@@ -9,7 +9,7 @@ use rama_core::error::BoxError;
 use rama_core::futures::TryStream;
 use rama_core::futures::stream::Stream;
 use rama_core::stream::json;
-use rama_utils::str::arcstr::ArcStr;
+use rama_utils::{any::try_downcast, str::arcstr::ArcStr};
 use serde::de::DeserializeOwned;
 use sse::{EventDataRead, EventStream};
 use std::pin::Pin;
@@ -128,20 +128,6 @@ where
     B: StreamingBody<Data = Bytes, Error: Into<BoxError>> + Send + Sync + 'static,
 {
     try_downcast(body).unwrap_or_else(|body| body.map_err(Into::into).boxed())
-}
-
-#[expect(clippy::unwrap_used)]
-pub(crate) fn try_downcast<T, K>(k: K) -> Result<T, K>
-where
-    T: 'static,
-    K: Send + 'static,
-{
-    let mut k = Some(k);
-    if let Some(k) = <dyn std::any::Any>::downcast_mut::<Option<T>>(&mut k) {
-        Ok(k.take().unwrap())
-    } else {
-        Err(k.unwrap())
-    }
 }
 
 /// The body type used in rama requests and responses.
@@ -585,12 +571,6 @@ async fn buffered_bodies_stay_inline() {
         Bytes::from_static(b"boxed"),
     )]));
     assert_matches!(streamed.0, BodyInner::Boxed(_));
-}
-
-#[test]
-fn test_try_downcast() {
-    assert_eq!(try_downcast::<i32, _>(5_u32), Err(5_u32));
-    assert_eq!(try_downcast::<i32, _>(5_i32), Ok(5_i32));
 }
 
 #[tokio::test]

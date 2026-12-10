@@ -106,6 +106,8 @@ pub struct HeaderMap<T = HeaderValue> {
     // (`Link::Entry(i)`: `i < entries.len()`, `Link::Extra(i)`:
     // `i < extra_values.len()`) whose `order` field equals that slot's index.
     // An element has one `order` field, so no two slots name the same element.
+    // While empty, the order is implicit: slot `i` names `Link::Entry(i)` for
+    // every `i < entries.len()`, there are no extra values and no reservations.
     order: Vec<Option<Link>>,
     danger: Danger,
     // Rarely used state behind one pointer, so a typical map stays compact.
@@ -202,7 +204,7 @@ pub struct OrderedIter<'a, T> {
 pub struct IntoOrderedIter<T> {
     index: usize,
     // Safety invariant: the `HeaderMap` order invariant holds for the slots
-    // `index..`, and slots `..index` are `None`.
+    // `index..`, and slots `..index` are `None` (or passed, if implicit).
     order: Vec<Option<Link>>,
     // Safety invariant: an element of `entries` or `extra_values` has been
     // moved out exactly when a slot below `index` named it; all others are
@@ -678,7 +680,7 @@ impl<T> HeaderMap<T> {
                 indices: vec![Pos::none(); raw_cap].into_boxed_slice(),
                 entries: Vec::with_capacity(usable_capacity(raw_cap)),
                 extra_values: Vec::new(),
-                order: Vec::with_capacity(capacity),
+                order: Vec::new(),
                 danger: Danger::Green,
                 cold: None,
             })
@@ -886,13 +888,14 @@ impl<T> HeaderMap<T> {
                 self.indices = vec![Pos::none(); raw_cap].into_boxed_slice();
                 let cap = usable_capacity(raw_cap);
                 self.entries = Vec::with_capacity(cap);
-                self.order.reserve_exact(cap);
             } else {
                 self.try_grow(raw_cap)?;
             }
         }
 
-        self.order.reserve(additional);
+        if !self.order.is_empty() {
+            self.order.reserve(additional);
+        }
 
         Ok(())
     }
@@ -2076,6 +2079,8 @@ impl<T> HeaderMap<T> {
     /// _before_ this method is called.
     #[inline]
     fn remove_found(&mut self, probe: usize, found: usize) -> Bucket<T> {
+        // The swap below moves an entry off its implicit slot.
+        self.make_order_explicit();
         self.remove_order(self.entries[found].order);
 
         // index `probe` and entry `found` is to be removed
@@ -2180,7 +2185,8 @@ impl<T> HeaderMap<T> {
         }
 
         let index = self.entries.len();
-        let order = self.order.len();
+        let implicit = self.order.is_empty();
+        let order = if implicit { index } else { self.order.len() };
 
         self.entries.push(Bucket {
             hash,
@@ -2190,8 +2196,10 @@ impl<T> HeaderMap<T> {
             order,
         });
         // Pushed after the element, so a panicking push leaves no slot naming
-        // a missing element (order invariant).
-        self.push_order(Link::Entry(index));
+        // a missing element (order invariant). An implicit order names it already.
+        if !implicit {
+            self.push_order(Link::Entry(index));
+        }
         if self.cold.is_some() {
             self.claim_reserved_position(index);
         }
@@ -2266,6 +2274,7 @@ impl<T> HeaderMap<T> {
             return Err(MaxSizeReached::new());
         }
 
+        self.make_order_explicit();
         let order = self.order.len();
         self.order.push(None);
         self.cold
@@ -2361,7 +2370,6 @@ impl<T> HeaderMap<T> {
                 self.indices = vec![Pos::none(); new_raw_cap].into_boxed_slice();
                 let cap = usable_capacity(new_raw_cap);
                 self.entries = Vec::with_capacity(cap);
-                self.order.reserve_exact(cap);
             } else {
                 let raw_cap = self.indices.len();
                 self.try_grow(raw_cap << 1)?;
@@ -2407,13 +2415,39 @@ impl<T> HeaderMap<T> {
         // Reserve additional entry slots
         let more = self.capacity() - self.entries.len();
         self.entries.reserve_exact(more);
-        self.order.reserve_exact(more);
+        if !self.order.is_empty() {
+            self.order.reserve_exact(more);
+        }
         Ok(())
     }
 
     #[inline]
     fn mask(&self) -> Size {
         self.indices.len().wrapping_sub(1) as Size
+    }
+
+    /// Write out an implicit order, before a change it cannot describe.
+    #[inline]
+    fn make_order_explicit(&mut self) {
+        if self.order.is_empty() && !self.entries.is_empty() {
+            self.write_implicit_order();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_implicit_order(&mut self) {
+        debug_assert!(self.extra_values.is_empty());
+        let mut order = Vec::with_capacity(self.entries.capacity());
+        // Each entry already holds its implicit slot as its `order` field.
+        order.extend((0..self.entries.len()).map(|i| Some(Link::Entry(i))));
+        self.order = order;
+    }
+
+    /// The number of order slots, implicit ones included.
+    #[inline]
+    fn order_len(&self) -> usize {
+        order_len(&self.order, self.entries.len())
     }
 
     #[inline]
@@ -2439,6 +2473,7 @@ impl<T> HeaderMap<T> {
 
     #[inline]
     fn append_value(&mut self, entry_idx: usize, key: HeaderName, value: T) {
+        self.make_order_explicit();
         let idx = self.extra_values.len();
         let order = self.order.len();
         let entry = &mut self.entries[entry_idx];
@@ -3003,12 +3038,41 @@ impl<'a, T> FusedIterator for Iter<'a, T> {}
 
 // ===== impl OrderedIter =====
 
+/// Order slots of a map with `entries` entries: `order`, or the implicit ones.
+#[inline]
+fn order_len(order: &[Option<Link>], entries: usize) -> usize {
+    if order.is_empty() {
+        entries
+    } else {
+        order.len()
+    }
+}
+
+/// The element order slot `slot` names; in bounds of [`order_len`].
+#[inline]
+fn order_slot(order: &[Option<Link>], slot: usize) -> Option<Link> {
+    if order.is_empty() {
+        Some(Link::Entry(slot))
+    } else {
+        order[slot]
+    }
+}
+
+/// Elements named by the order slots from `index` on.
+fn remaining_slots(order: &[Option<Link>], entries: usize, index: usize) -> usize {
+    if order.is_empty() {
+        entries.saturating_sub(index)
+    } else {
+        order[index..].iter().filter(|link| link.is_some()).count()
+    }
+}
+
 impl<'a, T> Iterator for OrderedIter<'a, T> {
     type Item = (&'a HeaderName, &'a T);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.index < self.map.order.len() {
-            let link = self.map.order[self.index];
+        while self.index < self.map.order_len() {
+            let link = order_slot(&self.map.order, self.index);
             self.index += 1;
 
             if let Some(link) = link {
@@ -3029,10 +3093,7 @@ impl<'a, T> Iterator for OrderedIter<'a, T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.map.order[self.index..]
-            .iter()
-            .filter(|link| link.is_some())
-            .count();
+        let remaining = remaining_slots(&self.map.order, self.map.entries.len(), self.index);
         (remaining, Some(remaining))
     }
 }
@@ -4021,9 +4082,12 @@ impl<T> Iterator for IntoOrderedIter<T> {
     type Item = (HeaderName, T);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.index < self.order.len() {
+        while self.index < order_len(&self.order, self.entries.len()) {
             let slot = self.index;
-            let link = self.order[slot].take();
+            let link = match self.order.get_mut(slot) {
+                Some(link) => link.take(),
+                None => order_slot(&self.order, slot),
+            };
             self.index += 1;
 
             // By the order invariant, slot `slot` is the only one naming this
@@ -4077,10 +4141,7 @@ impl<T> fmt::Debug for IntoOrderedIter<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `entries` and `extra_values` hold moved-out elements (field
         // invariant), so only the position and the remaining count are shown.
-        let remaining = self.order[self.index..]
-            .iter()
-            .filter(|link| link.is_some())
-            .count();
+        let remaining = remaining_slots(&self.order, self.entries.len(), self.index);
         f.debug_struct("IntoOrderedIter")
             .field("index", &self.index)
             .field("remaining", &remaining)
@@ -5110,8 +5171,19 @@ fn assert_header_map_invariants<T>(map: &HeaderMap<T>) {
         map.capacity()
     );
 
-    let live_order_slots = map.order.iter().filter(|link| link.is_some()).count();
-    assert_eq!(live_order_slots, map.len());
+    assert_eq!(remaining_slots(&map.order, map.entries.len(), 0), map.len());
+    if map.order.is_empty() {
+        assert!(
+            map.extra_values.is_empty(),
+            "extra values in an implicit order"
+        );
+        assert!(
+            map.cold
+                .as_ref()
+                .is_none_or(|cold| cold.reserved.is_empty()),
+            "reservations in an implicit order"
+        );
+    }
 
     let mut indexed_entries = vec![false; map.entries.len()];
     for pos in &*map.indices {
@@ -5129,7 +5201,11 @@ fn assert_header_map_invariants<T>(map: &HeaderMap<T>) {
 
     let mut linked_extras = vec![false; map.extra_values.len()];
     for (entry_idx, entry) in map.entries.iter().enumerate() {
-        assert_eq!(map.order[entry.order], Some(Link::Entry(entry_idx)));
+        assert!(entry.order < map.order_len());
+        assert_eq!(
+            order_slot(&map.order, entry.order),
+            Some(Link::Entry(entry_idx))
+        );
 
         let Some(links) = entry.links else {
             continue;
@@ -5151,7 +5227,10 @@ fn assert_header_map_invariants<T>(map: &HeaderMap<T>) {
             let extra = &map.extra_values[current];
             assert_eq!(extra.prev, prev);
             assert_eq!(extra.key, entry.key);
-            assert_eq!(map.order[extra.order], Some(Link::Extra(current)));
+            assert_eq!(
+                order_slot(&map.order, extra.order),
+                Some(Link::Extra(current))
+            );
 
             match extra.next {
                 Link::Entry(idx) => {
@@ -6443,6 +6522,12 @@ fn insert_mult_then_ordered_iter_updates_moved_extra_order_links() {
 fn order_capacity_grows_with_entry_capacity() {
     let mut map = HeaderMap::<HeaderValue>::new();
     map.try_insert("a", HeaderValue::from_static("a")).unwrap();
+    assert_eq!(
+        map.order.capacity(),
+        0,
+        "distinct names keep the order implicit"
+    );
+    map.try_append("a", HeaderValue::from_static("b")).unwrap();
 
     assert!(
         map.order.capacity() >= map.entries.capacity(),
@@ -6474,6 +6559,62 @@ fn order_capacity_grows_with_entry_capacity() {
 fn compact_map_layout() {
     assert_eq!(std::mem::size_of::<HeaderMap>(), 104);
     assert_eq!(std::mem::size_of::<crate::request::Parts>(), 160);
+}
+
+#[test]
+fn implicit_order_survives_each_change_that_writes_it_out() {
+    fn names(map: &HeaderMap) -> Vec<String> {
+        assert_header_map_invariants(map);
+        let ordered: Vec<_> = map
+            .ordered_iter()
+            .map(|(n, v)| format!("{n}={}", v.to_str().unwrap()))
+            .collect();
+        assert_eq!(map.ordered_iter().size_hint().0, ordered.len());
+        ordered
+    }
+    let base = || {
+        let mut map = HeaderMap::new();
+        for n in ["a", "b", "c"] {
+            map.insert(n, HeaderValue::from_static("1"));
+        }
+        map
+    };
+
+    let mut map = base();
+    map.remove("a");
+    assert_eq!(names(&map), ["b=1", "c=1"]);
+    map.insert("d", HeaderValue::from_static("1"));
+    assert_eq!(names(&map), ["b=1", "c=1", "d=1"]);
+
+    let mut map = base();
+    map.append("a", HeaderValue::from_static("2"));
+    assert_eq!(names(&map), ["a=1", "b=1", "c=1", "a=2"]);
+
+    let mut map = base();
+    map.reserve_position("x");
+    map.insert("e", HeaderValue::from_static("1"));
+    map.insert("x", HeaderValue::from_static("1"));
+    assert_eq!(names(&map), ["a=1", "b=1", "c=1", "x=1", "e=1"]);
+
+    let mut map = base();
+    map.insert("b", HeaderValue::from_static("2"));
+    assert_eq!(names(&map), ["a=1", "b=2", "c=1"]);
+    let lines: Vec<_> = map
+        .into_ordered_iter()
+        .map(|(n, v)| format!("{n}={}", v.to_str().unwrap()))
+        .collect();
+    assert_eq!(lines, ["a=1", "b=2", "c=1"]);
+
+    let mut map = base();
+    let mut iter = map.clone().into_ordered_iter();
+    assert_eq!(
+        iter.next().map(|(n, _)| n),
+        Some(HeaderName::from_static("a"))
+    );
+    drop(iter);
+    map.clear();
+    map.insert("z", HeaderValue::from_static("1"));
+    assert_eq!(names(&map), ["z=1"]);
 }
 
 #[test]

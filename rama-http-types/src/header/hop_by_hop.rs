@@ -57,6 +57,13 @@ pub const CONNECTION_SPECIFIC_HEADERS: [&HeaderName; 5] = [
     &header::UPGRADE,
 ];
 
+/// Whether `name` is one of the [`CONNECTION_SPECIFIC_HEADERS`].
+#[inline]
+#[must_use]
+pub fn is_connection_specific_header(name: &HeaderName) -> bool {
+    CONNECTION_SPECIFIC_HEADERS.contains(&name)
+}
+
 /// Whether a `TE` field line holds the one value HTTP/2 and HTTP/3 allow, the
 /// case-insensitive token `trailers` (RFC 9113 §8.2.2, RFC 9114 §4.2).
 #[must_use]
@@ -218,9 +225,18 @@ fn remove_hop_by_hop_headers_with_nominations(
     for name in nominated {
         remove_field(headers, &name);
     }
-    for name in known {
-        remove_field(headers, name);
+    // Most messages carry none of these: one pass over the names beats a hashed removal each.
+    if headers.keys().any(is_known_hop_by_hop_header) {
+        for name in known {
+            remove_field(headers, name);
+        }
     }
+}
+
+/// Whether `name` is one of the fields [`known_hop_by_hop_headers`] yields.
+#[inline]
+fn is_known_hop_by_hop_header(name: &HeaderName) -> bool {
+    known_hop_by_hop_headers().any(|known| known == name)
 }
 
 /// Remove all hop-by-hop headers from an HTTP message.
@@ -231,9 +247,8 @@ fn remove_hop_by_hop_headers_with_nominations(
 /// originated hop. This direction-free helper preserves request-field
 /// exceptions; use [`remove_hop_by_hop_response_headers`] for responses.
 pub fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
-    for name in hop_by_hop_header_names(headers) {
-        remove_field(headers, &name);
-    }
+    let nominated = connection_header_names(headers).filter(is_removable_connection_header);
+    remove_hop_by_hop_headers_with_nominations(headers, nominated, known_hop_by_hop_headers());
 }
 
 /// Remove request-side hop-by-hop fields without forwarding capabilities.

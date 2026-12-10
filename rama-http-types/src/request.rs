@@ -864,7 +864,7 @@ impl Parts {
     fn new() -> Self {
         Self {
             method: Method::default(),
-            uri: Uri::from_static("/"),
+            uri: Uri::default(),
             version: Version::default(),
             headers: HeaderMap::default(),
             extensions: Extensions::default(),
@@ -909,7 +909,7 @@ impl Builder {
         Self {
             inner: Ok(Parts {
                 method: Method::default(),
-                uri: Uri::from_static("/"),
+                uri: Uri::default(),
                 version: Version::default(),
                 headers: HeaderMap::default(),
                 extensions: ext,

@@ -442,7 +442,7 @@ impl Headers {
 
 impl<T> From<Headers> for Frame<T> {
     fn from(src: Headers) -> Self {
-        Self::Headers(src)
+        Self::Headers(Box::new(src))
     }
 }
 
@@ -682,7 +682,7 @@ impl PushPromise {
 
 impl<T> From<PushPromise> for Frame<T> {
     fn from(src: PushPromise) -> Self {
-        Self::PushPromise(src)
+        Self::PushPromise(Box::new(src))
     }
 }
 
@@ -1161,7 +1161,7 @@ impl HeaderBlock {
                     if value.has_outer_whitespace() {
                         tracing::trace!("load_hpack; field value with outer whitespace");
                         state.is_malformed = true;
-                    } else if header::hop_by_hop::CONNECTION_SPECIFIC_HEADERS.contains(&&name) {
+                    } else if header::hop_by_hop::is_connection_specific_header(&name) {
                         tracing::trace!("load_hpack; connection level header");
                         state.is_malformed = true;
                     } else if name == header::TE

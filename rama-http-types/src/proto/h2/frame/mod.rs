@@ -50,9 +50,11 @@ pub const HEADER_LEN: usize = 9;
 pub enum Frame<T = Bytes> {
     AltSvc(AltSvc),
     Data(Data<T>),
-    Headers(Headers),
+    // Boxed: a header block is several times the size of every other frame, which the send
+    // queues move around.
+    Headers(Box<Headers>),
     Priority(Priority),
-    PushPromise(PushPromise),
+    PushPromise(Box<PushPromise>),
     Settings(Settings),
     Ping(Ping),
     GoAway(GoAway),
@@ -68,9 +70,9 @@ impl<T> Frame<T> {
         match self {
             Self::AltSvc(frame) => frame.into(),
             Self::Data(frame) => frame.map(f).into(),
-            Self::Headers(frame) => frame.into(),
+            Self::Headers(frame) => Frame::Headers(frame),
             Self::Priority(frame) => frame.into(),
-            Self::PushPromise(frame) => frame.into(),
+            Self::PushPromise(frame) => Frame::PushPromise(frame),
             Self::Settings(frame) => frame.into(),
             Self::Ping(frame) => frame.into(),
             Self::GoAway(frame) => frame.into(),
