@@ -1,12 +1,8 @@
 //! HTTP connection pool: connection identity and connector assembly.
 
-use std::{
-    hash::{BuildHasher as _, RandomState},
-    num::NonZeroUsize,
-    sync::LazyLock,
-    time::Duration,
-};
+use std::{num::NonZeroUsize, sync::LazyLock, time::Duration};
 
+use ahash::RandomState;
 use rama_core::error::BoxError;
 use rama_core::{
     Layer,
@@ -14,9 +10,10 @@ use rama_core::{
 };
 use rama_http_types::{
     Version,
-    conn::{FallbackHttpVersion, TargetHttpVersion},
+    conn::{FallbackHttpVersion, H2ClientContextParams, TargetHttpVersion},
     proto::{
         ext::extended_connect_pseudo_scheme,
+        h2::PseudoHeaderOrder,
         h3::{
             ClientSettingsProfile, control::ClientControlPreferences,
             critical_streams::Preferences as CriticalStreamPreferences, qpack::EncoderPreferences,
@@ -30,7 +27,9 @@ use rama_net::client::pool::{
 use rama_net::client::{ConnectRequest, ConnectorService};
 use rama_net::http::HttpRequestVersion;
 use rama_net::tls::{ApplicationProtocol, TlsAlpn};
-use rama_net::{HttpVersionInputExt, ProtocolInputExt, TargetHttpVersionInputExt};
+use rama_net::{
+    HttpVersionInputExt, ProtocolInputExt, TargetHttpVersionInputExt, address::ProxyAddress,
+};
 use rama_tls::client::TlsPoolId;
 
 use super::{
@@ -101,10 +100,9 @@ pub struct HttpConnId {
 /// Request preferences that change a connection's wire image, reduced to one
 /// process-local digest: a connection is reused only for equal preferences.
 ///
-/// Two lanes with distinct `RandomState` keys keep this compact while making a
-/// collision less likely than with one 64-bit hash. The keys derive from shared
-/// per-thread seeds, so the lanes are not independent; this is deliberately not
-/// a cryptographic digest.
+/// Two lanes with distinct, randomly keyed `RandomState`s keep this compact while
+/// making a collision less likely than with one 64-bit hash. It is computed per
+/// request, hence a fast keyed hash; this is deliberately not a cryptographic digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct WireDigest([u64; 2]);
 
@@ -112,6 +110,9 @@ static WIRE_HASHERS: LazyLock<[RandomState; 2]> =
     LazyLock::new(|| [RandomState::new(), RandomState::new()]);
 
 fn wire_digest(extensions: &Extensions) -> Option<WireDigest> {
+    if !has_wire_preferences(extensions) {
+        return None;
+    }
     #[cfg(feature = "quic")]
     let quic_profile = extensions.get_ref::<QuicProfile>();
     #[cfg(not(feature = "quic"))]
@@ -134,6 +135,41 @@ fn wire_digest(extensions: &Extensions) -> Option<WireDigest> {
     })
 }
 
+/// Whether any extension [`wire_digest`] reads is set, found in one walk of the
+/// chain: most requests set none, and each separate miss walks all of it.
+#[cfg(feature = "quic")]
+fn has_wire_preferences(extensions: &Extensions) -> bool {
+    !matches!(
+        extensions.get_many_ref::<(
+            QuicProfile,
+            H2ClientContextParams,
+            PseudoHeaderOrder,
+            ClientSettingsProfile,
+            CriticalStreamPreferences,
+            EncoderPreferences,
+            ClientControlPreferences,
+        )>(),
+        (None, None, None, None, None, None, None)
+    )
+}
+
+/// Whether any extension [`wire_digest`] reads is set, found in one walk of the
+/// chain: most requests set none, and each separate miss walks all of it.
+#[cfg(not(feature = "quic"))]
+fn has_wire_preferences(extensions: &Extensions) -> bool {
+    !matches!(
+        extensions.get_many_ref::<(
+            H2ClientContextParams,
+            PseudoHeaderOrder,
+            ClientSettingsProfile,
+            CriticalStreamPreferences,
+            EncoderPreferences,
+            ClientControlPreferences,
+        )>(),
+        (None, None, None, None, None, None)
+    )
+}
+
 impl ConnID for HttpConnId {
     fn is_reusable(&self) -> bool {
         self.reusable
@@ -150,6 +186,7 @@ impl ReqToConnID<ConnectRequest> for HttpConnIdentifier {
 
     fn id(&self, input: &ConnectRequest) -> Result<Self::ID, BoxError> {
         let tls = input.extensions().get_ref::<TlsPoolId>().cloned();
+        let forward = forwarding_proxy(input);
         let mut network = BasicConnIdentifier::new().id(input)?;
         // RFC 8441 §5, RFC 9220 §3: an HTTP/2 or HTTP/3 WebSocket is one Extended CONNECT
         // stream of its origin's ordinary connection, so it shares that connection's pool.
@@ -170,22 +207,47 @@ impl ReqToConnID<ConnectRequest> for HttpConnIdentifier {
         {
             network.authority = target.as_authority().into_owned().into();
         }
+        let required_version = version_requirement(input, forward);
         Ok(HttpConnId {
             // A forwarded request travels on its proxy's connection, which that proxy's
             // own pool holds: it neither takes nor leaves a connection in this one.
-            reusable: tls.as_ref().is_none_or(TlsPoolId::is_reusable)
-                && forwarding_proxy(input).is_none(),
+            reusable: tls.as_ref().is_none_or(TlsPoolId::is_reusable) && forward.is_none(),
             tls,
-            wire: wire_digest(input.extensions()),
+            // HTTP/1 has no wire image for these preferences to change, and
+            // keeping them would split its pool by the inbound peer's H2 order.
+            wire: if http1_only(input, required_version) {
+                None
+            } else {
+                wire_digest(input.extensions())
+            },
             #[cfg(feature = "quic")]
             coalescing,
             network,
-            required_version: connection_version_requirement(input),
+            required_version,
         })
     }
 }
 
+/// Whether the connection can only speak HTTP/1. Only an explicit target pins
+/// it: TLS ALPN is narrowed to it too, whatever makes the connection use TLS.
+fn http1_only(input: &ConnectRequest, required_version: Option<Version>) -> bool {
+    let is_http1 = |version| {
+        matches!(
+            version,
+            Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
+        )
+    };
+    required_version.is_some_and(is_http1) && input.target_http_version().is_some_and(is_http1)
+}
+
+#[cfg(any(feature = "quic", test))]
 pub(crate) fn connection_version_requirement(input: &ConnectRequest) -> Option<Version> {
+    version_requirement(input, forwarding_proxy(input))
+}
+
+/// The connection's version requirement, for the input's already resolved
+/// [`forwarding_proxy`].
+fn version_requirement(input: &ConnectRequest, forward: Option<&ProxyAddress>) -> Option<Version> {
     let fallback = input
         .extensions()
         .get_ref::<FallbackHttpVersion>()
@@ -202,8 +264,7 @@ pub(crate) fn connection_version_requirement(input: &ConnectRequest) -> Option<V
     let plaintext_http = input
         .target_protocol()
         .is_some_and(|protocol| protocol.is_http_based() && !protocol.is_secure());
-    let secure_forward_proxy =
-        forwarding_proxy(input).is_some_and(|proxy| proxy.protocol.is_secure());
+    let secure_forward_proxy = forward.is_some_and(|proxy| proxy.protocol.is_secure());
 
     // HTTPS forward-proxy wire versions come from proxy-side ALPN or an
     // explicit connector policy, never from origin request metadata.
@@ -317,8 +378,8 @@ fn multiplexing_version(input: &Extensions) -> Option<bool> {
 /// unless the request sets an offer without it. So a cold burst there waits
 /// for a few connects, which fan out at once if they turn out HTTP/1.
 fn expected_streams(id: &HttpConnId, input: &Extensions) -> Option<NonZeroUsize> {
-    if input.contains::<TargetHttpVersion>() {
-        return expected_streams_by_version(id, input);
+    if let Some(target) = input.get_ref::<TargetHttpVersion>() {
+        return matches!(target.0, Version::HTTP_2 | Version::HTTP_3).then_some(EXPECTED_STREAMS);
     }
     let alpn_h2 = match input.get_ref::<TlsAlpn>() {
         Some(alpn) => alpn.0.contains(&ApplicationProtocol::HTTP_2),
@@ -446,6 +507,7 @@ mod tests {
     use rama_core::{Layer, Service, ServiceInput};
     use rama_http::io::upgrade::handle_upgrade;
     use rama_http_types::body::util::BodyExt as _;
+    use rama_http_types::proto::h2::{PseudoHeader, PseudoHeaderOrder};
     use rama_http_types::proto::h3::{
         ClientSettingsProfile, FrameType, SettingId, Settings,
         control::{ClientControlFrame, ClientControlPreferences},
@@ -481,7 +543,7 @@ mod tests {
     use crate::client::proxy::layer::HttpConnectProxyConnectorLayer;
     use crate::client::{HttpConnectRequestAdapter, HttpConnectorLayer};
     use crate::server::HttpServer;
-    use rama_net::tls::TlsAlpn;
+    use rama_net::tls::{TlsAlpn, TlsRequired};
 
     fn create_test_request(version: Version) -> Request {
         Request::builder()
@@ -757,6 +819,65 @@ mod tests {
             assert_eq!(
                 HttpConnIdentifier::new().id(&input).unwrap(),
                 HttpConnIdentifier::new().id(&target_only).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn http1_connection_id_ignores_h2_wire_preferences() {
+        let id = |version: Version, order: [PseudoHeader; 4]| {
+            let input = ConnectRequest::new(HostWithPort::example_domain_http())
+                .with_application_protocol(Protocol::HTTP);
+            input.extensions.insert(TargetHttpVersion(version));
+            input
+                .extensions
+                .insert(order.into_iter().collect::<PseudoHeaderOrder>());
+            HttpConnIdentifier::new().id(&input).unwrap()
+        };
+        let browser = [
+            PseudoHeader::Method,
+            PseudoHeader::Authority,
+            PseudoHeader::Scheme,
+            PseudoHeader::Path,
+        ];
+        let other = [
+            PseudoHeader::Method,
+            PseudoHeader::Scheme,
+            PseudoHeader::Path,
+            PseudoHeader::Authority,
+        ];
+
+        assert_eq!(id(Version::HTTP_11, browser), id(Version::HTTP_11, other));
+        assert_ne!(id(Version::HTTP_2, browser), id(Version::HTTP_2, other));
+    }
+
+    #[test]
+    fn fallback_http1_connection_id_keeps_h2_wire_preferences() {
+        // TLS by scheme, and TLS a plaintext scheme is made to use.
+        for (host, protocol, tls_required) in [
+            (HostWithPort::example_domain_https(), Protocol::HTTPS, false),
+            (HostWithPort::example_domain_http(), Protocol::HTTP, true),
+        ] {
+            let id = |order: [PseudoHeader; 2]| {
+                let input =
+                    ConnectRequest::new(host.clone()).with_application_protocol(protocol.clone());
+                input
+                    .extensions
+                    .insert(FallbackHttpVersion(Version::HTTP_11));
+                if tls_required {
+                    input.extensions.insert(TlsRequired::new());
+                }
+                input
+                    .extensions
+                    .insert(order.into_iter().collect::<PseudoHeaderOrder>());
+                HttpConnIdentifier::new().id(&input).unwrap()
+            };
+
+            // ALPN may still pick HTTP/2, so the wire preferences still split the pool.
+            assert_ne!(
+                id([PseudoHeader::Method, PseudoHeader::Path]),
+                id([PseudoHeader::Path, PseudoHeader::Method]),
+                "{protocol:?}"
             );
         }
     }

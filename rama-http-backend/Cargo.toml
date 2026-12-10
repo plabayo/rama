@@ -40,6 +40,7 @@ opentelemetry = ["rama-core/opentelemetry", "rama-net/opentelemetry"]
 tls = ["rama-tls/http", "rama-http-types/tls"]
 
 [dependencies]
+ahash = { workspace = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 rama-core = { workspace = true, features = ["std"] }
