@@ -211,6 +211,12 @@ where
                 } else {
                     false
                 };
+            // With no client preference and no eligible representation, negotiation
+            // cannot change the response or reject its existing content coding.
+            if !predicate_allows && !preferences.is_present() {
+                return Ok(res.map(|body| CompressionBody::new(BodyInner::identity(body))));
+            }
+
             let should_compress = predicate_allows
                 && if self.respect_content_encoding_if_possible {
                     respected_encoding =
