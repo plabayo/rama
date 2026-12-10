@@ -418,7 +418,11 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, mut request: Request<RequestBody>) -> Result<Self::Output, Self::Error> {
+    // Not an `async fn`, so the returned future does not also keep the request.
+    fn serve(
+        &self,
+        mut request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let forwarded = self
             .extensions
             .get_ref::<EstablishedProxyRoute>()
@@ -427,7 +431,7 @@ where
         if !forwarded {
             remove_proxy_auth_request_headers(request.headers_mut());
         }
-        self.inner.serve(request).await
+        self.inner.serve(request)
     }
 }
 
