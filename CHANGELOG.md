@@ -1256,12 +1256,13 @@ as a compiled, compressed binary, so loading it only decodes.
     (`MmdbFileReader`, `IpGeoDb::from_env_positional`) (#1291).
 * **Platforms and diagnostics**:
   * Added Linux GNU cross-builds from macOS and Windows with `cargo-zigbuild`
-    (#1149).
+    (#1149). Windows QUIC interop jobs install `just` through Chocolatey.
   * Added dial9 correlation across tasks, FFI, queues and pools, local trace
     exports and `Dial9Layer` for HTTP/1, HTTP/2 and HTTP/3 (#1249).
   * Added the `js-interpreter` feature to run PAC scripts through Wasmtime's
     Pulley interpreter on hosts without executable memory, selected explicitly
-    with `JsBackend::Interpreter` (#1253, #1261).
+    with `JsBackend::Interpreter` (#1253, #1261). The signed macOS test runs
+    in isolation and allows time for cold interpreter startup.
   * Added an `http.cancellations.total` OpenTelemetry counter and
     `RequestMetricsLayer::custom_with_meter` (#1194, by Brecht Stamper).
   * Apple Network Extension: added network path notifications for handlers,
@@ -1325,7 +1326,7 @@ as a compiled, compressed binary, so loading it only decodes.
 * The embedded user-agent profiles are a compiled, compressed set that is
   analysed at export time, so loading only decodes it. The set was refreshed
   throughout the cycle (#1258, #1282, #1286, #1310, #1329, #1355, #1364,
-  #1382, #1383).
+  #1382, #1383). The latest refresh includes 76 profiles from a 14-day window.
   `rama ua export --embed` reads every profile and reports what it leaves out
   and why (`-v` lists them).
 * Profile emulation offers a secure TCP request without a target version or
@@ -1399,7 +1400,8 @@ as a compiled, compressed binary, so loading it only decodes.
 * Raised `rama-boring` to 0.9 (#1382), with an updated BoringSSL and pending
   reads kept through a Tokio TLS shutdown, and OpenTelemetry to 0.33, unpinned
   `time` (#1220, by Abdelkader Boudih), and refreshed dependencies, including
-  venndb 0.7.1 for the in-memory proxy database (#1310, #1369).
+  venndb 0.7.1 for the in-memory proxy database (#1310, #1369), dial9 0.5.10
+  and Jiff 1.1.1.
 * Release workflows separate build and test jobs from privileged signing and
   publishing, with deny-by-default permissions and no persisted checkout
   credentials (#1197).
