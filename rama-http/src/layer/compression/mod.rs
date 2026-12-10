@@ -77,8 +77,7 @@
 //!
 
 use crate::HeaderMap;
-use crate::headers::encoding::{AcceptEncoding, Encoding, accept_encoding_qualities};
-use rama_http_headers::specifier::{Quality, QualityValue};
+use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
 
 pub mod predicate;
 pub mod stream;
@@ -102,14 +101,11 @@ pub use crate::layer::util::compression::CompressionLevel;
 /// (RFC 9110 §12.5.3). A coding the layer does not support is not judged.
 fn refuses_present_coding(
     headers: &HeaderMap,
-    accepted: &[QualityValue<Encoding>],
-    wildcard_quality: Option<Quality>,
+    preferences: &AcceptEncodingPreferences<AcceptEncoding>,
     supported: AcceptEncoding,
 ) -> bool {
     Encoding::maybe_from_content_encoding_header(headers, supported).is_some_and(|coding| {
-        coding != Encoding::Identity
-            && !accept_encoding_qualities(accepted, wildcard_quality, supported)
-                .any(|qval| qval.value == coding && qval.quality.as_u16() > 0)
+        coding != Encoding::Identity && preferences.quality(coding).is_none_or(|q| q.as_u16() == 0)
     })
 }
 

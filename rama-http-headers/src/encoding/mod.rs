@@ -176,6 +176,101 @@ impl Encoding {
     }
 }
 
+// Encoding is ordered by preference, with Zstd last.
+const ENCODING_COUNT: usize = Encoding::Zstd as usize + 1;
+
+/// Client preferences used to negotiate a response coding. Repeated codings keep
+/// their highest quality and the first valid wildcard supplies the fallback.
+#[derive(Debug)]
+pub struct AcceptEncodingPreferences<S> {
+    supported: S,
+    listed: [Option<Quality>; ENCODING_COUNT],
+    wildcard: Option<Quality>,
+    present: bool,
+}
+
+impl<S: SupportedEncodings> AcceptEncodingPreferences<S> {
+    /// Read all field lines, including empty ones, in wire order.
+    pub fn from_headers(headers: &rama_http_types::HeaderMap, supported: S) -> Self {
+        let mut prefs = Self {
+            supported,
+            listed: [None; ENCODING_COUNT],
+            wildcard: None,
+            present: false,
+        };
+        for line in headers.get_all(rama_http_types::header::ACCEPT_ENCODING) {
+            prefs.present = true;
+            let Ok(line) = line.to_str() else { continue };
+            for item in line.split(',') {
+                let (name, quality) = coding_parts(item);
+                if name == "*" {
+                    if prefs.wildcard.is_none() {
+                        prefs.wildcard = coding_quality(quality);
+                    }
+                } else if let Some(coding) = Encoding::parse(name, supported)
+                    && let Some(quality) = coding_quality(quality)
+                    && let Some(slot) = prefs.listed.get_mut(coding as usize)
+                {
+                    *slot = (*slot).max(Some(quality));
+                }
+            }
+        }
+        prefs
+    }
+
+    /// Whether the request carried an `Accept-Encoding` field, even an empty one.
+    pub fn is_present(&self) -> bool {
+        self.present
+    }
+
+    fn listed_quality(&self, coding: Encoding) -> Option<Quality> {
+        self.listed.get(coding as usize).copied().flatten()
+    }
+
+    /// Whether this coding was explicitly listed with a positive quality.
+    pub fn explicitly_accepts(&self, coding: Encoding) -> bool {
+        self.listed_quality(coding).is_some_and(|q| q.as_u16() > 0)
+    }
+
+    /// The effective quality for a supported coding, including wildcard and identity fallback.
+    pub fn quality(&self, coding: Encoding) -> Option<Quality> {
+        effective_quality(coding, self.listed_quality(coding), self.wildcard)
+    }
+
+    /// Available response codings and their effective qualities.
+    pub fn qualities(&self) -> impl Iterator<Item = QualityValue<Encoding>> + '_ {
+        all_supported_encodings(self.supported)
+            .into_iter()
+            .flatten()
+            .filter_map(|coding| {
+                self.quality(coding)
+                    .map(|quality| QualityValue::new(coding, quality))
+            })
+    }
+
+    /// The best available response coding, including identity.
+    pub fn preferred(&self) -> Option<Encoding> {
+        if !self.present {
+            return Some(Encoding::Identity);
+        }
+        Encoding::maybe_preferred_encoding(self.qualities())
+    }
+}
+
+fn coding_parts(item: &str) -> (&str, Option<&str>) {
+    match item.split_once(';') {
+        Some((name, quality)) => (name.trim(), Some(quality)),
+        None => (item.trim(), None),
+    }
+}
+
+fn coding_quality(param: Option<&str>) -> Option<Quality> {
+    match param {
+        Some(value) => value.trim().parse().ok(),
+        None => Some(Quality::one()),
+    }
+}
+
 /// based on <https://github.com/http-rs/accept-encoding>
 pub fn parse_accept_encoding_headers<'a>(
     headers: &'a rama_http_types::HeaderMap,
@@ -187,18 +282,11 @@ pub fn parse_accept_encoding_headers<'a>(
         .filter_map(|hval| hval.to_str().ok())
         .flat_map(|s| s.split(','))
         .filter_map(move |v| {
-            let mut v = v.splitn(2, ';');
-
-            // ignore unknown encodings
-            let encoding = Encoding::parse(v.next()?.trim(), supported_encoding)?;
-
-            let qval = if let Some(qval) = v.next() {
-                qval.trim().parse::<Quality>().ok()?
-            } else {
-                Quality::one()
-            };
-
-            Some(QualityValue::new(encoding, qval))
+            let (name, quality) = coding_parts(v);
+            Some(QualityValue::new(
+                Encoding::parse(name, supported_encoding)?,
+                coding_quality(quality)?,
+            ))
         })
 }
 
@@ -215,14 +303,8 @@ pub fn parse_accept_encoding_wildcard_quality(
         .filter_map(|hval| hval.to_str().ok())
         .flat_map(|s| s.split(','))
         .find_map(|v| {
-            let mut v = v.splitn(2, ';');
-            if v.next()?.trim() != "*" {
-                return None;
-            }
-            Some(match v.next() {
-                Some(qval) => qval.trim().parse::<Quality>().ok()?,
-                None => Quality::one(),
-            })
+            let (name, quality) = coding_parts(v);
+            (name == "*").then(|| coding_quality(quality)).flatten()
         })
 }
 
@@ -271,14 +353,19 @@ pub fn accept_encoding_qualities(
                 .filter(|qval| qval.value == enc)
                 .map(|qval| qval.quality)
                 .max();
-            let quality = match (listed, wildcard_quality) {
-                (Some(quality), _) => quality,
-                (None, Some(wildcard)) => wildcard,
-                (None, None) if enc == Encoding::Identity => Quality::new_clamped(1),
-                (None, None) => return None,
-            };
-            Some(QualityValue::new(enc, quality))
+            effective_quality(enc, listed, wildcard_quality)
+                .map(|quality| QualityValue::new(enc, quality))
         })
+}
+
+fn effective_quality(
+    enc: Encoding,
+    listed: Option<Quality>,
+    wildcard: Option<Quality>,
+) -> Option<Quality> {
+    listed
+        .or(wildcard)
+        .or_else(|| (enc == Encoding::Identity).then(|| Quality::new_clamped(1)))
 }
 
 /// Returns every encoding the server supports (always including [`Encoding::Identity`]).
@@ -314,6 +401,42 @@ mod tests {
 
         fn zstd(&self) -> bool {
             true
+        }
+    }
+
+    #[test]
+    fn response_preferences_match_list_negotiation() {
+        use rama_http_types::{HeaderMap, HeaderValue, header::ACCEPT_ENCODING};
+        for lines in [
+            &[][..],
+            &[""][..],
+            &["unknown", "gzip;q=oops"][..],
+            &[
+                "*;q=invalid, br;q=0, gzip;q=0.2",
+                "*;q=0.4, *;q=1, x-gzip;q=0.8",
+            ][..],
+            &["zstd, gzip, br, deflate, identity"][..],
+            &["*;q=0"][..],
+        ] {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(ACCEPT_ENCODING, HeaderValue::from_static(line));
+            }
+            for supported in [true, false] {
+                let prefs = AcceptEncodingPreferences::from_headers(&headers, supported);
+                let listed: Vec<_> = parse_accept_encoding_headers(&headers, supported).collect();
+                let wildcard = parse_accept_encoding_wildcard_quality(&headers);
+                assert_eq!(prefs.is_present(), !lines.is_empty());
+                assert!(
+                    prefs
+                        .qualities()
+                        .eq(accept_encoding_qualities(&listed, wildcard, supported))
+                );
+                assert_eq!(
+                    prefs.preferred(),
+                    maybe_preferred_encoding_with_wildcard(&listed, wildcard, supported)
+                );
+            }
         }
     }
 
