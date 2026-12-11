@@ -1434,6 +1434,8 @@ final class WriterMemoryBudgetTests: XCTestCase {
                 budget.tryReserve(bytes: policy.tcpWaiterMaxBytes),
                 "one full >64 KiB TCP waiter remains outside the transit subcap")
 
+            let initialCoordinatorTurn = DispatchSemaphore(value: 0)
+            budget.testAfterCoordinatorTurn = { initialCoordinatorTurn.signal() }
             let waiterGranted = expectation(description: "full TCP waiter granted")
             let granted = TestValue<WriterMemoryGrant?>(nil)
             var waiter: WriterMemoryWaiter? = budget.waitForTcpCapacity(
@@ -1443,6 +1445,10 @@ final class WriterMemoryBudgetTests: XCTestCase {
                     waiterGranted.fulfill()
                 })
             XCTAssertNotNil(waiter)
+            // UDP admission is try-only while the coordinator inspects the queued waiter.
+            guard initialCoordinatorTurn.wait(timeout: .now() + 3) == .success else {
+                return XCTFail("the coordinator did not inspect the initial TCP waiter")
+            }
             guard let udpAdmission = budget.tryReserveUdp(
                 bytes: policy.udpPressureReserveBytes)
             else {
