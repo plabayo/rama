@@ -73,7 +73,23 @@ class CookieOriginTests(unittest.TestCase):
         driver = Mock(current_url="about:blank")
         driver.get.side_effect = [TimeoutException(), None]
         driver.execute_script.side_effect = ["about:blank", "https://fp.example/consent"]
+        workflow.open_cookie_origin(driver, "https://fp.example/", timeout=0)
+        self.assertEqual(driver.get.call_count, 2)
+
+    def test_waits_for_document_commit_without_restarting_navigation(self):
+        driver = Mock()
+        driver.get.side_effect = TimeoutException()
+        driver.execute_script.side_effect = [
+            "about:blank", NoSuchWindowException(), "https://fp.example/consent"
+        ]
         workflow.open_cookie_origin(driver, "https://fp.example/")
+        driver.get.assert_called_once()
+
+    def test_permanently_blank_document_fails_after_two_navigations(self):
+        driver = Mock()
+        driver.execute_script.return_value = "about:blank"
+        with self.assertRaisesRegex(workflow.JourneyTimeout, "initial blank document"):
+            workflow.open_cookie_origin(driver, "https://fp.example/", timeout=0)
         self.assertEqual(driver.get.call_count, 2)
 
     def test_same_host_https_upgrade_can_set_cookies(self):

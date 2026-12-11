@@ -130,6 +130,8 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
             logger: { message in logs.withLock { $0.append(message) } },
             onTerminalError: { _ in terminal.withLock { $0 += 1 } })
         pump.markOpened()
+        // Borrowed admission uses try-lock and must not contend with startup here.
+        queue.sync {}
         pump.enqueue(Data(), sentBy: ep())
         // Borrowed Rust replies take the same admission path and
         // must be dropped before materializing.
@@ -753,6 +755,8 @@ final class UdpClientWritePumpDrainTests: XCTestCase {
         let pump = UdpClientWritePump(
             flow: flow, queue: queue, logger: { _ in }, onTerminalError: { _ in })
         pump.markOpened()
+        // Borrowed admission uses try-lock and must not contend with startup here.
+        queue.sync {}
 
         var payload = Array("hello".utf8)
         var host = Array("127.0.0.1".utf8)
