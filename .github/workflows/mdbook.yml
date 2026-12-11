@@ -209,6 +209,7 @@ jobs:
             mkdir -p "www/docs/${t}"
             cp -r "../doc-artifacts/doc-${t}/." "www/docs/${t}/"
           done
+          cp rustdoc-worker.js www/docs/
           cp -r ./static/* www/static/
           cp index.html www/index.html
           cp trademark.html www/trademark.html
