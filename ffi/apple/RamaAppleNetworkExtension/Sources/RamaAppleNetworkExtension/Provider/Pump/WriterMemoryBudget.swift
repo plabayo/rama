@@ -884,6 +884,11 @@ final class WriterMemoryBudget: @unchecked Sendable {
     }
 
     #if DEBUG || RAMA_TESTING
+        // Run between coordinator turns so a capacity assertion can't observe a try-lock miss.
+        func testReserveUdpBetweenCoordinatorTurns(bytes: Int, items: Int = 1) -> WriterMemoryAdmission? {
+            coordinatorQueue.sync { tryReserveUdp(bytes: bytes, items: items) }
+        }
+
         var testWaiterCount: Int { coordinator.withLock { $0.waiters.count } }
         var testCoordinatorNodeCount: Int { coordinator.withLock { $0.waiters.count } }
         var testCapacityAtomicIsLockFree: Bool {

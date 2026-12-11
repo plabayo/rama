@@ -376,7 +376,7 @@ final class WriterMemoryBudgetTests: XCTestCase {
         defer { waiter.cancel() }
         let udpBytes = Int(UInt16.max)
         let udpItems = policy.writerMemory.udpPressureReserveItems
-        guard case .pressureUdp? = budget.tryReserveUdp(bytes: udpBytes, items: udpItems) else {
+        guard case .pressureUdp? = budget.testReserveUdpBetweenCoordinatorTurns(bytes: udpBytes, items: udpItems) else {
             budget.release(bytes: fillerBytes)
             sink.payload.set(nil)
             return XCTFail("maximum UDP datagram must fit while the TCP retry is waiting")
@@ -635,7 +635,7 @@ final class WriterMemoryBudgetTests: XCTestCase {
         }
         XCTAssertTrue(budget.snapshot().tcpWaiterGate)
 
-        let udpAdmission = budget.tryReserveUdp(bytes: 64, items: 1)
+        let udpAdmission = budget.testReserveUdpBetweenCoordinatorTurns(bytes: 64, items: 1)
         guard case .pressureUdp? = udpAdmission else {
             return XCTFail("a TCP waiter must not black-hole fitting UDP/QUIC service")
         }
@@ -677,7 +677,7 @@ final class WriterMemoryBudgetTests: XCTestCase {
             tcpGranted.fulfill()
         }
         XCTAssertTrue(budget.snapshot().tcpWaiterGate)
-        guard case .pressureUdp? = budget.tryReserveUdp(bytes: 0, items: 255) else {
+        guard case .pressureUdp? = budget.testReserveUdpBetweenCoordinatorTurns(bytes: 0, items: 255) else {
             return XCTFail("UDP service reserve should accept its exact item cap")
         }
         budget.release(bytes: 1, items: 2)
@@ -834,7 +834,7 @@ final class WriterMemoryBudgetTests: XCTestCase {
         let currentTcpShare = oldTcpMax - udpReserve - transitBytes
         XCTAssertTrue(budget.tryReserve(bytes: currentTcpShare, items: 1))
         let waiter = budget.waitForTcpCapacity(bytes: 1) { grant in grant.release() }
-        guard case .pressureUdp? = budget.tryReserveUdp(
+        guard case .pressureUdp? = budget.testReserveUdpBetweenCoordinatorTurns(
             bytes: udpReserve, items: 1)
         else {
             return XCTFail("down-reconfigure must retain nonzero UDP service")
