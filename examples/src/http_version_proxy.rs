@@ -36,7 +36,7 @@ use clap::{Parser, Subcommand};
 use rama::{
     Layer, Service,
     crypto::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
-    error::{BoxError, BoxErrorExt as _, is_timeout_error},
+    error::{BoxError, BoxErrorExt as _, CauseExt as _, is_timeout_error},
     extensions::{Extensions, ExtensionsRef as _},
     graceful::{Scope, WeakScope},
     http::{
@@ -390,11 +390,7 @@ async fn bind_tcp_and_quic(
         };
         let tcp = match TcpListener::bind_address(candidate, scope.clone()).await {
             Ok(tcp) => tcp,
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(retryable) =>
-            {
+            Err(error) if error.find_cause::<std::io::Error>().is_some_and(retryable) => {
                 continue;
             }
             Err(error) => return Err(error),
