@@ -25,7 +25,15 @@ class PackPagesTest(unittest.TestCase):
 
             build_archive(site, archive)
             with tarfile.open(archive) as tar:
-                self.assertEqual(set(tar.getnames()), {"./" + name for name in pages + plain})
+                files = {member.name for member in tar if member.isfile()}
+                self.assertEqual(files, {"./" + name for name in pages + plain})
+                names = tar.getnames()
+                self.assertEqual(names[0], ".")
+                for name in files:
+                    for parent in Path(name).parents:
+                        directory = "." if parent == Path(".") else "./" + parent.as_posix()
+                        self.assertTrue(tar.getmember(directory).isdir())
+                        self.assertLess(names.index(directory), names.index(name))
                 for name in pages:
                     wrapper = tar.extractfile("./" + name).read()
                     payload = re.search(rb'id="rustdoc-gzip">([^<]+)</script>', wrapper)[1]

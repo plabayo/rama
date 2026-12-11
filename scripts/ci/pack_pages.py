@@ -34,6 +34,11 @@ def build_archive(site: Path, output: Path) -> None:
     with tarfile.open(output, "w", format=tarfile.GNU_FORMAT, dereference=True) as archive:
         for directory, dirs, files in os.walk(site):
             dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+            # Match the Pages action's tar layout: emit ./ and each parent
+            # directory before any files inside it.
+            relative = Path(directory).relative_to(site)
+            arcname = "." if relative == Path(".") else "./" + relative.as_posix()
+            archive.add(directory, arcname=arcname, recursive=False)
             for name in sorted(files):
                 if name.startswith("."):
                     continue
