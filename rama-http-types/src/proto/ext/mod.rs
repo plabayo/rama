@@ -78,10 +78,20 @@ impl Protocol {
         self.value.as_str()
     }
 
+    /// Returns true if `token` names this protocol, compared case-insensitively.
+    #[must_use]
+    pub fn matches(&self, token: &[u8]) -> bool {
+        self.value.as_bytes().eq_ignore_ascii_case(token)
+    }
+
     /// Returns true for the [`WEBSOCKET`](Self::WEBSOCKET) token, compared case-insensitively.
     #[must_use]
     pub fn is_websocket(&self) -> bool {
-        self.as_str().eq_ignore_ascii_case(Self::WEBSOCKET.as_str())
+        Self::WEBSOCKET.matches(self.as_ref())
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.value.into_bytes()
     }
 
     /// Parses a `:protocol` value from raw wire bytes, validating that it is a non-empty token.
@@ -131,6 +141,12 @@ impl<'a> TryFrom<&'a str> for Protocol {
 impl AsRef<[u8]> for Protocol {
     fn as_ref(&self) -> &[u8] {
         self.value.as_ref()
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -238,6 +254,14 @@ mod tests {
         Protocol::try_from_bytes(Bytes::from_static(b"web\x01")).unwrap_err();
         // delimiter
         Protocol::try_from_bytes(Bytes::from_static(b"a/b")).unwrap_err();
+    }
+
+    #[test]
+    fn matches_ignores_case() {
+        assert!(Protocol::CONNECT_UDP.matches(b"Connect-UDP"));
+        assert!(!Protocol::CONNECT_UDP.matches(b"connect-udp "));
+        assert!(!Protocol::CONNECT_UDP.matches(b"connect-ip"));
+        assert!(Protocol::from_static("WebSocket").is_websocket());
     }
 
     #[test]

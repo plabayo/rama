@@ -97,3 +97,74 @@ impl UpgradeDispatch {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
+    use crate::headers::{HeaderMapExt as _, Upgrade as UpgradeHeader};
+    use crate::io::upgrade;
+    use crate::layer::version_adapter::{ResponseVersionAdaptCtx, adapt_response_version};
+    use crate::proto::ext::Protocol;
+    use crate::{Body, Method};
+    use rama_core::{ServiceInput, bytes::Bytes};
+
+    const SAMPLE_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    fn upgraded() -> Upgraded {
+        Upgraded::new(ServiceInput::new(tokio::io::duplex(64).0), Bytes::new())
+    }
+
+    #[tokio::test]
+    async fn a_translated_extended_connect_accept_keeps_its_h1_upgrade_and_pairs() {
+        for protocol in [Protocol::WEBSOCKET, Protocol::CONNECT_UDP] {
+            for version in [Version::HTTP_2, Version::HTTP_3] {
+                let case = format!("{protocol} {version:?}");
+                let mut builder = Request::builder()
+                    .method(Method::GET)
+                    .version(Version::HTTP_11)
+                    .uri("https://example.com/tunnel")
+                    .header(UPGRADE, protocol.as_str())
+                    .header(CONNECTION, "upgrade");
+                if protocol.is_websocket() {
+                    builder = builder.header(SEC_WEBSOCKET_KEY, SAMPLE_KEY);
+                }
+                let request = builder.body(Body::empty()).unwrap();
+                let (ingress, ingress_upgrade) = upgrade::pending();
+                request.extensions().insert(ingress_upgrade);
+                let request_ctx = ResponseVersionAdaptCtx::from_request(&request);
+                let dispatch = UpgradeDispatch::begin(&request).unwrap();
+
+                let mut response = Response::builder()
+                    .version(version)
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap();
+                let (egress, egress_upgrade) = upgrade::pending();
+                response.extensions().insert(egress_upgrade);
+                adapt_response_version(&mut response, &request_ctx).unwrap();
+
+                let fallback = dispatch
+                    .finish(&mut response)
+                    .unwrap_or_else(|| panic!("{case}: the translated accept must pair"));
+                assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS, "{case}");
+                assert!(
+                    response
+                        .headers()
+                        .typed_get::<UpgradeHeader>()
+                        .is_some_and(|upgrade| upgrade.is_protocol(&protocol)),
+                    "{case}"
+                );
+                assert_eq!(
+                    response.headers().contains_key(SEC_WEBSOCKET_ACCEPT),
+                    protocol.is_websocket(),
+                    "{case}"
+                );
+
+                ingress.fulfill(upgraded());
+                egress.fulfill(upgraded());
+                assert!(fallback.await.is_ok(), "{case}");
+            }
+        }
+    }
+}

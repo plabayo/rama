@@ -106,6 +106,7 @@ use std::{
 };
 use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
 
+mod cross_version;
 mod matrix;
 pub(crate) mod transparent;
 mod tunnel_resilience;

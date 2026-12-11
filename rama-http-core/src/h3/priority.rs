@@ -429,7 +429,7 @@ pub(crate) struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.shared.schedule.complete(self.id);
+        self.shared.complete_priority(self.id);
     }
 }
 

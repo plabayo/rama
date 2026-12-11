@@ -7,6 +7,7 @@ use std::str::FromStr;
 use std::{cmp, fmt, str};
 
 use crate::header::name::HeaderName;
+use crate::proto::ext::Protocol;
 use rama_utils::collections::smallvec::SmallVec;
 
 /// Represents an HTTP header field value.
@@ -538,6 +539,16 @@ fn small_integer_text(n: Option<usize>) -> Option<Bytes> {
     Some(Bytes::from_static(
         &SMALL_INTEGER_TEXT[n][..small_integer_len(n)],
     ))
+}
+
+impl From<Protocol> for HeaderValue {
+    #[inline]
+    fn from(protocol: Protocol) -> HeaderValue {
+        HeaderValue {
+            inner: protocol.into_bytes(),
+            is_sensitive: false,
+        }
+    }
 }
 
 macro_rules! from_integers {

@@ -32,6 +32,7 @@ use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
 pub struct RequestVersionAdapter<S> {
     inner: S,
     default_http_version: Option<Version>,
+    websocket_token_policy: WebSocketTokenPolicy,
 }
 
 impl<S> RequestVersionAdapter<S> {
@@ -46,6 +47,7 @@ impl<S> RequestVersionAdapter<S> {
         Self {
             inner,
             default_http_version: None,
+            websocket_token_policy: WebSocketTokenPolicy::default(),
         }
     }
 
@@ -54,6 +56,15 @@ impl<S> RequestVersionAdapter<S> {
         /// is not present in extensions
         pub fn default_version(mut self, version: Option<Version>) -> Self {
             self.default_http_version = version;
+            self
+        }
+    }
+
+    generate_set_and_with! {
+        /// Set the [`WebSocketTokenPolicy`] for an HTTP/1 WebSocket upgrade sent on as
+        /// HTTP/2 or HTTP/3.
+        pub fn websocket_token_policy(mut self, policy: WebSocketTokenPolicy) -> Self {
+            self.websocket_token_policy = policy;
             self
         }
     }
@@ -91,7 +102,8 @@ where
                     version,
                     req.version(),
                 );
-                adapt_request_version(&mut req, version).map_err(|error| {
+                adapt_request_version_with_policy(&mut req, version, self.websocket_token_policy)
+                    .map_err(|error| {
                     ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                         .context("request version adapter: adapt negotiated HTTP version")
                 })?;
@@ -102,7 +114,8 @@ where
                     version,
                     req.version(),
                 );
-                adapt_request_version(&mut req, version).map_err(|error| {
+                adapt_request_version_with_policy(&mut req, version, self.websocket_token_policy)
+                    .map_err(|error| {
                     ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                         .context("request version adapter: adapt default HTTP version")
                 })?;
@@ -131,6 +144,7 @@ where
 /// default version
 pub struct RequestVersionAdapterLayer {
     default_http_version: Option<Version>,
+    websocket_token_policy: WebSocketTokenPolicy,
 }
 
 impl RequestVersionAdapterLayer {
@@ -138,6 +152,7 @@ impl RequestVersionAdapterLayer {
     pub fn new() -> Self {
         Self {
             default_http_version: None,
+            websocket_token_policy: WebSocketTokenPolicy::default(),
         }
     }
 
@@ -146,6 +161,15 @@ impl RequestVersionAdapterLayer {
         /// is not present in extensions
         pub fn default_version(mut self, version: Option<Version>) -> Self {
             self.default_http_version = version;
+            self
+        }
+    }
+
+    generate_set_and_with! {
+        /// Set the [`WebSocketTokenPolicy`] for an HTTP/1 WebSocket upgrade sent on as
+        /// HTTP/2 or HTTP/3.
+        pub fn websocket_token_policy(mut self, policy: WebSocketTokenPolicy) -> Self {
+            self.websocket_token_policy = policy;
             self
         }
     }
@@ -158,14 +182,37 @@ impl<S> Layer<S> for RequestVersionAdapterLayer {
         RequestVersionAdapter {
             inner,
             default_http_version: self.default_http_version,
+            websocket_token_policy: self.websocket_token_policy,
         }
     }
+}
+
+/// How an HTTP/1 `Upgrade: websocket` token becomes the HTTP/2 or HTTP/3 `:protocol`.
+///
+/// Other tokens, and the way back to HTTP/1, are always sent as received.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebSocketTokenPolicy {
+    /// Send the canonical `websocket` (RFC 8441 §5), which some servers match exactly.
+    #[default]
+    Normalize,
+    /// Send the token in the case the client used.
+    Preserve,
 }
 
 /// Adapt request to match the provided [`Version`]
 pub fn adapt_request_version<Body>(
     request: &mut Request<Body>,
     target_version: Version,
+) -> Result<(), BoxError> {
+    adapt_request_version_with_policy(request, target_version, WebSocketTokenPolicy::default())
+}
+
+/// [`adapt_request_version`] with an explicit [`WebSocketTokenPolicy`].
+pub fn adapt_request_version_with_policy<Body>(
+    request: &mut Request<Body>,
+    target_version: Version,
+    websocket_token_policy: WebSocketTokenPolicy,
 ) -> Result<(), BoxError> {
     let request_version = request.version();
     if request_version == target_version {
@@ -187,7 +234,7 @@ pub fn adapt_request_version<Body>(
     // Translate the handshake (WebSocket method / `:protocol` form) when
     // crossing the HTTP/1 <-> HTTP/2/3 boundary. Within a class it is already correct.
     match (request_is_h1, target_is_h1) {
-        (true, false) => translate_request_upgrade(request)?,
+        (true, false) => translate_request_upgrade(request, websocket_token_policy)?,
         (false, true) => translate_request_downgrade(request)?,
         (true, true) | (false, false) => {}
     }
@@ -235,29 +282,42 @@ pub(crate) struct DowngradeWebSocketKey(pub(crate) SecWebSocketKey);
 
 /// Translate the handshake envelope of an HTTP/1.x request up to HTTP/2 or HTTP/3.
 ///
-/// Converts a WebSocket `Upgrade` handshake into an Extended CONNECT (RFC 8441 for
-/// HTTP/2, RFC 9220 for HTTP/3 — same `:protocol` pseudo-header). WebSocket is the only
-/// Extended CONNECT protocol whose cross-version translation is supported; any other
-/// genuine upgrade is rejected rather than silently dropped. Header validity (authority,
-/// stripping illegal headers) is handled separately by [`ensure_valid_h2_or_h3_request`].
-fn translate_request_upgrade<Body>(request: &mut Request<Body>) -> Result<(), BoxError> {
+/// Converts an HTTP/1 `GET` + `Upgrade` handshake (WebSocket, CONNECT-UDP, …) into an
+/// Extended CONNECT with the same `:protocol` (RFC 8441 for HTTP/2, RFC 9220 for HTTP/3).
+/// Any other genuine upgrade (`h2c`, a non-`GET` upgrade) is rejected rather than
+/// silently dropped. Header validity (authority, stripping illegal headers) is handled
+/// separately by [`ensure_valid_h2_or_h3_request`].
+fn translate_request_upgrade<Body>(
+    request: &mut Request<Body>,
+    websocket_token_policy: WebSocketTokenPolicy,
+) -> Result<(), BoxError> {
     match request_connect_protocol(request) {
         Some(protocol) if is_adaptable_upgrade(request.method(), request.version(), &protocol) => {
-            // `GET` + `Upgrade: websocket` -> `CONNECT` + `:protocol: websocket`.
-            tracing::trace!("translating h1 websocket upgrade into h2/h3 extended CONNECT");
+            // `GET` + `Upgrade: X` -> `CONNECT` + `:protocol: X`.
+            tracing::trace!(
+                %protocol,
+                "translating h1 upgrade into h2/h3 extended CONNECT"
+            );
             *request.method_mut() = Method::CONNECT;
-            // The challenge belongs to the HTTP/1.1 handshake being replaced.
-            request.headers_mut().remove(SEC_WEBSOCKET_KEY);
+            if protocol.is_websocket() {
+                // The challenge belongs to the HTTP/1.1 handshake being replaced.
+                request.headers_mut().remove(SEC_WEBSOCKET_KEY);
+            }
             // The tunnel bytes are the Extended CONNECT stream itself, which no
             // Content-Length of the upgrade request describes.
             remove_body_framing(request.headers_mut());
-            request
-                .extensions()
-                .insert(Protocol::from_static("websocket"));
+            let protocol = if protocol.is_websocket()
+                && websocket_token_policy == WebSocketTokenPolicy::Normalize
+            {
+                Protocol::WEBSOCKET
+            } else {
+                protocol
+            };
+            request.extensions().insert(protocol);
         }
         Some(protocol) => {
             return Err(BoxError::from_static_str(
-                "cannot translate an HTTP/1 upgrade into an HTTP/2+ Extended CONNECT: only a websocket GET is supported",
+                "cannot translate an HTTP/1 upgrade into an HTTP/2+ Extended CONNECT: only a GET with an Extended CONNECT protocol is supported",
             )
             .context_str_field("protocol", protocol.as_str())
             .context_str_field("method", request.method().as_str()));
@@ -269,15 +329,18 @@ fn translate_request_upgrade<Body>(request: &mut Request<Body>) -> Result<(), Bo
 
 /// Translate the handshake envelope of an HTTP/2 or HTTP/3 request down to HTTP/1.x.
 ///
-/// Converts an Extended CONNECT WebSocket request back into an HTTP/1.x `Upgrade`
-/// handshake. A non-WebSocket Extended CONNECT is rejected, a plain `CONNECT` tunnel
+/// Converts an Extended CONNECT request back into an HTTP/1.x `GET` + `Upgrade`
+/// handshake. An untranslatable Extended CONNECT is rejected, a plain `CONNECT` tunnel
 /// (no `:protocol`) is left untouched. The `Host` header is added separately by
 /// [`ensure_valid_h1_request`].
 fn translate_request_downgrade<Body>(request: &mut Request<Body>) -> Result<(), BoxError> {
     match request_connect_protocol(request) {
         Some(protocol) if is_adaptable_upgrade(request.method(), request.version(), &protocol) => {
-            // `CONNECT` + `:protocol: websocket` -> `GET` + `Upgrade: websocket`.
-            tracing::trace!("translating h2/h3 extended CONNECT websocket into h1 upgrade");
+            // `CONNECT` + `:protocol: X` -> `GET` + `Upgrade: X`.
+            tracing::trace!(
+                %protocol,
+                "translating h2/h3 extended CONNECT into h1 upgrade"
+            );
             *request.method_mut() = Method::GET;
             // The key the response adapter checks the origin's accept against, else a fresh one.
             let key = request
@@ -288,13 +351,16 @@ fn translate_request_downgrade<Body>(request: &mut Request<Body>) -> Result<(), 
             let headers = request.headers_mut();
             // An HTTP/1 upgrade request has no body: the tunnel follows the 101.
             remove_body_framing(headers);
-            headers.typed_insert(Upgrade::websocket());
+            let is_websocket = protocol.is_websocket();
+            headers.typed_insert(Upgrade::from_protocol(protocol));
             headers.typed_insert(Connection::upgrade());
-            if !headers.contains_key(SEC_WEBSOCKET_KEY) {
-                headers.typed_insert(key.unwrap_or_else(SecWebSocketKey::random));
-            }
-            if !headers.contains_key(SEC_WEBSOCKET_VERSION) {
-                headers.typed_insert(SecWebSocketVersion::V13);
+            if is_websocket {
+                if !headers.contains_key(SEC_WEBSOCKET_KEY) {
+                    headers.typed_insert(key.unwrap_or_else(SecWebSocketKey::random));
+                }
+                if !headers.contains_key(SEC_WEBSOCKET_VERSION) {
+                    headers.typed_insert(SecWebSocketVersion::V13);
+                }
             }
 
             // NOTE: the `:protocol` pseudo-header is carried via the `Protocol`
@@ -303,7 +369,7 @@ fn translate_request_downgrade<Body>(request: &mut Request<Body>) -> Result<(), 
         }
         Some(protocol) => {
             return Err(BoxError::from_static_str(
-                "cannot translate an HTTP/2+ Extended CONNECT request to HTTP/1: only websocket is supported",
+                "cannot translate an HTTP/2+ Extended CONNECT request to HTTP/1: protocol has no HTTP/1 upgrade form",
             )
             .context_str_field("protocol", protocol.as_str()));
         }
@@ -459,6 +525,60 @@ mod tests {
         // Sec-WebSocket-Version is kept in h2, as is the requested subprotocol
         assert_eq!(req.headers().get(SEC_WEBSOCKET_VERSION).unwrap(), "13");
         assert_eq!(req.headers().get("sec-websocket-protocol").unwrap(), "chat");
+    }
+
+    #[test]
+    fn test_h1_to_h2_or_h3_websocket_token_policy() {
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            for (policy, upgrade, expected) in [
+                (WebSocketTokenPolicy::Normalize, "WebSocket", "websocket"),
+                (WebSocketTokenPolicy::Normalize, "websocket", "websocket"),
+                (WebSocketTokenPolicy::Preserve, "WebSocket", "WebSocket"),
+                (WebSocketTokenPolicy::Preserve, "websocket", "websocket"),
+                (
+                    WebSocketTokenPolicy::Normalize,
+                    "Connect-UDP",
+                    "Connect-UDP",
+                ),
+            ] {
+                let mut req = Request::builder()
+                    .version(Version::HTTP_11)
+                    .method(Method::GET)
+                    .uri("https://example.com/chat")
+                    .header(UPGRADE, upgrade)
+                    .header(CONNECTION, "Upgrade")
+                    .body(())
+                    .unwrap();
+
+                adapt_request_version_with_policy(&mut req, version, policy).unwrap();
+
+                assert_eq!(
+                    req.extensions().get_ref::<Protocol>().map(|p| p.as_str()),
+                    Some(expected),
+                    "{version:?} {policy:?} {upgrade}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_h2_to_h1_websocket_token_is_sent_as_received() {
+        for policy in [
+            WebSocketTokenPolicy::Normalize,
+            WebSocketTokenPolicy::Preserve,
+        ] {
+            let mut req = Request::builder()
+                .version(Version::HTTP_2)
+                .method(Method::CONNECT)
+                .uri("https://example.com/chat")
+                .body(())
+                .unwrap();
+            req.extensions().insert(Protocol::from_static("WebSocket"));
+
+            adapt_request_version_with_policy(&mut req, Version::HTTP_11, policy).unwrap();
+
+            assert_eq!(req.headers()[UPGRADE], "WebSocket", "{policy:?}");
+        }
     }
 
     #[test]
@@ -667,8 +787,12 @@ mod tests {
     #[test]
     fn test_h1_to_h2_unsupported_upgrade_errors() {
         // A genuine upgrade we can't translate is an explicit error, not a silent strip:
-        // another protocol, or a WebSocket upgrade that is not an opening handshake (GET).
-        for (method, upgrade) in [(Method::GET, "myproto"), (Method::POST, "websocket")] {
+        // an HTTP version switch, or an upgrade that is not a `GET`.
+        for (method, upgrade) in [
+            (Method::GET, "h2c"),
+            (Method::POST, "websocket"),
+            (Method::POST, "connect-udp"),
+        ] {
             for version in [Version::HTTP_2, Version::HTTP_3] {
                 let mut req = Request::builder()
                     .version(Version::HTTP_11)
@@ -681,7 +805,7 @@ mod tests {
                 let err = adapt_request_version(&mut req, version).unwrap_err();
                 assert!(
                     err.to_string()
-                        .contains("only a websocket GET is supported"),
+                        .contains("only a GET with an Extended CONNECT protocol is supported"),
                     "{method} {upgrade} {version:?}: {err}"
                 );
             }
@@ -714,14 +838,80 @@ mod tests {
             .uri("https://example.com/")
             .body(())
             .unwrap();
-        req.extensions()
-            .insert(Protocol::from_static("connect-udp"));
+        req.extensions().insert(Protocol::from_static("h2c"));
 
         let err = adapt_request_version(&mut req, Version::HTTP_11).unwrap_err();
         assert!(
-            err.to_string().contains("only websocket is supported"),
+            err.to_string()
+                .contains("protocol has no HTTP/1 upgrade form"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_h1_to_h2_or_h3_connect_udp_upgrade_becomes_extended_connect() {
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            let mut req = Request::builder()
+                .version(Version::HTTP_11)
+                .method(Method::GET)
+                .uri("https://example.com/.well-known/masque/udp/1.2.3.4/443/")
+                .header(UPGRADE, "connect-udp")
+                .header(CONNECTION, "Upgrade")
+                .header("capsule-protocol", "?1")
+                .body(())
+                .unwrap();
+
+            adapt_request_version(&mut req, version).unwrap();
+
+            assert_eq!(req.method(), Method::CONNECT, "{version:?}");
+            assert_eq!(
+                req.extensions().get_ref::<Protocol>(),
+                Some(&Protocol::CONNECT_UDP),
+                "{version:?}"
+            );
+            assert!(!req.headers().contains_key(UPGRADE), "{version:?}");
+            assert!(!req.headers().contains_key(CONNECTION), "{version:?}");
+            assert_eq!(req.headers()["capsule-protocol"], "?1", "{version:?}");
+        }
+    }
+
+    #[test]
+    fn test_h2_or_h3_to_h1_connect_udp_becomes_upgrade() {
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            let mut req = Request::builder()
+                .version(version)
+                .method(Method::CONNECT)
+                .uri("https://example.com/.well-known/masque/udp/1.2.3.4/443/")
+                .header("capsule-protocol", "?1")
+                .body(())
+                .unwrap();
+            req.extensions().insert(Protocol::CONNECT_UDP);
+
+            adapt_request_version(&mut req, Version::HTTP_11).unwrap();
+
+            assert_eq!(req.method(), Method::GET, "{version:?}");
+            assert!(
+                req.headers()
+                    .typed_get::<Upgrade>()
+                    .is_some_and(|u| u.is_protocol(&Protocol::CONNECT_UDP)),
+                "{version:?}"
+            );
+            assert!(
+                req.headers()
+                    .typed_get::<Connection>()
+                    .is_some_and(|c| c.contains_upgrade()),
+                "{version:?}"
+            );
+            assert!(
+                !req.headers().contains_key(SEC_WEBSOCKET_KEY),
+                "{version:?}"
+            );
+            assert!(
+                !req.headers().contains_key("sec-websocket-version"),
+                "{version:?}"
+            );
+            assert_eq!(req.headers()["capsule-protocol"], "?1", "{version:?}");
+        }
     }
 
     #[test]
