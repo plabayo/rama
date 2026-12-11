@@ -692,9 +692,15 @@ def drop_connections(driver, origins):
             print(f"SKIP disconnect: {type(error).__name__}", flush=True)
 
 
-def open_cookie_origin(driver, origin):
+def open_cookie_origin(driver, origin, timeout=30):
     """Wait for the cookie host, including a browser HTTPS upgrade."""
     target = urlsplit(origin)
+    wait = WebDriverWait(driver, timeout, ignored_exceptions=(NoSuchWindowException,))
+
+    def committed_document(browser):
+        url = browser.execute_script("return document.URL")
+        return url if url != "about:blank" else False
+
     for _ in range(2):
         try:
             driver.get(urljoin(origin, "/"))
@@ -702,14 +708,17 @@ def open_cookie_origin(driver, origin):
             # The consent page may commit before its subresources finish loading.
             # Inspect the committed document just as for a successful GET.
             pass
-        committed = urlsplit(driver.execute_script("return document.URL"))
+        # Safari can return from GET while the new document is still committing.
+        try:
+            committed = urlsplit(wait.until(committed_document))
+        except TimeoutException:
+            continue
         if committed.netloc == target.netloc and (
             committed.scheme == target.scheme
             or (target.scheme, committed.scheme) == ("http", "https")
         ):
             return
-        if committed.geturl() != "about:blank":
-            raise JourneyTimeout("cookie bootstrap reached an unexpected origin")
+        raise JourneyTimeout("cookie bootstrap reached an unexpected origin")
     raise JourneyTimeout("cookie bootstrap stayed on the initial blank document")
 
 
@@ -750,7 +759,7 @@ def run_capture_flow(
     try:
         # Install collection cookies before visiting the page that runs the probes.
         if cookies:
-            open_cookie_origin(driver, origin)
+            open_cookie_origin(driver, origin, timeout)
             for name, value in cookies.items():
                 driver.add_cookie({"name": name, "value": value, "path": "/"})
 
