@@ -760,7 +760,12 @@ jobs:
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
           env-vars: RUST_TOOLCHAIN
       - uses: ./.github/actions/install-just
+      # The install-action fallback to cargo-binstall needs unzip on Windows.
+      - name: Install cargo-docs-rs on Windows
+        if: runner.os == 'Windows'
+        run: cargo install --locked --version 1.0.4 cargo-docs-rs
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        if: runner.os != 'Windows'
         with:
           tool: cargo-docs-rs@1.0.4
       - name: docs.rs settings on the native target
