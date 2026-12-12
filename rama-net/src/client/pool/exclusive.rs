@@ -676,7 +676,13 @@ fn drain_idle<C, ID>(storage: &Weak<Mutex<IdleStorage<C, ID>>>, slot: &AtomicU32
     let doomed = {
         let mut storage = storage.lock();
         let slot = slot.load(Ordering::Relaxed);
-        let conn = (slot != NO_IDLE_SLOT).then(|| storage.remove(slot));
+        let conn = (slot != NO_IDLE_SLOT).then(|| {
+            let removed = storage.remove(slot);
+            // A checkout that sees no idle entry must already be able to
+            // claim its slot, even if closing the socket reenters the pool.
+            drop(removed.pool_slot);
+            (removed.conn, removed.id, removed.lane, removed.scope)
+        });
         // A fully drained pool should not retain its high-water allocation.
         // Ordinary checkout/return keeps its allocation for reuse.
         let empty = storage.entries.is_empty().then(|| storage.take_all());
@@ -2073,6 +2079,43 @@ mod tests {
         assert!(is_closed(&mut closed));
         drain_idle(&Arc::downgrade(&pool.storage), &slot);
         assert_eq!(slot.load(Ordering::Relaxed), NO_IDLE_SLOT);
+        watchers_end().await;
+    }
+
+    #[tokio::test]
+    async fn idle_drain_allows_a_replacement_during_connection_drop() {
+        #[derive(Debug, Extension)]
+        struct OnClose {
+            pool: LruDropPool<Conn, usize>,
+            result: Option<oneshot::Sender<bool>>,
+        }
+
+        impl Drop for OnClose {
+            fn drop(&mut self) {
+                // Avoid blocking the runtime if cleanup ever moves under the lock.
+                if self.pool.storage.try_lock().is_none() {
+                    return;
+                }
+                let checkout = self
+                    .pool
+                    .get_conn(&1, &Extensions::new(), None)
+                    .now_or_never();
+                let replaced = matches!(checkout, Some(Ok(ConnectionResult::CreatePermit(_))));
+                let _sent = self.result.take().unwrap().send(replaced);
+            }
+        }
+
+        let pool = draining_pool(1);
+        let scope = Scope::new();
+        let (conn, _) = conn_in(Some(&scope));
+        let (result, replaced) = oneshot::channel();
+        conn.extensions.insert(OnClose {
+            pool: pool.clone(),
+            result: Some(result),
+        });
+        drop(add(&pool, conn).await);
+        scope.cancel(Cause::Owner);
+        assert!(timeout(LIMIT, replaced).await.unwrap().unwrap());
         watchers_end().await;
     }
 

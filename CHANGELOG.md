@@ -1288,10 +1288,12 @@ as a compiled, compressed binary, so loading it only decodes.
 * Reworked the HTTP client connection pool: connections are grouped by reuse
   key, waiters are served in order, bursts dial only what they need,
   connections report capacity and health changes to the pool, and idle or
-  broken connections are trimmed lazily. The pull request measured up to five
-  times faster multi-origin load than the previous pool with far fewer
-  connections. Connections pinned to HTTP/1 can share a pool across HTTP/2
-  wire preferences (#1404). `Extensions` clone and fork are now constant time
+  broken connections are trimmed lazily. When a scope is cancelled, the
+  exclusive pool frees idle slots before closing the connections.
+  The pull request measured up to five times faster multi-origin load than
+  the previous pool with far fewer connections. Connections pinned to
+  HTTP/1 can share a pool across HTTP/2 wire preferences (#1404).
+  `Extensions` clone and fork are now constant time
   (#1239, folding in work from closed PRs by Attila Nagy, Brecht Stamper and
   Abdelkader Boudih; #1349). An index locates connection wrappers without
   scanning unrelated entries. `Reactive` creates its watch channel when the
