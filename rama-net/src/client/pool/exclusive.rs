@@ -459,7 +459,9 @@ where
     ID: ConnID,
 {
     type Connection = LeasedConnection<C, ID>;
-    type CreatePermit = (ActiveSlot, PoolSlot);
+    // Fields drop in order. Return total capacity before waking the next
+    // checkout when a dial fails or its future is cancelled.
+    type CreatePermit = (PoolSlot, ActiveSlot);
 
     async fn get_conn(
         &self,
@@ -605,7 +607,7 @@ where
                 trace!(
                     "LRU connection pool: no connection for given id {id:?} found, returning create permit"
                 );
-                ConnectionResult::CreatePermit((active_slot, pool_slot))
+                ConnectionResult::CreatePermit((pool_slot, active_slot))
             })
         };
 
@@ -627,7 +629,7 @@ where
             None => None,
         };
         trace!("adding new connection (w/ id {id:?}) to pool");
-        let (active_slot, pool_slot) = permit;
+        let (pool_slot, active_slot) = permit;
 
         #[cfg(feature = "opentelemetry")]
         if let Some(metrics) = &self.metrics.as_ref() {

@@ -352,6 +352,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   `ConnID` now requires `Eq + Hash`. `BasicHttpConnIdentifier`/`BasicHttpConId`
   became `HttpConnIdentifier`/`HttpConnId`, with a protocol-agnostic
   `rama_net::client::pool::{BasicConnIdentifier, BasicConnId}` beside them.
+  The `LruDropPool` create permit is now `(PoolSlot, ActiveSlot)`. If you
+  destructure it, swap the bindings. Dropping the permit returns capacity
+  before waking the next checkout.
   Defaults changed too: no total cap (0.4 capped the pool at 50 connections
   across all origins), streams per connection decided by the peer, a 90 s idle
   timeout (was 300 s), and abandoned HTTP/1 bodies are drained for reuse (#1142,
