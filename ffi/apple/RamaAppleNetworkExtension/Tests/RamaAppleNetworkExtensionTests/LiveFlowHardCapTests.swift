@@ -340,7 +340,7 @@ final class LiveFlowHardCapTests: XCTestCase {
         let savedFloorMs = defaultFlowPressureIdleFloorMs
         defaultFlowPressureSoftCap = 450
         defaultFlowPressureLowWater = 350
-        defaultFlowPressureIdleFloorMs = 120_000
+        defaultFlowPressureIdleFloorMs = 1
         defer {
             defaultFlowPressureSoftCap = savedSoftCap
             defaultFlowPressureLowWater = savedLowWater
@@ -349,8 +349,8 @@ final class LiveFlowHardCapTests: XCTestCase {
         let core = TransparentProxyCore()
         let generation = core.attachEngine(makeEngine())
         defer { core.testDetachAndDrainFlowQueues() }
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        // Index 0 is the longest idle; every flow is past the idle floor.
+        // Use distinct timestamps near boot so index 0 is oldest even on
+        // a fresh runner. Backdating by 1,100 seconds can underflow uptime.
         let sessions: [(flow: MockUdpFlow, session: UdpFlowSession<MockUdpFlow>)] =
             (0..<500).map { index in
                 let flow = MockUdpFlow()
@@ -358,8 +358,7 @@ final class LiveFlowHardCapTests: XCTestCase {
                     core: core, flow: flow, meta: meta(protocolRaw: 2, port: 443))
                 session.idleTimeoutMs = 0
                 session.installTerminate()
-                let idleNs = UInt64(1_100 - index) * 1_000_000_000
-                session.testMarkOpened(lastActivityNs: nowNs - idleNs)
+                session.testMarkOpened(lastActivityNs: UInt64(index + 1))
                 return (flow, session)
             }
         for (index, entry) in sessions.enumerated() {
