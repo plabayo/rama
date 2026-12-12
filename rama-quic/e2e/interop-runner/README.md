@@ -26,6 +26,8 @@ Use `--backend rustls-aws-lc` for AWS-LC and `--platform linux/arm64` on Apple
 silicon (default: `linux/amd64`). `--tests handshake,transfer,retry` selects a subset.
 CI splits the full suite into `core` (14 families), `paths` (4) and `loss` (4);
 [runner.lock.json](runner.lock.json) lists their cases and pins the peers.
+If fetching the upstream runner fails, the harness fetches the same commit
+from the mirror in the lock file and verifies its revision before checkout.
 
 The `loss` cases drop and damage packets at random, so one unlucky handshake of 50 fails a
 cell. With `--previous-run`, which CI passes, exactly one failed `loss` cell in a job is run

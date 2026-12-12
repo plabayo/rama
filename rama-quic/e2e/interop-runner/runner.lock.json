@@ -1,5 +1,6 @@
 {
   "repository": "https://github.com/quic-interop/quic-interop-runner.git",
+  "mirror": "https://github.com/GlenDC/quic-interop-runner.git",
   "revision": "1d6f6554ac8e3b7c4cca0e3d40fd69f661420673",
   "platform": "linux/amd64",
   "cases": [
