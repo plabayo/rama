@@ -205,13 +205,13 @@ endpoint on that leg.
 
 ## Install
 
-The latest release on crates.io is `0.4.0`. This page follows the `main` branch,
-so some commands are not in that release yet, such as `rama inspect` and `rama ua`.
+The commands below target Rama CLI `0.5.0`, which includes `rama inspect`
+and `rama ua`.
 
 ### Cargo
 
 ```sh
-cargo install rama-cli@0.4.0
+cargo install rama-cli@0.5.0
 ```
 
 This will install `rama-cli` from source and make it available
@@ -220,7 +220,7 @@ a pre-built binary when available for your platform you can do so
 using [`cargo binstall`](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
-cargo binstall rama-cli@0.4.0
+cargo binstall rama-cli@0.5.0
 ```
 
 ### Pre-Built Binaries
@@ -269,7 +269,7 @@ opting in to pre-releases or pinning a specific version:
 
 ```
 curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --pre
-curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --version 0.4.0
+curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --version 0.5.0
 ```
 
 ## Docker

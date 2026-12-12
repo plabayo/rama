@@ -2200,8 +2200,7 @@ final class FlowPressureReaperTests: XCTestCase {
         defer { gate.signal() }
 
         // The TCP flow crosses the floor before the stale UDP work is acknowledged.
-        tcp.ctx.lastActivityAt = DispatchTime(
-            uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds - 120_000_000_000)
+        tcp.ctx.lastActivityAt = DispatchTime(uptimeNanoseconds: 1)
         gate.signal()
         settleUdp(core, [udp])
         pollUntilPressure("one flow leaves after the acknowledgment") {
@@ -2916,8 +2915,7 @@ final class FlowPressureReaperTests: XCTestCase {
         XCTAssertEqual(core.testPressurePendingVictimCount, 0)
 
         // Re-armed: idle again and over the cap, the spared flow is a victim.
-        stalest.ctx.lastActivityAt = DispatchTime(
-            uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds - 40_000_000_000)
+        stalest.ctx.lastActivityAt = DispatchTime(uptimeNanoseconds: 1)
         insert(core, [Fx(core: core, idleSeconds: 0, flowQueue: q)])
         triggerAndDrain(core)
         pollUntilPressure("spared flow evicted by the later cycle") { stalest.wasTornDown }

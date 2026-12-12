@@ -292,7 +292,7 @@ Available at <https://ramaproxy.org/book/faq.html>.
 
 > [!TIP]
 >
-> If you like Rama, you might also like [Netstack.FM®](https://netstack.fm),
+> If you like Rama, you might also like [Netstack.FM⁠®](https://netstack.fm),
 > a podcast about networking, Rust, and everything in between.
 
 [DNS resolution]: https://ramaproxy.org/docs/rama/dns/index.html

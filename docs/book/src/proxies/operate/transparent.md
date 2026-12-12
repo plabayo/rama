@@ -5,7 +5,7 @@ Unlike system proxies, which applications may ignore, a transparent proxy does n
 This is the most reliable way to ensure that every byte of traffic - even from "proxy-unaware" applications or universal devices - passes through your Rama instance.
 
 > [!TIP]
-> In episode 31 of Netstack.FM (_Protocol Shorts: MITM Proxies and Transparent L4 Interception_)
+> In episode 31 of Netstack.FM⁠® (_Protocol Shorts: MITM Proxies and Transparent L4 Interception_)
 > found at <https://netstack.fm/episodes/protocol-shorts-mitm-proxies-and-transparent-l4-interception>:
 >
 > We look at man-in-the-middle (MITM) proxies from the transport layer up,

@@ -100,6 +100,6 @@
 
 - [Ecosystem](./ecosystem.md)
 - [dial9](./dial9.md)
-- [Netstack.FM](./netstackfm.md)
+- [Netstack.FM⁠®](./netstackfm.md)
 - [FAQ](./faq.md)
 - [Sponsor](./sponsor.md)

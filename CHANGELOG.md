@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 # 0.5.0
 
-> Release date: `2026-11-24`
+> Release date: `2026-12-13`
 
 In the 0.5.0 release, Rama adds support for QUIC, h3 (HTTP/3) and MASQUE
 proxies. It was tracked as issue #14 since December 2023, and we now support it
@@ -352,6 +352,9 @@ is now 1.97 (was 1.96) and the edition stays at 2024.
   `ConnID` now requires `Eq + Hash`. `BasicHttpConnIdentifier`/`BasicHttpConId`
   became `HttpConnIdentifier`/`HttpConnId`, with a protocol-agnostic
   `rama_net::client::pool::{BasicConnIdentifier, BasicConnId}` beside them.
+  The `LruDropPool` create permit is now `(PoolSlot, ActiveSlot)`. If you
+  destructure it, swap the bindings. Dropping the permit returns capacity
+  before waking the next checkout.
   Defaults changed too: no total cap (0.4 capped the pool at 50 connections
   across all origins), streams per connection decided by the peer, a 90 s idle
   timeout (was 300 s), and abandoned HTTP/1 bodies are drained for reuse (#1142,
@@ -1288,10 +1291,12 @@ as a compiled, compressed binary, so loading it only decodes.
 * Reworked the HTTP client connection pool: connections are grouped by reuse
   key, waiters are served in order, bursts dial only what they need,
   connections report capacity and health changes to the pool, and idle or
-  broken connections are trimmed lazily. The pull request measured up to five
-  times faster multi-origin load than the previous pool with far fewer
-  connections. Connections pinned to HTTP/1 can share a pool across HTTP/2
-  wire preferences (#1404). `Extensions` clone and fork are now constant time
+  broken connections are trimmed lazily. When a scope is cancelled, the
+  exclusive pool frees idle slots before closing the connections.
+  The pull request measured up to five times faster multi-origin load than
+  the previous pool with far fewer connections. Connections pinned to
+  HTTP/1 can share a pool across HTTP/2 wire preferences (#1404).
+  `Extensions` clone and fork are now constant time
   (#1239, folding in work from closed PRs by Attila Nagy, Brecht Stamper and
   Abdelkader Boudih; #1349). An index locates connection wrappers without
   scanning unrelated entries. `Reactive` creates its watch channel when the
