@@ -66,6 +66,10 @@ def require_h3_tshark():
     missing = {"http3.frame_streamid", "quic.connection.number"} - fields
     if missing:
         raise RuntimeError(
-            "H3 wire verification requires tshark 4.6+; missing fields: "
+            "H3 wire verification requires the tshark 4.6 schema; missing fields: "
             + ", ".join(sorted(missing))
         )
+
+
+if __name__ == "__main__":
+    require_h3_tshark()
