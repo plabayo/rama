@@ -25,7 +25,7 @@ async fn test_http_rss_podcast() {
         .unwrap_or_default();
     assert!(ct.contains("rss+xml"), "expected rss+xml, got {ct}");
     let body = resp.try_into_string().await.unwrap();
-    assert!(body.contains("Netstack.FM"));
+    assert!(body.contains("Netstack.FM\u{2060}®"));
     assert!(body.contains("itunes:author"));
     assert!(body.contains("itunes:duration"));
     assert!(body.contains("itunes:episode"));
@@ -54,7 +54,7 @@ async fn test_http_rss_podcast() {
     let stream_body = stream_resp.try_into_string().await.unwrap();
     assert!(stream_body.contains("<rss"));
     assert!(stream_body.contains("<channel>"));
-    assert!(stream_body.contains("Netstack.FM"));
+    assert!(stream_body.contains("Netstack.FM\u{2060}®"));
     assert!(stream_body.contains("</channel>"));
     assert!(stream_body.contains("</rss>"));
 }

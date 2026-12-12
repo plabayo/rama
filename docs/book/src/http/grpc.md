@@ -11,7 +11,7 @@ Rama exposes gRPC in a way that fits its overall design:
 - because Rama works from transport up, you can reason about gRPC together with TCP, TLS, HTTP/2, proxying and telemetry without those boundaries disappearing
 
 > [!TIP]
-> In episode 9 of Netstack.FM (_gRPC with Lucio Franco_)
+> In episode 9 of Netstack.FM⁠® (_gRPC with Lucio Franco_)
 > found at <https://netstack.fm/episodes/grpc-with-lucio-franco>:
 >
 > We introduced gRPC and Tonic, a gRPC implementation in Rust (and from which rama-grpc forked).

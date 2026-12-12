@@ -69,14 +69,14 @@ use rama::{
 
 async fn podcast_feed() -> impl IntoResponse {
     Rss2Feed::builder()
-        .title("Netstack.FM")
+        .title("Netstack.FM\u{2060}®")
         .link(Uri::from_static("https://netstack.fm"))
         .description("The podcast about Rust networking and systems programming.")
         .with_language("en")
         .with_generator("rama/http_rss_podcast example")
         .with_feed_extensions(FeedExtensions {
             itunes: Some(Box::new(ITunesFeed {
-                author: Some("Netstack.FM".into()),
+                author: Some("Netstack.FM\u{2060}®".into()),
                 owner_name: Some("Glen De Cauwsemaecker".into()),
                 owner_email: Some("glen@plabayo.tech".into()),
                 categories: vec!["Technology".into(), "Software How-To".into()],
@@ -100,7 +100,7 @@ async fn podcast_stream() -> impl IntoResponse {
     // The channel header is the same type the reader produces — same shape
     // both ways, so the construct ↔ drain path round-trips through one model.
     let channel = Rss2Channel {
-        title: "Netstack.FM (streaming)".into(),
+        title: "Netstack.FM\u{2060}® (streaming)".into(),
         link: Uri::from_static("https://netstack.fm"),
         description: "Streamed podcast feed.".into(),
         language: Some("en".into()),
