@@ -1,0 +1,182 @@
+name: Distribute Rama CLI
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      dry_run:
+        type: boolean
+        default: true
+    secrets:
+      WINGET_TOKEN:
+        required: false
+      SNAPCRAFT_STORE_CREDENTIALS:
+        required: false
+
+permissions:
+  contents: read
+env:
+  TAG: ${{ inputs.tag }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.distribute_only != 'off' }}
+        run: |
+          if [[ ! "$TAG" =~ ^rama-[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Distribution requires a stable rama-X.Y.Z tag."
+            if [[ "$MANUAL" == true ]]; then exit 1; fi
+            exit 0
+          fi
+          gh release view "$TAG" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$TAG" '.tagName == $tag and (.isDraft or .isPrerelease | not)'
+          echo "version=${TAG#rama-}" >> "$GITHUB_OUTPUT"
+
+  snap:
+    needs: release
+    if: needs.release.outputs.version && inputs.target != 'winget'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            cpu: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            cpu: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Pack and test the published static binary under strict confinement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+          CPU: ${{ matrix.cpu }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          file="rama.$CPU-unknown-linux-musl.tar.xz"
+          gh release download "$TAG" -p "$file" -p "$file.sha256"
+          echo "$(awk 'NR==1 {print $1}' "$file.sha256")  $file" | sha256sum -c -
+          mkdir -p stage/{bin,meta} out
+          tar -xOf "$file" rama > stage/bin/rama
+          chmod 755 stage/bin/rama
+          cat > stage/meta/snap.yaml <<META
+          name: rama
+          version: '$VERSION'
+          summary: Network proxy and diagnostics CLI
+          description: Build proxies, inspect connections and transform network traffic with Rama.
+          architectures: [$ARCH]
+          base: core24
+          grade: stable
+          confinement: strict
+          apps:
+            rama:
+              command: bin/rama
+              plugs: [network, network-bind, home]
+          META
+          sudo snap install core24
+          snap pack stage out
+          sudo snap install --dangerous out/*.snap
+          snap run rama --version | grep -F "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rama-snap-${{ matrix.arch }}
+          path: out/*.snap
+          if-no-files-found: error
+
+  publish-snap:
+    needs: snap
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    concurrency: rama-snap-stable
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rama-snap-*
+          merge-multiple: true
+      - run: sudo snap install snapcraft --classic
+      - name: Release both architectures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          if [[ -z "$SNAPCRAFT_STORE_CREDENTIALS" ]]; then
+            echo "::warning::Configure SNAPCRAFT_STORE_CREDENTIALS and retry distribution."
+            exit 0
+          fi
+          [[ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" == "$TAG" ]]
+          for file in *.snap; do
+            snapcraft upload "$file" --release=stable
+          done
+
+  winget:
+    needs: release
+    if: needs.release.outputs.version && inputs.target != 'snap'
+    runs-on: windows-latest
+    concurrency: rama-winget-${{ inputs.tag }}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check for an existing version or open submission
+        id: check
+        shell: bash
+        run: |
+          versions=$(gh api repos/microsoft/winget-pkgs/contents/manifests/p/Plabayo/Rama --jq '.[].name')
+          prs=$(gh search prs "Plabayo.Rama $VERSION" --repo microsoft/winget-pkgs --state open --match title --json url --jq '.[].url')
+          if grep -Fxq "$VERSION" <<< "$versions" || [[ -n "$prs" ]]; then
+            echo "Already submitted Plabayo.Rama $VERSION $prs" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate the portable installer manifests
+        if: steps.check.outputs.generate
+        shell: bash
+        env:
+          WINGET_CREATE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.28.1.0 -R microsoft/winget-create -p wingetcreate.exe
+          echo '63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413  wingetcreate.exe' | sha256sum -c -
+          base="https://github.com/$GH_REPO/releases/download/$TAG"
+          x64=rama.x86_64-pc-windows-msvc.zip
+          arm64=rama.aarch64-pc-windows-msvc.zip
+          ./wingetcreate.exe update Plabayo.Rama --version "$VERSION" --output generated \
+            --urls "$base/$x64|x64" "$base/$arm64|arm64"
+          manifest=$(find generated -name Plabayo.Rama.installer.yaml)
+          for file in "$x64" "$arm64"; do
+            gh release download "$TAG" -p "$file.sha256"
+            hash=$(awk 'NR==1 {print $1}' "$file.sha256")
+            [[ "$hash" =~ ^[[:xdigit:]]{64}$ ]]
+            grep -Fi "InstallerSha256: $hash" "$manifest"
+            grep -F "InstallerUrl: $base/$file" "$manifest"
+          done
+          grep -F 'RelativeFilePath: rama.exe' "$manifest"
+          grep -F 'PortableCommandAlias: rama' "$manifest"
+          echo "MANIFEST_DIR=$(dirname "$manifest")" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.check.outputs.generate
+        with:
+          name: winget-manifests
+          path: generated/
+          if-no-files-found: error
+      - name: Open the WinGet pull request
+        if: steps.check.outputs.generate && !inputs.dry_run
+        shell: bash
+        env:
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [[ -z "$WINGET_CREATE_GITHUB_TOKEN" ]]; then
+            echo "::warning::Configure WINGET_TOKEN and retry distribution."
+            exit 0
+          fi
+          ./wingetcreate.exe submit --no-open --prtitle "New version: Plabayo.Rama version $VERSION" "$MANIFEST_DIR"
