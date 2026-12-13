@@ -19,7 +19,6 @@ use rama::{
 };
 use std::{convert::Infallible, sync::Arc};
 
-const RAMA_LOGO_SVG: &str = include_str!("../../../../../docs/img/rama_logo.svg");
 const STYLE_CSS: &str = include_str!("portal.css");
 
 #[derive(Clone)]
@@ -100,7 +99,7 @@ async fn logo() -> Response {
     Response::builder()
         .header("content-type", "image/svg+xml")
         .header("cache-control", "public, max-age=86400")
-        .body(Body::from(RAMA_LOGO_SVG))
+        .body(Body::from(super::RAMA_LOGO_SVG))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -168,8 +167,8 @@ mod tests {
     use super::*;
     use rama::http::{Request, body::util::BodyExt as _};
 
-    const TEST_CA_PEM: &[u8] = include_bytes!("../../../../../examples/assets/example.com.crt");
-    const TEST_CA_SHA256: &str = "81:F7:86:9E:57:6C:0D:2F:56:60:2A:7E:A8:F2:51:0A:99:A1:39:21:E1:32:12:77:F3:77:30:CF:96:AA:AD:F3";
+    const TEST_CA_PEM: &[u8] = include_bytes!("../../../../tests/cli/utils/example_tls.crt");
+    const TEST_CA_SHA256: &str = "AF:3E:F9:D9:6A:8A:3B:CD:AA:B1:BF:11:97:D9:B5:BC:69:40:EA:84:E2:97:DF:FE:9F:DF:59:7E:87:A8:B8:C9";
 
     #[test]
     fn ca_fingerprint_hashes_the_certificate_der() {

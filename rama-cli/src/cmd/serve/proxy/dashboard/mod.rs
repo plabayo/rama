@@ -99,6 +99,7 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, Semaphore, watch};
 
 use super::{
+    RAMA_LOGO_SVG,
     capture::{
         CaptureDetails, CaptureFilter, CaptureHttpLayer, CaptureSnapshot, CaptureStore,
         CaptureWebSocketExt, CapturedBody, ConnectionId, HttpConnectionSummary,
@@ -140,7 +141,6 @@ fn replay_tls_config() -> TlsClientConfig {
 const LIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const LIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(20);
-const RAMA_LOGO_SVG: &str = include_str!("../../../../../../docs/img/rama_logo.svg");
 const HAR_JS: &str = include_str!("../dashboard-har.js");
 const DETAILS_JS: &str = include_str!("../dashboard-details.js");
 const LIVE_JS: &str = include_str!("../dashboard-live.js");

@@ -8,6 +8,8 @@ mod masque;
 mod portal;
 mod upstream;
 
+const RAMA_LOGO_SVG: &str = include_str!("../../../../assets/rama_logo.svg");
+
 use std::{
     collections::BTreeSet,
     convert::Infallible,
