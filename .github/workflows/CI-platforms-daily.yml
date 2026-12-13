@@ -78,7 +78,7 @@ jobs:
           env-vars: RUST_TOOLCHAIN
           key: ubuntu-latest-${{ env.RUST_TOOLCHAIN }}
           shared-key: linux-stable-check-v1
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: check
@@ -131,7 +131,9 @@ jobs:
           # sccache is a net loss on Windows (mozilla/sccache#2789: ~0% hits, every
           # write bounces) and its failed entries evict useful macOS/Linux ones.
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
-      - uses: ./.github/actions/install-just
+      - uses: ./.github/actions/install-tools
+        with:
+          tool: just
       # Checks below keep going after a failed check, but never after a failed setup.
       - name: Setup complete
         id: setup
@@ -190,7 +192,7 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy, rustfmt
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: nextest
       - uses: ./.github/actions/rust-cache
@@ -324,7 +326,9 @@ jobs:
         with:
           # Preserve the cache pruning policy from setup-uv v6.
           prune-cache: true
-      - uses: ./.github/actions/install-just
+      - uses: ./.github/actions/install-tools
+        with:
+          tool: just
       - uses: ./.github/actions/rust-cache
         with:
           key: ${{ matrix.os }}-${{ matrix.toolchain }}-quic-interop-peers-${{ matrix.backends }}
@@ -569,7 +573,7 @@ jobs:
         with:
           env-vars: RUST_TOOLCHAIN
           key: ${{ matrix.os }}-${{ matrix.rust }}-${{ matrix.target }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: Configure Android toolchain env
@@ -636,10 +640,10 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.15.2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: cargo-zigbuild@0.23.3
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - uses: ./.github/actions/rust-cache
@@ -690,10 +694,9 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.15.2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
-          tool: cargo-zigbuild@0.23.3
-      - uses: ./.github/actions/install-just
+          tool: just,cargo-zigbuild@0.23.3
       - uses: ./.github/actions/rust-cache
         with:
           key: linux-gnu-cross-windows-latest-stable-x86_64-pc-windows-gnu-x86_64-unknown-linux-gnu.2.17
@@ -715,7 +718,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -767,7 +770,7 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy, rustfmt
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: nextest
       - uses: ./.github/actions/rust-cache
@@ -800,7 +803,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just,nextest
       - uses: ./.github/actions/rust-cache
@@ -929,12 +932,13 @@ jobs:
             fi
             sleep 5
           done
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: Prepare packet-faithful loopback capture
         if: matrix.protocol == 'h3'
         run: |
+          python3 examples/tests/browser_profile/fixture_process.py
           python3 examples/tests/browser_profile/capture_environment.py prepare-ci "$RUNNER_TEMP/capture-offload.state"
           python3 examples/tests/browser_profile/capture_environment.py check "$RUNNER_TEMP/capture-smoke.preflight"
       - name: Shared journey and verifier regressions
@@ -1034,17 +1038,29 @@ jobs:
         with:
           key: safari-desktop-${{ matrix.mode }}
           shared-key: macos-safari-desktop-${{ matrix.mode }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: Install Safari dependencies
         uses: ./.github/actions/brew-install
         timeout-minutes: 15
         with:
-          tools: wireshark=tshark
           formulae: openssl@3 postgresql@17
+      # Wireshark 5 changed the HTTP/3 PDML schema used by our wire verifier.
+      - name: Install Wireshark 4.6 capture tools
+        timeout-minutes: 10
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 4 --retry-all-errors --max-time 120 \
+            'https://www.wireshark.org/download/osx/all-versions/Wireshark%204.6.10.dmg' -o wireshark.dmg
+          echo '1fa2b3cca5da747eedb83cb023f46b876edbf54dcc234b7d2a80863f417f036b  wireshark.dmg' | shasum -a 256 -c -
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/wireshark-mount" wireshark.dmg
+          trap 'hdiutil detach "$PWD/wireshark-mount"' EXIT
+          ditto wireshark-mount/Wireshark.app Wireshark.app
+          echo "$PWD/Wireshark.app/Contents/MacOS" >> "$GITHUB_PATH"
       - name: Prepare desktop Safari
         run: |
+          python3 examples/tests/browser_profile/fixture_process.py
           echo "$(brew --prefix postgresql@17)/bin" >> "$GITHUB_PATH"
           sudo chown "$(id -un)" /dev/bpf*
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
@@ -1124,7 +1140,7 @@ jobs:
         with:
           key: embedded-profiles
           shared-key: linux-stable-browser-profiles-release
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: Install build dependencies
@@ -1184,7 +1200,7 @@ jobs:
         with:
           key: native-relay-${{ matrix.mode }}
           shared-key: linux-stable-native-relay-${{ matrix.mode }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: Configure Wireshark packaging
@@ -1217,6 +1233,7 @@ jobs:
       - name: Prepare packet-faithful loopback capture
         if: matrix.scenario.protocol == 'h3'
         run: |
+          python3 examples/tests/browser_profile/fixture_process.py
           python3 examples/tests/browser_profile/capture_environment.py prepare-ci "$RUNNER_TEMP/capture-offload.state"
           python3 examples/tests/browser_profile/capture_environment.py check "$RUNNER_TEMP/capture-smoke.preflight"
       - name: Verify native relay contract
@@ -1269,7 +1286,7 @@ jobs:
         with:
           key: android-on-device
           workspaces: ffi/android/tests
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - name: Enable KVM for the emulator
@@ -1316,7 +1333,7 @@ jobs:
         with:
           go-version-file: examples/tests/masque_interop/peer/go.mod
           cache-dependency-path: examples/tests/masque_interop/peer/go.sum
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       - uses: ./.github/actions/rust-cache

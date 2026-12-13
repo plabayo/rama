@@ -219,7 +219,7 @@ jobs:
         with:
           # Preserve the cache pruning policy from setup-uv v6.
           prune-cache: true
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: ./.github/actions/install-tools
         with:
           tool: just
       # The README's LoC badge reads this file from the published site.

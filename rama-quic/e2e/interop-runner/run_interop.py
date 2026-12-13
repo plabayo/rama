@@ -56,6 +56,25 @@ def output(command, **kwargs):
     return subprocess.check_output(list(map(str, command)), text=True, **kwargs).strip()
 
 
+def checkout_runner(checkout, lock):
+    """Use the mirror only for fetch failures. Both sources must supply the locked commit."""
+    execute(["git", "init", checkout])
+    git = ["git", "-C", checkout]
+    source = lock["repository"]
+    revision = lock["revision"]
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        execute([*git, "fetch", "--depth=1", source, revision], env=env)
+    except subprocess.CalledProcessError:
+        source = lock["mirror"]
+        annotate("warning", f"Upstream fetch failed, trying {source} at {revision}")
+        execute([*git, "fetch", "--depth=1", source, revision], env=env)
+    if output([*git, "rev-parse", "FETCH_HEAD"]) != revision:
+        raise RuntimeError("upstream revision mismatch")
+    execute([*git, "checkout", "--detach", revision])
+    return source
+
+
 def run_managed(command, timeout=30 * 60, **kwargs):
     """Stop the whole upstream process group before Compose resource cleanup."""
     process = subprocess.Popen(list(map(str, command)), start_new_session=True, **kwargs)
@@ -337,12 +356,7 @@ def main():
             manifest["images"][name] = inspect_image(ref, args.platform)
             if name == "rama":
                 verify_image_backend(manifest["images"][name], args.backend)
-        execute(["git", "init", checkout])
-        execute(["git", "-C", checkout, "remote", "add", "origin", lock["repository"]])
-        execute(["git", "-C", checkout, "fetch", "--depth=1", "origin", lock["revision"]])
-        execute(["git", "-C", checkout, "checkout", "--detach", "FETCH_HEAD"])
-        if output(["git", "-C", checkout, "rev-parse", "HEAD"]) != lock["revision"]:
-            raise RuntimeError("upstream revision mismatch")
+        manifest["runner_source"] = checkout_runner(checkout, lock)
         implementations = {name: {"image": ref, "url": "https://github.com/" + repo, "role": "both"}
                            for name, ref, repo in [
                                ("rama", args.image, "plabayo/rama"),

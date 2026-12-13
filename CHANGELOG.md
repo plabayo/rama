@@ -1261,8 +1261,7 @@ as a compiled, compressed binary, so loading it only decodes.
     (`MmdbFileReader`, `IpGeoDb::from_env_positional`) (#1291).
 * **Platforms and diagnostics**:
   * Added Linux GNU cross-builds from macOS and Windows with `cargo-zigbuild`
-    (#1149). Windows Rust checks and QUIC interop jobs install `just`
-    through Chocolatey.
+    (#1149). CI uses a shared tool installer with a 7-Zip fallback on Windows.
     Stable Linux runners check HTTP feature isolation and QUIC backend
     combinations in parallel.
   * Added dial9 correlation across tasks, FFI, queues and pools, local trace

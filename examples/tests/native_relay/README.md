@@ -7,7 +7,7 @@ Both network legs are captured and decrypted independently with tshark.
 ## Run
 
 Requires Linux or macOS, uv, Rust, Go (see `peer/go.mod`), OpenSSL,
-and Wireshark with loopback capture permission. H3 needs tshark 4.6+.
+and Wireshark with loopback capture permission. H3 needs the tshark 4.6 schema.
 No browser, Docker or system certificate installation is required.
 
 ```sh
