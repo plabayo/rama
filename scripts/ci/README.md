@@ -54,6 +54,9 @@ Inspect the artifacts, then repeat with `dry_run=false` for the desired target.
   release can update stable. Check both architectures in the Store after upload.
 - Configure `WINGET_TOKEN` with a dedicated
   [WinGet Create token](https://github.com/microsoft/winget-create/blob/main/doc/token.md)
-  (classic, public_repo). WinGet Create updates Plabayo.Rama using both ZIPs,
-  then submits the checked manifests to microsoft/winget-pkgs. Look there for
-  review status. Existing versions and open submissions are skipped.
+  (classic, public_repo). Use an account with a fork of microsoft/winget-pkgs.
+  WinGet Create generates Plabayo.Rama manifests from both ZIPs. A separate
+  job tries to sync the fork, then commits only the three manifests on a
+  new branch and opens the upstream PR. If upstream workflow changes block
+  sync, the fork can still supply the base for the new files. Existing
+  versions and open submissions are skipped.
