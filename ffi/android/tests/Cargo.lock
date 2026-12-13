@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "rama-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "asynk-strim",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "rama-crypto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "base64",
@@ -1312,14 +1312,14 @@ dependencies = [
 
 [[package]]
 name = "rama-error"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "rama-macros"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "rama-net"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "rama-tls"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "rama-tls-boring"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "rama-tls-rustls"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "moka",
  "pin-project-lite",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "rama-utils"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "atomic-waker",
  "base64",

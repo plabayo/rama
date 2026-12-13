@@ -7,9 +7,13 @@ name: Build Rama CLI Releases
     - rama-*
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: Dry run — build and test without signing, publishing or updating Homebrew
+        type: boolean
+        default: true
       tag:
-        description: Release Tag
-        required: true
+        description: Existing release tag (required to publish, blank uses selected ref for dry runs)
+        required: false
         type: string
       build_docker:
         description: Build Docker
@@ -47,9 +51,10 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
     - name: Validate release tag
+      if: ${{ !inputs.dry_run || inputs.tag != '' }}
       id: tag
       env:
-        RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
       run: |
         set -euo pipefail
         [[ "$RELEASE_TAG" =~ ^rama-[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]
@@ -57,7 +62,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-        ref: refs/tags/${{ steps.tag.outputs.tag }}
+        ref: ${{ steps.tag.outputs.tag && format('refs/tags/{0}', steps.tag.outputs.tag) || github.sha }}
     - id: source
       run: printf "sha=%s\n" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   build-release-linux:
@@ -68,7 +73,7 @@ jobs:
     env:
       RUST_BACKTRACE: full
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         target:
         - name: x86_64-unknown-linux-gnu
@@ -82,7 +87,6 @@ jobs:
       with:
         persist-credentials: false
         ref: ${{ needs.resolve-release.outputs.sha }}
-    - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: ${{env.RUST_TOOLCHAIN}}
@@ -134,6 +138,7 @@ jobs:
         retention-days: 1
     needs: resolve-release
   publish-release-linux:
+    if: ${{ !inputs.dry_run }}
     needs:
     - resolve-release
     - build-release-linux
@@ -193,6 +198,7 @@ jobs:
           assets/*.sha256 \
           --clobber
   sign-release-macos:
+    if: ${{ !inputs.dry_run }}
     permissions:
       contents: read
     needs:
@@ -204,7 +210,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         target:
         - x86_64-apple-darwin
@@ -246,7 +252,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         target:
         - x86_64-apple-darwin
@@ -288,7 +294,7 @@ jobs:
     env:
       RUST_BACKTRACE: full
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         target:
         - x86_64-apple-darwin
@@ -298,7 +304,6 @@ jobs:
       with:
         persist-credentials: false
         ref: ${{ needs.resolve-release.outputs.sha }}
-    - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
     - name: Install GNU tar
       if: runner.os == 'macOS'
       timeout-minutes: 15
@@ -323,6 +328,10 @@ jobs:
     # Release builds are intentionally cold: never trust a shared build cache.
     - name: Build unsigned release
       run: cargo build --locked --release -p rama-cli --target "${{ matrix.target }}"
+    - name: Smoke test unsigned CLI
+      if: inputs.dry_run
+      shell: bash
+      run: '"target/${{ matrix.target }}/release/rama" --version'
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: unsigned-${{ matrix.target }}
@@ -331,6 +340,7 @@ jobs:
         retention-days: 1
     needs: resolve-release
   publish-release-macos:
+    if: ${{ !inputs.dry_run }}
     needs:
     - resolve-release
     - test-release-macos
@@ -386,6 +396,7 @@ jobs:
           assets/*.sha256 \
           --clobber
   sign-release-windows:
+    if: ${{ !inputs.dry_run }}
     needs: build-release-windows
     runs-on: windows-latest
     concurrency:
@@ -467,7 +478,6 @@ jobs:
         persist-credentials: false
         ref: ${{ needs.resolve-release.outputs.sha }}
     - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
-    - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -477,6 +487,10 @@ jobs:
       shell: bash
       run: |
         cargo build --release -p rama-cli --target ${{ matrix.target }}
+    - name: Smoke test unsigned CLI
+      if: inputs.dry_run
+      shell: bash
+      run: '"target/${{ matrix.target }}/release/rama.exe" --version'
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: unsigned-${{ matrix.target }}
@@ -485,6 +499,7 @@ jobs:
         retention-days: 1
     needs: resolve-release
   publish-release-windows:
+    if: ${{ !inputs.dry_run }}
     needs:
     - resolve-release
     - sign-release-windows
@@ -539,6 +554,7 @@ jobs:
           assets/*.sha256 \
           --clobber
   sign-release-windows-arm:
+    if: ${{ !inputs.dry_run }}
     needs: build-release-windows-arm
     runs-on: windows-11-arm
     concurrency:
@@ -620,7 +636,6 @@ jobs:
         persist-credentials: false
         ref: ${{ needs.resolve-release.outputs.sha }}
     - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
-    - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
     - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -630,6 +645,10 @@ jobs:
       shell: bash
       run: |
         cargo build --release -p rama-cli --target ${{ matrix.target }}
+    - name: Smoke test unsigned CLI
+      if: inputs.dry_run
+      shell: bash
+      run: '"target/${{ matrix.target }}/release/rama.exe" --version'
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: unsigned-${{ matrix.target }}
@@ -638,6 +657,7 @@ jobs:
         retention-days: 1
     needs: resolve-release
   publish-release-windows-arm:
+    if: ${{ !inputs.dry_run }}
     needs:
     - resolve-release
     - sign-release-windows-arm
@@ -701,14 +721,15 @@ jobs:
       source-ref: ${{ needs.resolve-release.outputs.sha }}
       image-tag: ${{ needs.resolve-release.outputs.tag }}
       floating-tag: latest
+      dry-run: ${{ inputs.dry_run || false }}
     secrets:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_USERNAME: ${{ !inputs.dry_run && secrets.DOCKERHUB_USERNAME || '' }}
+      DOCKERHUB_TOKEN: ${{ !inputs.dry_run && secrets.DOCKERHUB_TOKEN || '' }}
   update-homebrew-tap:
     needs:
     - resolve-release
     - publish-release-macos
-    if: ${{ always() && needs.publish-release-macos.result == 'success' }}
+    if: ${{ always() && !inputs.dry_run && needs.publish-release-macos.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
     - name: Dispatch Homebrew tap update
@@ -716,19 +737,35 @@ jobs:
         GH_TOKEN: ${{ secrets.HOMEBREW_RAMA_DISPATCH_TOKEN }}
         RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
       run: |
-        if [[ -z "$GH_TOKEN" ]]; then
-          echo "The Homebrew tap polls stable releases; skipping immediate dispatch because HOMEBREW_RAMA_DISPATCH_TOKEN is not configured."
-          exit 0
-        fi
-
         version="${RELEASE_TAG#rama-}"
         if [[ "$version" == *-* ]]; then
           echo "Skipping Homebrew tap update for prerelease $RELEASE_TAG."
           exit 0
         fi
 
-        gh api repos/plabayo/homebrew-rama/dispatches \
+        # The repository token cannot dispatch workflows in the separate tap.
+        # Keep a manual recovery path even if GitHub disabled the tap's schedule.
+        if [[ -n "$GH_TOKEN" ]] && gh api repos/plabayo/homebrew-rama/dispatches \
           --method POST \
           --field event_type=rama-release \
-          --raw-field client_payload="{\"version\":\"$version\",\"versioned\":true}"
+          --raw-field "client_payload[version]=$version" \
+          --field 'client_payload[versioned]=true'; then
+          echo "Dispatched Homebrew update for $RELEASE_TAG." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        echo "::warning::Homebrew update was not dispatched. See the job summary for manual steps."
+        {
+          echo "### Homebrew update required for $RELEASE_TAG"
+          echo "Check [tap automation](https://github.com/plabayo/homebrew-rama/actions/workflows/update-rama.yml) and enable it if inactive."
+          echo 'Run this with write access to the tap, then review the formula PR.'
+          echo '```sh'
+          echo "gh workflow run update-rama.yml -R plabayo/homebrew-rama --ref main -f version=$version -f versioned=true"
+          echo '```'
+          echo 'Configure HOMEBREW_RAMA_DISPATCH_TOKEN with access to the tap for automatic dispatch.'
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [[ -n "$GH_TOKEN" ]]; then
+          echo "::error::Homebrew dispatch failed. Check the tap and token permissions."
+          exit 1
+        fi
     permissions: {}

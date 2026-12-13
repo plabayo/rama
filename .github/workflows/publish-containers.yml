@@ -3,6 +3,9 @@ name: Build and publish container images
 'on':
   workflow_call:
     inputs:
+      dry-run:
+        type: boolean
+        default: false
       source-ref:
         type: string
         required: true
@@ -98,6 +101,7 @@ jobs:
         if-no-files-found: error
         retention-days: 1
   publish:
+    if: ${{ !inputs.dry-run }}
     needs: [build, build-rustls-ring]
     runs-on: ubuntu-latest
     permissions: {}

@@ -574,6 +574,10 @@ detect-biggest-crates:
 mdbook-serve:
     cd docs/book && mdbook serve
 
+# Verify every crate before tagging, including codegen without a system protoc.
+publish-dry-run $PROTOC="rama-vendored-protoc-only":
+    cargo publish --workspace --locked --dry-run
+
 publish *ARGS:
     cargo publish --workspace {{ARGS}}
 

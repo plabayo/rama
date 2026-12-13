@@ -225,6 +225,10 @@ async fn conditional_ech_reliance_uses_each_selected_backend_capability() {
             .with_quic_tls_provider(Arc::new(BoringTlsProvider::new()))
             .with_default_http_connector()
             .without_connection_pool()
+            // Test backend selection independently of the speculative dial deadline.
+            .configure_http_service(|selector| {
+                selector.set_attempt_timeout(TEST_TIMEOUT);
+            })
             .build_client();
         let request = origin.request();
         if let Some(intent) = intent {

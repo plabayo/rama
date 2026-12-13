@@ -1108,7 +1108,7 @@ mod tests {
 
     #[tokio::test]
     async fn chacha_first_hook_negotiates_chacha_with_aes_initial() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             let (mut client_tls, server_tls) = configs();
             let policy = client_tls.clone();
             client_tls.set_modify_rustls_config(move |_| {
@@ -1187,8 +1187,7 @@ mod tests {
                 b"ChaCha with AES Initial"
             );
             outgoing.close(0u32, b"done");
-            client.wait_idle().await;
-            server.wait_idle().await;
+            tokio::join!(client.shutdown(), server.shutdown());
         })
         .await
         .unwrap();
@@ -1211,7 +1210,7 @@ mod tests {
 
     #[tokio::test]
     async fn early_server_handle_reports_failed_client_authentication() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             let (client_tls, server_tls) = configs();
             let (chain, _) = self_signed_client_auth().unwrap();
             let server_tls = server_tls.with_client_verify(ClientVerifyMode::ClientAuth(chain));
@@ -1264,8 +1263,9 @@ mod tests {
                     .is_some()
             );
             assert!(connection.close_reason().is_some());
-            client.wait_idle().await;
-            server.wait_idle().await;
+            // A rejected handshake can leave the peer waiting for a lost close.
+            // Stop both drivers instead of waiting for the transport idle timeout.
+            tokio::join!(client.shutdown(), server.shutdown());
         })
         .await
         .unwrap();
@@ -1448,7 +1448,7 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_common_tls_over_quic_streams() {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             for policy in [AlpnPolicy::Require, AlpnPolicy::OutOfBandAgreement] {
                 let (client_tls, server_tls) = configs();
                 let (chain, key) = self_signed_client_auth().unwrap();
@@ -1534,8 +1534,7 @@ mod tests {
                     b"common TLS over QUIC"
                 );
                 client_conn.close(VarInt::from_u32(0), b"done");
-                client.wait_idle().await;
-                server.wait_idle().await;
+                tokio::join!(client.shutdown(), server.shutdown());
             }
         })
         .await

@@ -132,7 +132,11 @@ if [[ -n "$AC_API_KEY_ID" && -n "$AC_API_ISSUER_ID" && -n "$AC_API_KEY" ]]; then
 
   if [[ $SUBMIT_STATUS -ne 0 ]]; then
     echo "notarytool submit failed with exit code $SUBMIT_STATUS"
-    echo "Tip: exit 69 often means auth or connectivity issues. Check AC_API_* values and network."
+    if [[ "$REQ_OUT" == *"A required agreement is missing or has expired"* ]]; then
+      echo "::error::Apple requires the Account Holder to review agreements at https://developer.apple.com/account/ before retrying notarization."
+    elif [[ $SUBMIT_STATUS -eq 69 ]]; then
+      echo "Check AC_API_* credentials and network connectivity."
+    fi
     exit $SUBMIT_STATUS
   fi
 
