@@ -73,8 +73,13 @@ jobs:
           cat > stage/meta/snap.yaml <<META
           name: rama
           version: '$VERSION'
-          summary: Network proxy and diagnostics CLI
-          description: Build proxies, inspect connections and transform network traffic with Rama.
+          summary: web client, proxy and protocol agnostic network diagnostic tools
+          description: |
+            Use Rama from the terminal to send HTTP requests, emulate browsers, filter JSON responses and record HAR files. Chat with WebSocket servers or read RSS and Atom feeds interactively.
+
+            Run HTTP, SOCKS5 and MASQUE proxies, inspect live traffic in a web UI, or explore HAR and qlog captures in the terminal.
+
+            Resolve DNS records, probe TLS and TCP, and run test services such as echo and IP servers.
           architectures: [$ARCH]
           base: core24
           grade: stable
