@@ -48,3 +48,10 @@ gh workflow run RamaCLIRelease.yaml --ref main -f tag=rama-0.5.0 -f distribute_o
 If credentials expire, rotate `SNAPCRAFT_STORE_CREDENTIALS` (scoped to
 `rama` on stable) or `WINGET_TOKEN` (classic `public_repo` token for the
 winget-pkgs fork owner) in Actions secrets.
+
+To prepare artifacts locally, use `just scripts/ci/pack-snap rama-0.5.0 amd64`
+(or `arm64`) with `snap pack`, or `just scripts/ci/generate-winget rama-0.5.0`
+on Windows with Git Bash. Both use `gh` and `jq` and write to
+`target/distribution`. Neither publishes. The scripts in
+[`distribute-cli/`](distribute-cli/) take the tag first and an optional
+artifact directory second. Run `test-snap.sh` only on a disposable Linux host.
