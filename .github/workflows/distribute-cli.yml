@@ -150,7 +150,7 @@ jobs:
           base="https://github.com/$GH_REPO/releases/download/$TAG"
           x64=rama.x86_64-pc-windows-msvc.zip
           arm64=rama.aarch64-pc-windows-msvc.zip
-          ./wingetcreate.exe update Plabayo.Rama --version "$VERSION" --output generated \
+          ./wingetcreate.exe update Plabayo.Rama --version "$VERSION" --out generated \
             --urls "$base/$x64|x64" "$base/$arm64|arm64"
           manifest=$(find generated -name Plabayo.Rama.installer.yaml)
           for file in "$x64" "$arm64"; do
