@@ -30,3 +30,28 @@ Dry runs keep the build artifacts in Actions. They skip signing, notarization,
 GitHub release uploads, container publication and Homebrew updates. Tag pushes
 still publish. For a manual release retry, turn off **Dry run** and supply an
 existing release tag.
+
+## Retry Snap or WinGet distribution
+
+Stable CLI releases publish [rama](https://snapcraft.io/rama) after the Linux
+uploads and open a [WinGet PR](https://github.com/microsoft/winget-pkgs/pulls?q=is%3Apr+Plabayo.Rama)
+after both signed Windows uploads. Only the latest release can update Snap stable.
+
+To reuse published archives without rebuilding, set `distribute_only` to
+`snap`, `winget` or `both`. Inspect the Actions artifacts before repeating
+with `dry_run=false`.
+
+```sh
+gh workflow run RamaCLIRelease.yaml --ref main -f tag=rama-0.5.0 -f distribute_only=both -f dry_run=true
+```
+
+If credentials expire, rotate `SNAPCRAFT_STORE_CREDENTIALS` (scoped to
+`rama` on stable) or `WINGET_TOKEN` (classic `public_repo` token for the
+winget-pkgs fork owner) in Actions secrets.
+
+To prepare artifacts locally, use `just scripts/ci/pack-snap rama-0.5.0 amd64`
+(or `arm64`) with `snap pack`, or `just scripts/ci/generate-winget rama-0.5.0`
+on Windows with Git Bash. Both use `gh` and `jq` and write to
+`target/distribution`. Neither publishes. The scripts in
+[`distribute-cli/`](distribute-cli/) take the tag first and an optional
+artifact directory second. Run `test-snap.sh` only on a disposable Linux host.

@@ -15,6 +15,11 @@ name: Build Rama CLI Releases
         description: Existing release tag (required to publish, blank uses selected ref for dry runs)
         required: false
         type: string
+      distribute_only:
+        description: Reuse published assets and skip all builds (requires a stable tag)
+        type: choice
+        default: 'off'
+        options: ['off', snap, winget, both]
       build_docker:
         description: Build Docker
         required: true
@@ -42,6 +47,7 @@ env:
 permissions: {}
 jobs:
   resolve-release:
+    if: github.event_name == 'push' || inputs.distribute_only == 'off'
     timeout-minutes: 10
     permissions:
       contents: read
@@ -769,3 +775,42 @@ jobs:
           exit 1
         fi
     permissions: {}
+
+  distribute-existing:
+    if: github.event_name == 'workflow_dispatch' && inputs.distribute_only != 'off'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/distribute-cli.yml
+    with:
+      tag: ${{ inputs.tag }}
+      target: ${{ inputs.distribute_only }}
+      dry_run: ${{ inputs.dry_run }}
+    secrets:
+      WINGET_TOKEN: ${{ !inputs.dry_run && secrets.WINGET_TOKEN || '' }}
+      SNAPCRAFT_STORE_CREDENTIALS: ${{ !inputs.dry_run && secrets.SNAPCRAFT_STORE_CREDENTIALS || '' }}
+
+  distribute-snap:
+    needs: [resolve-release, publish-release-linux]
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/distribute-cli.yml
+    with:
+      tag: ${{ needs.resolve-release.outputs.tag }}
+      target: snap
+      dry_run: false
+    secrets:
+      SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+
+  distribute-winget:
+    needs: [resolve-release, publish-release-windows, publish-release-windows-arm]
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/distribute-cli.yml
+    with:
+      tag: ${{ needs.resolve-release.outputs.tag }}
+      target: winget
+      dry_run: false
+    secrets:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}

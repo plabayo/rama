@@ -1,0 +1,117 @@
+name: Distribute Rama CLI
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      dry_run:
+        type: boolean
+        default: true
+    secrets:
+      WINGET_TOKEN:
+        required: false
+      SNAPCRAFT_STORE_CREDENTIALS:
+        required: false
+
+permissions:
+  contents: read
+env:
+  TAG: ${{ inputs.tag }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - &scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci/distribute-cli
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.distribute_only != 'off' }}
+        run: |
+          version=$(bash scripts/ci/distribute-cli/release.sh "$TAG" "$MANUAL")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  snap:
+    needs: release
+    if: needs.release.outputs.version && inputs.target != 'winget'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - *scripts
+      - run: bash scripts/ci/distribute-cli/pack-snap.sh "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: bash scripts/ci/distribute-cli/test-snap.sh "$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rama-snap-${{ matrix.arch }}
+          path: target/distribution/*.snap
+          if-no-files-found: error
+
+  publish-snap:
+    needs: snap
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    concurrency: rama-snap-stable
+    steps:
+      - *scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rama-snap-*
+          merge-multiple: true
+          path: target/distribution
+      - run: sudo snap install snapcraft --classic
+      - run: bash scripts/ci/distribute-cli/publish-snap.sh "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+
+  winget:
+    needs: release
+    if: needs.release.outputs.version && inputs.target != 'snap'
+    runs-on: windows-latest
+    steps:
+      - *scripts
+      - run: bash scripts/ci/distribute-cli/generate-winget.sh "$TAG"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifests
+          path: target/distribution/
+          if-no-files-found: error
+
+  submit-winget:
+    needs: winget
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    concurrency: rama-winget-${{ inputs.tag }}
+    steps:
+      - *scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: winget-manifests
+          path: target/distribution
+      - run: bash scripts/ci/distribute-cli/submit-winget.sh "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}

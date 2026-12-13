@@ -35,3 +35,11 @@ loc-badge OUT="":
 # Bound disk use across the disposable Apple preview runner’s checks.
 apple-preview-phase PHASE +COMMAND:
     uv run --frozen --project scripts/ci python scripts/ci/apple_preview_phase.py {{PHASE}} {{COMMAND}}
+
+# Pack a published Linux archive without installing it. Defaults to the host architecture.
+pack-snap TAG ARCH="":
+    bash scripts/ci/distribute-cli/pack-snap.sh "{{TAG}}" target/distribution "{{ARCH}}"
+
+# Generate and verify portable manifests on Windows with Git Bash.
+generate-winget TAG:
+    bash scripts/ci/distribute-cli/generate-winget.sh "{{TAG}}"
