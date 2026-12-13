@@ -31,32 +31,20 @@ GitHub release uploads, container publication and Homebrew updates. Tag pushes
 still publish. For a manual release retry, turn off **Dry run** and supply an
 existing release tag.
 
-## Distribute published CLI archives
+## Retry Snap or WinGet distribution
 
-Stable releases feed Snap after Linux uploads and WinGet after both signed
-Windows uploads. Each path is independent of Homebrew and Docker. Prereleases
-skip distribution. Missing publisher credentials leave a warning and the
-generated packages in Actions.
+Stable CLI releases publish [rama](https://snapcraft.io/rama) after the Linux
+uploads and open a [WinGet PR](https://github.com/microsoft/winget-pkgs/pulls?q=is%3Apr+Plabayo.Rama)
+after both signed Windows uploads. Only the latest release can update Snap stable.
 
-To backfill a stable version, choose **Build Rama CLI Releases**, set
-**distribute_only** to `snap`, `winget` or `both`, and enter the full tag.
-This ignores the build switches and never replaces release assets. For example:
+To reuse published archives without rebuilding, set `distribute_only` to
+`snap`, `winget` or `both`. Inspect the Actions artifacts before repeating
+with `dry_run=false`.
 
 ```sh
 gh workflow run RamaCLIRelease.yaml --ref main -f tag=rama-0.5.0 -f distribute_only=both -f dry_run=true
 ```
 
-Inspect the artifacts, then repeat with `dry_run=false` for the desired target.
-
-- Register `rama` in the [Snap Store](https://snapcraft.io/register). Store the
-  output of `snapcraft export-login --snaps=rama --channels=stable --acls=package_access,package_push,package_release -`
-  in the Actions secret `SNAPCRAFT_STORE_CREDENTIALS`. Only the latest GitHub
-  release can update stable. Check both architectures in the Store after upload.
-- Configure `WINGET_TOKEN` with a dedicated
-  [WinGet Create token](https://github.com/microsoft/winget-create/blob/main/doc/token.md)
-  (classic, public_repo). Use an account with a fork of microsoft/winget-pkgs.
-  WinGet Create generates Plabayo.Rama manifests from both ZIPs. A separate
-  job tries to sync the fork, then commits only the three manifests on a
-  new branch and opens the upstream PR. If upstream workflow changes block
-  sync, the fork can still supply the base for the new files. Existing
-  versions and open submissions are skipped.
+If credentials expire, rotate `SNAPCRAFT_STORE_CREDENTIALS` (scoped to
+`rama` on stable) or `WINGET_TOKEN` (classic `public_repo` token for the
+winget-pkgs fork owner) in Actions secrets.
