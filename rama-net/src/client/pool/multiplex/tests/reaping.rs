@@ -171,6 +171,94 @@ async fn a_connection_a_look_sweeps_out_leaves_the_idle_list() {
     assert_linked_matches_storage(&pool);
 }
 
+/// A look's sweep of the bucket of `id`: when it found the first expiry.
+fn sweep(pool: &MultiplexPool<Conn, TestId>, id: u32) -> u64 {
+    let lanes = pool.request_lanes(&TestId(id), &EMPTY_INPUT);
+    let mut swept = Swept::default();
+    drop(pool.snapshot(
+        &mut pool.storage.lock(),
+        &TestId(id),
+        &lanes,
+        &mut swept,
+        &mut Look::New,
+    ));
+    let next_expiry = swept.next_expiry;
+    pool.settle(swept);
+    next_expiry
+}
+
+/// The connections stored for `id`.
+fn stored_conns(pool: &MultiplexPool<Conn, TestId>, id: u32) -> usize {
+    let storage = pool.storage.lock();
+    storage
+        .by_id
+        .get(&TestId(id))
+        .map_or(0, |bucket| bucket.conns().count())
+}
+
+#[tokio::test]
+async fn a_bucket_swept_clean_is_swept_again_once_a_connection_is_stored() {
+    let pool = MultiplexPool::new().with_max_connections_total(NonZeroUsize::new(8).unwrap());
+    drop(fresh(&pool, 0).await);
+    sweep(&pool, 0);
+    // Broken before the pool listens to it: no change tells of it.
+    let conn = Conn {
+        serial: 1,
+        extensions: Extensions::new(),
+    };
+    let health = ConnectionHealthWatcher::default();
+    health.mark_broken();
+    conn.extensions.insert(health);
+    drop(
+        pool.create(TestId(0), conn, pool.test_slot(), &EMPTY_INPUT)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stored_conns(&pool, 0), 2);
+    sweep(&pool, 0);
+    assert_eq!(stored_conns(&pool, 0), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_at_a_clean_bucket_learns_when_to_look_again() {
+    let pool = MultiplexPool::new().with_idle_timeout(TIMEOUT);
+    let busy = fresh(&pool, 0).await;
+    assert_eq!(sweep(&pool, 0), u64::MAX, "nothing idle to expire");
+    // It may go idle right after: no later look may wait past the timeout.
+    let by = now_monotonic_nanos() + nanos(TIMEOUT);
+    assert_eq!(sweep(&pool, 0), by);
+    drop(busy);
+}
+
+#[tokio::test]
+async fn a_bucket_swept_clean_is_swept_again_once_a_connection_breaks() {
+    let pool = MultiplexPool::new();
+    let handout = fresh(&pool, 0).await;
+    let health = handout
+        .extensions()
+        .get_arc::<ConnectionHealthWatcher>()
+        .unwrap();
+    drop(handout);
+    sweep(&pool, 0);
+    assert_eq!(stored_ids(&pool), [0]);
+    health.mark_broken();
+    sweep(&pool, 0);
+    assert!(stored_ids(&pool).is_empty());
+    assert_linked_matches_storage(&pool);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bucket_swept_clean_is_swept_again_once_a_connection_expires() {
+    let pool = MultiplexPool::new().with_idle_timeout(TIMEOUT);
+    drop(fresh(&pool, 0).await);
+    sweep(&pool, 0);
+    assert_eq!(stored_ids(&pool), [0]);
+    tokio::time::advance(TIMEOUT * 2).await;
+    sweep(&pool, 0);
+    assert!(stored_ids(&pool).is_empty());
+    assert_linked_matches_storage(&pool);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_connection_broken_before_it_opens_a_lane_is_reaped() {
     let pool = MultiplexPool::new().with_max_connections_total(NonZeroUsize::new(8).unwrap());

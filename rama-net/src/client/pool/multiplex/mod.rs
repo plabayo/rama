@@ -58,7 +58,9 @@ mod waiting;
 use self::connecting::{Coalesce, Connect, ConnectKey, Connects, Failure, Seen, connect_key};
 pub use self::connection::MultiplexedConnection;
 use self::connection::{Admitted, ConnectionSlot, GONE, StoredConnection, ask_trim, relist_stored};
-use self::lanes::{Claimed, IdBucket, Lane, OnlyLane, RequestLanes, Snapshot, select_and_admit};
+use self::lanes::{
+    Claimed, Clean, IdBucket, Lane, OnlyLane, RequestLanes, Snapshot, select_and_admit,
+};
 use self::policy::{Asked, Excess, IdLimit, IdPermit, IdleLimits, over};
 pub use self::policy::{MultiplexSlot, SaturationPolicy};
 use self::reaper::{Reaped, Reaper, SAMPLE, SCAN_UP_TO, Sample, UNLINKED};
@@ -248,6 +250,8 @@ pub struct MultiplexPool<C, ID> {
     reaper: Arc<Reaper<C, ID>>,
     /// See [`StoredConnection::notify`].
     notify: Arc<Notify>,
+    /// See [`StoredConnection::capacity_changes`].
+    capacity_changes: Arc<AtomicU64>,
     /// Checkouts waiting for capacity, see [`StoredConnection::waiting`].
     waiting: Arc<AtomicUsize>,
     /// See [`StoredConnection::slot_waiters`].
@@ -313,6 +317,7 @@ impl<C, ID> Clone for MultiplexPool<C, ID> {
             next_seq: self.next_seq.clone(),
             reaper: self.reaper.clone(),
             notify: self.notify.clone(),
+            capacity_changes: self.capacity_changes.clone(),
             waiting: self.waiting.clone(),
             slot_waiters: self.slot_waiters.clone(),
             next_order: self.next_order.clone(),
@@ -350,6 +355,7 @@ impl<C, ID> Default for MultiplexPool<C, ID> {
             next_seq: Arc::new(AtomicU64::new(0)),
             reaper,
             notify: Arc::new(Notify::new()),
+            capacity_changes: Arc::new(AtomicU64::new(0)),
             waiting: Arc::new(AtomicUsize::new(0)),
             slot_waiters: Arc::new(WaitQueue::new()),
             next_order: Arc::new(AtomicU64::new(0)),
@@ -651,8 +657,19 @@ where
     /// without an admission to ask, out of `bucket` into `swept`. Idle ones past
     /// it with an admission stay: their admission is asked once the lock is
     /// released.
+    ///
+    /// A bucket swept [`Clean`] is not swept again while it stays so: the
+    /// looks of a saturated id sweep it once, not once each.
     fn sweep_bucket(&self, bucket: &mut IdBucket<C, ID>, swept: &mut Swept<C, ID>) {
         let now = now_monotonic_nanos();
+        // Read before the sweep: a change during it is swept for again.
+        let changes = self.capacity_changes.load(Ordering::Acquire);
+        if let Some(clean) = bucket.clean_at(changes, now) {
+            swept.next_expiry = swept.next_expiry.min(clean.until);
+            return;
+        }
+        let asked = swept.expiring.len();
+        let mut next_expiry = u64::MAX;
         bucket.retain(|conn| {
             let gone = if Self::is_broken(conn) || conn.is_drained() {
                 conn.retire();
@@ -660,7 +677,7 @@ where
             } else {
                 match self.expiry(conn) {
                     Some(at) if at > now => {
-                        swept.next_expiry = swept.next_expiry.min(at);
+                        next_expiry = next_expiry.min(at);
                         false
                     }
                     Some(_) if conn.admission.is_some() => {
@@ -677,6 +694,14 @@ where
             }
             !gone
         });
+        swept.next_expiry = swept.next_expiry.min(next_expiry);
+        // A connection busy now is idle past the timeout no sooner than this.
+        let until = self
+            .idle_timeout
+            .map_or(u64::MAX, |timeout| now.saturating_add(nanos(timeout)))
+            .min(next_expiry);
+        // Expiring connections are asked by every look until they are gone.
+        bucket.clean = (swept.expiring.len() == asked).then_some(Clean { changes, until });
     }
 
     /// Finish a sweep without the storage lock: retire the expiring connections
@@ -1258,16 +1283,23 @@ where
             let mut left = false;
             let mut stored = false;
             let mut room = false;
+            // Read before the scan: a change during it is scanned for again.
+            let changes = self.capacity_changes.load(Ordering::Acquire);
             for lane in bucket.request_lanes_mut(lanes) {
                 stored |= !lane.conns.is_empty();
                 if !lane.waiters.admits(None) {
                     left |= group.is(lane);
                     continue;
                 }
-                room |= lane
-                    .conns
-                    .iter()
-                    .any(|conn| conn.has_capacity(self.max_concurrent_streams));
+                let cap = self.max_concurrent_streams;
+                if lane.spares_scan(changes, cap) {
+                    continue;
+                }
+                if lane.conns.iter().any(|conn| conn.has_capacity(cap)) {
+                    room = true;
+                } else {
+                    lane.found_full(changes, cap);
+                }
             }
             if !room {
                 return (Snapshot::new(), stored, left);
@@ -2172,6 +2204,7 @@ where
             lane_waiters: Mutex::new(None),
             waiting: self.waiting.clone(),
             notify: self.notify.clone(),
+            capacity_changes: self.capacity_changes.clone(),
             slot_waiters: self.slot_waiters.clone(),
             id_evictors,
             last_idle: AtomicInstant::now(),
