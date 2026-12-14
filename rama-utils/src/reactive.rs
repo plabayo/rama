@@ -189,6 +189,11 @@ impl fmt::Debug for ChangeSignal {
 /// a leave never interleave: a waker must not call back into the queue, and an
 /// async runtime's does not.
 ///
+/// Wakes handed out faster than their waiters look leave woken waiters at the
+/// front: the queue counts them, so a wake starts behind them instead of
+/// passing each one again. A waiter spends its wakes through
+/// [`Self::spend`], which keeps that count right.
+///
 /// Capacity several queues contend for goes to the oldest of their fronts: a
 /// party leaving it to an older waiter of another queue [gives way](Self::give_way)
 /// to it.
@@ -199,7 +204,11 @@ pub struct WaitQueue {
 
 #[derive(Default)]
 struct Queued {
+    /// In arrival order: sorted by [`Party::order`].
     waiters: VecDeque<Waiter>,
+    /// This many waiters at the front hold a wake: a lower bound, as a waiter
+    /// behind them may hold one too.
+    woken: usize,
     /// Parties that gave way to a waiter here, and their queues.
     gave_way: Vec<GaveWay>,
 }
@@ -231,6 +240,7 @@ impl WaitQueue {
     pub fn push(&self, waiter: &Waiter) {
         {
             let mut queue = self.queue.lock();
+            let queue = &mut *queue;
             let waiters = &mut queue.waiters;
             // Mostly the back: a party queuing late goes ahead of younger ones.
             let at = waiters
@@ -239,6 +249,7 @@ impl WaitQueue {
                 .map_or(0, |at| at + 1);
             waiters.insert(at, waiter.clone());
             self.len.store(waiters.len(), Ordering::Relaxed);
+            queue.woken = queue.woken.min(at);
         }
         // Pairs with the fence in `wake_*`: see the type's docs.
         fence(Ordering::SeqCst);
@@ -254,13 +265,15 @@ impl WaitQueue {
     pub fn remove(&self, waiter: &Waiter) -> usize {
         let (held, gave_way) = {
             let mut queue = self.queue.lock();
-            // Mostly the front: served waiters leave in arrival order.
-            let Some(at) = queue.waiters.iter().position(|queued| queued.is(waiter)) else {
+            let order = waiter.party.order;
+            let Some(at) = queue.position(waiter) else {
                 return 0;
             };
             queue.waiters.remove(at);
             self.len.store(queue.waiters.len(), Ordering::Relaxed);
-            let order = waiter.party.order;
+            if at < queue.woken {
+                queue.woken -= 1;
+            }
             let gave_way: SmallVec<[WeakWaiter; 2]> = queue
                 .gave_way
                 .extract_if(.., |gave| gave.to == order)
@@ -417,16 +430,22 @@ impl WaitQueue {
         if self.is_empty() {
             return false;
         }
-        let queue = self.queue.lock();
-        let Some(front) = queue.waiters.front() else {
+        let mut queue = self.queue.lock();
+        let Queued { waiters, woken, .. } = &mut *queue;
+        let Some(front) = waiters.front() else {
             return false;
         };
-        queue
-            .waiters
-            .iter()
-            .find(|waiter| !waiter.is_woken())
-            .unwrap_or(front)
-            .wake();
+        let unwoken = waiters
+            .range(*woken..)
+            .position(|waiter| !waiter.is_woken())
+            .map(|behind| *woken + behind);
+        if let Some(at) = unwoken {
+            waiters[at].wake();
+            *woken = at + 1;
+        } else {
+            *woken = waiters.len();
+            front.wake();
+        }
         true
     }
 
@@ -437,18 +456,25 @@ impl WaitQueue {
         if n == 0 || self.is_empty() {
             return false;
         }
-        let queue = self.queue.lock();
-        let Some(front) = queue.waiters.front() else {
+        let mut queue = self.queue.lock();
+        let Queued { waiters, woken, .. } = &mut *queue;
+        let Some(front) = waiters.front() else {
             return false;
         };
         let mut left = n;
-        for waiter in queue.waiters.iter().filter(|waiter| !waiter.is_woken()) {
+        let from = *woken;
+        for (behind, waiter) in waiters.range(from..).enumerate() {
+            if waiter.is_woken() {
+                continue;
+            }
             if left == 0 {
+                *woken = from + behind;
                 return true;
             }
             waiter.wake();
             left -= 1;
         }
+        *woken = waiters.len();
         if left > 0 {
             front.wake_by(left);
         }
@@ -461,11 +487,45 @@ impl WaitQueue {
         if self.is_empty() {
             return false;
         }
-        let queue = self.queue.lock();
+        let mut queue = self.queue.lock();
         for waiter in &queue.waiters {
             waiter.wake();
         }
+        queue.woken = queue.waiters.len();
         !queue.waiters.is_empty()
+    }
+
+    /// The look of `waiter` begun at `seen` found nothing: the wakes it
+    /// answered are spent, a wake since keeps the waiter woken.
+    pub fn spend(&self, waiter: &Waiter, seen: Wakes) {
+        waiter.spend(seen);
+        if waiter.is_woken() {
+            return;
+        }
+        // A wake counts under this lock: it sees the spend or the lower count.
+        let mut queue = self.queue.lock();
+        if queue.woken > 0 {
+            let order = waiter.party.order;
+            let at = queue
+                .waiters
+                .partition_point(|queued| queued.party.order < order);
+            queue.woken = queue.woken.min(at);
+        }
+    }
+}
+
+impl Queued {
+    /// Where `waiter` queues, by a search of its arrival order.
+    fn position(&self, waiter: &Waiter) -> Option<usize> {
+        let order = waiter.party.order;
+        let first = self
+            .waiters
+            .partition_point(|queued| queued.party.order < order);
+        self.waiters
+            .range(first..)
+            .take_while(|queued| queued.party.order == order)
+            .position(|queued| queued.is(waiter))
+            .map(|behind| first + behind)
     }
 }
 
@@ -709,9 +769,8 @@ impl Waiter {
         }
     }
 
-    /// The look begun at `seen` found nothing: the wakes it answered are
-    /// spent, a wake since keeps the waiter woken.
-    pub fn spend(&self, seen: Wakes) {
+    /// See [`WaitQueue::spend`].
+    fn spend(&self, seen: Wakes) {
         self.counters().spent.store(seen.wakes, Ordering::Relaxed);
     }
 
@@ -1043,7 +1102,7 @@ mod loom_tests {
             let seen = waiter.wakes();
             let found = capacity.load(Ordering::Acquire);
             if found == 0 {
-                waiter.spend(seen);
+                queue.spend(&waiter, seen);
             }
             releaser.join().unwrap();
             assert!(
@@ -1073,7 +1132,7 @@ mod loom_tests {
             let seen = waiter.wakes();
             let found = capacity.load(Ordering::Acquire);
             if found == 0 {
-                waiter.spend(seen);
+                queue.spend(&waiter, seen);
             }
             changer.join().unwrap();
             assert!(
@@ -1378,16 +1437,16 @@ mod tests {
         assert!(first.is_woken() && !second.is_woken() && queue.front_is_woken());
         queue.wake_one();
         assert!(second.is_woken() && queue.admits(Some(&second)));
-        first.spend(first.wakes());
+        queue.spend(&first, first.wakes());
         assert!(!queue.front_is_woken(), "only the front counts");
-        second.spend(second.wakes());
+        queue.spend(&second, second.wakes());
         assert!(queue.wake_all());
         assert!(first.is_woken() && second.is_woken());
         // Both hold a wake: the next unit goes to the first, whose look may
         // have begun before it.
         let seen = first.wakes();
         assert!(queue.wake_one());
-        first.spend(seen);
+        queue.spend(&first, seen);
         assert!(first.is_woken(), "a wake during a look is not spent by it");
         assert_eq!(queue.remove(&first), 1);
         assert_eq!(queue.remove(&second), 1);
@@ -1555,7 +1614,7 @@ mod tests {
         queue.push(&waiter);
         for _ in 0..3 {
             assert!(queue.wake_many(usize::MAX));
-            waiter.spend(waiter.wakes());
+            queue.spend(&waiter, waiter.wakes());
         }
         assert_eq!(queue.remove(&waiter), 0, "nothing held, no turn given");
     }
@@ -1632,11 +1691,11 @@ mod tests {
         assert!(queue.wake_many(usize::MAX / 2));
         let seen = waiter.wakes();
         assert!(queue.wake_one());
-        waiter.spend(seen);
+        queue.spend(&waiter, seen);
         assert!(waiter.is_woken(), "the wake after the look");
         let seen = waiter.wakes();
         assert!(queue.wake_many(usize::MAX));
-        waiter.spend(seen);
+        queue.spend(&waiter, seen);
         assert!(waiter.is_woken(), "a batch after the look");
     }
 
@@ -1686,7 +1745,7 @@ mod tests {
             .store(usize::MAX - 1, Ordering::Relaxed);
         let seen = waiter.wakes();
         assert!(queue.wake_one());
-        waiter.spend(seen);
+        queue.spend(&waiter, seen);
         assert!(waiter.is_woken(), "the wake after the look");
     }
 
@@ -1708,7 +1767,7 @@ mod tests {
         let waiter = Party::new(0).waiter();
         queue.push(&waiter);
         assert!(queue.wake_many(usize::MAX));
-        waiter.spend(waiter.wakes());
+        queue.spend(&waiter, waiter.wakes());
         assert!(!waiter.is_woken());
         assert!(queue.wake_many(usize::MAX));
         assert_eq!(
@@ -1730,7 +1789,7 @@ mod tests {
         assert!(theirs.give_way(1, &giver));
         let seen = giver.wakes();
         theirs.remove(&older);
-        giver.spend(seen);
+        ours.spend(&giver, seen);
         assert!(giver.is_woken(), "the turn handed back after the look");
     }
 
@@ -1759,7 +1818,7 @@ mod tests {
         assert!(theirs.wake_one(), "a unit before its look");
         let seen = front.wakes();
         assert!(theirs.give_way(1, &giver), "during its look");
-        front.spend(seen);
+        theirs.spend(&front, seen);
         assert!(front.is_woken(), "it looks again at what it was left");
     }
 
@@ -1843,5 +1902,44 @@ mod tests {
         let mut w = r.watch();
         r.set(3);
         assert_eq!(w.changed().await, Some(3));
+    }
+    #[test]
+    fn a_wake_finds_the_first_waiter_without_one_behind_woken_ones() {
+        let queue = WaitQueue::new();
+        let [first, second, third] = [0, 1, 2].map(|order| Party::new(order).waiter());
+        queue.push(&second);
+        queue.push(&third);
+        queue.wake_one();
+        assert!(second.is_woken() && !third.is_woken());
+        // Queuing late, ahead of a woken waiter.
+        queue.push(&first);
+        queue.wake_one();
+        assert!(first.is_woken() && !third.is_woken());
+        // A look that found nothing: the next unit is the second's again.
+        queue.spend(&second, second.wakes());
+        queue.wake_one();
+        assert!(second.is_woken() && !third.is_woken());
+        // A woken waiter leaving moves those behind it up.
+        assert_eq!(queue.remove(&first), 1);
+        queue.wake_one();
+        assert!(third.is_woken());
+        queue.spend(&third, third.wakes());
+        assert!(queue.wake_many(2));
+        assert!(third.is_woken() && second.held() == 2);
+    }
+
+    #[test]
+    fn waiters_of_one_order_leave_each_on_its_own() {
+        let queue = WaitQueue::new();
+        let [first, second] = [Party::new(7).waiter(), Party::new(7).waiter()];
+        queue.push(&first);
+        queue.push(&second);
+        assert_eq!(queue.remove(&second), 0);
+        queue.wake_one();
+        assert!(first.is_woken() && !second.is_woken());
+        assert_eq!(queue.remove(&first), 1);
+        // Gone from the queue: its spend leaves the queue as it is.
+        queue.spend(&first, first.wakes());
+        assert!(queue.is_empty() && !queue.wake_one());
     }
 }

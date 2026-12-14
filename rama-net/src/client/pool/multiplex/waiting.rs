@@ -213,7 +213,7 @@ impl Waiting {
     pub(super) fn end_fruitless_look(&mut self) {
         for place in self.places.iter().filter(|place| place.looked) {
             if let Some(seen) = place.seen {
-                place.waiter.spend(seen);
+                place.queue.spend(&place.waiter, seen);
             }
         }
         let emptied = self.leave_where(|place| !place.looked);
