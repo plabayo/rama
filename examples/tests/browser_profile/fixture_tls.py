@@ -2,13 +2,14 @@
 
 import base64
 import hashlib
+import ipaddress
 import subprocess
 
 
-def fixture_certificate(root, names=()):
+def fixture_certificate(root, names=(), *, addresses=()):
     """Return a server key, server certificate, fixture CA and Chromium SPKI.
 
-    The certificate covers localhost, 127.0.0.1 and any extra DNS `names`.
+    The certificate covers localhost, 127.0.0.1 and any extra DNS names or IP addresses.
     """
     key, certificate = root / "key.pem", root / "cert.pem"
     ca_key, ca = root / "ca-key.pem", root / "ca.pem"
@@ -20,6 +21,7 @@ def fixture_certificate(root, names=()):
         "keyUsage=critical,digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth\n"
         "subjectAltName=DNS:localhost,IP:127.0.0.1"
+        + "".join(f",IP:{ipaddress.ip_address(ip)}" for ip in addresses)
         + "".join(f",DNS:{name}" for name in names) + "\n"
     )
     commands = [

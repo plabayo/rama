@@ -1,0 +1,7 @@
+ios/*.xcodeproj/
+ios/Generated/
+ios/build/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/local.properties

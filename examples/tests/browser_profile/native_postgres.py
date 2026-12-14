@@ -15,7 +15,7 @@ from disposable_postgres import isolated_environment
 
 
 def create_database(environment, name):
-    if name not in ("rama_fp_capture", "rama_fp_replay"):
+    if name not in ("rama_fp_capture", "rama_fp_replay", "rama_fp_http1"):
         raise ValueError("unexpected fixture database")
     fields = dict(part.split("=", 1) for part in shlex.split(
         environment["RAMA_BROWSER_CAPTURE_DATABASE_URL"]))
@@ -28,7 +28,7 @@ def create_database(environment, name):
     )
 
 
-def run(command, environment=None):
+def run(command, environment=None, *, timeout=300):
     parent = environment if environment is not None else os.environ
     previous, child, result = {}, None, None
 
@@ -69,7 +69,7 @@ def run(command, environment=None):
                 "dbname=rama_fp_capture", "dbname=postgres"))
             create_database(bootstrap, "rama_fp_capture")
             child = subprocess.Popen(command, env=env, start_new_session=True)
-            result = child.wait(timeout=300)
+            result = child.wait(timeout=timeout)
             return result if result >= 0 else 128 - result
         except InterruptedError as error:
             return 128 + error.args[0]
