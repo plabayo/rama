@@ -11,7 +11,7 @@ const LABEL_PREFIX: &str = "ua_";
 /// Parses `ua_<word>` username labels into a [`UserAgent`] that selects the
 /// profile [`ProfileEmulateLayer`] emulates.
 ///
-/// Each label names a browser, platform or device, as the User-Agent
+/// Each label names a client, platform or device, as the User-Agent
 /// classifier reads them: `john-ua_chrome-ua_macos` selects Chrome on macOS and
 /// `john-ua_mobile` any mobile profile. Without such labels no [`UserAgent`] is
 /// inserted and selection stays unrestricted. A word that names no class, or
@@ -128,6 +128,24 @@ mod tests {
             ext.get_ref::<UserAgent>().cloned(),
             ext.get_ref::<ProxyFilter>().cloned(),
         ))
+    }
+
+    #[test]
+    fn native_clients_round_trip_with_and_without_device_labels() {
+        for kind in [
+            UserAgentKind::OkHttp,
+            UserAgentKind::Dalvik,
+            UserAgentKind::Cronet,
+            UserAgentKind::UrlSession,
+            UserAgentKind::Alamofire,
+        ] {
+            for suffix in ["", "-ua_mobile"] {
+                let name = format!("john-ua_{}{suffix}", kind.as_str());
+                let ua = parse(&name).unwrap().1.unwrap();
+                assert_eq!(ua.ua_kind(), Some(kind));
+                assert_eq!(ua.ua_version(), None);
+            }
+        }
     }
 
     #[test]

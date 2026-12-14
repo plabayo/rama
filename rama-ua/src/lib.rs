@@ -34,6 +34,9 @@
 //! - All _Chromium_ User Agents are classified as [`UserAgentKind::Chromium`] (including _Google Chrome_);
 //! - All _Firefox_ User Agents are classified as [`UserAgentKind::Firefox`];
 //! - All _Safari_ User Agents are classified as [`UserAgentKind::Safari`];
+//! - Native product tokens identify Dalvik, OkHttp, Cronet, CFNetwork
+//!   ([`UserAgentKind::UrlSession`]) and Alamofire. Alamofire shares
+//!   [`HttpAgent::UrlSession`] with the native Apple client.
 //!
 //! The only [`Platform`](PlatformKind)s recognised are [`Windows`](PlatformKind::Windows),
 //! [`MacOS`](PlatformKind::MacOS), [`Linux`](PlatformKind::Linux),

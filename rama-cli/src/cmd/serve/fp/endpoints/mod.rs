@@ -255,6 +255,11 @@ pub(super) async fn get_report(
     if query.h3_probe.is_some() || super::storage::is_speculative(&parts.headers) {
         state.storage = None;
     }
+    let protocol = match parts.version {
+        rama::http::Version::HTTP_3 => "h3",
+        rama::http::Version::HTTP_2 => "h2",
+        _ => "h1",
+    };
     let connection_only = query.connection_only == Some(1);
     let ech_accepted = match ServerClientHellos::from_extensions(&parts.extensions).ech_accepted() {
         Some(true) => "true",
@@ -274,24 +279,27 @@ pub(super) async fn get_report(
     .await
     .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response())?;
 
-    Ok(page(
-        "Fingerprint Report",
-        (
-            (!connection_only).then(|| script!(src = "/assets/script.js")),
-            meta!(name = "rama-ech-accepted", content = ech_accepted),
-            meta!(
-                name = "rama-h3-probe",
-                content = if state.probe_http3 {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
+    Ok((
+        [("x-rama-protocol", protocol)],
+        page(
+            "Fingerprint Report",
+            (
+                (!connection_only).then(|| script!(src = "/assets/script.js")),
+                meta!(name = "rama-ech-accepted", content = ech_accepted),
+                meta!(
+                    name = "rama-h3-probe",
+                    content = if state.probe_http3 {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ),
+                site_probes.map(|content| meta!(name = "rama-fp-sites", content = content)),
             ),
-            site_probes.map(|content| meta!(name = "rama-fp-sites", content = content)),
+            report_body(None::<&str>, sections),
         ),
-        report_body(None::<&str>, sections),
     )
-    .into_response())
+        .into_response())
 }
 
 /// The other hosts this page probes, as JSON for `script.js`; a probe host links to none.

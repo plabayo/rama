@@ -389,3 +389,90 @@ fn test_parse_happy_uas() {
         assert_eq!(ua.platform(), test_case.platform, "UA: {}", test_case.ua);
     }
 }
+
+#[test]
+fn app_products() {
+    for (header, kind, major, http) in [
+        ("okhttp/4.12.0", UserAgentKind::OkHttp, 4, HttpAgent::OkHttp),
+        (
+            "Dalvik/2.1.0 (Linux; Android 15)",
+            UserAgentKind::Dalvik,
+            2,
+            HttpAgent::Dalvik,
+        ),
+        (
+            "App/1 CFNetwork/1568.1 Darwin/23.1",
+            UserAgentKind::UrlSession,
+            1568,
+            HttpAgent::UrlSession,
+        ),
+        (
+            "App/1 (iOS 18.0) Alamofire/5.10.2",
+            UserAgentKind::Alamofire,
+            5,
+            HttpAgent::UrlSession,
+        ),
+        (
+            "App/1 (Linux; Android 15) Cronet/119.0",
+            UserAgentKind::Cronet,
+            119,
+            HttpAgent::Cronet,
+        ),
+    ] {
+        let ua = UserAgent::new(header);
+        assert_eq!(ua.ua_kind(), Some(kind));
+        assert_eq!(ua.ua_version(), Some(major));
+        assert_eq!(ua.http_agent(), Some(http));
+        assert_eq!(
+            ua.tls_agent(),
+            (kind == UserAgentKind::Cronet).then_some(TlsAgent::Boringssl)
+        );
+        assert_eq!(kind.as_str().parse::<UserAgentKind>().unwrap(), kind);
+        assert_eq!(http.as_str().parse::<HttpAgent>().unwrap(), http);
+    }
+    for header in [
+        "okhttp/4.12.0",
+        "RamaFP/1 CFNetwork/3860.100.1 Darwin/25.5.0",
+    ] {
+        assert_eq!(UserAgent::new(header).platform(), None);
+    }
+    let unknown = UserAgent::new("okhttp/unknown");
+    assert_eq!(unknown.ua_kind(), Some(UserAgentKind::OkHttp));
+    assert_eq!(unknown.ua_version(), None);
+    assert_eq!(UserAgent::new("NotOkHttp/1").ua_kind(), None);
+    assert_eq!(
+        UserAgent::new("Dalvik/2.1.0 (Linux; U; Android 14; Chromebook Build/X)").ua_kind(),
+        Some(UserAgentKind::Dalvik)
+    );
+    let simulator = UserAgent::new("RamaFP/1 CFNetwork/1410.0.3 Darwin/22.6.0 (x86_64)");
+    assert_eq!(simulator.ua_kind(), Some(UserAgentKind::UrlSession));
+    assert_eq!(simulator.platform(), None);
+    for app in [
+        "MobileBanking",
+        "PhonePe",
+        "DesktopSync",
+        "Kiosk",
+        "Macys",
+        "AndroidAuthority",
+        "WindowsCentral",
+        "LinuxAcademy",
+    ] {
+        let ua = UserAgent::new(format!("{app}/3 CFNetwork/1568.1 Darwin/23.1.0"));
+        assert_eq!(ua.ua_kind(), Some(UserAgentKind::UrlSession));
+        assert_eq!(ua.device(), None);
+        assert_eq!(ua.platform(), None);
+    }
+    assert_eq!(UserAgent::new("Kiosk/1 okhttp/4.12.0").platform(), None);
+    assert_eq!(
+        UserAgent::new("Kiosk/1 (Android 15) Cronet/143.0").platform(),
+        Some(PlatformKind::Android)
+    );
+    assert_eq!(
+        UserAgent::new("Macys/1 (iOS 18.6) Alamofire/5.12.2").platform(),
+        Some(PlatformKind::IOS)
+    );
+    assert_eq!(
+        UserAgent::new("curl/8.0 okhttp/3.14.9 extra/1 more/2").ua_kind(),
+        Some(UserAgentKind::OkHttp)
+    );
+}

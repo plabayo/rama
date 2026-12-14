@@ -123,6 +123,10 @@ impl UserAgent {
             Some(HttpAgent::Chromium) => Some(UserAgentKind::Chromium),
             Some(HttpAgent::Safari) => Some(UserAgentKind::Safari),
             Some(HttpAgent::Firefox) => Some(UserAgentKind::Firefox),
+            Some(HttpAgent::Dalvik) => Some(UserAgentKind::Dalvik),
+            Some(HttpAgent::OkHttp) => Some(UserAgentKind::OkHttp),
+            Some(HttpAgent::Cronet) => Some(UserAgentKind::Cronet),
+            Some(HttpAgent::UrlSession) => Some(UserAgentKind::UrlSession),
             Some(HttpAgent::Preserve) => None,
             None => match &self.data {
                 UserAgentData::Standard {
@@ -172,6 +176,10 @@ impl UserAgent {
                     UserAgentKind::Chromium => HttpAgent::Chromium,
                     UserAgentKind::Firefox => HttpAgent::Firefox,
                     UserAgentKind::Safari => HttpAgent::Safari,
+                    UserAgentKind::Dalvik => HttpAgent::Dalvik,
+                    UserAgentKind::OkHttp => HttpAgent::OkHttp,
+                    UserAgentKind::Cronet => HttpAgent::Cronet,
+                    UserAgentKind::Alamofire | UserAgentKind::UrlSession => HttpAgent::UrlSession,
                 }),
                 UserAgentData::Platform(_) | UserAgentData::Device(_) | UserAgentData::Unknown => {
                     None
@@ -189,7 +197,11 @@ impl UserAgent {
             Some(agent) => Some(agent),
             None => match &self.data {
                 UserAgentData::Standard { info, .. } => Some(match info.kind {
-                    UserAgentKind::Chromium => TlsAgent::Boringssl,
+                    UserAgentKind::Chromium | UserAgentKind::Cronet => TlsAgent::Boringssl,
+                    UserAgentKind::Dalvik
+                    | UserAgentKind::OkHttp
+                    | UserAgentKind::Alamofire
+                    | UserAgentKind::UrlSession => return None,
                     UserAgentKind::Firefox => TlsAgent::Nss,
                     UserAgentKind::Safari => TlsAgent::Rustls,
                 }),
@@ -218,6 +230,16 @@ pub enum UserAgentKind {
     Firefox,
     /// Safari Browser
     Safari,
+    /// Dalvik HTTP client.
+    Dalvik,
+    /// OkHttp HTTP client.
+    OkHttp,
+    /// Cronet HTTP client.
+    Cronet,
+    /// UrlSession HTTP client.
+    UrlSession,
+    /// Alamofire HTTP client.
+    Alamofire,
 }
 
 impl UserAgentKind {
@@ -227,6 +249,11 @@ impl UserAgentKind {
             Self::Chromium => "Chromium",
             Self::Firefox => "Firefox",
             Self::Safari => "Safari",
+            Self::Dalvik => "Dalvik",
+            Self::OkHttp => "OkHttp",
+            Self::Cronet => "Cronet",
+            Self::UrlSession => "UrlSession",
+            Self::Alamofire => "Alamofire",
         }
     }
 }
@@ -246,6 +273,11 @@ impl FromStr for UserAgentKind {
                 "chromium" => Ok(Self::Chromium),
                 "firefox" => Ok(Self::Firefox),
                 "safari" => Ok(Self::Safari),
+                "dalvik" => Ok(Self::Dalvik),
+                "okhttp" => Ok(Self::OkHttp),
+                "cronet" => Ok(Self::Cronet),
+                "urlsession" => Ok(Self::UrlSession),
+                "alamofire" => Ok(Self::Alamofire),
                 _ => Err(BoxError::from_static_str("invalid user agent kind").context_str_field("str", s)),
             }
         }
@@ -367,6 +399,14 @@ pub enum HttpAgent {
     Firefox,
     /// Safari also has its own http implementation
     Safari,
+    /// Dalvik HTTP client.
+    Dalvik,
+    /// OkHttp HTTP client.
+    OkHttp,
+    /// Cronet HTTP client.
+    Cronet,
+    /// UrlSession HTTP client.
+    UrlSession,
     /// Preserve the incoming Http Agent as much as possible.
     ///
     /// For emulators this means that emulators will aim to have a
@@ -381,6 +421,10 @@ impl HttpAgent {
             Self::Chromium => "Chromium",
             Self::Firefox => "Firefox",
             Self::Safari => "Safari",
+            Self::Dalvik => "Dalvik",
+            Self::OkHttp => "OkHttp",
+            Self::Cronet => "Cronet",
+            Self::UrlSession => "UrlSession",
             Self::Preserve => "Preserve",
         }
     }
@@ -403,6 +447,10 @@ impl FromStr for HttpAgent {
                 "chrome" | "chromium" => Ok(Self::Chromium),
                 "Firefox" => Ok(Self::Firefox),
                 "Safari" => Ok(Self::Safari),
+                "dalvik" => Ok(Self::Dalvik),
+                "okhttp" => Ok(Self::OkHttp),
+                "cronet" => Ok(Self::Cronet),
+                "urlsession" => Ok(Self::UrlSession),
                 "preserve" => Ok(Self::Preserve),
                 _ => Err(BoxError::from_static_str("invalid http agent").context_str_field("str", s)),
             }
