@@ -40,7 +40,10 @@ use crate::{
 };
 
 #[cfg(feature = "socks5")]
-use crate::proxy::socks5::{Socks5ConnectProxyConnector, Socks5ConnectProxyConnectorLayer};
+use crate::proxy::socks5::{
+    Socks5ConnectProxyConnector, Socks5ConnectProxyConnectorLayer,
+    Socks5UdpAssociateProxyConnector, Socks5UdpAssociateProxyConnectorLayer,
+};
 
 #[cfg(any(feature = "rustls", feature = "boring"))]
 use rama_tls::client::TlsClientConfig;
@@ -673,6 +676,7 @@ pub struct ProxyMethodBuilder<
     Socks = ProxyMethodNotEnabled<T>,
     Connect = ProxyMethodNotEnabled<C>,
     ConnectUdp = ProxyConnectUdpNotEnabled<C, B>,
+    SocksUdp = ProxyMethodNotEnabled<T>,
     Forward = ProxyMethodNotEnabled<C>,
 > {
     stream: T,
@@ -681,6 +685,7 @@ pub struct ProxyMethodBuilder<
     socks: Socks,
     connect: Connect,
     connect_udp: ConnectUdp,
+    socks_udp: SocksUdp,
     forward: Forward,
     extensions_transfer: SharedExtensionsTransfer,
     _phantom: PhantomData<fn() -> B>,
@@ -789,6 +794,7 @@ impl<T, C, B> ProxyMethodBuilder<T, C, B> {
             scope,
             socks: ProxyMethodNotEnabled::SOCKS5,
             connect: ProxyMethodNotEnabled::HTTP_CONNECT,
+            socks_udp: ProxyMethodNotEnabled::SOCKS5_UDP_ASSOCIATE,
             forward: ProxyMethodNotEnabled::HTTP_FORWARD,
             extensions_transfer: DefaultExtensionsTransfer::new().into_shared(),
             _phantom: PhantomData,
@@ -808,9 +814,8 @@ impl<T, C, B> ProxyMethodBuilder<T, C, B> {
         }
     }
 
-    /// Support every proxy protocol this build of rama has, with its defaults: SOCKS5
-    /// (`socks5` feature), HTTP CONNECT and forwarding, and CONNECT-UDP (`masque` and
-    /// `quic` features). Pick a subset with `with_socks5`, `with_http_connect`,
+    /// Every proxy method this build of rama has, with its defaults. Pick a subset with
+    /// `with_socks5_connect`, `with_socks5_udp_associate`, `with_http_connect`,
     /// `with_http_forward` and `with_http_connect_udp`.
     pub fn with_all_proxy_protocols(
         self,
@@ -821,6 +826,7 @@ impl<T, C, B> ProxyMethodBuilder<T, C, B> {
         ProxySocksMethod<T>,
         HttpConnectProxyConnector<ProxyDialer<C>, ProxyRequestBody<B>>,
         ProxyConnectUdpMethod<C, B>,
+        ProxySocks5UdpMethod<T>,
         HttpForwardProxyConnector<ProxyDialer<C>>,
     >
     where
@@ -828,7 +834,7 @@ impl<T, C, B> ProxyMethodBuilder<T, C, B> {
         C: Clone,
     {
         #[cfg(feature = "socks5")]
-        let builder = self.with_socks5();
+        let builder = self.with_socks5_connect().with_socks5_udp_associate();
         #[cfg(not(feature = "socks5"))]
         let builder = self;
         let builder = builder.with_http_connect();
@@ -838,14 +844,14 @@ impl<T, C, B> ProxyMethodBuilder<T, C, B> {
     }
 }
 
-impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
-    ProxyMethodBuilder<T, C, B, Socks, Connect, ConnectUdp, Forward>
+impl<T, C, B, Socks, Connect, ConnectUdp, SocksUdp, Forward>
+    ProxyMethodBuilder<T, C, B, Socks, Connect, ConnectUdp, SocksUdp, Forward>
 {
     #[cfg(feature = "socks5")]
     #[cfg_attr(docsrs, doc(cfg(feature = "socks5")))]
     /// Reach the origin of a `socks5://` or `socks5h://` route over a stream its proxy
-    /// opens for it.
-    pub fn with_socks5(
+    /// opens for it with CONNECT.
+    pub fn with_socks5_connect(
         self,
     ) -> ProxyMethodBuilder<
         T,
@@ -854,6 +860,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
         Socks5ConnectProxyConnector<ProxyDialer<T>>,
         Connect,
         ConnectUdp,
+        SocksUdp,
         Forward,
     >
     where
@@ -863,6 +870,32 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
             .with_extensions_transfer(self.extensions_transfer.clone())
             .into_layer(self.stream.clone());
         self.with_socks(socks)
+    }
+
+    #[cfg(feature = "socks5")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "socks5")))]
+    /// Reach the origin of a `socks5://` or `socks5h://` route with the datagrams its proxy
+    /// relays with UDP ASSOCIATE ([RFC 1928] §7).
+    ///
+    /// [RFC 1928]: https://datatracker.ietf.org/doc/html/rfc1928
+    pub fn with_socks5_udp_associate(
+        self,
+    ) -> ProxyMethodBuilder<
+        T,
+        C,
+        B,
+        Socks,
+        Connect,
+        ConnectUdp,
+        Socks5UdpAssociateProxyConnector<ProxyDialer<T>>,
+        Forward,
+    >
+    where
+        T: Clone,
+    {
+        let socks_udp =
+            Socks5UdpAssociateProxyConnectorLayer::default().into_layer(self.stream.clone());
+        self.with_socks_udp(socks_udp)
     }
 
     /// Open a tunnel to the origin over an HTTP proxy with CONNECT.
@@ -875,6 +908,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
         Socks,
         HttpConnectProxyConnector<ProxyDialer<C>, ProxyRequestBody<B>>,
         ConnectUdp,
+        SocksUdp,
         Forward,
     >
     where
@@ -894,7 +928,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
     /// [RFC 9298]: https://datatracker.ietf.org/doc/html/rfc9298
     pub fn with_http_connect_udp(
         self,
-    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, ProxyConnectUdpMethod<C, B>, Forward>
+    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, ProxyConnectUdpMethod<C, B>, SocksUdp, Forward>
     where
         C: Clone,
     {
@@ -918,6 +952,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
         Socks,
         Connect,
         ConnectUdp,
+        SocksUdp,
         HttpForwardProxyConnector<ProxyDialer<C>>,
     >
     where
@@ -928,15 +963,21 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
     }
 
     /// The [`ProxyConnector`] of the methods enabled so far.
-    pub fn build(self) -> ProxyConnector<Socks, Connect, ConnectUdp, Forward> {
-        ProxyConnector::from_methods(self.socks, self.connect, self.connect_udp, self.forward)
+    pub fn build(self) -> ProxyConnector<Socks, Connect, ConnectUdp, SocksUdp, Forward> {
+        ProxyConnector::from_methods(
+            self.socks,
+            self.connect,
+            self.connect_udp,
+            self.socks_udp,
+            self.forward,
+        )
     }
 
     #[cfg(feature = "socks5")]
     fn with_socks<S2>(
         self,
         socks: S2,
-    ) -> ProxyMethodBuilder<T, C, B, S2, Connect, ConnectUdp, Forward> {
+    ) -> ProxyMethodBuilder<T, C, B, S2, Connect, ConnectUdp, SocksUdp, Forward> {
         ProxyMethodBuilder {
             stream: self.stream,
             http: self.http,
@@ -944,6 +985,26 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
             socks,
             connect: self.connect,
             connect_udp: self.connect_udp,
+            socks_udp: self.socks_udp,
+            forward: self.forward,
+            extensions_transfer: self.extensions_transfer,
+            _phantom: PhantomData,
+        }
+    }
+
+    #[cfg(feature = "socks5")]
+    fn with_socks_udp<U2>(
+        self,
+        socks_udp: U2,
+    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, ConnectUdp, U2, Forward> {
+        ProxyMethodBuilder {
+            stream: self.stream,
+            http: self.http,
+            scope: self.scope,
+            socks: self.socks,
+            connect: self.connect,
+            connect_udp: self.connect_udp,
+            socks_udp,
             forward: self.forward,
             extensions_transfer: self.extensions_transfer,
             _phantom: PhantomData,
@@ -953,7 +1014,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
     fn with_connect<C2>(
         self,
         connect: C2,
-    ) -> ProxyMethodBuilder<T, C, B, Socks, C2, ConnectUdp, Forward> {
+    ) -> ProxyMethodBuilder<T, C, B, Socks, C2, ConnectUdp, SocksUdp, Forward> {
         ProxyMethodBuilder {
             stream: self.stream,
             http: self.http,
@@ -961,6 +1022,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
             socks: self.socks,
             connect,
             connect_udp: self.connect_udp,
+            socks_udp: self.socks_udp,
             forward: self.forward,
             extensions_transfer: self.extensions_transfer,
             _phantom: PhantomData,
@@ -971,7 +1033,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
     fn with_connect_udp<U2>(
         self,
         connect_udp: U2,
-    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, U2, Forward> {
+    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, U2, SocksUdp, Forward> {
         ProxyMethodBuilder {
             stream: self.stream,
             http: self.http,
@@ -979,6 +1041,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
             socks: self.socks,
             connect: self.connect,
             connect_udp,
+            socks_udp: self.socks_udp,
             forward: self.forward,
             extensions_transfer: self.extensions_transfer,
             _phantom: PhantomData,
@@ -988,7 +1051,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
     fn with_forward<F2>(
         self,
         forward: F2,
-    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, ConnectUdp, F2> {
+    ) -> ProxyMethodBuilder<T, C, B, Socks, Connect, ConnectUdp, SocksUdp, F2> {
         ProxyMethodBuilder {
             stream: self.stream,
             http: self.http,
@@ -996,6 +1059,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
             socks: self.socks,
             connect: self.connect,
             connect_udp: self.connect_udp,
+            socks_udp: self.socks_udp,
             forward,
             extensions_transfer: self.extensions_transfer,
             _phantom: PhantomData,
@@ -1003,7 +1067,7 @@ impl<T, C, B, Socks, Connect, ConnectUdp, Forward>
     }
 }
 
-impl<T, C, B, Socks, ConnectUdp, Forward>
+impl<T, C, B, Socks, ConnectUdp, SocksUdp, Forward>
     ProxyMethodBuilder<
         T,
         C,
@@ -1011,6 +1075,7 @@ impl<T, C, B, Socks, ConnectUdp, Forward>
         Socks,
         HttpConnectProxyConnector<ProxyDialer<C>, ProxyRequestBody<B>>,
         ConnectUdp,
+        SocksUdp,
         Forward,
     >
 {
@@ -1028,12 +1093,19 @@ impl<T, C, B, Socks, ConnectUdp, Forward>
 
 core::cfg_select! {
     feature = "socks5" => {
-        /// The SOCKS5 method of a [`ProxyConnector`] over the streams `T` dials.
+        /// The SOCKS5 CONNECT method of a [`ProxyConnector`] over the streams `T` dials.
         pub type ProxySocksMethod<T> = Socks5ConnectProxyConnector<ProxyDialer<T>>;
+
+        /// The SOCKS5 UDP ASSOCIATE method of a [`ProxyConnector`] over the streams `T`
+        /// dials, which carry the control connection of each association.
+        pub type ProxySocks5UdpMethod<T> = Socks5UdpAssociateProxyConnector<ProxyDialer<T>>;
     }
     _ => {
         /// SOCKS5 is not compiled into this build of rama.
         pub type ProxySocksMethod<T> = ProxyMethodNotEnabled<T>;
+
+        /// SOCKS5 is not compiled into this build of rama.
+        pub type ProxySocks5UdpMethod<T> = ProxyMethodNotEnabled<T>;
     }
 }
 
@@ -1116,6 +1188,9 @@ pub(crate) type DefaultProxyConnectMethod<T = TcpConnector, B = ResponseBody> =
 pub(crate) type DefaultProxyConnectUdpMethod<T = TcpConnector, B = ResponseBody> =
     ProxyConnectUdpMethod<DefaultProxyHttpConnector<T, B>, B>;
 
+pub(crate) type DefaultProxySocks5UdpMethod<T = TcpConnector> =
+    ProxySocks5UdpMethod<DefaultProxyStream<T>>;
+
 pub(crate) type DefaultProxyForwardMethod<T = TcpConnector, B = ResponseBody> =
     HttpForwardProxyConnector<ProxyDialer<DefaultProxyHttpConnector<T, B>>>;
 
@@ -1126,5 +1201,6 @@ pub type DefaultProxyConnector<T = TcpConnector, B = ResponseBody> = ProxyConnec
     DefaultProxySocksMethod<T>,
     DefaultProxyConnectMethod<T, B>,
     DefaultProxyConnectUdpMethod<T, B>,
+    DefaultProxySocks5UdpMethod<T>,
     DefaultProxyForwardMethod<T, B>,
 >;

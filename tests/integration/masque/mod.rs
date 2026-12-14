@@ -21,7 +21,7 @@ use rama::{
         client::{
             EasyHttpWebClient, Http3Connector, HttpConnector, HttpPooledConnector,
             HttpTransportConnector, ProxyConnectUdpMethod, ProxyConnector, ProxyServiceConnector,
-            ProxySocksMethod, masque_quic_transport,
+            ProxySocks5UdpMethod, ProxySocksMethod, masque_quic_transport,
             proxy::{HttpForwardProxyConnector, layer::HttpConnectProxyConnector},
         },
         conn::TargetHttpVersion,
@@ -43,8 +43,8 @@ use rama::{
     net::{
         address::{HostWithPort, ProxyAddress, ProxyPathTemplate, ProxyProtocol, SocketAddress},
         client::{
-            ConnectRequest, ConnectionError, ConnectorTarget, EstablishedClientConnection,
-            EstablishedProxyRoute, ProxyDialer, ProxyRoute,
+            ConnectRequest, ConnectionError, ConnectorService, ConnectorTarget,
+            EstablishedClientConnection, EstablishedProxyRoute, ProxyDialer, ProxyRoute,
         },
         mode::DnsResolveIpMode,
         proxy::IoForwardService,
@@ -108,6 +108,8 @@ use tokio::{net::UdpSocket, task::JoinHandle, time::timeout};
 
 mod cross_version;
 mod matrix;
+#[cfg(feature = "socks5")]
+mod socks5_udp;
 pub(crate) mod transparent;
 mod tunnel_resilience;
 
@@ -400,13 +402,50 @@ async fn masque_proxy_on<P>(
 where
     P: ConnectUdpPolicy,
 {
+    let stats = Arc::new(EgressSockets::default());
+    let (address, mut tasks) = masque_proxy_with_egress(
+        scope,
+        template,
+        policy,
+        h3_datagrams,
+        auth,
+        quic,
+        limits,
+        budget,
+        CountingUdpConnector(stats.clone()),
+    )
+    .await;
+    tasks.proxy = Some(stats);
+    (address, tasks)
+}
+
+/// A MASQUE proxy whose tunnels reach their target over `connector`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one fixture for every proxy variant"
+)]
+async fn masque_proxy_with_egress<P, C, S>(
+    scope: WeakScope,
+    template: Option<&ProxyPathTemplate>,
+    policy: P,
+    h3_datagrams: bool,
+    auth: ProxyAuth,
+    quic: QuicTls,
+    limits: TunnelLimits,
+    budget: Option<TunnelBudget>,
+    connector: C,
+) -> (SocketAddress, Tasks)
+where
+    P: ConnectUdpPolicy,
+    C: ConnectorService<ConnectRequest, Connection = S>,
+    S: DatagramSocket,
+{
     let requests = Arc::new(AtomicUsize::new(0));
     let counted = requests.clone();
-    let stats = Arc::new(EgressSockets::default());
     let connect_udp = ConnectUdpService::try_new(scope.clone(), template)
         .unwrap()
         .with_policy(policy)
-        .with_connector(CountingUdpConnector(stats.clone()))
+        .with_connector(connector)
         .with_limits(limits)
         .maybe_with_tunnel_budget(budget);
     // The fixtures resolve names to IPv4 loopback.
@@ -504,7 +543,6 @@ where
     let mut tasks = Tasks::new(vec![tcp_task, quic_task], Some(endpoint));
     tasks.requests = requests;
     tasks.tcp_connections = tcp_connections;
-    tasks.proxy = Some(stats);
     (address, tasks)
 }
 
@@ -539,6 +577,7 @@ type MasqueProxies = ProxyConnector<
     ProxySocksMethod<ProxyStream>,
     HttpConnectProxyConnector<ProxyDialer<MasqueProxyHttpConnector>>,
     MasqueTunnels,
+    ProxySocks5UdpMethod<ProxyStream>,
     HttpForwardProxyConnector<ProxyDialer<MasqueProxyHttpConnector>>,
 >;
 

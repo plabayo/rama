@@ -26,6 +26,8 @@ impl<Over> ProxyMethodNotEnabled<Over> {
         Self::new("http connect proxying is not enabled");
     pub(in crate::http::client) const HTTP_CONNECT_UDP: Self =
         Self::new("http connect-udp proxying is not enabled");
+    pub(in crate::http::client) const SOCKS5_UDP_ASSOCIATE: Self =
+        Self::new("socks5 udp associate proxying is not enabled");
     pub(in crate::http::client) const HTTP_FORWARD: Self =
         Self::new("http forward proxying is not enabled");
 
