@@ -48,6 +48,10 @@ pub(super) struct StoredConnection<C, ID> {
     pub(super) waiting: Arc<AtomicUsize>,
     /// Every waiter of the pool: new connections and rekeys.
     pub(super) notify: Arc<Notify>,
+    /// Counts the changes of the pool's connections other than a freed
+    /// stream: each may be room the lanes' `open` index does not show, or a
+    /// connection for a sweep to take out.
+    pub(super) capacity_changes: Arc<AtomicU64>,
     /// Checkouts waiting for a total slot: an idle connection nobody else
     /// waits for is a chance to evict it for one.
     pub(super) slot_waiters: Arc<WaitQueue>,
@@ -579,6 +583,10 @@ impl<C: Send + Sync + 'static, ID: Send + Sync + 'static> ChangeListener
         // Pairs with the read before asking about outliving work: once it ends,
         // the connection is asked again.
         self.changes.fetch_add(1, Ordering::Release);
+        if matches!(change, Change::Other) {
+            // Pairs with the read before a scan for room or a sweep.
+            self.capacity_changes.fetch_add(1, Ordering::Release);
+        }
         // Before the reads below, not only after the change: they need not
         // rely on the source's own fence, and it pairs with a held busy
         // answer's, so one of the two asks a trim.

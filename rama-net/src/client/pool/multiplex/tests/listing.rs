@@ -212,3 +212,80 @@ async fn concurrent_checkouts_keep_the_open_index_consistent() {
         assert_open_matches_capacity(&pool);
     }
 }
+
+#[tokio::test]
+async fn a_lane_found_full_is_scanned_again_after_a_capacity_raise() {
+    let pool = MultiplexPool::new();
+    let permit = new_slot(&pool).await;
+    let conn = Conn {
+        serial: 0,
+        extensions: Extensions::new(),
+    };
+    let max = Arc::new(MaxConcurrency::new(1));
+    conn.extensions.insert_arc(max.clone());
+    let first = pool
+        .create(TestId(0), conn, permit, &EMPTY_INPUT)
+        .await
+        .unwrap();
+    // Two looks at the full lane: the second relies on what the first found.
+    for _ in 0..2 {
+        let ConnectionResult::CreatePermit(dial) =
+            pool.get_conn(&TestId(0), &EMPTY_INPUT, None).await.unwrap()
+        else {
+            panic!("a create permit");
+        };
+        drop(dial);
+    }
+    max.set(2);
+    let ConnectionResult::Connection(second) =
+        pool.get_conn(&TestId(0), &EMPTY_INPUT, None).await.unwrap()
+    else {
+        panic!("the stream the raise made room for");
+    };
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn room_the_index_lost_is_found_within_a_checkout_per_connection() {
+    let pool = MultiplexPool::new();
+    let permit = new_slot(&pool).await;
+    let conn = Conn {
+        serial: 0,
+        extensions: Extensions::new(),
+    };
+    conn.extensions.insert(MaxConcurrency::new(2));
+    let first = pool
+        .create(TestId(0), conn, permit, &EMPTY_INPUT)
+        .await
+        .unwrap();
+    let checkout = async || pool.get_conn(&TestId(0), &EMPTY_INPUT, None).await.unwrap();
+    let ConnectionResult::Connection(second) = checkout().await else {
+        panic!("its second stream");
+    };
+    assert!(matches!(
+        checkout().await,
+        ConnectionResult::CreatePermit(_)
+    ));
+    drop(second);
+    // As a release racing a checkout that fills the connection may leave it.
+    {
+        let mut storage = pool.storage.lock();
+        let lane = &mut storage.by_id.get_mut(&TestId(0)).unwrap().unrestricted;
+        lane.unlist(first.inner.seq);
+    }
+    // The burst goes on dialing: the lane grows with every checkout spared.
+    let ConnectionResult::CreatePermit(permit) = checkout().await else {
+        panic!("a create permit");
+    };
+    let conn = Conn {
+        serial: 1,
+        extensions: Extensions::new(),
+    };
+    conn.extensions.insert(MaxConcurrency::new(1));
+    let dialed = pool
+        .create(TestId(0), conn, permit, &EMPTY_INPUT)
+        .await
+        .unwrap();
+    assert!(matches!(checkout().await, ConnectionResult::Connection(_)));
+    drop((first, dialed));
+}

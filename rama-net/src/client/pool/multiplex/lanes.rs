@@ -53,10 +53,26 @@ pub(super) type RequestLanesMut<'a, C, ID> = SmallVec<[&'a mut Lane<C, ID>; 2]>;
 /// it can miss a connection with room. A checkout that finds nothing in `open`
 /// therefore takes the exact path, which reads every connection and lists the
 /// ones the hint missed.
+///
+/// A release lists its connection, so a lane found [`Full`] is scanned again
+/// once a capacity changed, and else once per as many checkouts as it had
+/// connections: a burst on a full lane pays one read each, not a scan each.
 pub(super) struct Lane<C, ID> {
     pub(super) conns: Vec<Arc<StoredConnection<C, ID>>>,
     pub(super) open: BTreeMap<u64, Arc<StoredConnection<C, ID>>>,
     pub(super) waiters: Arc<WaitQueue>,
+    pub(super) full: Option<Full>,
+}
+
+/// A scan that found every connection of a lane full.
+pub(super) struct Full {
+    /// The pool's count of capacity changes when it began.
+    changes: u64,
+    /// The pool's stream cap it judged them by.
+    cap: usize,
+    /// The checkouts that may still rely on it: one per connection it read,
+    /// however many a burst adds since.
+    spares: usize,
 }
 
 impl<C, ID> Lane<C, ID> {
@@ -65,7 +81,32 @@ impl<C, ID> Lane<C, ID> {
             conns: Vec::new(),
             open: BTreeMap::new(),
             waiters: Arc::default(),
+            full: None,
         }
+    }
+
+    /// Whether a checkout may rely on the last scan having found every
+    /// connection full, for `changes`, the pool's count of capacity changes,
+    /// and its stream `cap`: counts the checkout if so.
+    #[inline]
+    pub(super) fn spares_scan(&mut self, changes: u64, cap: usize) -> bool {
+        let Some(full) = &mut self.full else {
+            return false;
+        };
+        let spares =
+            self.open.is_empty() && full.changes == changes && full.cap == cap && full.spares > 0;
+        full.spares -= usize::from(spares);
+        spares
+    }
+
+    /// A scan begun at `changes` found every connection full under `cap`.
+    #[inline]
+    pub(super) fn found_full(&mut self, changes: u64, cap: usize) {
+        self.full = Some(Full {
+            changes,
+            cap,
+            spares: self.conns.len(),
+        });
     }
 
     /// Where `conn` is stored in this lane.
@@ -229,11 +270,17 @@ impl<C, ID> Lane<C, ID> {
     pub(super) fn take(&mut self, seq: u64, cap: usize) -> Option<Arc<StoredConnection<C, ID>>> {
         let conn = self.open.get(&seq)?;
         // Read after the pick, this checkout's own stream not counted yet.
-        if conn.active.load(Ordering::Relaxed) + 1 >= conn.effective_capacity(cap) {
-            self.unlist(seq)
-        } else {
-            Some(conn.clone())
+        if conn.active.load(Ordering::Relaxed) + 1 < conn.effective_capacity(cap) {
+            return Some(conn.clone());
         }
+        let conn = self.unlist(seq)?;
+        // Pairs with the fence of a release: of it and this unlisting, one
+        // sees the other, so room freed meanwhile stays listed.
+        fence(Ordering::SeqCst);
+        if conn.active.load(Ordering::Relaxed) + 1 < conn.effective_capacity(cap) {
+            self.list(&conn);
+        }
+        Some(conn)
     }
 }
 
@@ -288,6 +335,17 @@ pub(super) struct IdBucket<C, ID> {
     pub(super) classes: Arc<[ReuseClass]>,
     /// The `seq` last chosen by [`MuxSelection::RoundRobin`], across lanes.
     pub(super) rr_after: Option<u64>,
+    /// The last sweep, if it left nothing to ask or take out.
+    pub(super) clean: Option<Clean>,
+}
+
+/// A sweep that left a bucket with no connection to ask or take out.
+#[derive(Clone, Copy)]
+pub(super) struct Clean {
+    /// The pool's count of connection changes when it began.
+    pub(super) changes: u64,
+    /// No connection of the bucket expires before.
+    pub(super) until: u64,
 }
 
 /// See [`IdBucket::group_of`].
@@ -327,7 +385,16 @@ impl<C, ID> IdBucket<C, ID> {
             keyed: Vec::new(),
             classes: Arc::new([]),
             rr_after: None,
+            clean: None,
         }
+    }
+
+    /// The last sweep, if the bucket is still as it left it: no connection of
+    /// the pool changed since `changes` and none of its own can expire by `now`.
+    #[inline]
+    pub(super) fn clean_at(&self, changes: u64, now: u64) -> Option<Clean> {
+        self.clean
+            .filter(|clean| clean.changes == changes && now < clean.until)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -522,8 +589,13 @@ impl<C, ID> IdBucket<C, ID> {
 
     /// Store `conn` in `lane`.
     pub(super) fn insert(&mut self, conn: &Arc<StoredConnection<C, ID>>, lane: LaneKey) {
+        // It may have broken before the pool listened to it.
+        self.clean = None;
         *conn.lane.lock() = Some(lane.clone());
         conn.filed.store(true, Ordering::Relaxed);
+        // Pairs with the fence of a release: of it and this filing, one sees
+        // the other, so room freed meanwhile is listed.
+        fence(Ordering::SeqCst);
         let LaneKey::Keyed(keyed) = lane else {
             self.unrestricted.insert(conn);
             return;
