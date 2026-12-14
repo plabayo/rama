@@ -48,7 +48,8 @@ mod meta;
 pub use meta::{
     DatagramCapabilities, DatagramError, DatagramFeature, DatagramInterfaceZoneConflict,
     DatagramMetadata, EcnCodepoint, InvalidDatagramMetadata, MAX_UDP_PAYLOAD_IPV4,
-    MAX_UDP_PAYLOAD_IPV6, ReceiveTimestamp, SendFailure, is_datagram_too_large,
+    MAX_UDP_PAYLOAD_IPV6, ReceiveTimestamp, SendFailure, copy_datagram_payload,
+    is_datagram_too_large,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

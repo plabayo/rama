@@ -43,7 +43,10 @@ pub mod bind;
 pub use bind::{Binder, DefaultBinder, Socks5Binder};
 
 pub mod udp;
-pub use udp::{DefaultUdpRelay, Socks5UdpAssociator, UdpRelay};
+pub use udp::{
+    ConnectorUdpEgress, DefaultUdpRelay, DefaultUdpRelayBinder, DirectUdpEgress,
+    Socks5UdpAssociator, UdpEgressFactory, UdpRelay,
+};
 
 /// Socks5 server implementation of [RFC 1928]
 ///
