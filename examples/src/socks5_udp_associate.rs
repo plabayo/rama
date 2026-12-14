@@ -135,7 +135,7 @@ async fn main() {
         .await
         .expect("client read 'PONG'");
 
-    assert_eq!(recv_udp_server_addr, udp_server_addr);
+    assert_eq!(recv_udp_server_addr, HostWithPort::from(udp_server_addr));
     assert_eq!(b"PONG", &buf[..n]);
 
     tracing::info!("ping-pong (with pong uppercased to PONG) succeeded, bye now!")

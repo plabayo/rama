@@ -1,6 +1,6 @@
 use rama_core::{
     bytes::{BufMut, BytesMut},
-    error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
+    error::{BoxError, ErrorContext as _},
     futures::{Sink, Stream},
     stream::codec::{Decoder, Encoder},
     telemetry::tracing,
@@ -9,6 +9,8 @@ use rama_net::{
     address::{HostWithPort, SocketAddress},
     socket::SocketOptions,
 };
+
+use crate::proto::udp::{decode_datagram, encode_datagram};
 use rama_udp::{UdpSocket, bind_udp_with_address};
 use rama_utils::octets::kib;
 use std::{
@@ -19,7 +21,7 @@ use std::{
 };
 use tokio::io::ReadBuf;
 
-use crate::proto::{Command, ProtocolVersion, ReplyKind, client::Request, server, udp::UdpHeader};
+use crate::proto::{Command, ProtocolVersion, ReplyKind, client::Request, server};
 
 use super::core::HandshakeError;
 
@@ -150,48 +152,32 @@ impl<S: rama_core::io::Io + Unpin> UdpSocketRelay<S> {
 
     /// Sends data relayed via the socks5 udp associate proxy.
     /// On success, returns the number of payload bytes written.
-    pub async fn send_to<A: TryInto<SocketAddress, Error: Into<BoxError>>>(
+    pub async fn send_to<A: TryInto<HostWithPort, Error: Into<BoxError>>>(
         &mut self,
         b: &[u8],
         addr: A,
     ) -> Result<usize, BoxError> {
-        let socket_addr: SocketAddress = addr.try_into().into_box_error()?;
-        let header = UdpHeader {
-            fragment_number: 0,
-            destination: socket_addr.into(),
-        };
-
-        self.write_buffer.truncate(0);
-
-        header.write_to_buf(&mut self.write_buffer)?;
-        self.write_buffer.extend_from_slice(b);
+        let destination: HostWithPort = addr.try_into().into_box_error()?;
+        let header_len = encode_datagram(&mut self.write_buffer, destination, b)?;
 
         let n = self.socket.send(&self.write_buffer[..]).await?;
-        Ok(n.saturating_sub(header.serialized_len()))
+        Ok(n.saturating_sub(header_len))
     }
 
     /// Same as [`Self::send_to`] but polled.
-    pub fn poll_send_to<A: TryInto<SocketAddress, Error: Into<BoxError>>>(
+    pub fn poll_send_to<A: TryInto<HostWithPort, Error: Into<BoxError>>>(
         &mut self,
         cx: &mut Context<'_>,
         b: &[u8],
         addr: A,
     ) -> Poll<Result<usize, BoxError>> {
-        let socket_addr: SocketAddress = addr.try_into().into_box_error()?;
-        let header = UdpHeader {
-            fragment_number: 0,
-            destination: socket_addr.into(),
-        };
-
-        self.write_buffer.truncate(0);
-
-        header.write_to_buf(&mut self.write_buffer)?;
-        self.write_buffer.extend_from_slice(b);
+        let destination: HostWithPort = addr.try_into().into_box_error()?;
+        let header_len = encode_datagram(&mut self.write_buffer, destination, b)?;
 
         self.socket
             .poll_send(cx, &self.write_buffer[..])
             .map_err(Into::into)
-            .map_ok(|n| n.saturating_sub(header.serialized_len()))
+            .map_ok(|n| n.saturating_sub(header_len))
     }
 
     /// Receives a single datagram message from the socks5 udp associate proxy.
@@ -200,14 +186,9 @@ impl<S: rama_core::io::Io + Unpin> UdpSocketRelay<S> {
     /// The function must be called with valid byte array `buf` of sufficient
     /// size to hold the message bytes. If a message is too long to fit in the
     /// supplied buffer, excess bytes may be discarded.
-    pub async fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddress), BoxError> {
+    pub async fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, HostWithPort), BoxError> {
         let n = self.socket.recv(buf).await?;
-        let mut header_bytes = &buf[..n];
-        let header = UdpHeader::read_from(&mut header_bytes).await?;
-        // The header is however many bytes parsing it consumed, so never more than `n`.
-        let header_offset = n - header_bytes.len();
-
-        let from = validate_udp_header(header)?;
+        let (from, header_offset) = decode_datagram(&buf[..n])?;
 
         buf.copy_within(header_offset..n, 0);
         Ok((n - header_offset, from))
@@ -237,21 +218,17 @@ impl<S: rama_core::io::Io + Unpin> UdpSocketRelay<S> {
         &mut self,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<Result<SocketAddress, BoxError>> {
+    ) -> Poll<Result<HostWithPort, BoxError>> {
         let start = buf.filled().len();
         if let Err(err) = ready!(self.socket.poll_recv(cx, buf)) {
             return Poll::Ready(Err(err.into()));
         }
 
         let end = buf.filled().len();
-        let datagram = &buf.filled()[start..];
-        let mut header_bytes = datagram;
-        let header = UdpHeader::read_from_sync(&mut header_bytes);
         // The header is however many bytes parsing it consumed, so never more than the
         // datagram: one that is only a header leaves an empty payload.
-        let header_len = datagram.len() - header_bytes.len();
-        let from = match header.map_err(BoxError::from).and_then(validate_udp_header) {
-            Ok(from) => from,
+        let (from, header_len) = match decode_datagram(&buf.filled()[start..]) {
+            Ok(decoded) => decoded,
             Err(err) => {
                 buf.set_filled(start);
                 return Poll::Ready(Err(err));
@@ -270,26 +247,12 @@ impl<S: rama_core::io::Io + Unpin> UdpSocketRelay<S> {
     }
 }
 
-fn validate_udp_header(header: UdpHeader) -> Result<SocketAddress, BoxError> {
-    if header.fragment_number != 0 {
-        return Err(BoxError::from_static_str(
-            "UdpSocketRelay: fragment number != 0 is not supported",
-        )
-        .context_field("fragment_number", header.fragment_number));
+impl<S> UdpSocketRelay<S> {
+    /// The control stream, which keeps the association open, and the socket connected to
+    /// the relay.
+    pub(crate) fn into_parts(self) -> (S, UdpSocket) {
+        (self.stream, self.socket)
     }
-
-    let HostWithPort { host, port } = header.destination;
-    let from: SocketAddress = match host.try_as_ip() {
-        Ok(ip) => (ip, port).into(),
-        Err(_) => {
-            return Err(BoxError::from_static_str(
-                "server responded with non-IP host: incompatible for udp bind",
-            )
-            .context_field("host", host.to_string()));
-        }
-    };
-
-    Ok(from)
 }
 
 impl<S: Send + Sync + 'static> rama_net::stream::Socket for UdpSocketRelay<S> {
@@ -328,9 +291,9 @@ pub struct UdpFramedRelay<C, S> {
     codec: C,
     rd: BytesMut,
     wr: BytesMut,
-    out_addr: SocketAddress,
+    out_addr: HostWithPort,
     flushed: bool,
-    current_addr: Option<SocketAddress>,
+    current_addr: Option<HostWithPort>,
 }
 
 impl<C, S: rama_core::io::Io + Unpin> UdpFramedRelay<C, S> {
@@ -383,14 +346,14 @@ where
     C: Decoder<Error: Into<BoxError>>,
     S: rama_core::io::Io + Unpin,
 {
-    type Item = Result<(C::Item, SocketAddress), BoxError>;
+    type Item = Result<(C::Item, HostWithPort), BoxError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
 
         loop {
             // Are there still bytes left in the read buffer to decode?
-            if let Some(current_addr) = pin.current_addr {
+            if let Some(current_addr) = pin.current_addr.clone() {
                 if let Some(frame) = pin.codec.decode_eof(&mut pin.rd).into_box_error()? {
                     return Poll::Ready(Some(Ok((frame, current_addr))));
                 }
@@ -424,7 +387,7 @@ where
     }
 }
 
-impl<I, C, S> Sink<(I, SocketAddr)> for UdpFramedRelay<C, S>
+impl<I, C, S> Sink<(I, HostWithPort)> for UdpFramedRelay<C, S>
 where
     C: Encoder<I, Error: Into<BoxError>>,
     S: rama_core::io::Io + Unpin,
@@ -442,13 +405,13 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn start_send(self: Pin<&mut Self>, item: (I, SocketAddr)) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, item: (I, HostWithPort)) -> Result<(), Self::Error> {
         let (frame, out_addr) = item;
 
         let pin = self.get_mut();
 
         pin.codec.encode(frame, &mut pin.wr).into_box_error()?;
-        pin.out_addr = out_addr.into();
+        pin.out_addr = out_addr;
         pin.flushed = false;
 
         Ok(())
@@ -466,7 +429,7 @@ where
             ..
         } = *self;
 
-        let n = ready!(relay_socket.poll_send_to(cx, wr, *out_addr))?;
+        let n = ready!(relay_socket.poll_send_to(cx, wr, out_addr.clone()))?;
 
         let wr_n = self.wr.len();
         let wrote_all = n == wr_n;
@@ -497,7 +460,7 @@ impl<C, S> UdpFramedRelay<C, S> {
         Self {
             relay_socket,
             codec,
-            out_addr: SocketAddress::default_ipv4(0),
+            out_addr: HostWithPort::from(SocketAddress::default_ipv4(0)),
             rd: BytesMut::with_capacity(INITIAL_RD_CAPACITY),
             wr: BytesMut::with_capacity(INITIAL_WR_CAPACITY),
             flushed: true,
@@ -532,6 +495,7 @@ mod tests {
     use tokio::io::{DuplexStream, duplex};
 
     use super::*;
+    use crate::proto::udp::UdpHeader;
 
     async fn relay_pair() -> (UdpSocketRelay<DuplexStream>, UdpSocket) {
         let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -573,12 +537,15 @@ mod tests {
         let from = poll_fn(|cx| client.poll_recv_from(cx, &mut buf))
             .await
             .unwrap();
-        assert_eq!(from, SocketAddress::from(origin));
+        assert_eq!(from, HostWithPort::from(SocketAddress::from(origin)));
         assert!(buf.filled().is_empty());
 
         relay.send(&datagram(origin, b"")).await.unwrap();
         let (len, from) = client.recv_from(&mut storage).await.unwrap();
-        assert_eq!((len, from), (0, SocketAddress::from(origin)));
+        assert_eq!(
+            (len, from),
+            (0, HostWithPort::from(SocketAddress::from(origin)))
+        );
     }
 
     /// The payload is appended after what the caller's buffer already holds, which is
@@ -595,7 +562,7 @@ mod tests {
         let from = poll_fn(|cx| client.poll_recv_from(cx, &mut buf))
             .await
             .unwrap();
-        assert_eq!(from, SocketAddress::from(origin));
+        assert_eq!(from, HostWithPort::from(SocketAddress::from(origin)));
         assert_eq!(buf.filled(), b"keptping");
 
         relay.send(b"\x00\x00\x01\x09").await.unwrap();
@@ -617,12 +584,12 @@ mod tests {
         let from = poll_fn(|cx| client.poll_recv_from(cx, &mut buf))
             .await
             .unwrap();
-        assert_eq!(from, SocketAddress::from(origin));
+        assert_eq!(from, HostWithPort::from(SocketAddress::from(origin)));
         assert_eq!(buf.filled(), b"ping");
 
         relay.send(&datagram(origin, b"pong")).await.unwrap();
         let (len, from) = client.recv_from(&mut storage).await.unwrap();
-        assert_eq!(from, SocketAddress::from(origin));
+        assert_eq!(from, HostWithPort::from(SocketAddress::from(origin)));
         assert_eq!(&storage[..len], b"pong");
     }
 }
