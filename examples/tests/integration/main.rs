@@ -56,6 +56,8 @@ mod http_connect_proxy;
 #[cfg(feature = "http-full")]
 mod http_declarative_partial_updates;
 #[cfg(feature = "http-full")]
+mod http_files;
+#[cfg(feature = "http-full")]
 mod http_form;
 #[cfg(all(feature = "grpc", feature = "http-full"))]
 mod http_grpc_job;
