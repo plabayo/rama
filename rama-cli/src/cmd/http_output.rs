@@ -1,5 +1,5 @@
 //! Request selection and rollback shared by HTTP file workflows.
-use rama::error::{BoxError, BoxErrorExt as _, ErrorContext as _};
+use rama::error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -71,8 +71,16 @@ impl Selection {
         let mut ranges = Vec::new();
         for token in spec.split(',') {
             let (start, end) = token.split_once('-').unwrap_or((token, token));
-            let start = start.trim().parse::<usize>()?;
-            let end = end.trim().parse::<usize>()?;
+            let start = start
+                .trim()
+                .parse::<usize>()
+                .context("invalid --select request number")
+                .context_str_field("range", token)?;
+            let end = end
+                .trim()
+                .parse::<usize>()
+                .context("invalid --select request number")
+                .context_str_field("range", token)?;
             if start == 0 || end < start {
                 return Err(BoxError::from_static_str("invalid request selection"));
             }
@@ -99,8 +107,12 @@ impl Selection {
     }
 
     pub(super) fn validate(&self, len: usize) -> Result<(), BoxError> {
-        if self.0.last().is_some_and(|&(_, end)| end > len) {
-            return Err(BoxError::from_static_str("invalid request selection"));
+        if let Some(&(_, end)) = self.0.last()
+            && end > len
+        {
+            return Err(BoxError::from_static_str("invalid request selection")
+                .context_field("requested", end)
+                .context_field("available", len));
         }
         Ok(())
     }

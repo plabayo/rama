@@ -44,7 +44,7 @@ pub(super) async fn discovery() -> Response {
             "POST /api/recordings/stop": "Stop and retain a recording. Returns its id.",
             "GET /api/recordings": "List retained recordings, newest first.",
             "GET /api/recordings/{id}/har": "Download the original HAR.",
-            "GET /api/recordings/{id}/http-file": "Download the recorded requests as an HTTP file.",
+            "GET /api/recordings/{id}/http-file": "Download recorded requests as an HTTP file with comments for skipped entries.",
             "POST /api/recordings/{id}/discard": "Discard a retained recording.",
             "POST /api/inspection/pause": {}, "POST /api/inspection/resume": {}, "POST /api/captures/clear": {}
         },

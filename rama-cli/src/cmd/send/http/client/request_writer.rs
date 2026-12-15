@@ -1,8 +1,9 @@
-use super::super::PrecedingSegment;
-use rama::http::convert::http_file::Encoder;
+use super::super::{PrecedingSegment, SendCommand, file::HarStream};
+use rama::http::convert::http_file::{Encoder, request_from_har};
+use rama::utils::octets::mib;
 use rama::{
     Service,
-    error::{BoxError, ErrorContext as _},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::ExtensionsRef as _,
     http::{
         Request, Response, StatusCode, body::util::BodyExt as _, convert::curl,
@@ -67,7 +68,7 @@ async fn write_http_file(
                 f.write_all(&data).await?;
             }
         } else {
-            if bytes.len() + data.len() > rama::utils::octets::mib(32) {
+            if bytes.len() + data.len() > mib(32) {
                 return Err(std::io::Error::other(
                     "use --http-write-body-files for bodies over 32 MiB",
                 )
@@ -176,4 +177,72 @@ impl Service<Request> for RequestWriter {
 
         Ok(StatusCode::OK.into_response())
     }
+}
+
+/// Convert only captured fields, bypassing send's transport defaults. Report
+/// each unsupported entry without retaining a list proportional to the input.
+pub(in crate::cmd::send::http) async fn export_har(
+    cfg: &SendCommand,
+    mut input: HarStream,
+) -> Result<(), BoxError> {
+    let writer = super::writer::try_new(cfg).await?;
+    let mut encoder = Encoder::new(Vec::new()).with_sensitive_headers(cfg.preserve_sensitive);
+    let mut written = 0usize;
+    let mut failed = 0usize;
+    while let Some((index, har)) = input.next().await? {
+        let request = match request_from_har(&har) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    error
+                        .context("convert HAR entry")
+                        .context_field("entry", index)
+                );
+                failed += 1;
+                continue;
+            }
+        };
+        let body = request.body();
+        encoder.get_mut().clear();
+        let mut external = None;
+        let result = if cfg.http_write_body_files && !body.is_empty() {
+            let output = cfg.output.as_deref().context("missing output file")?;
+            let (name, file) = writer.sidecar(output)?;
+            external = Some(file);
+            encoder.write_external(&request, &name)
+        } else if body.len() > mib(32) {
+            Err(std::io::Error::other("body exceeds 32 MiB"))
+        } else {
+            encoder.write_request(&request, body)
+        };
+
+        if let Err(error) = result {
+            eprintln!(
+                "{}",
+                error
+                    .context("encode HAR entry")
+                    .context_field("entry", index)
+            );
+            failed += 1;
+            continue;
+        }
+        if let Some(file) = external {
+            let mut file = tokio::fs::File::from_std(file);
+            file.write_all(body).await?;
+            file.flush().await?;
+        }
+        writer.write_chunk(encoder.get_mut()).await?;
+        written += 1;
+    }
+    writer.flush().await?;
+    if failed > 0 {
+        return Err(BoxError::from_static_str("HAR export incomplete, use --select to narrow the selection or --http-write-body-files for binary or ambiguous bodies")
+            .context_field("failed", failed));
+    }
+    if written == 0 {
+        return Err(BoxError::from_static_str("no HAR requests selected"));
+    }
+    writer.commit();
+    Ok(())
 }

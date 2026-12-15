@@ -45,7 +45,7 @@ The reasons behind the creation of rama can be read in [the "Why Rama" chapter](
 ### HTTP request files
 
 Export a request without sending it, inspect the collection, then replay an
-explicit selection. See the [HTTP files guide](../docs/book/src/http/files.md)
+explicit selection. See the HTTP files chapter of the Rama book
 for environments, sidecars and HAR export.
 
 ```sh
@@ -62,7 +62,7 @@ more `--http-env-file PATH` arguments, or override values with `--http-var KEY=V
 
 Use `--http-file` or `--curl` to preview without contacting the destinations. `--har FILE` records live
 exchanges. Use `--preserve-sensitive` only for trusted HAR or HTTP file output.
-This replaces the previous HAR-only flag `--har-preserve-sensitive`.
+Choose either `--har FILE` or `--http-file` for a given invocation.
 
 ### User-agent tools
 

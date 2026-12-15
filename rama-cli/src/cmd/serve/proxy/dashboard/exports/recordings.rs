@@ -1,4 +1,5 @@
 use super::*;
+use rama::error::{BoxErrorExt as _, ErrorExt as _};
 use rama::http::{convert::http_file::request_from_har, layer::har::stream::read_requests};
 use std::io::{BufWriter, Write as _};
 
@@ -98,7 +99,7 @@ pub(in crate::cmd::serve::proxy::dashboard) async fn recording_http(
         Ok(download) => download_response(download, ContentType::text_utf8()),
         Err(error) => error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Cannot export .http. Download HAR instead. {error}"),
+            error.context("Cannot export .http. Download HAR instead."),
         ),
     }
 }
@@ -113,17 +114,33 @@ async fn convert_recording(
     let (staging, file, permit) = tokio::task::spawn_blocking(move || -> Result<_, BoxError> {
         let input = source.open()?;
         let mut writer = BufWriter::new(file);
-        let mut encoder = Encoder::new(&mut writer);
-        read_requests(input, |index, har| {
-            let request = request_from_har(&har).context_field("entry", index)?;
-            if request.body().len() as u64 > MAX_BODY_PREVIEW_LIMIT {
-                return Err(format!("Request {index} exceeds the inline body limit").into());
-            }
-            encoder
-                .write_request(&request, request.body())
-                .context_field("entry", index)?;
+        let mut encoder = Encoder::new(Vec::new());
+        let mut written = 0usize;
+        let count = read_requests(input, |index, har| {
+            encoder.get_mut().clear();
+            let reason = match request_from_har(&har) {
+                Err(_) => "unsupported or incomplete HTTP request",
+                Ok(request) if request.body().len() as u64 > MAX_BODY_PREVIEW_LIMIT => {
+                    "body exceeds the inline limit"
+                }
+                Ok(request) => {
+                    if encoder.write_request(&request, request.body()).is_ok() {
+                        writer.write_all(encoder.get_mut())?;
+                        written += 1;
+                        return Ok(());
+                    }
+                    "request cannot be represented inline"
+                }
+            };
+            // A separator protects the preceding payload from the comment.
+            // Never include captured data or arbitrary error text in file syntax.
+            writeln!(writer, "### HAR entry {index} skipped: {reason}")?;
             Ok(())
         })?;
+        if count > 0 && written == 0 {
+            return Err(BoxError::from_static_str("no inline requests available")
+                .context_field("skipped", count));
+        }
         writer.flush()?;
         Ok((staging, writer.into_inner()?, permit))
     })

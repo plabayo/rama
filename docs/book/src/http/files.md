@@ -120,7 +120,10 @@ format repeatedly. All inspector tabs share up to eight stopped recordings.
 the private staging files. Download anything you want to keep first.
 
 The dashboard reads a recording incrementally and stages the converted
-file before download. Inline request bodies are limited to 64 KiB each. For large or binary payloads, download the HAR
+file before download. It marks skipped entries with a `###` comment and
+their archive number. If no request in a nonempty recording can be
+converted, the download fails. For binary bodies or bodies larger than
+64 KiB, download the HAR
 and use sidecars. The first two commands below convert without sending.
 The third sends the first request.
 
@@ -132,7 +135,12 @@ rama send --replay replay.http --select 1 --http-read-body-files
 
 HAR to HTTP file conversion streams selected requests in archive order.
 It skips responses and keeps only a bounded number of requests in flight.
-A late error can leave earlier records on stdout. Use `-o` for rollback.
+Use a `.har` extension for reliable detection. For other extensions except
+`.http` and `.rest`, Rama checks the first 4 KiB for a HAR signature.
+Offline conversion adds no client defaults such as User-Agent. If selected
+requests cannot be converted, Rama reports their entry numbers and exits
+with an error. Stdout can still contain convertible requests. Use `-o` to
+roll back the file and its sidecars on failure.
 
 Live HAR replay preflights selected requests before connecting and accepts
 up to 256 MiB and 100,000 entries. The sender rebuilds
@@ -210,10 +218,11 @@ error immediately stops the read. The reader skips response bodies and
 materializes one request at a time, including its body. For blocking file
 I/O in an async application use a blocking worker.
 
-For a parsed archive, `HttpFile::from_har(&archive.log)?` creates the same
+For a parsed archive, `HttpFile::from_har(&archive.log)` creates the same
 collection type as `HttpFile::parse`. It borrows methods, URLs, header names,
 values and text bodies. It builds lists of definitions and header pairs.
-There is no original HTTP file text, so `source()` returns `None`.
+Binary or incomplete bodies carry a diagnostic on their definition.
+Other entries remain available. There is no original HTTP file text, so `source()` returns `None`.
 Use `requests()` for inspection, `resolve` for a typed request, or
 `write_to(&mut encoder)` to export the collection in capture order.
 Captured strings stay literal, including template and file reference syntax.

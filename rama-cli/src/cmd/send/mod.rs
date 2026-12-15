@@ -222,7 +222,7 @@ pub struct SendCommand {
     #[arg(long, requires = "replay", value_name = "NAME")]
     select_name: Vec<String>,
 
-    /// Include one-based request numbers or ranges, e.g. 2,5-8.
+    /// Include one-based request numbers or ranges, e.g. 2,5-8. Explicit selection includes disabled requests.
     #[arg(long, requires = "replay")]
     select: Option<String>,
 

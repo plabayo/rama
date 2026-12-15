@@ -10,7 +10,7 @@ use rama::{
         conn::TargetHttpVersion,
         convert::http_file::{HttpFile, Payload, dynamic_variable, request_from_har},
         header::PROXY_AUTHORIZATION,
-        layer::har::stream::read_requests,
+        layer::har::{spec, stream::read_requests},
     },
     stream::io::ReaderStream,
     utils::octets::{mib, mib_u64},
@@ -78,14 +78,16 @@ async fn merge_environment(
         return Ok(false);
     };
     let serde_json::Value::Object(entries) = env.take() else {
-        return Err(BoxError::from_static_str("expected environment object"));
+        return Err(BoxError::from_static_str("expected environment object")
+            .context_field("path", path.display().to_string())
+            .context_str_field("environment", name));
     };
 
     for (key, value) in entries {
         let value = match value {
             serde_json::Value::String(s) => s,
             serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
-            // JetBrains also stores structured SSL configuration here.
+            // Ignore structured client settings such as TLS configuration.
             _ => continue,
         };
         values.insert(key, value);
@@ -127,15 +129,6 @@ async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, St
 }
 
 pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>, BoxError> {
-    if is_har(path) {
-        let mut input = HarStream::open(cfg, path)?;
-        let mut requests = Vec::new();
-        while let Some(request) = input.next(cfg).await? {
-            requests.push(request);
-        }
-        return Ok(requests);
-    }
-
     let path = fs::canonicalize(path).await.context("locate HTTP file")?;
     let root = path.parent().context("missing HTTP file directory")?;
 
@@ -308,7 +301,7 @@ fn named_indices(file: &HttpFile<'_>, names: &[String]) -> Result<Vec<usize>, Bo
     for (name, index) in matched {
         indices.push(
             index
-                .context("unknown request name")
+                .ok_or_else(|| BoxError::from_static_str("unknown request name"))
                 .context_str_field("name", name)?,
         );
     }
@@ -316,18 +309,47 @@ fn named_indices(file: &HttpFile<'_>, names: &[String]) -> Result<Vec<usize>, Bo
     Ok(indices)
 }
 
-pub(super) fn is_har(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("har"))
+pub(super) async fn is_har(path: &Path) -> Result<bool, BoxError> {
+    let ext = path.extension();
+    if ext.is_some_and(|s| s.eq_ignore_ascii_case("har")) {
+        return Ok(true);
+    }
+    if ext.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("rest")) {
+        return Ok(false);
+    }
+    if !fs::metadata(path).await?.is_file() {
+        return Err(BoxError::from_static_str("expected a regular file"));
+    }
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .await?
+        .take(4096)
+        .read_to_end(&mut head)
+        .await?;
+    Ok(spec::looks_like_har(&head))
 }
 
 /// A single queued request backpressures the blocking JSON reader.
 pub(super) struct HarStream {
-    requests: tokio::sync::mpsc::Receiver<Request>,
+    requests: tokio::sync::mpsc::Receiver<(usize, spec::Request)>,
     reader: tokio::task::JoinHandle<Result<(), BoxError>>,
 }
 
 impl HarStream {
+    pub(super) async fn preflight(mut self, cfg: &SendCommand) -> Result<Vec<Request>, BoxError> {
+        let mut requests = Vec::new();
+        while let Some((index, har)) = self.next().await? {
+            let mut req = request_from_har(&har)
+                .context("prepare HAR entry")
+                .context_field("entry", index)?
+                .map(Body::from);
+            req.extensions().insert(TargetHttpVersion(req.version()));
+            request::apply_preferences(cfg, &mut req)?;
+            requests.push(req);
+        }
+        Ok(requests)
+    }
+
     pub(super) fn open(cfg: &SendCommand, path: &Path) -> Result<Self, BoxError> {
         if !cfg.select_name.is_empty()
             || cfg.http_env.is_some()
@@ -361,12 +383,8 @@ impl HarStream {
                     return Err(BoxError::from_static_str("HAR replay cancelled"));
                 }
                 if selection.contains(index) {
-                    let request = request_from_har(&har)
-                        .context("prepare HAR entry")
-                        .context_field("entry", index)?
-                        .map(Body::from);
                     sender
-                        .blocking_send(request)
+                        .blocking_send((index, har))
                         .map_err(|_err| BoxError::from_static_str("HAR replay cancelled"))?;
                 }
                 Ok(())
@@ -376,13 +394,11 @@ impl HarStream {
         Ok(Self { requests, reader })
     }
 
-    pub(super) async fn next(&mut self, cfg: &SendCommand) -> Result<Option<Request>, BoxError> {
-        let Some(mut req) = self.requests.recv().await else {
+    pub(super) async fn next(&mut self) -> Result<Option<(usize, spec::Request)>, BoxError> {
+        let Some(req) = self.requests.recv().await else {
             (&mut self.reader).await??;
             return Ok(None);
         };
-        req.extensions().insert(TargetHttpVersion(req.version()));
-        request::apply_preferences(cfg, &mut req)?;
         Ok(Some(req))
     }
 }

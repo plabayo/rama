@@ -759,3 +759,56 @@ fn body_file_permissions_are_independent() {
     let doc = fs::read_to_string(f.0.join("copy.http")).unwrap();
     assert!(doc.contains("< copy.1.bin"));
 }
+
+#[test]
+fn offline_har_conversion_preserves_missing_headers_and_reports_all_failures() {
+    let f = Fixture::new();
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/example.har")).unwrap();
+    let first = &mut doc["log"]["entries"][0]["request"];
+    first["headers"] = serde_json::json!([{"name":"X-Tag", "value":"original"}]);
+    doc["log"]["entries"][1]["request"]["url"] = "wss://example.test/".into();
+    doc["log"]["entries"][2]["request"]["bodySize"] = 100000.into();
+    f.write("archive.json", doc.to_string());
+    let args = ["send", "--replay", "archive.json", "--http-file"];
+    let result = f.run(&args);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains(r#"entry="2""#) && error.contains(r#"entry="3""#),
+        "{error}"
+    );
+    let mut args = args.to_vec();
+    args.extend(["--select", "1"]);
+    let text = f.ok(&args).to_ascii_lowercase();
+    assert!(text.contains("x-tag: original"));
+    assert!(!text.contains("user-agent:"));
+    assert!(!text.contains("host:"));
+}
+
+#[test]
+fn replay_errors_identify_the_invalid_option_or_environment() {
+    let f = Fixture::new();
+    f.write("one.http", "GET https://example.test/");
+    f.write("broken.json", r#"{"dev":42}"#);
+    for (options, expected) in [
+        (
+            &["--select-name", "oops"][..],
+            &["unknown request name", "oops"][..],
+        ),
+        (&["--select", "abc"], &["--select", "abc"]),
+        (&["--select", "3"], &["available", "requested"]),
+        (
+            &["--http-env", "dev", "--http-env-file", "broken.json"],
+            &["environment object", "broken.json"],
+        ),
+    ] {
+        let mut args = vec!["send", "--replay", "one.http", "--http-file"];
+        args.extend_from_slice(options);
+        let output = f.run(&args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(expected.iter().all(|s| error.contains(s)), "{error}");
+        assert!(!error.contains("Option is None"), "{error}");
+    }
+}

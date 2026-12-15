@@ -1,4 +1,4 @@
-use rama::http::Version;
+use rama::http::{Version, layer::har::layer::HARExportLayer};
 
 use super::*;
 
@@ -127,7 +127,10 @@ async fn har_control_is_compact_and_streams_a_cross_browser_download() {
 }
 
 async fn retain(state: &DashboardState, payload: &'static [u8]) -> u64 {
-    use rama::http::layer::har::layer::HARExportLayer;
+    retain_many(state, &[payload]).await
+}
+
+async fn retain_many(state: &DashboardState, bodies: &[&'static [u8]]) -> u64 {
     state.har.start_browser("saved.har".into()).await.unwrap();
     let service = HARExportLayer::new(state.har.clone(), state.har.clone()).into_layer(
         rama::service::service_fn(async |req: Request| {
@@ -140,22 +143,24 @@ async fn retain(state: &DashboardState, payload: &'static [u8]) -> u64 {
         }),
     );
 
-    service
-        .serve(
-            Request::builder()
-                .method(Method::POST)
-                .uri("http://example.test/recorded")
-                .header("authorization", "hidden")
-                .header("content-type", "text/plain")
-                .body(Body::from(payload))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .into_body()
-        .collect()
-        .await
-        .unwrap();
+    for &payload in bodies {
+        service
+            .serve(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("http://example.test/recorded")
+                    .header("authorization", "hidden")
+                    .header("content-type", "text/plain")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+    }
 
     let response = finish_recording(
         State(state.clone()),
@@ -299,4 +304,30 @@ async fn recording_limit_never_evicts_an_earlier_download() {
     );
     assert_eq!(start().await.status(), StatusCode::NO_CONTENT);
     state.har.stop_browser().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_recording_keeps_inline_requests_and_marks_omissions() {
+    let state = test_state();
+    let id = retain_many(
+        &state,
+        &[
+            b"first",
+            b"{{not_a_variable}}",
+            b"second",
+            b"trailing newline\n",
+        ],
+    )
+    .await;
+    let response = recording_http(State(state), Path(IdPath { id })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("### HAR entry 2 skipped"));
+    assert!(text.contains("### HAR entry 4 skipped"));
+    assert!(!text.contains("not_a_variable"));
+    let file = rama::http::convert::http_file::HttpFile::parse(text).unwrap();
+    assert_eq!(file.requests().len(), 2);
+    assert_eq!(file.requests()[0].body, "first");
+    assert_eq!(file.requests()[1].body, "second");
 }

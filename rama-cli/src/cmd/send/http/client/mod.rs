@@ -77,6 +77,7 @@ mod logger_l4;
 mod logger_tls;
 
 mod request_writer;
+pub(super) use request_writer::export_har;
 mod writer;
 
 pub(super) async fn new(

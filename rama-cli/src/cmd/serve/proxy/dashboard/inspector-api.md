@@ -122,9 +122,10 @@ Start with `POST /api/har/start?file_name=recording.har`. Use
 
 - `GET /api/recordings/{id}/har` downloads the original archive.
 - `GET /api/recordings/{id}/http-file` exports requests with sensitive
-  headers omitted. Conversion streams the archive and requires
-  inline-safe request bodies up to 64 KiB each. A failed conversion
-  leaves the original available.
+  headers omitted. Conversion streams the archive and marks unsupported
+  requests, including unsafe inline bodies and bodies over 64 KiB, with
+  numbered `###` comments. If every entry in a nonempty recording is
+  unsupported, the response is 422. The original remains available.
 - `POST /api/recordings/{id}/discard` removes the recording for every tab.
   Existing downloads can finish.
 
