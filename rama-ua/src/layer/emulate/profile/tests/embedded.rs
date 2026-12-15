@@ -690,10 +690,21 @@ async fn a_caller_alpn_keeps_an_alternative_from_switching_the_profile_version()
         let error = emulate_alternative(embedded(), request, Version::HTTP_3)
             .await
             .unwrap_err();
-        assert!(
-            error.to_string().contains("HTTP/3"),
-            "{user_agent}: {error}"
-        );
+        // A QUIC capture need not also have both TCP versions. In that
+        // case the explicit H1+H2 offer must fail before dialing.
+        let capabilities = embedded_profile(&user_agent).capabilities();
+        if capabilities.h1 && capabilities.h2 {
+            assert!(
+                error.to_string().contains("HTTP/3"),
+                "{user_agent}: {error}"
+            );
+        } else {
+            assert!(
+                matches!(error.downcast_ref::<SelectionError>(),
+                    Some(SelectionError::MissingCapabilities(required)) if required.h1 && required.h2),
+                "{user_agent}: {error}"
+            );
+        }
     }
 }
 
@@ -824,6 +835,42 @@ fn untargeted_navigation_request() -> Request<()> {
         .extension(RequestInitiator::Navigate)
         .body(())
         .unwrap()
+}
+
+#[tokio::test]
+async fn embedded_platform_and_client_selectors_replay_captured_headers() {
+    use PlatformKind::{Android, IOS, MacOS, Windows};
+    use UserAgentKind::{Alamofire, Chromium, Cronet, Dalvik, OkHttp, Safari, UrlSession};
+
+    for (label, platform, client) in [
+        ("macos", MacOS, None),
+        ("macos safari", MacOS, Some(Safari)),
+        ("windows chrome", Windows, Some(Chromium)),
+        ("android", Android, None),
+        ("android dalvik", Android, Some(Dalvik)),
+        ("android okhttp", Android, Some(OkHttp)),
+        ("cronet android", Android, Some(Cronet)),
+        ("ios", IOS, None),
+        ("ios urlsession", IOS, Some(UrlSession)),
+        ("ios alamofire", IOS, Some(Alamofire)),
+    ] {
+        let request = super::parity::navigate(Version::HTTP_11);
+        request.extensions().insert(UserAgent::new(label));
+        let emitted = emulate_seeded(embedded(), request, [1; 32])
+            .await
+            .unwrap_or_else(|err| panic!("{label}: {err}"));
+        let selected = emitted
+            .extensions()
+            .get_ref::<SelectedUserAgentProfile>()
+            .unwrap();
+        assert_eq!(selected.platform, Some(platform), "{label}");
+        if let Some(client) = client {
+            assert_eq!(selected.ua_kind, Some(client), "{label}");
+        }
+        let header = emitted.headers()[header::USER_AGENT].to_str().unwrap();
+        assert_ne!(header, label);
+        assert_eq!(Some(header), selected.user_agent_header.as_deref());
+    }
 }
 
 #[tokio::test]
