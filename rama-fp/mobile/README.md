@@ -170,8 +170,25 @@ python3 rama-fp/mobile/run.py ios https://fp.example.org ios.json \
 ```
 
 Export with `rama ua export --output profiles.json` on the collector host.
-The manual `mobile-browserstack` job uses an isolated HTTP/1.1 collector and
-is disabled pending [upload access](https://www.browserstack.com/docs/app-automate/appium/stability-best-practices).
+The nightly jobs use the [same public origins](../browserstack/matrix.py)
+on real phones, Android emulators and iOS simulators. The runner obtains a
+short-lived site grant with `RAMA_FP_STORAGE_COOKIE` for authorized HTTPS
+captures. Cleartext requests are public. Keep credentials out of the apps.
+Only set the cookie for `matrix.sh` when you intend to collect public profiles
+after the isolated replay checks.
+
+The `mobile-browserstack` artifact records each build's libraries, requested
+phone, actual OS and per-request protocols. The H2 origin runs every client
+except Dalvik. The H3 origin runs Cronet and both Apple clients. A TCP
+bootstrap response advertises QUIC and contributes no H3 evidence. WebSocket
+upgrades run on H1 and auto. App Automate uses WSS because its cleartext
+proxy stalls upgrades. Direct runners exercise both WS and WSS.
+
+Run just the real-device job with the following command.
+
+```sh
+gh workflow run browser-fingerprinting.yml --ref main -f only=mobile-browserstack
+```
 
 ## Maintain the probes
 
@@ -186,7 +203,8 @@ is disabled pending [upload access](https://www.browserstack.com/docs/app-automa
   [build.gradle.kts](android/build.gradle.kts) and the iOS deployment minimum
   in [project.yml](ios/project.yml).
   Xcode selects the installed runtime. Override the simulator with `MOBILE_SIMULATOR`.
-  Appium defaults to the [browser device matrix](../browserstack/matrix.py).
+  Appium selects a real phone for each of the three newest stable OS majors
+  from App Automate's inventory. Historical library rows run on the newest major.
   Set both `MOBILE_DEVICE` and `MOBILE_OS` to select a different device.
 - After updates, rerun both jobs and review the comparison reports. Inspect
   the Android graph with `gradle -p rama-fp/mobile/android dependencies --configuration debugRuntimeClasspath`.

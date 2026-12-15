@@ -16,12 +16,15 @@ WS = {"UrlSession", "Alamofire", "OkHttp"}
 SCENARIOS = json.loads((ROOT / "assets/scenarios.json").read_text())
 
 
-def validate(platform, receipt, expected=None):
+def validate(platform, receipt, expected=None, *, journey=None):
     required = collections.Counter(
         {
             (client, case["name"]): case.get("count", 1)
             for client in CLIENTS[platform]
+            if journey != "h3" or client in ("Cronet", "UrlSession", "Alamofire")
+            if journey != "h2" or client != "Dalvik"
             for case in SCENARIOS
+            if case["name"] != "ws" or journey is None
             if case["name"] != "ws" or client in WS
         }
     )
@@ -35,6 +38,8 @@ def validate(platform, receipt, expected=None):
                 raise ValueError(
                     f"{client} WebSocket exchange failed ({row.get('error', protocol)})"
                 )
+        elif journey == "h3" and protocol == "bootstrap" and status == 200:
+            continue
         elif status != 200 or (
             name not in ("redirect", "cookie")
             and (protocol not in ("h1", "h2", "h3") or expected and expected != protocol)
@@ -154,7 +159,7 @@ def main():
     publish(args.platform, args.origin, args.output, receipt, args.expect, args.browserstack)
 
 
-def publish(platform, origin, output, receipt, expected=None, browserstack=None):
+def publish(platform, origin, output, receipt, expected=None, browserstack=None, *, journey=None):
     receipt.update(
         platform=platform,
         origin=origin,
@@ -162,7 +167,7 @@ def publish(platform, origin, output, receipt, expected=None, browserstack=None)
     )
     output.parent.mkdir(exist_ok=True, parents=True)
     output.write_text(json.dumps(receipt, indent=2) + "\n")
-    validate(platform, receipt, expected)
+    validate(platform, receipt, expected, journey=journey)
     print(platform, receipt["os"], len(receipt["results"]), "observations")
 
 

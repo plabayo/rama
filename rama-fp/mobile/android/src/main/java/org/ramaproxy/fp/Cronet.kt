@@ -29,7 +29,10 @@ internal class Cronet(private val engine: CronetEngine, private val executor: Ex
             }
 
             override fun onSucceeded(req: UrlRequest, info: UrlResponseInfo) {
-                result.complete(info.httpStatusCode to info.allHeaders["x-rama-protocol"]?.firstOrNull().orEmpty())
+                val headers = info.allHeaders
+                val protocol = headers["x-rama-protocol"]?.firstOrNull()
+                    ?: if (headers["alt-svc"]?.any { it.contains("h3=") } == true) "bootstrap" else ""
+                result.complete(info.httpStatusCode to protocol)
             }
 
             override fun onFailed(req: UrlRequest, info: UrlResponseInfo?, error: CronetException) {

@@ -78,8 +78,10 @@ private func echo(_ url: URL, native: URLSession, af: Session?) async throws -> 
 
 private func send(_ scenario: Scenario, base: URL, native: URLSession, af: Session?) async -> Observation {
     var target = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+    target.fragment = nil
     target.path = scenario.path ?? "/report"
     var request = URLRequest(url: target.url!)
+    if base.fragment == "h3" { request.assumesHTTP3Capable = true }
     request.httpMethod = scenario.method
     request.httpBody = scenario.body?.data(using: .utf8)
     if let type = scenario.type { request.setValue(type, forHTTPHeaderField: "Content-Type") }
@@ -101,12 +103,14 @@ private func send(_ scenario: Scenario, base: URL, native: URLSession, af: Sessi
         } else {
             response = try await native.data(for: request).1 as? HTTPURLResponse
         }
+        let bootstrap = response?.value(forHTTPHeaderField: "alt-svc")?.contains("h3=") == true
+        let version = response?.value(forHTTPHeaderField: "x-rama-protocol")
         return Observation(client: client, scenario: scenario.name,
-                           protocolName: response?.value(forHTTPHeaderField: "x-rama-protocol") ?? "",
+                           protocolName: version ?? (bootstrap ? "bootstrap" : ""),
                            status: response?.statusCode ?? 0)
     } catch {
         return Observation(client: client, scenario: scenario.name, protocolName: "",
-                           status: 0, error: error.localizedDescription)
+                           status: 0, error: "\((error as NSError).domain) \((error as NSError).code)")
     }
 }
 
@@ -148,6 +152,8 @@ func collect(_ target: URL) async throws -> String {
 
         // Preserve scenario order. Only copies of the same scenario overlap.
         for scenario in scenarios where proxyPort == nil || scenario.name == "get" {
+            // The native WebSocket APIs use an HTTP/1.1 upgrade.
+            if scenario.name == "ws", target.fragment != nil { continue }
             // A simulator launch can succeed without starting the journey.
             // Mark it before sending traffic so a crash identifies the last scenario.
             if automated {

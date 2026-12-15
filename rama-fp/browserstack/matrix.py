@@ -1,5 +1,14 @@
 """BrowserStack collection targets, independent of session execution."""
 
+ENTRYPOINTS = (
+    ("http://h1.fp.ramaproxy.org/", "h1"),
+    ("https://h1.fp.ramaproxy.org/", "h1"),
+    ("https://h2.fp.ramaproxy.org/", "h2"),
+    ("https://h3.fp.ramaproxy.org/", "h3"),
+    ("http://fp.ramaproxy.org/", None),
+    ("https://fp.ramaproxy.org/", None),
+)
+
 desktop_permutations = [
     ["latest", "latest-1", "latest-2"],
     ["Chrome", "Edge", "Firefox", "Safari"],
