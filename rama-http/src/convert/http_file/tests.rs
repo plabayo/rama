@@ -389,6 +389,13 @@ fn bracketed_keys_and_ipv6() {
 
 #[test]
 fn recovered_preambles_and_explicit_handler_removal() {
+    let invalid =
+        HttpFile::parse_recovering("GET https://x HTTP/4\nA: b", Limits::default()).unwrap();
+    let placeholder = &invalid.requests()[0];
+    assert!(placeholder.method.is_empty());
+    assert_eq!(placeholder.target, "GET https://x HTTP/4");
+    assert_eq!(placeholder.diagnostic.as_ref().unwrap().line, 1);
+
     let file = HttpFile::parse_recovering(
         "@invalid\n# @name broken\nPATCH https://x",
         Limits::default(),

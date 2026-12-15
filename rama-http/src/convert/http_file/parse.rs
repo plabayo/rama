@@ -148,8 +148,16 @@ impl<'a> HttpFile<'a> {
                 if let Some(req) = &mut region.request {
                     req.unsupported = Some(message);
                     req.diagnostic = Some(Box::new(diagnostic));
-                } else if region.diagnostic.is_none() {
-                    region.diagnostic = Some(Box::new(diagnostic));
+                } else {
+                    if region.diagnostic.is_none() {
+                        region.diagnostic = Some(Box::new(diagnostic));
+                    }
+
+                    // A broken assignment can precede a valid request. A
+                    // broken request line must not turn a header into a URL.
+                    if !text.starts_with('@') {
+                        region.finish_diagnostic(recover, text)?;
+                    }
                 }
             }
         }
@@ -245,7 +253,7 @@ impl<'a> Region<'a> {
     }
 
     #[cold]
-    fn finish_diagnostic(&mut self, recover: bool) -> Result<(), Error> {
+    fn finish_diagnostic(&mut self, recover: bool, target: &'a str) -> Result<(), Error> {
         if self.block_end.is_some() {
             let error = Error {
                 line: self.block_line,
@@ -265,7 +273,7 @@ impl<'a> Region<'a> {
                 title: self.title,
                 comments: std::mem::take(&mut self.comments),
                 method: "",
-                target: Cow::Borrowed(""),
+                target: Cow::Borrowed(target),
                 version: None,
                 headers: Default::default(),
                 body: "",
@@ -286,7 +294,7 @@ impl<'a> Region<'a> {
         recover: bool,
     ) -> Result<(), Error> {
         if self.block_end.is_some() || self.diagnostic.is_some() {
-            self.finish_diagnostic(recover)?;
+            self.finish_diagnostic(recover, "")?;
         }
 
         if let Some(mut req) = self.request {

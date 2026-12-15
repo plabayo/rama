@@ -20,7 +20,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn sidecar(&self, path: &Path) -> std::io::Result<(String, std::fs::File)> {
+    pub(super) fn sidecar(&self, path: &Path) -> Result<(String, std::fs::File), BoxError> {
         self.pending
             .as_ref()
             .ok_or_else(|| std::io::Error::other("sidecars require file output"))?

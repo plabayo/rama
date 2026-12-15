@@ -130,7 +130,8 @@ pub(super) fn export(cfg: InspectCommand) -> Result<(), BoxError> {
                 cfg.max_body,
                 cfg.include_sensitive,
             )
-            .map_err(|error| io::Error::other(format!("HAR entry {}: {error}", i + 1)))?;
+            .context("export HAR entry")
+            .context_field("entry", i + 1)?;
         }
     }
 
@@ -152,7 +153,8 @@ pub(super) fn export(cfg: InspectCommand) -> Result<(), BoxError> {
                 cfg.max_body,
                 cfg.include_sensitive,
             )
-            .map_err(|error| std::io::Error::other(format!("HAR entry {}: {error}", i + 1)))?;
+            .context("export HAR entry")
+            .context_field("entry", i + 1)?;
         }
     }
     out.flush()?;

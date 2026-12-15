@@ -1,4 +1,5 @@
 //! Output files owned by an in-progress HTTP collection export.
+use rama::error::{BoxError, ErrorContext as _};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -23,7 +24,7 @@ impl Pending {
         Ok(file)
     }
 
-    pub(super) fn sidecar(&mut self, document: &Path) -> io::Result<(String, File)> {
+    pub(super) fn sidecar(&mut self, document: &Path) -> Result<(String, File), BoxError> {
         let stem = document
             .file_stem()
             .and_then(|v| v.to_str())
@@ -34,7 +35,11 @@ impl Pending {
             })
             .unwrap_or("payload");
         let name = format!("{stem}.{}.bin", self.0.len());
-        let file = self.create(&document.with_file_name(&name))?;
+        let path = document.with_file_name(&name);
+        let file = self
+            .create(&path)
+            .context("create HTTP sidecar")
+            .context_field("path", path.display().to_string())?;
         Ok((name, file))
     }
 

@@ -436,7 +436,11 @@ fn incomplete_har_export_rolls_back() {
 
     let result = f.run(&args);
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("HAR entry 3"));
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("HAR entry") && error.contains(r#"entry="3""#),
+        "{error}"
+    );
     assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
     f.write("out.http", "existing");
     assert!(!f.run(&args).status.success());
@@ -467,4 +471,25 @@ fn export_rolls_back_the_whole_collection() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("unrepresentable header"));
         assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn existing_sidecar_is_preserved_and_named() {
+    let f = Fixture::new();
+    f.write("in.http", "POST https://example.test\n\nbody");
+    f.write("out.1.bin", "existing");
+    let result = f.run(&[
+        "send",
+        "--from-http",
+        "in.http",
+        "--http-file",
+        "--sidecars",
+        "-o",
+        "out.http",
+    ]);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("out.1.bin"), "{error}");
+    assert_eq!(fs::read(f.0.join("out.1.bin")).unwrap(), b"existing");
+    assert!(!f.0.join("out.http").exists());
 }

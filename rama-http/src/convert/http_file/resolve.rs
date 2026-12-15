@@ -200,8 +200,8 @@ fn encode_target(target: &str) -> Result<Cow<'_, str>, &'static str> {
 }
 
 // The delimiter is ASCII, so both resulting slices end on UTF-8 boundaries.
-fn split_pair<'a>(text: &'a str, pair: &[u8; 2]) -> Option<(&'a str, &'a str)> {
-    let index = memchr::memmem::find(text.as_bytes(), pair)?;
+fn split_pair(text: &str, pair: [u8; 2]) -> Option<(&str, &str)> {
+    let index = memchr::memmem::find(text.as_bytes(), &pair)?;
     Some((&text[..index], &text[index + 2..]))
 }
 
@@ -269,10 +269,10 @@ impl<F: FnMut(&str) -> Option<String>> Context<'_, '_, F> {
             return Err("cyclic or deeply nested variable");
         }
 
-        while let Some((prefix, rest)) = split_pair(s, b"{{") {
+        while let Some((prefix, rest)) = split_pair(s, *b"{{") {
             self.steps = self.steps.checked_sub(1).ok_or("too many substitutions")?;
             self.push(out, prefix)?;
-            let (key, tail) = split_pair(rest, b"}}").ok_or("unterminated variable")?;
+            let (key, tail) = split_pair(rest, *b"}}").ok_or("unterminated variable")?;
             let key = key.trim();
             if key.is_empty() {
                 return Err("empty variable");
