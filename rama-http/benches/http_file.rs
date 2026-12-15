@@ -2,7 +2,8 @@
 use divan::{Bencher, black_box};
 use rama_http::{
     Request,
-    convert::http_file::{Encoder, HttpFile},
+    convert::http_file::{Encoder, HttpFile, request_from_har},
+    layer::har::stream::read_requests,
 };
 
 #[global_allocator]
@@ -143,7 +144,6 @@ fn extension_method(b: Bencher) {
 
 #[divan::bench(args = [1, 1000])]
 fn stream_har(b: Bencher, n: usize) {
-    use rama_http::{convert::http_file::request_from_har, layer::har::stream::read_requests};
     let entry = r#"{"request":{"method":"GET","url":"https://example.test/items","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[],"headersSize":-1,"bodySize":0},"response":{"content":{"text":"skipped"}}}"#;
     let entries = vec![entry; n].join(",");
     let archive = format!(r#"{{"log":{{"entries":[{entries}]}}}}"#);

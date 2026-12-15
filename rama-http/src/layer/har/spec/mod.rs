@@ -385,18 +385,21 @@ pub struct Request {
 }
 
 /// Convert HAR header objects into a [`HeaderMap`], refusing more names than it can hold.
-fn har_headers_into_header_map(har_headers: &[Header]) -> Result<HeaderMap, BoxError> {
+fn har_headers_into_header_map<N: AsRef<str>>(
+    har_headers: impl IntoIterator<Item = (N, ArcStr)>,
+) -> Result<HeaderMap, BoxError> {
     let mut headers = HeaderMap::new();
-    for header in har_headers {
+    for (name, value) in har_headers {
+        let name = name.as_ref();
         // HTTP/2 and HTTP/3 pseudo-fields are represented by the HAR start line.
-        if header.name.starts_with(':') {
+        if name.starts_with(':') {
             continue;
         }
 
         headers
             .try_append(
-                HeaderName::from_str(&header.name).context("convert http header name")?,
-                crate::HeaderValue::from_maybe_shared(header.value.clone())
+                HeaderName::from_str(name).context("convert http header name")?,
+                crate::HeaderValue::from_maybe_shared(value)
                     .context("convert http header value")?,
             )
             .context("HAR headers exceed the header map size limit")?;
@@ -407,8 +410,12 @@ fn har_headers_into_header_map(har_headers: &[Header]) -> Result<HeaderMap, BoxE
 impl TryFrom<Request> for crate::Request {
     type Error = BoxError;
 
-    fn try_from(har_request: Request) -> Result<Self, Self::Error> {
-        Ok(har_request.to_http_request()?.map(crate::Body::from))
+    fn try_from(mut har_request: Request) -> Result<Self, Self::Error> {
+        let fields = std::mem::take(&mut har_request.headers);
+        let headers = har_headers_into_header_map(fields.into_iter().map(|h| (h.name, h.value)))?;
+        Ok(har_request
+            .build_http_request(headers)?
+            .map(crate::Body::from))
     }
 }
 
@@ -416,8 +423,18 @@ impl Request {
     pub(crate) fn to_http_request(
         &self,
     ) -> Result<crate::Request<rama_core::bytes::Bytes>, BoxError> {
-        let headers = har_headers_into_header_map(&self.headers)?;
+        let headers = har_headers_into_header_map(
+            self.headers
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.clone())),
+        )?;
+        self.build_http_request(headers)
+    }
 
+    fn build_http_request(
+        &self,
+        headers: HeaderMap,
+    ) -> Result<crate::Request<rama_core::bytes::Bytes>, BoxError> {
         let builder = crate::Request::builder()
             .method(
                 self.method
@@ -617,7 +634,9 @@ impl TryFrom<Response> for crate::Response {
             None => crate::Body::empty(),
         };
 
-        let headers = har_headers_into_header_map(&har_response.headers)?;
+        let headers = har_headers_into_header_map(
+            har_response.headers.into_iter().map(|h| (h.name, h.value)),
+        )?;
 
         let builder = crate::Response::builder().status(
             crate::StatusCode::from_u16(har_response.status).context("convert HAR status code")?,
@@ -951,7 +970,7 @@ mod tests {
 
         let mut archive: LogFile = serde_json::from_str(HAR_LOG_FILE_PAYLOAD_EXAMPLE).unwrap();
         let log = &mut archive.log;
-        HttpFile::from_har(log).unwrap_err();
+        assert!(HttpFile::from_har(log).requests()[0].diagnostic.is_some());
 
         let req = &mut log.entries[0].request;
         req.post_data.as_mut().unwrap().text = Some("hello".into());
@@ -967,7 +986,7 @@ mod tests {
                 comment: None,
             });
         }
-        let view = HttpFile::from_har(log).unwrap();
+        let view = HttpFile::from_har(log);
         assert_eq!(view.source(), None);
         let source = &log.entries[0].request;
         assert_eq!(view.requests().len(), 1);
@@ -1012,20 +1031,36 @@ mod tests {
     }
 
     #[test]
-    fn captured_http_file_syntax_stays_literal() {
-        use crate::convert::http_file::{Encoder, HttpFile, request_from_har};
+    fn incomplete_body_does_not_hide_later_har_requests() {
+        use crate::convert::http_file::{HttpFile, request_from_har};
 
         let mut archive: LogFile = serde_json::from_str(HAR_LOG_FILE_PAYLOAD_EXAMPLE).unwrap();
         let log = &mut archive.log;
+        let mut valid = log.entries[0].clone();
+        valid.request.post_data.as_mut().unwrap().text = Some("hello".into());
+        valid.request.body_size = 5;
+        log.entries.push(valid);
         log.entries[0].request.body_size = 100;
         request_from_har(&log.entries[0].request).unwrap_err();
-        HttpFile::from_har(log).unwrap_err();
+        let mixed = HttpFile::from_har(log);
+        assert!(mixed.requests()[0].diagnostic.is_some());
+        mixed.resolve(&mixed.requests()[0], |_| None).unwrap_err();
+        mixed
+            .resolve(mixed.requests().last().unwrap(), |_| None)
+            .unwrap();
+    }
 
+    #[test]
+    fn captured_http_file_syntax_stays_literal() {
+        use crate::convert::http_file::{Encoder, HttpFile};
+
+        let mut archive: LogFile = serde_json::from_str(HAR_LOG_FILE_PAYLOAD_EXAMPLE).unwrap();
+        let log = &mut archive.log;
         let raw = "< {{file}}";
         let req = &mut log.entries[0].request;
         req.body_size = raw.len() as i64;
         req.post_data.as_mut().unwrap().text = Some(raw.into());
-        let file = HttpFile::from_har(log).unwrap();
+        let file = HttpFile::from_har(log);
         let req = file
             .resolve(&file.requests()[0], |_| Some("unexpected".into()))
             .unwrap();

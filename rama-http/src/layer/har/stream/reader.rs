@@ -6,7 +6,7 @@ use serde::de::{
 };
 use std::{
     fmt,
-    io::{BufReader, Read},
+    io::{BufRead as _, BufReader, Read},
 };
 
 /// Visit requests in archive order, with a one-based entry number.
@@ -16,24 +16,20 @@ use std::{
 /// number of entries. Use a buffered worker for blocking I/O. A callback
 /// error stops reading immediately. Earlier calls cannot be undone if a
 /// later entry or the enclosing JSON is malformed.
-///
-/// ```
-/// use rama_http::{convert::http_file::{Encoder, request_from_har}, layer::har::stream::read_requests};
-/// fn convert(input: impl std::io::Read, output: impl std::io::Write) -> Result<(), rama_core::error::BoxError> {
-///     let mut encoder = Encoder::new(output);
-///     read_requests(input, |_, har| {
-///         let request = request_from_har(&har)?;
-///         encoder.write_request(&request, request.body())?;
-///         Ok(())
-///     })?;
-///     Ok(())
-/// }
-/// ```
 pub fn read_requests(
     input: impl Read,
     mut visit: impl FnMut(usize, spec::Request) -> Result<(), BoxError>,
 ) -> Result<usize, BoxError> {
-    let mut json = serde_json::Deserializer::from_reader(BufReader::new(input));
+    let mut input = BufReader::new(input);
+    // Match looks_like_har even if the UTF-8 BOM spans multiple reads.
+    if input.fill_buf()?.first() == Some(&0xef) {
+        let mut bom = [0; 3];
+        input.read_exact(&mut bom)?;
+        if bom != *b"\xef\xbb\xbf" {
+            return Err(std::io::Error::other("invalid HAR byte order mark").into());
+        }
+    }
+    let mut json = serde_json::Deserializer::from_reader(input);
     let mut error = None;
     let mut count = 0;
     let result = Field {
@@ -199,6 +195,15 @@ mod tests {
             .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn accepts_a_split_utf8_bom() {
+        let doc = br#"{"log":{"entries":[]}}"#.as_slice();
+        let input = b"\xef".as_slice().chain(b"\xbb\xbf".as_slice()).chain(doc);
+        assert_eq!(read_requests(input, |_, _| Ok(())).unwrap(), 0);
+        let invalid = b"\xef\xbb\x00".as_slice().chain(doc);
+        read_requests(invalid, |_, _| Ok(())).unwrap_err();
     }
 
     #[test]

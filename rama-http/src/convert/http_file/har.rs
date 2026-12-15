@@ -8,7 +8,7 @@ use crate::{
 };
 use rama_core::{
     bytes::Bytes,
-    error::{BoxError, BoxErrorExt as _, ErrorExt as _},
+    error::{BoxError, BoxErrorExt as _},
 };
 use std::borrow::Cow;
 
@@ -22,16 +22,9 @@ impl<'a> HttpFile<'a> {
     /// For binary bodies use [request_from_har] and [super::Encoder::write_external].
     /// For files on disk use [crate::layer::har::stream::read_requests].
     ///
-    /// ```
-    /// use rama_http::{convert::http_file::{Encoder, HttpFile}, layer::har::spec::Log};
-    ///
-    /// fn export(log: &Log) -> Result<Vec<u8>, rama_core::error::BoxError> {
-    ///     let mut output = Encoder::new(Vec::new());
-    ///     HttpFile::from_har(log)?.write_to(&mut output)?;
-    ///     Ok(output.into_inner())
-    /// }
-    /// ```
-    pub fn from_har(log: &'a spec::Log) -> Result<Self, BoxError> {
+    /// Binary and incomplete bodies retain their entry number and a
+    /// diagnostic. Resolving those entries fails without affecting others.
+    pub fn from_har(log: &'a spec::Log) -> Self {
         let mut requests = Vec::with_capacity(log.entries.len());
         for (index, entry) in log.entries.iter().enumerate() {
             let har = &entry.request;
@@ -42,12 +35,14 @@ impl<'a> HttpFile<'a> {
                 .as_ref()
                 .and_then(|p| p.text.as_deref())
                 .unwrap_or_default();
-            if !complete(har, body.len()) {
-                return Err(BoxError::from_static_str(
-                    "incomplete or binary HAR body requires separate handling",
-                )
-                .context_field("entry", line));
-            }
+            let diagnostic = (!complete(har, body.len())).then(|| {
+                Box::new(Error {
+                    line,
+                    column: 1,
+                    variable: None,
+                    message: "incomplete or binary HAR body requires separate handling",
+                })
+            });
 
             requests.push(Definition {
                 line,
@@ -61,20 +56,20 @@ impl<'a> HttpFile<'a> {
                     .filter(|field| !field.name.starts_with(':'))
                     .map(|field| (field.name.as_str(), field.value.as_str()))
                     .collect(),
-                body,
+                body: if diagnostic.is_none() { body } else { "" },
                 title: None,
                 comments: Default::default(),
                 unsupported: None,
-                diagnostic: None,
+                diagnostic,
                 response: None,
             });
         }
-        Ok(Self {
+        Self {
             source: None,
             limits: Default::default(),
             variables: None,
             requests,
-        })
+        }
     }
 }
 

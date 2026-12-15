@@ -1,4 +1,6 @@
+use super::{HttpFile, Payload};
 use crate::{HeaderName, HeaderValue, Version};
+use rama_core::error::{BoxError, ErrorContext as _};
 use rama_http_types::HttpRequestParts;
 use std::io::{self, Write};
 
@@ -80,6 +82,11 @@ impl<W: Write, F: Fn(&HeaderName, &HeaderValue) -> bool> Encoder<W, F> {
     pub fn with_sensitive_headers(mut self, enabled: bool) -> Self {
         self.sensitive = enabled;
         self
+    }
+
+    /// Access the output sink, for example to reuse a buffer across records.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
     }
 
     /// Return the underlying writer without flushing it.
@@ -178,7 +185,7 @@ impl<W: Write, F: Fn(&HeaderName, &HeaderValue) -> bool> Encoder<W, F> {
     }
 }
 
-impl super::HttpFile<'_> {
+impl HttpFile<'_> {
     /// Resolve file defaults and write a canonical collection using the
     /// encoder's header policy. External references stay references.
     /// For custom variable lookup, resolve and encode each request separately.
@@ -186,13 +193,12 @@ impl super::HttpFile<'_> {
     pub fn write_to<W: Write, F: Fn(&HeaderName, &HeaderValue) -> bool>(
         &self,
         encoder: &mut Encoder<W, F>,
-    ) -> Result<(), rama_core::error::BoxError> {
-        use rama_core::error::ErrorContext as _;
+    ) -> Result<(), BoxError> {
         for def in self.requests() {
             let request = self.resolve(def, |_| None)?;
             match request.body() {
-                super::Payload::Inline(body) => encoder.write_request(&request, body.as_bytes()),
-                super::Payload::External(path) => encoder.write_external(&request, path),
+                Payload::Inline(body) => encoder.write_request(&request, body.as_bytes()),
+                Payload::External(path) => encoder.write_external(&request, path),
             }
             .context_field("line", def.line)?;
         }
