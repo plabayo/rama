@@ -55,8 +55,12 @@ rama send --replay request.http --select 1
 rama send --replay traffic.har --select 1,3-5 --http-file -o replay.http
 ```
 
-`--replay` sends all enabled requests by default. Use `--http-file` or `--curl`
-to preview without contacting the destinations. `--har FILE` records live
+`--replay` sends all enabled requests by default. For HTTP files, combine
+`--select` with repeated `--select-name` to include matching requests once in
+file order. Select variables with `--http-env NAME`, optionally supply one or
+more `--http-env-file PATH` arguments, or override values with `--http-var KEY=VALUE`.
+
+Use `--http-file` or `--curl` to preview without contacting the destinations. `--har FILE` records live
 exchanges. Use `--preserve-sensitive` only for trusted HAR or HTTP file output.
 This replaces the previous HAR-only flag `--har-preserve-sensitive`.
 

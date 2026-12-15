@@ -37,25 +37,32 @@ resolved request, send one request, then send all enabled requests in order.
 The last two contact the example local service. The POST can change its data.
 
 ```sh
-rama send --replay books.http --name add --http-file
-rama send --replay books.http --select 1 --var base=http://localhost:3000
-rama send --replay books.http --var base=http://localhost:3000 --har result.har
+rama send --replay books.http --select-name add --http-file
+rama send --replay books.http --select 1 --http-var base=http://localhost:3000
+rama send --replay books.http --http-var base=http://localhost:3000 --har result.har
 ```
 
 **By default, `--replay` sends every enabled request in order.** Add
 `--http-file` or `--curl` to preview without sending. Use `--select 1,3-5`
 for one-based indices and inclusive ranges in either HTTP files or HAR.
-Overlapping ranges select each request once. In HTTP files you can also use
-the title or `# @name` with `--name`. Duplicate matches are errors.
-Rama validates the selection
-before sending, then reuses the client just like `--next`. A later network failure
+For HTTP files, repeat `--select-name` to match exact titles or `# @name`
+annotations. For example, `--select 1 --select-name Browse --select-name "Add a book"`
+includes every request matched by either option, once each in file order.
+Commas in names are literal. A missing or ambiguous name is an error.
+Explicit selection includes disabled requests.
+
+Rama validates the selection before sending, then reuses the client just
+like `--next`. A later network failure
 cannot undo an earlier request. Transport flags such as `--http2` take precedence
 over versions in the file. Targets must resolve to absolute HTTP(S) URLs without
 userinfo. Use an explicit base variable for relative paths.
 
-Use `--env dev` to read the `dev` object from `http-client.env.json` in the
-collection directory. Keep secrets in an untracked `http-client.private.env.json`
-with the same layout. Only use these options with trusted collections and
+## HTTP environments
+
+Use `--http-env dev` to select the `dev` object in `http-client.env.json` beside
+the HTTP file. Keep secrets in an untracked `http-client.private.env.json`
+with the same layout. Without `--http-env` Rama reads neither file.
+HTTP variables never come from the shell environment. Only use these options with trusted collections and
 directories. A file can interpolate a value into any request, including its URL.
 
 ```json
@@ -65,8 +72,27 @@ directories. A file can interpolate a value into any request, including its URL.
 }
 ```
 
-From highest to lowest priority, Rama uses repeated `--var KEY=VALUE` overrides,
-private environment, public environment, then file defaults. Rama uses
+For the example above, preview the same request against two bases.
+
+```sh
+rama send --replay books.http --select-name Browse --http-env dev --http-file
+rama send --replay books.http --select-name Browse --http-env staging --http-file
+```
+
+Use `--http-env-file PATH` with `--http-env NAME` to replace discovery.
+Rama reads only the supplied files in argument order. Both absolute and
+relative paths work. Relative paths start at the working directory. Each file must be readable and at most 1 MiB.
+The named object must exist in at least one file. Later files override
+earlier values. For example, to layer local settings over shared ones, run
+
+```sh
+rama send --replay books.http --http-env dev --http-env-file config/team.json \
+  --http-env-file config/local.json --http-file
+```
+
+Repeated `--http-var KEY=VALUE` overrides take priority over environment
+values. With automatic discovery, private values override public ones.
+File defaults have the lowest priority. Rama uses
 strings, numbers and booleans from the environment and ignores
 structured settings such as SSLConfiguration. Other clients may give file
 variables priority over the environment. Overrides are literal. File variables are

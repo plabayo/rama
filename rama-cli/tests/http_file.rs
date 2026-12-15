@@ -79,7 +79,7 @@ fn file_environment_and_selection() {
         "send",
         "--replay",
         "mixed.http",
-        "--name",
+        "--select-name",
         "ok",
         "--http-file",
     ]);
@@ -93,7 +93,7 @@ fn file_environment_and_selection() {
         "a.rest",
         "--select",
         "1",
-        "--env",
+        "--http-env",
         "dev",
         "--http-file",
     ]);
@@ -103,11 +103,11 @@ fn file_environment_and_selection() {
         "send",
         "--replay",
         "a.rest",
-        "--name",
+        "--select-name",
         "login",
-        "--env",
+        "--http-env",
         "dev",
-        "--var",
+        "--http-var",
         "host=override.test",
         "--http-file",
     ]);
@@ -119,7 +119,7 @@ fn file_environment_and_selection() {
     let all = f.ok(&[
         "--replay",
         "a.rest",
-        "--env",
+        "--http-env",
         "dev",
         "--http-file",
         "--preserve-sensitive",
@@ -129,9 +129,8 @@ fn file_environment_and_selection() {
     for args in [
         &["--http-file"][..],
         &["--select", "0", "--http-file"],
-        &["--name", "absent", "--http-file"],
+        &["--select-name", "absent", "--http-file"],
         &["--all", "--http-file"],
-        &["--name", "login", "--select", "2", "--http-file"],
     ] {
         let mut argv = vec!["send", "--replay", "a.rest"];
         argv.extend_from_slice(args);
@@ -445,7 +444,7 @@ fn export_rolls_back_the_whole_collection() {
             "--http-file",
             "-o",
             "out.http",
-            "--var",
+            "--http-var",
             "value={{literal}}",
         ];
         let result = f.run(&[args.as_slice(), extra].concat());
@@ -615,4 +614,116 @@ fn har_replay_validates_before_connecting_and_rebuilds_transport_headers() {
             .contains("ok")
     );
     origin.join().unwrap();
+}
+
+#[test]
+fn names_and_numbers_form_a_union_in_file_order() {
+    let f = Fixture::new();
+    f.write(
+        "names.http",
+        concat!(
+            "### Start, here\nGET https://example.test/one\n",
+            "### Login\n# @name login\nGET https://example.test/two\n",
+            "### finish\n# @name finish\n# @disabled\nGET https://example.test/three\n",
+            "### Other\nGET https://example.test/four\n",
+        ),
+    );
+
+    let output = f.ok(&[
+        "send",
+        "--replay",
+        "names.http",
+        "--http-file",
+        "--select-name",
+        "finish",
+        "--select-name",
+        "Start, here",
+        "--select-name",
+        "finish",
+    ]);
+    assert_eq!(output.matches("###").count(), 2);
+    assert!(output.find("/one").unwrap() < output.find("/three").unwrap());
+    assert!(!output.contains("/two"));
+
+    let output = f.ok(&[
+        "send",
+        "--replay",
+        "names.http",
+        "--http-file",
+        "--select-name",
+        "finish",
+        "--select-name",
+        "Login",
+        "--select-name",
+        "login",
+        "--select",
+        "1-2,2",
+    ]);
+    assert_eq!(output.matches("###").count(), 3);
+    assert!(output.find("/one").unwrap() < output.find("/two").unwrap());
+    assert!(output.find("/two").unwrap() < output.find("/three").unwrap());
+
+    f.write(
+        "duplicate.http",
+        "### a\nGET https://example.test/1\n### b\n# @name a\nGET https://example.test/2",
+    );
+    for name in ["a", "missing"] {
+        let output = f.run(&[
+            "send",
+            "--replay",
+            "duplicate.http",
+            "--select",
+            "1",
+            "--select-name",
+            name,
+            "--http-file",
+        ]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn environment_files_are_opt_in() {
+    let f = Fixture::new();
+    f.write(
+        "requests.http",
+        "@base = https://example.test\nGET {{base}}/items",
+    );
+    f.write("http-client.env.json", "not JSON");
+    f.write("http-client.private.env.json", "not JSON");
+    let args = ["send", "--replay", "requests.http", "--http-file"];
+    assert!(f.ok(&args).contains("example.test/items"));
+    let mut args = args.to_vec();
+    args.extend(["--http-env", "dev"]);
+    assert!(!f.run(&args).status.success());
+}
+
+#[test]
+fn explicit_environments_replace_discovery_and_merge_in_order() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("requests")).unwrap();
+    f.write("requests/books.http", "GET https://{{host}}/books/{{id}}");
+    f.write("requests/http-client.private.env.json", "invalid");
+    f.write("common.json", r#"{"dev":{"host":"one.test","id":13}}"#);
+    f.write("override.json", r#"{"dev":{"host":"two.test"}}"#);
+
+    let mut args = vec![
+        "send",
+        "--replay",
+        "requests/books.http",
+        "--http-file",
+        "--http-env-file",
+        "common.json",
+    ];
+    assert!(!f.run(&args).status.success());
+    args.extend(["--http-env", "dev"]);
+    assert!(f.ok(&args).contains("one.test/books/13"));
+    let absolute = f.0.join("override.json");
+    args.extend(["--http-env-file", absolute.to_str().unwrap()]);
+    assert!(f.ok(&args).contains("two.test/books/13"));
+    args.extend(["--http-var", "host=three.test"]);
+    assert!(f.ok(&args).contains("three.test/books/13"));
+    args.extend(["--http-env-file", "missing.json"]);
+    assert!(!f.run(&args).status.success());
 }

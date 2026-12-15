@@ -217,21 +217,28 @@ pub struct SendCommand {
     #[arg(long, requires = "record_or_export")]
     preserve_sensitive: bool,
 
-    /// Replay one .http request by name or title.
-    #[arg(long, requires = "replay", group = "selection")]
-    name: Option<String>,
+    /// Include an HTTP file request by exact @name or title. Repeatable.
+    /// Combined with --select in file order, without duplicates.
+    #[arg(long, requires = "replay", value_name = "NAME")]
+    select_name: Vec<String>,
 
-    /// Replay one-based request numbers or ranges, e.g. 2,5-8.
-    #[arg(long, requires = "replay", group = "selection")]
+    /// Include one-based request numbers or ranges, e.g. 2,5-8.
+    #[arg(long, requires = "replay")]
     select: Option<String>,
 
-    /// Resolve a named environment from adjacent http-client[.private].env.json files.
-    #[arg(long, requires = "replay")]
-    env: Option<String>,
+    /// Select variables from http-client.env.json and http-client.private.env.json
+    /// beside the HTTP file, or from the supplied --http-env-file paths.
+    #[arg(long, requires = "replay", value_name = "NAME")]
+    http_env: Option<String>,
 
-    /// Override a variable (KEY=VALUE). Repeatable.
-    #[arg(long, requires = "replay")]
-    var: Vec<String>,
+    /// Replace environment file discovery. Repeat for overrides in order.
+    /// Relative paths start at the current working directory.
+    #[arg(long, requires = "http_env", value_name = "PATH")]
+    http_env_file: Vec<PathBuf>,
+
+    /// Override an HTTP file variable, including environment values. Repeatable.
+    #[arg(long, requires = "replay", value_name = "KEY=VALUE")]
+    http_var: Vec<String>,
 
     /// Allow reading external bodies beneath the trusted HTTP file directory.
     #[arg(long, requires = "replay")]
@@ -392,7 +399,7 @@ pub struct SendCommand {
 /// The options of one request; `--next` starts the next request's options.
 struct RequestArgs {
     /// Replay a trusted .http, .rest or .har file. Sends every enabled request
-    /// in order unless narrowed by --select or --name. Preview with --http-file.
+    /// in order unless narrowed by --select or --select-name. Preview with --http-file.
     #[arg(long, conflicts_with_all = [
         "uri", "next", "data", "json", "binary", "form_data", "request", "user", "header",
         "emulate_initiator", "emulate_connection_variant", "emulate_request_variant",

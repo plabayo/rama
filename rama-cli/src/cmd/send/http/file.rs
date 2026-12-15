@@ -62,32 +62,51 @@ async fn local(root: &Path, path: &str) -> Result<std::path::PathBuf, BoxError> 
     Ok(file)
 }
 
+async fn merge_environment(
+    path: &Path,
+    name: &str,
+    values: &mut BTreeMap<String, String>,
+) -> Result<bool, BoxError> {
+    let bytes = read(path, mib_u64(1))
+        .await
+        .context("read HTTP environment")
+        .context_field("path", path.display().to_string())?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes)
+        .context("parse HTTP environment")
+        .context_field("path", path.display().to_string())?;
+    let Some(env) = doc.get_mut(name) else {
+        return Ok(false);
+    };
+    let serde_json::Value::Object(entries) = env.take() else {
+        return Err(BoxError::from_static_str("expected environment object"));
+    };
+
+    for (key, value) in entries {
+        let value = match value {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
+            // JetBrains also stores structured SSL configuration here.
+            _ => continue,
+        };
+        values.insert(key, value);
+    }
+    Ok(true)
+}
+
 async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, String>, BoxError> {
     let mut values = BTreeMap::new();
 
-    if let Some(env) = &cfg.env {
+    if let Some(env) = &cfg.http_env {
         let mut found = false;
-
-        for name in ["http-client.env.json", "http-client.private.env.json"] {
-            if !fs::try_exists(root.join(name)).await? {
-                continue;
-            }
-            let bytes = read(&local(root, name).await?, mib_u64(1)).await?;
-            let doc: serde_json::Value =
-                serde_json::from_slice(&bytes).context("parse HTTP environment")?;
-            if let Some(obj) = doc.get(env) {
-                found = true;
-                for (key, value) in obj.as_object().context("expected environment object")? {
-                    let value = match value {
-                        serde_json::Value::String(s) => s.clone(),
-                        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
-                            value.to_string()
-                        }
-                        // JetBrains also stores structured SSL configuration here.
-                        _ => continue,
-                    };
-                    values.insert(key.clone(), value);
+        if cfg.http_env_file.is_empty() {
+            for name in ["http-client.env.json", "http-client.private.env.json"] {
+                if fs::try_exists(root.join(name)).await? {
+                    found |= merge_environment(&local(root, name).await?, env, &mut values).await?;
                 }
+            }
+        } else {
+            for path in &cfg.http_env_file {
+                found |= merge_environment(path, env, &mut values).await?;
             }
         }
 
@@ -96,11 +115,11 @@ async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, St
         }
     }
 
-    for pair in &cfg.var {
+    for pair in &cfg.http_var {
         let (key, value) = pair
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
-            .context("expected --var KEY=VALUE")?;
+            .context("expected --http-var KEY=VALUE")?;
         values.insert(key.into(), value.into());
     }
 
@@ -123,30 +142,30 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
     let source = Bytes::from(read(&path, mib_u64(32)).await?);
     let text = std::str::from_utf8(&source)?;
 
-    let file = if cfg.name.is_some() || cfg.select.is_some() {
+    let explicit = !cfg.select_name.is_empty() || cfg.select.is_some();
+    let file = if explicit {
         HttpFile::parse_recovering(text, Default::default())?
     } else {
         HttpFile::parse(text)?
     };
 
     let vars = variables(cfg, root).await?;
-    let requests = match cfg.name.as_deref() {
-        Some(name) => std::slice::from_ref(file.named(name)?),
-        None => file.requests(),
-    };
-
+    let requests = file.requests();
     let selection = Selection::parse(cfg.select.as_deref())?;
     selection.validate(requests.len())?;
+    let named = named_indices(&file, &cfg.select_name)?;
 
     let mut result = Vec::new();
     let mut budget = mib(64);
 
     for (index, def) in requests.iter().enumerate() {
-        if !selection.contains(index + 1) {
-            continue;
-        }
-
-        if cfg.name.is_none() && cfg.select.is_none() && def.has_directive("disabled") {
+        if explicit {
+            if !(cfg.select.is_some() && selection.contains(index + 1))
+                && named.binary_search(&index).is_err()
+            {
+                continue;
+            }
+        } else if def.has_directive("disabled") {
             continue;
         }
 
@@ -264,6 +283,39 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
     Ok(result)
 }
 
+// Only track names the user asked for. A title and annotation may
+// both match the same request without making the name ambiguous.
+fn named_indices(file: &HttpFile<'_>, names: &[String]) -> Result<Vec<usize>, BoxError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut matched: BTreeMap<_, _> = names.iter().map(|name| (name.as_str(), None)).collect();
+    for (index, request) in file.requests().iter().enumerate() {
+        for name in [request.title, request.name()].into_iter().flatten() {
+            if let Some(slot) = matched.get_mut(name)
+                && slot
+                    .replace(index)
+                    .is_some_and(|previous| previous != index)
+            {
+                return Err(BoxError::from_static_str("ambiguous request name")
+                    .context_str_field("name", name));
+            }
+        }
+    }
+
+    let mut indices = Vec::with_capacity(matched.len());
+    for (name, index) in matched {
+        indices.push(
+            index
+                .context("unknown request name")
+                .context_str_field("name", name)?,
+        );
+    }
+    indices.sort_unstable();
+    Ok(indices)
+}
+
 pub(super) fn is_har(path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("har"))
@@ -277,9 +329,13 @@ pub(super) struct HarStream {
 
 impl HarStream {
     pub(super) fn open(cfg: &SendCommand, path: &Path) -> Result<Self, BoxError> {
-        if cfg.name.is_some() || cfg.env.is_some() || !cfg.var.is_empty() || cfg.allow_files {
+        if !cfg.select_name.is_empty()
+            || cfg.http_env.is_some()
+            || !cfg.http_var.is_empty()
+            || cfg.allow_files
+        {
             return Err(BoxError::from_static_str(
-                "--name, --env, --var and --allow-files apply only to HTTP files",
+                "--select-name, --http-env, --http-env-file, --http-var and --allow-files apply only to HTTP files",
             ));
         }
 
