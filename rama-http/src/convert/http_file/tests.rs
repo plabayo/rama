@@ -434,3 +434,33 @@ fn headers_and_layout_borrow_across_inline_capacity() {
         assert!(range.contains(&req.body.as_ptr()));
     }
 }
+
+#[test]
+fn comments_borrow_before_and_after_the_request_line() {
+    for count in [0, 1, 2, 3, 8, 256] {
+        let before = count.min(1);
+        let source = format!(
+            "{}GET https://x\n{}",
+            "# @name read\n".repeat(before),
+            "// note\n".repeat(count - before)
+        );
+        let doc = HttpFile::parse(&source).unwrap();
+        let request = &doc.requests()[0];
+        let comments = request.comments();
+        assert_eq!(comments.len(), count);
+        assert_eq!(request.name(), (count > 0).then_some("read"));
+        assert!(comments[before..].iter().all(|text| *text == "note"));
+        assert!(
+            comments
+                .iter()
+                .all(|text| source.as_bytes().as_ptr_range().contains(&text.as_ptr()))
+        );
+        assert_eq!(request.comments.spilled(), count > 2);
+    }
+
+    HttpFile::parse_with_limits(
+        "# before\nGET https://x\n// after",
+        Limits::default().with_headers(1),
+    )
+    .unwrap_err();
+}

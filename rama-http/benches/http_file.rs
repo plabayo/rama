@@ -123,3 +123,14 @@ fn headers(b: Bencher, n: usize) {
     b.counter(divan::counter::BytesCount::of_str(&source))
         .bench_local(|| HttpFile::parse(black_box(&source)).unwrap());
 }
+
+#[divan::bench(args = [0, 1, 2, 3, 8, 32])]
+fn comments(b: Bencher, n: usize) {
+    let source = format!(
+        "###\n{}GET https://example.org/\n",
+        "# @name example\n".repeat(n)
+    )
+    .repeat(1000);
+    b.counter(divan::counter::BytesCount::of_str(&source))
+        .bench_local(|| HttpFile::parse(black_box(&source)).unwrap());
+}

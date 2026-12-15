@@ -180,13 +180,17 @@ impl<'a> HttpFile<'a> {
     }
 }
 
+// Keep a name and a second annotation inline. Preamble comments move
+// into the definition without copying their text.
+type Comments<'a> = SmallVec<[&'a str; 2]>;
+
 /// A request before interpolation. Repeated headers and comments retain their order.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Definition<'a> {
     pub line: usize,
     pub title: Option<&'a str>,
-    pub comments: Vec<&'a str>,
+    comments: Comments<'a>,
     /// Empty when recovering a region without a valid request line.
     pub method: &'a str,
     pub target: Cow<'a, str>,
@@ -204,6 +208,11 @@ pub struct Definition<'a> {
 }
 
 impl<'a> Definition<'a> {
+    /// Comment text and annotations in source order, without the comment prefix.
+    pub fn comments(&self) -> &[&'a str] {
+        &self.comments
+    }
+
     /// Header fields in source order, including duplicates.
     pub fn headers(&self) -> &[(&'a str, &'a str)] {
         &self.headers

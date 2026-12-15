@@ -1,4 +1,4 @@
-use super::{Definition, Error, HttpFile, Limits};
+use super::{Comments, Definition, Error, HttpFile, Limits};
 use crate::{Method, Version};
 use std::borrow::Cow;
 
@@ -172,7 +172,7 @@ impl<'a> HttpFile<'a> {
 #[derive(Default)]
 struct Region<'a> {
     title: Option<&'a str>,
-    comments: Vec<&'a str>,
+    comments: Comments<'a>,
     request: Option<Definition<'a>>,
     unsupported: Option<&'static str>,
     diagnostic: Option<Box<Error>>,

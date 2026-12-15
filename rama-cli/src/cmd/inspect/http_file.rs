@@ -60,10 +60,10 @@ pub(super) fn decode(
             ))
         }
 
-        if !r.comments.is_empty() {
+        if !r.comments().is_empty() {
             entry.sections.push(Section::text(
                 "comments",
-                util::preview(&r.comments.join("\n"), limits.max_body),
+                util::preview(&r.comments().join("\n"), limits.max_body),
             ))
         }
         entry.sections.push(Section::fields(
