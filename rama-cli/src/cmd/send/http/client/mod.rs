@@ -158,7 +158,7 @@ where
     });
     let har_layer = har_recorder.clone().map(|recorder| {
         let layer = HARExportLayer::new(recorder, true);
-        if cfg.har_preserve_sensitive {
+        if cfg.preserve_sensitive {
             layer.with_preserve_sensitive()
         } else {
             layer
@@ -223,8 +223,8 @@ where
                 writer,
                 format: if cfg.http_file {
                     request_writer::Export::HttpFile {
-                        sensitive: cfg.include_sensitive,
-                        sidecars: cfg.output.clone().filter(|_| cfg.sidecars),
+                        sensitive: cfg.preserve_sensitive,
+                        sidecars: cfg.output.clone().filter(|_| cfg.http_file_sidecars),
                     }
                 } else {
                     request_writer::Export::Curl {
@@ -388,7 +388,7 @@ async fn new_inner_client(
         }
     };
 
-    let quic = if cfg.req.from_http.is_some() {
+    let quic = if cfg.req.replay.is_some() {
         network_quic_enabled(cfg)
     } else {
         uses_quic(cfg, &parse_user_uri(&cfg.req.uri)?)
@@ -1852,7 +1852,7 @@ mod tests {
                 output_path.display().to_string(),
             ];
             if preserve_sensitive {
-                args.push("--har-preserve-sensitive".to_owned());
+                args.push("--preserve-sensitive".to_owned());
             }
             args.push("http://origin.example/start".to_owned());
             let args = args.iter().map(String::as_str).collect::<Vec<_>>();

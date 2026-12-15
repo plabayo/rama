@@ -1,5 +1,6 @@
 //! File replay shares send's client and preflight path with --next.
 use super::{SendCommand, request};
+use crate::cmd::http_output::Selection;
 use rama::{
     bytes::Bytes,
     error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
@@ -7,10 +8,12 @@ use rama::{
     http::{
         Body, Request,
         conn::TargetHttpVersion,
-        convert::http_file::{HttpFile, Payload, dynamic_variable},
+        convert::http_file::{HttpFile, Payload, dynamic_variable, request_from_har},
         header::PROXY_AUTHORIZATION,
+        layer::har::stream::read_requests,
     },
     stream::io::ReaderStream,
+    utils::octets::{mib, mib_u64},
 };
 use std::{
     borrow::Cow,
@@ -69,7 +72,7 @@ async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, St
             if !fs::try_exists(root.join(name)).await? {
                 continue;
             }
-            let bytes = read(&local(root, name).await?, rama::utils::octets::mib_u64(1)).await?;
+            let bytes = read(&local(root, name).await?, mib_u64(1)).await?;
             let doc: serde_json::Value =
                 serde_json::from_slice(&bytes).context("parse HTTP environment")?;
             if let Some(obj) = doc.get(env) {
@@ -105,43 +108,45 @@ async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, St
 }
 
 pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>, BoxError> {
+    if is_har(path) {
+        let mut input = HarStream::open(cfg, path)?;
+        let mut requests = Vec::new();
+        while let Some(request) = input.next(cfg).await? {
+            requests.push(request);
+        }
+        return Ok(requests);
+    }
+
     let path = fs::canonicalize(path).await.context("locate HTTP file")?;
     let root = path.parent().context("missing HTTP file directory")?;
 
-    let source = Bytes::from(read(&path, rama::utils::octets::mib_u64(32)).await?);
+    let source = Bytes::from(read(&path, mib_u64(32)).await?);
     let text = std::str::from_utf8(&source)?;
 
-    let file = if cfg.name.is_some() || cfg.index.is_some() {
+    let file = if cfg.name.is_some() || cfg.select.is_some() {
         HttpFile::parse_recovering(text, Default::default())?
     } else {
         HttpFile::parse(text)?
     };
 
     let vars = variables(cfg, root).await?;
-    let requests = file.requests();
-
-    let selected = if let Some(name) = &cfg.name {
-        std::slice::from_ref(file.named(name)?)
-    } else if let Some(index) = cfg.index {
-        std::slice::from_ref(
-            index
-                .checked_sub(1)
-                .and_then(|i| requests.get(i))
-                .context("invalid one-based request index")?,
-        )
-    } else if cfg.all || requests.len() == 1 {
-        requests
-    } else {
-        return Err(BoxError::from_static_str(
-            "select a request with --name, --index or --all",
-        ));
+    let requests = match cfg.name.as_deref() {
+        Some(name) => std::slice::from_ref(file.named(name)?),
+        None => file.requests(),
     };
 
-    let mut result = Vec::new();
-    let mut budget = rama::utils::octets::mib(64);
+    let selection = Selection::parse(cfg.select.as_deref())?;
+    selection.validate(requests.len())?;
 
-    for def in selected {
-        if cfg.all && def.has_directive("disabled") {
+    let mut result = Vec::new();
+    let mut budget = mib(64);
+
+    for (index, def) in requests.iter().enumerate() {
+        if !selection.contains(index + 1) {
+            continue;
+        }
+
+        if cfg.name.is_none() && cfg.select.is_none() && def.has_directive("disabled") {
             continue;
         }
 
@@ -257,4 +262,71 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
     }
 
     Ok(result)
+}
+
+pub(super) fn is_har(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("har"))
+}
+
+/// A single queued request backpressures the blocking JSON reader.
+pub(super) struct HarStream {
+    requests: tokio::sync::mpsc::Receiver<Request>,
+    reader: tokio::task::JoinHandle<Result<(), BoxError>>,
+}
+
+impl HarStream {
+    pub(super) fn open(cfg: &SendCommand, path: &Path) -> Result<Self, BoxError> {
+        if cfg.name.is_some() || cfg.env.is_some() || !cfg.var.is_empty() || cfg.allow_files {
+            return Err(BoxError::from_static_str(
+                "--name, --env, --var and --allow-files apply only to HTTP files",
+            ));
+        }
+
+        let selection = Selection::parse(cfg.select.as_deref())?;
+        let path = path.to_owned();
+        let preflight = !cfg.http_file;
+        let (sender, requests) = tokio::sync::mpsc::channel(1);
+        let reader = tokio::task::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&path)?;
+            if !metadata.is_file() {
+                return Err(BoxError::from_static_str("expected a regular file"));
+            }
+            if preflight && metadata.len() > mib_u64(256) {
+                return Err(BoxError::from_static_str("HAR replay input too large"));
+            }
+
+            let input = std::fs::File::open(path)?;
+            let len = read_requests(input, |index, har| {
+                if preflight && index > 100_000 {
+                    return Err(BoxError::from_static_str("too many HAR entries"));
+                }
+                if sender.is_closed() {
+                    return Err(BoxError::from_static_str("HAR replay cancelled"));
+                }
+                if selection.contains(index) {
+                    let request = request_from_har(&har)
+                        .context("prepare HAR entry")
+                        .context_field("entry", index)?
+                        .map(Body::from);
+                    sender
+                        .blocking_send(request)
+                        .map_err(|_err| BoxError::from_static_str("HAR replay cancelled"))?;
+                }
+                Ok(())
+            })?;
+            selection.validate(len)
+        });
+        Ok(Self { requests, reader })
+    }
+
+    pub(super) async fn next(&mut self, cfg: &SendCommand) -> Result<Option<Request>, BoxError> {
+        let Some(mut req) = self.requests.recv().await else {
+            (&mut self.reader).await??;
+            return Ok(None);
+        };
+        req.extensions().insert(TargetHttpVersion(req.version()));
+        request::apply_preferences(cfg, &mut req)?;
+        Ok(Some(req))
+    }
 }

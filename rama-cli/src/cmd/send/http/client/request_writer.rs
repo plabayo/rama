@@ -68,7 +68,10 @@ async fn write_http_file(
             }
         } else {
             if bytes.len() + data.len() > rama::utils::octets::mib(32) {
-                return Err(std::io::Error::other("use --sidecars for bodies over 32 MiB").into());
+                return Err(std::io::Error::other(
+                    "use --http-file-sidecars for bodies over 32 MiB",
+                )
+                .into());
             }
             bytes.extend_from_slice(&data);
         }
@@ -78,7 +81,7 @@ async fn write_http_file(
         f.flush().await?
     } else {
         out.write_request(&parts, &bytes).context(
-            "inline HTTP export failed, use --sidecars -o requests.http for ambiguous bodies",
+            "inline HTTP export failed, use --http-file-sidecars -o requests.http for ambiguous bodies",
         )?
     }
     writer.write_bytes(&out.into_inner()).await?;

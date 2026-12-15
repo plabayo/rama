@@ -20,10 +20,8 @@ pub(super) fn following_requests(cfg: &SendCommand) -> Result<Vec<RequestArgs>, 
     let mut requests = Vec::new();
     let mut rest = parse(&cfg.req.next)?;
     while let Some(mut request) = rest {
-        if request.from_http.is_some() {
-            return Err(BoxError::from_static_str(
-                "--from-http cannot follow --next",
-            ));
+        if request.replay.is_some() {
+            return Err(BoxError::from_static_str("--replay cannot follow --next"));
         }
         validate(cfg, &request)?;
         // Each request owns only its own options; the tail moves on, uncopied.

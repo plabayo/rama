@@ -80,8 +80,8 @@ impl App {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         match self.state.on_key(key) {
                             Action::Quit => return Ok(()),
-                            action @ (Action::Copy | Action::CopyHttp) => {
-                                self.copy_selected(matches!(action, Action::CopyHttp))?;
+                            Action::Copy(label) => {
+                                self.copy_selected(label)?;
                                 needs_redraw = true;
                             }
                             Action::Redraw => needs_redraw = true,
@@ -105,13 +105,13 @@ impl App {
     /// without `allowWindowOps`) is indistinguishable from one that copied.
     /// So the status says what was actually done rather than claiming a
     /// clipboard the viewer cannot observe.
-    fn copy_selected(&mut self, http: bool) -> Result<(), BoxError> {
+    fn copy_selected(&mut self, label: Option<&str>) -> Result<(), BoxError> {
         let Some(item) = self.state.view.selected().and_then(|entry| {
-            if http {
+            if let Some(label) = label {
                 entry
                     .copy
                     .iter()
-                    .find(|i| i.label.as_str() == "http")
+                    .find(|i| i.label.as_str() == label)
                     .cloned()
             } else {
                 entry.copy.first().cloned()
@@ -181,8 +181,7 @@ fn spawn_input_reader() -> Result<mpsc::UnboundedReceiver<std::io::Result<Event>
 pub(super) enum Action {
     None,
     Redraw,
-    Copy,
-    CopyHttp,
+    Copy(Option<&'static str>),
     Quit,
 }
 
@@ -313,8 +312,8 @@ impl AppState {
                 self.detail_scroll = self.detail_scroll.saturating_sub(1);
                 Action::Redraw
             }
-            KeyCode::Char('c' | 'y') => Action::Copy,
-            KeyCode::Char('C') => Action::CopyHttp,
+            KeyCode::Char('c' | 'y') => Action::Copy(None),
+            KeyCode::Char('C') => Action::Copy(Some("http")),
             KeyCode::Char('?') => {
                 self.mode = Mode::Help;
                 Action::Redraw

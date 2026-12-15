@@ -74,8 +74,36 @@ pub(super) async fn run_inner(
     let scope = Scope::new().with_default_signal();
     let weak_scope = scope.clone_weak();
     let exchange = async {
+        // Offline conversion can emit records as they arrive. Keep one
+        // request pending for file output so only a clean EOF commits it.
+        if cfg.http_file
+            && let Some(path) = cfg.req.replay.as_deref().filter(|path| file::is_har(path))
+        {
+            let mut input = file::HarStream::open(cfg, path)?;
+            let mut current = input.next(cfg).await?.context("at least one request")?;
+            let client = client::new(cfg, false, None, weak_scope.clone()).await?;
+            loop {
+                if cfg.output.is_some() {
+                    let Some(next) = input.next(cfg).await? else {
+                        client.serve(current).await?;
+                        break;
+                    };
+                    current.extensions().insert(PrecedingSegment);
+                    client.serve(current).await?;
+                    current = next;
+                } else {
+                    client.serve(current).await?;
+                    let Some(next) = input.next(cfg).await? else {
+                        break;
+                    };
+                    current = next;
+                }
+            }
+            return Ok(());
+        }
+
         // Every request is built and validated before any transport I/O.
-        let mut requests = if let Some(path) = &cfg.req.from_http {
+        let mut requests = if let Some(path) = &cfg.req.replay {
             file::build(cfg, path).await?
         } else {
             let mut requests = Vec::with_capacity(following.len() + 1);

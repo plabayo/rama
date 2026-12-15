@@ -424,8 +424,14 @@ fn the_viewer_quits_and_offers_a_copy_for_a_request() {
         tui::Action::Quit,
     );
     assert_matches!(state.on_key(key(KeyCode::Char('q'))), tui::Action::Quit);
-    assert_matches!(state.on_key(key(KeyCode::Char('c'))), tui::Action::Copy);
-    assert_matches!(state.on_key(key(KeyCode::Char('C'))), tui::Action::CopyHttp);
+    assert_matches!(
+        state.on_key(key(KeyCode::Char('c'))),
+        tui::Action::Copy(None)
+    );
+    assert_matches!(
+        state.on_key(key(KeyCode::Char('C'))),
+        tui::Action::Copy(Some("http"))
+    );
 
     state.on_key(key(KeyCode::Char('?')));
     let screen = tui::render_to_string(&mut state, 140, 40);
@@ -471,7 +477,7 @@ fn http_file_inspection_is_passive_and_har_copy_is_portable() {
             Some(CaptureFormat::Http)
         );
     }
-    let input=b"@token = secret\n### title\nPOST https://example.test/{{token}}\n\n< ./missing.bin\n\n> handler.js";
+    let input = b"@token = secret\n### title\nPOST https://example.test/{{token}}\n\n< ./missing.bin\n\n> handler.js";
     let timeline = decode_bytes(CaptureFormat::Http, input, "a.http", LIMITS).unwrap();
 
     assert_eq!(timeline.entries().len(), 1);

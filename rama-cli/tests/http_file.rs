@@ -77,7 +77,7 @@ fn file_environment_and_selection() {
     );
     let selected = f.ok(&[
         "send",
-        "--from-http",
+        "--replay",
         "mixed.http",
         "--name",
         "ok",
@@ -89,9 +89,9 @@ fn file_environment_and_selection() {
     assert!(summary.contains("{{host}}/one") && summary.contains("login"));
     let single = f.ok(&[
         "send",
-        "--from-http",
+        "--replay",
         "a.rest",
-        "--index",
+        "--select",
         "1",
         "--env",
         "dev",
@@ -101,7 +101,7 @@ fn file_environment_and_selection() {
 
     let out = f.ok(&[
         "send",
-        "--from-http",
+        "--replay",
         "a.rest",
         "--name",
         "login",
@@ -117,24 +117,23 @@ fn file_environment_and_selection() {
             && !out.contains("private")
     );
     let all = f.ok(&[
-        "--from-http",
+        "--replay",
         "a.rest",
-        "--all",
         "--env",
         "dev",
         "--http-file",
-        "--include-sensitive",
+        "--preserve-sensitive",
     ]);
     assert!(all.contains("Bearer private") && all.contains("/one") && all.contains("/two"));
 
     for args in [
         &["--http-file"][..],
-        &["--index", "0", "--http-file"],
+        &["--select", "0", "--http-file"],
         &["--name", "absent", "--http-file"],
         &["--all", "--http-file"],
-        &["--name", "login", "--all", "--http-file"],
+        &["--name", "login", "--select", "2", "--http-file"],
     ] {
-        let mut argv = vec!["send", "--from-http", "a.rest"];
+        let mut argv = vec!["send", "--replay", "a.rest"];
         argv.extend_from_slice(args);
         assert!(!f.run(&argv).status.success(), "{args:?}");
     }
@@ -147,7 +146,7 @@ fn sidecar_round_trip() {
     f.ok(&[
         "send",
         "--http-file",
-        "--sidecars",
+        "--http-file-sidecars",
         "-o",
         "body.http",
         "-d",
@@ -160,17 +159,17 @@ fn sidecar_round_trip() {
     let name = doc.split_once("\n< ").unwrap().1.trim();
     assert_eq!(fs::read(f.0.join(name)).unwrap(), [0, 255, 10]);
     assert!(
-        !f.run(&["send", "--from-http", "body.http", "--http-file"])
+        !f.run(&["send", "--replay", "body.http", "--http-file"])
             .status
             .success()
     );
     f.ok(&[
         "send",
-        "--from-http",
+        "--replay",
         "body.http",
         "--allow-files",
         "--http-file",
-        "--sidecars",
+        "--http-file-sidecars",
         "-o",
         "round.http",
     ]);
@@ -199,7 +198,7 @@ fn reject_unsafe_inputs() {
 
         let result = f.run(&[
             "send",
-            "--from-http",
+            "--replay",
             "bad.http",
             "--allow-files",
             "--http-file",
@@ -227,7 +226,7 @@ fn reject_unsafe_inputs() {
         assert!(
             !f.run(&[
                 "send",
-                "--from-http",
+                "--replay",
                 "bad.http",
                 "--allow-files",
                 "--http-file"
@@ -250,16 +249,9 @@ fn preflight_and_replay() {
         format!("GET http://{addr}/first\n###\nGET {{{{missing}}}}"),
     );
     assert!(
-        !f.run(&[
-            "send",
-            "--from-http",
-            "run.http",
-            "--all",
-            "--max-time",
-            "2"
-        ])
-        .status
-        .success()
+        !f.run(&["send", "--replay", "run.http", "--max-time", "2"])
+            .status
+            .success()
     );
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -304,15 +296,7 @@ fn preflight_and_replay() {
             .unwrap();
         }
     });
-    let text = f.ok(&[
-        "send",
-        "--from-http",
-        "run.http",
-        "--all",
-        "-L",
-        "--max-time",
-        "5",
-    ]);
+    let text = f.ok(&["send", "--replay", "run.http", "-L", "--max-time", "5"]);
     origin.join().unwrap();
     assert!(text.contains("one") && text.contains("two"), "{text}");
 }
@@ -329,10 +313,10 @@ fn har_selection_and_binary() {
     f.write("capture.har", doc.to_string());
 
     let out = f.ok(&[
-        "inspect",
+        "send",
+        "--replay",
         "capture.har",
-        "--export",
-        "http",
+        "--http-file",
         "--select",
         "2",
     ]);
@@ -342,13 +326,13 @@ fn har_selection_and_binary() {
     req["postData"]["text"] = "AP8K".into();
     f.write("capture.har", doc.to_string());
     f.ok(&[
-        "inspect",
+        "send",
+        "--replay",
         "capture.har",
-        "--export",
-        "http",
+        "--http-file",
         "--select",
         "1-2",
-        "--sidecars",
+        "--http-file-sidecars",
         "-o",
         "capture.http",
     ]);
@@ -376,7 +360,7 @@ fn preview_controls_and_replay_directives() {
             "# @no-cookie-jar\nGET https://example.test/ok HTTP/2"
         ),
     );
-    let output = f.ok(&["send", "--from-http", "file.http", "--all", "--http-file"]);
+    let output = f.ok(&["send", "--replay", "file.http", "--http-file"]);
     assert!(
         output.contains("/ok HTTP/2") && !output.contains("skip"),
         "{output}"
@@ -393,13 +377,7 @@ fn preview_controls_and_replay_directives() {
             "file.http",
             format!("# @{directive}\nGET https://example.test"),
         );
-        let output = f.run(&[
-            "send",
-            "--from-http",
-            "file.http",
-            "--http-file",
-            "--verbose",
-        ]);
+        let output = f.run(&["send", "--replay", "file.http", "--http-file", "--verbose"]);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success() && error.contains(reason),
@@ -417,22 +395,27 @@ fn incomplete_har_export_rolls_back() {
     doc["log"]["entries"][2]["request"]["bodySize"] = 32.into();
     f.write("in.har", doc.to_string());
     let args = [
-        "inspect",
+        "send",
+        "--replay",
         "in.har",
-        "--export",
-        "http",
+        "--http-file",
         "--select",
         "2, 3",
-        "--sidecars",
-        "--max-body",
-        "1",
+        "--http-file-sidecars",
         "-o",
         "out.http",
     ];
 
     let stdout = f.run(&args[..6]);
     assert!(!stdout.status.success());
-    assert!(stdout.stdout.is_empty());
+    // Streaming stdout retains earlier valid records on a late failure.
+    assert_eq!(
+        String::from_utf8(stdout.stdout)
+            .unwrap()
+            .matches("###")
+            .count(),
+        1
+    );
 
     let result = f.run(&args);
     assert!(!result.status.success());
@@ -454,12 +437,11 @@ fn export_rolls_back_the_whole_collection() {
         "in.http",
         "POST https://example.test/a\n\nfirst\n###\nGET https://example.test/b\nX-Test: {{value}}",
     );
-    for extra in [&[][..], &["--sidecars"][..]] {
+    for extra in [&[][..], &["--http-file-sidecars"][..]] {
         let args = [
             "send",
-            "--from-http",
+            "--replay",
             "in.http",
-            "--all",
             "--http-file",
             "-o",
             "out.http",
@@ -480,10 +462,10 @@ fn existing_sidecar_is_preserved_and_named() {
     f.write("out.1.bin", "existing");
     let result = f.run(&[
         "send",
-        "--from-http",
+        "--replay",
         "in.http",
         "--http-file",
-        "--sidecars",
+        "--http-file-sidecars",
         "-o",
         "out.http",
     ]);
@@ -492,4 +474,145 @@ fn existing_sidecar_is_preserved_and_named() {
     assert!(error.contains("out.1.bin"), "{error}");
     assert_eq!(fs::read(f.0.join("out.1.bin")).unwrap(), b"existing");
     assert!(!f.0.join("out.http").exists());
+}
+
+#[test]
+fn export_options_stay_out_of_the_viewer() {
+    let f = Fixture::new();
+    let viewer = f.ok(&["inspect", "--help"]);
+    let export = f.ok(&["send", "--help"]);
+    for flag in [
+        "--http-file",
+        "--select",
+        "--output",
+        "--http-file-sidecars",
+        "--preserve-sensitive",
+    ] {
+        assert!(!viewer.contains(flag), "{viewer}");
+        assert!(export.contains(flag), "{export}");
+    }
+    for args in [
+        &["inspect"][..],
+        &["inspect", "a.har", "--http-file-sidecars"],
+        &["send", "--replay", "a.har", "--http-file-sidecars"],
+        &[
+            "send",
+            "--replay",
+            "a.har",
+            "--http-file",
+            "--har",
+            "out.har",
+        ],
+        &["send", "--replay", "a.har", "--preserve-sensitive"],
+    ] {
+        assert_eq!(f.run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn http_file_replay_selection_and_secret_policy() {
+    let f = Fixture::new();
+    f.write(
+        "requests.http",
+        concat!(
+            "GET https://example.test/one\nAuthorization: Bearer private\n",
+            "###\nGET https://example.test/two\n",
+            "###\nGET https://example.test/three\n",
+            "###\nGET https://example.test/four",
+        ),
+    );
+
+    let args = [
+        "send",
+        "--replay",
+        "requests.http",
+        "--http-file",
+        "--select",
+        "3-4,1,3",
+    ];
+    let result = f.ok(&args);
+    assert!(!result.contains("private") && !result.contains("/two"));
+    assert_eq!(result.matches("/three").count(), 1);
+    assert!(result.find("/one").unwrap() < result.find("/three").unwrap());
+    assert!(result.contains("/four"));
+
+    let secret = f.ok(&[args.as_slice(), &["--preserve-sensitive"]].concat());
+    assert!(secret.contains("Bearer private"));
+
+    for extra in [
+        &["--har", "capture.har"][..],
+        &["--har-preserve-sensitive"],
+        &["--all"],
+    ] {
+        assert!(!f.run(&[args.as_slice(), extra].concat()).status.success());
+    }
+    assert!(!f.0.join("capture.har").exists());
+}
+
+#[test]
+fn har_replay_validates_before_connecting_and_rebuilds_transport_headers() {
+    let f = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/example.har")).unwrap();
+    let first = &mut doc["log"]["entries"][0]["request"];
+    first["url"] = format!("http://{address}/live").into();
+    first["httpVersion"] = "HTTP/1.1".into();
+    first["headers"] = serde_json::json!([
+        {"name":"Host", "value":"stale.test"},
+        {"name":"Connection", "value":"x-drop"},
+        {"name":"X-Drop", "value":"transport"},
+        {"name":":authority", "value":"stale.test"},
+        {"name":"Content-Length", "value":"42"},
+        {"name":"Proxy-Authorization", "value":"secret"}
+    ]);
+    doc["log"]["entries"][1]["request"]["bodySize"] = 10000.into();
+    f.write("requests.HAR", doc.to_string());
+    let args = ["send", "--replay", "requests.HAR", "--max-time", "3"];
+    let result = f.run(&args);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("incomplete HAR"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let origin = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut socket = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("get /live http/1.1"));
+        assert!(head.contains(&format!("host: {address}")));
+        for stale in ["stale.test", "x-drop", "secret", "content-length: 42"] {
+            assert!(!head.contains(stale), "{head}");
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+    });
+
+    assert!(
+        f.ok(&[args.as_slice(), &["--select", "1"]].concat())
+            .contains("ok")
+    );
+    origin.join().unwrap();
 }

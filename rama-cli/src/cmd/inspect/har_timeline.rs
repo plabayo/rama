@@ -270,8 +270,7 @@ fn exchange_entry(
     entry.copy = vec![
         curl_copy_item(request.clone(), limits),
         CopyItem::lazy("http", move || {
-            let mut bytes = Vec::new();
-            super::http_file::write(&mut bytes, &request, None, limits.max_body, false)?;
+            let bytes = super::http_file::render(&request, limits.max_body)?;
             Ok(ArcStr::from(String::from_utf8(bytes)?))
         }),
     ];

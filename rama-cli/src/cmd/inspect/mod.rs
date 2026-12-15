@@ -19,7 +19,10 @@ use rama::{
     inspect::timeline::{Timeline, View},
     quic::qlog,
     telemetry::tracing::subscriber::filter::LevelFilter,
-    utils::octets::{kib, mib_u64},
+    utils::{
+        macros::match_ignore_ascii_case_str,
+        octets::{kib, mib_u64},
+    },
 };
 
 mod har_timeline;
@@ -33,9 +36,11 @@ mod util;
 mod tests;
 
 #[derive(Debug, Args)]
-/// inspect a recorded capture file (HAR, qlog) in a terminal viewer
+/// inspect HTTP files, HAR or qlog in a terminal viewer
 ///
 /// Supported formats:
+///
+/// http: HTTP request collection (.http or .rest).
 ///
 /// har: HTTP Archive 1.2, including Chrome's `_webSocketMessages` WebSocket frames.
 ///
@@ -50,8 +55,8 @@ mod tests;
 /// --max-record-size and --max-body bound what a single file, record or body
 /// preview may cost. Exceeding a limit is an error, not a silent truncation.
 pub struct InspectCommand {
-    /// path of the capture file to inspect
-    pub path: PathBuf,
+    /// Path of the capture file to inspect.
+    path: PathBuf,
 
     /// capture format, instead of detecting it
     #[arg(long, short = 'f', value_enum)]
@@ -63,13 +68,17 @@ pub struct InspectCommand {
     #[arg(long, short = 's', default_value_t = false)]
     summary: bool,
 
-    /// maximum capture file size to open, in bytes
-    #[arg(long, default_value_t = mib_u64(256))]
-    max_size: u64,
-
     /// maximum size of one record, in bytes (qlog text-sequence records)
     #[arg(long, default_value_t = mib_u64(16))]
     max_record_size: u64,
+
+    /// enable debug logs for tracing (possible via RUST_LOG env as well)
+    #[arg(long, short = 'v', default_value_t = false)]
+    verbose: bool,
+
+    /// maximum capture file size to open, in bytes
+    #[arg(long, default_value_t = mib_u64(256))]
+    max_size: u64,
 
     /// maximum number of records (HAR entries, qlog events) to read
     ///
@@ -81,26 +90,6 @@ pub struct InspectCommand {
     /// maximum number of bytes shown of any captured body or payload
     #[arg(long, default_value_t = kib(64))]
     max_body: usize,
-
-    /// Export requests from a HAR collection to stdout or --output.
-    #[arg(long,value_parser=["http"])]
-    export: Option<String>,
-    /// One-based HAR entry numbers or ranges, e.g. 2,5,8-12.
-    #[arg(long, requires = "export")]
-    select: Option<String>,
-    /// Create a new HTTP file.
-    #[arg(long, short, requires = "export")]
-    output: Option<PathBuf>,
-    /// Save large or ambiguous bodies in separate files beside --output.
-    #[arg(long, requires = "output")]
-    sidecars: bool,
-    /// Preserve sensitive request headers in exported files.
-    #[arg(long, requires = "export")]
-    include_sensitive: bool,
-
-    /// enable debug logs for tracing (possible via RUST_LOG env as well)
-    #[arg(long, short = 'v', default_value_t = false)]
-    verbose: bool,
 }
 
 /// A capture file format the viewer can read.
@@ -117,13 +106,13 @@ pub enum CaptureFormat {
 impl CaptureFormat {
     /// Guess a format from a file extension.
     fn from_extension(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        match extension.as_str() {
+        let extension = path.extension()?.to_str()?;
+        match_ignore_ascii_case_str!(match (extension) {
             "http" | "rest" => Some(Self::Http),
             "har" => Some(Self::Har),
             "qlog" | "sqlog" => Some(Self::Qlog),
             _ => None,
-        }
+        })
     }
 
     /// Guess a format from the head of a file's content.
@@ -162,18 +151,6 @@ pub async fn run(cfg: InspectCommand) -> Result<(), BoxError> {
         max_body: cfg.max_body,
         max_bytes: cfg.max_record_size,
     };
-    if cfg.export.is_some() {
-        if cfg
-            .format
-            .or_else(|| CaptureFormat::from_extension(&cfg.path))
-            .is_some_and(|f| f != CaptureFormat::Har)
-        {
-            return Err(BoxError::from_static_str(
-                "--export http requires a HAR input",
-            ));
-        }
-        return tokio::task::spawn_blocking(move || http_file::export(cfg)).await?;
-    }
     let timeline = tokio::select! {
         biased;
         // Loading a large capture is worth interrupting; nothing is written, so

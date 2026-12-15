@@ -20,7 +20,7 @@ mod next;
 
 pub async fn run(cfg: SendCommand) -> Result<(), BoxError> {
     let following = next::following_requests(&cfg)?;
-    if cfg.req.from_http.is_some() {
+    if cfg.req.replay.is_some() {
         return http::run(cfg, following, false).await;
     }
     if cfg.http_file
@@ -198,7 +198,7 @@ pub struct SendCommand {
     show_headers: bool,
 
     #[arg(long, short = 'v')]
-    /// print verbose output, alias for --all --print hHbB
+    /// print verbose request and response details
     verbose: bool,
 
     #[arg(long)]
@@ -206,53 +206,44 @@ pub struct SendCommand {
     curl: bool,
 
     /// Export portable requests without sending. Sensitive headers are omitted.
-    #[arg(long, conflicts_with = "curl")]
+    #[arg(long, conflicts_with = "curl", group = "record_or_export")]
     http_file: bool,
 
     /// Stream non-empty payloads into separate files alongside --output.
     #[arg(long, requires = "http_file", requires = "output")]
-    sidecars: bool,
+    http_file_sidecars: bool,
 
-    /// Include sensitive request headers in exported HTTP files.
-    #[arg(long, requires = "http_file")]
-    include_sensitive: bool,
+    /// Preserve sensitive headers in --har or --http-file output.
+    #[arg(long, requires = "record_or_export")]
+    preserve_sensitive: bool,
 
-    /// Replay one request by name or title.
-    #[arg(long, requires = "from_http", group = "selection")]
+    /// Replay one .http request by name or title.
+    #[arg(long, requires = "replay", group = "selection")]
     name: Option<String>,
 
-    /// Replay a one-based request index.
-    #[arg(long, requires = "from_http", group = "selection")]
-    index: Option<usize>,
-
-    /// Execute all enabled requests in order.
-    #[arg(long, requires = "from_http", group = "selection")]
-    all: bool,
+    /// Replay one-based request numbers or ranges, e.g. 2,5-8.
+    #[arg(long, requires = "replay", group = "selection")]
+    select: Option<String>,
 
     /// Resolve a named environment from adjacent http-client[.private].env.json files.
-    #[arg(long, requires = "from_http")]
+    #[arg(long, requires = "replay")]
     env: Option<String>,
 
     /// Override a variable (KEY=VALUE). Repeatable.
-    #[arg(long, requires = "from_http")]
+    #[arg(long, requires = "replay")]
     var: Vec<String>,
 
     /// Allow reading external bodies beneath the trusted HTTP file directory.
-    #[arg(long, requires = "from_http")]
+    #[arg(long, requires = "replay")]
     allow_files: bool,
 
     #[arg(long, short = 'o')]
     /// Write output to the given file instead of stdout
     output: Option<PathBuf>,
 
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", group = "record_or_export")]
     /// (HTTP/WebSocket) Record the complete exchange to this HAR file.
     har: Option<PathBuf>,
-
-    #[arg(long, requires = "har")]
-    /// Preserve sensitive headers such as Authorization, Cookie and Set-Cookie in the HAR file.
-    /// By default these headers are removed from recordings.
-    har_preserve_sensitive: bool,
 
     #[arg(long = "select-json", value_name = "JSONPATH")]
     /// Select JSON response values with JSONPath and print each match on its own line.
@@ -400,18 +391,19 @@ pub struct SendCommand {
 #[derive(Debug, Args)]
 /// The options of one request; `--next` starts the next request's options.
 struct RequestArgs {
-    /// Read a trusted .http or .rest collection. Select a request or opt into --all.
+    /// Replay a trusted .http, .rest or .har file. Sends every enabled request
+    /// in order unless narrowed by --select or --name. Preview with --http-file.
     #[arg(long, conflicts_with_all = [
         "uri", "next", "data", "json", "binary", "form_data", "request", "user", "header",
         "emulate_initiator", "emulate_connection_variant", "emulate_request_variant",
         "emulate_connection_bootstrap",
     ])]
-    from_http: Option<PathBuf>,
+    replay: Option<PathBuf>,
 
     #[arg(
         required = false,
-        required_unless_present = "from_http",
-        default_value_if("from_http", clap::builder::ArgPredicate::IsPresent, "")
+        required_unless_present = "replay",
+        default_value_if("replay", clap::builder::ArgPredicate::IsPresent, "")
     )]
     /// Request URI, scheme indicates protocol to be used, http assumed by default.
     uri: String,
