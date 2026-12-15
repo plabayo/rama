@@ -31,6 +31,8 @@ http-typed-headers SECONDS="0": (_run "http_typed_headers" SECONDS "-dict=fuzz/d
 
 http-structured-fields SECONDS="0": (_run "http_structured_fields" SECONDS "-max_len=65536 -timeout=10")
 
+http-file SECONDS="0": (_run "http_file" SECONDS "-dict=fuzz/dictionaries/http_file.dict -max_len=65536 -timeout=10")
+
 http-date SECONDS="0": (_run "http_date" SECONDS "-max_len=64")
 
 dns-txt-rr SECONDS="0": (_run "dns_txt_rr" SECONDS "-max_len=4096")
@@ -145,6 +147,6 @@ multipart SECONDS="0": (multipart-codec SECONDS) (multipart-form-data SECONDS)
 wire SECONDS="0": (http1-server SECONDS) (http1-client SECONDS) (proxy-protocol SECONDS) (ws-frame SECONDS) (socks5-codec SECONDS) (tls-client-hello SECONDS) (grpc-frames SECONDS) (multipart SECONDS)
 
 # The pre-release smoke pass: a minute per target.
-all-60s: (ua "60") (h2 "60") (http-headers-x-robots-tag "60") (http-header-map "60") (http-typed-headers "60") (http-structured-fields "60") (http-deadlines "60") (icap "60") (quic "60") (h3 "60") (masque "60") (wire "60")
+all-60s: (ua "60") (h2 "60") (http-headers-x-robots-tag "60") (http-header-map "60") (http-file "60") (http-typed-headers "60") (http-structured-fields "60") (http-deadlines "60") (icap "60") (quic "60") (h3 "60") (masque "60") (wire "60")
 
 full: all-60s h2-main

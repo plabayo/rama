@@ -377,6 +377,11 @@ pub struct Request {
 fn har_headers_into_header_map(har_headers: Vec<Header>) -> Result<HeaderMap, BoxError> {
     let mut headers = HeaderMap::new();
     for header in har_headers {
+        // HTTP/2 and HTTP/3 pseudo-fields are represented by the HAR start line.
+        if header.name.starts_with(':') {
+            continue;
+        }
+
         headers
             .try_append(
                 HeaderName::from_str(&header.name).context("convert http header name")?,
@@ -392,15 +397,7 @@ impl TryFrom<Request> for crate::Request {
     type Error = BoxError;
 
     fn try_from(har_request: Request) -> Result<Self, Self::Error> {
-        let body = if let Some(text) = har_request.post_data.and_then(|pd| pd.text) {
-            if let Ok(bin) = ENGINE.decode(&text) {
-                crate::Body::from(bin)
-            } else {
-                crate::Body::from(text)
-            }
-        } else {
-            crate::Body::empty()
-        };
+        let body = crate::Body::from(har_request.payload_bytes());
 
         let headers = har_headers_into_header_map(har_request.headers)?;
 
@@ -434,6 +431,23 @@ impl TryFrom<Request> for crate::Request {
 }
 
 impl Request {
+    /// HAR has no standard request encoding marker. Rama writes binary
+    /// postData as base64 and records its original size. Prefer literal text
+    /// unless that size confirms decoding (e.g. "test" is valid base64 too).
+    pub fn payload_bytes(&self) -> rama_core::bytes::Bytes {
+        let Some(text) = self.post_data.as_ref().and_then(|p| p.text.as_ref()) else {
+            return rama_core::bytes::Bytes::new();
+        };
+        if let Ok(size) = usize::try_from(self.body_size)
+            && size < text.len()
+            && let Ok(bytes) = ENGINE.decode(text.as_bytes())
+            && bytes.len() == size
+        {
+            return bytes.into();
+        }
+        rama_core::bytes::Bytes::from_owner(text.clone())
+    }
+
     pub fn from_http_request_parts(
         parts: &ReqParts,
         payload: &[u8],
@@ -915,6 +929,23 @@ mod tests {
             body_size: -1,
             comment: None,
         }
+    }
+
+    #[test]
+    fn request_payload_needs_size_evidence_for_base64() {
+        let mut req = har_request(vec![]);
+        req.post_data = Some(PostData {
+            mime_type: None,
+            params: None,
+            text: Some("test".into()),
+            comment: None,
+        });
+        for size in [-1, 0, 2, 4, 5] {
+            req.body_size = size;
+            assert_eq!(&req.payload_bytes()[..], b"test");
+        }
+        req.body_size = 3;
+        assert_eq!(&req.payload_bytes()[..], &[181, 235, 45]);
     }
 
     fn har_response(headers: Vec<Header>) -> Response {

@@ -8,6 +8,10 @@ relied upon by rama-http or related to.
 These are often specs that cross into most of the rama http crates,
 and even rama net crates.
 
+### HTTP request files
+
+* [HTTP files](./http_file/README.md) documents the portable request collection format and client extensions.
+
 ### RFCs
 
 * [rfc2046.txt](./rfc2046.txt)  

@@ -105,5 +105,9 @@ name = "html"
 required-features = ["html"]
 harness = false
 
+[[bench]]
+name = "http_file"
+harness = false
+
 [lints]
 workspace = true

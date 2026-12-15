@@ -367,7 +367,7 @@ pub fn remove_cache_policy_headers(headers: &mut HeaderMap) {
 }
 
 #[inline(always)]
-fn is_sensitive_header_name(name: &HeaderName) -> bool {
+pub(crate) fn is_sensitive_header_name(name: &HeaderName) -> bool {
     any_submatch_ignore_ascii_case(
         name.as_str(),
         ["api-key", "auth-token", "access-token", "security-token"],
