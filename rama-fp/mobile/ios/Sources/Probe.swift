@@ -79,6 +79,7 @@ private func echo(_ url: URL, native: URLSession, af: Session?) async throws -> 
 private func send(_ scenario: Scenario, base: URL, native: URLSession, af: Session?) async -> Observation {
     var target = URLComponents(url: base, resolvingAgainstBaseURL: false)!
     target.fragment = nil
+    target.queryItems?.append(URLQueryItem(name: "rama-fp-platform", value: "ios"))
     target.path = scenario.path ?? "/report"
     var request = URLRequest(url: target.url!)
     if base.fragment == "h3" { request.assumesHTTP3Capable = true }

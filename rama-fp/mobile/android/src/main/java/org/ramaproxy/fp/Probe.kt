@@ -26,6 +26,7 @@ internal fun collect(context: Context, base: URL, proxyPort: Int, quic: Boolean)
     }
     // A fragment selects the strict transport for a cloud journey. It stays off the wire.
     val strict = base.ref
+    val query = base.query?.let { "?$it&rama-fp-platform=android" }.orEmpty()
     val results = JSONArray()
     val workers = Executors.newFixedThreadPool(2)
     val callbacks = Executors.newSingleThreadExecutor()
@@ -57,7 +58,7 @@ internal fun collect(context: Context, base: URL, proxyPort: Int, quic: Boolean)
                 if (name == "ws" && (client != "OkHttp" || strict != null)) continue
 
                 val path = spec.optString("path", "/report")
-                val url = URL(base, path + base.query?.let { "?$it" }.orEmpty())
+                val url = URL(base, path + query)
                 val pending = List(spec.optInt("count", 1)) {
                     workers.submit<JSONObject> {
                         val (status, protocol) = try {

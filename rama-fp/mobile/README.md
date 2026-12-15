@@ -173,7 +173,9 @@ Export with `rama ua export --output profiles.json` on the collector host.
 The nightly jobs use the [same public origins](../browserstack/matrix.py)
 on real phones, Android emulators and iOS simulators. The runner obtains a
 short-lived site grant with `RAMA_FP_STORAGE_COOKIE` for authorized HTTPS
-captures. Cleartext requests are public. Keep credentials out of the apps.
+captures. Each probe supplies `rama-fp-platform` in the query so a library
+such as OkHttp can keep its default headers. An authorized hint only fills
+an unknown, compatible platform. Cleartext requests are public. Keep credentials out of the apps.
 Only set the cookie for `matrix.sh` when you intend to collect public profiles
 after the isolated replay checks.
 
