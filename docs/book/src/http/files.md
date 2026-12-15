@@ -1,8 +1,8 @@
 # HTTP request files
 
-A `.http` or `.rest` file is a collection of editable requests. Start with a
-[small collection](https://github.com/plabayo/rama/blob/main/examples/assets/requests.http)
-or export a request you already have.
+A `.http` or `.rest` file is a collection of editable requests. Start with
+`examples/assets/requests.http` in a checkout or export a request you
+already have.
 
 ```sh
 rama send --http-file https://example.org/books > books.http
@@ -37,13 +37,17 @@ resolved request, send one request, then send all enabled requests in order.
 The last two contact the example local service. The POST can change its data.
 
 ```sh
-rama send --from-http books.http --name add --http-file
-rama send --from-http books.http --index 1 --var base=http://localhost:3000
-rama send --from-http books.http --all --var base=http://localhost:3000 --har result.har
+rama send --replay books.http --name add --http-file
+rama send --replay books.http --select 1 --var base=http://localhost:3000
+rama send --replay books.http --var base=http://localhost:3000 --har result.har
 ```
 
-A single request needs no selector. Indices start at one. Use the title or
-`# @name` with `--name`. Duplicate matches are errors. Rama validates the selection
+**By default, `--replay` sends every enabled request in order.** Add
+`--http-file` or `--curl` to preview without sending. Use `--select 1,3-5`
+for one-based indices and inclusive ranges in either HTTP files or HAR.
+Overlapping ranges select each request once. In HTTP files you can also use
+the title or `# @name` with `--name`. Duplicate matches are errors.
+Rama validates the selection
 before sending, then reuses the client just like `--next`. A later network failure
 cannot undo an earlier request. Transport flags such as `--http2` take precedence
 over versions in the file. Targets must resolve to absolute HTTP(S) URLs without
@@ -77,18 +81,43 @@ preflight. Process environment lookups and scripts are unavailable.
 
 In the HAR viewer press **C** to copy a request as an HTTP file. Lowercase
 **c** keeps the cURL shortcut. The proxy dashboard offers copy and download
-actions for individual HTTP exchanges. For a collection use HAR entry numbers
-in archive order. Overlapping ranges export each entry once.
+actions for individual HTTP exchanges. Select requests or whole connections
+and choose **Export .http** for a collection. The dashboard stages the
+selection privately and offers the download only if all requests can be
+represented inline. Each request body must fit in 64 KiB.
+
+Choose **Record** and then **Stop** to keep a recording independently of
+the current selection. Each stopped recording offers **Download HAR** for
+the archive and **Download .http** for its requests. You can download either
+format repeatedly. All inspector tabs share up to eight stopped recordings.
+**Discard** removes a recording for everyone. Closing the proxy removes
+the private staging files. Download anything you want to keep first.
+
+The dashboard reads a recording incrementally and stages the converted
+file before download. Inline request bodies are limited to 64 KiB each. For large or binary payloads, download the HAR
+and use sidecars. The first two commands below convert without sending.
+The third sends the first request.
 
 ```sh
-rama inspect result.har --export http --select 1,3-5
-rama inspect result.har --export http --sidecars -o replay.http
-rama send --from-http replay.http --index 1 --allow-files
+rama send --replay result.har --http-file --select 1,3-5
+rama send --replay result.har --http-file --http-file-sidecars -o replay.http
+rama send --replay replay.http --select 1 --allow-files
 ```
 
-The inspector creates a new file. Exported captures can contain secrets in
+HAR to HTTP file conversion streams selected requests in archive order.
+It skips responses and keeps only a bounded number of requests in flight.
+A late error can leave earlier records on stdout. Use `-o` for rollback.
+
+Live HAR replay preflights selected requests before connecting and accepts
+up to 256 MiB and 100,000 entries. The sender rebuilds
+transport headers and refuses incomplete bodies or WebSocket upgrades.
+Review the destinations and stored credentials before replaying a capture.
+`--preserve-sensitive` controls output to `--har` and `--http-file`.
+It does not strip credentials from live replay.
+
+Exported captures can contain secrets in
 URLs, custom headers and bodies. Review before sharing. Sensitive headers such
-as Authorization and Cookie are omitted by default. Use `--include-sensitive`
+as Authorization and Cookie are omitted by default. Use `--preserve-sensitive`
 only with trusted output. Proxy credentials and HTTP body framing headers are
 excluded. HAR request data has no standard encoding flag. Rama uses literal
 text unless a smaller recorded body size matches its base64 decoding. Incomplete
@@ -109,20 +138,23 @@ Content-Type: image/png
 
 `--allow-files` permits relative paths to regular files beneath the collection
 directory. Rama streams these files without template expansion. Keep that
-directory under your control during replay. With `--sidecars -o requests.http`,
-send streams nonempty bodies into new neighboring files. HAR export uses
-sidecars only when needed, including bodies above `--max-body`. Move the files
-together. Both commands refuse to overwrite existing files and attempt to
-remove newly created files if export fails. Discard partial stdout on error.
+directory under your control during replay. With `--http-file-sidecars -o requests.http`,
+send streams nonempty bodies into new neighboring files. Move the files
+together. HTTP file export refuses to overwrite existing files and attempts
+to remove newly created files if export fails. Discard partial stdout on error.
 
 ## Library
 
-The [offline example](https://github.com/plabayo/rama/blob/main/examples/src/http_files.rs)
-resolves a named request, supplies a token and exports the request without
-the credential. Run it from a checkout.
+The offline example in `examples/src/http_files.rs` resolves a named request,
+supplies a token and exports the request without the credential. Run it
+from a checkout.
 
 ```sh
 cargo run -p rama-examples --features http-full --bin http_files
+```
+
+```rust,ignore
+{{#include ../../../../examples/src/http_files.rs:6:}}
 ```
 
 `rama::http::convert::http_file::HttpFile` borrows the original UTF-8 input.
@@ -133,12 +165,30 @@ performs no filesystem access. `Encoder` writes to any `std::io::Write` and
 accepts a request or its parts. `Limits` bounds document size, requests,
 headers, comments, variables and expansion work.
 
+For a HAR on disk, `rama::http::layer::har::stream::read_requests` takes a
+`std::io::Read` and calls your function with each one-based index and request.
+Use `request_from_har` and `Encoder::write_request` in the callback. A callback
+error immediately stops the read. The reader skips response bodies and
+materializes one request at a time, including its body. For blocking file
+I/O in an async application use a blocking worker.
+
+For a parsed archive, `HttpFile::from_har(&archive.log)?` creates the same
+collection type as `HttpFile::parse`. It borrows methods, URLs, header names,
+values and text bodies. It builds lists of definitions and header pairs.
+There is no original HTTP file text, so `source()` returns `None`.
+Use `requests()` for inspection, `resolve` for a typed request, or
+`write_to(&mut encoder)` to export the collection in capture order.
+Captured strings stay literal, including template and file reference syntax.
+The encoder rejects ambiguous inline bodies and omits sensitive headers by
+default. For binary request data, use `request_from_har` on each request
+and write the decoded bytes to a sidecar.
+
 Use `HttpFile::parse_recovering` to inspect a file that mixes dialects.
 Malformed regions keep their place and carry a diagnostic. Size limits
 still apply. A selected request with a syntax error or a response handler
 fails resolution. To discard a handler after inspecting it, clone the definition
-and set its `response` to `None` before resolving. The CLI uses this mode for inspection and explicit
-selection. Batch replay uses the strict parser.
+and set its `response` to `None` before resolving. The CLI uses this mode
+for inspection and explicit selection. Batch replay uses the strict parser.
 
 ## Compatibility
 

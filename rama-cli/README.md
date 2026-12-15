@@ -45,15 +45,20 @@ The reasons behind the creation of rama can be read in [the "Why Rama" chapter](
 ### HTTP request files
 
 Export a request without sending it, inspect the collection, then replay an
-explicit selection. See the [HTTP files guide](https://ramaproxy.org/book/http/files.html)
+explicit selection. See the [HTTP files guide](../docs/book/src/http/files.md)
 for environments, sidecars and HAR export.
 
 ```sh
 rama send --http-file https://example.org/ > request.http
 rama inspect request.http
-rama send --from-http request.http --index 1
-rama inspect traffic.har --export http --select 1,3-5
+rama send --replay request.http --select 1
+rama send --replay traffic.har --select 1,3-5 --http-file -o replay.http
 ```
+
+`--replay` sends all enabled requests by default. Use `--http-file` or `--curl`
+to preview without contacting the destinations. `--har FILE` records live
+exchanges. Use `--preserve-sensitive` only for trusted HAR or HTTP file output.
+This replaces the previous HAR-only flag `--har-preserve-sensitive`.
 
 ### User-agent tools
 
@@ -189,7 +194,10 @@ New connections pass through unchanged. Existing inspected connections are close
 because established TLS/WebSocket sessions cannot become opaque tunnels; clients
 can reconnect through the paused proxy. Remaining HTTP approvals are forwarded
 unchanged and interception is turned off. Scope and rules are retained for resume.
-An active HAR is finalized and kept for download; start a new HAR after resuming.
+Pause freezes the current recording. Choose **Stop** to keep it for download.
+Each stopped recording offers **Download HAR**, **Download .http** and **Discard**.
+All inspector tabs share up to eight recordings until discarded or the proxy exits.
+Start a new recording after resuming.
 Settings belong to the running proxy. Opening a browser restores display filters
 only; saved browser preferences never overwrite live traffic policy. Use the
 explicit settings export/import controls to transfer policy between runs.
