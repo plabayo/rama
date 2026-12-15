@@ -162,9 +162,15 @@ Content-Type: image/png
 < ./cover.png
 ```
 
-`--allow-files` permits relative paths to regular files beneath the collection
-directory. Rama streams these files without template expansion. Keep that
-directory under your control during replay. With `--http-file-sidecars -o requests.http`,
+The collection chooses both the body file and its destination. Even a
+relative path could send a nearby private file. Rama therefore requires
+`--allow-files` to read body references, including during preview. This is
+a Rama safeguard. The library only returns the path. Explicitly supplied
+`--http-env-file` paths do not require this flag.
+
+With `--allow-files`, Rama accepts relative paths to regular files beneath
+the collection directory and streams their bytes without template expansion.
+Keep that directory under your control during replay. With `--http-file-sidecars -o requests.http`,
 send streams nonempty bodies into new neighboring files. Move the files
 together. HTTP file export refuses to overwrite existing files and attempts
 to remove newly created files if export fails. Discard partial stdout on error.
