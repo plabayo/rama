@@ -14,6 +14,46 @@ use super::{
 /// This is significantly longer then expected in the wild where at most we observed around 300 characters.
 const MAX_UA_LENGTH: usize = 512;
 
+// Recognize short class labels once. Keep product headers on the normal
+// parser and avoid allocating parse errors for words we don't recognize.
+fn selector(ua: &str) -> Option<UserAgentData> {
+    let mut kind = None;
+    let mut platform = None;
+    let mut device = None;
+    for word in ua.split_ascii_whitespace() {
+        if let Some(os) = PlatformKind::label(word) {
+            if platform.replace(os).is_some() {
+                return None;
+            }
+        } else if word.eq_ignore_ascii_case("mobile") {
+            device = Some(DeviceKind::Mobile);
+        } else if word.eq_ignore_ascii_case("desktop") {
+            device = Some(DeviceKind::Desktop);
+        } else if kind.is_some() {
+            return None;
+        } else if word.eq_ignore_ascii_case("chrome") {
+            kind = Some(UserAgentKind::Chromium);
+        } else {
+            kind = Some(UserAgentKind::label(word)?);
+        }
+    }
+    match kind {
+        Some(kind) => Some(UserAgentData::Standard {
+            info: UserAgentInfo {
+                kind,
+                version: None,
+            },
+            platform_like: platform
+                .map(PlatformLike::Platform)
+                .or_else(|| device.map(PlatformLike::Device)),
+            selector: true,
+        }),
+        None => platform
+            .map(UserAgentData::Platform)
+            .or_else(|| device.map(UserAgentData::Device)),
+    }
+}
+
 /// parse the http user agent string and return a [`UserAgent`] info,
 /// containing the parsed information or fallback to defaults in case of a parse failure.
 ///
@@ -27,21 +67,44 @@ const MAX_UA_LENGTH: usize = 512;
 /// That said. Do open a ticket if you find bugs or think something is missing.
 pub(crate) fn parse_http_user_agent_header(header: impl Into<ArcStr>) -> UserAgent {
     let header = header.into();
-    let ua = if header.len() > MAX_UA_LENGTH {
-        match header.get(..MAX_UA_LENGTH) {
-            Some(s) => s,
-            None => {
-                return UserAgent {
-                    header,
-                    data: UserAgentData::Unknown,
-                    http_agent_overwrite: None,
-                    tls_agent_overwrite: None,
-                };
-            }
-        }
-    } else {
-        header.as_str()
+    let data = match header.get(..header.len().min(MAX_UA_LENGTH)) {
+        Some(ua) => classify(ua),
+        None => UserAgentData::Unknown,
     };
+    UserAgent {
+        header,
+        data,
+        http_agent_overwrite: None,
+        tls_agent_overwrite: None,
+    }
+}
+
+fn classify(ua: &str) -> UserAgentData {
+    if ua.len() <= 32
+        && !ua.as_bytes().contains(&b'/')
+        && let Some(data) = selector(ua)
+    {
+        return data;
+    }
+
+    // OkHttp's default product is the entire header, with no platform
+    // comment to search. Custom headers still use the full classifier.
+    if let Some(version) = ua.strip_prefix("okhttp/")
+        && version
+            .as_bytes()
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b'.')
+    {
+        let version = version.split('.').next().and_then(|v| v.parse().ok());
+        return UserAgentData::Standard {
+            info: UserAgentInfo {
+                kind: UserAgentKind::OkHttp,
+                version,
+            },
+            platform_like: None,
+            selector: false,
+        };
+    }
 
     let dalvik = ua
         .get(..7)
@@ -143,38 +206,21 @@ pub(crate) fn parse_http_user_agent_header(header: impl Into<ArcStr>) -> UserAge
         }
     };
 
-    match (kind, kind_version, maybe_platform, maybe_device) {
-        (Some(kind), version, platform, device) => UserAgent {
-            header,
-            data: UserAgentData::Standard {
-                info: UserAgentInfo { kind, version },
-                platform_like: match (platform, device) {
-                    (Some(platform), _) => Some(PlatformLike::Platform(platform)),
-                    (None, Some(device)) => Some(PlatformLike::Device(device)),
-                    (None, None) => None,
-                },
+    match kind {
+        Some(kind) => UserAgentData::Standard {
+            info: UserAgentInfo {
+                kind,
+                version: kind_version,
             },
-            http_agent_overwrite: None,
-            tls_agent_overwrite: None,
+            selector: false,
+            platform_like: maybe_platform
+                .map(PlatformLike::Platform)
+                .or_else(|| maybe_device.map(PlatformLike::Device)),
         },
-        (None, _, Some(platform), _) => UserAgent {
-            header,
-            data: UserAgentData::Platform(platform),
-            http_agent_overwrite: None,
-            tls_agent_overwrite: None,
-        },
-        (None, _, None, Some(device)) => UserAgent {
-            header,
-            data: UserAgentData::Device(device),
-            http_agent_overwrite: None,
-            tls_agent_overwrite: None,
-        },
-        (None, _, None, None) => UserAgent {
-            header,
-            data: UserAgentData::Unknown,
-            http_agent_overwrite: None,
-            tls_agent_overwrite: None,
-        },
+        None => maybe_platform
+            .map(UserAgentData::Platform)
+            .or_else(|| maybe_device.map(UserAgentData::Device))
+            .unwrap_or(UserAgentData::Unknown),
     }
 }
 

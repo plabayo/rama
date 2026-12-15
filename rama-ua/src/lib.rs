@@ -50,10 +50,10 @@
 //! For UA Classification one can overwrite the [`HttpAgent`] and [`TlsAgent`] advertised by the [`UserAgent`],
 //! using the [`UserAgent::with_http_agent`] and [`UserAgent::with_tls_agent`] methods.
 //!
-//! Please open an [issue](https://github.com/plabayo/rama/issues) in case you need support for more User Agents,
-//! and have a good case to make for it. For example we might also support the default user agents used by mobile
-//! application SDKs. This makes however only sense if we can provide Http and Tls emulation for it. Also contributions
-//! are welcome in case you think we can improve or expand our data coverage for each profile.
+//! For embedded profile selection, use a platform, a client, or both, such as
+//! `macos`, `macos safari`, `android okhttp`, `android cronet`, or `ios urlsession`.
+//! Authorized probes can supply the platform for library defaults
+//! that omit it. A standalone `okhttp/5.3.2` header identifies only the client.
 
 #![doc(
     html_favicon_url = "https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_logo.svg"
