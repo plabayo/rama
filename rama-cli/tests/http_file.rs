@@ -1,0 +1,470 @@
+//! Exercise the public CLI with isolated collections and a loopback origin.
+
+#![cfg(test)]
+
+use std::{
+    fs,
+    io::{Read as _, Write as _},
+    net::TcpListener,
+    path::PathBuf,
+    process::{Command, Output},
+    time::Duration,
+};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("rama-file-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, path: &str, data: impl AsRef<[u8]>) {
+        fs::write(self.0.join(path), data).unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_rama"))
+            .args(args)
+            .current_dir(&self.0)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let result = self.run(args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn file_environment_and_selection() {
+    let f = Fixture::new();
+    f.write(
+        "a.rest",
+        concat!(
+            "@host=default\n### First\nGET https://{{host}}/one\n",
+            "### Second\n# @name login\nPOST https://{{host}}/two\n",
+            "X-Id: {{id}}\nAuthorization: Bearer {{secret}}\n\nhello"
+        ),
+    );
+
+    f.write(
+        "http-client.env.json",
+        r#"{"dev":{"host":"public.test","SSLConfiguration":{"verifyHostCertificate":false},"id":123,"secret":"public"}}"#,
+    );
+    f.write(
+        "http-client.private.env.json",
+        r#"{"dev":{"host":"private.test","secret":"private"}}"#,
+    );
+
+    f.write(
+        "mixed.http",
+        "GET https://broken HTTP/4\n### ok\nGET https://example.test/ok",
+    );
+    let selected = f.ok(&[
+        "send",
+        "--from-http",
+        "mixed.http",
+        "--name",
+        "ok",
+        "--http-file",
+    ]);
+    assert!(selected.contains("example.test/ok"));
+
+    let summary = f.ok(&["inspect", "a.rest"]);
+    assert!(summary.contains("{{host}}/one") && summary.contains("login"));
+    let single = f.ok(&[
+        "send",
+        "--from-http",
+        "a.rest",
+        "--index",
+        "1",
+        "--env",
+        "dev",
+        "--http-file",
+    ]);
+    assert!(single.contains("private.test/one") && !single.contains("/two"));
+
+    let out = f.ok(&[
+        "send",
+        "--from-http",
+        "a.rest",
+        "--name",
+        "login",
+        "--env",
+        "dev",
+        "--var",
+        "host=override.test",
+        "--http-file",
+    ]);
+    assert!(
+        out.contains("POST https://override.test/two")
+            && out.contains("123")
+            && !out.contains("private")
+    );
+    let all = f.ok(&[
+        "--from-http",
+        "a.rest",
+        "--all",
+        "--env",
+        "dev",
+        "--http-file",
+        "--include-sensitive",
+    ]);
+    assert!(all.contains("Bearer private") && all.contains("/one") && all.contains("/two"));
+
+    for args in [
+        &["--http-file"][..],
+        &["--index", "0", "--http-file"],
+        &["--name", "absent", "--http-file"],
+        &["--all", "--http-file"],
+        &["--name", "login", "--all", "--http-file"],
+    ] {
+        let mut argv = vec!["send", "--from-http", "a.rest"];
+        argv.extend_from_slice(args);
+        assert!(!f.run(&argv).status.success(), "{args:?}");
+    }
+}
+
+#[test]
+fn sidecar_round_trip() {
+    let f = Fixture::new();
+    f.write("input.bin", [0, 0xff, 0x0a]);
+    f.ok(&[
+        "send",
+        "--http-file",
+        "--sidecars",
+        "-o",
+        "body.http",
+        "-d",
+        "@input.bin",
+        "--binary",
+        "https://example.test/",
+    ]);
+
+    let doc = fs::read_to_string(f.0.join("body.http")).unwrap();
+    let name = doc.split_once("\n< ").unwrap().1.trim();
+    assert_eq!(fs::read(f.0.join(name)).unwrap(), [0, 255, 10]);
+    assert!(
+        !f.run(&["send", "--from-http", "body.http", "--http-file"])
+            .status
+            .success()
+    );
+    f.ok(&[
+        "send",
+        "--from-http",
+        "body.http",
+        "--allow-files",
+        "--http-file",
+        "--sidecars",
+        "-o",
+        "round.http",
+    ]);
+
+    let doc = fs::read_to_string(f.0.join("round.http")).unwrap();
+    assert_eq!(
+        fs::read(f.0.join(doc.split_once("\n< ").unwrap().1.trim())).unwrap(),
+        [0, 255, 10]
+    );
+}
+
+#[test]
+fn reject_unsafe_inputs() {
+    let f = Fixture::new();
+
+    for raw in [
+        "GET file:///etc/hosts",
+        "GET data:text/plain,abc",
+        "GET https://user:pass@example.test",
+        "POST https://example.test\n\n< ../test",
+        "POST https://example.test\n\n< /etc/hosts",
+        "GET https://example.test\nProxy-Authorization: secret",
+        "GET https://example.test\n\n> {% script %}",
+    ] {
+        f.write("bad.http", raw);
+
+        let result = f.run(&[
+            "send",
+            "--from-http",
+            "bad.http",
+            "--allow-files",
+            "--http-file",
+        ]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        let expected = if raw.contains("\n< ") {
+            "relative path"
+        } else if raw.contains("> {%") {
+            "response directives"
+        } else {
+            "absolute HTTP(S)"
+        };
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{raw}: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let other = Fixture::new();
+        other.write("secret", "no");
+        std::os::unix::fs::symlink(other.0.join("secret"), f.0.join("link")).unwrap();
+        f.write("bad.http", "POST https://example.test\n\n< link");
+        assert!(
+            !f.run(&[
+                "send",
+                "--from-http",
+                "bad.http",
+                "--allow-files",
+                "--http-file"
+            ])
+            .status
+            .success()
+        );
+    }
+}
+
+#[test]
+fn preflight_and_replay() {
+    let f = Fixture::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    f.write(
+        "run.http",
+        format!("GET http://{addr}/first\n###\nGET {{{{missing}}}}"),
+    );
+    assert!(
+        !f.run(&[
+            "send",
+            "--from-http",
+            "run.http",
+            "--all",
+            "--max-time",
+            "2"
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    f.write(
+        "run.http",
+        format!("# @no-redirect\nGET http://{addr}/first\n###\nGET http://{addr}/second"),
+    );
+
+    let origin = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+
+        for (path, status, body) in [
+            ("/first", "302 Found", "one"),
+            ("/second", "302 Found", "hop"),
+            ("/final", "200 OK", "two"),
+        ] {
+            let mut socket = loop {
+                if let Ok((socket, _)) = listener.accept() {
+                    break socket;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(format!("GET {path} ").as_bytes()));
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\n\
+                  Content-Length: 3\r\nLocation: /final\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    let text = f.ok(&[
+        "send",
+        "--from-http",
+        "run.http",
+        "--all",
+        "-L",
+        "--max-time",
+        "5",
+    ]);
+    origin.join().unwrap();
+    assert!(text.contains("one") && text.contains("two"), "{text}");
+}
+
+#[test]
+fn har_selection_and_binary() {
+    let f = Fixture::new();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/example.har")).unwrap();
+    let req = &mut doc["log"]["entries"][1]["request"];
+    req["bodySize"] = 4.into();
+    req["postData"]["text"] = "test".into();
+    f.write("capture.har", doc.to_string());
+
+    let out = f.ok(&[
+        "inspect",
+        "capture.har",
+        "--export",
+        "http",
+        "--select",
+        "2",
+    ]);
+    assert!(out.contains("\n\ntest\n") && !out.contains("index.html"));
+    let req = &mut doc["log"]["entries"][1]["request"];
+    req["bodySize"] = 3.into();
+    req["postData"]["text"] = "AP8K".into();
+    f.write("capture.har", doc.to_string());
+    f.ok(&[
+        "inspect",
+        "capture.har",
+        "--export",
+        "http",
+        "--select",
+        "1-2",
+        "--sidecars",
+        "-o",
+        "capture.http",
+    ]);
+
+    let doc = fs::read_to_string(f.0.join("capture.http")).unwrap();
+    assert!(doc.contains("index.html"));
+    let name = doc.split_once("\n< ").unwrap().1.trim();
+    assert_eq!(fs::read(f.0.join(name)).unwrap(), [0, 255, 10]);
+}
+
+#[test]
+fn preview_controls_and_replay_directives() {
+    let f = Fixture::new();
+    f.write(
+        "file.http",
+        "### \x1b[31mred\x07\nGET https://example.test/\x1b[5m",
+    );
+
+    let summary = f.ok(&["inspect", "file.http"]);
+    assert!(!summary.contains(['\x1b', '\x07']));
+    f.write(
+        "file.http",
+        concat!(
+            "# @disabled\nGET https://example.test/skip\n###\n",
+            "# @no-cookie-jar\nGET https://example.test/ok HTTP/2"
+        ),
+    );
+    let output = f.ok(&["send", "--from-http", "file.http", "--all", "--http-file"]);
+    assert!(
+        output.contains("/ok HTTP/2") && !output.contains("skip"),
+        "{output}"
+    );
+
+    for (directive, reason) in [
+        ("note", "confirmation"),
+        ("no-log", "conflicts"),
+        ("loop", "unsupported execution"),
+        ("timeout", "--max-time"),
+        ("connection-timeout", "--connect-timeout"),
+    ] {
+        f.write(
+            "file.http",
+            format!("# @{directive}\nGET https://example.test"),
+        );
+        let output = f.run(&[
+            "send",
+            "--from-http",
+            "file.http",
+            "--http-file",
+            "--verbose",
+        ]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(reason),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_har_export_rolls_back() {
+    let f = Fixture::new();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/example.har")).unwrap();
+    doc["log"]["entries"][2]["request"]["bodySize"] = 32.into();
+    f.write("in.har", doc.to_string());
+    let args = [
+        "inspect",
+        "in.har",
+        "--export",
+        "http",
+        "--select",
+        "2, 3",
+        "--sidecars",
+        "--max-body",
+        "1",
+        "-o",
+        "out.http",
+    ];
+
+    let stdout = f.run(&args[..6]);
+    assert!(!stdout.status.success());
+    assert!(stdout.stdout.is_empty());
+
+    let result = f.run(&args);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("HAR entry 3"));
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+    f.write("out.http", "existing");
+    assert!(!f.run(&args).status.success());
+    assert_eq!(fs::read(f.0.join("out.http")).unwrap(), b"existing");
+}
+
+#[test]
+fn export_rolls_back_the_whole_collection() {
+    let f = Fixture::new();
+    f.write(
+        "in.http",
+        "POST https://example.test/a\n\nfirst\n###\nGET https://example.test/b\nX-Test: {{value}}",
+    );
+    for extra in [&[][..], &["--sidecars"][..]] {
+        let args = [
+            "send",
+            "--from-http",
+            "in.http",
+            "--all",
+            "--http-file",
+            "-o",
+            "out.http",
+            "--var",
+            "value={{literal}}",
+        ];
+        let result = f.run(&[args.as_slice(), extra].concat());
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unrepresentable header"));
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+    }
+}

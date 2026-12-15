@@ -42,6 +42,19 @@ The reasons behind the creation of rama can be read in [the "Why Rama" chapter](
 `rama-cli` is the official rama binary, which can be used to proxy requests, make requests and inspect your traffic. It serves mostly as an example to showcase some of what you can do with rama, but of course if you wish you can also use it for your actual production use cases, just know we give no guarantees of any kind.
 
 
+### HTTP request files
+
+Export a request without sending it, inspect the collection, then replay an
+explicit selection. See the [HTTP files guide](https://ramaproxy.org/book/http/files.html)
+for environments, sidecars and HAR export.
+
+```sh
+rama send --http-file https://example.org/ > request.http
+rama inspect request.http
+rama send --from-http request.http --index 1
+rama inspect traffic.har --export http --select 1,3-5
+```
+
 ### User-agent tools
 
 `rama ua parse '<User-Agent>'` describes the recognized family, version,

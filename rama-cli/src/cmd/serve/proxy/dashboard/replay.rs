@@ -105,6 +105,17 @@ pub(super) async fn request_curl(
     State(state): State<DashboardState>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> Response {
+    export_request(state, id, false).await
+}
+
+pub(super) async fn request_http_file(
+    State(state): State<DashboardState>,
+    Path(IdPath { id }): Path<IdPath>,
+) -> Response {
+    export_request(state, id, true).await
+}
+
+async fn export_request(state: DashboardState, id: u64, http_file: bool) -> Response {
     let captured = match state.capture.replay_request(id).await {
         Ok(captured) => captured,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
@@ -112,7 +123,7 @@ pub(super) async fn request_curl(
     if matches!(captured.protocol, Protocol::WS | Protocol::WSS) {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "WebSocket handshakes cannot be represented as a replayable cURL command",
+            "WebSocket handshakes cannot be exported as HTTP requests",
         );
     }
     let (request, body) = match build_captured_request(captured, false) {
@@ -133,12 +144,26 @@ pub(super) async fn request_curl(
     if payload.len() as u64 > MAX_BODY_PREVIEW_LIMIT {
         return error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Request body exceeds the inline cURL limit; use replay or download the body",
+            "Request body exceeds the inline export limit; use replay or download the body",
         );
     }
     let (mut parts, ()) = request.into_parts();
     remove_hop_by_hop_request_headers(&mut parts.headers);
     remove_proxy_auth_request_headers(&mut parts.headers);
+    if http_file {
+        let mut encoder = rama::http::convert::http_file::Encoder::new(Vec::new());
+        if let Err(error) = encoder.write_request(&parts, &payload) {
+            return error_response(StatusCode::UNPROCESSABLE_ENTITY, error);
+        }
+        return (
+            Headers((
+                CacheControl::new().with_no_store(),
+                ContentDisposition::attachment(&format!("request-{id}.http")),
+            )),
+            encoder.into_inner(),
+        )
+            .into_response();
+    }
     let compatibility = if cfg!(windows) {
         curl::CurlScriptCompatibility::PowerShell
     } else {

@@ -13,7 +13,7 @@ use rama::{
         layer::{
             follow_redirect::{
                 FollowRedirectLayer,
-                policy::{FilterCredentials, Limited, PolicyExt},
+                policy::{Action, Attempt, FilterCredentials, Limited, Policy, PolicyExt},
             },
             har::{layer::HARExportLayer, recorder::FileRecorder},
             required_header::AddRequiredRequestHeadersLayer,
@@ -76,7 +76,7 @@ mod logger_headers_res;
 mod logger_l4;
 mod logger_tls;
 
-mod curl_writer;
+mod request_writer;
 mod writer;
 
 pub(super) async fn new(
@@ -195,7 +195,7 @@ where
         // tips this stack over rustc's query depth limit, and one skipped fork per process is
         // nothing to a one-shot CLI request.
         FollowRedirectLayer::with_policy(
-            Limited::new(redirect_limit(cfg)).and::<_, Body, OpaqueError>(
+            RequestRedirects(Limited::new(redirect_limit(cfg))).and::<_, Body, OpaqueError>(
                 FilterCredentials::new()
                     .with_block_cross_origin(!cfg.location_trusted)
                     .with_remove_blocklisted(!cfg.location_trusted),
@@ -218,11 +218,20 @@ where
         ProxyRoutesLayer::new(),
         AddRequiredRequestHeadersLayer::default(),
         HijackLayer::new(
-            cfg.curl,
-            curl_writer::CurlWriter {
+            cfg.curl || cfg.http_file,
+            request_writer::RequestWriter {
                 writer,
-                proxy_tunnel: cfg.proxy_tunnel,
-                forward_proxy_auth: !cfg.no_proxy_forward_auth,
+                format: if cfg.http_file {
+                    request_writer::Export::HttpFile {
+                        sensitive: cfg.include_sensitive,
+                        sidecars: cfg.output.clone().filter(|_| cfg.sidecars),
+                    }
+                } else {
+                    request_writer::Export::Curl {
+                        proxy_tunnel: cfg.proxy_tunnel,
+                        forward_proxy_auth: !cfg.no_proxy_forward_auth,
+                    }
+                },
             },
         ),
         MapErrLayer::into_box_error(),
@@ -233,6 +242,19 @@ where
     );
 
     Ok(client_builder.into_layer(inner_client).boxed())
+}
+
+#[derive(Debug, Clone)]
+struct RequestRedirects(Limited);
+impl<E> Policy<Body, E> for RequestRedirects {
+    fn on_request(&mut self, req: &mut Request) {
+        if req.extensions().contains::<super::file::NoRedirect>() {
+            self.0 = Limited::new(0)
+        }
+    }
+    fn redirect(&mut self, attempt: &Attempt<'_>) -> Result<Action, E> {
+        Policy::<Body, E>::redirect(&mut self.0, attempt)
+    }
 }
 
 fn redirect_limit(cfg: &SendCommand) -> usize {
@@ -262,8 +284,11 @@ fn uses_quic(cfg: &SendCommand, uri: &Uri) -> bool {
         .is_some_and(|scheme| scheme.is_http() || (cfg.http_3 && scheme.is_ws()));
     // Honor an older TLS ceiling without making an ordinary HTTP request fail
     // merely because the client also supports HTTP/3.
-    network_http
-        && !cfg.http_09
+    network_http && network_quic_enabled(cfg)
+}
+
+fn network_quic_enabled(cfg: &SendCommand) -> bool {
+    !cfg.http_09
         && !cfg.http_10
         && !cfg.http_11
         && !cfg.http_2
@@ -363,8 +388,11 @@ async fn new_inner_client(
         }
     };
 
-    let uri = parse_user_uri(&cfg.req.uri)?;
-    let quic = uses_quic(cfg, &uri);
+    let quic = if cfg.req.from_http.is_some() {
+        network_quic_enabled(cfg)
+    } else {
+        uses_quic(cfg, &parse_user_uri(&cfg.req.uri)?)
+    };
     let compiler = captured
         .then(|| QuicProfileCompiler::new(tls_config.clone(), Arc::new(BoringTlsProvider::new())));
     // Erase the deep transport futures before adding diagnostics and timeouts.

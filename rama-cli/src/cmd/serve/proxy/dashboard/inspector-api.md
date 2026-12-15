@@ -67,8 +67,11 @@ is only an editor representation. Captured HTTP fields retain their native wire
 forms (method/URI/version strings and numeric status codes). TLS observations
 belong to the connection; HTTP/2 fingerprints are connection metadata.
 
-HTTP bodies stream for HAR, JSON downloads and replay. Inline cURL export is
-limited to 64 KiB of request body; larger bodies remain available through the body
+HTTP bodies stream for HAR, JSON downloads and replay.
+GET `/api/capture/{id}/http-file` downloads one portable HTTP request with
+sensitive headers omitted. Ambiguous or binary bodies return 422. Inline
+HTTP file and cURL exports are limited to 64 KiB of request body.
+Larger bodies remain available through the body
 download and replay endpoints. A supplied browser session must be nonempty.
 
 The interception editor admits messages up to 256 KiB including metadata; binary

@@ -350,3 +350,30 @@ test("text preview caps an oversized chunk without a partial UTF-8 character", a
   assert.equal(current.output.textContent, "hello ");
   assert.equal(current.label.textContent, "Hide preview");
 });
+
+test("request copy keeps HTTP files and cURL private and handles unavailable payloads", async () => {
+  const script = detailsScript.slice(detailsScript.indexOf("async function copyRequest("), detailsScript.indexOf("async function streamPreview("));
+  for (const key of ["copyCurl", "copyHttp"]) {
+    for (const ok of [true, false]) {
+      const loading = [];
+      const copies = [];
+      const calls = [];
+      const button = { dataset: { [key]: "/request/" + key }, querySelector: () => null, textContent: "Copy" };
+      const context = vm.createContext({
+        setLoading: (_, value) => loading.push(value),
+        fetch: async (url, options) => {
+          calls.push([url, options.cache, options.credentials]);
+          return { ok, status: ok ? 200 : 422, text: async () => ok ? "payload" : "missing" };
+        },
+        copyText: async (text) => copies.push(text),
+        setTimeout() {},
+      });
+      vm.runInContext(script, context);
+      await context.copyRequest(button);
+      assert.deepEqual(calls, [[button.dataset[key], "no-store", "same-origin"]]);
+      assert.deepEqual(loading, [true, false]);
+      assert.deepEqual(copies, ok ? ["payload"] : []);
+      if (!ok) assert.equal(button.textContent, "Copy failed");
+    }
+  }
+});

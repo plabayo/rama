@@ -1502,6 +1502,7 @@ body:has(.live-shell.focused) .filter-panel {
   gap: 7px;
 }
 
+[data-copy-http],
 [data-copy-curl] {
   display: inline-flex;
   align-items: center;
@@ -1522,6 +1523,7 @@ body:has(.live-shell.focused) .filter-panel {
   display: inline-block;
 }
 
+[data-copy-http][data-loading] .capture-spinner,
 [data-copy-curl][data-loading] .capture-spinner {
   display: inline-block;
 }

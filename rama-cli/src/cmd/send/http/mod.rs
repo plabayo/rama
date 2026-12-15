@@ -22,6 +22,7 @@ pub mod arg;
 
 mod client;
 mod feed;
+mod file;
 mod request;
 mod trace;
 mod ws;
@@ -74,15 +75,20 @@ pub(super) async fn run_inner(
     let weak_scope = scope.clone_weak();
     let exchange = async {
         // Every request is built and validated before any transport I/O.
-        let mut requests = Vec::with_capacity(following.len() + 1);
-        requests.push(request::build(cfg, &cfg.req, is_ws && following.is_empty()).await?);
-        for (index, req) in following.iter().enumerate() {
-            let last = index + 1 == following.len();
-            let request = request::build(cfg, req, is_ws && last).await?;
-            // Its own pins only, not the first request's client-wide ones.
-            request.extensions().insert(request::variant_pins(req));
-            requests.push(request);
-        }
+        let mut requests = if let Some(path) = &cfg.req.from_http {
+            file::build(cfg, path).await?
+        } else {
+            let mut requests = Vec::with_capacity(following.len() + 1);
+            requests.push(request::build(cfg, &cfg.req, is_ws && following.is_empty()).await?);
+            for (index, req) in following.iter().enumerate() {
+                let last = index + 1 == following.len();
+                let request = request::build(cfg, req, is_ws && last).await?;
+                // Its own pins only, not the first request's client-wide ones.
+                request.extensions().insert(request::variant_pins(req));
+                requests.push(request);
+            }
+            requests
+        };
         let request = requests.pop().context("at least one request")?;
         let preceding = requests;
         let https_client =

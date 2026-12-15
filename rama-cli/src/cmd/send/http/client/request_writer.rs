@@ -1,3 +1,5 @@
+use super::super::PrecedingSegment;
+use rama::http::convert::http_file::Encoder;
 use rama::{
     Service,
     error::{BoxError, ErrorContext as _},
@@ -11,34 +13,116 @@ use rama::{
     service::MirrorService,
     ua::layer::emulate::ProfileEmulateRelayRequestModifier,
 };
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt as _;
 
 use super::writer::Writer;
 
 #[derive(Debug, Clone)]
-pub(super) struct CurlWriter {
+pub(super) struct RequestWriter {
     pub(super) writer: Writer,
-    pub(super) proxy_tunnel: bool,
-    pub(super) forward_proxy_auth: bool,
+    pub(super) format: Export,
 }
 
-impl Service<Request> for CurlWriter {
+#[derive(Debug, Clone)]
+pub(super) enum Export {
+    Curl {
+        proxy_tunnel: bool,
+        forward_proxy_auth: bool,
+    },
+    HttpFile {
+        sensitive: bool,
+        sidecars: Option<PathBuf>,
+    },
+}
+
+async fn write_http_file(
+    writer: &Writer,
+    parts: rama::http::request::Parts,
+    mut body: rama::http::Body,
+    sensitive: bool,
+    sidecars: Option<&Path>,
+) -> Result<(), BoxError> {
+    let mut out = Encoder::new(Vec::new()).with_sensitive_headers(sensitive);
+
+    let mut bytes = Vec::new();
+    let mut external = None;
+
+    while let Some(frame) = body.frame().await {
+        let data = frame?
+            .into_data()
+            .map_err(|_err| std::io::Error::other("HTTP files cannot represent trailers"))?;
+
+        if data.is_empty() {
+            continue;
+        }
+
+        if let Some(output) = sidecars {
+            if external.is_none() {
+                let (name, file) = writer.sidecar(output)?;
+                out.write_external(&parts, &name)?;
+                external = Some(tokio::fs::File::from_std(file));
+            }
+            if let Some(f) = &mut external {
+                f.write_all(&data).await?;
+            }
+        } else {
+            if bytes.len() + data.len() > rama::utils::octets::mib(32) {
+                return Err(std::io::Error::other("use --sidecars for bodies over 32 MiB").into());
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+
+    if let Some(mut f) = external {
+        f.flush().await?
+    } else {
+        out.write_request(&parts, &bytes).context(
+            "inline HTTP export failed, use --sidecars -o requests.http for ambiguous bodies",
+        )?
+    }
+    writer.write_bytes(&out.into_inner()).await?;
+
+    Ok(())
+}
+
+impl Service<Request> for RequestWriter {
     type Error = BoxError;
     type Output = Response;
 
     async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
+        let last = !req.extensions().contains::<PrecedingSegment>();
+
         // No connection is opened; the request replays against a drawn connection variant.
         let req = ProfileEmulateRelayRequestModifier::new(MirrorService::new())
             .serve(req)
             .await
-            .context("rama: (curl-writer) emulate UA")?;
+            .context("rama: (request-writer) emulate UA")?;
 
         let (mut parts, body) = req.into_parts();
+        let (proxy_tunnel, forward_proxy_auth) = match &self.format {
+            Export::Curl {
+                proxy_tunnel,
+                forward_proxy_auth,
+            } => (*proxy_tunnel, *forward_proxy_auth),
+            Export::HttpFile {
+                sensitive,
+                sidecars,
+            } => {
+                write_http_file(&self.writer, parts, body, *sensitive, sidecars.as_deref()).await?;
+                if last {
+                    self.writer.commit();
+                }
+
+                return Ok(StatusCode::OK.into_response());
+            }
+        };
         let selected_proxy = parts
             .extensions()
             .get_ref::<ProxyRoute>()
             .and_then(ProxyRoute::proxy_address)
             .filter(|proxy| proxy.protocol.is_http());
-        let proxy_mode = if self.proxy_tunnel {
+        let proxy_mode = if proxy_tunnel {
             PlaintextHttpProxyMode::Tunnel
         } else {
             PlaintextHttpProxyMode::Forward
@@ -46,7 +130,7 @@ impl Service<Request> for CurlWriter {
         let is_forward_proxy =
             proxy_mode.should_forward(parts.target_protocol()) && selected_proxy.is_some();
         let configured_forward_credential = is_forward_proxy
-            && self.forward_proxy_auth
+            && forward_proxy_auth
             && selected_proxy.is_some_and(|proxy| proxy.credential.is_some());
 
         // Mirror the live client's credential boundary. A regular request
@@ -58,13 +142,14 @@ impl Service<Request> for CurlWriter {
         }
 
         if is_forward_proxy
-            && !self.forward_proxy_auth
+            && !forward_proxy_auth
             && let Some(ProxyRoute::Proxy(mut proxy)) =
                 parts.extensions().get_ref::<ProxyRoute>().cloned()
         {
             proxy.credential = None;
             parts.extensions().insert(ProxyRoute::Proxy(proxy));
         }
+
         let payload = body
             .collect()
             .await
@@ -75,7 +160,7 @@ impl Service<Request> for CurlWriter {
             &parts,
             &payload,
             curl::CurlExportOptions::default()
-                .with_proxy_tunnel(self.proxy_tunnel)
+                .with_proxy_tunnel(proxy_tunnel)
                 .with_script_compatibility(compatibility),
             &curl::CurlScriptPayloadMode::Inline,
         )

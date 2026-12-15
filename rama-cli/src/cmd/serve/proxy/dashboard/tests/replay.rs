@@ -347,6 +347,17 @@ async fn selected_connections_and_requests_export_har_and_copy_as_curl() {
     assert_eq!(log.log.entries[0].connection.as_deref(), Some("1"));
     assert_eq!(log.log.entries[1].connection.as_deref(), Some("2"));
 
+    let response = request_http_file(State(state.clone()), Path(IdPath { id: 1 })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"request-1.http\""
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let file =
+        rama::http::convert::http_file::HttpFile::parse(std::str::from_utf8(&bytes).unwrap())
+            .unwrap();
+    assert_eq!(file.requests().len(), 1);
     let response = request_curl(State(state), Path(IdPath { id: 1 })).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(

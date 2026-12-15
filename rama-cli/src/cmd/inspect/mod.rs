@@ -23,6 +23,7 @@ use rama::{
 };
 
 mod har_timeline;
+mod http_file;
 mod qlog_timeline;
 mod summary;
 mod tui;
@@ -81,6 +82,22 @@ pub struct InspectCommand {
     #[arg(long, default_value_t = kib(64))]
     max_body: usize,
 
+    /// Export requests from a HAR collection to stdout or --output.
+    #[arg(long,value_parser=["http"])]
+    export: Option<String>,
+    /// One-based HAR entry numbers or ranges, e.g. 2,5,8-12.
+    #[arg(long, requires = "export")]
+    select: Option<String>,
+    /// Create a new HTTP file.
+    #[arg(long, short, requires = "export")]
+    output: Option<PathBuf>,
+    /// Save large or ambiguous bodies in separate files beside --output.
+    #[arg(long, requires = "output")]
+    sidecars: bool,
+    /// Preserve sensitive request headers in exported files.
+    #[arg(long, requires = "export")]
+    include_sensitive: bool,
+
     /// enable debug logs for tracing (possible via RUST_LOG env as well)
     #[arg(long, short = 'v', default_value_t = false)]
     verbose: bool,
@@ -89,6 +106,8 @@ pub struct InspectCommand {
 /// A capture file format the viewer can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CaptureFormat {
+    /// HTTP request collection (.http or .rest).
+    Http,
     /// HTTP Archive 1.2.
     Har,
     /// qlog, main schema draft 14.
@@ -100,6 +119,7 @@ impl CaptureFormat {
     fn from_extension(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         match extension.as_str() {
+            "http" | "rest" => Some(Self::Http),
             "har" => Some(Self::Har),
             "qlog" | "sqlog" => Some(Self::Qlog),
             _ => None,
@@ -142,6 +162,18 @@ pub async fn run(cfg: InspectCommand) -> Result<(), BoxError> {
         max_body: cfg.max_body,
         max_bytes: cfg.max_record_size,
     };
+    if cfg.export.is_some() {
+        if cfg
+            .format
+            .or_else(|| CaptureFormat::from_extension(&cfg.path))
+            .is_some_and(|f| f != CaptureFormat::Har)
+        {
+            return Err(BoxError::from_static_str(
+                "--export http requires a HAR input",
+            ));
+        }
+        return tokio::task::spawn_blocking(move || http_file::export(cfg)).await?;
+    }
     let timeline = tokio::select! {
         biased;
         // Loading a large capture is worth interrupting; nothing is written, so
@@ -199,6 +231,10 @@ async fn load(
                 .context("rewind capture file")?;
             format
         };
+        let mut limits = limits;
+        if format == CaptureFormat::Http {
+            limits.max_bytes = max_size.min(mib_u64(32));
+        }
         decode(format, reader, &source, limits)
     })
     .await
@@ -212,6 +248,7 @@ pub(crate) fn decode(
     limits: Limits,
 ) -> Result<Timeline, BoxError> {
     match format {
+        CaptureFormat::Http => http_file::decode(reader, source, limits),
         CaptureFormat::Har => har_timeline::decode(reader, source, limits),
         CaptureFormat::Qlog => qlog_timeline::decode(reader, source, limits),
     }

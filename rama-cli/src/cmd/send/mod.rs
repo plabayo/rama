@@ -20,6 +20,18 @@ mod next;
 
 pub async fn run(cfg: SendCommand) -> Result<(), BoxError> {
     let following = next::following_requests(&cfg)?;
+    if cfg.req.from_http.is_some() {
+        return http::run(cfg, following, false).await;
+    }
+    if cfg.http_file
+        && std::iter::once(&cfg.req).chain(&following).any(|r| {
+            !parse_user_uri(&r.uri).is_ok_and(|u| u.scheme().is_some_and(Protocol::is_http))
+        })
+    {
+        return Err(BoxError::from_static_str(
+            "--http-file requires HTTP(S) requests",
+        ));
+    }
     // The last request selects the protocol; earlier --next requests are HTTP.
     let last = following.last().unwrap_or(&cfg.req);
     if last.uri.is_empty() {
@@ -193,6 +205,42 @@ pub struct SendCommand {
     /// do not send request but instead print equivalent curl command
     curl: bool,
 
+    /// Export portable requests without sending. Sensitive headers are omitted.
+    #[arg(long, conflicts_with = "curl")]
+    http_file: bool,
+
+    /// Stream non-empty payloads into separate files alongside --output.
+    #[arg(long, requires = "http_file", requires = "output")]
+    sidecars: bool,
+
+    /// Include sensitive request headers in exported HTTP files.
+    #[arg(long, requires = "http_file")]
+    include_sensitive: bool,
+
+    /// Replay one request by name or title.
+    #[arg(long, requires = "from_http", group = "selection")]
+    name: Option<String>,
+
+    /// Replay a one-based request index.
+    #[arg(long, requires = "from_http", group = "selection")]
+    index: Option<usize>,
+
+    /// Execute all enabled requests in order.
+    #[arg(long, requires = "from_http", group = "selection")]
+    all: bool,
+
+    /// Resolve a named environment from adjacent http-client[.private].env.json files.
+    #[arg(long, requires = "from_http")]
+    env: Option<String>,
+
+    /// Override a variable (KEY=VALUE). Repeatable.
+    #[arg(long, requires = "from_http")]
+    var: Vec<String>,
+
+    /// Allow reading external bodies beneath the trusted HTTP file directory.
+    #[arg(long, requires = "from_http")]
+    allow_files: bool,
+
     #[arg(long, short = 'o')]
     /// Write output to the given file instead of stdout
     output: Option<PathBuf>,
@@ -352,7 +400,19 @@ pub struct SendCommand {
 #[derive(Debug, Args)]
 /// The options of one request; `--next` starts the next request's options.
 struct RequestArgs {
-    #[arg(required = true)]
+    /// Read a trusted .http or .rest collection. Select a request or opt into --all.
+    #[arg(long, conflicts_with_all = [
+        "uri", "next", "data", "json", "binary", "form_data", "request", "user", "header",
+        "emulate_initiator", "emulate_connection_variant", "emulate_request_variant",
+        "emulate_connection_bootstrap",
+    ])]
+    from_http: Option<PathBuf>,
+
+    #[arg(
+        required = false,
+        required_unless_present = "from_http",
+        default_value_if("from_http", clap::builder::ArgPredicate::IsPresent, "")
+    )]
     /// Request URI, scheme indicates protocol to be used, http assumed by default.
     uri: String,
 

@@ -461,6 +461,7 @@ pub(super) fn service(state: DashboardState) -> DashboardService {
         .with_post("/api/select/{id}", toggle_selected)
         .with_post("/api/replay/{id}", replay)
         .with_get("/api/capture/{id}/curl", request_curl)
+        .with_get("/api/capture/{id}/http-file", request_http_file)
         .with_get("/api/capture/{id}/body/{direction}", capture_body)
         .with_get(
             "/api/capture/{id}/websocket/{index}",

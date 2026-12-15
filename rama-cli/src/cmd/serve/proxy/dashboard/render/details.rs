@@ -11,6 +11,7 @@ use super::*;
 pub(in crate::cmd::serve::proxy::dashboard) fn render_details(
     details: &InspectorDetails,
 ) -> impl IntoHtml {
+    let is_http = !matches!(details.summary.protocol, Protocol::WS | Protocol::WSS);
     let request_head = details.records.iter().find_map(|record| match record {
         StoredRecord::RequestHead {
             method,
@@ -143,16 +144,26 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_details(
                     "data-create-traffic-rule" = display(details.summary.id),
                     "Create traffic rule…"
                 ),
-                (!matches!(details.summary.protocol, Protocol::WS | Protocol::WSS))
-                    .then(|| render_curl_button(details.summary.id, "Copy as cURL")),
-                (!matches!(details.summary.protocol, Protocol::WS | Protocol::WSS)).then(
-                    || button!(
-                        r#type = "button",
-                        class = "ghost compact replay-focus",
-                        "data-on:click" = ("@post('/api/replay/", details.summary.id, "')"),
-                        "Replay request"
-                    )
-                ),
+                is_http.then(|| render_curl_button(details.summary.id, "Copy as cURL")),
+                is_http.then(|| button!(
+                    r#type = "button",
+                    class = "ghost compact",
+                    "data-copy-http" = ("/api/capture/", details.summary.id, "/http-file"),
+                    span!(class = "capture-spinner", "aria-hidden" = "true"),
+                    span!("data-copy-label" = "", "Copy as .http")
+                )),
+                is_http.then(|| a!(
+                    class = "ghost link",
+                    href = ("/api/capture/", details.summary.id, "/http-file"),
+                    download = ("request-", details.summary.id, ".http"),
+                    "Download .http"
+                )),
+                is_http.then(|| button!(
+                    r#type = "button",
+                    class = "ghost compact replay-focus",
+                    "data-on:click" = ("@post('/api/replay/", details.summary.id, "')"),
+                    "Replay request"
+                )),
                 a!(
                     class = "ghost link",
                     href = ("/api/har/export?ids=", details.summary.id),
