@@ -327,7 +327,12 @@ impl ProfileExport {
                         Err(err) => return Err(err.into()),
                     }
                 }
-                if !slots.is_empty() {
+                // Like the direct collector, retain the empty connection tuple for
+                // known cleartext HTTP/1. Selection needs a connection even when
+                // there is no handshake. Never infer one from missing TLS evidence.
+                let plain_http1 = transport == Some(Transport::Tcp)
+                    && matches!(version, Version::HTTP_10 | Version::HTTP_11);
+                if plain_http1 || !slots.is_empty() {
                     slots.sort_unstable_by_key(|slot| slot.kind);
                     collected.observe(
                         observed_day,

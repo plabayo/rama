@@ -63,6 +63,13 @@ transport parameters and first flight, HTTP/3 SETTINGS and header order.
    [Verifying a fingerprint with Wireshark](./user_agent_emulation.md#verifying-a-fingerprint-with-wireshark)
    shows how to compare the result with the original.
 
+## Native app profiles
+
+The [native probe guide](https://github.com/plabayo/rama/blob/main/rama-fp/mobile/README.md)
+covers Android and iOS emulators, BrowserStack App Automate and custom apps.
+A native API call uses the ordinary navigation flow with its actual HTTP method.
+A WebSocket handshake has its own flow.
+
 ## With the MITM proxy
 
 `rama serve proxy --mitm` captures any client that can be pointed at an HTTP proxy, such
@@ -83,7 +90,7 @@ as a desktop or mobile app talking to its own API:
    you want to the **Selected** scope (or restart with `--mitm-allow api.example.com`),
    then use the app again: new connections to those hosts are decrypted and captured.
 5. Export the captured requests as a profile archive from the inspector, or with
-   `GET /api/profiles.json` (see the inspector's `/api/help`), and use it as above.
+   `GET /api/profiles.json?ids=1,2` with your selected exchange IDs (see the inspector's `/api/help`), and use it as above.
 
 ### Limits
 

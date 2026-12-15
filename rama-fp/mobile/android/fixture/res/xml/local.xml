@@ -1,0 +1,10 @@
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>10.0.2.2</domain>
+        <trust-anchors><certificates src="@raw/local"/></trust-anchors>
+    </domain-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>127.0.0.1</domain>
+        <trust-anchors><certificates src="@raw/inspector"/></trust-anchors>
+    </domain-config>
+</network-security-config>

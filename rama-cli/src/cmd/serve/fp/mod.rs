@@ -31,7 +31,7 @@ use rama::{
             forwarded::GetForwardedHeaderLayer, required_header::AddRequiredResponseHeadersLayer,
             set_header::SetResponseHeaderLayer, trace::TraceLayer,
         },
-        matcher::HttpMatcher,
+        matcher::{HttpMatcher, MethodMatcher},
         server::HttpServer,
         service::web::{
             Router,
@@ -87,6 +87,14 @@ use crate::utils::{
     rate::opt_per_sec,
     tls::try_new_server_config,
 };
+
+const REPORT_METHODS: MethodMatcher = MethodMatcher::GET
+    .or_method(MethodMatcher::HEAD)
+    .or_method(MethodMatcher::POST)
+    .or_method(MethodMatcher::PUT)
+    .or_method(MethodMatcher::PATCH)
+    .or_method(MethodMatcher::DELETE)
+    .or_method(MethodMatcher::OPTIONS);
 
 const REQUEST_BODY_LIMIT: usize = mib(1);
 
@@ -395,8 +403,6 @@ pub async fn run(
         .with_get("/landing", endpoints::get_landing)
         .with_get("/disconnect", endpoints::get_disconnect)
         // Report and API
-        .with_get("/report", endpoints::get_report)
-        // WS
         .with_match_route(
             "/api/ws",
             HttpMatcher::method_get().or_method_connect(),
@@ -406,12 +412,16 @@ pub async fn run(
             "/api/fetch/number/{number}",
             endpoints::post_api_fetch_number,
         )
-        // Both browser probes deliberately upload data; consume it without
-        // collecting before the metadata-only handlers respond.
+        // Consume uploads without buffering before the metadata-only handlers respond.
         .with_endpoint_layer((
             rama::http::layer::drain_request_body::DrainRequestBodyLayer::new(),
             rama::http::service::web::router::DefaultEndpointLayer::default(),
         ))
+        .with_match_route(
+            "/report",
+            HttpMatcher::method(REPORT_METHODS),
+            endpoints::get_report,
+        )
         .with_post(
             "/api/xml/number/{number}",
             endpoints::post_api_xml_http_request_number,

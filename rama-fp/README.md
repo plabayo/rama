@@ -4,6 +4,11 @@ The code for rama-fp lives in rama-cli:
 
 [/rama-cli/src/cmd/serve/fp](../rama-cli/src/cmd/serve/fp)
 
+### Native apps
+
+[Collect and replay Android and iOS profiles](mobile/README.md) with the
+same report, storage, proxy export and comparison tools as browsers.
+
 ### Profile export
 
 `rama ua export` replaces the Python profile generator and shares the Rust

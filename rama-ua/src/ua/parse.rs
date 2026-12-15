@@ -43,36 +43,64 @@ pub(crate) fn parse_http_user_agent_header(header: impl Into<ArcStr>) -> UserAge
         header.as_str()
     };
 
-    let (kind, kind_version, maybe_platform) =
-        if let Some(loc) = contains_ignore_ascii_case(ua, "Firefox") {
+    let dalvik = ua
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Dalvik/"));
+    let (kind, kind_version, maybe_platform) = if dalvik {
+        // Device names such as Chromebook can contain browser tokens.
+        (
+            Some(UserAgentKind::Dalvik),
+            parse_ua_version_firefox_and_chromium(ua),
+            None,
+        )
+    } else if let Some(loc) = contains_ignore_ascii_case(ua, "Firefox") {
+        let kind = UserAgentKind::Firefox;
+        let kind_version = parse_ua_version_firefox_and_chromium(&ua[loc..]);
+        (Some(kind), kind_version, None)
+    } else if let Some(loc) = contains_ignore_ascii_case(ua, "Chrom") {
+        let kind = UserAgentKind::Chromium;
+        let kind_version = parse_ua_version_firefox_and_chromium(&ua[loc..]);
+        (Some(kind), kind_version, None)
+    } else if contains_ignore_ascii_case(ua, "Safari").is_some() {
+        if let Some(firefox_loc) = contains_ignore_ascii_case(ua, "FxiOS") {
             let kind = UserAgentKind::Firefox;
-            let kind_version = parse_ua_version_firefox_and_chromium(&ua[loc..]);
-            (Some(kind), kind_version, None)
-        } else if let Some(loc) = contains_ignore_ascii_case(ua, "Chrom") {
+            let kind_version = parse_ua_version_firefox_and_chromium(&ua[firefox_loc..]);
+            (Some(kind), kind_version, Some(PlatformKind::IOS))
+        } else if let Some(chrome_loc) = contains_ignore_ascii_case(ua, "CriOS") {
             let kind = UserAgentKind::Chromium;
-            let kind_version = parse_ua_version_firefox_and_chromium(&ua[loc..]);
+            let kind_version = parse_ua_version_firefox_and_chromium(&ua[chrome_loc..]);
+            (Some(kind), kind_version, Some(PlatformKind::IOS))
+        } else if let Some(chromium_loc) = any_contains_ignore_ascii_case(ua, ["Opera"]) {
+            let kind = UserAgentKind::Chromium;
+            let kind_version = parse_ua_version_firefox_and_chromium(&ua[chromium_loc..]);
             (Some(kind), kind_version, None)
-        } else if contains_ignore_ascii_case(ua, "Safari").is_some() {
-            if let Some(firefox_loc) = contains_ignore_ascii_case(ua, "FxiOS") {
-                let kind = UserAgentKind::Firefox;
-                let kind_version = parse_ua_version_firefox_and_chromium(&ua[firefox_loc..]);
-                (Some(kind), kind_version, Some(PlatformKind::IOS))
-            } else if let Some(chrome_loc) = contains_ignore_ascii_case(ua, "CriOS") {
-                let kind = UserAgentKind::Chromium;
-                let kind_version = parse_ua_version_firefox_and_chromium(&ua[chrome_loc..]);
-                (Some(kind), kind_version, Some(PlatformKind::IOS))
-            } else if let Some(chromium_loc) = any_contains_ignore_ascii_case(ua, ["Opera"]) {
-                let kind = UserAgentKind::Chromium;
-                let kind_version = parse_ua_version_firefox_and_chromium(&ua[chromium_loc..]);
-                (Some(kind), kind_version, None)
-            } else {
-                let kind = UserAgentKind::Safari;
-                let kind_version = parse_ua_version_safari(ua);
-                (Some(kind), kind_version, None)
-            }
         } else {
-            (None, None, None)
-        };
+            let kind = UserAgentKind::Safari;
+            let kind_version = parse_ua_version_safari(ua);
+            (Some(kind), kind_version, None)
+        }
+    } else if let Some((kind, major)) = app_product(ua) {
+        (Some(kind), major, None)
+    } else {
+        (None, None, None)
+    };
+
+    // Native product names are arbitrary (e.g. "Kiosk" contains "ios").
+    // Only the comment carries platform hints. Bare username selectors
+    // such as "UrlSession Mobile" still use the full label.
+    let ua = match kind {
+        Some(
+            UserAgentKind::Dalvik
+            | UserAgentKind::OkHttp
+            | UserAgentKind::Cronet
+            | UserAgentKind::UrlSession
+            | UserAgentKind::Alamofire,
+        ) if ua.contains('/') => ua
+            .split_once('(')
+            .and_then(|(_, tail)| tail.split_once(')'))
+            .map_or("", |(comment, _)| comment),
+        _ => ua,
+    };
 
     let (maybe_platform, maybe_device) = match maybe_platform {
         Some(platform) => (Some(platform), None),
@@ -171,6 +199,39 @@ fn parse_ua_version_safari(ua: &str) -> Option<usize> {
             .and_then(|s| s.parse().ok())
             .unwrap_or_default();
         Some(major.saturating_mul(100).saturating_add(minor))
+    })
+}
+
+// Native defaults put the library first (Dalvik, OkHttp), last (Alamofire,
+// Cronet), or just before Darwin (CFNetwork). Allow one trailing architecture
+// token. A canonical client name also serves as a username selector.
+fn app_product(ua: &str) -> Option<(UserAgentKind, Option<usize>)> {
+    let mut tokens = ua.split_ascii_whitespace();
+    let first = tokens.next()?;
+    let product = |token: &str| {
+        let (name, version) = token.split_once('/').unwrap_or((token, ""));
+        let kind = if name.eq_ignore_ascii_case("okhttp") {
+            UserAgentKind::OkHttp
+        } else if name.eq_ignore_ascii_case("Dalvik") {
+            UserAgentKind::Dalvik
+        } else if name.eq_ignore_ascii_case("Cronet") {
+            UserAgentKind::Cronet
+        } else if name.eq_ignore_ascii_case("Alamofire") {
+            UserAgentKind::Alamofire
+        } else if name.eq_ignore_ascii_case("CFNetwork") || name.eq_ignore_ascii_case("UrlSession")
+        {
+            UserAgentKind::UrlSession
+        } else {
+            return None;
+        };
+        Some((kind, version.split('.').next()?.parse().ok()))
+    };
+    product(first).or_else(|| {
+        tokens
+            .rev()
+            .take(3)
+            .filter(|token| token.contains('/'))
+            .find_map(product)
     })
 }
 

@@ -536,7 +536,10 @@ async fn selected_evidence_counts_each_request_and_keeps_retry_atomic() {
         .unwrap()
         .unwrap();
     // A plain HTTP ingress carrying a cleartext request is recorded as cleartext.
-    assert_eq!(recorded_transports(&entry).1, [Some(Transport::Tcp)]);
+    assert_eq!(
+        recorded_transports(&entry),
+        (vec![None], vec![Some(Transport::Tcp)])
+    );
     let analysis = entry
         .clone()
         .analyze(false, day, 14, limits)
@@ -549,7 +552,13 @@ async fn selected_evidence_counts_each_request_and_keeps_retry_atomic() {
         .map(|scope| scope.observations.counts.total)
         .sum();
     assert_eq!(total, 3);
-    assert!(analysis.scopes.iter().all(|scope| scope.flow.is_some()));
+    let connections: u64 = analysis
+        .scopes
+        .iter()
+        .filter(|scope| scope.flow.is_none() && scope.observations.domain == CanonicalDomain::Joint)
+        .map(|scope| scope.observations.counts.total)
+        .sum();
+    assert_eq!(connections, 1);
     let archive =
         ProfileArchiveWriter::new(Vec::new(), false, day, 14, ProfileArchiveLimits::default())
             .unwrap()

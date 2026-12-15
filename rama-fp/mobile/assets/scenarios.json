@@ -1,0 +1,17 @@
+[
+  {"name": "get", "replay":true, "method": "GET"},
+  {"name": "head", "replay":true, "method": "HEAD"},
+  {"name": "json", "replay":true, "method": "POST", "type": "application/json", "body": "{\"number\":1}"},
+  {"name": "form", "replay":true, "method": "POST", "type": "application/x-www-form-urlencoded", "body": "probe=1"},
+  {"name": "multipart", "replay":true, "method": "POST", "type": "multipart/form-data; boundary=rama", "body": "--rama\r\nContent-Disposition: form-data; name=\"file\"; filename=\"probe.txt\"\r\nContent-Type: text/plain\r\n\r\nprobe\r\n--rama--\r\n"},
+  {"name": "put", "replay":true, "method": "PUT", "type": "text/plain", "body": "probe"},
+  {"name": "patch", "replay":true, "method": "PATCH", "type": "application/json", "body": "{}"},
+  {"name": "delete", "replay":true, "method": "DELETE"},
+  {"name": "options", "replay":true, "method": "OPTIONS"},
+  {"name": "custom", "replay":true, "method": "GET", "headers": {"x-RAMA-custom-header-marker": "probe"}},
+  {"name": "redirect", "method": "GET", "path": "/"},
+  {"name": "parallel", "method": "GET", "count": 2},
+  {"name": "cookie", "method": "GET", "path": "/consent"},
+  {"name": "roundtrip", "method": "GET"},
+  {"name": "ws", "method": "GET", "path": "/api/ws"}
+]

@@ -24,7 +24,7 @@ from qpack_fields_wire import (
     compare_replay_policy,
     sections_from_wire,
 )
-from fixture_process import running, wait_ready
+from fixture_process import running, wait_ready, websocket_echo
 from flow_bodies import WEBSOCKET_PROBE
 from flows import (
     FLOWS,
@@ -121,19 +121,7 @@ def run_replay(
             )
         return
 
-    with running(command, log, environment, stdin=subprocess.PIPE) as process:
-        try:
-            process.stdin.write((websocket_probe + "\n").encode())
-            process.stdin.flush()
-            code = process.wait(timeout=timeout)
-            if code:
-                raise subprocess.CalledProcessError(code, command)
-        finally:
-            process.stdin.close()
-    require(
-        log.read_text().splitlines().count(websocket_probe) == 1,
-        "CLI WebSocket echo missing or repeated",
-    )
+    websocket_echo(command, log, websocket_probe, environment=environment, timeout=timeout)
 
 
 def connection_protocol(capture):

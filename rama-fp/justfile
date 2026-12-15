@@ -24,6 +24,7 @@ default:
 [working-directory: 'rama-fp']
 test-tools:
     {{local_python}} -m unittest discover -s browser_automation -p "test_*.py"
+    {{local_python}} -m unittest discover -s mobile -p "test_*.py"
     {{local_python}} -m unittest discover -s browserstack -p "test_*.py"
     {{local_python}} -m unittest discover -s infra/scripts/tests -p "test_*.py"
     node --test browser_automation/test_websocket.mjs

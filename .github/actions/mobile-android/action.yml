@@ -1,0 +1,24 @@
+name: Prepare the mobile Android probe
+description: Share the Android SDK and build tool versions across emulator and device builds.
+runs:
+  using: composite
+  steps:
+    - id: versions
+      shell: bash
+      run: |
+        grep -E '^(compileApi|buildTools|gradleVersion|jdkVersion)=' \
+          rama-fp/mobile/android/gradle.properties >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      with:
+        distribution: temurin
+        java-version: ${{ steps.versions.outputs.jdkVersion }}
+    - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+      with:
+        # Let manual feature-branch runs warm their own Gradle cache.
+        cache-read-only: ${{ github.event_name != 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch }}
+        gradle-version: ${{ steps.versions.outputs.gradleVersion }}
+    - shell: bash
+      run: |
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          "platforms;android-${{ steps.versions.outputs.compileApi }}" \
+          "build-tools;${{ steps.versions.outputs.buildTools }}"

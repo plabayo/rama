@@ -11,7 +11,7 @@ import subprocess
 import time
 
 
-def stop(process):
+def stop(process, timeout=30):
     if process.poll() is not None:
         return
     try:
@@ -19,7 +19,7 @@ def stop(process):
     except ProcessLookupError:
         return
     try:
-        process.wait(timeout=30)
+        process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=5)
@@ -27,7 +27,7 @@ def stop(process):
 
 
 @contextmanager
-def running(command, log, environment=None, *, stdin=None):
+def running(command, log, environment=None, *, stdin=None, shutdown_timeout=30):
     """Always stop our process group, including when readiness or a check fails."""
     with log.open("w") as output:
         process = subprocess.Popen(
@@ -41,7 +41,7 @@ def running(command, log, environment=None, *, stdin=None):
         try:
             yield process
         finally:
-            stop(process)
+            stop(process, shutdown_timeout)
 
 
 def wait_ready(process, log, predicate, timeout=30):
@@ -69,6 +69,21 @@ def require_h3_tshark():
             "H3 wire verification requires the tshark 4.6 schema; missing fields: "
             + ", ".join(sorted(missing))
         )
+
+
+def websocket_echo(command, log, websocket_probe, *, environment=None, timeout=30):
+    """Keep stdin open until the peer echoes the probe and closes the socket."""
+    with running(command, log, environment, stdin=subprocess.PIPE) as process:
+        try:
+            process.stdin.write((websocket_probe + "\n").encode())
+            process.stdin.flush()
+            code = process.wait(timeout=timeout)
+            if code:
+                raise subprocess.CalledProcessError(code, command)
+        finally:
+            process.stdin.close()
+    if log.read_text().splitlines().count(websocket_probe) != 1:
+        raise ValueError("CLI WebSocket echo missing or repeated")
 
 
 if __name__ == "__main__":
