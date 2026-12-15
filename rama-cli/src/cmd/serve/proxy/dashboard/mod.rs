@@ -106,7 +106,7 @@ use super::{
         HttpExchangeSummary, ReplayRequest, StoredRecord, WebSocketReplayError,
     },
     control::PendingSummary,
-    har::{HarController, HarDownload, export_selected},
+    har::{CaptureDownload, HarController, Recording, export_selected},
     mitm_policy::MitmPolicy,
     upstream::UpstreamProxyConfig,
 };
@@ -170,6 +170,7 @@ struct UiSession {
 }
 
 struct LiveStatus {
+    recordings: Vec<(u64, String)>,
     recording: bool,
     pending: Vec<PendingSummary>,
 }
@@ -189,6 +190,8 @@ pub(super) struct DashboardState {
     capture: CaptureStore,
     inspection: InspectionState,
     recording_transition: Arc<Mutex<()>>,
+    recordings: Arc<RwLock<BTreeMap<u64, Recording>>>,
+    next_recording: Arc<AtomicU64>,
     har: HarController,
     sessions: Arc<RwLock<BTreeMap<String, UiSession>>>,
     next_session_sequence: Arc<AtomicU64>,
@@ -219,6 +222,8 @@ impl DashboardState {
             capture,
             inspection,
             recording_transition: Arc::new(Mutex::new(())),
+            recordings: Arc::default(),
+            next_recording: Arc::new(AtomicU64::new(1)),
             har,
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             next_session_sequence: Arc::new(AtomicU64::new(1)),
@@ -394,6 +399,7 @@ impl DashboardState {
             &details,
             &har,
             &LiveStatus {
+                recordings: self.recording_names(),
                 recording: inspection_enabled,
                 pending,
             },
@@ -469,9 +475,15 @@ pub(super) fn service(state: DashboardState) -> DashboardService {
         )
         .with_get("/api/profiles.json", export_profiles)
         .with_get("/api/har/export", export_har)
+        .with_get("/api/http-file/export", export_http_file)
         .with_get("/ca.pem", download_ca)
         .with_post("/api/har/start", start_har)
         .with_post("/api/har/stop", stop_har)
+        .with_post("/api/recordings/stop", finish_recording)
+        .with_get("/api/recordings", list_recordings)
+        .with_get("/api/recordings/{id}/har", recording_har)
+        .with_get("/api/recordings/{id}/http-file", recording_http)
+        .with_post("/api/recordings/{id}/discard", discard_recording)
         .with_get("/assets/style.css", Css(STYLE_CSS))
         .with_get("/assets/har.js", Script(HAR_JS))
         .with_get("/assets/details.js", Script(DETAILS_JS))

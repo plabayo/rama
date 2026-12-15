@@ -97,7 +97,7 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_index(
             iframe!(
                 name = "har-download",
                 class = "har-download",
-                title = "HAR download"
+                title = "Capture download"
             ),
             main!(
                 section!(

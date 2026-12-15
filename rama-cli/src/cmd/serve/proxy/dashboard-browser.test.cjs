@@ -377,3 +377,45 @@ test("request copy keeps HTTP files and cURL private and handles unavailable pay
     }
   }
 });
+
+test("recording stop retains downloads and discard requires confirmation", async () => {
+  const handlers = {};
+  const requests = [];
+  const notice = { classList: { toggle() {} } };
+  class Element {
+    constructor(dataset) { this.dataset = dataset; }
+    closest(selector) { return selector.startsWith("button") ? this : null; }
+  }
+  const context = vm.createContext({
+    Element, URL,
+    window: { location: { href: "http://127.0.0.1/" }, confirm: () => false },
+    document: {
+      documentElement: { dataset: {} },
+      getElementById: () => notice,
+      querySelector: () => ({ addEventListener(type, handler) { handlers[type] = handler; } }),
+      addEventListener(type, handler) { handlers[type] = handler; },
+    },
+    fetch: async (url, opts) => {
+      assert.equal(opts.method, "POST");
+      requests.push(url.pathname + url.search);
+      return { ok: true };
+    },
+    setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "dashboard-har.js"), "utf8"), context);
+  const click = (harAction) => handlers.click({
+    target: new Element({ harAction, session: "a", recording: "9" }),
+    preventDefault() {},
+  });
+  await click("start");
+  await click("stop");
+  await click("discard");
+  assert.match(requests[0], /^\/api\/har\/start\?session=a&file_name=.*\.har$/);
+  assert.equal(requests[1], "/api/recordings/stop?session=a");
+  assert.equal(requests.length, 2);
+  context.window.confirm = () => true;
+  await click("discard");
+  assert.equal(requests[2], "/api/recordings/9/discard");
+  handlers.load({ target: { contentDocument: { body: { textContent: "Download HAR instead" } } } });
+  assert.equal(notice.textContent, "Download HAR instead");
+});

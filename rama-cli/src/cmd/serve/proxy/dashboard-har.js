@@ -45,7 +45,7 @@ async function startRecording(button) {
     session: button.dataset.session,
     file_name: fileName,
   });
-  showNotice(`Recording ${fileName}; stop to choose where your browser saves it.`);
+  showNotice("Recording traffic. Stop to choose a download format.");
 }
 
 document.addEventListener("click", async (event) => {
@@ -61,7 +61,21 @@ document.addEventListener("click", async (event) => {
   recording.busy = true;
   button.disabled = true;
   try {
-    await startRecording(button);
+    switch (button.dataset.harAction) {
+      case "start":
+        await startRecording(button);
+        break;
+      case "stop":
+        await request("/api/recordings/stop", { session: button.dataset.session });
+        showNotice("Recording ready. Download before closing the proxy.");
+        break;
+      case "discard":
+        if (window.confirm("Discard this recording for everyone using this inspector?")) {
+          await request(`/api/recordings/${button.dataset.recording}/discard`, {});
+          showNotice("Recording discarded.");
+        }
+        break;
+    }
   } catch (error) {
     showNotice(error?.message || "HAR recording failed", true);
   } finally {
@@ -70,10 +84,9 @@ document.addEventListener("click", async (event) => {
   }
 });
 
-document.addEventListener("submit", (event) => {
-  const form = event.target;
-  if (!(form instanceof HTMLFormElement) || !form.matches(".har-control.recording")) {
-    return;
-  }
-  showNotice("Finishing HAR; your browser will ask where to save it.");
+// Successful attachments leave the frame untouched. Show plain-text
+// conversion errors instead of hiding them in the download frame.
+document.querySelector("iframe.har-download")?.addEventListener("load", (event) => {
+  const message = event.target.contentDocument?.body?.textContent?.trim();
+  if (message) showNotice(message, true);
 });

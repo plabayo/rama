@@ -269,24 +269,17 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_overview_panel(
         )
     });
     let har_control = if har.active {
-        Either::A(form!(
+        Either::A(div!(
             class = "har-control recording",
-            method = "post",
-            action = ("/api/har/stop?session=", session_id),
-            target = "har-download",
             title = har.path.as_deref().unwrap_or_default(),
             span!(class = "record-dot"),
-            span!(
-                (if har.suspended {
-                    "HAR paused"
-                } else {
-                    "HAR recording"
-                })
-            ),
+            span!((if har.suspended { "Paused" } else { "Recording" })),
             button!(
-                r#type = "submit",
+                r#type = "button",
                 class = "danger compact",
-                "Stop & download"
+                "data-har-action" = "stop",
+                "data-session" = session_id,
+                "Stop"
             )
         ))
     } else {
@@ -295,10 +288,35 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_overview_panel(
             class = "ghost compact har-start",
             "data-har-action" = "start",
             "data-session" = session_id,
-            title = "Record now; your browser will choose the save location when you stop",
-            "Record HAR"
+            title = "Stop to download a HAR or .http file",
+            "Record"
         ))
     };
+    let recordings = live.recordings.iter().map(|(id, name)| {
+        div!(
+            class = "saved-recording",
+            span!(class = "mono", title = name.as_str(), name.as_str()),
+            a!(
+                class = "ghost link",
+                href = ("/api/recordings/", *id, "/har"),
+                target = "har-download",
+                "Download HAR"
+            ),
+            a!(
+                class = "ghost link",
+                href = ("/api/recordings/", *id, "/http-file"),
+                target = "har-download",
+                "Download .http"
+            ),
+            button!(
+                r#type = "button",
+                class = "danger-outline compact",
+                "data-har-action" = "discard",
+                "data-recording" = display(id),
+                "Discard"
+            )
+        )
+    });
     let fallback = render_pending_fallbacks(&live.pending, &snapshot.exchanges, None);
     let requests = div!(class = "exchange-list", exchange_rows, fallback,);
     let selection_exports = match (session.selected_connections.len(), session.selected.len()) {
@@ -308,6 +326,7 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_overview_panel(
             div!(
                 class = "export-actions",
                 button!(class = "ghost compact", disabled = true, "Export HAR"),
+                button!(class = "ghost compact", disabled = true, "Export .http"),
                 button!(class = "ghost compact", disabled = true, "Export profiles")
             )
         )),
@@ -333,6 +352,12 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_overview_panel(
                         target = "har-download",
                         "data-har-export" = "",
                         "Export HAR"
+                    ),
+                    a!(
+                        class = "ghost link",
+                        href = ("/api/http-file/export?session=", session_id),
+                        target = "har-download",
+                        "Export .http"
                     ),
                     a!(
                         class = "ghost link",
@@ -398,6 +423,7 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_overview_panel(
                         selection_exports
                     )
                 ),
+                div!(class = "saved-recordings", recordings),
                 render_approval_toolbar(),
                 requests,
                 p!(
