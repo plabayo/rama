@@ -80,8 +80,8 @@ impl App {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         match self.state.on_key(key) {
                             Action::Quit => return Ok(()),
-                            Action::Copy => {
-                                self.copy_selected()?;
+                            Action::Copy(label) => {
+                                self.copy_selected(label)?;
                                 needs_redraw = true;
                             }
                             Action::Redraw => needs_redraw = true,
@@ -105,13 +105,18 @@ impl App {
     /// without `allowWindowOps`) is indistinguishable from one that copied.
     /// So the status says what was actually done rather than claiming a
     /// clipboard the viewer cannot observe.
-    fn copy_selected(&mut self) -> Result<(), BoxError> {
-        let Some(item) = self
-            .state
-            .view
-            .selected()
-            .and_then(|entry| entry.copy.first().cloned())
-        else {
+    fn copy_selected(&mut self, label: Option<&str>) -> Result<(), BoxError> {
+        let Some(item) = self.state.view.selected().and_then(|entry| {
+            if let Some(label) = label {
+                entry
+                    .copy
+                    .iter()
+                    .find(|i| i.label.as_str() == label)
+                    .cloned()
+            } else {
+                entry.copy.first().cloned()
+            }
+        }) else {
             self.state.status = Some("nothing to copy for this entry".to_owned());
             return Ok(());
         };
@@ -176,7 +181,7 @@ fn spawn_input_reader() -> Result<mpsc::UnboundedReceiver<std::io::Result<Event>
 pub(super) enum Action {
     None,
     Redraw,
-    Copy,
+    Copy(Option<&'static str>),
     Quit,
 }
 
@@ -307,7 +312,8 @@ impl AppState {
                 self.detail_scroll = self.detail_scroll.saturating_sub(1);
                 Action::Redraw
             }
-            KeyCode::Char('c' | 'y') => Action::Copy,
+            KeyCode::Char('c' | 'y') => Action::Copy(None),
+            KeyCode::Char('C') => Action::Copy(Some("http")),
             KeyCode::Char('?') => {
                 self.mode = Mode::Help;
                 Action::Redraw
@@ -610,6 +616,7 @@ fn render_help(frame: &mut Frame) {
         "z / Z             zoom the time window in / out",
         "h / l / ← / →     pan the time window",
         "0                 show the whole capture",
+        "C                 copy request as .http",
         "c                 copy the selected entry (OSC 52)",
         "                  needs a terminal that allows it",
         "q / esc           quit",

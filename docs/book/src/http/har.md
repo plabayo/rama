@@ -9,6 +9,8 @@
     </div>
 </div>
 
+See [HTTP request files](./files.md) to export editable requests from selected entries.
+
 ## Description
 
 A HAR file represents a chronological log of HTTP activity.

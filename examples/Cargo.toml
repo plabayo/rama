@@ -113,6 +113,11 @@ path = "src/http_multipart.rs"
 required-features = ["http-full"]
 
 [[bin]]
+name = "http_files"
+path = "src/http_files.rs"
+required-features = ["http-full"]
+
+[[bin]]
 name = "http_har_replay"
 path = "src/http_har_replay.rs"
 required-features = ["http-full"]

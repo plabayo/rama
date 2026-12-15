@@ -54,6 +54,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "http_file"
+path = "fuzz_targets/http_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "http_header_map"
 path = "fuzz_targets/http_header_map.rs"
 test = false

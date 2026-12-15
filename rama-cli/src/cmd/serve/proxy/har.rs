@@ -49,21 +49,104 @@ struct ActiveHar {
     staging: SyncMutex<Option<TempDir>>,
 }
 
-/// A stopped browser-backed HAR recording and its private staging guard.
-pub(super) struct HarDownload {
+/// A staged capture export and its private storage guard.
+pub(super) struct CaptureDownload {
     pub(super) content_length: u64,
     pub(super) file_name: String,
-    pub(super) reader: HarDownloadReader,
+    pub(super) reader: CaptureDownloadReader,
 }
 
-/// File reader that removes the browser HAR staging directory when dropped.
-pub(super) struct HarDownloadReader {
+impl CaptureDownload {
+    pub(super) async fn stage() -> Result<(TempDir, BufWriter<tokio::fs::File>), BoxError> {
+        let staging = TempDir::with_prefix("rama-proxy-selection-")
+            .await
+            .context("create private selection staging directory")?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .created_file_permissions(CreatedFilePermissions::OwnerReadWrite)
+            .jail(staging.path())
+            .open("selection")
+            .await
+            .context("create selection file")?;
+
+        Ok((staging, BufWriter::new(file)))
+    }
+
+    pub(super) async fn finish(
+        staging: TempDir,
+        mut writer: BufWriter<tokio::fs::File>,
+        permit: Option<OwnedSemaphorePermit>,
+        extension: &'static str,
+    ) -> Result<Self, BoxError> {
+        writer.flush().await.context("flush selection")?;
+        let mut file = writer.into_inner();
+        file.rewind()
+            .await
+            .context("rewind selection for download")?;
+        let content_length = file.metadata().await.context("read selection size")?.len();
+        Ok(Self {
+            content_length,
+            file_name: format!(
+                "rama-proxy-selection-{}.{extension}",
+                jiff::Timestamp::now().as_millisecond()
+            ),
+            reader: CaptureDownloadReader {
+                file,
+                _staging: Arc::new(staging),
+                _selected_export_permit: permit,
+            },
+        })
+    }
+}
+
+/// A stopped browser recording. Each download opens an independent file cursor.
+/// Discarding a recording cannot invalidate a download in progress.
+#[derive(Clone, Debug)]
+pub(super) struct Recording {
+    pub(super) file_name: String,
+    path: PathBuf,
+    staging: Arc<TempDir>,
+}
+
+impl Recording {
+    pub(super) fn open(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(&self.path)
+    }
+
+    pub(super) async fn download(
+        &self,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<CaptureDownload, BoxError> {
+        let file = tokio::fs::File::open(&self.path)
+            .await
+            .context("open completed HAR recording")?;
+        let content_length = file
+            .metadata()
+            .await
+            .context("read completed HAR size")?
+            .len();
+        Ok(CaptureDownload {
+            content_length,
+            file_name: self.file_name.clone(),
+            reader: CaptureDownloadReader {
+                file,
+                _staging: self.staging.clone(),
+                _selected_export_permit: permit,
+            },
+        })
+    }
+}
+
+/// File reader that keeps private staging alive through the last read.
+pub(super) struct CaptureDownloadReader {
     file: tokio::fs::File,
-    _staging: TempDir,
+    _staging: Arc<TempDir>,
     _selected_export_permit: Option<OwnedSemaphorePermit>,
 }
 
-impl AsyncRead for HarDownloadReader {
+impl AsyncRead for CaptureDownloadReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -80,7 +163,7 @@ pub(super) async fn export_selected(
     request_ids: &BTreeSet<u64>,
     connection_ids: &BTreeSet<u64>,
     selected_export_permit: Option<OwnedSemaphorePermit>,
-) -> Result<HarDownload, BoxError> {
+) -> Result<CaptureDownload, BoxError> {
     let mut selection = capture.selected_exchanges(request_ids, connection_ids);
     if selection.is_empty() {
         return Err(std::io::Error::new(
@@ -90,20 +173,7 @@ pub(super) async fn export_selected(
         .into());
     }
 
-    let staging = TempDir::with_prefix("rama-proxy-selected-har-")
-        .await
-        .context("create private selected HAR staging directory")?;
-    let mut writer = BufWriter::new(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .created_file_permissions(CreatedFilePermissions::OwnerReadWrite)
-            .jail(staging.path())
-            .open("selected.har")
-            .await
-            .context("create selected HAR file")?,
-    );
+    let (staging, mut writer) = CaptureDownload::stage().await?;
     let mut root = HarObjectWriter::begin(&mut writer).await?;
     let mut log = HarObjectWriter::begin(root.streamed_field("log").await?).await?;
     let defaults = spec::Log::default();
@@ -132,28 +202,7 @@ pub(super) async fn export_selected(
     log.field("comment", &defaults.comment).await?;
     log.finish().await?;
     root.finish().await?;
-    writer.flush().await.context("flush selected HAR")?;
-    let mut file = writer.into_inner();
-    file.rewind()
-        .await
-        .context("rewind selected HAR for download")?;
-    let content_length = file
-        .metadata()
-        .await
-        .context("read selected HAR size")?
-        .len();
-    Ok(HarDownload {
-        content_length,
-        file_name: format!(
-            "rama-proxy-selection-{}.har",
-            jiff::Timestamp::now().as_millisecond()
-        ),
-        reader: HarDownloadReader {
-            file,
-            _staging: staging,
-            _selected_export_permit: selected_export_permit,
-        },
-    })
+    CaptureDownload::finish(staging, writer, selected_export_permit, "har").await
 }
 
 #[derive(Clone)]
@@ -295,7 +344,11 @@ impl HarController {
     }
 
     /// Stop a browser-backed recording and stream its staged HAR to the client.
-    pub(super) async fn stop_browser(&self) -> Result<HarDownload, BoxError> {
+    pub(super) async fn stop_browser(&self) -> Result<CaptureDownload, BoxError> {
+        self.finish_browser().await?.download(None).await
+    }
+
+    pub(super) async fn finish_browser(&self) -> Result<Recording, BoxError> {
         let _transition = self.transition.write().await;
         let Some(current) = self.active.load_full() else {
             return Err(std::io::Error::new(
@@ -316,25 +369,13 @@ impl HarController {
             std::io::Error::other("active HAR disappeared during its serialized stop transition")
         })?;
         active.recorder.stop_record().await;
-        let file = tokio::fs::File::open(&active.path)
-            .await
-            .context("open completed HAR recording")?;
-        let content_length = file
-            .metadata()
-            .await
-            .context("read completed HAR size")?
-            .len();
         let staging = active.staging.lock().take().ok_or_else(|| {
             std::io::Error::other("browser-backed HAR lost its private staging directory")
         })?;
-        Ok(HarDownload {
-            content_length,
+        Ok(Recording {
+            path: active.path.clone(),
             file_name: active.display_path.clone(),
-            reader: HarDownloadReader {
-                file,
-                _staging: staging,
-                _selected_export_permit: None,
-            },
+            staging: Arc::new(staging),
         })
     }
 
@@ -547,9 +588,9 @@ mod tests {
             .unwrap();
         let path = staging.path().join("selected.har");
         tokio::fs::write(&path, b"{}" as &[u8]).await.unwrap();
-        let reader = HarDownloadReader {
+        let reader = CaptureDownloadReader {
             file: tokio::fs::File::open(path).await.unwrap(),
-            _staging: staging,
+            _staging: Arc::new(staging),
             _selected_export_permit: Some(permit),
         };
 

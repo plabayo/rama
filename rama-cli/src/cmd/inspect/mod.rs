@@ -19,10 +19,14 @@ use rama::{
     inspect::timeline::{Timeline, View},
     quic::qlog,
     telemetry::tracing::subscriber::filter::LevelFilter,
-    utils::octets::{kib, mib_u64},
+    utils::{
+        macros::match_ignore_ascii_case_str,
+        octets::{kib, mib_u64},
+    },
 };
 
 mod har_timeline;
+mod http_file;
 mod qlog_timeline;
 mod summary;
 mod tui;
@@ -32,9 +36,11 @@ mod util;
 mod tests;
 
 #[derive(Debug, Args)]
-/// inspect a recorded capture file (HAR, qlog) in a terminal viewer
+/// inspect HTTP files, HAR or qlog in a terminal viewer
 ///
 /// Supported formats:
+///
+/// http: HTTP request collection (.http or .rest).
 ///
 /// har: HTTP Archive 1.2, including Chrome's `_webSocketMessages` WebSocket frames.
 ///
@@ -49,8 +55,8 @@ mod tests;
 /// --max-record-size and --max-body bound what a single file, record or body
 /// preview may cost. Exceeding a limit is an error, not a silent truncation.
 pub struct InspectCommand {
-    /// path of the capture file to inspect
-    pub path: PathBuf,
+    /// Path of the capture file to inspect.
+    path: PathBuf,
 
     /// capture format, instead of detecting it
     #[arg(long, short = 'f', value_enum)]
@@ -62,13 +68,17 @@ pub struct InspectCommand {
     #[arg(long, short = 's', default_value_t = false)]
     summary: bool,
 
-    /// maximum capture file size to open, in bytes
-    #[arg(long, default_value_t = mib_u64(256))]
-    max_size: u64,
-
     /// maximum size of one record, in bytes (qlog text-sequence records)
     #[arg(long, default_value_t = mib_u64(16))]
     max_record_size: u64,
+
+    /// enable debug logs for tracing (possible via RUST_LOG env as well)
+    #[arg(long, short = 'v', default_value_t = false)]
+    verbose: bool,
+
+    /// maximum capture file size to open, in bytes
+    #[arg(long, default_value_t = mib_u64(256))]
+    max_size: u64,
 
     /// maximum number of records (HAR entries, qlog events) to read
     ///
@@ -80,15 +90,13 @@ pub struct InspectCommand {
     /// maximum number of bytes shown of any captured body or payload
     #[arg(long, default_value_t = kib(64))]
     max_body: usize,
-
-    /// enable debug logs for tracing (possible via RUST_LOG env as well)
-    #[arg(long, short = 'v', default_value_t = false)]
-    verbose: bool,
 }
 
 /// A capture file format the viewer can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CaptureFormat {
+    /// HTTP request collection (.http or .rest).
+    Http,
     /// HTTP Archive 1.2.
     Har,
     /// qlog, main schema draft 14.
@@ -98,12 +106,13 @@ pub enum CaptureFormat {
 impl CaptureFormat {
     /// Guess a format from a file extension.
     fn from_extension(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        match extension.as_str() {
+        let extension = path.extension()?.to_str()?;
+        match_ignore_ascii_case_str!(match (extension) {
+            "http" | "rest" => Some(Self::Http),
             "har" => Some(Self::Har),
             "qlog" | "sqlog" => Some(Self::Qlog),
             _ => None,
-        }
+        })
     }
 
     /// Guess a format from the head of a file's content.
@@ -199,6 +208,10 @@ async fn load(
                 .context("rewind capture file")?;
             format
         };
+        let mut limits = limits;
+        if format == CaptureFormat::Http {
+            limits.max_bytes = max_size.min(mib_u64(32));
+        }
         decode(format, reader, &source, limits)
     })
     .await
@@ -212,6 +225,7 @@ pub(crate) fn decode(
     limits: Limits,
 ) -> Result<Timeline, BoxError> {
     match format {
+        CaptureFormat::Http => http_file::decode(reader, source, limits),
         CaptureFormat::Har => har_timeline::decode(reader, source, limits),
         CaptureFormat::Qlog => qlog_timeline::decode(reader, source, limits),
     }

@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use crate::cmd::http_output::Pending;
+use std::{path::Path, sync::Arc};
 
 use rama::{
     combinators::Either,
@@ -15,9 +16,24 @@ use super::SendCommand;
 #[derive(Debug, Clone)]
 pub(super) struct Writer {
     inner: Arc<Mutex<Either<File, Stdout>>>,
+    pending: Option<Arc<parking_lot::Mutex<Pending>>>,
 }
 
 impl Writer {
+    pub(super) fn sidecar(&self, path: &Path) -> Result<(String, std::fs::File), BoxError> {
+        self.pending
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("sidecars require file output"))?
+            .lock()
+            .sidecar(path)
+    }
+
+    pub(super) fn commit(&self) {
+        if let Some(pending) = &self.pending {
+            pending.lock().commit();
+        }
+    }
+
     pub(super) async fn write_bytes(&self, b: &[u8]) -> std::io::Result<()> {
         let mut writer = self.inner.lock().await;
         writer.write_all(b).await?;
@@ -36,20 +52,28 @@ impl Writer {
 }
 
 pub(super) async fn try_new(cfg: &SendCommand) -> Result<Writer, BoxError> {
+    let mut pending = None;
     let writer = if let Some(path) = cfg.output.as_deref() {
-        Either::A(
+        let file = if cfg.http_file {
+            let mut files = Pending::default();
+            let file = files.create(path).context("create HTTP file")?;
+            pending = Some(Arc::new(parking_lot::Mutex::new(files)));
+            File::from_std(file)
+        } else {
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(path)
                 .await
-                .context("open file for writing")?,
-        )
+                .context("open file for writing")?
+        };
+        Either::A(file)
     } else {
         Either::B(tokio::io::stdout())
     };
 
     Ok(Writer {
         inner: Arc::new(Mutex::new(writer)),
+        pending,
     })
 }

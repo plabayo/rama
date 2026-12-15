@@ -98,6 +98,17 @@ impl TryFrom<HttpVersion> for RamaHttpVersion {
     type Error = HttpVersion;
 
     fn try_from(rhv: HttpVersion) -> Result<Self, Self::Error> {
+        match Self::try_from(&rhv) {
+            Ok(version) => Ok(version),
+            Err(_) => Err(rhv),
+        }
+    }
+}
+
+impl<'a> TryFrom<&'a HttpVersion> for RamaHttpVersion {
+    type Error = &'a HttpVersion;
+
+    fn try_from(rhv: &'a HttpVersion) -> Result<Self, Self::Error> {
         match rhv {
             HttpVersion::Http09 => Ok(Self::HTTP_09),
             HttpVersion::Http10 => Ok(Self::HTTP_10),
@@ -374,13 +385,21 @@ pub struct Request {
 }
 
 /// Convert HAR header objects into a [`HeaderMap`], refusing more names than it can hold.
-fn har_headers_into_header_map(har_headers: Vec<Header>) -> Result<HeaderMap, BoxError> {
+fn har_headers_into_header_map<N: AsRef<str>>(
+    har_headers: impl IntoIterator<Item = (N, ArcStr)>,
+) -> Result<HeaderMap, BoxError> {
     let mut headers = HeaderMap::new();
-    for header in har_headers {
+    for (name, value) in har_headers {
+        let name = name.as_ref();
+        // HTTP/2 and HTTP/3 pseudo-fields are represented by the HAR start line.
+        if name.starts_with(':') {
+            continue;
+        }
+
         headers
             .try_append(
-                HeaderName::from_str(&header.name).context("convert http header name")?,
-                crate::HeaderValue::from_maybe_shared(header.value)
+                HeaderName::from_str(name).context("convert http header name")?,
+                crate::HeaderValue::from_maybe_shared(value)
                     .context("convert http header value")?,
             )
             .context("HAR headers exceed the header map size limit")?;
@@ -391,49 +410,75 @@ fn har_headers_into_header_map(har_headers: Vec<Header>) -> Result<HeaderMap, Bo
 impl TryFrom<Request> for crate::Request {
     type Error = BoxError;
 
-    fn try_from(har_request: Request) -> Result<Self, Self::Error> {
-        let body = if let Some(text) = har_request.post_data.and_then(|pd| pd.text) {
-            if let Ok(bin) = ENGINE.decode(&text) {
-                crate::Body::from(bin)
-            } else {
-                crate::Body::from(text)
-            }
-        } else {
-            crate::Body::empty()
-        };
+    fn try_from(mut har_request: Request) -> Result<Self, Self::Error> {
+        let fields = std::mem::take(&mut har_request.headers);
+        let headers = har_headers_into_header_map(fields.into_iter().map(|h| (h.name, h.value)))?;
+        Ok(har_request
+            .build_http_request(headers)?
+            .map(crate::Body::from))
+    }
+}
 
-        let headers = har_headers_into_header_map(har_request.headers)?;
+impl Request {
+    pub(crate) fn to_http_request(
+        &self,
+    ) -> Result<crate::Request<rama_core::bytes::Bytes>, BoxError> {
+        let headers = har_headers_into_header_map(
+            self.headers
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.clone())),
+        )?;
+        self.build_http_request(headers)
+    }
 
+    fn build_http_request(
+        &self,
+        headers: HeaderMap,
+    ) -> Result<crate::Request<rama_core::bytes::Bytes>, BoxError> {
         let builder = crate::Request::builder()
             .method(
-                har_request
-                    .method
+                self.method
                     .parse::<crate::Method>()
                     .context("parse HAR HTTP Method")?,
             )
-            .uri(har_request.url.as_str());
+            .uri(self.url.as_str());
 
-        let builder = if let Ok(ver) = har_request.http_version.try_into() {
+        let builder = if let Ok(ver) = RamaHttpVersion::try_from(&self.http_version) {
             builder.version(ver)
         } else {
             builder
         };
 
         let mut req = builder
-            .body(body)
+            .body(self.payload_bytes())
             .context("build http request from HAR data")?;
 
         *req.headers_mut() = headers;
 
-        if let Some(comment) = har_request.comment {
+        if let Some(comment) = self.comment.clone() {
             req.extensions().insert(RequestComment(comment));
         }
 
         Ok(req)
     }
-}
 
-impl Request {
+    /// HAR has no standard request encoding marker. Rama writes binary
+    /// postData as base64 and records its original size. Prefer literal text
+    /// unless that size confirms decoding (e.g. "test" is valid base64 too).
+    pub fn payload_bytes(&self) -> rama_core::bytes::Bytes {
+        let Some(text) = self.post_data.as_ref().and_then(|p| p.text.as_ref()) else {
+            return rama_core::bytes::Bytes::new();
+        };
+        if let Ok(size) = usize::try_from(self.body_size)
+            && size < text.len()
+            && let Ok(bytes) = ENGINE.decode(text.as_bytes())
+            && bytes.len() == size
+        {
+            return bytes.into();
+        }
+        rama_core::bytes::Bytes::from_owner(text.clone())
+    }
+
     pub fn from_http_request_parts(
         parts: &ReqParts,
         payload: &[u8],
@@ -589,7 +634,9 @@ impl TryFrom<Response> for crate::Response {
             None => crate::Body::empty(),
         };
 
-        let headers = har_headers_into_header_map(har_response.headers)?;
+        let headers = har_headers_into_header_map(
+            har_response.headers.into_iter().map(|h| (h.name, h.value)),
+        )?;
 
         let builder = crate::Response::builder().status(
             crate::StatusCode::from_u16(har_response.status).context("convert HAR status code")?,
@@ -915,6 +962,130 @@ mod tests {
             body_size: -1,
             comment: None,
         }
+    }
+
+    #[test]
+    fn borrowed_http_file_view_shares_payload_and_applies_encoder_policy() {
+        use crate::convert::http_file::{Encoder, HttpFile};
+
+        let mut archive: LogFile = serde_json::from_str(HAR_LOG_FILE_PAYLOAD_EXAMPLE).unwrap();
+        let log = &mut archive.log;
+        assert!(HttpFile::from_har(log).requests()[0].diagnostic.is_some());
+
+        let req = &mut log.entries[0].request;
+        req.post_data.as_mut().unwrap().text = Some("hello".into());
+        for (name, value) in [
+            ("Authorization", "secret"),
+            ("Proxy-Authorization", "private"),
+            ("X-Tag", "1"),
+            ("X-Tag", "2"),
+        ] {
+            req.headers.push(Header {
+                name: name.into(),
+                value: value.into(),
+                comment: None,
+            });
+        }
+        let view = HttpFile::from_har(log);
+        assert_eq!(view.source(), None);
+        let source = &log.entries[0].request;
+        assert_eq!(view.requests().len(), 1);
+        let def = &view.requests()[0];
+        assert_eq!(def.method.as_ptr(), source.method.as_ptr());
+        assert_eq!(def.target.as_ptr(), source.url.as_ptr());
+        for ((key, value), field) in def.headers().iter().zip(&source.headers) {
+            assert_eq!(key.as_ptr(), field.name.as_ptr());
+            assert_eq!(value.as_ptr(), field.value.as_ptr());
+        }
+        let request = view.resolve(def, |_| None).unwrap();
+        assert_eq!(
+            def.body.as_ptr(),
+            source
+                .post_data
+                .as_ref()
+                .unwrap()
+                .text
+                .as_ref()
+                .unwrap()
+                .as_ptr()
+        );
+        assert_eq!(request.headers()["authorization"], "secret");
+        assert!(!request.headers().contains_key("proxy-authorization"));
+        assert!(!request.headers().contains_key("host"));
+
+        let mut output = Encoder::new(Vec::new());
+        view.write_to(&mut output).unwrap();
+        let text = String::from_utf8(output.into_inner()).unwrap();
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("private"));
+        let doc = HttpFile::parse(&text).unwrap();
+        assert_eq!(doc.requests()[0].body, "hello");
+        assert_eq!(
+            doc.requests()[0]
+                .headers()
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-tag"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn incomplete_body_does_not_hide_later_har_requests() {
+        use crate::convert::http_file::{HttpFile, request_from_har};
+
+        let mut archive: LogFile = serde_json::from_str(HAR_LOG_FILE_PAYLOAD_EXAMPLE).unwrap();
+        let log = &mut archive.log;
+        let mut valid = log.entries[0].clone();
+        valid.request.post_data.as_mut().unwrap().text = Some("hello".into());
+        valid.request.body_size = 5;
+        log.entries.push(valid);
+        log.entries[0].request.body_size = 100;
+        request_from_har(&log.entries[0].request).unwrap_err();
+        let mixed = HttpFile::from_har(log);
+        assert!(mixed.requests()[0].diagnostic.is_some());
+        mixed.resolve(&mixed.requests()[0], |_| None).unwrap_err();
+        mixed
+            .resolve(mixed.requests().last().unwrap(), |_| None)
+            .unwrap();
+    }
+
+    #[test]
+    fn captured_http_file_syntax_stays_literal() {
+        use crate::convert::http_file::{Encoder, HttpFile};
+
+        let mut archive: LogFile = serde_json::from_str(HAR_LOG_FILE_PAYLOAD_EXAMPLE).unwrap();
+        let log = &mut archive.log;
+        let raw = "< {{file}}";
+        let req = &mut log.entries[0].request;
+        req.body_size = raw.len() as i64;
+        req.post_data.as_mut().unwrap().text = Some(raw.into());
+        let file = HttpFile::from_har(log);
+        let req = file
+            .resolve(&file.requests()[0], |_| Some("unexpected".into()))
+            .unwrap();
+        assert_eq!(
+            req.body(),
+            &crate::convert::http_file::Payload::Inline(raw.into())
+        );
+        file.write_to(&mut Encoder::new(Vec::new())).unwrap_err();
+    }
+
+    #[test]
+    fn request_payload_needs_size_evidence_for_base64() {
+        let mut req = har_request(vec![]);
+        req.post_data = Some(PostData {
+            mime_type: None,
+            params: None,
+            text: Some("test".into()),
+            comment: None,
+        });
+        for size in [-1, 0, 2, 4, 5] {
+            req.body_size = size;
+            assert_eq!(&req.payload_bytes()[..], b"test");
+        }
+        req.body_size = 3;
+        assert_eq!(&req.payload_bytes()[..], &[181, 235, 45]);
     }
 
     fn har_response(headers: Vec<Header>) -> Response {

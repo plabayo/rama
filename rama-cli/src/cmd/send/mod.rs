@@ -20,6 +20,18 @@ mod next;
 
 pub async fn run(cfg: SendCommand) -> Result<(), BoxError> {
     let following = next::following_requests(&cfg)?;
+    if cfg.req.replay.is_some() {
+        return http::run(cfg, following, false).await;
+    }
+    if cfg.http_file
+        && std::iter::once(&cfg.req).chain(&following).any(|r| {
+            !parse_user_uri(&r.uri).is_ok_and(|u| u.scheme().is_some_and(Protocol::is_http))
+        })
+    {
+        return Err(BoxError::from_static_str(
+            "--http-file requires HTTP(S) requests",
+        ));
+    }
     // The last request selects the protocol; earlier --next requests are HTTP.
     let last = following.last().unwrap_or(&cfg.req);
     if last.uri.is_empty() {
@@ -186,25 +198,59 @@ pub struct SendCommand {
     show_headers: bool,
 
     #[arg(long, short = 'v')]
-    /// print verbose output, alias for --all --print hHbB
+    /// print verbose request and response details
     verbose: bool,
 
     #[arg(long)]
     /// do not send request but instead print equivalent curl command
     curl: bool,
 
+    /// Export portable requests without sending. Sensitive headers are omitted.
+    #[arg(long, conflicts_with = "curl", group = "record_or_export")]
+    http_file: bool,
+
+    /// Write each nonempty request body to a separate file beside --output.
+    #[arg(long, requires = "http_file", requires = "output")]
+    http_write_body_files: bool,
+
+    /// Preserve sensitive headers in --har or --http-file output.
+    #[arg(long, requires = "record_or_export")]
+    preserve_sensitive: bool,
+
+    /// Include an HTTP file request by exact @name or title. Repeatable.
+    /// Combined with --select in file order, without duplicates.
+    #[arg(long, requires = "replay", value_name = "NAME")]
+    select_name: Vec<String>,
+
+    /// Include one-based request numbers or ranges, e.g. 2,5-8. Explicit selection includes disabled requests.
+    #[arg(long, requires = "replay")]
+    select: Option<String>,
+
+    /// Select variables from http-client.env.json and http-client.private.env.json
+    /// beside the HTTP file, or from the supplied --http-env-file paths.
+    #[arg(long, requires = "replay", value_name = "NAME")]
+    http_env: Option<String>,
+
+    /// Replace environment file discovery. Repeat for overrides in order.
+    /// Relative paths start at the current working directory.
+    #[arg(long, requires = "http_env", value_name = "PATH")]
+    http_env_file: Vec<PathBuf>,
+
+    /// Override an HTTP file variable, including environment values. Repeatable.
+    #[arg(long, requires = "replay", value_name = "KEY=VALUE")]
+    http_var: Vec<String>,
+
+    /// Allow a trusted HTTP file to read body files beneath its directory.
+    #[arg(long, requires = "replay")]
+    http_read_body_files: bool,
+
     #[arg(long, short = 'o')]
     /// Write output to the given file instead of stdout
     output: Option<PathBuf>,
 
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", group = "record_or_export")]
     /// (HTTP/WebSocket) Record the complete exchange to this HAR file.
     har: Option<PathBuf>,
-
-    #[arg(long, requires = "har")]
-    /// Preserve sensitive headers such as Authorization, Cookie and Set-Cookie in the HAR file.
-    /// By default these headers are removed from recordings.
-    har_preserve_sensitive: bool,
 
     #[arg(long = "select-json", value_name = "JSONPATH")]
     /// Select JSON response values with JSONPath and print each match on its own line.
@@ -352,7 +398,20 @@ pub struct SendCommand {
 #[derive(Debug, Args)]
 /// The options of one request; `--next` starts the next request's options.
 struct RequestArgs {
-    #[arg(required = true)]
+    /// Replay a trusted .http, .rest or .har file. Sends every enabled request
+    /// in order unless narrowed by --select or --select-name. Preview with --http-file.
+    #[arg(long, conflicts_with_all = [
+        "uri", "next", "data", "json", "binary", "form_data", "request", "user", "header",
+        "emulate_initiator", "emulate_connection_variant", "emulate_request_variant",
+        "emulate_connection_bootstrap",
+    ])]
+    replay: Option<PathBuf>,
+
+    #[arg(
+        required = false,
+        required_unless_present = "replay",
+        default_value_if("replay", clap::builder::ArgPredicate::IsPresent, "")
+    )]
     /// Request URI, scheme indicates protocol to be used, http assumed by default.
     uri: String,
 

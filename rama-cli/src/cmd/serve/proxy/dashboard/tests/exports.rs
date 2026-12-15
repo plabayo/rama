@@ -1,4 +1,4 @@
-use rama::http::Version;
+use rama::http::{Version, layer::har::layer::HARExportLayer};
 
 use super::*;
 
@@ -81,7 +81,7 @@ async fn har_control_is_compact_and_streams_a_cross_browser_download() {
     let inactive = state.render_live("known", 0).await;
     assert!(inactive.contains("class=\"request-tools\""));
     assert!(inactive.contains("data-har-action=\"start\""));
-    assert!(inactive.contains("Record HAR"));
+    assert!(inactive.contains("Record"));
     assert!(!inactive.contains("HAR output file"));
 
     let response = start_har(
@@ -94,11 +94,8 @@ async fn har_control_is_compact_and_streams_a_cross_browser_download() {
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let active = state.render_live("known", 0).await;
-    assert!(active.contains("HAR recording"));
-    assert!(active.contains("method=\"post\""));
-    assert!(active.contains("action=\"/api/har/stop?session=known\""));
-    assert!(active.contains("target=\"har-download\""));
-    assert!(active.contains("Stop &amp; download"));
+    assert!(active.contains("data-har-action=\"stop\""));
+    assert!(active.contains("data-session=\"known\""));
 
     let response = stop_har(
         State(state.clone()),
@@ -127,4 +124,210 @@ async fn har_control_is_compact_and_streams_a_cross_browser_download() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn retain(state: &DashboardState, payload: &'static [u8]) -> u64 {
+    retain_many(state, &[payload]).await
+}
+
+async fn retain_many(state: &DashboardState, bodies: &[&'static [u8]]) -> u64 {
+    state.har.start_browser("saved.har".into()).await.unwrap();
+    let service = HARExportLayer::new(state.har.clone(), state.har.clone()).into_layer(
+        rama::service::service_fn(async |req: Request| {
+            req.into_body().collect().await?;
+            Ok::<_, BoxError>(
+                Response::builder()
+                    .header("content-type", "text/plain")
+                    .body(Body::from("response only"))?,
+            )
+        }),
+    );
+
+    for &payload in bodies {
+        service
+            .serve(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("http://example.test/recorded")
+                    .header("authorization", "hidden")
+                    .header("content-type", "text/plain")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+    }
+
+    let response = finish_recording(
+        State(state.clone()),
+        Query(HarSessionQuery { session: None }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn recording_downloads_are_independent_and_survive_discard() {
+    let state = test_state();
+    state.ensure_session("known");
+    let id = retain(&state, b"recorded payload").await;
+    let other = retain(&state, b"second").await;
+    assert_ne!(id, other);
+    let html = state.render_live("known", 0).await;
+    assert!(html.contains(&format!("/api/recordings/{id}/http-file")));
+    assert!(html.contains("Download HAR"));
+    assert!(html.contains("Download .http"));
+    let list = list_recordings(State(state.clone()))
+        .await
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let names: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    assert_eq!(names[0]["id"], other);
+    assert_eq!(names[1]["id"], id);
+
+    let first = recording_har(State(state.clone()), Path(IdPath { id })).await;
+    let second = recording_har(State(state.clone()), Path(IdPath { id })).await;
+    let http = recording_http(State(state.clone()), Path(IdPath { id })).await;
+    assert_eq!(http.status(), StatusCode::OK);
+    assert_eq!(
+        http.headers()["content-disposition"],
+        "attachment; filename=\"saved.http\""
+    );
+    assert_eq!(http.headers()["cache-control"], "no-store");
+
+    assert_eq!(
+        discard_recording(State(state.clone()), Path(IdPath { id })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        recording_har(State(state.clone()), Path(IdPath { id }))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        recording_http(State(state.clone()), Path(IdPath { id }))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(state.recording_names(), [(other, "saved.har".to_owned())]);
+    let bytes = first.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        bytes,
+        second.into_body().collect().await.unwrap().to_bytes()
+    );
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("response only")
+    );
+    let bytes = http.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let file = rama::http::convert::http_file::HttpFile::parse(text).unwrap();
+    assert_eq!(file.requests()[0].body, "recorded payload");
+    assert!(!text.contains("response only"));
+    assert!(!text.contains("hidden"));
+}
+
+#[tokio::test]
+async fn recording_conversion_failure_keeps_original_and_releases_permit() {
+    let state = test_state().with_export_limit(1).unwrap();
+    let id = retain(&state, b"{{not_a_variable}}").await;
+    let har = recording_har(State(state.clone()), Path(IdPath { id })).await;
+    assert_eq!(
+        recording_http(State(state.clone()), Path(IdPath { id }))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(har);
+
+    let response = recording_http(State(state.clone()), Path(IdPath { id })).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("Download HAR")
+    );
+    assert_eq!(
+        recording_har(State(state), Path(IdPath { id }))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn recording_limit_never_evicts_an_earlier_download() {
+    let state = test_state();
+    let start = || {
+        start_har(
+            State(state.clone()),
+            Query(StartHarQuery {
+                session: None,
+                file_name: "empty.har".to_owned(),
+            }),
+        )
+    };
+    for _ in 0..8 {
+        assert_eq!(start().await.status(), StatusCode::NO_CONTENT);
+        let stopped = finish_recording(
+            State(state.clone()),
+            Query(HarSessionQuery { session: None }),
+        )
+        .await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+    }
+    assert_eq!(start().await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        recording_har(State(state.clone()), Path(IdPath { id: 1 }))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        discard_recording(State(state.clone()), Path(IdPath { id: 1 })).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(start().await.status(), StatusCode::NO_CONTENT);
+    state.har.stop_browser().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_recording_keeps_inline_requests_and_marks_omissions() {
+    let state = test_state();
+    let id = retain_many(
+        &state,
+        &[
+            b"first",
+            b"{{not_a_variable}}",
+            b"second",
+            b"trailing newline\n",
+        ],
+    )
+    .await;
+    let response = recording_http(State(state), Path(IdPath { id })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("### HAR entry 2 skipped"));
+    assert!(text.contains("### HAR entry 4 skipped"));
+    assert!(!text.contains("not_a_variable"));
+    let file = rama::http::convert::http_file::HttpFile::parse(text).unwrap();
+    assert_eq!(file.requests().len(), 2);
+    assert_eq!(file.requests()[0].body, "first");
+    assert_eq!(file.requests()[1].body, "second");
 }

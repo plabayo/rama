@@ -36,10 +36,16 @@ pub(super) async fn discovery() -> Response {
             "POST /api/replay/{id}": {},
             "POST /api/websocket/{id}/replay/{index}": {},
             "POST /api/websocket/{id}/send": {"websocket_direction":"ingress", "websocket_kind":"text", "websocket_payload":"hello"},
+            "GET /api/http-file/export?ids=1,2": "HTTP file for selected request IDs or connection_ids, omitting sensitive headers.",
             "GET /api/har/export?ids=1,2": "HAR for selected request IDs; connection_ids=1,2 selects whole connections.",
             "GET /api/profiles.json?ids=1,2": "Observed emulation profiles; same selection parameters as HAR.",
             "POST /api/har/start?file_name=recording.har": "Start a downloadable HAR recording.",
             "POST /api/har/stop": "Stop and download the HAR recording.",
+            "POST /api/recordings/stop": "Stop and retain a recording. Returns its id.",
+            "GET /api/recordings": "List retained recordings, newest first.",
+            "GET /api/recordings/{id}/har": "Download the original HAR.",
+            "GET /api/recordings/{id}/http-file": "Download recorded requests as an HTTP file with comments for skipped entries.",
+            "POST /api/recordings/{id}/discard": "Discard a retained recording.",
             "POST /api/inspection/pause": {}, "POST /api/inspection/resume": {}, "POST /api/captures/clear": {}
         },
         "decisions": {

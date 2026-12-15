@@ -119,18 +119,18 @@ async function copyText(text, button) {
   }, 900);
 }
 
-async function copyCurl(button) {
+async function copyRequest(button) {
   const label = button.querySelector("[data-copy-label]") || button;
   const previous = label.textContent;
   setLoading(button, true);
   try {
-    const response = await fetch(button.dataset.copyCurl, {
+    const response = await fetch(button.dataset.copyCurl || button.dataset.copyHttp, {
       cache: "no-store",
       credentials: "same-origin",
     });
     if (!response.ok) {
       const message = (await response.text()).trim();
-      throw new Error(message || `cURL export returned HTTP ${response.status}`);
+      throw new Error(message || `Request export returned HTTP ${response.status}`);
     }
     await copyText(await response.text(), button);
   } catch {
@@ -256,9 +256,9 @@ document.addEventListener("click", (event) => {
     return;
   }
 
-  const curl = event.target.closest("[data-copy-curl]");
+  const curl = event.target.closest("[data-copy-curl], [data-copy-http]");
   if (curl) {
-    void copyCurl(curl);
+    void copyRequest(curl);
     return;
   }
 

@@ -266,7 +266,14 @@ fn exchange_entry(
     }
     // only the request is retained for the copy: keeping the whole entry alive
     // would hold every response body of the archive for the whole session.
-    entry.copy = vec![curl_copy_item(har.request, limits)];
+    let request = std::sync::Arc::new(har.request);
+    entry.copy = vec![
+        curl_copy_item(request.clone(), limits),
+        CopyItem::lazy("http", move || {
+            let bytes = super::http_file::render(&request, limits.max_body)?;
+            Ok(ArcStr::from(String::from_utf8(bytes)?))
+        }),
+    ];
     entry
 }
 
@@ -332,10 +339,11 @@ fn timings_section(timings: &Timings) -> Section {
 ///
 /// Built when asked for, not for every entry of the archive: a capture holds
 /// thousands of requests and only the selected one is ever copied.
-fn curl_copy_item(request: HarRequest, limits: Limits) -> CopyItem {
+fn curl_copy_item(request: std::sync::Arc<HarRequest>, limits: Limits) -> CopyItem {
     CopyItem::lazy("curl", move || {
-        let payload = request_payload(&request);
+        let payload = request.payload_bytes();
         let request: rama::http::Request = request
+            .as_ref()
             .clone()
             .try_into()
             .context("convert HAR request into an http request")?;
@@ -358,23 +366,6 @@ fn curl_copy_item(request: HarRequest, limits: Limits) -> CopyItem {
         .map(ArcStr::from)
         .context("render curl command")
     })
-}
-
-fn request_payload(request: &HarRequest) -> rama::bytes::Bytes {
-    let Some(text) = request
-        .post_data
-        .as_ref()
-        .and_then(|data| data.text.as_ref())
-    else {
-        return rama::bytes::Bytes::new();
-    };
-    // HAR has no encoding marker on postData: a body that decodes as base64 was
-    // written by a recorder that encoded it, the same assumption the HAR ->
-    // request conversion makes.
-    match BASE64.decode(text.as_bytes()) {
-        Ok(bytes) => bytes.into(),
-        Err(_) => rama::bytes::Bytes::copy_from_slice(text.as_bytes()),
-    }
 }
 
 fn websocket_entries(

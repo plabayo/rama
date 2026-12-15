@@ -45,7 +45,8 @@ curl -H "Authorization: Bearer $TOKEN" "$INSPECTOR/api/control"
    `{"ids":[1],"decision":{"action":"forward"}}`. Check each returned error.
    Holds are bounded and expire; `/api/control/forward-all` disables interception
    and releases outstanding holds.
-5. Export `/api/har/export?ids=1,2` and `/api/profiles.json?ids=1,2`, or select whole
+5. Export `/api/har/export?ids=1,2`, `/api/http-file/export?ids=1,2` or
+   `/api/profiles.json?ids=1,2`, or select whole
    connections with `connection_ids=3,4`. These are internal IDs from API responses;
    the GUI display numbers are separate. Exports describe actual captured traffic.
    Profile export reports an error if observations cannot form a complete profile;
@@ -67,8 +68,13 @@ is only an editor representation. Captured HTTP fields retain their native wire
 forms (method/URI/version strings and numeric status codes). TLS observations
 belong to the connection; HTTP/2 fingerprints are connection metadata.
 
-HTTP bodies stream for HAR, JSON downloads and replay. Inline cURL export is
-limited to 64 KiB of request body; larger bodies remain available through the body
+HTTP bodies stream for HAR, JSON downloads and replay.
+GET `/api/capture/{id}/http-file` downloads one portable HTTP request with
+sensitive headers omitted. GET `/api/http-file/export` applies the same
+policy to selected requests and connections in capture order. The entire
+selection must be representable. Ambiguous or binary bodies return 422. Inline
+HTTP file and cURL exports are limited to 64 KiB of request body.
+Larger bodies remain available through the body
 download and replay endpoints. A supplied browser session must be nonempty.
 
 The interception editor admits messages up to 256 KiB including metadata; binary
@@ -106,3 +112,23 @@ WebSocket message cards read only bounded prefixes (16 KiB for text and 256 byte
 for binary). Expanded body/message previews stop after 64 KiB in the browser;
 full WebSocket downloads stream the payload. Replay remains an explicit
 whole-message operation.
+
+## Stopped recordings
+
+Start with `POST /api/har/start?file_name=recording.har`. Use
+`POST /api/recordings/stop` to retain the archive and receive its numeric
+`id`. List recordings with `GET /api/recordings`. The existing
+`POST /api/har/stop` still returns a one-time HAR download directly.
+
+- `GET /api/recordings/{id}/har` downloads the original archive.
+- `GET /api/recordings/{id}/http-file` exports requests with sensitive
+  headers omitted. Conversion streams the archive and marks unsupported
+  requests, including unsafe inline bodies and bodies over 64 KiB, with
+  numbered `###` comments. If every entry in a nonempty recording is
+  unsupported, the response is 422. The original remains available.
+- `POST /api/recordings/{id}/discard` removes the recording for every tab.
+  Existing downloads can finish.
+
+The running inspector retains up to eight stopped recordings in private
+temporary storage. Discard one before starting another when full. Download
+recordings before shutting down the proxy.

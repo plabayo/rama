@@ -271,6 +271,12 @@ pub(in crate::cmd::serve::proxy::dashboard) fn render_connection_focus(
                     target = "har-download",
                     "data-har-export" = "",
                     "Export HAR"
+                ),
+                a!(
+                    class = "ghost link compact",
+                    href = ("/api/http-file/export?connection_ids=", id),
+                    target = "har-download",
+                    "Export .http"
                 )
             ),
             section!(

@@ -48,6 +48,7 @@
 - [Server-Sent Events (SSE)](./http/sse.md)
 - [Declarative Partial Updates](./http/declarative_partial_updates.md)
 - [WebSockets (WS)](./http/ws.md)
+- [HTTP request files](./http/files.md)
 - [HTTP Archive format (HAR)](./http/har.md)
 - [RSS and Atom Feeds](./http/rss.md)
 - [Binary Bodies and Multipart Uploads](./http/multipart.md)

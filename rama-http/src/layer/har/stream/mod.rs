@@ -1,4 +1,4 @@
-//! Streaming serialization of HAR entries and bodies, independent of inspection.
+//! Streaming HAR request import and serialization of entries and bodies, independent of inspection.
 
 use rama_core::error::BoxError;
 use rama_utils::{
@@ -11,6 +11,8 @@ use super::spec;
 use form::write_params;
 
 mod form;
+mod reader;
+pub use reader::read_requests;
 mod string;
 pub use string::write_json_string;
 mod writer;

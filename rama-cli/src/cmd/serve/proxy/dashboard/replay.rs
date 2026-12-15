@@ -101,61 +101,105 @@ pub(super) fn replay_client(
     Ok(client.boxed())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RequestFormat {
+    Curl,
+    HttpFile,
+}
+
 pub(super) async fn request_curl(
     State(state): State<DashboardState>,
     Path(IdPath { id }): Path<IdPath>,
 ) -> Response {
-    let captured = match state.capture.replay_request(id).await {
-        Ok(captured) => captured,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
-    };
-    if matches!(captured.protocol, Protocol::WS | Protocol::WSS) {
-        return error_response(
+    export_request(state, id, RequestFormat::Curl).await
+}
+
+pub(super) async fn request_http_file(
+    State(state): State<DashboardState>,
+    Path(IdPath { id }): Path<IdPath>,
+) -> Response {
+    export_request(state, id, RequestFormat::HttpFile).await
+}
+
+pub(super) async fn inline_request(
+    capture: &CaptureStore,
+    id: u64,
+) -> Result<(rama::http::request::Parts, Vec<u8>), (StatusCode, BoxError)> {
+    let captured = capture
+        .replay_request(id)
+        .await
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    if matches!(captured.protocol, Protocol::WS | Protocol::WSS)
+        || captured.headers.contains_key("upgrade")
+    {
+        return Err((
             StatusCode::BAD_REQUEST,
-            "WebSocket handshakes cannot be represented as a replayable cURL command",
-        );
+            "WebSocket handshakes cannot be exported as HTTP requests".into(),
+        ));
     }
-    let (request, body) = match build_captured_request(captured, false) {
-        Ok(request) => request,
-        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    };
-    // A cURL command embeds its payload as one shell argument. Bound this
-    // convenience representation; replay and body downloads stream without it.
+    let (request, body) = build_captured_request(captured, false)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+
     let mut payload = Vec::new();
-    if let Err(error) = body
-        .reader()
+    body.reader()
         .take(MAX_BODY_PREVIEW_LIMIT + 1)
         .read_to_end(&mut payload)
         .await
-    {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, error);
-    }
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.into()))?;
     if payload.len() as u64 > MAX_BODY_PREVIEW_LIMIT {
-        return error_response(
+        return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Request body exceeds the inline cURL limit; use replay or download the body",
-        );
+            "Request body exceeds the inline export limit, use HAR or download the body".into(),
+        ));
     }
+
     let (mut parts, ()) = request.into_parts();
     remove_hop_by_hop_request_headers(&mut parts.headers);
     remove_proxy_auth_request_headers(&mut parts.headers);
-    let compatibility = if cfg!(windows) {
-        curl::CurlScriptCompatibility::PowerShell
-    } else {
-        curl::CurlScriptCompatibility::Unix
+    Ok((parts, payload))
+}
+
+async fn export_request(state: DashboardState, id: u64, format: RequestFormat) -> Response {
+    let (parts, payload) = match inline_request(&state.capture, id).await {
+        Ok(request) => request,
+        Err((status, error)) => return error_response(status, error),
     };
-    match curl::try_cmd_string_for_request_parts_and_payload_with_options(
-        &parts,
-        &Bytes::from(payload),
-        curl::CurlExportOptions::default().with_script_compatibility(compatibility),
-        &curl::CurlScriptPayloadMode::Inline,
-    ) {
-        Ok(command) => (
-            Headers::single(CacheControl::new().with_no_store()),
-            command,
-        )
-            .into_response(),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+
+    match format {
+        RequestFormat::HttpFile => {
+            let mut encoder = rama::http::convert::http_file::Encoder::new(Vec::new());
+            if let Err(error) = encoder.write_request(&parts, &payload) {
+                return error_response(StatusCode::UNPROCESSABLE_ENTITY, error);
+            }
+            (
+                Headers((
+                    CacheControl::new().with_no_store(),
+                    ContentDisposition::attachment(&format!("request-{id}.http")),
+                )),
+                encoder.into_inner(),
+            )
+                .into_response()
+        }
+        RequestFormat::Curl => {
+            let compatibility = if cfg!(windows) {
+                curl::CurlScriptCompatibility::PowerShell
+            } else {
+                curl::CurlScriptCompatibility::Unix
+            };
+            match curl::try_cmd_string_for_request_parts_and_payload_with_options(
+                &parts,
+                &Bytes::from(payload),
+                curl::CurlExportOptions::default().with_script_compatibility(compatibility),
+                &curl::CurlScriptPayloadMode::Inline,
+            ) {
+                Ok(command) => (
+                    Headers::single(CacheControl::new().with_no_store()),
+                    command,
+                )
+                    .into_response(),
+                Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+            }
+        }
     }
 }
 

@@ -57,6 +57,7 @@ async fn pending_traffic_uses_request_rows_without_creating_captures() {
         .unwrap();
     exchange.id = 71;
     let live = LiveStatus {
+        recordings: Vec::new(),
         recording: true,
         pending,
     };

@@ -269,6 +269,38 @@ async fn selected_connections_and_requests_export_har_and_copy_as_curl() {
     let rendered = state.render_live("known", 0).await;
     assert!(rendered.contains("/api/har/export?session=known"));
     assert!(rendered.contains("data-har-export"));
+    assert!(rendered.contains("/api/http-file/export?session=known"));
+
+    let response = export_http_file(
+        State(state.clone()),
+        Query(ExportQuery {
+            session: None,
+            ids: Some("1,2".into()),
+            connection_ids: Some(first_connection.to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let doc = rama::http::convert::http_file::HttpFile::parse(text).unwrap();
+    assert_eq!(doc.requests().len(), 2);
+    assert_eq!(doc.requests()[0].body, "first-body");
+    assert_eq!(doc.requests()[1].body, "second-body");
+    assert!(!text.contains("c2VjcmV0"));
+
+    let response = export_http_file(
+        State(state.clone()),
+        Query(ExportQuery {
+            session: Some(NonEmptyStr::try_from("known").unwrap()),
+            ids: None,
+            connection_ids: None,
+        }),
+    )
+    .await;
+    assert!(!response.status().is_success());
+
     assert!(rendered.contains("data-copy-curl=\"/api/capture/1/curl\""));
 
     let response = export_har(
@@ -347,6 +379,17 @@ async fn selected_connections_and_requests_export_har_and_copy_as_curl() {
     assert_eq!(log.log.entries[0].connection.as_deref(), Some("1"));
     assert_eq!(log.log.entries[1].connection.as_deref(), Some("2"));
 
+    let response = request_http_file(State(state.clone()), Path(IdPath { id: 1 })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"request-1.http\""
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let file =
+        rama::http::convert::http_file::HttpFile::parse(std::str::from_utf8(&bytes).unwrap())
+            .unwrap();
+    assert_eq!(file.requests().len(), 1);
     let response = request_curl(State(state), Path(IdPath { id: 1 })).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(

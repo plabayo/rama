@@ -1,0 +1,13 @@
+@base = https://example.org
+
+### Browse books
+# @name browse
+GET {{base}}/books
+
+### Add a book
+# @name add
+POST {{base}}/books
+Content-Type: application/json
+Authorization: Bearer {{token}}
+
+{"title":"The Wind in the Willows"}
