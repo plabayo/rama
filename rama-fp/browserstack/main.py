@@ -48,7 +48,7 @@ from browser_automation.workflow import (
     run_capture_flow,
     run_ech_capture,
 )
-from matrix import desktop_permutations, mobile_configs
+from matrix import ENTRYPOINTS, desktop_permutations, mobile_configs
 from receipts import (
     checked_partial_protocols,
     checked_protocols,
@@ -70,15 +70,6 @@ FETCH_JSON = """
 const done = arguments[arguments.length - 1];
 fetch(arguments[0], {cache: "no-store"}).then((r) => r.json()).then(done, () => done(null));
 """
-
-ENTRYPOINTS = (
-    ("http://h1.fp.ramaproxy.org/", "h1"),
-    ("https://h1.fp.ramaproxy.org/", "h1"),
-    ("https://h2.fp.ramaproxy.org/", "h2"),
-    ("https://h3.fp.ramaproxy.org/", "h3"),
-    ("http://fp.ramaproxy.org/", None),
-    ("https://fp.ramaproxy.org/", None),
-)
 
 # Only the TLS connection needs another observation; retain the baseline's full journey.
 ECH_ENTRYPOINTS = {

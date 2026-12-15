@@ -7,6 +7,8 @@ xcodebuild -project RamaFP.xcodeproj -scheme RamaFP -sdk iphoneos \
     -destination 'generic/platform=iOS' -configuration Release -derivedDataPath build \
     CODE_SIGNING_ALLOWED=NO
 cd build
-mkdir -p Payload
-ditto Build/Products/Release-iphoneos/RamaFP.app Payload/RamaFP.app
-ditto -c -k --keepParent Payload RamaFP.ipa
+staging=$(mktemp -d)
+trap 'rm -rf "$staging"' EXIT
+mkdir "$staging/Payload"
+ditto Build/Products/Release-iphoneos/RamaFP.app "$staging/Payload/RamaFP.app"
+ditto -c -k --keepParent "$staging/Payload" RamaFP.ipa

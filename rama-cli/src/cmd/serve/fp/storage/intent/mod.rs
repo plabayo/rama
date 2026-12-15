@@ -16,6 +16,7 @@ use rama::{
     },
     layer::Layer,
     net::uri::Uri,
+    ua::PlatformKind,
     ua::profile::{
         capture::{
             joint::{CapturedSlot, CapturedSlotKind, JointCaptureLimits},
@@ -23,7 +24,11 @@ use rama::{
             runtime::RuntimeProfileCapture,
         },
         format::canonical::ProfileDataError,
-        model::{identity::FlowKey, js::JsProfileWebApis, ua::UserAgentSourceInfo},
+        model::{
+            identity::{FlowKey, ProfileKey},
+            js::JsProfileWebApis,
+            ua::UserAgentSourceInfo,
+        },
     },
 };
 use tokio::{
@@ -85,6 +90,7 @@ struct PreparedRequest {
     reservation: CollectionReservation,
     day: u32,
     request: ProfileCapture,
+    platform_hint: Option<PlatformKind>,
     timer: Option<PreparationTimer>,
 }
 
@@ -95,6 +101,23 @@ impl Drop for PreparationTimer {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+fn platform_hint(uri: &Uri, profile: &ProfileKey) -> Option<PlatformKind> {
+    #[derive(serde::Deserialize)]
+    struct Hint {
+        #[serde(rename = "rama-fp-platform")]
+        platform: PlatformKind,
+    }
+
+    if profile.platform.is_some() || uri.query().is_none() {
+        return None;
+    }
+    let hint = uri.query_params::<Hint>().ok()?.platform;
+    profile
+        .device
+        .is_none_or(|device| device == hint.device())
+        .then_some(hint)
 }
 
 fn is_protocol_probe(uri: &Uri) -> bool {
@@ -211,6 +234,7 @@ where
                     let intent = Arc::new(CaptureIntent(Mutex::new(Some(PreparedRequest {
                         reservation,
                         day,
+                        platform_hint: platform_hint(request.uri(), &captured.profile),
                         request: captured,
                         timer: None,
                     }))));
@@ -319,15 +343,23 @@ pub(super) fn submit(ext: &Extensions, h3: Option<&Http3Info>) {
     let PreparedRequest {
         reservation,
         day,
-        request,
+        mut request,
+        platform_hint,
         timer: _timer,
     } = prepared;
+    // Authentication runs after safe preparation. Bind the hint before
+    // deriving the shared identity for both connection and request.
+    let authorized = ext.contains::<StorageAuthorized>();
+    if authorized && let Some(platform) = platform_hint {
+        request.profile.platform = Some(platform);
+        request.profile.device = Some(platform.device());
+    }
     let owner = match request
         .profile
         .canonical(JointCaptureLimits::default().value_bytes)
     {
         Ok(profile) => CollectionOwner {
-            authorized: ext.contains::<StorageAuthorized>(),
+            authorized,
             profile: profile.id,
         },
         Err(_error) => {

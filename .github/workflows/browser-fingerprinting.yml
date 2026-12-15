@@ -182,7 +182,7 @@ jobs:
   mobile-versions:
     permissions:
       contents: read
-    if: ${{ (inputs.only == '' || contains(format(' {0} ', inputs.only), ' mobile-apps ')) && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ (inputs.only == '' || contains(format(' {0} ', inputs.only), ' mobile-apps ') || contains(format(' {0} ', inputs.only), ' mobile-browserstack ')) && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -207,6 +207,7 @@ jobs:
           echo "levels=$levels" >> "$GITHUB_OUTPUT"
 
   mobile-apps:
+    if: inputs.only == '' || contains(format(' {0} ', inputs.only), ' mobile-apps ')
     needs: mobile-versions
     permissions:
       contents: read
@@ -263,6 +264,8 @@ jobs:
           fi
       - run: cargo build --locked --profile ci -p rama-cli --config 'profile.ci.package."*".opt-level=0'
       - if: matrix.platform == 'ios'
+        env:
+          RAMA_FP_STORAGE_COOKIE: ${{ secrets.RAMA_FP_STORAGE_COOKIE }}
         run: |
           PATH="$(brew --prefix postgresql@17)/bin:$(brew --prefix openssl@3)/bin:$PATH"
           sudo chown "$(id -un)" /dev/bpf*
@@ -275,6 +278,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - if: matrix.platform == 'android'
+        env:
+          RAMA_FP_STORAGE_COOKIE: ${{ secrets.RAMA_FP_STORAGE_COOKIE }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: ${{ fromJSON(needs.mobile-versions.outputs.levels)[matrix.offset] }}
@@ -291,8 +296,8 @@ jobs:
           path: ${{ runner.temp }}/mobile/
 
   mobile-browserstack:
-    # Flip false to true once App Automate allows uploads. Keep manual dispatch only.
-    if: false && github.event_name == 'workflow_dispatch' && contains(format(' {0} ', inputs.only), ' mobile-browserstack ')
+    needs: mobile-versions
+    if: inputs.only == '' || contains(format(' {0} ', inputs.only), ' mobile-browserstack ')
     permissions:
       contents: read
     runs-on: macos-26
@@ -305,35 +310,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check App Automate access
-        working-directory: rama-fp/mobile
-        env:
-          BROWSERSTACK_USERNAME: ${{ secrets.BROWSERSTACK_USERNAME }}
-          BROWSERSTACK_ACCESS_KEY: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
-        run: python3 -c 'import appium_runner; appium_runner.check_access()'
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: stable
-      - uses: ./.github/actions/rust-cache
-        with:
-          key: mobile-browserstack
       - uses: ./.github/actions/brew-install
         with:
-          formulae: xcodegen postgresql@17
+          formulae: xcodegen
       - uses: ./.github/actions/mobile-android
-      - run: |
-          gradle -p rama-fp/mobile/android assembleDebug
-          bash rama-fp/mobile/ios/device.sh
-          cargo build --locked --profile ci -p rama-cli --config 'profile.ci.package."*".opt-level=0'
-      - name: Run Android and iOS probes
+      - name: Build native probes
+        env:
+          ANDROID_ROWS: ${{ needs.mobile-versions.outputs.android }}
+          IOS_ROWS: ${{ needs.mobile-versions.outputs.ios }}
+        run: |
+          MOBILE_ROWS="$ANDROID_ROWS" bash rama-fp/mobile/browserstack.sh android "$RUNNER_TEMP/apps"
+          MOBILE_ROWS="$IOS_ROWS" bash rama-fp/mobile/browserstack.sh ios "$RUNNER_TEMP/ios"
+      - name: Collect profiles on real phones
         env:
           BROWSERSTACK_USERNAME: ${{ secrets.BROWSERSTACK_USERNAME }}
           BROWSERSTACK_ACCESS_KEY: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
+          RAMA_FP_STORAGE_COOKIE: ${{ secrets.RAMA_FP_STORAGE_COOKIE }}
         run: |
-          PATH="$(brew --prefix postgresql@17)/bin:$PATH"
           status=0
-          bash rama-fp/mobile/browserstack.sh android rama-fp/mobile/android/build/outputs/apk/debug/RamaFP-debug.apk || status=1
-          bash rama-fp/mobile/browserstack.sh ios rama-fp/mobile/ios/build/RamaFP.ipa || status=1
+          python3 rama-fp/mobile/cloud.py android "$RUNNER_TEMP/real-device/android" "$RUNNER_TEMP/apps" || status=1
+          python3 rama-fp/mobile/cloud.py ios "$RUNNER_TEMP/real-device/ios" "$RUNNER_TEMP/ios" || status=1
           exit "$status"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -9,6 +9,10 @@ rama=$3
 shift 3
 cd "$(dirname "$0")"
 
+# Keep the storage credential out of build tools and local fixtures.
+storage_cookie=${RAMA_FP_STORAGE_COOKIE:-}
+unset RAMA_FP_STORAGE_COOKIE
+
 # Both Mac images include the current iOS major. The newer runner covers
 # that one and the older runner covers up to two earlier installed majors.
 ios_runtimes() {
@@ -70,6 +74,16 @@ run_rows() (
         fi
 
         python3 verify.py "$platform" "$output" --rama "$rama" "$@"
+
+        if [[ -n $storage_cookie ]]; then
+            # The Android fixture only permits cleartext on loopback.
+            if [[ $platform == android ]]; then
+                gradle -p android assembleDebug
+                adb install -r android/build/outputs/apk/debug/RamaFP-debug.apk
+            fi
+            RAMA_FP_STORAGE_COOKIE=$storage_cookie python3 cloud.py "$platform" "$output/cloud"
+        fi
+
         if [[ $platform == ios ]]; then
             xcrun simctl uninstall "$UDID" org.ramaproxy.fp
         fi

@@ -1,5 +1,6 @@
 import unittest
 
+from cloud import h3_outcome
 from run import CLIENTS, SCENARIOS, WS, validate
 from versions import releases
 
@@ -55,3 +56,23 @@ class TestMobile(unittest.TestCase):
         data["results"][0]["status"] = 500
         with self.assertRaises(ValueError):
             validate("android", data)
+
+    def test_strict_origins_only_allow_supported_clients(self):
+        data = receipt("android")
+        for row in data["results"]:
+            row["protocolName"] = "h2"
+        data["results"] = [
+            r for r in data["results"] if r["client"] != "Dalvik" and r["scenario"] != "ws"
+        ]
+        validate("android", data, "h2", journey="h2")
+        data["results"] = [r for r in data["results"] if r["client"] == "Cronet"]
+        with self.assertRaises(ValueError):
+            validate("android", data, "h3", journey="h3")
+        for row in data["results"]:
+            row["protocolName"] = "bootstrap"
+        validate("android", data, "h3", journey="h3")
+        self.assertEqual(h3_outcome(data), "unsupported")
+        data["results"][0]["protocolName"] = "h3"
+        self.assertEqual(h3_outcome(data), "partial")
+        with self.assertRaises(ValueError):
+            validate("android", data, "h3")

@@ -33,6 +33,7 @@ impl fmt::Display for UserAgent {
 pub(super) enum UserAgentData {
     Standard {
         info: UserAgentInfo,
+        selector: bool,
         platform_like: Option<PlatformLike>,
     },
     Platform(PlatformKind),
@@ -90,6 +91,14 @@ impl UserAgent {
     #[must_use]
     pub fn header_str(&self) -> &str {
         &self.header
+    }
+
+    pub(crate) fn is_selector(&self) -> bool {
+        match self.data {
+            UserAgentData::Standard { selector, .. } => selector,
+            UserAgentData::Platform(_) | UserAgentData::Device(_) => true,
+            UserAgentData::Unknown => false,
+        }
     }
 
     /// returns the device kind of the [`UserAgent`].
@@ -264,23 +273,31 @@ impl fmt::Display for UserAgentKind {
     }
 }
 
+impl UserAgentKind {
+    pub(super) fn label(s: &str) -> Option<Self> {
+        match_ignore_ascii_case_str! {
+            match (s) {
+                "chromium" => Some(Self::Chromium),
+                "firefox" => Some(Self::Firefox),
+                "safari" => Some(Self::Safari),
+                "dalvik" => Some(Self::Dalvik),
+                "okhttp" => Some(Self::OkHttp),
+                "cronet" => Some(Self::Cronet),
+                "urlsession" => Some(Self::UrlSession),
+                "alamofire" => Some(Self::Alamofire),
+                _ => None,
+            }
+        }
+    }
+}
+
 impl FromStr for UserAgentKind {
     type Err = BoxError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match_ignore_ascii_case_str! {
-            match (s) {
-                "chromium" => Ok(Self::Chromium),
-                "firefox" => Ok(Self::Firefox),
-                "safari" => Ok(Self::Safari),
-                "dalvik" => Ok(Self::Dalvik),
-                "okhttp" => Ok(Self::OkHttp),
-                "cronet" => Ok(Self::Cronet),
-                "urlsession" => Ok(Self::UrlSession),
-                "alamofire" => Ok(Self::Alamofire),
-                _ => Err(BoxError::from_static_str("invalid user agent kind").context_str_field("str", s)),
-            }
-        }
+        Self::label(s).ok_or_else(|| {
+            BoxError::from_static_str("invalid user agent kind").context_str_field("str", s)
+        })
     }
 }
 
@@ -365,20 +382,28 @@ impl PlatformKind {
     }
 }
 
+impl PlatformKind {
+    pub(super) fn label(s: &str) -> Option<Self> {
+        match_ignore_ascii_case_str! {
+            match (s) {
+                "windows" => Some(Self::Windows),
+                "macos" => Some(Self::MacOS),
+                "linux" => Some(Self::Linux),
+                "android" => Some(Self::Android),
+                "ios" => Some(Self::IOS),
+                _ => None,
+            }
+        }
+    }
+}
+
 impl FromStr for PlatformKind {
     type Err = BoxError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match_ignore_ascii_case_str! {
-            match (s) {
-                "windows" => Ok(Self::Windows),
-                "macos" => Ok(Self::MacOS),
-                "linux" => Ok(Self::Linux),
-                "android" => Ok(Self::Android),
-                "ios" => Ok(Self::IOS),
-                _ => Err(BoxError::from_static_str("invalid platform").context_str_field("str", s)),
-            }
-        }
+        Self::label(s).ok_or_else(|| {
+            BoxError::from_static_str("invalid platform").context_str_field("str", s)
+        })
     }
 }
 

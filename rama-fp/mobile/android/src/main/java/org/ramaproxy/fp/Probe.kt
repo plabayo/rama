@@ -24,6 +24,9 @@ internal fun collect(context: Context, base: URL, proxyPort: Int, quic: Boolean)
     val scenarios = context.assets.open("scenarios.json").bufferedReader().use {
         JSONArray(it.readText())
     }
+    // A fragment selects the strict transport for a cloud journey. It stays off the wire.
+    val strict = base.ref
+    val query = base.query?.let { "?$it&rama-fp-platform=android" }.orEmpty()
     val results = JSONArray()
     val workers = Executors.newFixedThreadPool(2)
     val callbacks = Executors.newSingleThreadExecutor()
@@ -35,21 +38,27 @@ internal fun collect(context: Context, base: URL, proxyPort: Int, quic: Boolean)
     val ok = OkHttpClient.Builder().cookieJar(ProbeCookies()).proxy(proxy).build()
     val engine = if (proxy == null) CronetEngine.Builder(context).apply {
         // The fixture starts a fresh engine with no cached Alt-Svc entry.
-        if (quic) addQuicHint(base.host, base.port, base.port)
+        if (quic || strict == "h3") {
+            val port = if (base.port < 0) base.defaultPort else base.port
+            addQuicHint(base.host, port, port)
+        }
     }.build() else null
     val previousCookies = CookieHandler.getDefault()
 
     try {
         fun journey(client: String, send: (URL, JSONObject) -> Pair<Int, String>) {
+            if (strict == "h3" && client != "Cronet") return
+            if (strict == "h2" && client == "Dalvik") return
             CookieHandler.setDefault(CookieManager())
 
             for (i in 0 until scenarios.length()) {
                 val spec = scenarios.getJSONObject(i)
                 val name = spec.getString("name")
                 if (proxy != null && name != "get") continue
-                if (name == "ws" && client != "OkHttp") continue
+                if (name == "ws" && (client != "OkHttp" || strict != null)) continue
 
-                val url = URL(base, spec.optString("path", "/report"))
+                val path = spec.optString("path", "/report")
+                val url = URL(base, path + query)
                 val pending = List(spec.optInt("count", 1)) {
                     workers.submit<JSONObject> {
                         val (status, protocol) = try {

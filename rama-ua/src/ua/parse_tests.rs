@@ -476,3 +476,47 @@ fn app_products() {
         Some(UserAgentKind::OkHttp)
     );
 }
+
+#[test]
+fn platform_and_client_selectors() {
+    use PlatformKind::{Android, IOS, MacOS, Windows};
+    use UserAgentKind::{Alamofire, Chromium, Cronet, Dalvik, OkHttp, Safari, UrlSession};
+
+    for (platform, clients) in [
+        (Windows, &[Chromium][..]),
+        (MacOS, &[Safari][..]),
+        (Android, &[Dalvik, OkHttp, Cronet][..]),
+        (IOS, &[UrlSession, Alamofire][..]),
+    ] {
+        let os = platform.as_str().to_lowercase();
+        let ua = UserAgent::new(os.clone());
+        assert_eq!(ua.platform(), Some(platform));
+        assert_eq!(ua.ua_kind(), None);
+        for &client in clients {
+            let name = if client == Chromium {
+                "chrome"
+            } else {
+                client.as_str()
+            };
+            for label in [format!("{os} {name}"), format!("{name} {os}")] {
+                let ua = UserAgent::new(label.to_lowercase());
+                assert!(ua.is_selector(), "{label}");
+                assert_eq!(ua.platform(), Some(platform), "{label}");
+                assert_eq!(ua.ua_kind(), Some(client), "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn product_headers_and_app_names_are_not_class_selectors() {
+    for ua in [
+        "okhttp/unknown",
+        "okhttp/5.3.2",
+        "Chrome/124",
+        "RamaFP/1 CFNetwork/1568 Darwin/23.1",
+        "Example Safari",
+    ] {
+        assert!(!UserAgent::new(ua).is_selector(), "{ua}");
+    }
+}

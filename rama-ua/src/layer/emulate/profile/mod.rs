@@ -747,9 +747,9 @@ impl<S> Layer<S> for ProfileEmulateHttpRequestModifierLayer {
 fn effective_selector(selector: &ProfileSelector, agent: Option<&UserAgent>) -> ProfileSelector {
     let mut selector = selector.clone();
     if let Some(agent) = agent {
-        // A class hint such as `desktop` names no client; its device or platform narrows the draw.
-        let class_hint =
-            agent.info().is_none() && (agent.device().is_some() || agent.platform().is_some());
+        // A selector like "android okhttp" narrows the draw without
+        // requiring a captured header literally equal to those words.
+        let class_hint = agent.is_selector();
         let kind = agent
             .ua_kind()
             // A preserved HTTP agent hides the kind; the parsed header still names it.
