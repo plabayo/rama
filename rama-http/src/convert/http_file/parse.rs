@@ -33,7 +33,7 @@ impl<'a> HttpFile<'a> {
         }
 
         let mut file = Self {
-            source,
+            source: Some(source),
             limits,
             variables: None,
             requests: Vec::new(),
@@ -232,6 +232,7 @@ impl<'a> Region<'a> {
         }
 
         self.request = Some(Definition {
+            literal: false,
             line,
             title: self.title,
             comments: std::mem::take(&mut self.comments),
@@ -267,6 +268,7 @@ impl<'a> Region<'a> {
 
         if let Some(diagnostic) = self.diagnostic.take() {
             self.request = Some(Definition {
+                literal: false,
                 line: diagnostic.line,
                 title: self.title,
                 comments: std::mem::take(&mut self.comments),

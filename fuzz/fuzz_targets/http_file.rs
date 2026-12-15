@@ -19,7 +19,7 @@ fuzz_target!(|input: &[u8]| {
         .with_expanded_bytes(65536)
         .with_substitutions(256);
     if let Ok(file) = HttpFile::parse_with_limits(source, limits) {
-        assert_eq!(file.source(), source);
+        assert_eq!(file.source(), Some(source));
         for req in file.requests() {
             if let Ok(request) = file.resolve(req, |_| None) {
                 let mut out = Encoder::new(Vec::new()).with_sensitive_headers(true);

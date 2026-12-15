@@ -140,3 +140,22 @@ fn extension_method(b: Bencher) {
     let source = "A-LONG-CUSTOM-METHOD https://example.org/items HTTP/1.1\n";
     b.bench_local(|| HttpFile::parse(black_box(source)).unwrap());
 }
+
+#[divan::bench(args = [1, 1000])]
+fn stream_har(b: Bencher, n: usize) {
+    use rama_http::{convert::http_file::request_from_har, layer::har::stream::read_requests};
+    let entry = r#"{"request":{"method":"GET","url":"https://example.test/items","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[],"headersSize":-1,"bodySize":0},"response":{"content":{"text":"skipped"}}}"#;
+    let entries = vec![entry; n].join(",");
+    let archive = format!(r#"{{"log":{{"entries":[{entries}]}}}}"#);
+
+    b.counter(divan::counter::BytesCount::of_str(&archive))
+        .bench_local(|| {
+            let mut encoder = Encoder::new(std::io::sink());
+            read_requests(black_box(archive.as_bytes()), |_, har| {
+                let request = request_from_har(&har)?;
+                encoder.write_request(&request, request.body())?;
+                Ok(())
+            })
+            .unwrap()
+        });
+}

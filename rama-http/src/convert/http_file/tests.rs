@@ -11,7 +11,7 @@ fn borrowed_collection() {
     );
 
     let file = HttpFile::parse(source).unwrap();
-    assert_eq!(file.source(), source);
+    assert_eq!(file.source(), Some(source));
     let get = file.named("first").unwrap();
     assert_eq!(get.line, 5);
     assert_eq!(get.title, Some("Get it"));
@@ -479,4 +479,16 @@ fn extension_methods_and_literal_version_text() {
     let doc = HttpFile::parse("GET https://example.test/HTTP/2").unwrap();
     assert_eq!(doc.requests()[0].version, None);
     assert_eq!(doc.requests()[0].target, "https://example.test/HTTP/2");
+}
+
+#[test]
+fn write_collection_resolves_defaults_and_preserves_references() {
+    let source = "@host = example.test\nGET https://{{host}}/\n###\nPOST https://{{host}}/upload\n\n< payload.bin";
+    let file = HttpFile::parse(source).unwrap();
+    let mut encoder = Encoder::new(Vec::new());
+    file.write_to(&mut encoder).unwrap();
+    let text = String::from_utf8(encoder.into_inner()).unwrap();
+    let result = HttpFile::parse(&text).unwrap();
+    assert_eq!(result.requests()[0].target, "https://example.test/");
+    assert_eq!(result.requests()[1].body, "< payload.bin");
 }

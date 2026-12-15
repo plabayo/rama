@@ -177,3 +177,25 @@ impl<W: Write, F: Fn(&HeaderName, &HeaderValue) -> bool> Encoder<W, F> {
         self.writer.write_all(&self.scratch)
     }
 }
+
+impl super::HttpFile<'_> {
+    /// Resolve file defaults and write a canonical collection using the
+    /// encoder's header policy. External references stay references.
+    /// For custom variable lookup, resolve and encode each request separately.
+    /// Earlier records may already be written when a later record fails.
+    pub fn write_to<W: Write, F: Fn(&HeaderName, &HeaderValue) -> bool>(
+        &self,
+        encoder: &mut Encoder<W, F>,
+    ) -> Result<(), rama_core::error::BoxError> {
+        use rama_core::error::ErrorContext as _;
+        for def in self.requests() {
+            let request = self.resolve(def, |_| None)?;
+            match request.body() {
+                super::Payload::Inline(body) => encoder.write_request(&request, body.as_bytes()),
+                super::Payload::External(path) => encoder.write_external(&request, path),
+            }
+            .context_field("line", def.line)?;
+        }
+        Ok(())
+    }
+}

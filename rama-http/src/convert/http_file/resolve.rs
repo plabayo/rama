@@ -71,6 +71,10 @@ impl HttpFile<'_> {
             return Err(req.error(reason));
         }
 
+        if req.literal {
+            return req.resolve_literal();
+        }
+
         let mut ctx = Context {
             file: self,
             lookup,

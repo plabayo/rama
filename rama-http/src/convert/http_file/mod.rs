@@ -12,12 +12,14 @@
 //! See the [book](https://ramaproxy.org/book/http/files.html) for the profile.
 
 mod encode;
+mod har;
 mod parse;
 mod resolve;
 
 use crate::Version;
 use ahash::HashMap;
 pub use encode::{Encoder, inline_safe};
+pub use har::request_from_har;
 use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::{macros::generate_set_and_with, octets::mib};
 pub use resolve::{Payload, dynamic_variable};
@@ -128,7 +130,7 @@ impl std::error::Error for Error {}
 /// A parsed collection. File variables are defaults for all requests.
 #[derive(Debug)]
 pub struct HttpFile<'a> {
-    source: &'a str,
+    source: Option<&'a str>,
     limits: Limits,
     variables: Option<HashMap<&'a str, &'a str>>,
     requests: Vec<Definition<'a>>,
@@ -136,7 +138,8 @@ pub struct HttpFile<'a> {
 
 impl<'a> HttpFile<'a> {
     /// The complete input, including a possible UTF-8 BOM.
-    pub fn source(&self) -> &'a str {
+    /// Returns None for collections borrowed from structured HAR data.
+    pub fn source(&self) -> Option<&'a str> {
         self.source
     }
 
@@ -188,6 +191,7 @@ type Comments<'a> = SmallVec<[&'a str; 2]>;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Definition<'a> {
+    literal: bool,
     pub line: usize,
     pub title: Option<&'a str>,
     comments: Comments<'a>,
