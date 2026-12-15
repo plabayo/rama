@@ -1,5 +1,6 @@
 use super::{Comments, Definition, Error, HttpFile, Limits};
-use crate::{Method, Version};
+use crate::Version;
+use rama_utils::byte_set::is_http_token;
 use std::borrow::Cow;
 
 impl<'a> HttpFile<'a> {
@@ -203,33 +204,30 @@ impl<'a> Region<'a> {
     }
 
     fn start(&mut self, text: &'a str, line: usize) -> Result<(), &'static str> {
-        let (head, version) = match text
-            .contains("HTTP/")
-            .then(|| text.rsplit_once(char::is_whitespace))
-            .flatten()
+        let (head, version) = if text.contains('H')
+            && let Some((left, suffix)) = text.rsplit_once(char::is_whitespace)
+            && suffix.starts_with("HTTP/")
         {
-            Some((left, s)) if s.starts_with("HTTP/") => (
-                left.trim_end(),
-                Some(match s {
-                    "HTTP/1.0" => Version::HTTP_10,
-                    "HTTP/1.1" => Version::HTTP_11,
-                    "HTTP/2" | "HTTP/2.0" => Version::HTTP_2,
-                    "HTTP/3" | "HTTP/3.0" => Version::HTTP_3,
-                    _ => return Err("unsupported HTTP version"),
-                }),
-            ),
-            _ => (text, None),
+            let version = match suffix {
+                "HTTP/1.0" => Version::HTTP_10,
+                "HTTP/1.1" => Version::HTTP_11,
+                "HTTP/2" | "HTTP/2.0" => Version::HTTP_2,
+                "HTTP/3" | "HTTP/3.0" => Version::HTTP_3,
+                _ => return Err("unsupported HTTP version"),
+            };
+            (left.trim_end(), Some(version))
+        } else {
+            (text, None)
         };
 
+        // Extension methods are tokens too. Constructing a Method here would
+        // allocate for long extensions and repeat the work at resolution.
         let (method, target) = match head.split_once(char::is_whitespace) {
-            Some((m, t)) if token(m) => (m, t.trim_start()),
+            Some((m, t)) if is_http_token(m.as_bytes()) => (m, t.trim_start()),
             _ => ("GET", head),
         };
 
-        if Method::from_bytes(method.as_bytes()).is_err()
-            || target.is_empty()
-            || target.starts_with(['<', '>'])
-        {
+        if target.is_empty() || target.starts_with(['<', '>']) {
             return Err("invalid request line");
         }
 
@@ -322,19 +320,21 @@ fn header_line<'a>(
     line: &str,
     text: &'a str,
 ) -> Result<(), &'static str> {
-    if req.headers.is_empty() && (line.starts_with([' ', '\t']) || text.starts_with(['?', '&'])) {
+    let indented = matches!(line.as_bytes().first(), Some(b' ' | b'\t'));
+    if req.headers.is_empty() && (indented || matches!(text.as_bytes().first(), Some(b'?' | b'&')))
+    {
         req.target.to_mut().push_str(text);
         return Ok(());
     }
 
-    if line.starts_with([' ', '\t']) {
+    if indented {
         req.unsupported = Some("folded headers are unsupported");
         return Ok(());
     }
 
     let (name, value) = text.split_once(':').ok_or("expected header")?;
 
-    if !token(name) {
+    if !is_http_token(name.as_bytes()) {
         return Err("invalid header name");
     }
     req.headers.push((name, value.trim_ascii()));
@@ -402,10 +402,4 @@ fn without_eol(s: &str) -> &str {
     s.strip_suffix("\r\n")
         .or_else(|| s.strip_suffix('\n'))
         .unwrap_or(s)
-}
-
-fn token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b))
 }

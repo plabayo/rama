@@ -464,3 +464,19 @@ fn comments_borrow_before_and_after_the_request_line() {
     )
     .unwrap_err();
 }
+
+#[test]
+fn extension_methods_and_literal_version_text() {
+    let source = "A-LONG-CUSTOM-METHOD https://example.test/HTTP/4 HTTP/1.1";
+    let doc = HttpFile::parse(source).unwrap();
+    let def = &doc.requests()[0];
+    assert_eq!(def.method.as_ptr(), source.as_ptr());
+    let resolved = doc.resolve(def, |_| None).unwrap();
+    assert_eq!(resolved.method().as_str(), "A-LONG-CUSTOM-METHOD");
+    assert_eq!(resolved.version(), Version::HTTP_11);
+    assert_eq!(resolved.uri().as_str(), "https://example.test/HTTP/4");
+
+    let doc = HttpFile::parse("GET https://example.test/HTTP/2").unwrap();
+    assert_eq!(doc.requests()[0].version, None);
+    assert_eq!(doc.requests()[0].target, "https://example.test/HTTP/2");
+}

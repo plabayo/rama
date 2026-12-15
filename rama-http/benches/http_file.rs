@@ -134,3 +134,9 @@ fn comments(b: Bencher, n: usize) {
     b.counter(divan::counter::BytesCount::of_str(&source))
         .bench_local(|| HttpFile::parse(black_box(&source)).unwrap());
 }
+
+#[divan::bench]
+fn extension_method(b: Bencher) {
+    let source = "A-LONG-CUSTOM-METHOD https://example.org/items HTTP/1.1\n";
+    b.bench_local(|| HttpFile::parse(black_box(source)).unwrap());
+}
