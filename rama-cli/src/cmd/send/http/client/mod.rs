@@ -224,7 +224,7 @@ where
                 format: if cfg.http_file {
                     request_writer::Export::HttpFile {
                         sensitive: cfg.preserve_sensitive,
-                        sidecars: cfg.output.clone().filter(|_| cfg.http_file_sidecars),
+                        sidecars: cfg.output.clone().filter(|_| cfg.http_write_body_files),
                     }
                 } else {
                     request_writer::Export::Curl {

@@ -126,8 +126,8 @@ The third sends the first request.
 
 ```sh
 rama send --replay result.har --http-file --select 1,3-5
-rama send --replay result.har --http-file --http-file-sidecars -o replay.http
-rama send --replay replay.http --select 1 --allow-files
+rama send --replay result.har --http-file --http-write-body-files -o replay.http
+rama send --replay replay.http --select 1 --http-read-body-files
 ```
 
 HAR to HTTP file conversion streams selected requests in archive order.
@@ -164,15 +164,21 @@ Content-Type: image/png
 
 The collection chooses both the body file and its destination. Even a
 relative path could send a nearby private file. Rama therefore requires
-`--allow-files` to read body references, including during preview. This is
+`--http-read-body-files` to read body references, including during preview. This is
 a Rama safeguard. The library only returns the path. Explicitly supplied
 `--http-env-file` paths do not require this flag.
 
-With `--allow-files`, Rama accepts relative paths to regular files beneath
+With `--http-read-body-files`, Rama accepts relative paths to regular files beneath
 the collection directory and streams their bytes without template expansion.
-Keep that directory under your control during replay. With `--http-file-sidecars -o requests.http`,
-send streams nonempty bodies into new neighboring files. Move the files
-together. HTTP file export refuses to overwrite existing files and attempts
+Keep that directory under your control during replay.
+
+Use `--http-write-body-files -o requests.http` to stream each nonempty
+body into a new neighboring file. The document references these files
+with `< filename`. Move the files together. Writing body files never
+grants permission to read body references from an input collection.
+Combine the flags to read existing body files and write new copies.
+
+HTTP file export refuses to overwrite existing files and attempts
 to remove newly created files if export fails. Discard partial stdout on error.
 
 ## Library

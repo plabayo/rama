@@ -145,7 +145,7 @@ fn sidecar_round_trip() {
     f.ok(&[
         "send",
         "--http-file",
-        "--http-file-sidecars",
+        "--http-write-body-files",
         "-o",
         "body.http",
         "-d",
@@ -166,9 +166,9 @@ fn sidecar_round_trip() {
         "send",
         "--replay",
         "body.http",
-        "--allow-files",
+        "--http-read-body-files",
         "--http-file",
-        "--http-file-sidecars",
+        "--http-write-body-files",
         "-o",
         "round.http",
     ]);
@@ -199,7 +199,7 @@ fn reject_unsafe_inputs() {
             "send",
             "--replay",
             "bad.http",
-            "--allow-files",
+            "--http-read-body-files",
             "--http-file",
         ]);
         let error = String::from_utf8_lossy(&result.stderr);
@@ -227,7 +227,7 @@ fn reject_unsafe_inputs() {
                 "send",
                 "--replay",
                 "bad.http",
-                "--allow-files",
+                "--http-read-body-files",
                 "--http-file"
             ])
             .status
@@ -331,7 +331,7 @@ fn har_selection_and_binary() {
         "--http-file",
         "--select",
         "1-2",
-        "--http-file-sidecars",
+        "--http-write-body-files",
         "-o",
         "capture.http",
     ]);
@@ -400,7 +400,7 @@ fn incomplete_har_export_rolls_back() {
         "--http-file",
         "--select",
         "2, 3",
-        "--http-file-sidecars",
+        "--http-write-body-files",
         "-o",
         "out.http",
     ];
@@ -436,7 +436,7 @@ fn export_rolls_back_the_whole_collection() {
         "in.http",
         "POST https://example.test/a\n\nfirst\n###\nGET https://example.test/b\nX-Test: {{value}}",
     );
-    for extra in [&[][..], &["--http-file-sidecars"][..]] {
+    for extra in [&[][..], &["--http-write-body-files"][..]] {
         let args = [
             "send",
             "--replay",
@@ -464,7 +464,7 @@ fn existing_sidecar_is_preserved_and_named() {
         "--replay",
         "in.http",
         "--http-file",
-        "--http-file-sidecars",
+        "--http-write-body-files",
         "-o",
         "out.http",
     ]);
@@ -484,7 +484,7 @@ fn export_options_stay_out_of_the_viewer() {
         "--http-file",
         "--select",
         "--output",
-        "--http-file-sidecars",
+        "--http-write-body-files",
         "--preserve-sensitive",
     ] {
         assert!(!viewer.contains(flag), "{viewer}");
@@ -492,8 +492,8 @@ fn export_options_stay_out_of_the_viewer() {
     }
     for args in [
         &["inspect"][..],
-        &["inspect", "a.har", "--http-file-sidecars"],
-        &["send", "--replay", "a.har", "--http-file-sidecars"],
+        &["inspect", "a.har", "--http-write-body-files"],
+        &["send", "--replay", "a.har", "--http-write-body-files"],
         &[
             "send",
             "--replay",
@@ -726,4 +726,36 @@ fn explicit_environments_replace_discovery_and_merge_in_order() {
     assert!(f.ok(&args).contains("three.test/books/13"));
     args.extend(["--http-env-file", "missing.json"]);
     assert!(!f.run(&args).status.success());
+}
+
+#[test]
+fn body_file_permissions_are_independent() {
+    let f = Fixture::new();
+    f.write("payload.txt", "literal text");
+    f.write("read.http", "POST https://example.test/\n\n< payload.txt");
+    let base = ["send", "--replay", "read.http", "--http-file"];
+    let mut args = base.to_vec();
+    for write in [false, true] {
+        if write {
+            args.extend(["--http-write-body-files", "-o", "copy.http"]);
+        }
+        let output = f.run(&args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--http-read-body-files"));
+        assert!(!f.0.join("copy.http").exists());
+    }
+    let mut read = base.to_vec();
+    read.push("--http-read-body-files");
+    let inline = f.ok(&read);
+    assert!(inline.contains("\n\nliteral text\n"));
+    assert!(!inline.contains("< payload.txt"));
+
+    args.push("--http-read-body-files");
+    f.ok(&args);
+    assert_eq!(
+        fs::read_to_string(f.0.join("copy.1.bin")).unwrap(),
+        "literal text"
+    );
+    let doc = fs::read_to_string(f.0.join("copy.http")).unwrap();
+    assert!(doc.contains("< copy.1.bin"));
 }

@@ -209,9 +209,9 @@ pub struct SendCommand {
     #[arg(long, conflicts_with = "curl", group = "record_or_export")]
     http_file: bool,
 
-    /// Stream non-empty payloads into separate files alongside --output.
+    /// Write each nonempty request body to a separate file beside --output.
     #[arg(long, requires = "http_file", requires = "output")]
-    http_file_sidecars: bool,
+    http_write_body_files: bool,
 
     /// Preserve sensitive headers in --har or --http-file output.
     #[arg(long, requires = "record_or_export")]
@@ -240,9 +240,9 @@ pub struct SendCommand {
     #[arg(long, requires = "replay", value_name = "KEY=VALUE")]
     http_var: Vec<String>,
 
-    /// Allow reading external bodies beneath the trusted HTTP file directory.
+    /// Allow a trusted HTTP file to read body files beneath its directory.
     #[arg(long, requires = "replay")]
-    allow_files: bool,
+    http_read_body_files: bool,
 
     #[arg(long, short = 'o')]
     /// Write output to the given file instead of stdout

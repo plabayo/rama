@@ -253,9 +253,9 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
                 })
             }
             Payload::External(rel) => {
-                if !cfg.allow_files {
+                if !cfg.http_read_body_files {
                     return Err(BoxError::from_static_str(
-                        "external payload requires --allow-files",
+                        "external payload requires --http-read-body-files",
                     ));
                 }
                 let f = fs::File::open(local(root, &rel).await?).await?;
@@ -332,10 +332,10 @@ impl HarStream {
         if !cfg.select_name.is_empty()
             || cfg.http_env.is_some()
             || !cfg.http_var.is_empty()
-            || cfg.allow_files
+            || cfg.http_read_body_files
         {
             return Err(BoxError::from_static_str(
-                "--select-name, --http-env, --http-env-file, --http-var and --allow-files apply only to HTTP files",
+                "--select-name, --http-env, --http-env-file, --http-var and --http-read-body-files apply only to HTTP files",
             ));
         }
 
