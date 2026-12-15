@@ -120,13 +120,28 @@ def connect(platform, device, version, app):
     value = api(HUB, payload={"capabilities": {"alwaysMatch": capabilities}})["value"]
     session = HUB + "/" + value["sessionId"]
 
+    def element(using, value):
+        matches = api(session + "/elements", payload={"using": using, "value": value})["value"]
+        if matches:
+            return session + "/element/" + matches[0][ELEMENT]
+
     def find(name):
-        for _ in range(30):
-            elements = api(
-                session + "/elements", payload={"using": "accessibility id", "value": name}
-            )["value"]
-            if elements:
-                return session + "/element/" + elements[0][ELEMENT]
+        for attempt in range(30):
+            if control := element("accessibility id", name):
+                return control
+            if platform == "android" and name == "target" and attempt == 1:
+                # Android warns about older Cronet debug builds at launch.
+                # Acknowledge only that warning, without changing device preferences.
+                button = element(
+                    "xpath",
+                    "//*[@resource-id='android:id/parentPanel']"
+                    "[.//*[@resource-id='android:id/message' and contains(@text,'16 KB')"
+                    " and contains(@text,'libcronet.')]]"
+                    "//*[@package='android' and @text='OK']",
+                )
+                if button:
+                    print("Acknowledging Android's Cronet page size warning")
+                    api(button + "/click", payload={})
             time.sleep(1)
         raise TimeoutError(f"missing {name} control")
 
