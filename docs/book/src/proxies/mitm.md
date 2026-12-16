@@ -71,6 +71,19 @@ The principles stay the same across transports, so these examples can be combine
   as captured profiles describe HTTP/3 as well. The egress client then needs an HTTP/3
   connector and the proxy a UDP ingress, both adapted to carry the selected profile.
 
+## Whitespace around header values
+
+A MITM proxy should change as little as it can about the traffic it relays.
+[`HttpMitmRelay`] and [`Http3MitmRelay`] therefore pass header values with surrounding
+spaces or tabs on as they were received ([`HeaderValueWhitespacePolicy::PRESERVE`]), even
+though HTTP/2 and HTTP/3 consider them malformed. Only `content-length`, `host` and `te`
+are always trimmed, as HTTP/2 and HTTP/3 act on them. Choose `DEFAULT` to normalise such values instead, or
+`STRICT` to enforce the RFCs, for the whole relay or one of its connections.
+
+Middleware of a preserving relay sees values exactly as sent, `admin ` included: trim
+them before they decide anything. See
+[Http Clients](../http/http_clients.md#whitespace-around-header-values) for the policies.
+
 ## Upgrades and CONNECT tunnels
 
 [`HttpMitmRelay`] (HTTP/1 and HTTP/2) and [`Http3MitmRelay`] (HTTP/3) both
@@ -217,6 +230,7 @@ one-retry recovery path.
 [`QuicMitmRelay`]: https://ramaproxy.org/docs/rama/quic/proxy/struct.QuicMitmRelay.html
 [`HttpMitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/mitm/struct.HttpMitmRelay.html
 [`Http3MitmRelay`]: https://ramaproxy.org/docs/rama/http/proxy/h3/struct.Http3MitmRelay.html
+[`HeaderValueWhitespacePolicy::PRESERVE`]: https://ramaproxy.org/docs/rama/http/proto/struct.HeaderValueWhitespacePolicy.html#associatedconstant.PRESERVE
 [`HttpUpgradeMitmRelayLayer`]: https://ramaproxy.org/docs/rama/http/layer/upgrade/mitm/struct.HttpUpgradeMitmRelayLayer.html
 [`BridgeIo<Upgraded, Upgraded>`]: https://ramaproxy.org/docs/rama/io/type.BridgeIo.html
 [`ConnectUdpRelayRequestMatcher`]: https://ramaproxy.org/docs/rama/proxy/masque/connect_udp/mitm/struct.ConnectUdpRelayRequestMatcher.html

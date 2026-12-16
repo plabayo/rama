@@ -85,6 +85,8 @@ pub(crate) struct ResponseLimits {
     max_informational_responses: Option<MaxInformationalResponses>,
     refused_stream_budget: Option<RefusedStreamBudget>,
     header_value_whitespace: Option<HeaderValueWhitespacePolicy>,
+    /// Whether only the transport, not the input, sets the outer whitespace policy.
+    header_value_whitespace_from_transport: bool,
 }
 
 impl ResponseLimits {
@@ -93,6 +95,14 @@ impl ResponseLimits {
         max_informational_responses: None,
         refused_stream_budget: None,
         header_value_whitespace: None,
+        header_value_whitespace_from_transport: false,
+    };
+
+    /// [`Self::UNSET`] for a relay's egress connection: its transport sets the outer
+    /// whitespace policy, as the forwarded input only carries what its ingress set.
+    pub(crate) const RELAY_EGRESS: Self = Self {
+        header_value_whitespace_from_transport: true,
+        ..Self::UNSET
     };
 
     /// The limits of a connection opened by an input with extensions `input`, if any, on a
@@ -104,8 +114,12 @@ impl ResponseLimits {
                 .or(self.max_informational_responses),
             refused_stream_budget: resolve_extension(input, transport)
                 .or(self.refused_stream_budget),
-            header_value_whitespace: resolve_extension(input, transport)
-                .or(self.header_value_whitespace),
+            header_value_whitespace: resolve_extension(
+                input.filter(|_| !self.header_value_whitespace_from_transport),
+                transport,
+            )
+            .or(self.header_value_whitespace),
+            header_value_whitespace_from_transport: self.header_value_whitespace_from_transport,
         }
     }
 
@@ -643,7 +657,7 @@ where
 /// [`http_connect`] with the connector's own limit on interim responses and budget of
 /// refusals, used when neither the input nor the transport carries
 /// [`MaxInformationalResponses`] or [`RefusedStreamBudget`].
-async fn http_connect_with<T, Input, BodyConnection>(
+pub(crate) async fn http_connect_with<T, Input, BodyConnection>(
     transport: T,
     input: Input,
     scope: WeakScope,
@@ -1657,6 +1671,7 @@ mod response_limits_tests {
             max_informational_responses: Some(MaxInformationalResponses(30)),
             refused_stream_budget: Some(RefusedStreamBudget(Some(RateBudget::lifetime(3)))),
             header_value_whitespace: Some(trim),
+            header_value_whitespace_from_transport: false,
         };
         // (on the input, on the transport, expected when a request opens the connection,
         // expected when only the transport is known: eager h2 and the h3 relay)

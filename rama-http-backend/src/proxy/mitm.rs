@@ -33,6 +33,7 @@ use rama_http_core::{
     },
 };
 use rama_http_types::proto::{
+    HeaderValueWhitespacePolicy,
     h1::ext::{CloseDelimitedResponse, ConnectionClose, OriginalResponseBodyFraming},
     h2::{
         ext::ResetStream,
@@ -52,7 +53,9 @@ use tokio::{
 };
 
 use crate::{
-    client::{HttpClientService, SendAttempts, http_connect, http2_eager_handshake},
+    client::{
+        HttpClientService, ResponseLimits, SendAttempts, http_connect_with, http2_eager_handshake,
+    },
     server::HttpServer,
 };
 
@@ -218,6 +221,10 @@ pub type DefaultMiddleware = ArcLayer;
 /// This replaces any response middleware made for such a request, e.g.
 /// the default `502`.
 ///
+/// HTTP/2 field values with outer SP or HTAB are relayed as received in both
+/// directions ([`HeaderValueWhitespacePolicy::PRESERVE`]), as origins send them and
+/// browsers accept them; see [`Self::with_header_value_whitespace`] for the strict opt-out.
+///
 /// The relay does not consume proxy-authentication fields: a transparent
 /// intermediary may be forwarding them to the proxy that owns the exchange.
 /// A proxy that owns that exchange should explicitly apply the `proxy_auth`
@@ -233,6 +240,7 @@ pub struct HttpMitmRelay<M = DefaultMiddleware, P = bool> {
     max_mirrored_h2_connection_credit: u32,
     forbidden_trailers: ForbiddenTrailers,
     grace: Option<Duration>,
+    header_value_whitespace: HeaderValueWhitespacePolicy,
 }
 
 impl HttpMitmRelay {
@@ -252,7 +260,8 @@ impl HttpMitmRelay {
         http_server.h2_mut().set_observe_early_frames(true);
         http_server
             .h2_mut()
-            .set_max_header_list_size(H2SettingsLimits::default().header_list_size);
+            .set_max_header_list_size(H2SettingsLimits::default().header_list_size)
+            .set_header_value_whitespace(HeaderValueWhitespacePolicy::PRESERVE);
         Self {
             http_server,
             middleware: ArcLayer::new(),
@@ -264,6 +273,7 @@ impl HttpMitmRelay {
             max_mirrored_h2_connection_credit: DEFAULT_MAX_MIRRORED_H2_CONNECTION_CREDIT,
             forbidden_trailers: ForbiddenTrailers::AllowAll,
             grace: None,
+            header_value_whitespace: HeaderValueWhitespacePolicy::PRESERVE,
         }
     }
 }
@@ -313,6 +323,7 @@ impl<M, P> HttpMitmRelay<M, P> {
             max_mirrored_h2_connection_credit: self.max_mirrored_h2_connection_credit,
             forbidden_trailers: self.forbidden_trailers,
             grace: self.grace,
+            header_value_whitespace: self.header_value_whitespace,
         }
     }
 
@@ -337,6 +348,7 @@ impl<M, P> HttpMitmRelay<M, P> {
             max_mirrored_h2_connection_credit: self.max_mirrored_h2_connection_credit,
             forbidden_trailers: self.forbidden_trailers,
             grace: self.grace,
+            header_value_whitespace: self.header_value_whitespace,
         }
     }
 
@@ -359,9 +371,23 @@ impl<M, P> HttpMitmRelay<M, P> {
     }
 
     #[inline(always)]
-    /// H2 mutable builder.
+    /// H2 mutable builder, for the ingress connection only.
     pub fn h2_mut(&mut self) -> &mut H2ConnBuilder {
         self.http_server.h2_mut()
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// How HTTP/2 ingress and egress connections handle outer SP and HTAB of
+        /// field values. Defaults to [`HeaderValueWhitespacePolicy::PRESERVE`], so values
+        /// are relayed as received; [`HeaderValueWhitespacePolicy::STRICT`] rejects and
+        /// trims them as RFC 9113 §8.2.1 requires. For the ingress an
+        /// [`H2ServerContextParams::header_value_whitespace`] on its IO takes precedence, and
+        /// for the egress a [`HeaderValueWhitespacePolicy`] on its IO.
+        pub fn header_value_whitespace(mut self, policy: HeaderValueWhitespacePolicy) -> Self {
+            self.header_value_whitespace = policy;
+            self.http_server.h2_mut().set_header_value_whitespace(policy);
+            self
+        }
     }
 
     rama_utils::macros::generate_set_and_with! {
@@ -514,6 +540,15 @@ where
             }
         }
         egress_stream.extensions().insert(egress_params);
+        // Eager and lazy egress both read the policy from the IO, never from the request.
+        if !egress_stream
+            .extensions()
+            .contains::<HeaderValueWhitespacePolicy>()
+        {
+            egress_stream
+                .extensions()
+                .insert(self.header_value_whitespace);
+        }
 
         // Cancelled by the h2 egress transport task as it ends, eager or lazy: its hard phase is
         // that instant plus `grace`, however late the relay observes it.
@@ -1051,7 +1086,8 @@ where
         }
         req.extensions().insert(params);
     }
-    match http_connect(egress_stream, req, scope).await {
+    // The egress IO sets the outer whitespace policy, as it does eagerly.
+    match http_connect_with(egress_stream, req, scope, ResponseLimits::RELAY_EGRESS).await {
         Ok(EstablishedClientConnection { input, conn }) => {
             let version = input.version();
             match RelayMode::try_from(version) {

@@ -15,13 +15,12 @@ mod conn;
 #[cfg(feature = "quic")]
 #[doc(inline)]
 pub use conn::Http3Leg;
-#[cfg(feature = "quic")]
-pub(crate) use conn::ResponseLimits;
 #[doc(inline)]
 pub use conn::{
     HttpConnector, HttpConnectorLayer, HttpConnectorTransport, MaxInformationalResponses,
     NoHttp3Leg, RefusedStreamBudget, http_connect, http2_eager_handshake,
 };
+pub(crate) use conn::{ResponseLimits, http_connect_with};
 
 mod bind_body;
 #[doc(inline)]

@@ -1,4 +1,5 @@
 mod egress_authority;
+mod header_value_whitespace;
 mod proxy_connect;
 mod spin;
 
