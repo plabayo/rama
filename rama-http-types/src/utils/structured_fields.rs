@@ -6,7 +6,10 @@
 //! decoded value. Parsing takes linear time and constant auxiliary space; inner lists
 //! cannot nest. This is not a general structured-field serializer or object model.
 
-use rama_utils::byte_set::{HTTP_TCHAR, set_each};
+use rama_utils::{
+    byte_set::{HTTP_TCHAR, set_each},
+    bytes::is_ows,
+};
 
 /// A validated bare item. Textual values borrow their wire representation, without delimiters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +209,7 @@ impl<'a> Parser<'a> {
     }
 
     fn ows(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
+        while self.peek().is_some_and(is_ows) {
             self.pos += 1;
         }
     }

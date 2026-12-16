@@ -4,6 +4,7 @@ use h2_support::prelude::*;
 use rama::{
     ServiceInput,
     extensions::{Extension, ExtensionsRef},
+    http::proto::HeaderValueWhitespacePolicy,
 };
 use rama_core::futures::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -518,6 +519,49 @@ async fn push_request_needs_an_open_stream() {
             .unwrap();
         last.send_response(ok(), true).unwrap();
 
+        assert!(srv.next().await.is_none());
+    };
+
+    join(client, srv).await;
+}
+
+/// RFC 9113 §8.2.2: `TE` is only allowed in requests, so it is never sent in a response.
+#[tokio::test]
+async fn response_with_te_is_rejected_before_send() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        client
+            .recv_frame(frames::headers(1).response(200).eos())
+            .await;
+    };
+
+    let srv = async move {
+        let mut srv = server::handshake(io).await.expect("handshake");
+        let (_req, mut stream) = srv.next().await.unwrap().unwrap();
+        let with_te = |status| {
+            http::Response::builder()
+                .status(status)
+                .header("te", "trailers")
+                .body(())
+                .unwrap()
+        };
+        let err = stream.send_informational(with_te(103)).unwrap_err();
+        assert_eq!(err.to_string(), "user error: malformed headers");
+        let err = stream.send_response(with_te(200), true).unwrap_err();
+        assert_eq!(err.to_string(), "user error: malformed headers");
+        let ok = http::Response::builder().status(200).body(()).unwrap();
+        stream.send_response(ok, true).unwrap();
         assert!(srv.next().await.is_none());
     };
 
@@ -1418,6 +1462,7 @@ async fn malformed_request_heads_get_400_and_cost_only_their_stream() {
 
     let srv = async move {
         let mut srv = server::Builder::new()
+            .with_header_value_whitespace(HeaderValueWhitespacePolicy::STRICT)
             .handshake::<_, Bytes>(io)
             .await
             .expect("handshake");

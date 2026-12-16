@@ -16,7 +16,7 @@ use rama_http_types::{
         trailer::{ForbiddenTrailers, is_never_a_trailer, is_sent_in_trailers},
     },
     proto::{
-        ext,
+        ReceivedHeaderValueWhitespace, SentHeaderValueWhitespace, ext,
         h3::{
             Code, PseudoHeader, PseudoHeaderOrder, PseudoHeaderSensitivity,
             qpack::{
@@ -35,7 +35,7 @@ use super::{
     qpack::{EncodeField, FieldPair, LowercaseName},
 };
 use crate::{
-    headers::{retain_te_trailers, trim_outer_whitespace},
+    headers::{record_trimmed_outer_whitespace, retain_te_trailers},
     proto::target::{
         AsteriskHostError, OutgoingHost, asterisk_host, host_is_wire_authority,
         normalize_outgoing_host, normalize_received, normalized_outgoing_host, outgoing_host,
@@ -60,7 +60,11 @@ fn malformed(reason: &'static str) -> Error {
     Error::stream(Code::H3_MESSAGE_ERROR, reason)
 }
 
-fn parse(fields: Vec<FieldPair>, trailers: bool) -> Result<Fields, Error> {
+fn parse(
+    fields: Vec<FieldPair>,
+    trailers: bool,
+    header_value_whitespace: ReceivedHeaderValueWhitespace,
+) -> Result<Fields, Error> {
     let mut result = Fields::default();
     let mut regular = false;
     for field in fields {
@@ -93,10 +97,11 @@ fn parse(fields: Vec<FieldPair>, trailers: bool) -> Result<Fields, Error> {
             .map_err(|_error| malformed("invalid field name"))?;
         let mut value = HeaderValue::from_maybe_shared(field.value)
             .map_err(|_error| malformed("invalid field value"))?;
-        // RFC 9114 §4.2 and RFC 9113 §8.2.1: outer SP or HTAB makes the message malformed.
-        if value.has_outer_whitespace() {
-            return Err(malformed("field value with outer whitespace"));
-        }
+        // RFC 9114 §4.2 and RFC 9113 §8.2.1: outer SP or HTAB makes the message malformed,
+        // unless the policy accepts it. Limits counted the field as received.
+        header_value_whitespace
+            .apply_to(Version::HTTP_3, &name, &mut value)
+            .map_err(|_position| malformed("field value with outer whitespace"))?;
         if !validate_name(&name, value.as_bytes(), trailers)? {
             debug!("dropping trailer field that frames or routes the message: {name:?}");
             continue;
@@ -208,13 +213,14 @@ pub(crate) fn outgoing_trailer_fields<'a>(
 }
 
 /// A field as it goes on the wire: without the outer SP and HTAB HTTP/1 allows around a
-/// value, which HTTP/3 refuses (RFC 9114 §4.2).
+/// value, which HTTP/3 refuses (RFC 9114 §4.2), unless `header_value_whitespace` preserves them.
 pub(crate) fn outgoing_field<'a>(
     name: &'a HeaderName,
     value: &'a HeaderValue,
+    header_value_whitespace: SentHeaderValueWhitespace,
 ) -> EncodeField<'a, LowercaseName<'a>, &'a [u8]> {
     let mut field = EncodeField::from_header(name, value);
-    field.value = trim_ows(field.value);
+    field.value = header_value_whitespace.apply(Version::HTTP_3, name, field.value);
     field
 }
 
@@ -262,14 +268,15 @@ fn text(bytes: &Bytes) -> Result<&str, Error> {
 /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`; `:protocol` is malformed otherwise (RFC 8441 §3).
 #[cfg(test)]
 pub(crate) fn request(fields: Vec<FieldPair>) -> Result<Request<()>, Error> {
-    request_head(fields, false)
+    request_head(fields, false, ReceivedHeaderValueWhitespace::Reject)
 }
 
 pub(crate) fn request_head(
     fields: Vec<FieldPair>,
     extended_connect: bool,
+    header_value_whitespace: ReceivedHeaderValueWhitespace,
 ) -> Result<Request<()>, Error> {
-    let mut fields = parse(fields, false)?;
+    let mut fields = parse(fields, false, header_value_whitespace)?;
     content_length(&fields.headers)?;
     if fields.status.is_some() {
         return Err(malformed("status in request"));
@@ -421,7 +428,12 @@ pub(crate) fn request_head(
 
 #[cfg(test)]
 pub(crate) fn response(fields: Vec<FieldPair>) -> Result<Response<()>, Error> {
-    response_for_method(fields, false, Extensions::new())
+    response_for_method(
+        fields,
+        false,
+        Extensions::new(),
+        ReceivedHeaderValueWhitespace::Reject,
+    )
 }
 
 /// A response decoded from `fields`, on top of `extensions`: a client passes a fork of the
@@ -430,8 +442,9 @@ pub(crate) fn response_for_method(
     fields: Vec<FieldPair>,
     connect: bool,
     extensions: Extensions,
+    header_value_whitespace: ReceivedHeaderValueWhitespace,
 ) -> Result<Response<()>, Error> {
-    let fields = parse(fields, false)?;
+    let fields = parse(fields, false, header_value_whitespace)?;
     if fields.headers.contains_key(header::TE) {
         return Err(malformed("TE forbidden in response"));
     }
@@ -478,8 +491,11 @@ pub(crate) fn response_for_method(
     Ok(response)
 }
 
-pub(crate) fn trailers(fields: Vec<FieldPair>) -> Result<HeaderMap, Error> {
-    Ok(parse(fields, true)?.headers)
+pub(crate) fn trailers(
+    fields: Vec<FieldPair>,
+    header_value_whitespace: ReceivedHeaderValueWhitespace,
+) -> Result<HeaderMap, Error> {
+    Ok(parse(fields, true, header_value_whitespace)?.headers)
 }
 
 // Cursors make duplicate-field lookup linear. Ordinary traffic creates none.
@@ -550,6 +566,7 @@ pub(crate) struct SentFields {
     nominations: Option<HashSet<HeaderName>>,
     drop_host: bool,
     unchanged: bool,
+    header_value_whitespace: SentHeaderValueWhitespace,
 }
 
 impl SentFields {
@@ -558,7 +575,8 @@ impl SentFields {
     pub(crate) fn of(self, mut headers: HeaderMap) -> HeaderMap {
         if !self.unchanged {
             retain_sent_request_fields(&mut headers, self.drop_host, self.nominations);
-            trim_outer_whitespace(&mut headers);
+            // The encoder traced each field it trimmed.
+            record_trimmed_outer_whitespace(&mut headers, self.header_value_whitespace);
             normalize_outgoing_host(&mut headers);
         }
         headers
@@ -603,6 +621,7 @@ pub(crate) fn encode_request_fields<B>(
     id: u64,
     request: &Request<B>,
 ) -> Result<(Bytes, SentFields), Error> {
+    let header_value_whitespace = shared.config.header_value_whitespace.send;
     let nominations = outgoing_nominations(request.headers());
     validate_values(outgoing_fields(
         request.headers(),
@@ -779,8 +798,8 @@ pub(crate) fn encode_request_fields<B>(
         id,
         pseudo.chain(
             sent_request_fields(request.headers(), drop_host, nominations.as_ref())
-                .inspect(|(_, value)| {
-                    if !value.has_outer_whitespace() {
+                .inspect(|(name, value)| {
+                    if !value.has_outer_whitespace() || !header_value_whitespace.trims(name) {
                         sent.set(sent.get() + 1);
                     }
                 })
@@ -790,7 +809,7 @@ pub(crate) fn encode_request_fields<B>(
                     } else {
                         value
                     };
-                    let mut field = outgoing_field(name, value);
+                    let mut field = outgoing_field(name, value, header_value_whitespace);
                     field.preferences = encoding.as_mut().and_then(|cursor| cursor.header(name));
                     field
                 }),
@@ -811,6 +830,7 @@ pub(crate) fn encode_request_fields<B>(
             nominations,
             drop_host,
             unchanged,
+            header_value_whitespace,
         },
     ))
 }
@@ -850,7 +870,8 @@ pub(crate) fn encode_response<B>(
         .chain(
             outgoing_fields(response.headers(), Outgoing::Response, nominations.as_ref()).map(
                 |(name, value)| {
-                    let mut field = outgoing_field(name, value);
+                    let mut field =
+                        outgoing_field(name, value, shared.config.header_value_whitespace.send);
                     field.preferences = encoding.as_mut().and_then(|cursor| cursor.header(name));
                     field
                 },
@@ -937,7 +958,11 @@ mod tests {
                 .any(|name| name == "x-hop" || name == "connection")
         );
 
-        let received = trailers(fields(&[("early-data", "1"), ("x-checksum", "ok")])).unwrap();
+        let received = trailers(
+            fields(&[("early-data", "1"), ("x-checksum", "ok")]),
+            ReceivedHeaderValueWhitespace::Reject,
+        )
+        .unwrap();
         let sent = decode(
             crate::h3::stream::encode_trailers(
                 &shared(),
@@ -971,13 +996,15 @@ mod tests {
                 never_index: false,
             })
             .collect();
-        let error = parse(fields, false).err().unwrap();
+        let error = parse(fields, false, ReceivedHeaderValueWhitespace::Reject)
+            .err()
+            .unwrap();
         assert_eq!(error.code(), Code::H3_EXCESSIVE_LOAD);
         assert_eq!(error.scope(), ErrorScope::Stream);
     }
 
     #[test]
-    fn field_boundary_whitespace_is_refused_on_receive_and_trimmed_on_send() {
+    fn strict_receive_refuses_header_value_whitespace_and_send_trims_it() {
         for (value, trimmed) in [
             (" leading", "leading"),
             ("trailing ", "trailing"),
@@ -986,7 +1013,12 @@ mod tests {
             (" \t ", ""),
         ] {
             assert!(
-                parse(fields(&[("x-test", value)]), false).is_err(),
+                parse(
+                    fields(&[("x-test", value)]),
+                    false,
+                    ReceivedHeaderValueWhitespace::Reject
+                )
+                .is_err(),
                 "{value:?}"
             );
             let mut headers = HeaderMap::new();
@@ -1030,20 +1062,112 @@ mod tests {
             let received = response(decode(encode_response(&shared(), 0, &outgoing).unwrap()));
             assert_eq!(ordered(received.unwrap().headers()), expected, "{value:?}");
 
-            let received = trailers(decode(
-                encode_trailers(&shared(), 0, &headers, None).unwrap(),
-            ));
+            let received = trailers(
+                decode(encode_trailers(&shared(), 0, &headers, None).unwrap()),
+                ReceivedHeaderValueWhitespace::Reject,
+            );
             assert_eq!(ordered(&received.unwrap()), expected, "{value:?}");
         }
         for value in ["", "internal \t whitespace", "\"quoted\""] {
-            let parsed = parse(fields(&[("x-test", value)]), false).unwrap();
+            let parsed = parse(
+                fields(&[("x-test", value)]),
+                false,
+                ReceivedHeaderValueWhitespace::Reject,
+            )
+            .unwrap();
             validate_outgoing(&parsed.headers, Outgoing::Response).unwrap();
             validate_outgoing_trailers(&parsed.headers, None).unwrap();
         }
         for value in ["nul\0byte", "new\nline", "carriage\rreturn"] {
-            assert!(parse(fields(&[("x-test", value)]), false).is_err());
-            assert!(parse(fields(&[(":path", value)]), false).is_err());
+            assert!(
+                parse(
+                    fields(&[("x-test", value)]),
+                    false,
+                    ReceivedHeaderValueWhitespace::Reject
+                )
+                .is_err()
+            );
+            assert!(
+                parse(
+                    fields(&[(":path", value)]),
+                    false,
+                    ReceivedHeaderValueWhitespace::Reject
+                )
+                .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn permissive_header_value_whitespace_keeps_every_other_field_check() {
+        for policy in [
+            ReceivedHeaderValueWhitespace::Trim,
+            ReceivedHeaderValueWhitespace::Preserve,
+        ] {
+            assert!(parse(fields(&[(":path", "/a ")]), false, policy).is_err());
+            for (name, value) in [
+                ("connection", " close"),
+                ("transfer-encoding", "chunked "),
+                ("te", " gzip"),
+                ("x-a", " v\0"),
+                ("x-a", "\nv "),
+                ("X-A", " v"),
+            ] {
+                assert!(
+                    parse(fields(&[(name, value)]), false, policy).is_err(),
+                    "{policy:?} {name} {value:?}"
+                );
+            }
+            let parsed = parse(
+                fields(&[
+                    ("te", " trailers\t"),
+                    ("content-length", "0 "),
+                    ("host", " example.com"),
+                ]),
+                false,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(parsed.headers["te"], "trailers");
+            assert_eq!(parsed.headers["content-length"], "0");
+            assert_eq!(parsed.headers["host"], "example.com");
+        }
+    }
+
+    #[test]
+    fn preserving_sent_header_value_whitespace_still_trims_framing_and_routing_fields() {
+        let shared = crate::h3::connection::Shared::new(
+            crate::h3::connection::Config {
+                header_value_whitespace:
+                    rama_http_types::proto::HeaderValueWhitespacePolicy::PRESERVE,
+                ..Default::default()
+            },
+            crate::h3::control::Role::Client,
+            Default::default(),
+        )
+        .unwrap();
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/")
+            .header("content-length", " 0 ")
+            .header("x-a", "\tv ")
+            .body(())
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("te", HeaderValue::from_static("trailers"));
+        let (encoded, sent) = encode_request_fields(&shared, 0, &request).unwrap();
+        let received = request_head(
+            decode(encoded),
+            false,
+            ReceivedHeaderValueWhitespace::Preserve,
+        )
+        .unwrap();
+        assert_eq!(received.headers()["content-length"], "0");
+        assert_eq!(received.headers()["x-a"], "\tv ");
+        let recorded = sent.of(request.headers().clone());
+        assert_eq!(recorded["content-length"], "0");
+        assert_eq!(recorded["x-a"], "\tv ");
     }
 
     #[test]
@@ -1249,7 +1373,7 @@ mod tests {
         );
 
         // A relay forwards `set-cookie` trailers as received.
-        let trailers = trailers(regular.clone()).unwrap();
+        let trailers = trailers(regular.clone(), ReceivedHeaderValueWhitespace::Reject).unwrap();
         assert_eq!(
             decode(
                 crate::h3::stream::encode_trailers(
@@ -1502,7 +1626,13 @@ mod tests {
         let head = frame::Head::parse(&wire[..9]).unwrap();
         let (mut frame, mut payload) = frame::Headers::load(head, wire.split_off(9)).unwrap();
         frame
-            .load_hpack(&mut payload, 4096, 64, &mut hpack::Decoder::new(4096))
+            .load_hpack(
+                &mut payload,
+                4096,
+                64,
+                &mut hpack::Decoder::new(4096),
+                ReceivedHeaderValueWhitespace::Reject,
+            )
             .unwrap();
         let (pseudo, headers) = frame.into_parts();
         let mut forwarded = self::request(fields(&[
@@ -1593,15 +1723,22 @@ mod tests {
             "upgrade",
         ] {
             response(fields(&[(":status", "200"), (name, "x")])).unwrap_err();
-            trailers(fields(&[(name, "x")])).unwrap_err();
+            trailers(
+                fields(&[(name, "x")]),
+                ReceivedHeaderValueWhitespace::Reject,
+            )
+            .unwrap_err();
         }
         // Fields that frame or route a message are dropped from trailers, as on HTTP/1.1.
-        let kept = trailers(fields(&[
-            ("content-length", "0"),
-            ("host", "other.example"),
-            ("te", "trailers"),
-            ("x-checksum", "abc"),
-        ]))
+        let kept = trailers(
+            fields(&[
+                ("content-length", "0"),
+                ("host", "other.example"),
+                ("te", "trailers"),
+                ("x-checksum", "abc"),
+            ]),
+            ReceivedHeaderValueWhitespace::Reject,
+        )
         .unwrap();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept["x-checksum"], "abc");
@@ -1611,10 +1748,15 @@ mod tests {
             fields(&[(":status", "200"), ("content-length", "invalid")]),
             true,
             Extensions::new(),
+            ReceivedHeaderValueWhitespace::Reject,
         )
         .unwrap();
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "invalid");
-        trailers(fields(&[("x-checksum", "abc")])).unwrap();
+        trailers(
+            fields(&[("x-checksum", "abc")]),
+            ReceivedHeaderValueWhitespace::Reject,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1625,6 +1767,7 @@ mod tests {
                     fields(&[(":status", status), ("content-length", length)]),
                     true,
                     Extensions::new(),
+                    ReceivedHeaderValueWhitespace::Reject,
                 )
                 .unwrap_or_else(|error| panic!("CONNECT {status} CL={length}: {error:?}"));
                 assert_eq!(response.headers()[header::CONTENT_LENGTH], length);
@@ -1637,6 +1780,7 @@ mod tests {
                 fields(&[(":status", status), ("content-length", length)]),
                 connect,
                 Extensions::new(),
+                ReceivedHeaderValueWhitespace::Reject,
             )
             .unwrap_err();
         }
@@ -1644,6 +1788,7 @@ mod tests {
             fields(&[(":status", "403"), ("content-length", "5")]),
             true,
             Extensions::new(),
+            ReceivedHeaderValueWhitespace::Reject,
         )
         .unwrap();
         assert_eq!(refused.headers()[header::CONTENT_LENGTH], "5");
@@ -1662,10 +1807,11 @@ mod tests {
             ])
         };
         for length in ["0", "5"] {
-            let request = request_head(head(length), true).unwrap();
+            let request =
+                request_head(head(length), true, ReceivedHeaderValueWhitespace::Reject).unwrap();
             assert_eq!(request.headers()[header::CONTENT_LENGTH], length);
         }
-        request_head(head("invalid"), true).unwrap_err();
+        request_head(head("invalid"), true, ReceivedHeaderValueWhitespace::Reject).unwrap_err();
     }
 
     #[test]
@@ -1691,11 +1837,17 @@ mod tests {
             (":path", "/chat"),
             (":protocol", "websocket"),
         ];
-        request_head(fields(&extended_connect), true).unwrap();
+        request_head(
+            fields(&extended_connect),
+            true,
+            ReceivedHeaderValueWhitespace::Reject,
+        )
+        .unwrap();
         for (index, &field) in extended_connect.iter().enumerate() {
             let mut head = extended_connect.to_vec();
             head.insert(index + 1, field);
-            let error = request_head(fields(&head), true).unwrap_err();
+            let error = request_head(fields(&head), true, ReceivedHeaderValueWhitespace::Reject)
+                .unwrap_err();
             assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{}", field.0);
             assert_eq!(error.scope(), ErrorScope::Stream);
         }
@@ -1705,7 +1857,8 @@ mod tests {
         assert_eq!(error.scope(), ErrorScope::Stream);
 
         for field in extended_connect.into_iter().chain([(":status", "200")]) {
-            let error = trailers(fields(&[field])).unwrap_err();
+            let error =
+                trailers(fields(&[field]), ReceivedHeaderValueWhitespace::Reject).unwrap_err();
             assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{}", field.0);
             assert_eq!(error.scope(), ErrorScope::Stream);
         }
@@ -2035,7 +2188,8 @@ mod tests {
                 (":path", "/"),
             ];
             head.extend(hosts.iter().map(|host| ("host", *host)));
-            let received = request_head(fields(&head), true).unwrap();
+            let received =
+                request_head(fields(&head), true, ReceivedHeaderValueWhitespace::Reject).unwrap();
             let received_hosts: Vec<_> = received.headers().get_all(header::HOST).iter().collect();
             assert_eq!(received_hosts, ["example.com"], "{hosts:?}");
         }
@@ -2048,6 +2202,7 @@ mod tests {
                 ("host", "bad host"),
             ]),
             true,
+            ReceivedHeaderValueWhitespace::Reject,
         )
         .unwrap();
         assert!(received.uri().authority().is_none());
@@ -2119,7 +2274,12 @@ mod tests {
                     h3_fields.extend(authority.map(|authority| (":authority", authority)));
                     h3_fields.push((":path", path));
                     h3_fields.extend(protocol.map(|protocol| (":protocol", protocol)));
-                    request_head(fields(&h3_fields), true).unwrap()
+                    request_head(
+                        fields(&h3_fields),
+                        true,
+                        ReceivedHeaderValueWhitespace::Reject,
+                    )
+                    .unwrap()
                 };
                 let h2 = || {
                     let pseudo = frame::Pseudo {
@@ -2157,7 +2317,8 @@ mod tests {
                         authority.map(str::as_bytes),
                         "{version} {case} h3"
                     );
-                    let again = request_head(sent, true).unwrap();
+                    let again =
+                        request_head(sent, true, ReceivedHeaderValueWhitespace::Reject).unwrap();
                     assert_eq!(again.uri(), received.uri(), "{version} {case} h3");
 
                     let uri = received.uri().clone();
@@ -2298,7 +2459,7 @@ mod tests {
                 Some(wire_scheme.as_bytes()),
                 "h3 {case}"
             );
-            let h3 = request_head(sent, true).unwrap();
+            let h3 = request_head(sent, true, ReceivedHeaderValueWhitespace::Reject).unwrap();
 
             let (frame, _) = crate::h2::client::Peer::convert_send_message(
                 StreamId::from(1),
@@ -2691,6 +2852,7 @@ mod tests {
                     },
                 ],
                 true,
+                ReceivedHeaderValueWhitespace::Reject,
             )
             .ok()
             .map(|request| request.uri().to_string());
@@ -2845,7 +3007,9 @@ mod tests {
                     (":path", "*"),
                 ];
                 head.extend(hosts.iter().map(|host| ("host", *host)));
-                let received = request_head(fields(&head), true).unwrap();
+                let received =
+                    request_head(fields(&head), true, ReceivedHeaderValueWhitespace::Reject)
+                        .unwrap();
                 let received_hosts: Vec<_> =
                     received.headers().get_all(header::HOST).iter().collect();
                 assert_eq!(
@@ -2874,7 +3038,7 @@ mod tests {
             ("host", "other.example"),
         ]);
         head[2].never_index = true;
-        let received = request_head(head, true).unwrap();
+        let received = request_head(head, true, ReceivedHeaderValueWhitespace::Reject).unwrap();
         assert!(received.headers()[header::HOST].is_sensitive());
     }
 
@@ -2890,7 +3054,7 @@ mod tests {
                 ("host", "public.example"),
             ]);
             head[2].never_index = true;
-            request_head(head, true).unwrap()
+            request_head(head, true, ReceivedHeaderValueWhitespace::Reject).unwrap()
         };
         let h2 = {
             let mut pseudo = frame::Pseudo::request(
@@ -3056,7 +3220,12 @@ mod tests {
             (":authority", "proxy.example:4443"),
             (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
         ];
-        let req = request_head(fields(&extended), true).unwrap();
+        let req = request_head(
+            fields(&extended),
+            true,
+            ReceivedHeaderValueWhitespace::Reject,
+        )
+        .unwrap();
         assert_eq!(
             req.extensions().get_ref::<ext::Protocol>(),
             Some(&ext::Protocol::from_static("connect-udp"))
@@ -3067,7 +3236,13 @@ mod tests {
         );
         // Not advertised: malformed (RFC 8441 §3), never an ordinary tunnel.
         assert_eq!(
-            request_head(fields(&extended), false).unwrap_err().code(),
+            request_head(
+                fields(&extended),
+                false,
+                ReceivedHeaderValueWhitespace::Reject
+            )
+            .unwrap_err()
+            .code(),
             Code::H3_MESSAGE_ERROR
         );
         for missing in [":scheme", ":path"] {
@@ -3076,7 +3251,7 @@ mod tests {
                 .copied()
                 .filter(|(name, _)| *name != missing)
                 .collect();
-            request_head(fields(&input), true).unwrap_err();
+            request_head(fields(&input), true, ReceivedHeaderValueWhitespace::Reject).unwrap_err();
         }
         for (name, value) in [
             (":method", "GET"),
@@ -3093,11 +3268,16 @@ mod tests {
                     }
                 })
                 .collect();
-            request_head(fields(&input), true).unwrap_err();
+            request_head(fields(&input), true, ReceivedHeaderValueWhitespace::Reject).unwrap_err();
         }
         let mut duplicate = extended.to_vec();
         duplicate.insert(2, (":protocol", "websocket"));
-        request_head(fields(&duplicate), true).unwrap_err();
+        request_head(
+            fields(&duplicate),
+            true,
+            ReceivedHeaderValueWhitespace::Reject,
+        )
+        .unwrap_err();
     }
 
     #[test]
@@ -3119,7 +3299,7 @@ mod tests {
                 (":protocol", "websocket"),
             ])
         );
-        let decoded = request_head(output, true).unwrap();
+        let decoded = request_head(output, true, ReceivedHeaderValueWhitespace::Reject).unwrap();
         assert_eq!(decoded.uri(), request.uri());
         // A forwarded request keeps the received pseudo-header order.
         let reordered = request_head(
@@ -3131,6 +3311,7 @@ mod tests {
                 (":authority", "example.com"),
             ]),
             true,
+            ReceivedHeaderValueWhitespace::Reject,
         )
         .unwrap();
         let output = decode(encode_request(&shared(), 0, &reordered).unwrap());
@@ -3185,7 +3366,8 @@ mod tests {
                 (":authority", "example.com"),
                 (":path", "/chat"),
             ];
-            let received = request_head(fields(&head), true).unwrap();
+            let received =
+                request_head(fields(&head), true, ReceivedHeaderValueWhitespace::Reject).unwrap();
             assert_eq!(
                 received.uri().scheme_str(),
                 Some(carried),
@@ -3193,7 +3375,9 @@ mod tests {
             );
             let sent = decode(encode_request(&shared(), 0, &received).unwrap());
             assert_eq!(
-                request_head(sent, true).unwrap().uri(),
+                request_head(sent, true, ReceivedHeaderValueWhitespace::Reject)
+                    .unwrap()
+                    .uri(),
                 received.uri(),
                 "{protocol} {scheme}"
             );
@@ -3227,7 +3411,8 @@ mod tests {
                 !output.iter().any(|field| field.name == ":authority"),
                 "{uri}"
             );
-            let decoded = request_head(output, true).unwrap();
+            let decoded =
+                request_head(output, true, ReceivedHeaderValueWhitespace::Reject).unwrap();
             assert_eq!(
                 decoded.uri().to_string(),
                 "https://example.com/chat",
@@ -3400,7 +3585,10 @@ mod tests {
         h3.extend(target.protocol.map(|protocol| (":protocol", protocol)));
         h3.extend(target.authority.map(|authority| (":authority", authority)));
         h3.extend(target.host.map(|host| ("host", host)));
-        received.push(("h3", request_head(fields(&h3), true).unwrap()));
+        received.push((
+            "h3",
+            request_head(fields(&h3), true, ReceivedHeaderValueWhitespace::Reject).unwrap(),
+        ));
         received
     }
 
@@ -3574,7 +3762,7 @@ mod tests {
         }));
         // The received fields fit; only the additional synthesized Host exceeds
         // capacity. It must reject this request without panicking the driver.
-        parse(input.clone(), false).unwrap();
+        parse(input.clone(), false, ReceivedHeaderValueWhitespace::Reject).unwrap();
         let error = request(input).unwrap_err();
         assert_eq!(error.code(), Code::H3_EXCESSIVE_LOAD);
         assert_eq!(error.scope(), ErrorScope::Stream);
@@ -3712,7 +3900,11 @@ mod tests {
                 Code::H3_MESSAGE_ERROR
             );
         }
-        trailers(fields(&[(":status", "200")])).unwrap_err();
+        trailers(
+            fields(&[(":status", "200")]),
+            ReceivedHeaderValueWhitespace::Reject,
+        )
+        .unwrap_err();
     }
 
     #[test]
@@ -4045,7 +4237,12 @@ mod tests {
         for name in ["host", "content-length"] {
             for value in ["a\rb", "a\0b", " leading", "trailing\t"] {
                 assert_eq!(
-                    trailers(fields(&[(name, value)])).unwrap_err().code(),
+                    trailers(
+                        fields(&[(name, value)]),
+                        ReceivedHeaderValueWhitespace::Reject
+                    )
+                    .unwrap_err()
+                    .code(),
                     Code::H3_MESSAGE_ERROR
                 );
             }
@@ -4080,7 +4277,7 @@ mod tests {
     }
 
     #[test]
-    fn outer_whitespace_of_field_values_is_trimmed_on_h1_and_malformed_on_h3() {
+    fn header_value_whitespace_is_trimmed_on_h1_and_malformed_on_strict_h3() {
         let (_, h1) = h1::receive("GET / HTTP/1.1\r\nHost: example.com\r\nx-a: \t v w \t\r\n\r\n");
         assert_eq!(h1["x-a"], "v w");
         for value in [" v", "v ", "\tv", "v\t"] {
@@ -4092,7 +4289,10 @@ mod tests {
                 ("x-a", value),
             ]));
             assert_eq!(h3.unwrap_err().code(), Code::H3_MESSAGE_ERROR, "{value:?}");
-            let h3_trailers = trailers(fields(&[("x-a", value)]));
+            let h3_trailers = trailers(
+                fields(&[("x-a", value)]),
+                ReceivedHeaderValueWhitespace::Reject,
+            );
             assert_eq!(
                 h3_trailers.unwrap_err().code(),
                 Code::H3_MESSAGE_ERROR,

@@ -27,7 +27,9 @@ use rama_http_types::{
     Method, Request, Response, StatusCode,
     header::{self, trailer::ForbiddenTrailers},
     proto::h2::frame::Settings,
-    proto::{ext::Protocol, h2::ext::ResetStream},
+    proto::{
+        HeaderValueWhitespacePolicy, SentHeaderValueWhitespace, ext::Protocol, h2::ext::ResetStream,
+    },
 };
 use rama_utils::octets::{kib_u32, mib_u32};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -84,6 +86,7 @@ pub(crate) struct Config {
     pub(crate) strict_connect_framing: bool,
     pub(crate) header_read_timeout: Option<HeaderReadTimeout>,
     pub(crate) idle_timeout: Option<IdleTimeout>,
+    pub(crate) header_value_whitespace: HeaderValueWhitespacePolicy,
 }
 
 impl Default for Config {
@@ -113,6 +116,7 @@ impl Default for Config {
             strict_connect_framing: false,
             header_read_timeout: Some(HeaderReadTimeout::default()),
             idle_timeout: Some(IdleTimeout::default()),
+            header_value_whitespace: HeaderValueWhitespacePolicy::DEFAULT,
         }
     }
 }
@@ -127,7 +131,8 @@ impl Config {
             .with_max_headers(self.max_headers)
             .maybe_with_refused_stream_budget(self.refused_stream_budget)
             .maybe_with_data_frame_budget(self.data_frame_budget)
-            .with_max_send_buffer_size(self.max_send_buffer_size);
+            .with_max_send_buffer_size(self.max_send_buffer_size)
+            .with_header_value_whitespace(self.header_value_whitespace);
 
         if let Some(max) = self.max_concurrent_streams {
             builder.set_max_concurrent_streams(max);
@@ -166,6 +171,8 @@ impl Config {
 struct ResponseOptions {
     /// Refuse, rather than drop, framing fields on a 2xx to CONNECT.
     strict_connect_framing: bool,
+    /// Whether sent field values keep their outer whitespace.
+    sent_header_value_whitespace: SentHeaderValueWhitespace,
 }
 
 pin_project! {
@@ -251,6 +258,7 @@ where
             service,
             options: ResponseOptions {
                 strict_connect_framing: config.strict_connect_framing,
+                sent_header_value_whitespace: config.header_value_whitespace.send,
             },
             close_pending: false,
             timer,
@@ -734,6 +742,7 @@ where
                     super::sanitize_outgoing_headers(
                         res.headers_mut(),
                         super::MessageKind::Response,
+                        me.options.sent_header_value_whitespace,
                     );
 
                     let method = if *me.is_head {
@@ -805,6 +814,7 @@ where
                                 body_tx,
                                 allowed_trailers,
                                 content_length,
+                                me.options.sent_header_value_whitespace,
                             ),
                         }
                     } else {

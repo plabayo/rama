@@ -1780,6 +1780,20 @@ impl HeaderName {
         self.inner.into()
     }
 
+    /// The same name in bytes of its own, never sharing a buffer it was parsed from.
+    pub(crate) fn detached(&self) -> Self {
+        match self.inner {
+            Repr::Standard(_) => self.clone(),
+            Repr::Custom(ref v) => {
+                // SAFETY: `ByteStr::from_utf8_unchecked` requires valid UTF-8; the bytes are
+                // a copy of a custom name, which is ASCII.
+                let name =
+                    unsafe { ByteStr::from_utf8_unchecked(Bytes::copy_from_slice(v.0.as_bytes())) };
+                Custom(name).into()
+            }
+        }
+    }
+
     #[inline]
     fn eq_str(&self, other: &str) -> bool {
         eq_ignore_ascii_case(self.as_ref(), other.as_bytes())

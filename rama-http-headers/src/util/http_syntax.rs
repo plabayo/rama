@@ -1,7 +1,10 @@
 use std::{borrow::Cow, iter, ops::Range};
 
 use rama_core::error::{BoxError, BoxErrorExt as _};
-use rama_utils::byte_set::{set_each, set_range};
+use rama_utils::{
+    byte_set::{set_each, set_range},
+    bytes::is_ows,
+};
 
 const QDTEXT_BYTES: [bool; 256] = set_each(
     set_range(
@@ -198,10 +201,7 @@ pub(crate) fn skip_quoted(input: &[u8], quote: usize) -> Option<usize> {
 }
 
 pub(crate) fn skip_ows(input: &[u8], cursor: &mut usize) {
-    while input
-        .get(*cursor)
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
+    while input.get(*cursor).is_some_and(|byte| is_ows(*byte)) {
         *cursor = cursor.saturating_add(1);
     }
 }

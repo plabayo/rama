@@ -12,6 +12,7 @@ mod early_response;
 mod extended_connect;
 mod fairness;
 mod framing;
+mod header_value_whitespace;
 mod informational;
 mod insertion;
 mod loss;

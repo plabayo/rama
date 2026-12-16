@@ -12,6 +12,8 @@ use rama_http_types::{
     },
 };
 
+use rama_utils::bytes::starts_with_ows;
+
 use crate::{
     codec::{DEFAULT_MAX_HEADERS, HeaderSlot},
     message::Response as IcapResponse,
@@ -199,7 +201,7 @@ fn proxy_header_slot_count(head: &[u8]) -> Option<usize> {
         if line.is_empty() {
             break;
         }
-        if matches!(line.first(), Some(b' ' | b'\t')) {
+        if starts_with_ows(line) {
             continue;
         }
         count += 1;

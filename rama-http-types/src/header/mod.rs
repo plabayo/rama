@@ -94,8 +94,13 @@ pub use self::{
     name::{
         HeaderName, InvalidHeaderName, LowercaseHeaderName, OriginalHeaderName, StandardHeader,
     },
-    value::{HeaderValue, InvalidHeaderValue, ToStrError, is_valid_h2_h3_field_value},
+    value::{
+        H2_H3_VALIDATED_HEADERS, HeaderValue, InvalidHeaderValue, ToStrError,
+        is_h2_h3_validated_header, is_valid_h2_h3_field_value,
+    },
 };
+
+pub(crate) use self::value::has_outer_whitespace;
 
 // Use header name constants
 #[rustfmt::skip]

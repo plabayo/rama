@@ -200,7 +200,11 @@ impl Shared {
         let explicit_authority = fields
             .iter()
             .any(|field| field.name.as_ref() == b":authority" && !field.value.is_empty());
-        let request = headers::request_head(fields.clone(), false)?;
+        let request = headers::request_head(
+            fields.clone(),
+            false,
+            self.config.header_value_whitespace.receive,
+        )?;
         let valid = explicit_authority
             && matches!(*request.method(), Method::GET | Method::HEAD)
             && headers::content_length(request.headers())?.is_none_or(|length| length == 0)
@@ -419,8 +423,13 @@ impl Push {
         let mut informational_seen = 0;
         loop {
             let fields = self.reader.headers().await?;
-            let response = headers::response_for_method(fields, false, Extensions::new())
-                .map_err(|error| self.reader.reject(error.remote()))?;
+            let response = headers::response_for_method(
+                fields,
+                false,
+                Extensions::new(),
+                self.reader.shared.config.header_value_whitespace.receive,
+            )
+            .map_err(|error| self.reader.reject(error.remote()))?;
             response.extensions().insert(self.priority_handle());
             if response.status().is_informational() {
                 self.reader.admit_informational(&mut informational_seen)?;

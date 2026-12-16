@@ -1,15 +1,12 @@
+use crate::bytes;
+
 /// Trim HTTP optional whitespace (SP and HTAB, RFC 9110 §5.6.3), see [`crate::bytes::trim_ows`].
 #[must_use]
 pub fn trim_ows(value: &str) -> &str {
-    let bytes = value.as_bytes();
-    let start = bytes
-        .iter()
-        .position(|byte| !matches!(byte, b' ' | b'\t'))
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|byte| !matches!(byte, b' ' | b'\t'))
-        .map_or(start, |last| last.saturating_add(1));
+    let octets = value.as_bytes();
+    let rest = bytes::trim_ows_start(octets);
+    let start = octets.len() - rest.len();
+    let end = start + bytes::trim_ows_end(rest).len();
     // SP and HTAB are ASCII, so both cuts are char boundaries
     value.get(start..end).unwrap_or_default()
 }

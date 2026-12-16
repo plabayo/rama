@@ -160,6 +160,7 @@ use rama_http_types::{
     conn::H2SettingsLimits,
     header,
     proto::{
+        HeaderValueWhitespacePolicy,
         ext::Protocol,
         h2::{
             PseudoHeader, PseudoHeaderOrder, PseudoHeaderSensitivity,
@@ -370,6 +371,9 @@ pub struct Builder {
 
     /// Fields a received header block may hold.
     max_headers: usize,
+
+    /// How outer SP and HTAB of regular field values are handled.
+    header_value_whitespace: HeaderValueWhitespacePolicy,
 
     /// Maximum number of locally reset streams to keep at a time.
     reset_stream_max: Option<usize>,
@@ -793,6 +797,7 @@ impl Builder {
         Self {
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             max_headers: DEFAULT_MAX_HEADERS,
+            header_value_whitespace: HeaderValueWhitespacePolicy::DEFAULT,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: None,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
@@ -1143,6 +1148,19 @@ impl Builder {
         /// ```
         pub fn initial_max_send_streams(mut self, initial: usize) -> Self {
             self.initial_max_send_streams = initial;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Sets how outer SP and HTAB of regular field values are handled, received and sent.
+        ///
+        /// With [`SentHeaderValueWhitespace::Trim`](rama_http_types::proto::SentHeaderValueWhitespace::Trim),
+        /// the default, values sent with outer whitespace
+        /// fail the send: this low-level API leaves trimming them to its caller.
+        /// See [`HeaderValueWhitespacePolicy`] for the deviation from RFC 9113 it allows.
+        pub fn header_value_whitespace(mut self, policy: HeaderValueWhitespacePolicy) -> Self {
+            self.header_value_whitespace = policy;
             self
         }
     }
@@ -1730,6 +1748,7 @@ where
             codec.set_max_recv_header_list_size(max as usize);
         }
         codec.set_max_recv_headers(builder.max_headers);
+        codec.set_received_header_value_whitespace(builder.header_value_whitespace.receive);
 
         // Send initial settings frame
         let advertised = advertised.unwrap_or_else(|| initial_settings.clone());
@@ -1752,6 +1771,7 @@ where
                 next_stream_id,
                 initial_max_send_streams: builder.initial_max_send_streams,
                 refuse_push_promises: builder.refuse_push_promises,
+                sent_header_value_whitespace: builder.header_value_whitespace.send,
                 max_send_buffer_size: builder.max_send_buffer_size,
                 reset_stream_duration: builder.reset_stream_duration,
                 reset_stream_max: builder.reset_stream_max,

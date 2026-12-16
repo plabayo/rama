@@ -126,7 +126,8 @@ impl<R: RecvStream> Body<R> {
                     let id = self.reader.id;
                     let push = self.reader.push_id;
                     self.trailers = Some(Box::pin(async move {
-                        headers::trailers(shared.decode_for_stream(id, push, bytes).await?)
+                        let fields = shared.decode_for_stream(id, push, bytes).await?;
+                        headers::trailers(fields, shared.config.header_value_whitespace.receive)
                             .map_err(Error::remote)
                     }));
                     return self.poll_inner(cx);

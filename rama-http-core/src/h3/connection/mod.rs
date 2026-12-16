@@ -22,6 +22,7 @@ use rama_http::{
     datagram::{NativeRecvError, ViolationPolicy},
     headers::Priority,
 };
+use rama_http_types::proto::HeaderValueWhitespacePolicy;
 use rama_http_types::proto::h3::{
     Code, FrameHeader, FrameType, Setting, SettingId, Settings, StreamType, VarInt, VarIntDecoder,
     control::ClientControlPreferences,
@@ -188,6 +189,9 @@ pub struct Config {
     /// Reject, rather than drop, `Content-Length` or `Transfer-Encoding` on a successful response to CONNECT,
     /// which RFC 9110 §9.3.6 forbids as a tunnel follows the response.
     pub strict_connect_framing: bool,
+    /// How outer SP and HTAB of regular field values are handled, received and sent.
+    /// Defaults to [`HeaderValueWhitespacePolicy::DEFAULT`].
+    pub header_value_whitespace: HeaderValueWhitespacePolicy,
     /// Where each connection records the datagrams it dropped; `None`, the default, records
     /// nothing.
     #[cfg(feature = "opentelemetry")]
@@ -222,6 +226,7 @@ impl Default for Config {
             extended_connect: false,
             datagrams: Some(DatagramConfig::default()),
             strict_connect_framing: false,
+            header_value_whitespace: HeaderValueWhitespacePolicy::DEFAULT,
             #[cfg(feature = "opentelemetry")]
             metrics: None,
         }

@@ -19,7 +19,10 @@ use rama_core::{
 };
 use rama_http_types::{
     Body, Request, Response,
-    proto::h3::{Code, FrameHeader, FrameType, StreamType},
+    proto::{
+        HeaderValueWhitespacePolicy,
+        h3::{Code, FrameHeader, FrameType, StreamType},
+    },
 };
 use rama_net::uri::Uri;
 use rama_quic::{Connection as QuicConnection, ConnectionError, RecvStream};
@@ -120,7 +123,11 @@ async fn answered_status(recv: &mut RecvStream) -> Option<Box<str>> {
 #[tokio::test(start_paused = true)]
 async fn malformed_requests_are_answered_with_400() {
     timeout(LIMIT, async {
-        let (pair, mut server) = raw_peer(None, Config::default()).await;
+        let config = Config {
+            header_value_whitespace: HeaderValueWhitespacePolicy::STRICT,
+            ..Config::default()
+        };
+        let (pair, mut server) = raw_peer(None, config).await;
         let with = |name, value| {
             let mut fields = VALID_HEAD.to_vec();
             fields.push((name, value));

@@ -241,10 +241,16 @@ impl Table {
                 continue;
             }
 
+            // That entry may be evicted below; its name, in bytes of its own, is kept.
+            let entry_name = match &self.slots[real_idx].header {
+                Header::Field { name, .. } if name.standard().is_none() => Some(name.clone()),
+                _ => None,
+            };
+
             self.update_size(header.len(), Some(index));
 
             // Insert the new header
-            self.insert(header, hash);
+            self.insert(header, hash, entry_name);
 
             // Recompute real_idx as it just changed.
             let new_real_idx = index.wrapping_add(self.inserted);
@@ -309,7 +315,7 @@ impl Table {
 
         debug_assert!(self.assert_valid_state("after update"));
 
-        self.insert(header, hash);
+        self.insert(header, hash, None);
 
         let pos_idx = 0usize.wrapping_sub(self.inserted);
 
@@ -341,12 +347,12 @@ impl Table {
         }
     }
 
-    fn insert(&mut self, header: Header, hash: HashValue) {
+    fn insert(&mut self, header: Header, hash: HashValue, entry_name: Option<header::HeaderName>) {
         self.inserted = self.inserted.wrapping_add(1);
 
         self.slots.push_front(Slot {
             hash,
-            header,
+            header: owned(header, entry_name),
             next: None,
         });
     }
@@ -675,6 +681,33 @@ fn hash_header(header: &Header) -> HashValue {
     let mut h = FnvHasher::default();
     header.name().hash(&mut h);
     HashValue((h.finish() & MASK) as usize)
+}
+
+/// An entry outlives the message it came from, which may share the block it was decoded
+/// from: the table keeps bytes of its own, as the decoder's table does. `entry_name` is the
+/// name of an entry the table holds already, shared when spelled the same.
+fn owned(header: Header, entry_name: Option<header::HeaderName>) -> Header {
+    match header {
+        Header::Field { name, value } => {
+            let copy = if value.is_self_contained() {
+                value
+            } else {
+                value.detached()
+            };
+            // A custom name may share the buffer it was parsed from too; standard ones are static.
+            let name = if name.standard().is_some() {
+                name
+            } else if let Some(entry_name) =
+                entry_name.filter(|entry_name| entry_name.as_str() == name.as_str())
+            {
+                entry_name
+            } else {
+                name.detached()
+            };
+            Header::Field { name, value: copy }
+        }
+        other => other.detached(),
+    }
 }
 
 /// Checks the static table for the header. If found, returns the index and a

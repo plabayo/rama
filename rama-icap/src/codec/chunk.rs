@@ -2,11 +2,12 @@ use core::fmt;
 
 use rama_utils::{
     byte_set::{is_http_tchar, is_http_token},
+    bytes::is_ows,
     octets::kib,
 };
 
 use crate::{
-    byte_sets::{is_field_value_byte, is_horizontal_whitespace_byte, is_quoted_text_byte},
+    byte_sets::{is_field_value_byte, is_quoted_text_byte},
     proto::chunk_extension,
 };
 
@@ -365,10 +366,7 @@ fn parse_chunk_line_inner(src: &[u8]) -> Result<ParseStatus<ChunkLine<'_>>, Inva
     }
     let size = parse_hex(&line[..digit_end])?;
     let mut extension_start = digit_end;
-    while line
-        .get(extension_start)
-        .is_some_and(|byte| is_horizontal_whitespace_byte(*byte))
-    {
+    while line.get(extension_start).is_some_and(|byte| is_ows(*byte)) {
         extension_start += 1;
     }
     let extensions = ChunkExtensions::new(&line[extension_start..])?;
@@ -599,10 +597,7 @@ fn valid_extension_value(value: &[u8]) -> bool {
 }
 
 fn skip_whitespace(value: &[u8], mut offset: usize) -> usize {
-    while value
-        .get(offset)
-        .is_some_and(|byte| is_horizontal_whitespace_byte(*byte))
-    {
+    while value.get(offset).is_some_and(|byte| is_ows(*byte)) {
         offset += 1;
     }
     offset

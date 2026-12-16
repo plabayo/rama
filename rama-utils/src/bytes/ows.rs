@@ -3,6 +3,27 @@
 //! Unlike [`slice::trim_ascii`], only SP and HTAB are trimmed: CR, LF and other
 //! control bytes stay, so a later field-value check can still reject them.
 
+/// Whether `byte` is OWS (SP or HTAB).
+#[inline]
+#[must_use]
+pub const fn is_ows(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+/// Whether `bytes` starts with OWS (SP or HTAB).
+#[inline]
+#[must_use]
+pub const fn starts_with_ows(bytes: &[u8]) -> bool {
+    matches!(bytes, [b' ' | b'\t', ..])
+}
+
+/// Whether `bytes` ends with OWS (SP or HTAB).
+#[inline]
+#[must_use]
+pub const fn ends_with_ows(bytes: &[u8]) -> bool {
+    matches!(bytes, [.., b' ' | b'\t'])
+}
+
 /// Trim leading and trailing OWS (SP and HTAB).
 #[must_use]
 pub const fn trim_ows(bytes: &[u8]) -> &[u8] {
@@ -61,6 +82,17 @@ mod tests {
             assert_eq!(trim_ows(input), both, "{input:?}");
             assert_eq!(trim_ows_start(input), start, "{input:?}");
             assert_eq!(trim_ows_end(input), end, "{input:?}");
+            assert_eq!(starts_with_ows(input), start.len() != input.len());
+            assert_eq!(ends_with_ows(input), end.len() != input.len());
+        }
+    }
+
+    #[test]
+    fn ows_bytes_are_the_ones_trimmed() {
+        for byte in 0..=u8::MAX {
+            assert_eq!(is_ows(byte), trim_ows(&[byte]).is_empty(), "{byte:#04x}");
+            assert_eq!(starts_with_ows(&[byte, b'a']), is_ows(byte));
+            assert_eq!(ends_with_ows(&[b'a', byte]), is_ows(byte));
         }
     }
 }

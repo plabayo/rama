@@ -13,7 +13,7 @@ use super::Boundary;
 use memchr::{memchr, memmem, memrchr};
 use rama_core::bytes::{Buf as _, Bytes, BytesMut};
 use rama_http_types::{HeaderMap, HeaderName, HeaderValue};
-use rama_utils::octets::kib;
+use rama_utils::{bytes::trim_ows, octets::kib};
 use std::{fmt, mem};
 
 /// Upper bound for the header block of a single part.
@@ -380,17 +380,8 @@ fn parse_headers(mut block: &[u8]) -> Result<HeaderMap, ParseError> {
         let name =
             HeaderName::from_bytes(&line[..colon]).map_err(|_e| ParseError::InvalidHeaders)?;
         // Only SP/HTAB are padding; keep other controls for validation.
-        let value = &line[colon + 1..];
-        let start = value
-            .iter()
-            .position(|byte| !matches!(byte, b' ' | b'\t'))
-            .unwrap_or(value.len());
-        let end = value
-            .iter()
-            .rposition(|byte| !matches!(byte, b' ' | b'\t'))
-            .map_or(start, |at| at + 1);
-        let value =
-            HeaderValue::from_bytes(&value[start..end]).map_err(|_e| ParseError::InvalidHeaders)?;
+        let value = HeaderValue::from_bytes(trim_ows(&line[colon + 1..]))
+            .map_err(|_e| ParseError::InvalidHeaders)?;
         headers.append(name, value);
     }
     Ok(headers)

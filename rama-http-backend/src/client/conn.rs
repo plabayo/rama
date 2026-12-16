@@ -24,7 +24,10 @@ use rama_http_types::{
     conn::{
         FallbackHttpVersion, H2ClientContextParams, Http1ClientContextParams, TargetHttpVersion,
     },
-    proto::h2::{PseudoHeaderOrder, alt_svc::AltSvcObserverExtension},
+    proto::{
+        HeaderValueWhitespacePolicy,
+        h2::{PseudoHeaderOrder, alt_svc::AltSvcObserverExtension},
+    },
 };
 use rama_net::client::{
     ConnectionError, ConnectionErrorKind, ConnectorService, EstablishedClientConnection,
@@ -54,8 +57,8 @@ use std::{error::Error as StdError, marker::PhantomData};
 /// and else from those of its transport, so a proxy or gateway can set it per request or per
 /// egress connection; [`HttpConnector::with_max_informational_responses`] sets it for every
 /// connection of a connector that finds neither. Without any of them each protocol applies
-/// its own default of 1024.
-#[derive(Debug, Clone, Copy, Extension)]
+/// its own default of 1024. A pooled connection only serves inputs with the same value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Extension)]
 #[extension(tags(http))]
 pub struct MaxInformationalResponses(pub usize);
 
@@ -71,16 +74,19 @@ pub struct MaxInformationalResponses(pub usize);
 /// from its transport, else from [`HttpConnector::with_refused_stream_budget`]. Without
 /// any of them a connection tolerates a burst of 1000 such streams regained at 33 per
 /// second. HTTP/1 ends its connection with such a request.
-#[derive(Debug, Clone, Copy, Extension)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Extension)]
 #[extension(tags(http))]
 pub struct RefusedStreamBudget(pub Option<RateBudget>);
 
-/// The limits a client connection puts on the responses of its origin, each as the
-/// extension that set it, if any.
+/// The limits a client connection puts on the responses of its origin and how it handles
+/// outer whitespace of field values, each as the extension that set it, if any.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResponseLimits {
     max_informational_responses: Option<MaxInformationalResponses>,
     refused_stream_budget: Option<RefusedStreamBudget>,
+    header_value_whitespace: Option<HeaderValueWhitespacePolicy>,
+    /// Whether only the transport, not the input, sets the outer whitespace policy.
+    header_value_whitespace_from_transport: bool,
 }
 
 impl ResponseLimits {
@@ -88,6 +94,15 @@ impl ResponseLimits {
     pub(crate) const UNSET: Self = Self {
         max_informational_responses: None,
         refused_stream_budget: None,
+        header_value_whitespace: None,
+        header_value_whitespace_from_transport: false,
+    };
+
+    /// [`Self::UNSET`] for a relay's egress connection: its transport sets the outer
+    /// whitespace policy, as the forwarded input only carries what its ingress set.
+    pub(crate) const RELAY_EGRESS: Self = Self {
+        header_value_whitespace_from_transport: true,
+        ..Self::UNSET
     };
 
     /// The limits of a connection opened by an input with extensions `input`, if any, on a
@@ -99,6 +114,12 @@ impl ResponseLimits {
                 .or(self.max_informational_responses),
             refused_stream_budget: resolve_extension(input, transport)
                 .or(self.refused_stream_budget),
+            header_value_whitespace: resolve_extension(
+                input.filter(|_| !self.header_value_whitespace_from_transport),
+                transport,
+            )
+            .or(self.header_value_whitespace),
+            header_value_whitespace_from_transport: self.header_value_whitespace_from_transport,
         }
     }
 
@@ -115,6 +136,10 @@ impl ResponseLimits {
         if let Some(budget) = self.refused_stream_budget {
             builder.maybe_set_refused_stream_budget(budget.0);
         }
+        // The connector builds this builder afresh: it sets no policy of its own.
+        if let Some(policy) = self.header_value_whitespace {
+            builder.set_header_value_whitespace(policy);
+        }
     }
 
     #[cfg(feature = "quic")]
@@ -124,6 +149,9 @@ impl ResponseLimits {
         }
         if let Some(budget) = self.refused_stream_budget {
             config.refused_stream_budget = budget.0;
+        }
+        if let Some(policy) = self.header_value_whitespace {
+            config.header_value_whitespace = policy;
         }
     }
 }
@@ -512,6 +540,17 @@ impl<S, Body> HttpConnector<S, Body> {
         }
     }
 
+    generate_set_and_with! {
+        /// How the HTTP/2 and HTTP/3 connections this connector establishes handle outer SP
+        /// and HTAB of header values, unless the input or its transport carries a
+        /// [`HeaderValueWhitespacePolicy`]. `None` (the default) keeps the policy of the HTTP/3
+        /// configuration, and uses [`HeaderValueWhitespacePolicy::DEFAULT`] for HTTP/2.
+        pub fn header_value_whitespace(mut self, policy: Option<HeaderValueWhitespacePolicy>) -> Self {
+            self.response_limits.header_value_whitespace = policy;
+            self
+        }
+    }
+
     #[cfg(feature = "quic")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quic")))]
     /// Add a QUIC transport connector below the common HTTP handshake.
@@ -618,7 +657,7 @@ where
 /// [`http_connect`] with the connector's own limit on interim responses and budget of
 /// refusals, used when neither the input nor the transport carries
 /// [`MaxInformationalResponses`] or [`RefusedStreamBudget`].
-async fn http_connect_with<T, Input, BodyConnection>(
+pub(crate) async fn http_connect_with<T, Input, BodyConnection>(
     transport: T,
     input: Input,
     scope: WeakScope,
@@ -1091,6 +1130,14 @@ impl<Body, Q> HttpConnectorLayer<Body, Q> {
         /// See [`HttpConnector::with_refused_stream_budget`].
         pub fn refused_stream_budget(mut self, budget: Option<RefusedStreamBudget>) -> Self {
             self.response_limits.refused_stream_budget = budget;
+            self
+        }
+    }
+
+    generate_set_and_with! {
+        /// See [`HttpConnector::with_header_value_whitespace`].
+        pub fn header_value_whitespace(mut self, policy: Option<HeaderValueWhitespacePolicy>) -> Self {
+            self.response_limits.header_value_whitespace = policy;
             self
         }
     }
@@ -1575,49 +1622,79 @@ mod h2_client_params_tests {
 mod response_limits_tests {
     use super::*;
 
-    /// What an h3 config ends up with: the limit and the burst of its budget, if any.
-    fn applied(limits: ResponseLimits) -> (usize, Option<u32>) {
+    use rama_http_types::proto::{ReceivedHeaderValueWhitespace, SentHeaderValueWhitespace};
+
+    /// What an h3 config ends up with: the limit, the burst of its budget, if any, and
+    /// the outer whitespace policy.
+    fn applied(limits: ResponseLimits) -> (usize, Option<u32>, HeaderValueWhitespacePolicy) {
         let mut config = Config::default();
         limits.apply_h3(&mut config);
         (
             config.max_informational_responses,
             config.refused_stream_budget.map(|budget| budget.burst()),
+            config.header_value_whitespace,
         )
     }
 
-    fn limits(max: usize, burst: u32) -> (MaxInformationalResponses, RefusedStreamBudget) {
+    type Stamp = (
+        MaxInformationalResponses,
+        RefusedStreamBudget,
+        HeaderValueWhitespacePolicy,
+    );
+
+    fn limits(max: usize, burst: u32, policy: HeaderValueWhitespacePolicy) -> Stamp {
         (
             MaxInformationalResponses(max),
             RefusedStreamBudget(Some(RateBudget::lifetime(burst))),
+            policy,
         )
     }
 
-    fn stamped(
-        extensions: &Extensions,
-        (max, budget): (MaxInformationalResponses, RefusedStreamBudget),
-    ) {
+    fn stamped(extensions: &Extensions, (max, budget, policy): Stamp) {
         extensions.insert(max);
         extensions.insert(budget);
+        extensions.insert(policy);
     }
 
     #[test]
     fn every_connection_kind_resolves_a_limit_the_same_way() {
+        let trim = HeaderValueWhitespacePolicy::new(
+            ReceivedHeaderValueWhitespace::Trim,
+            SentHeaderValueWhitespace::Trim,
+        );
+        let preserve = HeaderValueWhitespacePolicy::PRESERVE;
+        let replay = HeaderValueWhitespacePolicy::new(
+            ReceivedHeaderValueWhitespace::Reject,
+            SentHeaderValueWhitespace::Preserve,
+        );
         let connector = ResponseLimits {
             max_informational_responses: Some(MaxInformationalResponses(30)),
             refused_stream_budget: Some(RefusedStreamBudget(Some(RateBudget::lifetime(3)))),
+            header_value_whitespace: Some(trim),
+            header_value_whitespace_from_transport: false,
         };
         // (on the input, on the transport, expected when a request opens the connection,
         // expected when only the transport is known: eager h2 and the h3 relay)
         let unset = applied(ResponseLimits::UNSET);
         for (on_input, on_transport, opened, transport_only) in [
-            (None, None, (30, Some(3)), unset),
-            (None, Some(limits(20, 2)), (20, Some(2)), (20, Some(2))),
-            (Some(limits(10, 1)), None, (10, Some(1)), unset),
+            (None, None, (30, Some(3), trim), unset),
             (
-                Some(limits(10, 1)),
-                Some(limits(20, 2)),
-                (10, Some(1)),
-                (20, Some(2)),
+                None,
+                Some(limits(20, 2, preserve)),
+                (20, Some(2), preserve),
+                (20, Some(2), preserve),
+            ),
+            (
+                Some(limits(10, 1, replay)),
+                None,
+                (10, Some(1), replay),
+                unset,
+            ),
+            (
+                Some(limits(10, 1, replay)),
+                Some(limits(20, 2, preserve)),
+                (10, Some(1), replay),
+                (20, Some(2), preserve),
             ),
         ] {
             let input = Extensions::new();

@@ -10,11 +10,14 @@ use std::{sync::Arc, time::Duration};
 
 use rama_utils::octets::{kib_u32, mib_u32};
 
-use crate::proto::h2::{
-    PseudoHeaderOrder,
-    frame::{
-        self, DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, EarlyFrame,
-        EarlyFrameCapture, MAX_MAX_FRAME_SIZE, Settings,
+use crate::proto::{
+    HeaderValueWhitespacePolicy,
+    h2::{
+        PseudoHeaderOrder,
+        frame::{
+            self, DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, EarlyFrame,
+            EarlyFrameCapture, MAX_MAX_FRAME_SIZE, Settings,
+        },
     },
 };
 use rama_core::extensions::Extension;
@@ -170,6 +173,10 @@ pub struct H2ServerContextParams {
     /// stream/connection window-size overrides above are reset to the
     /// spec default before adaptive control takes over.
     pub adaptive_window: Option<bool>,
+
+    /// How the connection handles outer SP and HTAB of field values, see
+    /// [`HeaderValueWhitespacePolicy`].
+    pub header_value_whitespace: Option<HeaderValueWhitespacePolicy>,
 }
 
 /// Resource ceilings for an explicit initial SETTINGS frame or native relay mirror.

@@ -6,7 +6,7 @@ use rama_core::{
 };
 use rama_http_types::{HeaderName, HeaderValue, header};
 use rama_net::forwarded::{ForwardedElement, ForwardedProtocol, ForwardedVersion, NodeId};
-use rama_utils::bytes::{trim_ows, trim_ows_start};
+use rama_utils::bytes::{is_ows, trim_ows, trim_ows_start};
 
 /// The Via general header is added by proxies, both forward and reverse.
 ///
@@ -143,13 +143,13 @@ impl std::str::FromStr for ViaElement {
         let bytes = trim_ows_start(s.as_bytes());
 
         // RWS separates the parts, and may be HTAB as well as SP (RFC 9110 §7.6.3)
-        let (protocol, version, bytes) = match split_once(bytes, |b| b == b'/' || is_rws(b)) {
+        let (protocol, version, bytes) = match split_once(bytes, |b| b == b'/' || is_ows(b)) {
             Some((head, b'/', tail)) => {
                 let protocol: ForwardedProtocol = std::str::from_utf8(head)
                     .context("parse via protocol as utf-8")?
                     .try_into()
                     .context("parse via utf-8 protocol as protocol")?;
-                let (version, _, tail) = split_once(tail, is_rws).ok_or_else(|| {
+                let (version, _, tail) = split_once(tail, is_ows).ok_or_else(|| {
                     BoxError::from_static_str("via str: missing space after protocol separator")
                 })?;
                 let version = ForwardedVersion::try_from(version).context("parse via version")?;
@@ -190,10 +190,6 @@ fn split_once(b: &[u8], pred: impl Fn(u8) -> bool) -> Option<(&[u8], u8, &[u8])>
     let (head, rest) = b.split_at_checked(index)?;
     let (separator, tail) = rest.split_first()?;
     Some((head, *separator, tail))
-}
-
-const fn is_rws(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
 }
 
 #[cfg(test)]

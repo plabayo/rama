@@ -367,7 +367,8 @@ fn position(buf: &BytesMut) -> usize {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{HeaderValue, Method};
+    use crate::{HeaderValue, Method, proto::h2::hpack::header::BytesStr};
+    use rama_core::bytes::Bytes;
 
     #[test]
     fn test_encode_method_get() {
@@ -876,6 +877,129 @@ mod test {
     #[ignore = "placeholder without a check"]
     fn test_evicted_overflow() {
         // Not sure what the best way to do this is.
+    }
+
+    #[test]
+    fn indexed_entries_keep_their_spelling_in_bytes_of_their_own() {
+        let mut block = vec![b'v'; 4096];
+        block[..4].copy_from_slice(b"x-ab");
+        let block = Bytes::from(block);
+        let value = HeaderValue::from_maybe_shared(block.slice(4..6)).unwrap();
+        let mut encoder = Encoder::default();
+        encode(
+            &mut encoder,
+            vec![
+                Header::Field {
+                    name: Some(HeaderName::from_shared_bytes(block.slice(..4)).unwrap()),
+                    value,
+                },
+                Header::Authority(BytesStr::try_from(block.slice(4..5)).unwrap()),
+            ],
+        );
+        let spelled = HeaderName::from_bytes(b"Content-Type").unwrap();
+        encode(
+            &mut encoder,
+            vec![Header::Field {
+                name: Some(spelled),
+                value: HeaderValue::from_static("text/plain"),
+            }],
+        );
+        let index = Index::Inserted(0);
+        match encoder.table.resolve(&index) {
+            Header::Field { name, .. } => assert_eq!(name.as_original_str(), "Content-Type"),
+            other => panic!("unexpected entry {other:?}"),
+        }
+        assert_eq!(encoder.table.len(), 3);
+        let range = block.as_ptr_range();
+        for idx in 1..3 {
+            let index = Index::Inserted(idx);
+            let stored = encoder.table.resolve(&index);
+            let parts = match stored {
+                Header::Field { name, value } => [name.as_str().as_bytes(), value.as_bytes()],
+                Header::Authority(authority) => [authority.as_str().as_bytes(); 2],
+                other => panic!("unexpected entry {other:?}"),
+            };
+            for bytes in parts {
+                assert!(
+                    !range.contains(&bytes.as_ptr()),
+                    "entry {idx} shares the block"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rendered_authority_keeps_no_path_alive() {
+        let uri = crate::Uri::from_static("https://example.com/a/rather/long/path?with=query");
+        let pseudo = crate::proto::h2::frame::Pseudo::request(Method::GET, &uri, None);
+        let authority = pseudo.authority.unwrap();
+        let mut encoder = Encoder::default();
+        encode(&mut encoder, vec![Header::Authority(authority.clone())]);
+        let index = Index::Inserted(0);
+        match encoder.table.resolve(&index) {
+            Header::Authority(stored) => {
+                assert_eq!(stored.as_str(), "example.com");
+                assert_ne!(stored.as_str().as_ptr(), authority.as_str().as_ptr());
+            }
+            other => panic!("unexpected entry {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entries_with_one_custom_name_share_its_copy() {
+        let mut encoder = Encoder::default();
+        for value in ["1", "2"] {
+            encode(
+                &mut encoder,
+                vec![Header::Field {
+                    name: Some(HeaderName::from_bytes(b"x-request-id").unwrap()),
+                    value: HeaderValue::from_static(value),
+                }],
+            );
+        }
+        let names: Vec<_> = (0..2)
+            .map(|idx| match encoder.table.resolve(&Index::Inserted(idx)) {
+                Header::Field { name, .. } => name.as_str().as_ptr(),
+                other => panic!("unexpected entry {other:?}"),
+            })
+            .collect();
+        assert_eq!(names[0], names[1]);
+    }
+
+    #[test]
+    fn self_contained_values_enter_the_table_without_a_copy() {
+        const STATIC: &str = "text/plain";
+        const AUTHORITY: &str = "example.com";
+        let owned = HeaderValue::from_str("max-age=60").unwrap();
+        let owned_ptr = owned.as_bytes().as_ptr();
+        let mut encoder = Encoder::default();
+        encode(
+            &mut encoder,
+            vec![
+                Header::Field {
+                    name: Some(HeaderName::from_static("x-static")),
+                    value: HeaderValue::from_static(STATIC),
+                },
+                Header::Field {
+                    name: Some(HeaderName::from_static("x-owned")),
+                    value: owned,
+                },
+                Header::Authority(BytesStr::from_static(AUTHORITY)),
+            ],
+        );
+        for (idx, ptr) in [
+            (2, STATIC.as_ptr()),
+            (1, owned_ptr),
+            (0, AUTHORITY.as_ptr()),
+        ] {
+            let index = Index::Inserted(idx);
+            let stored = match encoder.table.resolve(&index) {
+                Header::Field { value, .. } => value.as_bytes(),
+                Header::Authority(authority) => authority.as_str().as_bytes(),
+                other => panic!("unexpected entry {other:?}"),
+            };
+            assert_eq!(stored.as_ptr(), ptr, "entry {idx} was copied");
+        }
     }
 
     fn encode(e: &mut Encoder, hdrs: Vec<Header<Option<HeaderName>>>) -> BytesMut {

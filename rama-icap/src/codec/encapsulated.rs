@@ -1,7 +1,6 @@
-use crate::{
-    byte_sets::is_horizontal_whitespace_byte,
-    proto::{EncapsulatedKind, EncapsulatedSection, InvalidEncapsulated},
-};
+use rama_utils::bytes::is_ows;
+
+use crate::proto::{EncapsulatedKind, EncapsulatedSection, InvalidEncapsulated};
 
 use super::EncodeError;
 use super::head::Output;
@@ -288,7 +287,7 @@ fn parse_section(value: &[u8]) -> Result<(EncapsulatedSection, usize), InvalidEn
         + 1
         + value[name_end + 1..]
             .iter()
-            .take_while(|byte| is_horizontal_whitespace_byte(**byte))
+            .take_while(|byte| is_ows(**byte))
             .count();
     let mut offset_end = offset_start;
     while value
@@ -359,7 +358,7 @@ fn trim_whitespace(value: &[u8]) -> &[u8] {
 
 fn trim_start(mut value: &[u8]) -> &[u8] {
     while let Some((byte, rest)) = value.split_first() {
-        if !is_horizontal_whitespace_byte(*byte) {
+        if !is_ows(*byte) {
             break;
         }
         value = rest;
@@ -369,7 +368,7 @@ fn trim_start(mut value: &[u8]) -> &[u8] {
 
 fn trim_end(mut value: &[u8]) -> &[u8] {
     while let Some((byte, rest)) = value.split_last() {
-        if !is_horizontal_whitespace_byte(*byte) {
+        if !is_ows(*byte) {
             break;
         }
         value = rest;

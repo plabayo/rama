@@ -5,7 +5,7 @@ use rama_http_types::proto::h2::frame::{self, Frame, Kind, Reason};
 use rama_http_types::proto::h2::frame::{
     DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, MAX_MAX_FRAME_SIZE,
 };
-use rama_http_types::proto::h2::hpack;
+use rama_http_types::proto::{ReceivedHeaderValueWhitespace, h2::hpack};
 
 use rama_core::futures::Stream;
 
@@ -56,6 +56,9 @@ struct FrameDecoder {
 
     /// Fields a received header block may hold.
     max_headers: usize,
+
+    /// What a received regular field value with outer SP or HTAB does.
+    header_value_whitespace: ReceivedHeaderValueWhitespace,
 
     max_continuation_frames: usize,
 
@@ -184,6 +187,15 @@ impl<T> FramedRead<T> {
     pub(super) fn set_max_headers(&mut self, val: usize) {
         self.decoder.max_headers = val;
     }
+
+    /// Update what a received regular field value with outer SP or HTAB does.
+    #[inline]
+    pub(super) fn set_received_header_value_whitespace(
+        &mut self,
+        val: ReceivedHeaderValueWhitespace,
+    ) {
+        self.decoder.header_value_whitespace = val;
+    }
 }
 
 impl<T: ExtensionsRef> ExtensionsRef for FramedRead<T> {
@@ -208,6 +220,7 @@ impl FrameDecoder {
             hpack: hpack::Decoder::new(DEFAULT_SETTINGS_HEADER_TABLE_SIZE),
             max_header_list_size,
             max_headers: DEFAULT_MAX_HEADERS,
+            header_value_whitespace: ReceivedHeaderValueWhitespace::Trim,
             max_continuation_frames: calc_max_continuation_frames(
                 max_header_list_size,
                 max_frame_size,
@@ -283,6 +296,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 decoder.max_header_list_size,
                 decoder.max_headers,
                 &mut decoder.hpack,
+                decoder.header_value_whitespace,
             ) {
                 Ok(_) => {},
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {},
@@ -498,6 +512,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 decoder.max_header_list_size,
                 decoder.max_headers,
                 &mut decoder.hpack,
+                decoder.header_value_whitespace,
             ) {
                 Ok(_) => {}
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {}
@@ -631,14 +646,23 @@ impl Continuable {
         max_header_list_size: usize,
         max_headers: usize,
         decoder: &mut hpack::Decoder,
+        header_value_whitespace: ReceivedHeaderValueWhitespace,
     ) -> Result<(), frame::Error> {
         match *self {
-            Self::Headers(ref mut h) => {
-                h.load_hpack(src, max_header_list_size, max_headers, decoder)
-            }
-            Self::PushPromise(ref mut p) => {
-                p.load_hpack(src, max_header_list_size, max_headers, decoder)
-            }
+            Self::Headers(ref mut h) => h.load_hpack(
+                src,
+                max_header_list_size,
+                max_headers,
+                decoder,
+                header_value_whitespace,
+            ),
+            Self::PushPromise(ref mut p) => p.load_hpack(
+                src,
+                max_header_list_size,
+                max_headers,
+                decoder,
+                header_value_whitespace,
+            ),
         }
     }
 }

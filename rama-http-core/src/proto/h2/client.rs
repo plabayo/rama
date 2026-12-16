@@ -31,6 +31,7 @@ use rama_http_types::{
     header::trailer::ForbiddenTrailers,
     opentelemetry::version_as_protocol_version,
     proto::{
+        HeaderValueWhitespacePolicy, SentHeaderValueWhitespace,
         ext::Protocol,
         h2::frame::{SettingOrder, Settings},
     },
@@ -115,6 +116,7 @@ pub(crate) struct Config {
     pub(crate) enable_connect_protocol: Option<u32>,
     pub(crate) no_rfc7540_priorities: Option<u32>,
     pub(crate) setting_order: Option<SettingOrder>,
+    pub(crate) header_value_whitespace: HeaderValueWhitespacePolicy,
 }
 
 impl Default for Config {
@@ -147,6 +149,7 @@ impl Default for Config {
             enable_connect_protocol: None,
             no_rfc7540_priorities: None,
             setting_order: None,
+            header_value_whitespace: HeaderValueWhitespacePolicy::DEFAULT,
         }
     }
 }
@@ -163,7 +166,8 @@ pub(crate) fn new_builder(config: &Config) -> Builder {
         .with_max_informational_responses(config.max_informational_responses)
         .maybe_with_refused_stream_budget(config.refused_stream_budget)
         .maybe_with_data_frame_budget(config.data_frame_budget)
-        .with_enable_push(config.enable_push);
+        .with_enable_push(config.enable_push)
+        .with_header_value_whitespace(config.header_value_whitespace);
 
     if let Some(max) = config.max_frame_size {
         builder.set_max_frame_size(max);
@@ -307,6 +311,7 @@ where
         fut_ctx: None,
         closing: None,
         admission,
+        sent_header_value_whitespace: config.header_value_whitespace.send,
         marker: PhantomData,
     })
 }
@@ -549,6 +554,8 @@ where
     // The outcome, kept while the request queue drains.
     closing: Option<crate::Result<Dispatched>>,
     admission: AdmissionOwner,
+    // Whether sent field values keep their outer whitespace.
+    sent_header_value_whitespace: SentHeaderValueWhitespace,
     marker: PhantomData<T>,
 }
 
@@ -679,8 +686,13 @@ where
 
         let send_stream = if !f.is_connect {
             if !f.eos {
-                let mut pipe =
-                    PipeToSendStream::new(f.body, f.body_tx, f.allowed_trailers, f.content_length);
+                let mut pipe = PipeToSendStream::new(
+                    f.body,
+                    f.body_tx,
+                    f.allowed_trailers,
+                    f.content_length,
+                    self.sent_header_value_whitespace,
+                );
 
                 // eagerly see if the body pipe is ready and
                 // can thus skip allocating in the executor
@@ -918,7 +930,11 @@ where
                     let checkout = self.admission.checkout(req.extensions());
                     let (head, body) = req.into_parts();
                     let mut req = Request::from_parts(head, ());
-                    super::sanitize_outgoing_headers(req.headers_mut(), MessageKind::Request);
+                    super::sanitize_outgoing_headers(
+                        req.headers_mut(),
+                        MessageKind::Request,
+                        self.sent_header_value_whitespace,
+                    );
                     let eos = body.is_end_stream();
                     if eos {
                         headers::drop_undeliverable_content_length(req.headers_mut());

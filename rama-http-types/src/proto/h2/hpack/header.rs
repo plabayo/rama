@@ -116,11 +116,13 @@ pub enum Name<'a> {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Eq, PartialEq, Default)]
-pub struct BytesStr(
+#[derive(Clone, Default)]
+pub struct BytesStr {
     // Safety invariant: the bytes are valid UTF-8.
-    Bytes,
-);
+    bytes: Bytes,
+    /// Static, or text of its own, never sliced from a block it was decoded from.
+    self_contained: bool,
+}
 
 fn len(name: &HeaderName, value: &HeaderValue) -> usize {
     let n: &str = name.as_ref();
@@ -402,32 +404,51 @@ impl Name<'_> {
 
 impl BytesStr {
     pub(crate) const fn from_static(value: &'static str) -> Self {
-        Self(Bytes::from_static(value.as_bytes()))
+        Self {
+            bytes: Bytes::from_static(value.as_bytes()),
+            self_contained: true,
+        }
     }
 
     pub(crate) fn from(value: &str) -> Self {
-        Self(Bytes::copy_from_slice(value.as_bytes()))
+        Self {
+            bytes: Bytes::copy_from_slice(value.as_bytes()),
+            self_contained: true,
+        }
     }
 
     #[doc(hidden)]
     pub fn try_from(bytes: Bytes) -> Result<Self, std::str::Utf8Error> {
         std::str::from_utf8(bytes.as_ref())?;
-        Ok(Self(bytes))
+        Ok(Self {
+            bytes,
+            self_contained: false,
+        })
+    }
+
+    /// Text rendered for one header block alone, so keeping it keeps no other buffer alive.
+    pub(crate) fn rendered(bytes: Bytes) -> Result<Self, std::str::Utf8Error> {
+        let mut text = Self::try_from(bytes)?;
+        text.self_contained = true;
+        Ok(text)
     }
 
     /// The same text in bytes of its own, not shared with whatever it was decoded from.
     pub(crate) fn detached(&self) -> Self {
-        Self(Bytes::copy_from_slice(self.0.as_ref()))
+        if self.self_contained {
+            return self.clone();
+        }
+        Self::from(self.as_str())
     }
 
     pub(crate) fn into_bytes(self) -> Bytes {
-        self.0
+        self.bytes
     }
 
     pub(crate) fn as_str(&self) -> &str {
         // SAFETY: `str::from_utf8_unchecked` requires valid UTF-8, which the
         // `BytesStr` safety invariant gives.
-        unsafe { std::str::from_utf8_unchecked(self.0.as_ref()) }
+        unsafe { std::str::from_utf8_unchecked(self.bytes.as_ref()) }
     }
 }
 
@@ -440,13 +461,21 @@ impl std::ops::Deref for BytesStr {
 
 impl AsRef<[u8]> for BytesStr {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
+        self.bytes.as_ref()
     }
 }
 
+impl PartialEq for BytesStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for BytesStr {}
+
 impl fmt::Debug for BytesStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.bytes.fmt(f)
     }
 }
 

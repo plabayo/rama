@@ -3,7 +3,10 @@
 use core::fmt;
 
 use rama_core::bytes::{Bytes, BytesMut};
-use rama_utils::{byte_set::is_http_tchar, bytes::trim_ows};
+use rama_utils::{
+    byte_set::is_http_tchar,
+    bytes::{is_ows, trim_ows},
+};
 
 use crate::{
     byte_sets::comma_separated_items,
@@ -181,10 +184,10 @@ fn canonicalize_icap_trailer_names(mut value: BytesMut) -> Result<Bytes, ()> {
         }
         let mut start = item_start;
         let mut end = item_end;
-        while start < end && matches!(value[start], b' ' | b'\t') {
+        while start < end && is_ows(value[start]) {
             start += 1;
         }
-        while end > start && matches!(value[end - 1], b' ' | b'\t') {
+        while end > start && is_ows(value[end - 1]) {
             end -= 1;
         }
         if start == end || !value[start..end].iter().copied().all(is_http_tchar) {

@@ -428,8 +428,9 @@ pub(crate) fn encode_trailers(
     headers::validate_outgoing_trailers(headers, allowed)?;
     shared.encode(
         id,
-        headers::outgoing_trailer_fields(headers, allowed)
-            .map(|(name, value)| headers::outgoing_field(name, value)),
+        headers::outgoing_trailer_fields(headers, allowed).map(|(name, value)| {
+            headers::outgoing_field(name, value, shared.config.header_value_whitespace.send)
+        }),
         None,
     )
 }

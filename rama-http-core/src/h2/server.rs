@@ -143,7 +143,7 @@ use rama_http_types::proto::h2::frame::{
     self, Pseudo, PushPromiseHeaderError, Reason, Settings, StreamId,
 };
 use rama_http_types::proto::{
-    ext,
+    HeaderValueWhitespacePolicy, ext,
     h2::{PseudoHeader, PseudoHeaderOrder, PseudoHeaderSensitivity},
 };
 use rama_http_types::{
@@ -298,6 +298,9 @@ pub struct Builder {
 
     /// Fields a received header block may hold.
     max_headers: usize,
+
+    /// How outer SP and HTAB of regular field values are handled.
+    header_value_whitespace: HeaderValueWhitespacePolicy,
 
     /// Budget of streams refused or reset for what the peer sent.
     ///
@@ -595,6 +598,7 @@ where
             codec.set_max_recv_header_list_size(max as usize);
         }
         codec.set_max_recv_headers(builder.max_headers);
+        codec.set_received_header_value_whitespace(builder.header_value_whitespace.receive);
 
         // Send initial settings frame.
         let advertised = advertised.unwrap_or_else(|| builder.settings.clone());
@@ -919,6 +923,7 @@ impl Builder {
             initial_target_connection_window_size: None,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             max_headers: DEFAULT_MAX_HEADERS,
+            header_value_whitespace: HeaderValueWhitespacePolicy::DEFAULT,
             refused_stream_budget: Some(DEFAULT_REFUSED_STREAM_BUDGET),
             data_frame_budget: proto::DataFrameBudget::Auto,
         }
@@ -1110,6 +1115,19 @@ impl Builder {
         /// ```
         pub fn max_header_list_size(mut self, max: Option<u32>) -> Self {
             self.settings.config.max_header_list_size = max;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Sets how outer SP and HTAB of regular field values are handled, received and sent.
+        ///
+        /// With [`SentHeaderValueWhitespace::Trim`](rama_http_types::proto::SentHeaderValueWhitespace::Trim),
+        /// the default, values sent with outer whitespace
+        /// fail the send: this low-level API leaves trimming them to its caller.
+        /// See [`HeaderValueWhitespacePolicy`] for the deviation from RFC 9113 it allows.
+        pub fn header_value_whitespace(mut self, policy: HeaderValueWhitespacePolicy) -> Self {
+            self.header_value_whitespace = policy;
             self
         }
     }
@@ -1921,6 +1939,7 @@ where
                             // Server does not need to locally initiate any streams
                             initial_max_send_streams: 0,
                             refuse_push_promises: false,
+                            sent_header_value_whitespace: self.builder.header_value_whitespace.send,
                             max_send_buffer_size: self.builder.max_send_buffer_size,
                             reset_stream_duration: self.builder.reset_stream_duration,
                             reset_stream_max: self.builder.reset_stream_max,

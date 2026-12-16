@@ -954,6 +954,11 @@ required-features = ["http-full"]
 harness = false
 
 [[bench]]
+name = "h2_header_block"
+required-features = ["http-full"]
+harness = false
+
+[[bench]]
 name = "http_core_body"
 path = "benches/http_core_body.rs"
 required-features = ["http-full"]

@@ -26,8 +26,6 @@ const QUOTED_TEXT_BYTE_SET: [bool; 256] = set_each(
     b"\t\xff",
 );
 
-const HORIZONTAL_WHITESPACE_BYTE_SET: [bool; 256] = set_each([false; 256], b" \t");
-
 #[inline(always)]
 pub(crate) const fn is_field_value_byte(byte: u8) -> bool {
     FIELD_VALUE_BYTE_SET[byte as usize]
@@ -36,11 +34,6 @@ pub(crate) const fn is_field_value_byte(byte: u8) -> bool {
 #[inline(always)]
 pub(crate) const fn is_quoted_text_byte(byte: u8) -> bool {
     QUOTED_TEXT_BYTE_SET[byte as usize]
-}
-
-#[inline(always)]
-pub(crate) const fn is_horizontal_whitespace_byte(byte: u8) -> bool {
-    HORIZONTAL_WHITESPACE_BYTE_SET[byte as usize]
 }
 
 pub(crate) fn comma_separated_items(value: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -70,12 +63,6 @@ mod tests {
                 is_quoted_text_byte(byte),
                 quoted_text,
                 "quoted-text byte {byte:#04x}"
-            );
-
-            assert_eq!(
-                is_horizontal_whitespace_byte(byte),
-                matches!(byte, b' ' | b'\t'),
-                "whitespace byte {byte:#04x}"
             );
         }
     }

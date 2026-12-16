@@ -245,11 +245,13 @@ async fn send_trailers_rejects_connection_specific_headers() {
             let err = stream.send_trailers(trailers).expect_err(name);
             assert_eq!(err.to_string(), "user error: malformed headers");
         }
-        // TE is connection-specific unless it is exactly `TE: trailers`.
-        let mut te_bad = HeaderMap::new();
-        te_bad.insert("te", "chunked".parse().unwrap());
-        let err = stream.send_trailers(te_bad).expect_err("te: chunked");
-        assert_eq!(err.to_string(), "user error: malformed headers");
+        // TE frames a request, so no trailer section carries it, `TE: trailers` included.
+        for value in ["chunked", "trailers"] {
+            let mut te = HeaderMap::new();
+            te.insert("te", value.parse().unwrap());
+            let err = stream.send_trailers(te).expect_err(value);
+            assert_eq!(err.to_string(), "user error: malformed headers");
+        }
 
         // HTTP/2 field values cannot carry leading or trailing whitespace.
         let mut whitespace = HeaderMap::new();

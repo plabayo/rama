@@ -241,6 +241,41 @@ regardless of the scheme in its address. Apply that policy to the outgoing
 proxy connection after selecting its TLS settings. See the
 [proxy connector builder].
 
+## Whitespace around header values
+
+HTTP/1 allows spaces and tabs around a header value, and recipients drop them. HTTP/2 and
+HTTP/3 do not: there such a value makes the whole message malformed ([RFC 9113 §8.2.1],
+[RFC 9114 §4.2]). Servers send them anyway, such as a `Content-Security-Policy` ending in
+`; `, and browsers accept them without complaint. A client that follows the RFCs to the
+letter fails on pages that load fine in every browser.
+
+A [`HeaderValueWhitespacePolicy`] chooses how HTTP/2 and HTTP/3 connections handle them:
+
+| Policy     | Received values           | Sent values | Typical use |
+|------------|---------------------------|-------------|-------------|
+| `DEFAULT`  | trimmed                   | trimmed     | clients and servers: as tolerant as browsers, and every HTTP version reads the same value |
+| `STRICT`   | rejected, as the RFCs ask | trimmed     | conformance testing, or peers that must follow the RFCs |
+| `PRESERVE` | kept                      | kept        | proxies and tools that pass traffic on byte for byte |
+
+Trimming accepts what the web sends while keeping values as an HTTP/1 recipient would see
+them. Preserving keeps the exact bytes, but leaves the application to decide: `admin` and
+`admin ` are then different values, so trim them before they decide authorization,
+routing, cookies or cache keys. Whatever the policy, the rest of header validation stays
+strict, and the headers HTTP/2 and HTTP/3 act on themselves, such as `content-length` and
+`host`, are always trimmed, so no two hops can read them differently.
+
+Set the policy like other connection settings: on the request or the connector of a
+client, or on the HTTP/2 or HTTP/3 configuration of a server. Requests only share a pooled
+connection when their policies match.
+
+```rust,ignore
+let response = client
+    .get("https://fosdem.org/")
+    .extension(HeaderValueWhitespacePolicy::PRESERVE)
+    .send()
+    .await?;
+```
+
 ## Server certificate pinning
 
 Rama clients can pin the server leaf through `TlsServerCertPins`, backend
@@ -349,3 +384,6 @@ cannot stop an attacker who presents another chain.
 [`ServerVerifyMode::Auto`]: https://ramaproxy.org/docs/rama/tls/client/enum.ServerVerifyMode.html#variant.Auto
 [`TargetHttpVersion`]: https://ramaproxy.org/docs/rama/http/conn/struct.TargetHttpVersion.html
 [`TlsPoolComponent::Identity`]: https://ramaproxy.org/docs/rama/tls/client/trait.TlsPoolComponent.html#associatedtype.Identity
+[`HeaderValueWhitespacePolicy`]: https://ramaproxy.org/docs/rama/http/proto/struct.HeaderValueWhitespacePolicy.html
+[RFC 9113 §8.2.1]: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.1
+[RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2

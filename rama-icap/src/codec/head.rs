@@ -5,12 +5,12 @@ use rama_net::{Protocol, address::AuthorityRef, uri::AbsoluteUriRef};
 use rama_net::{address::OptPort, uri::Uri};
 use rama_utils::{
     byte_set::{is_http_tchar, is_http_token},
-    bytes::trim_ows,
+    bytes::{is_ows, trim_ows},
     octets::kib,
 };
 
 use crate::{
-    byte_sets::{comma_separated_items, is_field_value_byte, is_horizontal_whitespace_byte},
+    byte_sets::{comma_separated_items, is_field_value_byte},
     proto::{
         InvalidMethod, InvalidStatusCode, InvalidVersion, Method, MethodKind, Preview, StatusCode,
         Version, header,
@@ -1590,7 +1590,7 @@ fn parse_headers<'headers>(
             return Ok(Some((headers, offset + line_len)));
         }
 
-        if is_horizontal_whitespace_byte(line[0]) {
+        if is_ows(line[0]) {
             if config.header_folding == HeaderFolding::Reject {
                 return Err(ParseError::ObsoleteLineFolding);
             }
@@ -1635,10 +1635,7 @@ fn parse_headers<'headers>(
         if !valid_header_value(value) {
             return Err(ParseError::InvalidHeader);
         }
-        let leading = value
-            .iter()
-            .take_while(|byte| is_horizontal_whitespace_byte(**byte))
-            .count();
+        let leading = value.iter().take_while(|byte| is_ows(**byte)).count();
         let value = &value[leading..];
         let value = trim_header_end(value);
         value_start = offset + colon + 1 + leading;
@@ -1725,12 +1722,8 @@ fn valid_header_value(value: &[u8]) -> bool {
 }
 
 fn has_surrounding_whitespace(value: &[u8]) -> bool {
-    value
-        .first()
-        .is_some_and(|byte| is_horizontal_whitespace_byte(*byte))
-        || value
-            .last()
-            .is_some_and(|byte| is_horizontal_whitespace_byte(*byte))
+    value.first().is_some_and(|byte| is_ows(*byte))
+        || value.last().is_some_and(|byte| is_ows(*byte))
 }
 
 fn is_framing_header(name: &str) -> bool {
@@ -1821,7 +1814,7 @@ fn valid_methods(value: HeaderValue<'_>) -> bool {
 
     for byte in NormalizedHeaderValueBytes::new(value) {
         match state {
-            State::Before | State::After if is_horizontal_whitespace_byte(byte) => {}
+            State::Before | State::After if is_ows(byte) => {}
             State::Before if is_http_tchar(byte) => {
                 method_len = 1;
                 is_options = b"OPTIONS".first() == Some(&byte);
@@ -1831,7 +1824,7 @@ fn valid_methods(value: HeaderValue<'_>) -> bool {
                 is_options &= b"OPTIONS".get(method_len) == Some(&byte);
                 method_len += 1;
             }
-            State::In if is_horizontal_whitespace_byte(byte) => {
+            State::In if is_ows(byte) => {
                 if !valid_completed_method(method_len, is_options) {
                     return false;
                 }
@@ -2144,8 +2137,7 @@ fn transfer_wildcard_count(value: HeaderValue<'_>) -> usize {
                 item = Item::LeadingWhitespace;
             }
             b'*' if item == Item::LeadingWhitespace => item = Item::Wildcard,
-            byte if is_horizontal_whitespace_byte(byte)
-                && matches!(item, Item::LeadingWhitespace | Item::Wildcard) => {}
+            byte if is_ows(byte) && matches!(item, Item::LeadingWhitespace | Item::Wildcard) => {}
             _ => item = Item::Other,
         }
     }
@@ -2222,10 +2214,7 @@ impl Default for HeaderValidation {
 }
 
 fn trim_header_end(mut value: &[u8]) -> &[u8] {
-    while value
-        .last()
-        .is_some_and(|byte| is_horizontal_whitespace_byte(*byte))
-    {
+    while value.last().is_some_and(|byte| is_ows(*byte)) {
         value = &value[..value.len() - 1];
     }
     value
