@@ -2,13 +2,23 @@ package org.ramaproxy.fp
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.*
 import java.io.File
 import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    private val worker = Executors.newSingleThreadExecutor()
+    // A journey outlives the activity that started it: a recreated one shows its state.
+    private companion object {
+        val worker = Executors.newSingleThreadExecutor()
+        var launched = false
+        var status = ""
+        var shown: MainActivity? = null
+    }
+
+    private var show: (String) -> Unit = {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -24,7 +34,15 @@ class MainActivity : Activity() {
             contentDescription = "run"
         }
 
-        val result = TextView(this).apply { contentDescription = "receipt" }
+        val result = TextView(this).apply {
+            contentDescription = "receipt"
+            text = status
+        }
+        run.isEnabled = status != "Running"
+        show = {
+            result.text = it
+            run.isEnabled = it != "Running"
+        }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(target)
@@ -34,8 +52,8 @@ class MainActivity : Activity() {
 
         run.setOnClickListener {
             val url = target.text.toString()
-            run.isEnabled = false
-            result.text = "Running"
+            status = "Running"
+            show(status)
 
             worker.execute {
                 val receipt = runCatching {
@@ -53,21 +71,33 @@ class MainActivity : Activity() {
                 val tmp = File(filesDir, "pending")
                 tmp.writeText(receipt)
                 tmp.renameTo(File(filesDir, "receipt.json"))
-                runOnUiThread {
-                    result.text = receipt
-                    run.isEnabled = true
+                Handler(Looper.getMainLooper()).post {
+                    status = receipt
+                    shown?.show?.invoke(receipt)
                 }
             }
         }
 
-        intent.getStringExtra("target")?.let {
-            target.setText(it)
-            run.performClick()
+        // A recreated activity gets the launch intent again: the journey it started still
+        // publishes its receipt, and a second one would open connections of its own.
+        // A restored process has no journey left, so it starts one.
+        if (savedInstanceState == null || !launched) {
+            launched = true
+            intent.getStringExtra("target")?.let {
+                target.setText(it)
+                run.performClick()
+            }
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        shown = this
+        show(status)
+    }
+
     override fun onDestroy() {
-        worker.shutdown()
+        if (shown === this) shown = null
         super.onDestroy()
     }
 }

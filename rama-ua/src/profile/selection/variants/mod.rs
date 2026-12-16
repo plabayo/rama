@@ -519,7 +519,8 @@ impl UserAgentDatabase {
                         &shapes,
                         &context,
                         request.required,
-                        false,
+                        // As the connection draw does: only a pinned connection is exact.
+                        request.pins.connection.is_none(),
                         ConnectionOffers::WithEch,
                     )
                     .iter()
@@ -1459,10 +1460,15 @@ fn connection_candidates<'a>(
     if scopes.is_empty() && lower_h2 && required.h2 {
         // Connections recorded without HTTP/2 SETTINGS still replay their TLS offer;
         // preparation reports the native HTTP/2 settings as lowered.
-        return candidates(CapabilitySet {
+        let mut lowered = candidates(CapabilitySet {
             h2: false,
             ..required
         });
+        if required.tls_tcp {
+            // Only an offer listing `h2` in ALPN can still negotiate HTTP/2.
+            lowered.retain(|(index, _)| shapes.connection_offers_h2(analysis, *index));
+        }
+        return lowered;
     }
     scopes
 }

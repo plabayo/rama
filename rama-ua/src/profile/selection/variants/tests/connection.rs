@@ -280,6 +280,93 @@ fn an_http1_only_offer_draws_a_captured_http1_only_hello() {
     assert_eq!(drawn, BTreeSet::from([ValueId([1; 32]), ValueId([2; 32])]));
 }
 
+/// A profile that recorded an HTTP/2 request, but none of `connections` with HTTP/2 SETTINGS.
+#[cfg(feature = "tls")]
+fn http2_without_settings_database(connections: Vec<CanonicalValue>) -> UserAgentDatabase {
+    let count = connections.len();
+    let mut profile = ech_profile(
+        "h2",
+        connections
+            .into_iter()
+            .map(|capture| (vec![capture], ConnectionContext::default()))
+            .collect(),
+    );
+    set_request_flow(
+        &mut profile,
+        flow(ConnectionContext::default(), Version::HTTP_2),
+    );
+    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
+    analysis.components.h2 = Some([count].into());
+    [profile].into_iter().collect()
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn an_http2_request_without_captured_settings_draws_an_offer_that_negotiates_it() {
+    let forced = CapabilitySet {
+        h1: false,
+        h2: true,
+        ..ECH_REQUIRED
+    };
+    let negotiated = CapabilitySet {
+        h2: true,
+        ..ECH_REQUIRED
+    };
+    let select = |database: &UserAgentDatabase, required, request, byte| {
+        let seed = ProfileSeed([byte; 32]);
+        let key = DrawKey([byte; 32]);
+        database
+            .select(
+                &SelectionRequest {
+                    client: ProfileSelector::default(),
+                    required,
+                    flow: flow(ConnectionContext::default(), Version::HTTP_2),
+                    pins: VariantPins {
+                        connection: None,
+                        request,
+                    },
+                },
+                seed,
+                key,
+            )
+            .and_then(|selected| selected.connection(&ConnectionContext::default(), seed, key))
+            .map(|connection| connection.effective.scope)
+    };
+    let both = alpn_connection(&[b"h2", b"http/1.1"]);
+    let http1 = alpn_connection(&[b"http/1.1"]);
+    // Without `h2` in ALPN a connection never negotiates HTTP/2, whatever else it offers.
+    let others = [
+        alpn_connection(&[]),
+        alpn_connection(&[b"http/1.1", b"spdy/3"]),
+    ];
+    let mut connections = vec![http1.clone(), both];
+    connections.extend(others.iter().cloned());
+    let database = http2_without_settings_database(connections);
+    for required in [forced, negotiated] {
+        // A pinned request is served by the same connections as an unpinned one.
+        for request in [None, Some(request_variant().id)] {
+            for byte in 0..64 {
+                assert_eq!(
+                    select(&database, required, request, byte).unwrap(),
+                    ValueId([2; 32])
+                );
+            }
+        }
+    }
+    // No offer is taken for one that negotiates HTTP/2 when none was recorded.
+    let mut connections = vec![http1];
+    connections.extend(others);
+    let database = http2_without_settings_database(connections);
+    for required in [forced, negotiated] {
+        for request in [None, Some(request_variant().id)] {
+            assert!(matches!(
+                select(&database, required, request, 0),
+                Err(SelectionError::IncompatibleConnectionContext)
+            ));
+        }
+    }
+}
+
 #[cfg(feature = "tls")]
 #[test]
 fn ech_pairs_are_selected_only_for_ready_endpoints_and_pins_still_win() {

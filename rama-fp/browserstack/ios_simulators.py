@@ -58,7 +58,13 @@ def transition(command, udid, expected):
                 raise
 
 
-def probe_safari(version, timeout=240):
+# A first boot migrates data for minutes on a hosted runner, and Safari accepts automation
+# only some minutes after that; restarting a simulator in that state starts it over.
+BOOTSTATUS_TIMEOUT = 600
+SAFARI_READY_TIMEOUT = 600
+
+
+def probe_safari(version, timeout=SAFARI_READY_TIMEOUT):
     """Wait for an automation session, not just a booted OS or a launched app.
 
     Run in a child process: the parent also bounds blocked WebDriver commands.
@@ -82,9 +88,11 @@ def probe_safari(version, timeout=240):
             print(f"READY iOS {version}: Safari probe {attempt}", flush=True)
             return
         except (WebDriverException, TransportError) as error:
-            # Provider exception text can contain private data; log only its type.
-            print(f"WAIT iOS {version}: Safari probe {attempt}: {type(error).__name__}",
-                  flush=True)
+            # The driver runs on this host and no capture origin was visited: its own
+            # message names what the simulator is still missing.
+            reason = " ".join(str(getattr(error, "msg", None) or "").split())[:200]
+            print(f"WAIT iOS {version}: Safari probe {attempt}: {type(error).__name__}"
+                  + (": " + reason if reason else ""), flush=True)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Safari automation did not become ready") from None
@@ -122,7 +130,7 @@ def run_device(version, udid, output):
             transition("boot", udid, "Booted")
             stage = "bootstatus"
             try:
-                simctl("bootstatus", udid, "-b", timeout=300)
+                simctl("bootstatus", udid, "-b", timeout=BOOTSTATUS_TIMEOUT)
             except subprocess.TimeoutExpired:
                 receipt["bootstatus_timed_out"] = True
                 # The status client can stall without output. Require this device
@@ -138,7 +146,8 @@ def run_device(version, udid, output):
             try:
                 run_bounded(
                     [sys.executable, str(Path(__file__).resolve()), "--probe-safari", version],
-                    timeout=300, env=environment,
+                    # A session start begun just before the deadline takes over two minutes.
+                    timeout=SAFARI_READY_TIMEOUT + 150, env=environment,
                 )
                 break
             except (subprocess.TimeoutExpired, subprocess.CalledProcessError):

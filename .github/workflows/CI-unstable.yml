@@ -346,8 +346,9 @@ jobs:
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
       - name: Build tests (${{ matrix.profile }})
         id: build_tests
-        # Cold-cache builds on slow runners need this much; macOS release is the slowest.
-        timeout-minutes: ${{ matrix.profile == 'release' && 200 || 150 }}
+        # Cold-cache builds on slow runners need this much; macOS release is the slowest:
+        # 147 to 173 minutes on most runners, and past 200 on a slow one.
+        timeout-minutes: ${{ matrix.profile == 'release' && 250 || 150 }}
         shell: bash
         run: |
           # Keep resource evidence in the log even if compilation times out.

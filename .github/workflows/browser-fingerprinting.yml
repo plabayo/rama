@@ -100,7 +100,7 @@ jobs:
       contents: read
     # A manual run may name the jobs it wants; any other run takes them all.
     if: ${{ (inputs.only == '' || contains(format(' {0} ', inputs.only), ' ios-simulator ')) && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

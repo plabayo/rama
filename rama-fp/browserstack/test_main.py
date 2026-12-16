@@ -70,6 +70,60 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(receipts["000-0"]["status"], "failed")
         self.assertEqual(receipts["000-1"]["status"], "passed")
 
+    def test_a_device_cell_failing_twice_runs_once_more_after_the_others(self):
+        for recovers in (True, False):
+            with self.subTest(recovers=recovers):
+                visited = []
+
+                def journey(_driver, origin, **_kwargs):
+                    visited.append(origin)
+                    settling = origin == "https://settling.invalid/"
+                    if settling and not (recovers and visited.count(origin) == 3):
+                        raise RuntimeError("journey failed")
+                    return self.completed
+
+                code, receipts, public = self.collect(journey, entrypoints=[
+                    ("https://settling.invalid/", "h3"), ("https://working.invalid/", "h3")
+                ])
+                self.assertEqual(code, 0 if recovers else 1)
+                # The third session starts only once every other cell has run.
+                self.assertEqual(visited, [
+                    "https://settling.invalid/", "https://settling.invalid/",
+                    "https://working.invalid/", "https://settling.invalid/",
+                ])
+                receipt = receipts["000-0"]
+                self.assertEqual(receipt["status"], "passed" if recovers else "failed")
+                self.assertEqual(receipt["attempts"], 3)
+                self.assertEqual(receipt["first_failure_stage"], "journey")
+                self.assertEqual(receipt["second_failure_reason"], "RuntimeError")
+                self.assertIn("DEFERRED 000-0", public)
+                self.assertEqual(receipts["000-1"]["attempts"], 1)
+
+    def test_a_retry_staying_on_tcp_does_not_clear_an_h3_failure(self):
+        for failed_sessions in (1, 2):
+            with self.subTest(failed_sessions=failed_sessions):
+                sessions = []
+
+                def journey(_driver, _origin, **_kwargs):
+                    sessions.append(None)
+                    if len(sessions) <= failed_sessions:
+                        raise RuntimeError("journey failed")
+                    raise main.UnsupportedFlow("h3: stayed on the TCP bootstrap door")
+
+                code, receipts, _ = self.collect(
+                    journey, entrypoints=[("https://h1.invalid/", "h3")]
+                )
+                self.assertEqual(code, 1)
+                receipt = receipts["000-0"]
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(receipt["failure_reason"], "RuntimeError")
+                self.assertTrue(receipt["unsupported_reason"].startswith("h3:"))
+                # The kept failure still counts as an H3 cell that never left TCP.
+                self.assertTrue(main.h3_never_reached([receipt]))
+                if failed_sessions == 1:
+                    self.assertIsNone(receipt["second_failure_stage"])
+                    self.assertTrue(receipt["second_failure_reason"].startswith("h3:"))
+
     def test_ech_observation_reuses_completed_baseline_journey(self):
         origin = "https://h3.fp.ramaproxy.org/"
         observation = {"accepted": False, "status": "not_observed", "protocol": "h3"}

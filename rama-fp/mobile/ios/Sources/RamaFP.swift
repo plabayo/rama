@@ -6,6 +6,7 @@ struct RamaFP: App {
     @State private var target = ""
     @State private var result = ""
     @State private var running = false
+    @State private var launched = false
 
     var body: some Scene {
         WindowGroup {
@@ -20,7 +21,9 @@ struct RamaFP: App {
                     Text(result).accessibilityIdentifier("receipt").accessibilityLabel(result)
                 }
             }.padding().onAppear {
-                if let url = ProcessInfo.processInfo.environment["RAMA_TARGET"] {
+                // The view can appear again; only the launch starts the journey.
+                if !launched, let url = ProcessInfo.processInfo.environment["RAMA_TARGET"] {
+                    launched = true
                     target = url
                     run()
                 }
