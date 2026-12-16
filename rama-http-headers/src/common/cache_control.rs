@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use rama_core::error::{BoxError, ErrorContext as _};
 use rama_http_types::{HeaderName, HeaderValue};
+use rama_utils::bytes::is_ows;
 
 use crate::util::{self, Seconds, csv, parse_delta_seconds};
 use crate::{Error, HeaderDecode, HeaderEncode, TypedHeader};
@@ -609,7 +610,7 @@ impl FromStr for KnownDirective {
                 value = s.get(idx.saturating_add(1)..).map(unquote);
                 break;
             }
-            if matches!(byte, b' ' | b'\t') {
+            if is_ows(byte) {
                 spaced = true;
                 continue;
             }
