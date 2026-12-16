@@ -84,29 +84,52 @@ struct ConnectionShape {
     #[cfg(feature = "tls")]
     grease: bool,
     #[cfg(feature = "tls")]
-    http1_only_alpn: bool,
-    #[cfg(feature = "tls")]
-    h2_alpn: bool,
+    alpn: AlpnOffer,
 }
 
-/// Whether a captured ClientHello offers exactly `http/1.1` in ALPN.
+/// The protocols a captured ClientHello offers in ALPN; none when it has no ALPN.
 #[cfg(feature = "tls")]
-fn alpn_is_http1_only(tls: &TlsCapture) -> bool {
-    tls.extensions.iter().any(|extension| {
-        extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
-            && matches!(&extension.value, TlsCapturedExtensionValue::Protocols(protocols)
-                if protocols.len() == 1 && protocols[0].as_ref() == b"http/1.1")
-    })
+#[derive(Debug, Clone, Copy, Default)]
+struct AlpnOffer {
+    http1: bool,
+    h2: bool,
+    other: bool,
 }
 
-/// Whether a captured ClientHello offers `h2` in ALPN.
 #[cfg(feature = "tls")]
-fn alpn_offers_h2(tls: &TlsCapture) -> bool {
-    tls.extensions.iter().any(|extension| {
-        extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
-            && matches!(&extension.value, TlsCapturedExtensionValue::Protocols(protocols)
-                if protocols.iter().any(|protocol| protocol.as_ref() == b"h2"))
-    })
+impl AlpnOffer {
+    fn of(tls: &TlsCapture) -> Self {
+        let mut offer = Self::default();
+        for extension in &tls.extensions {
+            if extension.id != u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION) {
+                continue;
+            }
+            let TlsCapturedExtensionValue::Protocols(protocols) = &extension.value else {
+                continue;
+            };
+            for protocol in protocols {
+                match protocol.as_ref() {
+                    // A repeated entry is not the single-protocol offer a client sends.
+                    b"http/1.1" if !offer.http1 => offer.http1 = true,
+                    b"h2" => offer.h2 = true,
+                    _ => offer.other = true,
+                }
+            }
+        }
+        offer
+    }
+
+    /// Whether `http/1.1` is all that is offered.
+    #[inline]
+    fn is_http1_only(self) -> bool {
+        self.http1 && !self.h2 && !self.other
+    }
+
+    /// Whether `h2` is offered, so the connection can negotiate HTTP/2.
+    #[inline]
+    fn offers_h2(self) -> bool {
+        self.h2
+    }
 }
 
 /// Decoded ClientHellos of one connection scope variant.
@@ -167,8 +190,7 @@ fn classify_connections(analysis: &AnalyzedProfile) -> ConnectionModes {
                 Ok(ConnectionShape {
                     ordinary: !inner,
                     paired,
-                    http1_only_alpn: alpn_is_http1_only(&wire),
-                    h2_alpn: alpn_offers_h2(&wire),
+                    alpn: AlpnOffer::of(&wire),
                     wire_tls: wire
                         .structural(TlsCaptureLimits::uniform(
                             JointCaptureLimits::default().value_bytes,
@@ -543,7 +565,7 @@ impl RequestShapeCache {
     pub(super) fn connection_http1_only(&self, analysis: &AnalyzedProfile, index: usize) -> bool {
         #[cfg(feature = "tls")]
         {
-            self.connection_mode(analysis, index).http1_only_alpn
+            self.connection_mode(analysis, index).alpn.is_http1_only()
         }
         #[cfg(not(feature = "tls"))]
         {
@@ -556,7 +578,7 @@ impl RequestShapeCache {
     pub(super) fn connection_offers_h2(&self, analysis: &AnalyzedProfile, index: usize) -> bool {
         #[cfg(feature = "tls")]
         {
-            self.connection_mode(analysis, index).h2_alpn
+            self.connection_mode(analysis, index).alpn.offers_h2()
         }
         #[cfg(not(feature = "tls"))]
         {
