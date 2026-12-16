@@ -102,30 +102,26 @@ enum AlpnOffer {
 
 #[cfg(feature = "tls")]
 impl AlpnOffer {
+    // A capture holds at most one extension of a type.
     fn of(tls: &TlsCapture) -> Self {
-        let mut offers = tls
+        let protocols = tls
             .extensions
             .iter()
-            .filter_map(|extension| match &extension.value {
-                TlsCapturedExtensionValue::Protocols(protocols)
-                    if extension.id
-                        == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION) =>
-                {
-                    Some(protocols)
+            .find(|extension| {
+                extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
+            })
+            .map(|extension| &extension.value);
+        match protocols {
+            Some(TlsCapturedExtensionValue::Protocols(protocols)) => {
+                if protocols.iter().any(|protocol| protocol.as_ref() == b"h2") {
+                    Self::Http2
+                } else if protocols.len() == 1 && protocols[0].as_ref() == b"http/1.1" {
+                    Self::Http1Only
+                } else {
+                    Self::Other
                 }
-                _ => None,
-            });
-        if offers
-            .clone()
-            .any(|protocols| protocols.iter().any(|protocol| protocol.as_ref() == b"h2"))
-        {
-            Self::Http2
-        } else if offers
-            .any(|protocols| protocols.len() == 1 && protocols[0].as_ref() == b"http/1.1")
-        {
-            Self::Http1Only
-        } else {
-            Self::Other
+            }
+            _ => Self::Other,
         }
     }
 }
