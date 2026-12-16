@@ -13,7 +13,7 @@ use rama_core::graceful::WeakScope;
 use rama_core::telemetry::tracing::{debug, trace};
 use rama_http::proto::h2::frame::EarlyFrame;
 use rama_http_types::proto::h2::frame::{SettingOrder, Settings, SettingsConfig};
-use rama_http_types::proto::{ext::Protocol, h2::PseudoHeaderOrder};
+use rama_http_types::proto::{HeaderValueWhitespacePolicy, ext::Protocol, h2::PseudoHeaderOrder};
 use rama_http_types::{Request, Response, StreamingBody};
 use rama_net::client::pool::ConnectionAdmission;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -578,6 +578,17 @@ impl Builder {
         /// Default is 1 MiB, but can change.
         pub fn max_header_list_size(mut self, max: u32) -> Self {
             self.h2_builder.max_header_list_size = max;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Sets how outer SP and HTAB of regular field values are handled, received and sent.
+        ///
+        /// Default is [`HeaderValueWhitespacePolicy::DEFAULT`]. Only [`HeaderValueWhitespacePolicy::STRICT`]
+        /// follows RFC 9113 §8.2.1; see [`HeaderValueWhitespacePolicy`] for the deviations.
+        pub fn header_value_whitespace(mut self, policy: HeaderValueWhitespacePolicy) -> Self {
+            self.h2_builder.header_value_whitespace = policy;
             self
         }
     }

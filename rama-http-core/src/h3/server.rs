@@ -574,7 +574,9 @@ impl<C: transport::Connection> RequestStream<C> {
             .reader
             .shared
             .request_observation(self.reader.id, &fields);
-        let request = match headers::request_head(fields, extended_connect) {
+        let header_value_whitespace = self.reader.shared.config.header_value_whitespace.receive;
+        let request = match headers::request_head(fields, extended_connect, header_value_whitespace)
+        {
             Ok(request) => request,
             Err(error) => {
                 let answer = request_refusal_status(error);

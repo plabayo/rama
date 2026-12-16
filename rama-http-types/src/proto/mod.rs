@@ -15,6 +15,12 @@ pub mod h1;
 pub mod h2;
 pub mod h3;
 
+mod header_value_whitespace;
+pub use header_value_whitespace::{
+    HeaderValueWhitespacePolicy, HeaderValueWhitespaceSide, ReceivedHeaderValueWhitespace,
+    SentHeaderValueWhitespace,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Extension)]
 #[extension(tags(http))]
 /// Byte length of the raw bytes of the request/response headers (excl. trailers).

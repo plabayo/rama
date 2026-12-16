@@ -32,8 +32,8 @@ use crate::h2::proto::*;
 
 use rama_core::bytes::Bytes;
 use rama_http::proto::h2::frame::EarlyFrameStreamContext;
-use rama_http_types::proto::h2::PseudoHeaderOrder;
 use rama_http_types::proto::h2::frame::{StreamId, StreamIdOverflow};
+use rama_http_types::proto::{SentHeaderValueWhitespace, h2::PseudoHeaderOrder};
 use std::time::Duration;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -61,6 +61,9 @@ pub(crate) struct Config {
 
     /// Reset every received push promise with REFUSED_STREAM.
     pub refuse_push_promises: bool,
+
+    /// Whether sent field values may keep outer SP and HTAB.
+    pub sent_header_value_whitespace: SentHeaderValueWhitespace,
 
     /// If extended connect protocol is enabled.
     pub extended_connect_protocol_enabled: bool,

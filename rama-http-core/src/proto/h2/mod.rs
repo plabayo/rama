@@ -13,7 +13,7 @@ use rama_core::{
 };
 use rama_http::StreamingBody;
 use rama_http_types::{
-    HeaderMap,
+    HeaderMap, Version,
     header::{
         TE,
         hop_by_hop::{
@@ -21,6 +21,7 @@ use rama_http_types::{
         },
         trailer::{ForbiddenTrailers, is_sent_in_trailers},
     },
+    proto::SentHeaderValueWhitespace,
 };
 
 use crate::{
@@ -47,10 +48,14 @@ pub(crate) enum MessageKind {
     Response,
 }
 
-/// Fit an outgoing message's fields to HTTP/2: outer whitespace trimmed and
-/// connection-specific fields dropped (RFC 9113 §8.2).
-pub(crate) fn sanitize_outgoing_headers(headers: &mut HeaderMap, kind: MessageKind) {
-    trim_outer_whitespace(headers);
+/// Fit an outgoing message's fields to HTTP/2: outer whitespace trimmed as `header_value_whitespace`
+/// says and connection-specific fields dropped (RFC 9113 §8.2).
+pub(crate) fn sanitize_outgoing_headers(
+    headers: &mut HeaderMap,
+    kind: MessageKind,
+    header_value_whitespace: SentHeaderValueWhitespace,
+) {
+    trim_outer_whitespace(headers, Version::HTTP_2, header_value_whitespace);
 
     // Most messages carry none of these, and comparing names is cheaper than hashed removals.
     if !headers
@@ -106,6 +111,8 @@ pin_project! {
         buffered_data: Option<Peeked<S::Data>>,
         // The message's trailer fields sent although not allowed in trailers.
         allowed_trailers: Option<Arc<ForbiddenTrailers>>,
+        // Whether trailer values keep their outer whitespace.
+        header_value_whitespace: SentHeaderValueWhitespace,
         // Bytes the declared content-length still expects, when one was sent.
         remaining: Option<u64>,
         #[pin]
@@ -128,12 +135,14 @@ where
         tx: SendStream<SendBuf<S::Data>>,
         allowed_trailers: Option<Arc<ForbiddenTrailers>>,
         content_length: Option<u64>,
+        header_value_whitespace: SentHeaderValueWhitespace,
     ) -> Self {
         Self {
             body_tx: tx,
             data_done: false,
             buffered_data: None,
             allowed_trailers,
+            header_value_whitespace,
             remaining: content_length,
             stream,
         }
@@ -263,6 +272,7 @@ where
                                 let trailers = sanitize_outgoing_trailers(
                                     trailers,
                                     me.allowed_trailers.as_deref(),
+                                    *me.header_value_whitespace,
                                 );
                                 me.body_tx
                                     .send_trailers(trailers)
@@ -298,13 +308,14 @@ fn length_mismatch<B: Buf>(body_tx: &mut SendStream<SendBuf<B>>) -> crate::Error
     crate::Error::new_body_write("body length does not match its content-length")
 }
 
-/// Fit an outgoing trailer section to HTTP/2: outer whitespace trimmed and fields not
-/// sent in trailers dropped.
+/// Fit an outgoing trailer section to HTTP/2: outer whitespace trimmed as `header_value_whitespace`
+/// says and fields not sent in trailers dropped.
 fn sanitize_outgoing_trailers(
     mut trailers: HeaderMap,
     allowed: Option<&ForbiddenTrailers>,
+    header_value_whitespace: SentHeaderValueWhitespace,
 ) -> HeaderMap {
-    trim_outer_whitespace(&mut trailers);
+    trim_outer_whitespace(&mut trailers, Version::HTTP_2, header_value_whitespace);
     // Removed in place, so the fields sent keep their position, casing and reservations.
     while let Some(name) = trailers
         .keys()
@@ -402,7 +413,7 @@ mod tests {
             trailers.append("x-a", HeaderValue::from_static("v"));
         }
         trailers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        let filtered = sanitize_outgoing_trailers(trailers, None);
+        let filtered = sanitize_outgoing_trailers(trailers, None, SentHeaderValueWhitespace::Trim);
         assert_eq!(filtered.len(), 30_000);
         assert_eq!(filtered.keys_len(), 1);
     }
@@ -424,7 +435,11 @@ mod tests {
                 headers.append(TE, HeaderValue::from_static(line));
             }
             headers.append("x-after", HeaderValue::from_static("1"));
-            sanitize_outgoing_headers(&mut headers, MessageKind::Request);
+            sanitize_outgoing_headers(
+                &mut headers,
+                MessageKind::Request,
+                SentHeaderValueWhitespace::Trim,
+            );
             let te: Vec<_> = headers.get_all(TE).iter().collect();
             assert_eq!(te, kept.into_iter().collect::<Vec<_>>(), "{lines:?}");
             // A rewritten TE keeps its place in the field order.
@@ -436,7 +451,11 @@ mod tests {
             };
             assert_eq!(names, expected, "{lines:?}");
 
-            sanitize_outgoing_headers(&mut headers, MessageKind::Response);
+            sanitize_outgoing_headers(
+                &mut headers,
+                MessageKind::Response,
+                SentHeaderValueWhitespace::Trim,
+            );
             assert!(!headers.contains_key(TE), "{lines:?}");
         }
     }
@@ -458,7 +477,7 @@ mod tests {
             headers.reserve_position("X-Later");
             headers.append("connection", HeaderValue::from_static("x-private"));
             headers.append("x-last", HeaderValue::from_static("l"));
-            sanitize_outgoing_headers(&mut headers, kind);
+            sanitize_outgoing_headers(&mut headers, kind, SentHeaderValueWhitespace::Trim);
             headers.insert("X-Later", HeaderValue::from_static("r"));
             let ordered: Vec<_> = headers
                 .ordered_iter()
@@ -480,14 +499,18 @@ mod tests {
         headers.append(TE, HeaderValue::from_static("trailers"));
         headers.append(CONNECTION, HeaderValue::from_static("TE, x-hop"));
         headers.append("x-hop", HeaderValue::from_static("1"));
-        sanitize_outgoing_headers(&mut headers, MessageKind::Request);
+        sanitize_outgoing_headers(
+            &mut headers,
+            MessageKind::Request,
+            SentHeaderValueWhitespace::Trim,
+        );
         assert_eq!(headers.get(TE).unwrap(), "trailers");
         assert!(!headers.contains_key("x-hop"));
         assert!(!headers.contains_key(CONNECTION));
     }
 
     #[test]
-    fn outer_whitespace_is_trimmed_in_place_from_sent_fields_and_trailers() {
+    fn header_value_whitespace_is_trimmed_in_place_from_sent_fields_and_trailers() {
         let mut secret = HeaderValue::from_static(" secret\t");
         secret.set_sensitive(true);
         let mut fields = HeaderMap::new();
@@ -501,8 +524,12 @@ mod tests {
         let mut headers = fields.clone();
         // A dropped connection-specific field leaves the others where they were.
         headers.append("Keep-Alive", HeaderValue::from_static("timeout=5"));
-        sanitize_outgoing_headers(&mut headers, MessageKind::Request);
-        let trailers = sanitize_outgoing_trailers(fields, None);
+        sanitize_outgoing_headers(
+            &mut headers,
+            MessageKind::Request,
+            SentHeaderValueWhitespace::Trim,
+        );
+        let trailers = sanitize_outgoing_trailers(fields, None, SentHeaderValueWhitespace::Trim);
         for mut sent in [headers, trailers] {
             sent.insert("X-Later", HeaderValue::from_static("l"));
             let ordered: Vec<_> = sent
@@ -532,7 +559,7 @@ mod tests {
         trailers.insert("etag", HeaderValue::from_static("\"v1\""));
         trailers.insert("grpc-status", HeaderValue::from_static("0"));
 
-        let filtered = sanitize_outgoing_trailers(trailers, None);
+        let filtered = sanitize_outgoing_trailers(trailers, None, SentHeaderValueWhitespace::Trim);
 
         assert!(!filtered.contains_key("content-type"));
         assert_eq!(filtered["etag"], "\"v1\"");
@@ -552,7 +579,8 @@ mod tests {
         trailers.append("x-note", HeaderValue::from_static("n"));
         let capacity = trailers.capacity();
 
-        let mut filtered = sanitize_outgoing_trailers(trailers, None);
+        let mut filtered =
+            sanitize_outgoing_trailers(trailers, None, SentHeaderValueWhitespace::Trim);
         assert_eq!(filtered.capacity(), capacity);
         filtered.insert("X-Later", HeaderValue::from_static("l"));
         let ordered: Vec<_> = filtered
@@ -592,13 +620,18 @@ mod tests {
         };
 
         assert_eq!(
-            names(sanitize_outgoing_trailers(trailers(), None)),
+            names(sanitize_outgoing_trailers(
+                trailers(),
+                None,
+                SentHeaderValueWhitespace::Trim
+            )),
             ["grpc-status"]
         );
         assert_eq!(
             names(sanitize_outgoing_trailers(
                 trailers(),
-                Some(&ForbiddenTrailers::AllowAll)
+                Some(&ForbiddenTrailers::AllowAll),
+                SentHeaderValueWhitespace::Trim
             )),
             ["set-cookie", "content-type", "grpc-status"]
         );
@@ -607,7 +640,8 @@ mod tests {
                 trailers(),
                 Some(&ForbiddenTrailers::AllowSome(
                     [rama_http_types::header::SET_COOKIE].into()
-                ))
+                )),
+                SentHeaderValueWhitespace::Trim
             )),
             ["set-cookie", "grpc-status"]
         );
@@ -619,7 +653,7 @@ mod tests {
         trailers.insert("grpc-status", HeaderValue::from_static("0"));
         let capacity = trailers.capacity();
 
-        let filtered = sanitize_outgoing_trailers(trailers, None);
+        let filtered = sanitize_outgoing_trailers(trailers, None, SentHeaderValueWhitespace::Trim);
 
         assert_eq!(filtered.capacity(), capacity);
         assert_eq!(filtered["grpc-status"], "0");

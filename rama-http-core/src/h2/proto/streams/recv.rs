@@ -350,6 +350,12 @@ impl Recv {
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
         }
 
+        // RFC 9113 §8.2.2 only allows `TE` in requests, so a response with it is malformed.
+        if !counts.peer().is_server() && fields.contains_key(header::TE) {
+            proto_err!(stream: "TE in response; stream={:?}", stream.id);
+            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+        }
+
         if !pseudo.is_informational() {
             let extensions = if counts.peer().is_server() {
                 // Server receiving a request
@@ -1582,6 +1588,7 @@ mod tests {
             local_next_stream_id: 2.into(),
             local_push_enabled: false,
             refuse_push_promises: false,
+            sent_header_value_whitespace: Default::default(),
             extended_connect_protocol_enabled: false,
             local_reset_duration: Duration::ZERO,
             local_reset_max: 0,

@@ -6,9 +6,14 @@ use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::{cmp, fmt, str};
 
-use crate::header::name::HeaderName;
+use crate::header::name::{CONTENT_LENGTH, HOST, HeaderName, TE};
 use crate::proto::ext::Protocol;
-use rama_utils::collections::smallvec::SmallVec;
+#[cfg(test)]
+use rama_utils::bytes::is_ows;
+use rama_utils::{
+    bytes::{ends_with_ows, starts_with_ows},
+    collections::smallvec::SmallVec,
+};
 
 /// Represents an HTTP header field value.
 ///
@@ -779,9 +784,23 @@ pub fn is_valid_h2_h3_field_value(value: &[u8]) -> bool {
     !has_outer_whitespace(value) && memchr::memchr3(0, b'\r', b'\n', value).is_none()
 }
 
+/// Whether `value` starts or ends with SP or HTAB.
 #[inline]
-fn has_outer_whitespace(value: &[u8]) -> bool {
-    matches!(value.first(), Some(b' ' | b'\t')) || matches!(value.last(), Some(b' ' | b'\t'))
+pub(crate) fn has_outer_whitespace(value: &[u8]) -> bool {
+    starts_with_ows(value) || ends_with_ows(value)
+}
+
+/// Regular fields whose value an HTTP/2 or HTTP/3 endpoint checks itself:
+/// `content-length` against the DATA frames (RFC 9113 §8.1.1, RFC 9114 §4.1.2),
+/// `host` against `:authority` (RFC 9113 §8.3.1, RFC 9114 §4.3.1) and `te`, which may
+/// only be `trailers` (RFC 9113 §8.2.2, RFC 9114 §4.2).
+pub const H2_H3_VALIDATED_HEADERS: [&HeaderName; 3] = [&CONTENT_LENGTH, &HOST, &TE];
+
+/// Whether `name` is one of the [`H2_H3_VALIDATED_HEADERS`].
+#[inline]
+#[must_use]
+pub fn is_h2_h3_validated_header(name: &HeaderName) -> bool {
+    H2_H3_VALIDATED_HEADERS.contains(&name)
 }
 
 /// Visible ASCII (32-126) or horizontal tab.
@@ -1161,7 +1180,7 @@ fn h2_h3_value_constraints_cover_every_octet_and_position() {
                 let mut value = vec![b'a'; length];
                 value[position] = byte;
                 let forbidden = matches!(byte, 0 | b'\r' | b'\n')
-                    || ((position == 0 || position == length - 1) && matches!(byte, b' ' | b'\t'));
+                    || ((position == 0 || position == length - 1) && is_ows(byte));
                 assert_eq!(is_valid_h2_h3_field_value(&value), !forbidden);
                 if let Ok(typed) = HeaderValue::from_bytes(&value) {
                     assert_eq!(typed.has_outer_whitespace(), forbidden);

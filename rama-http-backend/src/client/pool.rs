@@ -12,6 +12,7 @@ use rama_http_types::{
     Version,
     conn::{FallbackHttpVersion, H2ClientContextParams, TargetHttpVersion},
     proto::{
+        HeaderValueWhitespacePolicy,
         ext::extended_connect_pseudo_scheme,
         h2::PseudoHeaderOrder,
         h3::{
@@ -80,7 +81,8 @@ impl HttpConnIdentifier {
 ///
 /// Besides physical route and HTTP-version requirements, this identity keeps
 /// explicit HTTP/2 wire preferences, QUIC profiles and HTTP/3 SETTINGS, startup,
-/// encoding and control preferences distinct by value, through one compact digest.
+/// encoding and control preferences and a [`HeaderValueWhitespacePolicy`] distinct by value,
+/// through one compact digest.
 /// It also keeps
 /// plaintext forward-proxy connections separate from plaintext CONNECT
 /// tunnels. Those connections address the same proxy socket but use different
@@ -124,8 +126,9 @@ fn wire_digest(extensions: &Extensions) -> Option<WireDigest> {
         extensions.get_ref::<CriticalStreamPreferences>(),
         extensions.get_ref::<EncoderPreferences>(),
         extensions.get_ref::<ClientControlPreferences>(),
+        extensions.get_ref::<HeaderValueWhitespacePolicy>(),
     );
-    let none = matches!(preferences, (None, None, None, None, None, None));
+    let none = matches!(preferences, (None, None, None, None, None, None, None));
     (!none).then(|| {
         WireDigest(
             WIRE_HASHERS
@@ -148,8 +151,9 @@ fn has_wire_preferences(extensions: &Extensions) -> bool {
             CriticalStreamPreferences,
             EncoderPreferences,
             ClientControlPreferences,
+            HeaderValueWhitespacePolicy,
         )>(),
-        (None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None)
     )
 }
 
@@ -165,8 +169,9 @@ fn has_wire_preferences(extensions: &Extensions) -> bool {
             CriticalStreamPreferences,
             EncoderPreferences,
             ClientControlPreferences,
+            HeaderValueWhitespacePolicy,
         )>(),
-        (None, None, None, None, None, None)
+        (None, None, None, None, None, None, None)
     )
 }
 
@@ -507,6 +512,7 @@ mod tests {
     use rama_core::{Layer, Service, ServiceInput};
     use rama_http::io::upgrade::handle_upgrade;
     use rama_http_types::body::util::BodyExt as _;
+    use rama_http_types::proto::HeaderValueWhitespacePolicy;
     use rama_http_types::proto::h2::{PseudoHeader, PseudoHeaderOrder};
     use rama_http_types::proto::h3::{
         ClientSettingsProfile, FrameType, SettingId, Settings,
@@ -849,6 +855,37 @@ mod tests {
 
         assert_eq!(id(Version::HTTP_11, browser), id(Version::HTTP_11, other));
         assert_ne!(id(Version::HTTP_2, browser), id(Version::HTTP_2, other));
+    }
+
+    #[test]
+    fn connection_id_separates_header_value_whitespace_policies() {
+        let id = |version: Version, policy: Option<HeaderValueWhitespacePolicy>| {
+            let input = ConnectRequest::new(HostWithPort::example_domain_https())
+                .with_application_protocol(Protocol::HTTPS);
+            input.extensions.insert(TargetHttpVersion(version));
+            if let Some(policy) = policy {
+                input.extensions.insert(policy);
+            }
+            HttpConnIdentifier::new().id(&input).unwrap()
+        };
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            let strict = id(version, Some(HeaderValueWhitespacePolicy::STRICT));
+            let preserve = id(version, Some(HeaderValueWhitespacePolicy::PRESERVE));
+            assert_ne!(strict, preserve, "{version:?}");
+            assert_ne!(id(version, None), preserve, "{version:?}");
+            assert_eq!(
+                preserve,
+                id(version, Some(HeaderValueWhitespacePolicy::PRESERVE))
+            );
+        }
+        // HTTP/1 has no such policy to keep apart.
+        assert_eq!(
+            id(Version::HTTP_11, None),
+            id(
+                Version::HTTP_11,
+                Some(HeaderValueWhitespacePolicy::PRESERVE)
+            )
+        );
     }
 
     #[test]

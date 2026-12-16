@@ -1,18 +1,16 @@
 use rama_core::{
-    bytes::{Bytes, BytesMut},
+    bytes::BytesMut,
     telemetry::tracing::{debug, warn},
 };
 use rama_http_types::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{
         CONNECTION, CONTENT_LENGTH, Entry, OccupiedEntry, TE, TRANSFER_ENCODING, ValueIter,
         hop_by_hop::te_names_trailers,
     },
+    proto::SentHeaderValueWhitespace,
 };
-use rama_utils::{
-    bytes::{trim_ows, trim_ows_end, trim_ows_start},
-    collections::smallvec::SmallVec,
-};
+use rama_utils::{bytes::trim_ows, collections::smallvec::SmallVec};
 
 pub(super) type ConnectionHeaderNames = SmallVec<[HeaderName; 4]>;
 
@@ -62,20 +60,25 @@ pub(crate) fn is_tunnel_response(method: Option<&Method>, status: StatusCode) ->
 }
 
 /// Drop the outer SP and HTAB that HTTP/1 allows around a value but HTTP/2 and HTTP/3
-/// refuse (RFC 9113 §8.2.1, RFC 9114 §4.2), in place and sharing the value's bytes.
-pub(super) fn trim_outer_whitespace(headers: &mut HeaderMap) {
-    for value in headers.values_mut() {
-        if !value.has_outer_whitespace() {
-            continue;
-        }
-        let bytes = Bytes::from(value.clone());
-        let start = bytes.len() - trim_ows_start(&bytes).len();
-        let end = trim_ows_end(&bytes).len().max(start);
-        // A value built unchecked with bytes it cannot hold stays for the send check to refuse.
-        if let Ok(mut trimmed) = HeaderValue::from_maybe_shared(bytes.slice(start..end)) {
-            trimmed.set_sensitive(value.is_sensitive());
-            *value = trimmed;
-        }
+/// refuse (RFC 9113 §8.2.1, RFC 9114 §4.2) from the values `policy` trims, in place.
+pub(super) fn trim_outer_whitespace(
+    headers: &mut HeaderMap,
+    version: Version,
+    policy: SentHeaderValueWhitespace,
+) {
+    for (name, value) in headers.iter_mut() {
+        policy.apply_to(version, name, value);
+    }
+}
+
+/// [`trim_outer_whitespace`] without tracing, for a record of fields traced when sent.
+#[cfg(feature = "quic")]
+pub(super) fn record_trimmed_outer_whitespace(
+    headers: &mut HeaderMap,
+    policy: SentHeaderValueWhitespace,
+) {
+    for (name, value) in headers.iter_mut() {
+        policy.record_to(name, value);
     }
 }
 

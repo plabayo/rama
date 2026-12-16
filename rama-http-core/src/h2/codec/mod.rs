@@ -16,7 +16,10 @@ use rama_core::futures::Sink;
 use rama_core::futures::Stream;
 use rama_core::stream::codec::length_delimited;
 
-use rama_http_types::proto::h2::frame::{self, Data, Frame};
+use rama_http_types::proto::{
+    ReceivedHeaderValueWhitespace,
+    h2::frame::{self, Data, Frame},
+};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -132,6 +135,11 @@ impl<T, B> Codec<T, B> {
     /// Set how many fields a received header block may hold.
     pub fn set_max_recv_headers(&mut self, val: usize) {
         self.inner.set_max_headers(val);
+    }
+
+    /// Set what a received regular field value with outer SP or HTAB does.
+    pub fn set_received_header_value_whitespace(&mut self, val: ReceivedHeaderValueWhitespace) {
+        self.inner.set_received_header_value_whitespace(val);
     }
 
     /// Get a reference to the inner stream.

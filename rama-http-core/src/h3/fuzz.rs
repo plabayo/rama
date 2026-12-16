@@ -740,7 +740,8 @@ pub fn request_head(input: &[u8]) -> usize {
     }
     let mut accepted = 0;
     for extended_connect in [false, true] {
-        let Ok(request) = decode_request_head(fields.clone(), extended_connect) else {
+        let Ok(request) = decode_request_head(fields.clone(), extended_connect, Default::default())
+        else {
             continue;
         };
         accepted += 1;
@@ -775,7 +776,8 @@ pub fn request_head(input: &[u8]) -> usize {
             .decode_field_section(0, encoded)
             .expect("the encoder output decodes")
             .expect("static-only sections never block");
-        let again = decode_request_head(decoded, extended_connect).expect("re-encoded head");
+        let again = decode_request_head(decoded, extended_connect, Default::default())
+            .expect("re-encoded head");
         assert_eq!(again.method(), request.method());
         assert_eq!(again.uri(), request.uri());
         let sent = sent.of(request.headers().clone());

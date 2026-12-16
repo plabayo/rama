@@ -13,6 +13,9 @@
 mod ua_emulation;
 
 #[cfg(all(feature = "http-full", feature = "boring"))]
+mod header_value_whitespace_live;
+
+#[cfg(all(feature = "http-full", feature = "boring"))]
 mod client;
 
 #[cfg(all(feature = "http-full", feature = "rustls", feature = "aws-lc"))]

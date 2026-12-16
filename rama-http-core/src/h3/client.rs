@@ -729,6 +729,7 @@ where
                     fields,
                     method == Method::CONNECT,
                     request_extensions.fork(),
+                    self.shared.config.header_value_whitespace.receive,
                 )
                 .map_err(|error| reader.reject(error.remote()))?;
                 response
@@ -844,6 +845,7 @@ where
                 fields,
                 method == Method::CONNECT,
                 request_extensions.fork(),
+                self.shared.config.header_value_whitespace.receive,
             )
             .map_err(|error| reader.reject(error.remote()))?;
             response
