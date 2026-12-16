@@ -34,8 +34,8 @@ use rama_net::{
 use rama_tls::client::TlsPoolId;
 
 use super::{
-    BindBodyToConnLayer, BindBodyToConnector, Http1BodyDrainConfig,
-    h2_preferences::H2WirePreferences, proxy::forwarding_proxy,
+    BindBodyToConnLayer, BindBodyToConnector, Http1BodyDrainConfig, MaxInformationalResponses,
+    RefusedStreamBudget, h2_preferences::H2WirePreferences, proxy::forwarding_proxy,
 };
 #[cfg(feature = "quic")]
 use {
@@ -81,7 +81,8 @@ impl HttpConnIdentifier {
 ///
 /// Besides physical route and HTTP-version requirements, this identity keeps
 /// explicit HTTP/2 wire preferences, QUIC profiles and HTTP/3 SETTINGS, startup,
-/// encoding and control preferences and a [`HeaderValueWhitespacePolicy`] distinct by value,
+/// encoding and control preferences, a [`HeaderValueWhitespacePolicy`] and the
+/// [`MaxInformationalResponses`] and [`RefusedStreamBudget`] limits distinct by value,
 /// through one compact digest.
 /// It also keeps
 /// plaintext forward-proxy connections separate from plaintext CONNECT
@@ -99,8 +100,9 @@ pub struct HttpConnId {
     required_version: Option<Version>,
 }
 
-/// Request preferences that change a connection's wire image, reduced to one
-/// process-local digest: a connection is reused only for equal preferences.
+/// Request preferences that change a connection's wire image or the limits it holds its
+/// origin to, reduced to one process-local digest: a connection is reused only for equal
+/// preferences.
 ///
 /// Two lanes with distinct, randomly keyed `RandomState`s keep this compact while
 /// making a collision less likely than with one 64-bit hash. It is computed per
@@ -111,24 +113,37 @@ struct WireDigest([u64; 2]);
 static WIRE_HASHERS: LazyLock<[RandomState; 2]> =
     LazyLock::new(|| [RandomState::new(), RandomState::new()]);
 
-fn wire_digest(extensions: &Extensions) -> Option<WireDigest> {
+fn wire_digest(extensions: &Extensions, http1: bool) -> Option<WireDigest> {
     if !has_wire_preferences(extensions) {
         return None;
     }
-    #[cfg(feature = "quic")]
-    let quic_profile = extensions.get_ref::<QuicProfile>();
-    #[cfg(not(feature = "quic"))]
-    let quic_profile: Option<&()> = None;
-    let preferences = (
-        quic_profile,
-        H2WirePreferences::from_extensions(extensions),
-        extensions.get_ref::<ClientSettingsProfile>(),
-        extensions.get_ref::<CriticalStreamPreferences>(),
-        extensions.get_ref::<EncoderPreferences>(),
-        extensions.get_ref::<ClientControlPreferences>(),
-        extensions.get_ref::<HeaderValueWhitespacePolicy>(),
+    let max_informational = extensions.get_ref::<MaxInformationalResponses>();
+    // HTTP/1 has no wire image for the others to change, and keeping them would split its
+    // pool by the inbound peer's H2 order; it ends its connection on what the budget counts.
+    let multiplexed = (!http1).then(|| {
+        #[cfg(feature = "quic")]
+        let quic_profile = extensions.get_ref::<QuicProfile>();
+        #[cfg(not(feature = "quic"))]
+        let quic_profile: Option<&()> = None;
+        (
+            quic_profile,
+            H2WirePreferences::from_extensions(extensions),
+            extensions.get_ref::<ClientSettingsProfile>(),
+            extensions.get_ref::<CriticalStreamPreferences>(),
+            extensions.get_ref::<EncoderPreferences>(),
+            extensions.get_ref::<ClientControlPreferences>(),
+            extensions.get_ref::<HeaderValueWhitespacePolicy>(),
+            extensions.get_ref::<RefusedStreamBudget>(),
+        )
+    });
+    let preferences = (max_informational, multiplexed);
+    let none = matches!(
+        preferences,
+        (
+            None,
+            None | Some((None, None, None, None, None, None, None, None))
+        )
     );
-    let none = matches!(preferences, (None, None, None, None, None, None, None));
     (!none).then(|| {
         WireDigest(
             WIRE_HASHERS
@@ -152,8 +167,10 @@ fn has_wire_preferences(extensions: &Extensions) -> bool {
             EncoderPreferences,
             ClientControlPreferences,
             HeaderValueWhitespacePolicy,
+            MaxInformationalResponses,
+            RefusedStreamBudget,
         )>(),
-        (None, None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None, None, None)
     )
 }
 
@@ -170,8 +187,10 @@ fn has_wire_preferences(extensions: &Extensions) -> bool {
             EncoderPreferences,
             ClientControlPreferences,
             HeaderValueWhitespacePolicy,
+            MaxInformationalResponses,
+            RefusedStreamBudget,
         )>(),
-        (None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None, None)
     )
 }
 
@@ -218,13 +237,7 @@ impl ReqToConnID<ConnectRequest> for HttpConnIdentifier {
             // own pool holds: it neither takes nor leaves a connection in this one.
             reusable: tls.as_ref().is_none_or(TlsPoolId::is_reusable) && forward.is_none(),
             tls,
-            // HTTP/1 has no wire image for these preferences to change, and
-            // keeping them would split its pool by the inbound peer's H2 order.
-            wire: if http1_only(input, required_version) {
-                None
-            } else {
-                wire_digest(input.extensions())
-            },
+            wire: wire_digest(input.extensions(), http1_only(input, required_version)),
             #[cfg(feature = "quic")]
             coalescing,
             network,
@@ -511,6 +524,7 @@ mod tests {
     use rama_core::service::service_fn;
     use rama_core::{Layer, Service, ServiceInput};
     use rama_http::io::upgrade::handle_upgrade;
+    use rama_http_core::h2::RateBudget;
     use rama_http_types::body::util::BodyExt as _;
     use rama_http_types::proto::HeaderValueWhitespacePolicy;
     use rama_http_types::proto::h2::{PseudoHeader, PseudoHeaderOrder};
@@ -544,7 +558,8 @@ mod tests {
 
     use super::{
         FallbackHttpVersion, Http1BodyDrainConfig, HttpConnIdentifier, HttpPooledConnector,
-        HttpPooledConnectorConfig, connection_version_requirement, expected_streams,
+        HttpPooledConnectorConfig, MaxInformationalResponses, RefusedStreamBudget,
+        connection_version_requirement, expected_streams,
     };
     use crate::client::proxy::layer::HttpConnectProxyConnectorLayer;
     use crate::client::{HttpConnectRequestAdapter, HttpConnectorLayer};
@@ -885,6 +900,46 @@ mod tests {
                 Version::HTTP_11,
                 Some(HeaderValueWhitespacePolicy::PRESERVE)
             )
+        );
+    }
+
+    #[test]
+    fn connection_id_separates_response_limits() {
+        let id = |version: Version, setup: &dyn Fn(&Extensions)| {
+            let input = ConnectRequest::new(HostWithPort::example_domain_https())
+                .with_application_protocol(Protocol::HTTPS);
+            input.extensions.insert(TargetHttpVersion(version));
+            setup(&input.extensions);
+            HttpConnIdentifier::new().id(&input).unwrap()
+        };
+        let max = |version, max| {
+            id(version, &move |extensions: &Extensions| {
+                extensions.insert(MaxInformationalResponses(max));
+            })
+        };
+        let budget = |version, budget| {
+            id(version, &move |extensions: &Extensions| {
+                extensions.insert(RefusedStreamBudget(budget));
+            })
+        };
+        for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+            assert_ne!(max(version, 8), max(version, 64), "{version:?}");
+            assert_ne!(max(version, 8), id(version, &|_| {}), "{version:?}");
+            assert_eq!(max(version, 8), max(version, 8), "{version:?}");
+        }
+        let lifetime = Some(RateBudget::lifetime(10));
+        for version in [Version::HTTP_2, Version::HTTP_3] {
+            assert_ne!(
+                budget(version, None),
+                budget(version, lifetime),
+                "{version:?}"
+            );
+            assert_eq!(budget(version, lifetime), budget(version, lifetime));
+        }
+        // HTTP/1 ends its connection on what the budget counts.
+        assert_eq!(
+            budget(Version::HTTP_11, None),
+            budget(Version::HTTP_11, lifetime)
         );
     }
 

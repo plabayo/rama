@@ -17,7 +17,7 @@ const FALLBACK_FLAG_THRESHOLD: u64 = 1024;
 /// A rate tolerates a peer that stays below it for as long as the connection lives. Such a
 /// steady drip is flagged in the logs each time its lifetime total doubles, and an optional
 /// [ceiling](Self::with_ceiling) on that total ends it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RateBudget {
     burst: u32,
     rate: Option<Rate>,

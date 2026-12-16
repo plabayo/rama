@@ -57,8 +57,8 @@ use std::{error::Error as StdError, marker::PhantomData};
 /// and else from those of its transport, so a proxy or gateway can set it per request or per
 /// egress connection; [`HttpConnector::with_max_informational_responses`] sets it for every
 /// connection of a connector that finds neither. Without any of them each protocol applies
-/// its own default of 1024.
-#[derive(Debug, Clone, Copy, Extension)]
+/// its own default of 1024. A pooled connection only serves inputs with the same value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Extension)]
 #[extension(tags(http))]
 pub struct MaxInformationalResponses(pub usize);
 
@@ -74,7 +74,7 @@ pub struct MaxInformationalResponses(pub usize);
 /// from its transport, else from [`HttpConnector::with_refused_stream_budget`]. Without
 /// any of them a connection tolerates a burst of 1000 such streams regained at 33 per
 /// second. HTTP/1 ends its connection with such a request.
-#[derive(Debug, Clone, Copy, Extension)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Extension)]
 #[extension(tags(http))]
 pub struct RefusedStreamBudget(pub Option<RateBudget>);
 
