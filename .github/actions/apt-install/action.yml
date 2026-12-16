@@ -31,6 +31,8 @@ runs:
           exit 0
         fi
         package_list=("${missing[@]}")
+        # Nothing here comes from the runner's Microsoft repository; its outages must not fail updates.
+        grep -lZ packages.microsoft.com /etc/apt/sources.list.d/* 2>/dev/null | xargs -0r sudo rm -f || true
         # A stalled mirror connection errors after 30s instead of waiting forever.
         apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
         apt_get() {
