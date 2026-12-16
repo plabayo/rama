@@ -29,8 +29,11 @@
 //! trailer capabilities are intentionally unsupported. See [request] and
 //! [response] for the other removal policies.
 
-use rama_core::telemetry::tracing;
-use rama_utils::str::{any_submatch_ignore_ascii_case, starts_with_ignore_ascii_case};
+use rama_core::{bytes::Bytes, telemetry::tracing};
+use rama_utils::{
+    bytes::trim_ows,
+    str::{any_submatch_ignore_ascii_case, starts_with_ignore_ascii_case},
+};
 
 use crate::{
     HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Version,
@@ -141,7 +144,9 @@ pub fn remove_forwarding_metadata_request_headers(headers: &mut HeaderMap) {
 /// Values retain their original order and are joined using `; `, matching
 /// [RFC 6265 section 5.4](https://github.com/plabayo/rama/blob/main/rama-http/specifications/rfc6265.txt#section-5.4)
 /// serialization and [RFC 9113 section 8.2.3](https://github.com/plabayo/rama/blob/main/rama-http-core/specifications/rfc9113.txt#section-8.2.3)
-/// reassembly rules.
+/// reassembly rules. Each value is joined without the outer SP and HTAB an HTTP/2
+/// or HTTP/3 peer may have kept, which would otherwise end up inside the field.
+/// Empty values still take their place, as that reassembly requires.
 pub fn coalesce_cookie_headers(headers: &mut HeaderMap) {
     let crate::header::Entry::Occupied(mut cookie_headers) = headers.entry(header::COOKIE) else {
         return;
@@ -150,9 +155,23 @@ pub fn coalesce_cookie_headers(headers: &mut HeaderMap) {
     if cookie_headers.iter().nth(1).is_none() {
         return;
     }
-    if let Some(header_value) =
-        HeaderValue::join(cookie_headers.iter(), &HeaderValue::from_static("; "))
-    {
+    let segments = || {
+        cookie_headers
+            .iter()
+            .map(|value| trim_ows(value.as_bytes()))
+    };
+    let separators = 2 * (cookie_headers.iter().count() - 1);
+    let mut joined = Vec::with_capacity(segments().map(<[u8]>::len).sum::<usize>() + separators);
+    for (index, segment) in segments().enumerate() {
+        if index != 0 {
+            joined.extend_from_slice(b"; ");
+        }
+        joined.extend_from_slice(segment);
+    }
+    let is_sensitive = cookie_headers.iter().any(HeaderValue::is_sensitive);
+    // Valid values stay valid when trimmed and joined by a valid separator.
+    if let Ok(mut header_value) = HeaderValue::from_maybe_shared(Bytes::from(joined)) {
+        header_value.set_sensitive(is_sensitive);
         cookie_headers.insert(header_value);
     }
 }
@@ -734,5 +753,20 @@ mod tests {
         assert_eq!(cookies.len(), 1);
         assert_eq!(cookies[0].as_bytes(), b"a=1; b=2");
         assert!(cookies[0].is_sensitive());
+    }
+
+    #[test]
+    fn coalesce_cookies_trims_each_value() {
+        let mut headers = HeaderMap::new();
+        for value in ["a=1 ", " \t", "\tb=2", "c=3 d"] {
+            headers.append(header::COOKIE, HeaderValue::from_static(value));
+        }
+
+        coalesce_cookie_headers(&mut headers);
+
+        let cookies: Vec<_> = headers.get_all(header::COOKIE).iter().collect();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].as_bytes(), b"a=1; ; b=2; c=3 d");
+        assert!(!cookies[0].is_sensitive());
     }
 }
