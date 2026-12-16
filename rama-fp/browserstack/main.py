@@ -13,10 +13,14 @@ that check once to all of them with `--h3-gate`, so one version's Alt-Svc timing
 does not stand in for the origin.
 A failed cell is retried once in a fresh session; its receipt records
 `attempts` and, after a retry, the first attempt's `first_failure_stage` and
-`first_failure_reason`, and only a cell failing both attempts counts as failed. The job
+`first_failure_reason`, and only a cell failing every attempt counts as failed; a retry that stays on the H3
+origin's TCP door clears no failure. The job
 fails when more than `FAILED_CELL_BUDGET_PERCENT` of the cells that ran failed, so one
 flaky device in a full matrix is reported without failing it. A browser
-this host drives also gets a second session when an H3 cell stayed on TCP.
+this host drives also gets a second session when an H3 cell stayed on TCP. Its few cells
+leave that budget no room, so a cell failing both sessions there is logged as `DEFERRED`
+and gets a third one after the other cells, recorded as `second_failure_stage` and
+`second_failure_reason`.
 Origins in `REVISITED` run the journey twice in one session, recorded per visit in
 `visits`; the cell passes when either visit completes. The first visit ends by having
 its hosts drain their connections, so the revisit opens new ones.
@@ -422,6 +426,38 @@ def run_session(
         receipt["elapsed_seconds"] = round(time.monotonic() - started, 3)
         return receipt
 
+    def keep_failure(receipt, earlier):
+        """A session that stayed on TCP ran no H3 journey: it clears no failure before it."""
+        if (
+            earlier["status"] == "failed"
+            and receipt["status"] != "failed"
+            and str(receipt["unsupported_reason"]).startswith("h3:")
+        ):
+            receipt.update(
+                status="failed",
+                failure_stage=earlier["failure_stage"],
+                failure_reason=earlier["failure_reason"],
+            )
+
+    def settle(cell, origin, receipt, *, deferred=False):
+        """Log a cell's outcome; only a final one is written, as a receipt is written once."""
+        if not deferred:
+            write_receipt(output / (cell + ".json"), receipt, secrets=secrets)
+        print(
+            "DEFERRED" if deferred else receipt["status"].upper(),
+            cell,
+            origin,
+            *(
+                [receipt["failure_stage"], receipt["failure_reason"]]
+                if receipt["failure_stage"]
+                else [receipt["unsupported_reason"]]
+                if receipt["unsupported_reason"]
+                else []
+            ),
+            flush=True,
+        )
+
+    deferred = []
     for origin_index, (origin, protocol) in enumerate(ENTRYPOINTS):
         cell = f"{capability_index:03d}-{origin_index}"
         receipt = attempt(cell, origin, protocol)
@@ -440,22 +476,30 @@ def run_session(
             receipt["first_failure_reason"] = (
                 first["failure_reason"] or first["unsupported_reason"]
             )
+            # What this session itself ended with, before it carries an earlier failure.
+            own = (
+                receipt["failure_stage"],
+                receipt["failure_reason"] or receipt["unsupported_reason"],
+            )
+            keep_failure(receipt, first)
+        # A device still settling fails both back-to-back sessions of a cell; its few
+        # cells leave no budget for that, so the cell runs once more after the others.
+        later = receipt["status"] == "failed" and device is not None
+        if later:
+            deferred.append((cell, origin, protocol, receipt, own))
+        elif receipt["status"] == "failed":
+            failures.append(origin)
+        settle(cell, origin, receipt, deferred=later)
+    for cell, origin, protocol, earlier, own in deferred:
+        receipt = attempt(cell, origin, protocol)
+        receipt["attempts"] = 3
+        receipt["first_failure_stage"] = earlier["first_failure_stage"]
+        receipt["first_failure_reason"] = earlier["first_failure_reason"]
+        receipt["second_failure_stage"], receipt["second_failure_reason"] = own
+        keep_failure(receipt, earlier)
         if receipt["status"] == "failed":
             failures.append(origin)
-        write_receipt(output / (cell + ".json"), receipt, secrets=secrets)
-        print(
-            receipt["status"].upper(),
-            cell,
-            origin,
-            *(
-                [receipt["failure_stage"], receipt["failure_reason"]]
-                if receipt["failure_stage"]
-                else [receipt["unsupported_reason"]]
-                if receipt["unsupported_reason"]
-                else []
-            ),
-            flush=True,
-        )
+        settle(cell, origin, receipt)
     return failures
 
 
@@ -466,12 +510,10 @@ H3_NEVER_REACHED = "FAILED no H3 cell left the HTTP/3 bootstrap door"
 
 
 def h3_never_reached(receipts):
-    """Every H3 cell ran but stayed on the TCP bootstrap door."""
+    """Every H3 cell ran but stayed on the TCP bootstrap door, whatever failed before that."""
     h3 = [row for row in receipts if row.get("expected_http_protocol") == "h3"]
     return bool(h3) and all(
-        row.get("status") == "unsupported"
-        and str(row.get("unsupported_reason")).startswith("h3:")
-        for row in h3
+        str(row.get("unsupported_reason")).startswith("h3:") for row in h3
     )
 
 
