@@ -15,7 +15,7 @@ use rama_ua::profile::{
         window::{ProfileWindowLimits, RetainedBucketWindow},
     },
     format::archive::{ProfileArchiveEntry, ProfileArchiveLimits, ProfileArchiveWriter},
-    model::identity::{ConnectionContext, FlowKey, ProfileKey},
+    model::identity::{ConnectionContext, FlowKey, ProfileKey, Transport},
     selection::{
         DrawKey, ProfileSeed,
         capabilities::CapabilitySet,
@@ -95,12 +95,20 @@ pub(super) fn connection_database(
     client: &str,
     connections: Vec<(ConnectionContext, Vec<CapturedSlot>)>,
 ) -> UserAgentDatabase {
+    // Connections without a TLS slot are cleartext, and so is the request seen on them.
+    let recorded = ConnectionContext {
+        transport: connections
+            .iter()
+            .all(|(_context, slots)| slots.is_empty())
+            .then_some(Transport::Tcp),
+        ..ConnectionContext::default()
+    };
     let flow = FlowKey::Http {
         version: "HTTP/2.0".parse().unwrap(),
         method: "GET".parse().unwrap(),
         initiator: None,
         fetch: None,
-        connection: ConnectionContext::default(),
+        connection: recorded.clone(),
     };
     let request = HeaderCapture {
         completeness: ProfileCaptureCompleteness::Complete,
@@ -130,7 +138,7 @@ pub(super) fn connection_database(
         })
         .chain([(
             Some(flow),
-            ConnectionContext::default(),
+            recorded,
             CaptureLevel::Request,
             vec![CapturedSlot {
                 kind: CapturedSlotKind::Headers,
