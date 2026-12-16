@@ -27,6 +27,8 @@ use rama_utils::collections::smallvec::SmallVec;
 pub struct HeaderValue {
     inner: Bytes,
     is_sensitive: bool,
+    /// `inner` is static or an allocation of these bytes alone, never part of a larger buffer.
+    self_contained: bool,
 }
 
 /// A possible error when converting a `HeaderValue` from a string or byte
@@ -94,12 +96,13 @@ impl HeaderValue {
         HeaderValue {
             inner: Bytes::from_static(bytes),
             is_sensitive: false,
+            self_contained: true,
         }
     }
 
     /// Validate a static string without copying or allocating its bytes.
     pub fn try_from_static(src: &'static str) -> Result<Self, InvalidHeaderValue> {
-        Self::try_from_generic(src.as_bytes(), Bytes::from_static, is_valid_ascii)
+        Self::try_from_generic(src.as_bytes(), Bytes::from_static, is_valid_ascii, true)
     }
 
     /// Attempt to convert a string to a `HeaderValue`.
@@ -135,6 +138,7 @@ impl HeaderValue {
             src,
             |s| Bytes::copy_from_slice(s.as_bytes()),
             is_valid_ascii,
+            true,
         )
     }
 
@@ -181,7 +185,12 @@ impl HeaderValue {
     /// ```
     #[inline]
     pub fn from_bytes(src: &[u8]) -> Result<HeaderValue, InvalidHeaderValue> {
-        HeaderValue::try_from_generic(src, Bytes::copy_from_slice, is_valid_ascii_or_opaque_byte)
+        HeaderValue::try_from_generic(
+            src,
+            Bytes::copy_from_slice,
+            is_valid_ascii_or_opaque_byte,
+            true,
+        )
     }
 
     /// Attempt to convert a `Bytes` buffer to a `HeaderValue`.
@@ -238,6 +247,7 @@ impl HeaderValue {
             HeaderValue {
                 inner: src,
                 is_sensitive: false,
+                self_contained: false,
             }
         }
     }
@@ -279,17 +289,24 @@ impl HeaderValue {
         Some(HeaderValue {
             inner: Bytes::from(joined),
             is_sensitive: values.iter().any(|value| value.is_sensitive()),
+            self_contained: true,
         })
     }
 
     fn from_shared(src: Bytes) -> Result<HeaderValue, InvalidHeaderValue> {
-        HeaderValue::try_from_generic(src, std::convert::identity, is_valid_ascii_or_opaque_byte)
+        HeaderValue::try_from_generic(
+            src,
+            std::convert::identity,
+            is_valid_ascii_or_opaque_byte,
+            false,
+        )
     }
 
     fn try_from_generic<T: AsRef<[u8]>, F: FnOnce(T) -> Bytes, V: Fn(u8) -> bool>(
         src: T,
         into: F,
         is_valid: V,
+        self_contained: bool,
     ) -> Result<HeaderValue, InvalidHeaderValue> {
         // Avoid an early return so the loop vectorizes.
         let mut bad = false;
@@ -302,6 +319,7 @@ impl HeaderValue {
         Ok(HeaderValue {
             inner: into(src),
             is_sensitive: false,
+            self_contained,
         })
     }
 
@@ -392,6 +410,22 @@ impl HeaderValue {
     #[inline]
     pub fn has_outer_whitespace(&self) -> bool {
         has_outer_whitespace(self.as_bytes())
+    }
+
+    /// Whether the value is static or in an allocation of its own, so keeping it keeps
+    /// no larger buffer, such as the one it was parsed from, alive.
+    #[inline]
+    pub(crate) fn is_self_contained(&self) -> bool {
+        self.self_contained
+    }
+
+    /// The same value in an allocation of its own, keeping its sensitivity.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            inner: Bytes::copy_from_slice(&self.inner),
+            is_sensitive: self.is_sensitive,
+            self_contained: true,
+        }
     }
 
     /// Mark that the header value represents sensitive information.
@@ -496,6 +530,7 @@ impl From<HeaderName> for HeaderValue {
         HeaderValue {
             inner: h.into_bytes(),
             is_sensitive: false,
+            self_contained: false,
         }
     }
 }
@@ -547,6 +582,7 @@ impl From<Protocol> for HeaderValue {
         HeaderValue {
             inner: protocol.into_bytes(),
             is_sensitive: false,
+            self_contained: false,
         }
     }
 }
@@ -562,6 +598,7 @@ macro_rules! from_integers {
                 HeaderValue {
                     inner,
                     is_sensitive: false,
+                    self_contained: true,
                 }
             }
         }
@@ -699,7 +736,8 @@ impl TryFrom<String> for HeaderValue {
 
     #[inline]
     fn try_from(t: String) -> Result<Self, Self::Error> {
-        HeaderValue::try_from_generic(t, |s| s.into(), is_valid_ascii)
+        let exact = t.len() == t.capacity();
+        HeaderValue::try_from_generic(t, |s| s.into(), is_valid_ascii, exact)
     }
 }
 
@@ -708,7 +746,8 @@ impl TryFrom<Vec<u8>> for HeaderValue {
 
     #[inline]
     fn try_from(vec: Vec<u8>) -> Result<Self, Self::Error> {
-        HeaderValue::from_shared(vec.into())
+        let exact = vec.len() == vec.capacity();
+        HeaderValue::try_from_generic(vec, Bytes::from, is_valid_ascii_or_opaque_byte, exact)
     }
 }
 

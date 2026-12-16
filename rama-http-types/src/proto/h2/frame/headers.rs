@@ -771,7 +771,7 @@ impl Pseudo {
 
         let target = Bytes::from(target);
         let rendered = |range: Range<usize>| {
-            BytesStr::try_from(target.slice(range)).unwrap_or_else(|_| BytesStr::from_static(""))
+            BytesStr::rendered(target.slice(range)).unwrap_or_else(|_| BytesStr::from_static(""))
         };
         let path = path.map(|path| match path {
             PathSource::Static(value) => BytesStr::from_static(value),
@@ -789,7 +789,11 @@ impl Pseudo {
             sensitivity: PseudoHeaderSensitivity::default(),
         };
         if let Some(authority_len) = authority_len {
-            pseudo.set_authority(rendered(0..authority_len));
+            // The path shares this buffer: an indexed authority copies itself rather than
+            // keep a long path alive.
+            let authority = BytesStr::try_from(target.slice(0..authority_len))
+                .unwrap_or_else(|_| BytesStr::from_static(""));
+            pseudo.set_authority(authority);
         }
         pseudo
     }
