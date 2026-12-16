@@ -319,7 +319,12 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
         for target in [None, Some(Version::HTTP_11), Some(Version::HTTP_2)] {
             match self.select_once(req, target, false, detected) {
                 Err(error) => match error.downcast_ref::<SelectionError>() {
-                    Some(SelectionError::MissingFlow | SelectionError::MissingCapabilities(_)) => {}
+                    // A profile may hold a version's requests without a connection for it.
+                    Some(
+                        SelectionError::MissingFlow
+                        | SelectionError::MissingCapabilities(_)
+                        | SelectionError::IncompatibleConnectionContext,
+                    ) => {}
                     // No profile of this identity: only the relaxed selection can help.
                     Some(SelectionError::MissingProfile) => break,
                     _ => return Err(error),

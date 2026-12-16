@@ -85,6 +85,8 @@ struct ConnectionShape {
     grease: bool,
     #[cfg(feature = "tls")]
     http1_only_alpn: bool,
+    #[cfg(feature = "tls")]
+    h2_alpn: bool,
 }
 
 /// Whether a captured ClientHello offers exactly `http/1.1` in ALPN.
@@ -94,6 +96,16 @@ fn alpn_is_http1_only(tls: &TlsCapture) -> bool {
         extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
             && matches!(&extension.value, TlsCapturedExtensionValue::Protocols(protocols)
                 if protocols.len() == 1 && protocols[0].as_ref() == b"http/1.1")
+    })
+}
+
+/// Whether a captured ClientHello offers `h2` in ALPN.
+#[cfg(feature = "tls")]
+fn alpn_offers_h2(tls: &TlsCapture) -> bool {
+    tls.extensions.iter().any(|extension| {
+        extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
+            && matches!(&extension.value, TlsCapturedExtensionValue::Protocols(protocols)
+                if protocols.iter().any(|protocol| protocol.as_ref() == b"h2"))
     })
 }
 
@@ -156,6 +168,7 @@ fn classify_connections(analysis: &AnalyzedProfile) -> ConnectionModes {
                     ordinary: !inner,
                     paired,
                     http1_only_alpn: alpn_is_http1_only(&wire),
+                    h2_alpn: alpn_offers_h2(&wire),
                     wire_tls: wire
                         .structural(TlsCaptureLimits::uniform(
                             JointCaptureLimits::default().value_bytes,
@@ -531,6 +544,19 @@ impl RequestShapeCache {
         #[cfg(feature = "tls")]
         {
             self.connection_mode(analysis, index).http1_only_alpn
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = (analysis, index);
+            false
+        }
+    }
+
+    /// Whether the connection's captured ALPN offer lists `h2`.
+    pub(super) fn connection_offers_h2(&self, analysis: &AnalyzedProfile, index: usize) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.connection_mode(analysis, index).h2_alpn
         }
         #[cfg(not(feature = "tls"))]
         {
