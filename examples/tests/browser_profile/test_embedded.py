@@ -347,20 +347,34 @@ def scope(version="HTTP/1.1", method="GET", initiator="navigate", fetch=None, va
             "variants": [{"id": [variant] * 32, "capture": capture}]}
 
 
-def viewed(components, scopes=None):
-    """`rama ua view --embedded --json` with one profile; by default an HTTP/1.1 navigation."""
+def http2_connection():
+    """A TLS connection recorded with its HTTP/2 SETTINGS."""
+    slots = [{"kind": "TcpTls", "capture": {"extensions": []}},
+             {"kind": "Http2EarlyFrames", "capture": {}}]
+    return {"flow": None, "domain": 6, "variants": [
+        {"id": [8] * 32, "capture": {"level": "Connection", "slots": slots}}]}
+
+
+def viewed(components, scopes=None, http2=True):
+    """`rama ua view --embedded --json` with one profile; by default an HTTP/1.1 navigation.
+
+    A profile with HTTP/2 over TLS holds a connection recorded with both unless `http2` is unset.
+    """
+    scopes = list(scopes) if scopes is not None else [scope()]
+    if http2 and {"h2", "tls_tcp"} <= set(components):
+        scopes.append(http2_connection())
     profile = {
         "key": {"user_agent": PLANNED},
         "components": dict.fromkeys(components, True),
-        "scopes": scopes if scopes is not None else [scope()],
+        "scopes": scopes,
     }
     return json.dumps({"profiles": [profile]}).encode()
 
 
 class PlanTests(unittest.TestCase):
-    def plan(self, *components, scopes=None):
+    def plan(self, *components, scopes=None, http2=True):
         def view(_command, *, stdout, **_kwargs):
-            stdout.write(viewed(components, scopes))
+            stdout.write(viewed(components, scopes, http2))
             return SimpleNamespace(returncode=0)
 
         with patch.object(embedded.subprocess, "run", side_effect=view):
@@ -400,6 +414,19 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(flow["modes"], ["forced", "auto"])
         self.assertTrue(flow["auto_narrowed"])
         self.assertEqual(plan["unselectable"], [])
+
+    def test_http2_needs_a_tls_connection_recorded_with_its_settings(self):
+        scopes = [scope(), scope("HTTP/2.0", variant=2)]
+        plan = self.plan("h1", "h2", "tls_tcp", scopes=scopes, http2=False)
+        # The HTTP/2 flow cannot be replayed, and the HTTP/1.1 one is offered alone.
+        (flow,) = plan["flows"]
+        self.assertEqual(flow["version"], "HTTP/1.1")
+        self.assertTrue(flow["auto_narrowed"])
+        self.assertFalse(flow["flow_narrowed"])
+        self.assertEqual(plan["unselectable"], ["HTTP/2.0"])
+        (unsupported,) = plan["unsupported"]
+        self.assertIn("SETTINGS", unsupported["reason"])
+        self.assertEqual(len(self.plan("h1", "h2", "tls_tcp", scopes=scopes)["flows"]), 2)
 
     def test_a_websocket_runs_forced_and_with_alpn(self):
         ws = {"site": "same-origin", "mode": "websocket", "destination": "websocket",
@@ -628,7 +655,7 @@ class RunTests(unittest.TestCase):
                 "user_activation": None}
         flows = [planned_flow(method=method, initiator="xhr", fetch=cors, modes=modes)
                  for method, _ in results]
-        plan = {"user_agent": PLANNED, "key": {}, "flows": flows, "legacy_only": False,
+        plan = {"user_agent": PLANNED, "key": {}, "flows": flows,
                 "unselectable": ["HTTP/3.0"],
                 "unsupported": [{"flow": "h3 GET navigate x", "reason": "lacks quic"}]}
         outputs = {method: echoed(method=method, ja4h=ok) for method, ok in results}

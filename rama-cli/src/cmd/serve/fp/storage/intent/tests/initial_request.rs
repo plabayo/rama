@@ -14,7 +14,7 @@ use rama::{
             DrawKey, ProfileSeed,
             capabilities::CapabilitySet,
             database::UserAgentDatabase,
-            variants::{ProfileSelector, SelectionRequest, VariantPins},
+            variants::{ProfileSelector, SelectionRequest, VariantPins, VersionOffer},
         },
     },
 };
@@ -202,6 +202,7 @@ async fn unclassified_initial_assets_keep_safe_recipe_and_connection_ownership()
                         ),
                         request: Some(first_id),
                     },
+                    offer: VersionOffer::default(),
                 },
                 seed,
                 key,

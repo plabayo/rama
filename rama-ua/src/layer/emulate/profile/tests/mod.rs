@@ -290,6 +290,7 @@ fn emulation_context_from(database: &UserAgentDatabase) -> EmulationContext {
                 required,
                 flow: flow(),
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             },
             ProfileSeed([1; 32]),
             DrawKey([2; 32]),
@@ -315,7 +316,7 @@ fn request_capabilities_follow_real_transport_and_alpn_inputs() {
         .body(())
         .unwrap();
     assert_eq!(
-        required_capabilities(&automatic, None).unwrap(),
+        required_capabilities(&automatic).unwrap(),
         CapabilitySet {
             h1: true,
             h2: true,
@@ -330,7 +331,7 @@ fn request_capabilities_follow_real_transport_and_alpn_inputs() {
         .body(())
         .unwrap();
     assert_eq!(
-        required_capabilities(&clear_h2, None).unwrap(),
+        required_capabilities(&clear_h2).unwrap(),
         CapabilitySet {
             h2: true,
             ..CapabilitySet::default()
@@ -343,7 +344,7 @@ fn request_capabilities_follow_real_transport_and_alpn_inputs() {
         .body(())
         .unwrap();
     assert_eq!(
-        required_capabilities(&h3, None).unwrap(),
+        required_capabilities(&h3).unwrap(),
         CapabilitySet {
             h3: true,
             tls_quic: true,
@@ -357,7 +358,7 @@ fn request_capabilities_follow_real_transport_and_alpn_inputs() {
         .extensions()
         .insert(TlsAlpn([ApplicationProtocol::HTTP_3].into_iter().collect()));
     assert!(matches!(
-        required_capabilities(&incompatible, None),
+        required_capabilities(&incompatible),
         Err(crate::profile::selection::variants::SelectionError::IncompatibleTransport)
     ));
 }
@@ -1003,6 +1004,7 @@ fn h3_emulation_context_with_slots(
                 },
                 flow,
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             },
             ProfileSeed([1; 32]),
             DrawKey([2; 32]),

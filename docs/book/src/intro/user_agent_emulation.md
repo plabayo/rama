@@ -15,7 +15,7 @@ Rama does not emulate the JavaScript or Web API layer.
 Rama implements user-agent emulation with profiles recorded from real browsers:
 
 - [`UserAgentProfile`](https://ramaproxy.org/docs/rama/ua/profile/model/ua/struct.UserAgentProfile.html) - One browser identity and the HTTP/1.1, HTTP/2, HTTP/3, TLS and QUIC observations recorded for it, per kind of request (navigation, form, fetch, XHR, WebSocket);
-- [`UserAgentDatabase`](https://ramaproxy.org/docs/rama/ua/profile/selection/database/struct.UserAgentDatabase.html) - The profiles to choose from. Files in the older one-row-per-browser format are converted when loaded.
+- [`UserAgentDatabase`](https://ramaproxy.org/docs/rama/ua/profile/selection/database/struct.UserAgentDatabase.html) - The profiles to choose from, loaded from the embedded set or from an exported archive.
 
 These profiles are applied to outgoing requests using middleware services:
 

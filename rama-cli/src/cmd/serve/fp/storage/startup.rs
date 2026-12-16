@@ -16,7 +16,6 @@ use rama::{
 
 use super::{
     counted::{self, StoreLimits},
-    legacy,
     postgres::Pool,
     worker::{self, CollectionQueue, PostgresSink, QueueConfig},
 };
@@ -42,10 +41,6 @@ pub(super) async fn start(pool: Pool, scope: &WeakScope) -> Result<CollectionQue
         let mut client = pool.get().await?;
         counted::sampler_seeds(&mut client, candidates).await?
     };
-    // Legacy backlog must not delay new collection or prevent serving requests.
-    scope
-        .try_hold()?
-        .into_spawn_cancellable_task(legacy::backfill_partitions(pool.clone(), seeds, limits));
     let (queue, receiver) = CollectionQueue::new(config, limits)?;
     let shutdown = scope.cancelled();
     scope.try_hold()?.into_spawn_task(async move {

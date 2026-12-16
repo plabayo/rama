@@ -15,16 +15,10 @@ same report, storage, proxy export and comparison tools as browsers.
 analyzer with proxy exports. Set `RAMA_FP_DATABASE_URL` and run:
 
 ```sh
-rama ua export --import-legacy --authorized --replace --output profiles.json
+rama ua export --authorized --replace --output profiles.json
 ```
 
-The export includes the last 30 UTC day buckets, including today. Legacy import
-writes only the additive counted schema; it preserves source rows, deduplicates
-restarts and records changed rows as revisions with unknown historical counts.
-Each fp service also runs this bounded import in the background at startup.
-Invalid fields leave valid neighbouring fields intact. Rejected revisions are
-counted by category and checkpointed for 30 days, with at most 16,384 rejection
-checkpoints per partition; database or quota failures stop that partition.
+The export includes the last 30 UTC day buckets, including today.
 `rama ua view profiles.json` inspects the resulting archive.
 
 ### Developer instructions
@@ -63,9 +57,8 @@ It can also be triggered manually. Via [the Github Actions pane](https://github.
 Collection preparation holds a queue slot for at most five seconds while a handler
 runs. Slow requests continue normally after their optional capture is discarded.
 
-Each authorization partition has independent limits of 16,384 live runs, 16,384
-legacy-import runs and 16,384 rejected legacy revisions. Legacy imports cannot
-consume live run capacity. The default 1,048,576 bucket limit permits at most
+Each authorization partition is limited to 16,384 live runs. The default
+1,048,576 bucket limit permits at most
 285,212,672 counter and sample rows (16 counters and 256 samples per bucket);
 canonical byte limits do not bound PostgreSQL row and index overhead.
 
@@ -78,6 +71,4 @@ value lengths. Full-match static-table indices remain bounded protocol metadata,
 including entries such as `:path: /` and `content-length: 0`; they are excluded
 from request-owned header structures.
 
-Startup import scans the retained legacy window to detect changed revisions;
-checkpoints prevent duplicate counts. The keyset cursor uses the source column's
-collation and primary-key index. Reads and writes have server-side timeouts.
+Reads and writes have server-side timeouts.

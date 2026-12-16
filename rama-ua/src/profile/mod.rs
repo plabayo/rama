@@ -16,7 +16,6 @@
 //! Archive loaders validate retained evidence and recompute analysis; diagnostic
 //! JSON is a presentation of that data, not its canonical identity.
 //!
-//! Legacy profile rows are converted into the same captured form when loaded.
 //! [`ProfileEmulateLayer`](crate::layer::emulate::ProfileEmulateLayer) applies
 //! selected profiles to traffic.
 
@@ -35,3 +34,6 @@ pub mod replay;
 pub mod format;
 
 pub mod compare;
+
+#[cfg(test)]
+pub(crate) mod fixture;

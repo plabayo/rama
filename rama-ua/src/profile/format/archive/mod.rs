@@ -322,21 +322,6 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for EntriesSeed<T> {
     }
 }
 
-pub(in crate::profile) fn read_bounded_profile_rows<'de, T: Deserialize<'de>>(
-    bytes: &'de [u8],
-    maximum: usize,
-) -> Result<Vec<T>, BoxError> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let rows = EntriesSeed::<T> {
-        maximum,
-        marker: PhantomData,
-    }
-    .deserialize(&mut deserializer)
-    .context("deserialize bounded profile rows")?;
-    deserializer.end().context("trailing profile row data")?;
-    Ok(rows)
-}
-
 #[cfg(test)]
 mod tests;
 

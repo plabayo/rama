@@ -568,19 +568,6 @@ impl RequestShapeCache {
         }
     }
 
-    /// Whether the connection's captured ALPN offer lists `h2`.
-    pub(super) fn connection_offers_h2(&self, analysis: &AnalyzedProfile, index: usize) -> bool {
-        #[cfg(feature = "tls")]
-        {
-            self.connection_mode(analysis, index).alpn == AlpnOffer::Http2
-        }
-        #[cfg(not(feature = "tls"))]
-        {
-            let _ = (analysis, index);
-            false
-        }
-    }
-
     /// Whether the connection has a supported GREASE fallback.
     pub(super) fn grease_connection(&self, analysis: &AnalyzedProfile, index: usize) -> bool {
         #[cfg(feature = "tls")]

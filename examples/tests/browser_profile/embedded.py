@@ -107,8 +107,6 @@ SERVERS = {"HTTP/1.1": "h1", "HTTP/2.0": "h2", "HTTP/3.0": "h3"}
 PLAINTEXT = "h1-plain"
 # The auto form of an HTTP/2 flow negotiates HTTP/2 with an echo that also serves HTTP/1.1.
 BOTH = "h1h2"
-# `CanonicalDomain::LegacyField`: imported one-row-per-browser fields.
-LEGACY_FIELD_DOMAIN = 23
 # Analyzed components `rama send --emulate` requires for a forced flow of each HTTP version.
 REQUIRED_COMPONENTS = {"HTTP/1.1": ("h1", "tls_tcp"), "HTTP/2.0": ("h2", "tls_tcp"),
                        "HTTP/3.0": ("h3", "tls_quic", "quic"), PLAINTEXT: ("h1",)}
@@ -288,6 +286,8 @@ def profile_plans(rama):
         candidates, hellos, metadata = {}, {"TcpTls": [], "QuicTls": []}, set()
         requests = []
         http1_reference = False
+        # HTTP/2 is replayed only on a TLS connection recorded with its SETTINGS.
+        http2_connection = False
         # Per flow kind, the versions holding a flow a fresh connection can replay.
         kind_versions = {}
         for scope in profile["scopes"]:
@@ -299,6 +299,8 @@ def profile_plans(rama):
                     for kind in hellos:
                         hellos[kind] += tls_extensions(capture, kind)
                     http1_reference |= http1_only_offer(capture)
+                    http2_connection |= {"TcpTls", "Http2EarlyFrames"} <= {
+                        slot["kind"] for slot in capture.get("slots", [])}
                 elif capture.get("level") == "Request" and flow:
                     # A direct run is pinned to a variant without Alt-Used where there is one.
                     requests.append(((not fresh, has_alt_used(variant)), flow, variant))
@@ -339,6 +341,10 @@ def profile_plans(rama):
                 reason = "profile lacks components " + ", ".join(missing)
                 if components not in unselectable:
                     unselectable.append(components)
+            if reason is None and components == "HTTP/2.0" and not http2_connection:
+                reason = "no TLS connection recorded with HTTP/2 SETTINGS"
+                if components not in unselectable:
+                    unselectable.append(components)
             if reason is not None:
                 unsupported.append({"flow": label, "reason": reason})
                 continue
@@ -348,7 +354,8 @@ def profile_plans(rama):
             auto = not plaintext and version in ("HTTP/1.1", "HTTP/2.0")
             # Emulation narrows such an auto run, as the forced form does, to the one TCP
             # version holding this kind of flow, or holding data at all.
-            both = bool(profile["components"].get("h1") and profile["components"].get("h2"))
+            both = bool(profile["components"].get("h1") and profile["components"].get("h2")
+                        and http2_connection)
             flow_narrowed = (kind_versions.get(flow_kind(flow), set())
                              & {"HTTP/1.1", "HTTP/2.0"}) == {version}
             narrowed = auto and (flow_narrowed or not both)
@@ -401,13 +408,9 @@ def profile_plans(rama):
                 "resumed_only": bool(hellos[kind]) and all(
                     PRE_SHARED_KEY_EXTENSION in ids for ids in hellos[kind]),
             })
-        # Imported legacy rows keep their fields outside joint captures; selection only
-        # draws joint captures, so such a profile cannot be emulated as itself.
-        legacy = not candidates and any(
-            scope["domain"] == LEGACY_FIELD_DOMAIN for scope in profile["scopes"])
         plans.append({"user_agent": profile["key"]["user_agent"], "key": profile["key"],
                       "flows": flows, "unsupported": unsupported,
-                      "unselectable": unselectable, "legacy_only": legacy})
+                      "unselectable": unselectable})
     return plans
 
 
@@ -748,8 +751,7 @@ def main(argv=None):
                                            if "auto" in flow["modes"])
             totals["unsupported"] += len(report["unsupported"])
             if not report["results"]:
-                reason = ("legacy-only capture: not selectable for emulation"
-                          if report["legacy_only"] else "no replayable request flow")
+                reason = "no replayable request flow"
                 report["status"], report["reason"] = "skipped", reason
                 counts["skipped"] += 1
                 print("SKIPPED", f"{index:03d}", reason, report["user_agent"], flush=True)

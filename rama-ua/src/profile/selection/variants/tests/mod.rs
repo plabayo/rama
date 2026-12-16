@@ -230,6 +230,7 @@ fn request(context: ConnectionContext) -> SelectionRequest {
         required: h3_capabilities(),
         flow: flow(context, Version::HTTP_3),
         pins: VariantPins::default(),
+        offer: VersionOffer::default(),
     }
 }
 

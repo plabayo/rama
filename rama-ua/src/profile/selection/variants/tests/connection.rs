@@ -200,6 +200,7 @@ fn ech_select(
                 connection: pin,
                 request: None,
             },
+            offer: VersionOffer::default(),
         },
         ProfileSeed([9; 32]),
         DrawKey([10; 32]),
@@ -252,6 +253,7 @@ fn an_http1_only_offer_draws_a_captured_http1_only_hello() {
                     required: ECH_REQUIRED,
                     flow: flow(ConnectionContext::default(), Version::HTTP_11),
                     pins: VariantPins::default(),
+                    offer: VersionOffer::default(),
                 },
                 seed,
                 key,
@@ -287,6 +289,7 @@ fn an_http1_only_offer_draws_a_captured_http1_only_hello() {
                     required: ECH_REQUIRED,
                     flow: flow(ConnectionContext::default(), Version::HTTP_11),
                     pins: VariantPins::default(),
+                    offer: VersionOffer::default(),
                 },
                 seed,
                 key,
@@ -298,93 +301,6 @@ fn an_http1_only_offer_draws_a_captured_http1_only_hello() {
         drawn.insert(connection.effective.scope);
     }
     assert_eq!(drawn, BTreeSet::from([ValueId([1; 32]), ValueId([2; 32])]));
-}
-
-/// A profile that recorded an HTTP/2 request, but none of `connections` with HTTP/2 SETTINGS.
-#[cfg(feature = "tls")]
-fn http2_without_settings_database(connections: Vec<CanonicalValue>) -> UserAgentDatabase {
-    let count = connections.len();
-    let mut profile = ech_profile(
-        "h2",
-        connections
-            .into_iter()
-            .map(|capture| (vec![capture], ConnectionContext::default()))
-            .collect(),
-    );
-    set_request_flow(
-        &mut profile,
-        flow(ConnectionContext::default(), Version::HTTP_2),
-    );
-    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
-    analysis.components.h2 = Some([count].into());
-    [profile].into_iter().collect()
-}
-
-#[cfg(feature = "tls")]
-#[test]
-fn an_http2_request_without_captured_settings_draws_an_offer_that_negotiates_it() {
-    let forced = CapabilitySet {
-        h1: false,
-        h2: true,
-        ..ECH_REQUIRED
-    };
-    let negotiated = CapabilitySet {
-        h2: true,
-        ..ECH_REQUIRED
-    };
-    let select = |database: &UserAgentDatabase, required, request, byte| {
-        let seed = ProfileSeed([byte; 32]);
-        let key = DrawKey([byte; 32]);
-        database
-            .select(
-                &SelectionRequest {
-                    client: ProfileSelector::default(),
-                    required,
-                    flow: flow(ConnectionContext::default(), Version::HTTP_2),
-                    pins: VariantPins {
-                        connection: None,
-                        request,
-                    },
-                },
-                seed,
-                key,
-            )
-            .and_then(|selected| selected.connection(&ConnectionContext::default(), seed, key))
-            .map(|connection| connection.effective.scope)
-    };
-    let both = alpn_connection(&[b"h2", b"http/1.1"]);
-    let http1 = alpn_connection(&[b"http/1.1"]);
-    // Without `h2` in ALPN a connection never negotiates HTTP/2, whatever else it offers.
-    let others = [
-        alpn_connection(&[]),
-        alpn_connection(&[b"http/1.1", b"spdy/3"]),
-    ];
-    let mut connections = vec![http1.clone(), both];
-    connections.extend(others.iter().cloned());
-    let database = http2_without_settings_database(connections);
-    for required in [forced, negotiated] {
-        // A pinned request is served by the same connections as an unpinned one.
-        for request in [None, Some(request_variant().id)] {
-            for byte in 0..64 {
-                assert_eq!(
-                    select(&database, required, request, byte).unwrap(),
-                    ValueId([2; 32])
-                );
-            }
-        }
-    }
-    // No offer is taken for one that negotiates HTTP/2 when none was recorded.
-    let mut connections = vec![http1];
-    connections.extend(others);
-    let database = http2_without_settings_database(connections);
-    for required in [forced, negotiated] {
-        for request in [None, Some(request_variant().id)] {
-            assert!(matches!(
-                select(&database, required, request, 0),
-                Err(SelectionError::IncompatibleConnectionContext)
-            ));
-        }
-    }
 }
 
 #[cfg(feature = "tls")]
@@ -514,6 +430,27 @@ fn unpaired_inner_alone_is_never_selectable() {
     ));
 }
 
+/// `profile` with its request also recorded under HTTP/1.1.
+fn with_http1_request(mut profile: UserAgentProfile) -> UserAgentProfile {
+    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
+    let mut scopes = analysis.scopes.to_vec();
+    let mut request = scopes
+        .iter()
+        .find(|scope| scope.context.flow.is_some())
+        .unwrap()
+        .clone();
+    let flow = flow(request.context.connection.clone(), Version::HTTP_11);
+    request.id = ValueId([0x11; 32]);
+    request.context.flow = Some(flow.canonical(MAXIMUM_IDENTITY_BYTES).unwrap().id);
+    request.flow = Some(flow);
+    let mut h1 = analysis.components.h1.take().unwrap_or_default().to_vec();
+    h1.push(scopes.len());
+    analysis.components.h1 = Some(h1.into());
+    scopes.push(request);
+    analysis.scopes = scopes.into();
+    profile
+}
+
 #[test]
 fn h1_h2_offer_does_not_admit_an_h2_only_profile() {
     let context = ConnectionContext::default();
@@ -533,7 +470,7 @@ fn h1_h2_offer_does_not_admit_an_h2_only_profile() {
             },
             context.clone(),
         ),
-        profile("complete", tcp, context.clone()),
+        with_http1_request(profile("complete", tcp, context.clone())),
     ]
     .into_iter()
     .collect();
@@ -544,6 +481,7 @@ fn h1_h2_offer_does_not_admit_an_h2_only_profile() {
                 required: tcp,
                 flow: flow(context.clone(), Version::HTTP_2),
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             },
             ProfileSeed([41; 32]),
             DrawKey([42; 32]),
@@ -569,6 +507,7 @@ fn h1_h2_offer_does_not_admit_an_h2_only_profile() {
                 required: tcp,
                 flow: flow(context, Version::HTTP_2),
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             },
             ProfileSeed([41; 32]),
             DrawKey([42; 32]),
@@ -597,7 +536,7 @@ fn h1_h2_offer_draws_only_a_connection_scope_with_h2_state() {
     analysis.components.h2 = Some(vec![1, 2].into());
     analysis.components.tls_tcp = Some(vec![0, 1, 2].into());
 
-    let database: UserAgentDatabase = [profile].into_iter().collect();
+    let database: UserAgentDatabase = [with_http1_request(profile)].into_iter().collect();
     let selected = database
         .select(
             &SelectionRequest {
@@ -605,6 +544,7 @@ fn h1_h2_offer_draws_only_a_connection_scope_with_h2_state() {
                 required: tcp,
                 flow: flow(context.clone(), Version::HTTP_2),
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             },
             ProfileSeed([43; 32]),
             DrawKey([44; 32]),
@@ -858,6 +798,7 @@ fn cleartext_selection_draws_only_profiles_with_a_cleartext_connection() {
         required,
         flow: flow(ConnectionContext::default(), Version::HTTP_11),
         pins: VariantPins::default(),
+        offer: VersionOffer::default(),
     };
     // Both admit HTTP/1.1, but only one captured a connection without TLS.
     let tls_only = profile("tls-only", tls, context.clone());
@@ -942,6 +883,7 @@ fn mixed_database_draws_connect_every_profile_without_ech() {
                     required: ECH_REQUIRED,
                     flow: flow(context.clone(), Version::HTTP_11),
                     pins: VariantPins::default(),
+                    offer: VersionOffer::default(),
                 },
                 seed,
                 key,
@@ -1059,6 +1001,7 @@ fn readiness_preferences_change_weights_without_excluding_profiles() {
                         required: ECH_REQUIRED,
                         flow: flow(ConnectionContext::default(), Version::HTTP_11),
                         pins: VariantPins::default(),
+                        offer: VersionOffer::default(),
                     },
                     ProfileSeed([byte; 32]),
                     DrawKey([byte; 32]),
@@ -1126,6 +1069,7 @@ fn derived_ech_uses_own_evidence_before_the_nearest_family_version() {
                         connection: Some(captures.pair.id),
                         request: None,
                     },
+                    offer: VersionOffer::default(),
                 },
                 ProfileSeed([9; 32]),
                 DrawKey([10; 32]),
@@ -1178,6 +1122,7 @@ fn pins_filter_profiles_before_readiness_weighting() {
                             connection: Some(captures.baseline.id),
                             request: None,
                         },
+                        offer: VersionOffer::default(),
                     },
                     ProfileSeed([byte; 32]),
                     DrawKey([byte; 32]),
@@ -1316,6 +1261,7 @@ fn request_pins_keep_readiness_weighting_among_compatible_profiles() {
                                 connection: None,
                                 request: Some(request_variant().id),
                             },
+                            offer: VersionOffer::default(),
                         },
                         ProfileSeed([*byte; 32]),
                         DrawKey([*byte; 32]),

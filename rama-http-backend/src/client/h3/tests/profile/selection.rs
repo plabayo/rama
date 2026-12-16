@@ -28,6 +28,7 @@ use rama_ua::profile::{
         database::UserAgentDatabase,
         variants::{
             ConnectionSelection, EmulationContext, ProfileSelector, SelectionRequest, VariantPins,
+            VersionOffer,
         },
     },
 };
@@ -60,6 +61,7 @@ pub(super) fn selected(
                     },
                     flow,
                     pins: VariantPins::default(),
+                    offer: VersionOffer::default(),
                 },
                 ProfileSeed([4; 32]),
                 DrawKey([5; 32]),

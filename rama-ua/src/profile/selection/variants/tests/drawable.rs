@@ -108,9 +108,9 @@ fn database_of(
         );
         request.flow = Some(flow.clone());
         let slot = match *version {
-            Version::HTTP_11 => 0,
             Version::HTTP_2 => 1,
-            _ => 2,
+            Version::HTTP_3 => 2,
+            _ => 0,
         };
         components[slot].push(scopes.len());
         scopes.push(request);
@@ -134,19 +134,43 @@ fn select(
     version: Version,
     pin: Option<ValueId>,
 ) -> Result<SelectedProfile, SelectionError> {
+    let pins = VariantPins {
+        connection: None,
+        request: pin,
+    };
+    select_offer(database, required, version, pins, VersionOffer::Fixed)
+}
+
+fn select_offer(
+    database: &UserAgentDatabase,
+    required: CapabilitySet,
+    version: Version,
+    pins: VariantPins,
+    offer: VersionOffer,
+) -> Result<SelectedProfile, SelectionError> {
     database.select(
         &SelectionRequest {
             client: ProfileSelector::default(),
             required,
             flow: flow(ConnectionContext::default(), version),
-            pins: VariantPins {
-                connection: None,
-                request: pin,
-            },
+            pins,
+            offer,
         },
         SEED,
         DrawKey([6; 32]),
     )
+}
+
+/// The TCP HTTP versions `selected` offers.
+fn offered(selected: &SelectedProfile) -> Vec<Version> {
+    let required = selected.required();
+    [
+        (required.h1, Version::HTTP_11),
+        (required.h2, Version::HTTP_2),
+    ]
+    .into_iter()
+    .filter_map(|(offered, version)| offered.then_some(version))
+    .collect()
 }
 
 /// The connection drawn for `selected` under `key` and the request then drawn on it, built
@@ -316,20 +340,31 @@ fn a_request_pin_narrows_the_offer_to_the_version_holding_it() {
         ],
     );
     for requested in [Version::HTTP_11, Version::HTTP_2] {
-        let unpinned = select(&database, TLS_TCP, requested, None).unwrap();
-        assert!(unpinned.for_flow_version().is_none(), "{requested:?}");
+        for offer in [VersionOffer::Fixed, VersionOffer::Narrowed] {
+            let unpinned =
+                select_offer(&database, TLS_TCP, requested, VariantPins::default(), offer).unwrap();
+            assert_eq!(offered(&unpinned), [Version::HTTP_11, Version::HTTP_2]);
+        }
         for (tag, held) in [(0, Version::HTTP_11), (1, Version::HTTP_2)] {
             let pin = request_capture(held, tag).id;
-            let selected = select(&database, TLS_TCP, requested, Some(pin)).unwrap();
-            let (version, narrowed) = selected.for_flow_version().unwrap();
-            assert_eq!(version, held, "{requested:?} pinned to {held:?}");
-            let required = narrowed.required();
-            assert_eq!(
-                (required.h1, required.h2),
-                (held == Version::HTTP_11, held == Version::HTTP_2)
+            let pins = VariantPins {
+                connection: None,
+                request: Some(pin),
+            };
+            let context = format!("{requested:?} pinned to {held:?}");
+            // A fixed offer of both versions has no request to draw under the other one.
+            assert!(
+                matches!(
+                    select_offer(&database, TLS_TCP, requested, pins, VersionOffer::Fixed),
+                    Err(SelectionError::IncompatiblePin(unserved)) if unserved == pin
+                ),
+                "{context}"
             );
+            let narrowed =
+                select_offer(&database, TLS_TCP, requested, pins, VersionOffer::Narrowed).unwrap();
+            assert_eq!(offered(&narrowed), [held], "{context}");
             let (_connection, request) = draw(&narrowed, held, 1).unwrap();
-            assert_eq!(request.variant, pin);
+            assert_eq!(request.variant, pin, "{context}");
         }
     }
 }
@@ -396,11 +431,25 @@ fn an_offer_of_both_versions_needs_one_connection_drawing_both() {
         ],
     );
     for (requested, token) in [(Version::HTTP_11, false), (Version::HTTP_2, true)] {
-        let selected = select(&split, TLS_TCP, requested, None).unwrap();
-        let (version, narrowed) = selected.for_flow_version().unwrap();
-        assert_eq!(version, requested);
+        assert!(
+            matches!(
+                select(&split, TLS_TCP, requested, None),
+                Err(SelectionError::MissingFlow)
+            ),
+            "{requested:?}"
+        );
+        // Left to follow the profile, the offer keeps to the request's own version.
+        let narrowed = select_offer(
+            &split,
+            TLS_TCP,
+            requested,
+            VariantPins::default(),
+            VersionOffer::Narrowed,
+        )
+        .unwrap();
+        assert_eq!(offered(&narrowed), [requested]);
         for key in 0..16 {
-            let (connection, _request) = draw(&narrowed, version, key).unwrap();
+            let (connection, _request) = draw(&narrowed, requested, key).unwrap();
             assert_eq!(
                 connection.effective.context.connection.token_present,
                 Some(token)
@@ -418,23 +467,60 @@ fn an_offer_of_both_versions_needs_one_connection_drawing_both() {
         ],
     );
     for requested in [Version::HTTP_11, Version::HTTP_2] {
-        let selected = select(&shared, TLS_TCP, requested, None).unwrap();
-        assert!(selected.for_flow_version().is_none(), "{requested:?}");
-        for key in 0..16 {
-            for negotiated in [Version::HTTP_11, Version::HTTP_2] {
-                let (connection, _request) = draw(&selected, negotiated, key)
-                    .unwrap_or_else(|error| panic!("{requested:?} {negotiated:?}: {error}"));
-                assert_eq!(
-                    connection.effective.context.connection.token_present,
-                    Some(false)
-                );
+        for offer in [VersionOffer::Fixed, VersionOffer::Narrowed] {
+            let selected =
+                select_offer(&shared, TLS_TCP, requested, VariantPins::default(), offer).unwrap();
+            assert_eq!(offered(&selected), [Version::HTTP_11, Version::HTTP_2]);
+            for key in 0..16 {
+                for negotiated in [Version::HTTP_11, Version::HTTP_2] {
+                    let (connection, _request) = draw(&selected, negotiated, key)
+                        .unwrap_or_else(|error| panic!("{requested:?} {negotiated:?}: {error}"));
+                    assert_eq!(
+                        connection.effective.context.connection.token_present,
+                        Some(false)
+                    );
+                }
             }
         }
     }
 }
 
 #[test]
-fn a_pinned_connection_is_drawn_even_when_another_draws_more_versions() {
+fn a_narrowed_offer_falls_to_the_other_version_when_the_requests_own_is_not_drawn() {
+    let context = ConnectionContext::default();
+    for held in [Version::HTTP_11, Version::HTTP_2] {
+        let database = database(
+            &[(context.clone(), TLS_TCP)],
+            &[flow(context.clone(), held)],
+        );
+        for requested in [Version::HTTP_11, Version::HTTP_2] {
+            assert!(
+                matches!(
+                    select(&database, TLS_TCP, requested, None),
+                    Err(SelectionError::MissingFlow)
+                ),
+                "{requested:?} with only {held:?}"
+            );
+            let narrowed = select_offer(
+                &database,
+                TLS_TCP,
+                requested,
+                VariantPins::default(),
+                VersionOffer::Narrowed,
+            )
+            .unwrap();
+            assert_eq!(offered(&narrowed), [held], "{requested:?}");
+            assert!(matches!(
+                narrowed.flow(),
+                FlowKey::Http { version, .. } if *version == held
+            ));
+            draw(&narrowed, held, 1).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_pinned_connection_holds_the_offer_to_the_versions_it_draws() {
     let (first, second) = (with_token(false), with_token(true));
     let database = database(
         &[(first.clone(), TLS_TCP), (second.clone(), TLS_TCP)],
@@ -444,55 +530,77 @@ fn a_pinned_connection_is_drawn_even_when_another_draws_more_versions() {
             flow(second, Version::HTTP_2),
         ],
     );
-    let pin = connection_variant(1).id;
-    let selected = database
-        .select(
-            &SelectionRequest {
-                client: ProfileSelector::default(),
-                required: TLS_TCP,
-                flow: flow(ConnectionContext::default(), Version::HTTP_2),
-                pins: VariantPins {
-                    connection: Some(pin),
-                    request: None,
-                },
-            },
-            SEED,
-            DrawKey([6; 32]),
+    // The first connection draws HTTP/2 only, the second both versions.
+    for (tag, drawn) in [
+        (1, vec![Version::HTTP_2]),
+        (2, vec![Version::HTTP_11, Version::HTTP_2]),
+    ] {
+        let pin = connection_variant(tag).id;
+        let pins = VariantPins {
+            connection: Some(pin),
+            request: None,
+        };
+        let fixed = select_offer(
+            &database,
+            TLS_TCP,
+            Version::HTTP_2,
+            pins,
+            VersionOffer::Fixed,
+        );
+        assert_eq!(fixed.is_ok(), drawn.len() == 2, "connection {tag}");
+        let narrowed = select_offer(
+            &database,
+            TLS_TCP,
+            Version::HTTP_2,
+            pins,
+            VersionOffer::Narrowed,
         )
         .unwrap();
-    let (connection, _request) = draw(&selected, Version::HTTP_2, 1).unwrap();
-    assert_eq!(connection.variant, pin);
+        assert_eq!(offered(&narrowed), drawn, "connection {tag}");
+        for version in drawn {
+            let (connection, _request) = draw(&narrowed, version, 1).unwrap();
+            assert_eq!(connection.variant, pin);
+        }
+    }
 }
 
-#[cfg(feature = "tls")]
 #[test]
-fn a_lowered_connection_stands_in_when_no_http2_connection_draws_the_request() {
-    let offer = super::connection::alpn_connection(&[b"h2", b"http/1.1"]);
-    let only_h2 = CapabilitySet {
-        h1: false,
-        ..TLS_TCP
-    };
+fn http2_is_served_only_by_a_connection_recorded_with_its_settings() {
     let without_settings = CapabilitySet {
         h2: false,
         ..TLS_TCP
     };
-    let early = ConnectionContext {
-        early_data: Some(false),
-        ..ConnectionContext::default()
+    let only_h2 = CapabilitySet {
+        h1: false,
+        ..TLS_TCP
     };
-    let fresh = ConnectionContext::default();
-    // The connection recorded with SETTINGS sits in a context the request was not seen in.
-    let database = database_of(
+    let context = ConnectionContext::default();
+    let database = database(
+        &[(context.clone(), without_settings)],
         &[
-            (early, only_h2, offer.clone()),
-            (fresh.clone(), without_settings, offer),
+            flow(context.clone(), Version::HTTP_11),
+            flow(context, Version::HTTP_2),
         ],
-        &[flow(fresh.clone(), Version::HTTP_2)],
     );
-    let selected = select(&database, only_h2, Version::HTTP_2, None).unwrap();
-    for key in 0..16 {
-        let (connection, _request) = draw(&selected, Version::HTTP_2, key).unwrap();
-        assert_eq!(connection.effective.context.connection, fresh);
+    for required in [only_h2, TLS_TCP] {
+        assert!(
+            select(&database, required, Version::HTTP_2, None).is_err(),
+            "{required:?}"
+        );
+    }
+    // The profile's HTTP/1.1 requests are still served, and an offer left to follow the
+    // profile keeps to them.
+    for requested in [Version::HTTP_11, Version::HTTP_2] {
+        let narrowed = select_offer(
+            &database,
+            TLS_TCP,
+            requested,
+            VariantPins::default(),
+            VersionOffer::Narrowed,
+        )
+        .unwrap();
+        assert_eq!(offered(&narrowed), [Version::HTTP_11], "{requested:?}");
+        draw(&narrowed, Version::HTTP_11, 1).unwrap();
     }
 }
 
@@ -510,28 +618,99 @@ fn every_selected_request_is_drawn_whatever_the_connection_and_version() {
         },
     ];
     let versions = [Version::HTTP_11, Version::HTTP_2];
-    // Every pairing of a connection context with the context and version of one request.
+    let held: [&[Version]; 3] = [&versions[..1], &versions[1..], &versions];
+    // Every pairing of a connection context with the context and versions of its requests.
     for connection in &contexts {
         for recorded in &contexts {
-            for held in versions {
-                let database = database(
-                    &[(connection.clone(), TLS_TCP)],
-                    &[flow(recorded.clone(), held)],
-                );
+            for held in held {
+                let requests: Vec<_> = held
+                    .iter()
+                    .map(|version| flow(recorded.clone(), *version))
+                    .collect();
+                let database = database(&[(connection.clone(), TLS_TCP)], &requests);
                 for requested in versions {
-                    let context = format!(
-                        "connection {connection:?}, request {recorded:?} {held:?}, asked {requested:?}"
-                    );
-                    let Ok(selected) = select(&database, TLS_TCP, requested, None) else {
-                        continue;
-                    };
-                    let selected = selected
-                        .for_flow_version()
-                        .map_or(selected, |(_version, narrowed)| narrowed);
-                    assert!(protocol_supported(selected.required(), held), "{context}");
-                    draw(&selected, held, 1).unwrap_or_else(|error| panic!("{context}: {error}"));
+                    for offer in [VersionOffer::Fixed, VersionOffer::Narrowed] {
+                        let context = format!(
+                            "connection {connection:?}, requests {recorded:?} {held:?}, asked {requested:?} {offer:?}"
+                        );
+                        let pins = VariantPins::default();
+                        let Ok(selected) = select_offer(&database, TLS_TCP, requested, pins, offer)
+                        else {
+                            continue;
+                        };
+                        let offered = offered(&selected);
+                        assert!(!offered.is_empty(), "{context}");
+                        for version in offered {
+                            assert!(held.contains(&version), "{context}");
+                            draw(&selected, version, 1)
+                                .unwrap_or_else(|error| panic!("{context}: {error}"));
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+#[test]
+fn a_version_reached_later_is_served_only_by_a_connection_recorded_for_it() {
+    let without_settings = CapabilitySet {
+        h2: false,
+        ..TLS_TCP
+    };
+    let context = ConnectionContext::default();
+    let database = database(
+        &[(context.clone(), without_settings)],
+        &[
+            flow(context.clone(), Version::HTTP_11),
+            flow(context, Version::HTTP_2),
+        ],
+    );
+    let selected = select(&database, without_settings, Version::HTTP_11, None).unwrap();
+    assert!(selected.for_negotiated(Version::HTTP_2).is_none());
+}
+
+#[test]
+fn a_scope_without_a_retained_variant_serves_nothing() {
+    let context = ConnectionContext::default();
+    let only_h1 = CapabilitySet {
+        h2: false,
+        ..TLS_TCP
+    };
+    let requests = [flow(context.clone(), Version::HTTP_11)];
+    for emptied in [0, 1] {
+        let mut profiles: Vec<_> = database(&[(context.clone(), only_h1)], &requests)
+            .iter()
+            .cloned()
+            .collect();
+        let analysis = Arc::make_mut(profiles[0].captured.as_mut().unwrap());
+        let mut scopes = analysis.scopes.to_vec();
+        scopes[emptied].observations.variants = Box::default();
+        analysis.scopes = scopes.into();
+        let database: UserAgentDatabase = profiles.into_iter().collect();
+        assert!(
+            select(&database, only_h1, Version::HTTP_11, None).is_err(),
+            "scope {emptied}"
+        );
+    }
+}
+
+#[test]
+fn an_older_http1_request_is_held_to_both_versions_of_a_fixed_offer() {
+    let context = ConnectionContext::default();
+    let database = database(
+        &[(context.clone(), TLS_TCP)],
+        &[flow(context, Version::HTTP_10)],
+    );
+    select(&database, TLS_TCP, Version::HTTP_10, None).unwrap_err();
+    let narrowed = select_offer(
+        &database,
+        TLS_TCP,
+        Version::HTTP_10,
+        VariantPins::default(),
+        VersionOffer::Narrowed,
+    )
+    .unwrap();
+    assert_eq!(offered(&narrowed), [Version::HTTP_11]);
+    draw(&narrowed, Version::HTTP_10, 1).unwrap();
 }

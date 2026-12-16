@@ -370,8 +370,7 @@ impl ConnectionSelection {
                 }
                 CapturedSlotKind::Headers
                 | CapturedSlotKind::PseudoHeaders
-                | CapturedSlotKind::RuntimeMetadata
-                | CapturedSlotKind::LegacyField => {
+                | CapturedSlotKind::RuntimeMetadata => {
                     return Err(ProfileDataError::Invalid(
                         "request slot in connection profile",
                     ));
@@ -415,8 +414,7 @@ fn check_connection_component(
         }
         CapturedSlotKind::Headers
         | CapturedSlotKind::PseudoHeaders
-        | CapturedSlotKind::RuntimeMetadata
-        | CapturedSlotKind::LegacyField => false,
+        | CapturedSlotKind::RuntimeMetadata => false,
     };
     if !supported {
         report.push(ProfilePreservationDifference::UnsupportedConnectionComponent { component });

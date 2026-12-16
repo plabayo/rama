@@ -1,4 +1,4 @@
-use crate::{UserAgentKind, profile::format::input::UserAgentProfileInput};
+use crate::{UserAgent, UserAgentKind, profile::model::identity::ProfileKey};
 
 use super::*;
 
@@ -15,7 +15,7 @@ fn test_ua_db_empty() {
 fn exact_header_lookup_returns_every_profile_with_that_user_agent() {
     const UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0";
     let db: UserAgentDatabase = (0..3)
-        .map(|_| UserAgentProfileInput::new(UA).try_into_profile().unwrap())
+        .map(|_| UserAgentProfile::new(ProfileKey::from_user_agent(&UserAgent::new(UA))))
         .collect();
     assert_eq!(db.len(), 3);
     assert_eq!(db.iter_ua_str().collect::<Vec<_>>(), [UA]);

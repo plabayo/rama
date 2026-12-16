@@ -1,14 +1,7 @@
-//! HTTP settings recorded by the legacy profile input schema.
+//! HTTP/2 settings observed on a request.
 
 use rama_http::proto::h2::{PseudoHeaderOrder, frame::EarlyFrameCapture};
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-/// The settings for the HTTP/1.1 profile.
-pub struct Http1Settings {
-    /// Whether to enforce title case the headers.
-    pub title_case_headers: bool,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 /// The settings for the HTTP/2 profile.

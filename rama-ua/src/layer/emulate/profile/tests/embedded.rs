@@ -18,7 +18,9 @@ use crate::profile::{
     model::identity::{FlowKey, ResumptionContext},
     selection::{
         capabilities::CapabilitySet,
-        variants::{ProfileSelector, RequestSelection, SelectionRequest, VariantPins},
+        variants::{
+            ProfileSelector, RequestSelection, SelectionRequest, VariantPins, VersionOffer,
+        },
     },
 };
 use crate::{PlatformKind, UserAgentKind, layer::emulate::SelectedUserAgentProfile};
@@ -230,6 +232,7 @@ fn request_draws(database: &UserAgentDatabase, seeds: u8) -> Vec<RequestSelectio
                         required,
                         flow: flow.clone(),
                         pins: VariantPins::default(),
+                        offer: VersionOffer::default(),
                     },
                     seed,
                     key,
@@ -516,19 +519,28 @@ fn records(user_agent: &str, version: Version) -> bool {
 }
 
 /// How a profile refuses `version`: at the handshake, or at selection when it was recorded
-/// without the TLS of that transport.
+/// without the TLS of that transport or without a connection carrying that version's state.
 fn refuses(user_agent: &str, version: Version, error: &str) -> bool {
-    let transport_recorded = {
-        let profile = embedded_profile(user_agent);
-        let components = &profile.captured.as_ref().unwrap().components;
-        match version {
-            Version::HTTP_3 => components.tls_quic.is_some(),
-            _ => components.tls_tcp.is_some(),
-        }
+    let profile = embedded_profile(user_agent);
+    let analysis = profile.captured.as_ref().unwrap();
+    let components = &analysis.components;
+    let (protocol, transport) = match version {
+        Version::HTTP_3 => (&components.h3, &components.tls_quic),
+        Version::HTTP_2 => (&components.h2, &components.tls_tcp),
+        _ => (&components.h1, &components.tls_tcp),
     };
+    let holds = |scopes: &Option<Box<[usize]>>, index| {
+        scopes
+            .as_deref()
+            .is_some_and(|scopes| scopes.contains(&index))
+    };
+    let connection_recorded = analysis.scopes.iter().enumerate().any(|(index, scope)| {
+        scope.flow.is_none() && holds(protocol, index) && holds(transport, index)
+    });
     error.contains(&format!(
         "incompatible with negotiated protocol {version:?}"
-    )) || (!transport_recorded && error.contains("no profile has the required capabilities"))
+    )) || (transport.is_none() && error.contains("no profile has the required capabilities"))
+        || (!connection_recorded && error.contains("no connection variant"))
 }
 
 /// Whether the profile of `user_agent` serves a request of `initiator` that the caller
@@ -544,9 +556,13 @@ async fn holds(user_agent: &str, initiator: RequestInitiator, version: Version) 
         }
         Err(error) => {
             // A profile recorded without TLS or without that version cannot serve the request;
-            // one that has both is only refused for lacking the flow.
+            // one that has both is only refused for lacking the flow, or a connection
+            // recorded with that version's state.
+            let error = error.to_string();
             assert!(
-                !records(user_agent, version) || error.to_string().contains("flow"),
+                !records(user_agent, version)
+                    || error.contains("flow")
+                    || error.contains("no connection variant"),
                 "{user_agent} {initiator:?} {version:?}: {error}"
             );
             false
@@ -580,27 +596,35 @@ async fn an_untargeted_request_offers_the_tcp_versions_its_profile_holds() {
 }
 
 #[tokio::test]
-async fn a_caller_alpn_offer_is_never_narrowed_to_the_versions_holding_its_flow() {
+async fn a_caller_alpn_offer_selects_only_a_profile_serving_the_request_under_each_version() {
+    let mut served = 0;
+    let mut refused = 0;
     for user_agent in embedded_user_agents() {
-        let profile = embedded_profile(&user_agent);
-        let components = &profile.captured.as_ref().unwrap().components;
-        let both = components.h1.is_some() && components.h2.is_some();
         for initiator in [RequestInitiator::Navigate, RequestInitiator::Ws] {
-            let held = holds(&user_agent, initiator, Version::HTTP_11).await
-                || holds(&user_agent, initiator, Version::HTTP_2).await;
+            let h1 = holds(&user_agent, initiator, Version::HTTP_11).await;
+            let h2 = holds(&user_agent, initiator, Version::HTTP_2).await;
             let request = untargeted(&user_agent, initiator);
             request.extensions().insert(TlsAlpn::http_auto());
-            let context = format!("{user_agent} {initiator:?}");
+            let context = format!("{user_agent} {initiator:?} h1 {h1} h2 {h2}");
             match selected_target(embedded_database(), request).await {
+                // The offer is sent as the caller gave it, never narrowed.
                 Ok((target, selected)) => {
-                    assert!(both, "{context}");
+                    assert!(h1 && h2, "{context}");
                     assert_eq!(target, None, "{context}");
                     assert_eq!(selected.as_deref(), Some(user_agent.as_str()), "{context}");
+                    served += 1;
                 }
-                Err(error) => assert!(!(both && held), "{context}: {error}"),
+                Err(error) => {
+                    assert!(!(h1 && h2), "{context}: {error}");
+                    refused += 1;
+                }
             }
         }
     }
+    assert!(
+        served > 0 && refused > 0,
+        "{served} served, {refused} refused"
+    );
 }
 
 #[tokio::test]

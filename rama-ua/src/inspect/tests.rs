@@ -17,6 +17,7 @@ use rama_net::Protocol;
 use rama_tls::{
     CipherSuite, CompressionAlgorithm, ProtocolVersion, SecureTransport,
     client::{ClientHello, ClientHelloExtension, NegotiatedTlsParameters},
+    inspect::TlsObservation,
     server::{ServerHandshakeHellos, publish_server_client_hellos},
 };
 
@@ -31,6 +32,11 @@ use crate::profile::{
         canonical::CanonicalDomain,
     },
     model::{identity::Transport, scope::ProfileObservationScope, time::profile_utc_day},
+};
+#[cfg(feature = "tls")]
+use crate::profile::{
+    fixture::{captured_profile, tcp_tls_slot},
+    model::identity::ProfileKey,
 };
 
 #[derive(Debug)]
@@ -88,7 +94,7 @@ pub(super) fn store(database: UserAgentDatabase) -> CaptureStore {
 
 /// A database whose only profile carries a compiled TCP TLS component.
 #[cfg(feature = "tls")]
-fn tls_profile_database(ua: &str) -> (UserAgentDatabase, ClientHello) {
+pub(super) fn tls_profile_database(ua: &str) -> (UserAgentDatabase, ClientHello) {
     let hello = ClientHello::new(
         ProtocolVersion::TLSv1_2,
         vec![CipherSuite::from(0x1301), CipherSuite::from(0xc02b)],
@@ -97,12 +103,9 @@ fn tls_profile_database(ua: &str) -> (UserAgentDatabase, ClientHello) {
             ProtocolVersion::TLSv1_3,
         ])],
     );
-    let mut row = UserAgentProfileInput::new(ua);
-    row.tls_client_hello = Some(hello.clone());
-    (
-        [row.try_into_profile().unwrap()].into_iter().collect(),
-        hello,
-    )
+    let key = ProfileKey::from_user_agent(&UserAgent::new(ua));
+    let profile = captured_profile(&key, vec![vec![tcp_tls_slot(&hello)]], Vec::new());
+    ([profile].into_iter().collect(), hello)
 }
 
 #[test]
@@ -113,15 +116,7 @@ fn profile_export_does_not_guess_an_unobserved_request_initiator() {
         .body(())
         .unwrap()
         .into_parts();
-    let initiator = captured_request_initiator(&parts, false);
-    let mut profile = UserAgentProfileInput::new("curl/8.7.1");
-    fill_profile(&mut profile, parts, initiator, None);
-    assert!(profile.h1_settings.is_some());
-    assert!(profile.h1_headers_navigate.is_none());
-    assert!(profile.h1_headers_fetch.is_none());
-    assert!(profile.h1_headers_xhr.is_none());
-    assert!(profile.h1_headers_form.is_none());
-    assert!(profile.h2_settings.is_none());
+    assert_eq!(captured_request_initiator(&parts, false), None);
 }
 
 #[test]
@@ -180,9 +175,6 @@ fn speculative_navigation_is_not_the_navigation_profile() {
     ] {
         let parts = navigation(Some(purpose));
         assert_eq!(captured_request_initiator(&parts, false), None, "{purpose}");
-        let mut profile = UserAgentProfileInput::new("browser/1");
-        fill_profile(&mut profile, parts, None, None);
-        assert!(profile.h1_headers_navigate.is_none(), "{purpose}");
     }
     // An invalid value is no speculation signal.
     assert_eq!(
@@ -207,59 +199,6 @@ fn h2_upgrade_initiator_belongs_to_the_supplied_protocol_observation() {
     let observed = metadata.exchange.get_ref::<UserAgentObservation>().unwrap();
     assert_eq!(observed.request_initiator, Some(RequestInitiator::Ws));
     assert!(observed.h2_settings.is_some());
-}
-
-#[tokio::test]
-async fn exports_merge_only_observed_fields_and_respect_selected_connections() {
-    let store = store(UserAgentDatabase::default());
-    let connection = store
-        .begin_connection_if_enabled(None, Protocol::HTTP, None)
-        .unwrap();
-    let service =
-        CaptureHttpLayer::new(Some(store.clone())).layer(service_fn(async |request: Request| {
-            request.into_body().collect().await.unwrap();
-            Ok::<_, Infallible>(Response::new(Body::empty()))
-        }));
-    for (version, ua) in [
-        (Version::HTTP_11, Some("custom/1")),
-        (Version::HTTP_2, Some("custom/1")),
-        (Version::HTTP_11, None),
-    ] {
-        let mut request = Request::builder()
-            .uri("http://example.test/")
-            .version(version)
-            .extension(ConnectionId(connection))
-            .header("sec-fetch-mode", "navigate");
-        if let Some(ua) = ua {
-            request = request.header("user-agent", ua);
-        }
-        service
-            .serve(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .into_body()
-            .collect()
-            .await
-            .unwrap();
-    }
-    let first = export_profiles(&store, &[1, 3, 999].into(), &BTreeSet::new())
-        .await
-        .unwrap();
-    assert_eq!(first.len(), 1);
-    assert!(first[0].h1_headers_navigate.is_some());
-    assert!(first[0].h2_settings.is_none());
-    let combined = export_profiles(&store, &[1].into(), &[connection].into())
-        .await
-        .unwrap();
-    assert_eq!(combined.len(), 1);
-    assert_eq!(combined[0].uastr, "custom/1");
-    assert!(combined[0].h1_headers_navigate.is_some());
-    assert!(combined[0].h2_headers_navigate.is_some());
-    #[cfg(feature = "tls")]
-    assert!(combined[0].tls_client_hello.is_none());
-    let json = serde_json::to_value(&combined[0]).unwrap();
-    assert!(json.get("connection_id").is_none());
-    assert!(json.get("fingerprints").is_none());
 }
 
 #[cfg(feature = "tls")]
@@ -325,13 +264,6 @@ async fn captured_tls_and_native_fingerprints_are_shared_per_connection() {
         .get_ref::<UserAgentObservation>()
         .unwrap();
     assert!(observed.known_fingerprint.is_some());
-    let profiles = export_profiles(&store, &[1, 2].into(), &BTreeSet::new())
-        .await
-        .unwrap();
-    let profile = &profiles[0];
-    assert!(profile.tls_client_hello.is_some());
-    assert!(profile.h1_headers_navigate.is_some());
-    assert!(profile.h2_settings.is_none());
     let day = profile_utc_day(
         SystemTime::UNIX_EPOCH
             + Duration::from_secs(second.summary.started_at.as_second().try_into().unwrap()),
@@ -377,115 +309,6 @@ async fn captured_tls_and_native_fingerprints_are_shared_per_connection() {
     let json = serde_json::to_value(&first.summary).unwrap();
     assert!(json.get("ja3").is_none());
     assert!(json.get("ingress_tls").is_none());
-}
-
-#[tokio::test]
-async fn profile_cursor_pins_groups_and_keeps_the_first_observed_headers() {
-    let store = store(UserAgentDatabase::default());
-    let service =
-        CaptureHttpLayer::new(Some(store.clone())).layer(service_fn(async |request: Request| {
-            request.into_body().collect().await.unwrap();
-            Ok::<_, Infallible>(Response::new(Body::empty()))
-        }));
-    for (ua, choice) in [
-        ("z-agent", "first"),
-        ("a-agent", "first"),
-        ("z-agent", "later"),
-    ] {
-        service
-            .serve(
-                Request::builder()
-                    .uri("http://example.test/")
-                    .header("user-agent", ua)
-                    .header("sec-fetch-mode", "navigate")
-                    .header("x-choice", choice)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .into_body()
-            .collect()
-            .await
-            .unwrap();
-    }
-    let mut export = ProfileExport::new(&store, &[1, 2, 3].into(), &BTreeSet::new());
-    store.clear().await;
-    for ua in ["a-agent", "z-agent"] {
-        let profile = export.next_profile().await.unwrap().unwrap();
-        assert_eq!(profile.uastr, ua);
-        assert_eq!(profile.h1_headers_navigate.unwrap()["x-choice"], "first");
-    }
-    assert!(export.next_profile().await.unwrap().is_none());
-}
-
-#[test]
-fn h3_observation_never_populates_tcp_protocol_slots() {
-    for initiator in [
-        RequestInitiator::Navigate,
-        RequestInitiator::Fetch,
-        RequestInitiator::Xhr,
-        RequestInitiator::Form,
-        RequestInitiator::Ws,
-    ] {
-        let (parts, ()) = Request::builder()
-            .version(Version::HTTP_3)
-            .header("user-agent", "custom/1")
-            .header("accept", "text/html")
-            .body(())
-            .unwrap()
-            .into_parts();
-        let mut profile = UserAgentProfileInput::new("custom/1");
-        fill_profile(&mut profile, parts, Some(initiator), None);
-        assert!(profile.h1_settings.is_none());
-        assert!(profile.h1_headers_navigate.is_none());
-        assert!(profile.h1_headers_fetch.is_none());
-        assert!(profile.h1_headers_xhr.is_none());
-        assert!(profile.h1_headers_form.is_none());
-        assert!(profile.h1_headers_ws.is_none());
-        assert!(profile.h2_settings.is_none());
-        assert!(profile.h2_headers_navigate.is_none());
-    }
-}
-
-#[cfg(feature = "tls")]
-#[tokio::test]
-async fn h3_observation_export_keeps_tcp_tls_and_headers_empty() {
-    let ua = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
-    let (database, hello) = tls_profile_database(ua);
-    let store = store(database);
-    let connection = store
-        .begin_connection_if_enabled(None, Protocol::HTTPS, None)
-        .unwrap();
-    let service =
-        CaptureHttpLayer::new(Some(store.clone())).layer(service_fn(async |_: Request| {
-            Ok::<_, Infallible>(Response::new(Body::empty()))
-        }));
-    service
-        .serve(
-            Request::builder()
-                .uri("https://example.test/")
-                .version(Version::HTTP_3)
-                .header("user-agent", ua)
-                .header("sec-fetch-mode", "navigate")
-                .extension(ConnectionId(connection))
-                .extension(SecureTransport::with_client_hello(hello))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-        .into_body()
-        .collect()
-        .await
-        .unwrap();
-    let profiles = export_profiles(&store, &[1].into(), &BTreeSet::new())
-        .await
-        .unwrap();
-    assert_eq!(profiles.len(), 1);
-    assert!(profiles[0].tls_client_hello.is_none());
-    assert!(profiles[0].h1_headers_navigate.is_none());
-    assert!(profiles[0].h2_headers_navigate.is_none());
 }
 
 #[tokio::test]

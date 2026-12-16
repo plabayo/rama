@@ -36,7 +36,7 @@ pub struct WsClientConfigOverwrites {
 }
 
 impl TlsProfile {
-    /// Compatibility default for legacy profiles with one captured ClientHello.
+    /// Whether a user-agent permutes its extensions, for a single captured ClientHello.
     /// Counted profiles derive permutation from retained order evidence.
     ///
     /// Chromium does so since version 110, except on iOS where it uses the

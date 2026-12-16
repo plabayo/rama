@@ -98,11 +98,7 @@ impl CountedObservationBucket {
             scope,
             seed,
             limits,
-            counts: if domain == CanonicalDomain::LegacyField {
-                LiteralCounters::unknown_history(limits.literal_values)
-            } else {
-                LiteralCounters::new(limits.literal_values)
-            },
+            counts: LiteralCounters::new(limits.literal_values),
             samples: ObservationReservoir::new(limits.samples, seed, scope),
             values: BTreeMap::new(),
             retained_bytes: 0,
@@ -234,12 +230,6 @@ impl CountedObservationBucket {
             .ok_or(ProfileDataError::LimitExceeded("interned value count"))?;
         if snapshot.values.len() > maximum_values {
             return Err(ProfileDataError::LimitExceeded("interned value count"));
-        }
-        if expected_domain == CanonicalDomain::LegacyField
-            && (snapshot.counts.losses.history_known
-                || snapshot.counts.untracked_distinct.history_known)
-        {
-            return Err(ProfileDataError::Invalid("legacy historical counts"));
         }
         let counts = LiteralCounters::from_snapshot(&snapshot.counts, limits.literal_values)?;
         let samples = ObservationReservoir::from_entries(

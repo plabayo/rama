@@ -1,4 +1,5 @@
 use super::*;
+use crate::UserAgent;
 use crate::profile::{
     analysis::profile::ProfileAnalysisLimits,
     capture::{
@@ -17,17 +18,20 @@ use crate::profile::{
     model::identity::ConnectionContext,
 };
 use crate::profile::{
-    format::input::UserAgentProfileInput, model::http::Http1Settings,
+    fixture::{RequestFixture, captured_profile},
     selection::database::UserAgentDatabase,
 };
+use rama_http::{HeaderMap, Version};
 use rama_utils::octets::kib;
 
 fn profile(version: &str, device: DeviceKind, h1: bool) -> UserAgentProfile {
-    let mut row = UserAgentProfileInput::new(format!("library/{version}/{device:?}"));
-    if h1 {
-        row.h1_settings = Some(Http1Settings::default());
-    }
-    let mut profile = row.try_into_profile().unwrap();
+    let key = ProfileKey::from_user_agent(&UserAgent::new(format!("library/{version}/{device:?}")));
+    let mut profile = if h1 {
+        let request = RequestFixture::navigate(Version::HTTP_11, HeaderMap::new());
+        captured_profile(&key, vec![Vec::new()], vec![request])
+    } else {
+        UserAgentProfile::new(key)
+    };
     profile.key.client = "library".into();
     profile.key.version = Some(version.into());
     profile.key.device = Some(device);
@@ -80,13 +84,11 @@ fn latest_three_are_per_device_and_missing_capabilities_do_not_select_old_versio
         .map(|candidate| candidate.profile.key.version.as_deref().unwrap())
         .collect();
     assert_eq!(versions, ["100", "101"]);
-    assert!(selected.iter().all(|candidate| matches!(
-        candidate.weight,
-        ObservationWeight::UnknownHistory {
-            observed: 1,
-            unassigned: 0
-        }
-    )));
+    assert!(
+        selected
+            .iter()
+            .all(|candidate| matches!(candidate.weight, ObservationWeight::Exact(1)))
+    );
     let mobile = database
         .candidates(ProfileCandidateFilter {
             device: Some(DeviceKind::Mobile),

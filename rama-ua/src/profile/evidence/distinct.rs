@@ -41,13 +41,6 @@ impl UntrackedDistinct {
         }
     }
 
-    pub(in crate::profile) fn unknown_history() -> Self {
-        Self {
-            history_known: false,
-            ..Self::new()
-        }
-    }
-
     pub(in crate::profile) fn from_snapshot(
         snapshot: &UntrackedDistinctSnapshot,
         observations: u64,

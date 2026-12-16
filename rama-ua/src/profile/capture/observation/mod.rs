@@ -56,10 +56,6 @@ impl ProfileCapture {
             return Err(ProfileDataError::Incomplete("empty profile capture"));
         }
         match (self.joint.level, &self.flow) {
-            (CaptureLevel::Legacy, None)
-                if self.joint.slots.len() == 1
-                    && self.joint.slots[0].kind == CapturedSlotKind::LegacyField
-                    && self.connection == Default::default() => {}
             (CaptureLevel::Connection, None) => {}
             (
                 CaptureLevel::Request,
@@ -123,10 +119,7 @@ impl ProfileCapture {
                 value,
             })
         };
-        let mut buckets = Vec::new();
-        if self.joint.level != CaptureLevel::Legacy {
-            buckets.push(bucket(value, structure)?);
-        }
+        let mut buckets = vec![bucket(value, structure)?];
         for slot in &self.joint.slots {
             // Outer observations belong only to their matched connection tuple.
             if matches!(

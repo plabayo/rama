@@ -20,7 +20,9 @@ use rama_ua::profile::{
         DrawKey, ProfileSeed,
         capabilities::CapabilitySet,
         database::UserAgentDatabase,
-        variants::{EmulationContext, ProfileSelector, SelectionRequest, VariantPins},
+        variants::{
+            EmulationContext, ProfileSelector, SelectionRequest, VariantPins, VersionOffer,
+        },
     },
 };
 
@@ -77,6 +79,7 @@ pub(super) fn selected_connections(
                     },
                     flow,
                     pins: VariantPins::default(),
+                    offer: VersionOffer::default(),
                 },
                 ProfileSeed([4; 32]),
                 DrawKey([5; 32]),

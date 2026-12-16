@@ -96,7 +96,6 @@ pub(super) fn domain_label(domain: CanonicalDomain, sample: Option<&CanonicalVal
             CanonicalDomain::H3Sequence => "Http3Sequence",
             CanonicalDomain::H3Bootstrap => "Http3Bootstrap",
             CanonicalDomain::RuntimeMetadata => "RuntimeMetadata",
-            CanonicalDomain::LegacyField => "LegacyField",
             _ => "Capture",
         }
         .to_owned(),

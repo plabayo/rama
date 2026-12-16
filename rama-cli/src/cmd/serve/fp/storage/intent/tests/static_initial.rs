@@ -32,7 +32,7 @@ use rama::{
             DrawKey, ProfileSeed,
             capabilities::CapabilitySet,
             database::UserAgentDatabase,
-            variants::{ProfileSelector, SelectionRequest, VariantPins},
+            variants::{ProfileSelector, SelectionRequest, VariantPins, VersionOffer},
         },
     },
 };
@@ -231,6 +231,7 @@ async fn static_initial_navigation_survives_capture_export_and_bootstrap_binding
                             ),
                             request: None,
                         },
+                        offer: VersionOffer::default(),
                     },
                     seed,
                     connection_key,
@@ -283,6 +284,7 @@ async fn static_initial_navigation_survives_capture_export_and_bootstrap_binding
                 },
                 flow: flow.clone(),
                 pins: selected.pins(),
+                offer: VersionOffer::default(),
             };
             later_request.pins.request = Some(later_id);
             let later_selection = database

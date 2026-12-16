@@ -535,14 +535,6 @@ mod tests {
         },
         service::service_fn,
         tcp::server::TcpListener,
-        tls::{
-            CipherSuite, CompressionAlgorithm, ProtocolVersion,
-            client::{ClientHello, ClientHelloExtension},
-        },
-        ua::profile::{
-            format::input::UserAgentProfileInput,
-            model::http::{Http1Settings, Http2Settings},
-        },
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -605,34 +597,6 @@ mod tests {
     }
 
     const CUSTOM_PROFILE_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/987.0.0.0 Safari/537.36";
-    const CUSTOM_PROFILE_FIRST: &str = "rama-file-profile-first-6f87c9e2";
-    const CUSTOM_PROFILE_LAST: &str = "rama-file-profile-last-b31d04aa";
-
-    fn minimal_custom_emulation_profile_json() -> Vec<u8> {
-        let mut profile = UserAgentProfileInput::new(CUSTOM_PROFILE_USER_AGENT);
-        profile.h1_settings = Some(Http1Settings {
-            title_case_headers: false,
-        });
-        profile.h2_settings = Some(Http2Settings::default());
-        profile.tls_client_hello = Some(ClientHello::new(
-            ProtocolVersion::TLSv1_2,
-            vec![CipherSuite::from(0x1301)],
-            vec![CompressionAlgorithm::from(0)],
-            vec![ClientHelloExtension::SupportedVersions(vec![
-                ProtocolVersion::TLSv1_3,
-            ])],
-        ));
-        let headers: rama::http::HeaderMap = serde_json::from_value(serde_json::json!([
-            ["x-rama-profile-first", CUSTOM_PROFILE_FIRST],
-            ["user-agent", CUSTOM_PROFILE_USER_AGENT],
-            ["x-rama-profile-last", CUSTOM_PROFILE_LAST]
-        ]))
-        .unwrap();
-        profile.h1_headers_navigate = Some(headers.clone());
-        profile.h2_headers_navigate = Some(headers);
-        serde_json::to_vec(&[profile]).unwrap()
-    }
-
     #[test]
     fn emulate_accepts_a_bare_flag_or_an_equals_separated_json_path() {
         let embedded = send_cfg(&["--emulate", "http://example.test"]);
@@ -668,7 +632,7 @@ mod tests {
     async fn custom_emulation_database_loads_from_a_temporary_json_file() {
         let directory = rama::utils::fs::tempdir().unwrap();
         let path = directory.path().join("profiles.json");
-        tokio::fs::write(&path, minimal_custom_emulation_profile_json())
+        tokio::fs::write(&path, captured::captured_archive())
             .await
             .unwrap();
 
@@ -681,12 +645,11 @@ mod tests {
             .next()
             .unwrap();
         assert!(profile.captured.is_some());
-        let capabilities = profile.capabilities();
-        assert!(capabilities.h1 && capabilities.h2 && capabilities.tls_tcp);
+        assert!(profile.capabilities().h1);
     }
 
     #[tokio::test]
-    async fn custom_emulation_database_rejects_invalid_files_and_keeps_partial_profiles() {
+    async fn custom_emulation_database_rejects_files_that_are_no_profile_archive() {
         let directory = rama::utils::fs::tempdir().unwrap();
 
         let missing = directory.path().join("missing.json");
@@ -700,37 +663,13 @@ mod tests {
             "{error}"
         );
 
-        let invalid = directory.path().join("invalid.json");
-        tokio::fs::write(&invalid, b"not json").await.unwrap();
-        let error = load_emulation_database(&EmulationProfiles::File(invalid))
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("deserialize bounded profile rows"),
-            "{error}"
-        );
-
-        let empty = directory.path().join("empty.json");
-        tokio::fs::write(&empty, b"[]").await.unwrap();
-        let error = load_emulation_database(&EmulationProfiles::File(empty))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("database is empty"), "{error}");
-
-        let incomplete = directory.path().join("incomplete.json");
-        let mut profile: serde_json::Value =
-            serde_json::from_slice(&minimal_custom_emulation_profile_json()).unwrap();
-        profile[0]["h2_settings"] = serde_json::Value::Null;
-        tokio::fs::write(&incomplete, serde_json::to_vec(&profile).unwrap())
-            .await
-            .unwrap();
-        let database = load_emulation_database(&EmulationProfiles::File(incomplete))
-            .await
-            .unwrap();
-        let capabilities = database.iter().next().unwrap().capabilities();
-        assert!(capabilities.h1 && capabilities.h2);
+        for (name, content) in [("invalid.json", &b"not json"[..]), ("rows.json", b"[]")] {
+            let path = directory.path().join(name);
+            tokio::fs::write(&path, content).await.unwrap();
+            load_emulation_database(&EmulationProfiles::File(path))
+                .await
+                .unwrap_err();
+        }
     }
 
     /// Serve `handler` on an ephemeral loopback port and return its address.

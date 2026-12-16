@@ -86,13 +86,6 @@ impl LiteralCounters {
         }
     }
 
-    pub(in crate::profile) fn unknown_history(capacity: usize) -> Self {
-        let mut value = Self::new(capacity);
-        value.losses.history_known = false;
-        value.distinct = UntrackedDistinct::unknown_history();
-        value
-    }
-
     /// Validate every count and the full accounting identity before retaining keys.
     pub fn from_snapshot(
         snapshot: &CounterSnapshot,
