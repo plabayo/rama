@@ -381,3 +381,32 @@ fn a_tcp_offer_narrows_to_the_one_version_holding_a_flow_of_the_request_kind() {
         }
     }
 }
+
+#[test]
+fn a_selection_matches_a_flow_only_on_the_transport_of_its_connection() {
+    let select = |transport| {
+        let mut recorded = navigation(Version::HTTP_11);
+        if let FlowKey::Http { connection, .. } = &mut recorded {
+            connection.transport = Some(transport);
+        }
+        let database: UserAgentDatabase =
+            [UserAgentProfile::from_captured(analysis_with(&[recorded]))]
+                .into_iter()
+                .collect();
+        database.select(
+            &SelectionRequest {
+                client: ProfileSelector::default(),
+                required: run(Transport::TlsTcp, Version::HTTP_11),
+                flow: navigation(Version::HTTP_11),
+                pins: VariantPins::default(),
+            },
+            ProfileSeed([1; 32]),
+            DrawKey([2; 32]),
+        )
+    };
+    select(Transport::TlsTcp).unwrap();
+    assert!(matches!(
+        select(Transport::Tcp),
+        Err(SelectionError::MissingFlow)
+    ));
+}

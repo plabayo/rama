@@ -419,12 +419,14 @@ impl UserAgentDatabase {
         // without the flow under the request's version may hold it under the other.
         let mut other = None;
         let mut matching = Vec::with_capacity(captured.len());
+        // A flow recorded on one transport is not replayed on another.
+        let transported = on_transport(&request.flow, request.required.transport());
         for (profile, analysis, weight) in captured {
-            let mut distance = closest_flow(analysis, &request.flow, flow.id, protocol);
+            let mut distance = closest_flow(analysis, &transported, flow.id, protocol);
             if distance.is_none() {
                 if other.is_none() {
                     other = Some(other_negotiable_flow(
-                        &request.flow,
+                        &transported,
                         request.required,
                         protocol,
                     )?);
@@ -1351,7 +1353,15 @@ fn protocol_reuse_class(version: Version) -> u8 {
     }
 }
 
-/// Distance of the closest request scope of `analysis` that can replay `flow`.
+/// `flow` on `transport`, unless it already names the transport of its connection.
+fn on_transport(flow: &FlowKey, transport: Transport) -> FlowKey {
+    let mut flow = flow.clone();
+    if let FlowKey::Http { connection, .. } = &mut flow {
+        connection.transport.get_or_insert(transport);
+    }
+    flow
+}
+
 /// The flow under the other HTTP version a connection for `required` may negotiate, if any.
 fn other_negotiable_flow(
     flow: &FlowKey,
@@ -1375,6 +1385,7 @@ fn other_negotiable_flow(
     Ok(Some((version, flow, canonical)))
 }
 
+/// Distance of the closest request scope of `analysis` that can replay `flow`.
 fn closest_flow(
     analysis: &AnalyzedProfile,
     flow: &FlowKey,
