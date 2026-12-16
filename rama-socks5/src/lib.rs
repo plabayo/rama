@@ -53,7 +53,11 @@ pub mod proto;
 
 pub mod client;
 pub use client::Socks5Client;
-pub use client::{Socks5ConnectProxyConnector, Socks5ConnectProxyConnectorLayer};
+pub use client::{
+    Socks5ConnectProxyConnector, Socks5ConnectProxyConnectorLayer,
+    Socks5UdpAssociateProxyConnector, Socks5UdpAssociateProxyConnectorLayer,
+    Socks5UdpAssociateSender, Socks5UdpAssociateSocket, Socks5UdpAssociateTarget,
+};
 
 pub mod server;
 pub use server::Socks5Acceptor;

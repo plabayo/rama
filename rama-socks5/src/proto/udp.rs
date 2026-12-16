@@ -3,7 +3,10 @@
 //! [RFC 1928]: https://datatracker.ietf.org/doc/html/rfc1928
 
 use byteorder::{BigEndian, ReadBytesExt};
-use rama_core::bytes::BufMut;
+use rama_core::{
+    bytes::{BufMut, BytesMut},
+    error::{BoxError, BoxErrorExt as _, ErrorExt as _},
+};
 use rama_net::address::HostWithPort;
 use std::io::Read;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -143,6 +146,47 @@ impl UdpHeader {
     pub(crate) fn serialized_len(&self) -> usize {
         4 + authority_length(&self.destination)
     }
+}
+
+/// Replaces what `buf` held with `payload` wrapped for `destination`, and answers with the
+/// length of the header.
+pub fn encode_datagram(
+    buf: &mut BytesMut,
+    destination: HostWithPort,
+    payload: &[u8],
+) -> Result<usize, std::io::Error> {
+    let header = UdpHeader {
+        fragment_number: 0,
+        destination,
+    };
+    buf.truncate(0);
+    header.write_to_buf(buf)?;
+    buf.extend_from_slice(payload);
+    Ok(header.serialized_len())
+}
+
+/// The destination a received datagram came from, with the length of its header. A
+/// fragmented datagram is refused.
+pub fn decode_datagram(datagram: &[u8]) -> Result<(HostWithPort, usize), BoxError> {
+    let mut rest = datagram;
+    let header = UdpHeader::read_from_sync(&mut rest).map_err(|err| err.into_box_error())?;
+    if header.fragment_number != 0 {
+        return Err(
+            BoxError::from_static_str("socks5 udp: fragments are not supported")
+                .context_field("fragment_number", header.fragment_number),
+        );
+    }
+    Ok((header.destination, datagram.len() - rest.len()))
+}
+
+/// How many bytes [`encode_datagram`] puts before the payload.
+#[must_use]
+pub fn datagram_header_len(destination: HostWithPort) -> usize {
+    UdpHeader {
+        fragment_number: 0,
+        destination,
+    }
+    .serialized_len()
 }
 
 #[cfg(test)]

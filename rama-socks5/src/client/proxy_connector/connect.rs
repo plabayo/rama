@@ -1,3 +1,4 @@
+use super::resolve_handshake_target;
 use crate::{Socks5Client, client::proxy_error::Socks5ProxyError};
 use rama_core::error::BoxErrorExt as _;
 use rama_core::{
@@ -14,7 +15,6 @@ use rama_dns::client::{
 };
 use rama_net::{
     ConnectorTargetInputExt, ConnectorTransportProtocolInputExt,
-    address::{HostWithPort, ProxyAddress},
     client::{
         ConnectionError, ConnectionErrorKind, ConnectorService, EstablishedClientConnection,
         EstablishedProxyRoute, ProxyDialRequest, ProxyDialer, ProxyRoute,
@@ -23,15 +23,8 @@ use rama_net::{
     transport::TransportProtocol,
     user::ProxyCredential,
 };
-#[cfg(feature = "dns")]
-use rama_net::{
-    address::{Host, ProxyProtocol},
-    mode::DnsResolveIpMode,
-};
 use rama_utils::macros::define_inner_service_accessors;
 use rama_utils::macros::generate_set_and_with;
-#[cfg(feature = "dns")]
-use std::net::IpAddr;
 
 #[derive(Debug, Clone)]
 /// A [`Layer`] which wraps the given connector towards the proxy, dialed through a
@@ -251,83 +244,6 @@ impl<S> Socks5ConnectProxyConnector<S> {
     }
 }
 
-impl<S> Socks5ConnectProxyConnector<S> {
-    #[cfg(feature = "dns")]
-    async fn resolve_handshake_target(
-        &self,
-        proxy: &ProxyAddress,
-        dns_mode: DnsResolveIpMode,
-        target: HostWithPort,
-    ) -> HostWithPort {
-        let Some(dns_resolver) = self.dns_resolver.as_ref() else {
-            return target;
-        };
-        if !matches!(
-            proxy.protocol,
-            ProxyProtocol::Socks5 {
-                remote_dns: false,
-                ..
-            }
-        ) {
-            return target;
-        }
-        let HostWithPort { host, port } = target;
-        let Host::Name(domain) = host else {
-            return HostWithPort::new(host, port);
-        };
-
-        let host = match dns_mode {
-            DnsResolveIpMode::SingleIpV4 => {
-                match dns_resolver.lookup_ipv4_rand(domain.clone()).await {
-                    Some(Ok(addr)) => Host::Address(IpAddr::V4(addr)),
-                    Some(Err(err)) => {
-                        tracing::debug!(?err, "failed to lookup ipv4 addresses for domain");
-                        Host::Name(domain)
-                    }
-                    None => {
-                        tracing::debug!(
-                            "failed to lookup ipv4 addresses for domain: no addresses found"
-                        );
-                        Host::Name(domain)
-                    }
-                }
-            }
-            DnsResolveIpMode::SingleIpV6 => {
-                match dns_resolver.lookup_ipv6_rand(domain.clone()).await {
-                    Some(Ok(addr)) => Host::Address(IpAddr::V6(addr.ip)),
-                    Some(Err(err)) => {
-                        tracing::debug!(?err, "failed to lookup ipv6 addresses for domain");
-                        Host::Name(domain)
-                    }
-                    None => {
-                        tracing::debug!(
-                            "failed to lookup ipv6 addresses for domain: no addresses found"
-                        );
-                        Host::Name(domain)
-                    }
-                }
-            }
-            DnsResolveIpMode::Dual | DnsResolveIpMode::DualPreferIpV4 => {
-                crate::dns::race_resolve_dual(dns_resolver, domain.clone(), dns_mode)
-                    .await
-                    .map(|address| Host::Address(address.ip_addr()))
-                    .unwrap_or(Host::Name(domain))
-            }
-        };
-
-        HostWithPort::new(host, port)
-    }
-
-    #[cfg(not(feature = "dns"))]
-    async fn resolve_handshake_target(
-        &self,
-        _proxy: &ProxyAddress,
-        target: HostWithPort,
-    ) -> HostWithPort {
-        target
-    }
-}
-
 impl<S, Input> Service<Input> for Socks5ConnectProxyConnector<S>
 where
     S: ConnectorService<ProxyDialRequest, Connection: Io + Unpin>,
@@ -378,15 +294,15 @@ where
 
         // `socks5` resolves the target locally, `socks5h` leaves it to the proxy.
         #[cfg(feature = "dns")]
-        let target = self
-            .resolve_handshake_target(
-                &proxy,
-                input.extensions().get_ref().copied().unwrap_or_default(),
-                target,
-            )
-            .await;
+        let target = resolve_handshake_target(
+            self.dns_resolver.as_ref(),
+            &proxy,
+            input.extensions().get_ref().copied().unwrap_or_default(),
+            target,
+        )
+        .await;
         #[cfg(not(feature = "dns"))]
-        let target = self.resolve_handshake_target(&proxy, target).await;
+        let target = resolve_handshake_target(&proxy, target).await;
 
         let mut conn = self
             .inner
@@ -457,6 +373,9 @@ where
 #[cfg(test)]
 mod tests {
     use rama_core::{ServiceInput, extensions::Extensions, io::AbortIo, service::service_fn};
+    use rama_net::address::ProxyAddress;
+    #[cfg(feature = "dns")]
+    use rama_net::mode::DnsResolveIpMode;
     use rama_net::{
         AuthorityInputExt, ConnectorTransportProtocolInputExt, Protocol, ProtocolInputExt,
         TransportProtocolInputExt,

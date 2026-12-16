@@ -65,8 +65,8 @@ pub use proxy_connector::{
     DefaultProxyConnector, MaybeForwardedConnection, MaybeForwardedConnector, NoProxyConnection,
     ProxyAltSvcConnectionLayer, ProxyConnectUdpMethod, ProxyConnectUdpNotEnabled, ProxyConnector,
     ProxyConnectorBuilder, ProxyConnectorParts, ProxyHttpStage, ProxyMethodBuilder,
-    ProxyMethodNotEnabled, ProxyServiceConnector, ProxySocksMethod, ProxyStream,
-    ProxyStreamConnector,
+    ProxyMethodNotEnabled, ProxyServiceConnector, ProxySocks5UdpMethod, ProxySocksMethod,
+    ProxyStream, ProxyStreamConnector, Socks5Route,
 };
 
 /// An opiniated http client that can be used to serve HTTP requests.
@@ -721,6 +721,7 @@ mod tests {
         ProxySocksMethod<PlaintextProxyOnly<T>>,
         proxy::layer::HttpConnectProxyConnector<ProxyDialer<ProxyHttpOver<T>>>,
         ProxyConnectUdpMethod<ProxyHttpOver<T>>,
+        ProxySocks5UdpMethod<PlaintextProxyOnly<T>>,
         proxy::HttpForwardProxyConnector<ProxyDialer<ProxyHttpOver<T>>>,
     >
     where
@@ -1886,7 +1887,7 @@ mod tests {
             .without_tls_support()
             .with_default_http_connector::<Body>()
             .without_connection_pool()
-            .with_socks5()
+            .with_socks5_connect()
             .with_http_forward()
             .build();
         let client = EasyHttpWebClient::connector_builder(WeakScope::detached())

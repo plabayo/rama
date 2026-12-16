@@ -696,18 +696,13 @@ where
         let peer = self.peer_addr()?;
         let local = self.local_addr()?;
         let udp = std::task::ready!(self.poll_payload(cx))?;
-        let copied = udp.len().min(buffer.len());
-        buffer[..copied].copy_from_slice(&udp[..copied]);
-        let mut received = DatagramMetadata::empty();
-        received.len = copied;
-        received.original_len = udp.len();
+        let mut received = rama_udp::copy_datagram_payload(&udp, buffer);
         received.peer = peer;
         received.local = local;
-        received.truncated = copied < udp.len();
         *meta = received;
         self.shared
             .stats
-            .count_from_client(FromClient::Forwarded(copied as u64));
+            .count_from_client(FromClient::Forwarded(received.len as u64));
         Poll::Ready(Ok(1))
     }
 

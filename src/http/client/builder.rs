@@ -16,9 +16,9 @@ use crate::{
         client::proxy::HttpTunnelRoute,
         client::proxy_connector::{
             DefaultProxyConnectMethod, DefaultProxyConnectUdpMethod, DefaultProxyForwardMethod,
-            DefaultProxySocksMethod, MaybeForwardedConnection, MaybeForwardedConnector,
-            NoProxyConnection, ProxyConnector, ProxyConnectorParts, ProxyMethodNotEnabled,
-            ProxyStreamConnector,
+            DefaultProxySocks5UdpMethod, DefaultProxySocksMethod, MaybeForwardedConnection,
+            MaybeForwardedConnector, NoProxyConnection, ProxyConnector, ProxyConnectorParts,
+            ProxyMethodNotEnabled, ProxyStreamConnector, Socks5Route,
         },
         layer::version_adapter::RequestVersionAdapter,
     },
@@ -622,25 +622,23 @@ impl<Input: Send + 'static> Service<Input> for NoTcpConnector {
     }
 }
 
-/// A QUIC leg the proxy stage can put CONNECT-UDP ([RFC 9298]) next to, the way it puts
-/// SOCKS5 and CONNECT next to the TCP leg: `()`, no QUIC leg, stays without one.
-///
-/// [RFC 9298]: https://datatracker.ietf.org/doc/html/rfc9298
+/// A QUIC leg the proxy stage can put the datagram methods next to. `()`, no QUIC leg,
+/// stays without one.
 pub trait ProxiedQuicLeg<U> {
     type Proxied;
 
-    fn with_connect_udp(self, connect_udp: U, scope: &WeakScope) -> Self::Proxied;
+    fn with_datagram(self, datagram: U, scope: &WeakScope) -> Self::Proxied;
 }
 
 impl<U> ProxiedQuicLeg<U> for () {
     type Proxied = ();
 
-    fn with_connect_udp(self, _: U, _: &WeakScope) -> Self::Proxied {}
+    fn with_datagram(self, _: U, _: &WeakScope) -> Self::Proxied {}
 }
 
 #[cfg(all(
-    feature = "masque",
     feature = "quic",
+    any(feature = "masque", feature = "socks5"),
     any(feature = "boring", feature = "rustls")
 ))]
 impl<E, U> ProxiedQuicLeg<U> for QuicLeg<E> {
@@ -651,12 +649,12 @@ impl<E, U> ProxiedQuicLeg<U> for QuicLeg<E> {
         >,
     >;
 
-    fn with_connect_udp(self, connect_udp: U, scope: &WeakScope) -> Self::Proxied {
+    fn with_datagram(self, datagram: U, scope: &WeakScope) -> Self::Proxied {
         QuicLeg {
             endpoints: MapEstablishedConnection::new(
                 MaybeProxiedConnector::new(
                     self.endpoints,
-                    QuicEndpointConnector::new(connect_udp, scope.clone()),
+                    QuicEndpointConnector::new(datagram, scope.clone()),
                     ProxiedRoute::new(),
                 ),
                 FlattenMaybeProxied,
@@ -670,12 +668,13 @@ impl<E, U> ProxiedQuicLeg<U> for QuicLeg<E> {
 #[cfg(all(
     feature = "quic",
     not(feature = "masque"),
+    not(feature = "socks5"),
     any(feature = "boring", feature = "rustls")
 ))]
 impl<E, U> ProxiedQuicLeg<U> for QuicLeg<E> {
     type Proxied = Self;
 
-    fn with_connect_udp(self, _: U, _: &WeakScope) -> Self::Proxied {
+    fn with_datagram(self, _: U, _: &WeakScope) -> Self::Proxied {
         self
     }
 }
@@ -711,9 +710,9 @@ impl<T, Q, D, F> EasyHttpConnectorBuilder<T, DnsStage<Q>, D, F> {
     /// [`ProxyConnector::builder(scope).with_custom_tcp_connector(..)`](ProxyConnector::builder).
     ///
     /// [`ProxyRoute`]: rama_net::client::ProxyRoute
-    pub fn with_proxy_support<S, C, U, F2>(
+    pub fn with_proxy_support<S, C, U, SU, F2>(
         self,
-        proxies: ProxyConnector<S, C, U, F2>,
+        proxies: ProxyConnector<S, C, U, SU, F2>,
     ) -> EasyHttpConnectorBuilder<
         MaybeProxiedConnector<
             T,
@@ -728,22 +727,34 @@ impl<T, Q, D, F> EasyHttpConnectorBuilder<T, DnsStage<Q>, D, F> {
         S: ConnectorService<ConnectRequest>,
         C: ConnectorService<ConnectRequest>,
         U: ConnectorService<ConnectRequest>,
+        SU: ConnectorService<ConnectRequest>,
         F2: ConnectorService<ConnectRequest>,
-        Q: ProxiedQuicLeg<ErasedConnector<U::Connection>>,
+        Q: ProxiedQuicLeg<
+            MaybeProxiedConnector<
+                ErasedConnector<U::Connection>,
+                ErasedConnector<SU::Connection>,
+                Socks5Route,
+            >,
+        >,
     {
         let ProxyConnectorParts {
             socks,
             connect,
             connect_udp,
+            socks_udp,
             forward,
             ..
         } = proxies.into_parts();
         // Each method is a client stack of its own; erased so this client's types and
         // futures do not nest them.
-        let quic = self
-            .stage
-            .quic
-            .with_connect_udp(erase_connector(connect_udp), &self.scope);
+        let quic = self.stage.quic.with_datagram(
+            MaybeProxiedConnector::new(
+                erase_connector(connect_udp),
+                erase_connector(socks_udp),
+                Socks5Route::new(),
+            ),
+            &self.scope,
+        );
         EasyHttpConnectorBuilder {
             dns: self.dns,
             discovery: self.discovery,
@@ -783,7 +794,13 @@ impl<T, Q, D, F> EasyHttpConnectorBuilder<T, DnsStage<Q>, D, F> {
         ErasedMethod<DefaultProxyForwardMethod<TcpConnector, Body>>,
     >
     where
-        Q: ProxiedQuicLeg<ErasedMethod<DefaultProxyConnectUdpMethod<TcpConnector, Body>>>,
+        Q: ProxiedQuicLeg<
+            MaybeProxiedConnector<
+                ErasedMethod<DefaultProxyConnectUdpMethod<TcpConnector, Body>>,
+                ErasedMethod<DefaultProxySocks5UdpMethod<TcpConnector>>,
+                Socks5Route,
+            >,
+        >,
         Body: StreamingBody<Data: Send + 'static, Error: Into<BoxError>> + Unpin + Send + 'static,
     {
         let proxies = ProxyConnector::default_with_scope(self.scope.clone());
