@@ -404,7 +404,23 @@ fn a_selection_matches_a_flow_only_on_the_transport_of_its_connection() {
             DrawKey([2; 32]),
         )
     };
-    select(Transport::TlsTcp).unwrap();
+    let selected = select(Transport::TlsTcp).unwrap();
+    let connection = selected
+        .connection(
+            &ConnectionContext::default(),
+            ProfileSeed([1; 32]),
+            DrawKey([2; 32]),
+        )
+        .unwrap();
+    selected
+        .request(
+            &connection,
+            &navigation(Version::HTTP_11),
+            &HeaderMap::new(),
+            ProfileSeed([1; 32]),
+            DrawKey([3; 32]),
+        )
+        .unwrap();
     assert!(matches!(
         select(Transport::Tcp),
         Err(SelectionError::MissingFlow)

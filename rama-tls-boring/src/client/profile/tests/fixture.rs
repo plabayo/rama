@@ -96,20 +96,18 @@ pub(super) fn connection_database(
     connections: Vec<(ConnectionContext, Vec<CapturedSlot>)>,
 ) -> UserAgentDatabase {
     // Connections without a TLS slot are cleartext, and so is the request seen on them.
-    let recorded = ConnectionContext {
-        transport: connections
-            .iter()
-            .all(|(_context, slots)| slots.is_empty())
-            .then_some(Transport::Tcp),
-        ..ConnectionContext::default()
-    };
-    let flow = FlowKey::Http {
-        version: "HTTP/2.0".parse().unwrap(),
-        method: "GET".parse().unwrap(),
-        initiator: None,
-        fetch: None,
-        connection: recorded.clone(),
-    };
+    let cleartext = connections.iter().all(|(_context, slots)| slots.is_empty());
+    // A request is drawn on its connection, so each connection context records the request.
+    let mut contexts: Vec<ConnectionContext> = Vec::new();
+    for (context, _slots) in &connections {
+        let recorded = ConnectionContext {
+            transport: cleartext.then_some(Transport::Tcp),
+            ..context.clone()
+        };
+        if !contexts.contains(&recorded) {
+            contexts.push(recorded);
+        }
+    }
     let request = HeaderCapture {
         completeness: ProfileCaptureCompleteness::Complete,
         version: "HTTP/2.0".parse().unwrap(),
@@ -136,15 +134,24 @@ pub(super) fn connection_database(
             });
             (None, context, CaptureLevel::Connection, slots)
         })
-        .chain([(
-            Some(flow),
-            recorded,
-            CaptureLevel::Request,
-            vec![CapturedSlot {
-                kind: CapturedSlotKind::Headers,
-                value: request,
-            }],
-        )]);
+        .chain(contexts.into_iter().map(|recorded| {
+            (
+                Some(FlowKey::Http {
+                    version: "HTTP/2.0".parse().unwrap(),
+                    method: "GET".parse().unwrap(),
+                    initiator: None,
+                    fetch: None,
+                    connection: recorded.clone(),
+                }),
+                recorded,
+                CaptureLevel::Request,
+                vec![CapturedSlot {
+                    kind: CapturedSlotKind::Headers,
+                    value: request.clone(),
+                }],
+            )
+        }))
+        .collect::<Vec<_>>();
     // Observations of one scope share its window.
     let mut windows = BTreeMap::new();
     for (sequence, (flow, connection, level, slots)) in (1..).zip(observations) {

@@ -146,6 +146,13 @@ fn ech_profile(
     let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
     let request = analysis.scopes[1].clone();
     let count = scopes.len();
+    // A request is drawn on its connection, so each connection context records the request.
+    let mut contexts: Vec<ConnectionContext> = Vec::new();
+    for (_variants, context) in &scopes {
+        if !contexts.contains(context) {
+            contexts.push(context.clone());
+        }
+    }
     let mut connections = scopes
         .into_iter()
         .zip(1..)
@@ -159,10 +166,23 @@ fn ech_profile(
             )
         })
         .collect::<Vec<_>>();
-    connections.push(request);
+    connections.extend(contexts.into_iter().zip(1..).map(|(context, tag)| {
+        let mut request = request.clone();
+        if let Some(FlowKey::Http { connection, .. }) = &mut request.flow {
+            connection.clone_from(&context);
+        }
+        request.context.flow = request
+            .flow
+            .as_ref()
+            .map(|flow| flow.canonical(MAXIMUM_IDENTITY_BYTES).unwrap().id);
+        request.context.connection = context;
+        request.id.0[1] = tag;
+        request
+    }));
+    let total = connections.len();
     analysis.scopes = connections.into();
     analysis.components.tls_tcp = Some((0..count).collect());
-    analysis.components.h1 = Some((0..=count).collect());
+    analysis.components.h1 = Some((0..total).collect());
     profile
 }
 
@@ -188,7 +208,7 @@ fn ech_select(
 
 /// An ordinary TCP connection whose ClientHello offers `protocols` in ALPN, or no ALPN when empty.
 #[cfg(feature = "tls")]
-fn alpn_connection(protocols: &[&[u8]]) -> CanonicalValue {
+pub(super) fn alpn_connection(protocols: &[&[u8]]) -> CanonicalValue {
     let alpn = TlsCapturedExtension {
         id: 16,
         value: TlsCapturedExtensionValue::Protocols(

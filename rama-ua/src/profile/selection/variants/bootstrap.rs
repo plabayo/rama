@@ -1,12 +1,12 @@
 //! Select the initial request recipe linked by a captured H3 connection.
 
-use super::{SelectedProfile, SelectionError, connection_context_matches, scope_flow_distance};
+use super::{SelectedProfile, SelectionError, VersionedFlow, flow_protocol};
 use crate::profile::{
     capture::{
         http3::bootstrap::{H3BootstrapCapture, H3BootstrapLimits},
         joint::{CapturedSlotKind, JointCapture, JointCaptureLimits},
     },
-    format::canonical::{CanonicalDomain, ProfileDataError},
+    format::canonical::ProfileDataError,
     model::identity::FlowKey,
     selection::{DrawKey, ProfileSeed},
 };
@@ -79,25 +79,17 @@ impl SelectedProfile {
             )
             .into());
         }
-        let flow = self.flow.canonical(super::MAXIMUM_IDENTITY_BYTES)?;
         let analysis = self
             .profile
             .captured
             .as_ref()
             .ok_or(SelectionError::MissingProfile)?;
-        let present = analysis.scopes.iter().any(|scope| {
-            scope.observations.domain == CanonicalDomain::Joint
-                && scope_flow_distance(scope, &self.flow, flow.id).is_some()
-                && connection_context_matches(
-                    &scope.context.connection,
-                    &selected.effective.context.connection,
-                )
-                && scope
-                    .observations
-                    .variants
-                    .iter()
-                    .any(|variant| variant.value.id() == bootstrap.request)
-        });
+        // The initial request is drawn on the selected connection, in its context.
+        let context = &selected.effective.context.connection;
+        let present = VersionedFlow::of(&self.flow, flow_protocol(&self.flow)?)?
+            .on(context)?
+            .closest(analysis, context, Some(bootstrap.request), self.required)
+            .is_some();
         if !present {
             return Err(SelectionError::IncompatiblePin(bootstrap.request));
         }

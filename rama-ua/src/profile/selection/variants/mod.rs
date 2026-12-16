@@ -8,7 +8,7 @@ mod extension_order;
 mod reserved_draw;
 pub(crate) mod shapes;
 
-use std::{error::Error, fmt, ptr, sync::Arc};
+use std::{cell::RefCell, error::Error, fmt, ptr, sync::Arc};
 
 use rama_core::{
     extensions::{Extension, Extensions},
@@ -391,7 +391,6 @@ impl UserAgentDatabase {
         if !protocol_supported(request.required, protocol) {
             return Err(SelectionError::IncompatibleNegotiatedProtocol(protocol));
         }
-        let flow = request.flow.canonical(MAXIMUM_IDENTITY_BYTES)?;
         let selection_flow = selection_flow(&request.flow)?;
         let candidates = self.candidates(ProfileCandidateFilter {
             user_agent: request.client.user_agent.as_deref(),
@@ -417,25 +416,10 @@ impl UserAgentDatabase {
         }
         // The request's version is known only once the connection negotiates one: a profile
         // without the flow under the request's version may hold it under the other.
-        let mut other = None;
+        let flows = NegotiableFlows::of(&request.flow, request.required)?;
         let mut matching = Vec::with_capacity(captured.len());
-        // A flow recorded on one transport is not replayed on another.
-        let transported = on_transport(&request.flow, request.required.transport());
         for (profile, analysis, weight) in captured {
-            let mut distance = closest_flow(analysis, &transported, flow.id, protocol);
-            if distance.is_none() {
-                if other.is_none() {
-                    other = Some(other_negotiable_flow(
-                        &transported,
-                        request.required,
-                        protocol,
-                    )?);
-                }
-                distance = other.as_ref().and_then(Option::as_ref).and_then(
-                    |(version, flow, canonical)| closest_flow(analysis, flow, *canonical, *version),
-                );
-            }
-            if let Some(distance) = distance {
+            if let Some(distance) = flows.closest(analysis, request.required) {
                 matching.push((profile, analysis, (distance, weight)));
             }
         }
@@ -451,101 +435,70 @@ impl UserAgentDatabase {
         // Profile capabilities can come from request scopes alone; the connection step
         // needs a captured connection for this transport and context. Endpoint ECH
         // readiness is known only at connect, so matched pairs count here too.
-        if request.pins.connection.is_none() {
-            let context = flow_connection_context(&request.flow);
-            matching.retain(|(profile, analysis, _distance)| {
-                self.request_shape_cache(profile).is_some_and(|shapes| {
-                    !connection_candidates(
-                        analysis,
-                        &shapes,
-                        &context,
-                        request.required,
-                        true,
-                        ConnectionOffers::WithEch,
-                    )
-                    .is_empty()
-                })
-            });
-            if matching.is_empty() {
-                return Err(SelectionError::IncompatibleConnectionContext);
-            }
+        let context = flow_connection_context(&request.flow);
+        // As the connection draw does: only a pinned connection is exact.
+        let lower_h2 = request.pins.connection.is_none();
+        let pinned = |scope: &AnalyzedProfileScope| {
+            request
+                .pins
+                .connection
+                .is_none_or(|pin| holds_variant(scope, pin))
+        };
+        matching.retain(|(profile, analysis, _distance)| {
+            self.request_shape_cache(profile).is_some_and(|shapes| {
+                !connection_candidates(
+                    analysis,
+                    &shapes,
+                    &context,
+                    request.required,
+                    lower_h2,
+                    ConnectionOffers::WithEch,
+                    &pinned,
+                )
+                .is_empty()
+            })
+        });
+        if matching.is_empty() {
+            return Err(request.pins.connection.map_or(
+                SelectionError::IncompatibleConnectionContext,
+                SelectionError::IncompatiblePin,
+            ));
         }
-        for (pin, connection) in [
-            (request.pins.connection, true),
-            (request.pins.request, false),
-        ] {
-            let Some(pin) = pin else { continue };
-            let context = flow_connection_context(&request.flow);
-            matching.retain(|(profile, analysis, _)| {
-                if connection {
-                    self.request_shape_cache(profile).is_some_and(|shapes| {
-                        connection_candidates(
-                            analysis,
-                            &shapes,
-                            &context,
-                            request.required,
-                            false,
-                            ConnectionOffers::WithEch,
-                        )
-                        .iter()
-                        .any(|(_, scope)| {
-                            scope
-                                .observations
-                                .variants
-                                .iter()
-                                .any(|variant| variant.value.id() == pin)
-                        })
-                    })
-                } else {
-                    analysis.scopes.iter().enumerate().any(|(index, scope)| {
-                        request_scope_usable(analysis, index, protocol)
-                            && scope_flow_distance(scope, &request.flow, flow.id).is_some()
-                            && scope
-                                .observations
-                                .variants
-                                .iter()
-                                .any(|variant| variant.value.id() == pin)
-                    })
-                }
-            });
-            if matching.is_empty() {
-                return Err(SelectionError::IncompatiblePin(pin));
-            }
-        }
-        if let Some(pin) = request.pins.request {
-            let context = flow_connection_context(&request.flow);
-            matching.retain(|(profile, analysis, _)| {
-                self.request_shape_cache(profile).is_some_and(|shapes| {
-                    connection_candidates(
-                        analysis,
-                        &shapes,
-                        &context,
-                        request.required,
-                        // As the connection draw does: only a pinned connection is exact.
-                        request.pins.connection.is_none(),
-                        ConnectionOffers::WithEch,
-                    )
-                    .iter()
-                    .any(|(_, scope)| {
-                        scope_serves_request_pin(
-                            analysis,
-                            scope,
-                            &request.flow,
-                            pin,
-                            request.required,
-                        ) && request.pins.connection.is_none_or(|connection| {
-                            scope
-                                .observations
-                                .variants
-                                .iter()
-                                .any(|variant| variant.value.id() == connection)
-                        })
-                    })
-                })
-            });
-            if matching.is_empty() {
-                return Err(SelectionError::IncompatiblePin(pin));
-            }
+        // A request is drawn on the connection drawn for it: keep the profiles holding the
+        // flow, and a pinned request, on a connection the draw may pick.
+        matching.retain_mut(|(profile, analysis, (distance, _weight))| {
+            let Some(shapes) = self.request_shape_cache(profile) else {
+                return false;
+            };
+            let serves = |scope: &AnalyzedProfileScope| {
+                pinned(scope)
+                    && flows
+                        .closest_on(analysis, scope, request.pins.request, request.required)
+                        .is_some()
+            };
+            let closest = connection_candidates(
+                analysis,
+                &shapes,
+                &context,
+                request.required,
+                lower_h2,
+                ConnectionOffers::WithEch,
+                &serves,
+            )
+            .into_iter()
+            .filter_map(|(_index, scope)| {
+                flows.closest_on(analysis, scope, request.pins.request, request.required)
+            })
+            .min();
+            closest
+                .map(|(_other, closest)| *distance = closest)
+                .is_some()
+        });
+        if matching.is_empty() {
+            return Err(request
+                .pins
+                .request
+                .map_or(SelectionError::MissingFlow, SelectionError::IncompatiblePin));
         }
         // Profiles that captured the flow itself win over those that only come close.
         if let Some(closest) = matching
@@ -584,6 +537,17 @@ impl UserAgentDatabase {
                 .iter()
                 .map(|(profile, analysis, _)| {
                     self.request_shape_cache(profile).is_some_and(|shapes| {
+                        let serves = |scope: &AnalyzedProfileScope| {
+                            pinned(scope)
+                                && flows
+                                    .closest_on(
+                                        analysis,
+                                        scope,
+                                        request.pins.request,
+                                        request.required,
+                                    )
+                                    .is_some()
+                        };
                         connection_candidates(
                             analysis,
                             &shapes,
@@ -591,26 +555,10 @@ impl UserAgentDatabase {
                             request.required,
                             true,
                             ConnectionOffers::WithEch,
+                            &serves,
                         )
                         .iter()
-                        .any(|(index, scope)| {
-                            if request.pins.request.is_some_and(|pin| {
-                                !scope_serves_request_pin(
-                                    analysis,
-                                    scope,
-                                    &request.flow,
-                                    pin,
-                                    request.required,
-                                )
-                            }) || request.pins.connection.is_some_and(|pin| {
-                                !scope
-                                    .observations
-                                    .variants
-                                    .iter()
-                                    .any(|variant| variant.value.id() == pin)
-                            }) {
-                                return false;
-                            }
+                        .any(|(index, _scope)| {
                             if ech {
                                 shapes.ech_connection(analysis, *index)
                             } else {
@@ -707,7 +655,10 @@ impl SelectedProfile {
         (CapabilitySet::from(self.profile.capabilities()).supports(required)
             && self
                 .flow_versions(required.transport())
-                .is_none_or(|versions| protocol_supported(versions, version)))
+                .is_none_or(|versions| protocol_supported(versions, version))
+            // The context of the connection reached is not known here: only a pin, which
+            // holds in every context, is settled by what the draw accepts.
+            && (self.pins == VariantPins::default() || self.drawable(required, version)))
         .then(|| Self {
             required,
             ..self.clone()
@@ -720,23 +671,56 @@ impl SelectedProfile {
         if !(self.required.tls_tcp && self.required.h1 && self.required.h2) {
             return None;
         }
-        let versions = self.flow_versions(self.required.transport())?;
-        let (version, required) = match (versions.h1, versions.h2) {
-            (true, false) => (
-                Version::HTTP_11,
-                CapabilitySet {
-                    h2: false,
-                    ..self.required
-                },
-            ),
-            (false, true) => (
-                Version::HTTP_2,
-                CapabilitySet {
-                    h1: false,
-                    ..self.required
-                },
-            ),
-            _ => return None,
+        let only_h1 = CapabilitySet {
+            h2: false,
+            ..self.required
+        };
+        let only_h2 = CapabilitySet {
+            h1: false,
+            ..self.required
+        };
+        // The cached versions describe a fresh, unpinned request; a pin or another context
+        // is settled by what the draw itself accepts.
+        let cached = self.flow_versions(self.required.transport());
+        let exact =
+            cached.is_none() || self.pins.request.is_some() || self.pins.connection.is_some();
+        let held = |version, required| {
+            cached.is_none_or(|versions| protocol_supported(versions, version))
+                && (!exact || self.drawable(required, version))
+        };
+        let (version, required) = match (
+            held(Version::HTTP_11, only_h1),
+            held(Version::HTTP_2, only_h2),
+        ) {
+            (true, false) => (Version::HTTP_11, only_h1),
+            (false, true) => (Version::HTTP_2, only_h2),
+            (true, true) => {
+                // The peer picks the version on one connection: without a connection that
+                // draws the request under both, only one version is offered.
+                let flows = NegotiableFlows::of(&self.flow, self.required).ok()?;
+                if self.serving_connection(self.required, |analysis, scope| {
+                    flows.drawn_under_every_version(
+                        analysis,
+                        scope,
+                        self.pins.request,
+                        self.required,
+                    )
+                }) {
+                    return None;
+                }
+                // The request's own version first.
+                let own_h2 = flows.own.version == Version::HTTP_2;
+                if own_h2 && self.drawable(only_h2, Version::HTTP_2) {
+                    (Version::HTTP_2, only_h2)
+                } else if self.drawable(only_h1, Version::HTTP_11) {
+                    (Version::HTTP_11, only_h1)
+                } else if !own_h2 && self.drawable(only_h2, Version::HTTP_2) {
+                    (Version::HTTP_2, only_h2)
+                } else {
+                    return None;
+                }
+            }
+            (false, false) => return None,
         };
         let mut flow = self.flow.clone();
         if let FlowKey::Http {
@@ -763,6 +747,51 @@ impl SelectedProfile {
         self.request_shapes
             .flow_versions(analysis)
             .of_flow(&self.flow, transport)
+    }
+
+    /// Whether the request of this selection can be drawn under `version` on a connection
+    /// for `required`, with the selection's pins.
+    fn drawable(&self, required: CapabilitySet, version: Version) -> bool {
+        let Ok(flow) = VersionedFlow::of(&self.flow, version) else {
+            return false;
+        };
+        self.serving_connection(required, |analysis, scope| {
+            flow.on(&scope.context.connection).is_ok_and(|flow| {
+                flow.closest(
+                    analysis,
+                    &scope.context.connection,
+                    self.pins.request,
+                    required,
+                )
+                .is_some()
+            })
+        })
+    }
+
+    /// Whether a connection for `required` that the selection's pins allow passes `serves`.
+    fn serving_connection(
+        &self,
+        required: CapabilitySet,
+        serves: impl Fn(&AnalyzedProfile, &AnalyzedProfileScope) -> bool,
+    ) -> bool {
+        let Some(analysis) = self.profile.captured.as_ref() else {
+            return false;
+        };
+        !connection_candidates(
+            analysis,
+            &self.request_shapes,
+            &flow_connection_context(&self.flow),
+            required,
+            self.pins.connection.is_none(),
+            ConnectionOffers::WithEch,
+            &|scope| {
+                self.pins
+                    .connection
+                    .is_none_or(|pin| holds_variant(scope, pin))
+                    && serves(analysis, scope)
+            },
+        )
+        .is_empty()
     }
 
     /// Check that the profile supports the negotiated protocol.
@@ -828,12 +857,20 @@ impl SelectedProfile {
             .captured
             .as_ref()
             .ok_or(SelectionError::MissingProfile)?;
+        let flows = NegotiableFlows::of(&self.flow, self.required)?;
         // A GREASE offer replays only the variants whose outer the profile's ordinary offers show.
         let offered = |index, variant, offers| {
             offers != ConnectionOffers::GreaseFallback
                 || self.request_shapes.grease_variant(analysis, index, variant)
         };
         let pinned = |offers| {
+            // The request is drawn on this connection: one that holds no flow for it, or
+            // not its pinned variant, is no connection for the request.
+            let serves = |scope: &AnalyzedProfileScope| {
+                flows
+                    .closest_on(analysis, scope, self.pins.request, self.required)
+                    .is_some()
+            };
             let mut scopes = connection_candidates(
                 analysis,
                 &self.request_shapes,
@@ -841,11 +878,16 @@ impl SelectedProfile {
                 self.required,
                 self.pins.connection.is_none(),
                 offers,
+                &serves,
             );
-            if let Some(pin) = self.pins.request {
-                scopes.retain(|(_, scope)| {
-                    scope_serves_request_pin(analysis, scope, &self.flow, pin, self.required)
-                });
+            // The peer picks the version: a connection that draws the request under each
+            // one wins over a connection that fails one of them.
+            let every = |scope: &AnalyzedProfileScope| {
+                flows.drawn_under_every_version(analysis, scope, self.pins.request, self.required)
+            };
+            // A pinned connection is the caller's choice and is kept as it is.
+            if self.pins.connection.is_none() && scopes.iter().any(|(_index, scope)| every(scope)) {
+                scopes.retain(|(_index, scope)| every(scope));
             }
             if let Some(pin) = self.pins.connection {
                 scopes.retain(|(index, scope)| {
@@ -1353,55 +1395,192 @@ fn protocol_reuse_class(version: Version) -> u8 {
     }
 }
 
-/// `flow` on `transport`, unless it already names the transport of its connection.
-fn on_transport(flow: &FlowKey, transport: Transport) -> FlowKey {
-    let mut flow = flow.clone();
-    if let FlowKey::Http { connection, .. } = &mut flow {
-        connection.transport.get_or_insert(transport);
-    }
-    flow
+/// A request flow under each HTTP version its connection may negotiate: its own version,
+/// then the other one a TLS offer of both lets the peer pick.
+#[derive(Debug)]
+struct NegotiableFlows {
+    own: VersionedFlow,
+    other: Option<VersionedFlow>,
+    /// The flows as drawn on a connection in each context asked for so far.
+    placed: RefCell<Vec<(ConnectionContext, VersionedFlow, Option<VersionedFlow>)>>,
 }
 
-/// The flow under the other HTTP version a connection for `required` may negotiate, if any.
-fn other_negotiable_flow(
-    flow: &FlowKey,
-    required: CapabilitySet,
-    protocol: Version,
-) -> Result<Option<(Version, FlowKey, ValueId)>, ProfileDataError> {
-    let version = match protocol {
-        Version::HTTP_11 if required.h2 && required.tls_tcp => Version::HTTP_2,
-        Version::HTTP_2 if required.h1 && required.tls_tcp => Version::HTTP_11,
-        _ => return Ok(None),
-    };
-    let mut flow = flow.clone();
-    if let FlowKey::Http {
-        version: flow_version,
-        ..
-    } = &mut flow
-    {
-        *flow_version = version;
-    }
-    let canonical = flow.canonical(MAXIMUM_IDENTITY_BYTES)?.id;
-    Ok(Some((version, flow, canonical)))
-}
-
-/// Distance of the closest request scope of `analysis` that can replay `flow`.
-fn closest_flow(
-    analysis: &AnalyzedProfile,
-    flow: &FlowKey,
+/// A flow under one HTTP version, with its canonical identity.
+#[derive(Debug, Clone)]
+struct VersionedFlow {
+    version: Version,
+    flow: FlowKey,
     canonical: ValueId,
-    protocol: Version,
-) -> Option<FlowDistance> {
-    // The version's component list holds exactly its usable scopes, in order.
-    protocol_scopes(analysis, protocol)
-        .iter()
-        .filter_map(|&index| analysis.scopes.get(index))
-        .filter(|scope| scope.observations.domain == CanonicalDomain::Joint)
-        .filter_map(|scope| scope_flow_distance(scope, flow, canonical))
-        .min()
 }
 
-/// Indices of the scopes holding data for `version`, as `request_scope_supports` checks.
+impl VersionedFlow {
+    fn of(flow: &FlowKey, version: Version) -> Result<Self, ProfileDataError> {
+        let mut flow = flow.clone();
+        if let FlowKey::Http {
+            version: flow_version,
+            ..
+        } = &mut flow
+        {
+            *flow_version = version;
+        }
+        let canonical = flow.canonical(MAXIMUM_IDENTITY_BYTES)?.id;
+        Ok(Self {
+            version,
+            flow,
+            canonical,
+        })
+    }
+
+    /// This flow as the request draw sees it on a connection in `context`.
+    fn on(&self, context: &ConnectionContext) -> Result<Self, ProfileDataError> {
+        let mut flow = self.flow.clone();
+        if let FlowKey::Http { connection, .. } = &mut flow {
+            connection.clone_from(context);
+        }
+        let canonical = flow.canonical(MAXIMUM_IDENTITY_BYTES)?.id;
+        Ok(Self {
+            version: self.version,
+            flow,
+            canonical,
+        })
+    }
+
+    /// Distance of the closest request scope the request draw accepts for this flow on a
+    /// connection in `connection`, among those holding `pin` when one is set.
+    fn closest(
+        &self,
+        analysis: &AnalyzedProfile,
+        connection: &ConnectionContext,
+        pin: Option<ValueId>,
+        required: CapabilitySet,
+    ) -> Option<FlowDistance> {
+        eligible_request_scopes(
+            analysis,
+            connection,
+            &self.flow,
+            self.canonical,
+            self.version,
+            required,
+        )
+        .filter(|(_index, scope, _distance)| pin.is_none_or(|pin| holds_variant(scope, pin)))
+        .map(|(_index, _scope, distance)| distance)
+        .min()
+    }
+}
+
+impl NegotiableFlows {
+    fn of(flow: &FlowKey, required: CapabilitySet) -> Result<Self, SelectionError> {
+        let protocol = flow_protocol(flow)?;
+        // A selection widened to another transport keeps the flow of the version it left.
+        let own = if protocol_supported(required, protocol) {
+            protocol
+        } else if required.h3 {
+            Version::HTTP_3
+        } else if required.h2 {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        };
+        let other = match own {
+            Version::HTTP_11 if required.h2 && required.tls_tcp => Some(Version::HTTP_2),
+            Version::HTTP_2 if required.h1 && required.tls_tcp => Some(Version::HTTP_11),
+            _ => None,
+        };
+        Ok(Self {
+            own: VersionedFlow::of(flow, own)?,
+            other: other
+                .map(|version| VersionedFlow::of(flow, version))
+                .transpose()?,
+            placed: RefCell::default(),
+        })
+    }
+
+    /// The closest request scope in the request's own connection context, under its own
+    /// version or else the other.
+    fn closest(&self, analysis: &AnalyzedProfile, required: CapabilitySet) -> Option<FlowDistance> {
+        let context = flow_connection_context(&self.own.flow);
+        [Some(&self.own), self.other.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|flow| flow.closest(analysis, &context, None, required))
+    }
+
+    /// Run `served` with the flows as the request draw builds them on `connection`: in the
+    /// connection's own context, whatever context the request was selected in.
+    fn on<T: Default>(
+        &self,
+        connection: &AnalyzedProfileScope,
+        served: impl FnOnce(&VersionedFlow, Option<&VersionedFlow>) -> T,
+    ) -> T {
+        let context = &connection.context.connection;
+        let mut placed = self.placed.borrow_mut();
+        let known = placed.iter().position(|(known, _, _)| known == context);
+        let index = if let Some(index) = known {
+            index
+        } else {
+            let Ok(own) = self.own.on(context) else {
+                return T::default();
+            };
+            let Ok(other) = self.other.as_ref().map(|flow| flow.on(context)).transpose() else {
+                return T::default();
+            };
+            placed.push((context.clone(), own, other));
+            placed.len() - 1
+        };
+        let (_context, own, other) = &placed[index];
+        served(own, other.as_ref())
+    }
+
+    /// The closest request scope the request draw accepts on a connection captured in
+    /// `connection`, and whether only the other version holds it; the own version ranks first.
+    fn closest_on(
+        &self,
+        analysis: &AnalyzedProfile,
+        connection: &AnalyzedProfileScope,
+        pin: Option<ValueId>,
+        required: CapabilitySet,
+    ) -> Option<(bool, FlowDistance)> {
+        let context = &connection.context.connection;
+        self.on(connection, |own, other| {
+            own.closest(analysis, context, pin, required)
+                .map(|distance| (false, distance))
+                .or_else(|| {
+                    other?
+                        .closest(analysis, context, pin, required)
+                        .map(|distance| (true, distance))
+                })
+        })
+    }
+
+    /// Whether a request under every version the connection may negotiate can be drawn on
+    /// a connection captured in `connection`.
+    fn drawn_under_every_version(
+        &self,
+        analysis: &AnalyzedProfile,
+        connection: &AnalyzedProfileScope,
+        pin: Option<ValueId>,
+        required: CapabilitySet,
+    ) -> bool {
+        let context = &connection.context.connection;
+        self.on(connection, |own, other| {
+            own.closest(analysis, context, pin, required).is_some()
+                && other
+                    .is_none_or(|other| other.closest(analysis, context, pin, required).is_some())
+        })
+    }
+}
+
+/// Whether `scope` observed the variant `pin` names.
+#[inline]
+fn holds_variant(scope: &AnalyzedProfileScope, pin: ValueId) -> bool {
+    scope
+        .observations
+        .variants
+        .iter()
+        .any(|variant| variant.value.id() == pin)
+}
+
+/// Indices of the scopes holding data for `version`.
 fn protocol_scopes(analysis: &AnalyzedProfile, version: Version) -> &[usize] {
     let scopes = if matches!(
         version,
@@ -1418,15 +1597,8 @@ fn protocol_scopes(analysis: &AnalyzedProfile, version: Version) -> &[usize] {
     scopes.as_deref().unwrap_or_default()
 }
 
-fn request_scope_usable(analysis: &AnalyzedProfile, index: usize, protocol: Version) -> bool {
-    analysis
-        .scopes
-        .get(index)
-        .is_some_and(|scope| scope.observations.domain == CanonicalDomain::Joint)
-        && request_scope_supports(analysis, index, protocol)
-}
-
-/// Connection scopes of `analysis` that can open a connection for `required` in `context`.
+/// Connection scopes of `analysis` that can open a connection for `required` in `context`
+/// and that `serves` accepts; a connection lowered from HTTP/2 stands in only when none does.
 /// The captured wire offers a connection draw may replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectionOffers {
@@ -1443,6 +1615,7 @@ fn connection_candidates<'a>(
     required: CapabilitySet,
     lower_h2: bool,
     offers: ConnectionOffers,
+    serves: &dyn Fn(&AnalyzedProfileScope) -> bool,
 ) -> Vec<(usize, &'a AnalyzedProfileScope)> {
     let offered = |index| match offers {
         ConnectionOffers::Ordinary => shapes.ordinary_connection(analysis, index),
@@ -1464,6 +1637,7 @@ fn connection_candidates<'a>(
                     && transport_matches(&scope.context.connection, required)
                     && scope.observations.domain == CanonicalDomain::Joint
                     && connection_scope_supports(analysis, *index, required)
+                    && serves(scope)
             })
             .collect::<Vec<_>>()
     };
@@ -1508,36 +1682,6 @@ fn connection_scope_supports(
         && (!required.h3 || contains(analysis.components.h3.as_deref(), index))
 }
 
-fn scope_serves_request_pin(
-    analysis: &AnalyzedProfile,
-    connection: &AnalyzedProfileScope,
-    flow: &FlowKey,
-    pin: ValueId,
-    required: CapabilitySet,
-) -> bool {
-    let Ok(protocol) = flow_protocol(flow) else {
-        return false;
-    };
-    let Ok(canonical) = flow.canonical(MAXIMUM_IDENTITY_BYTES) else {
-        return false;
-    };
-    eligible_request_scopes(
-        analysis,
-        &connection.context.connection,
-        flow,
-        canonical.id,
-        protocol,
-        required,
-    )
-    .any(|(_index, scope, _distance)| {
-        scope
-            .observations
-            .variants
-            .iter()
-            .any(|variant| variant.value.id() == pin)
-    })
-}
-
 /// Request scopes a request draw on a connection captured in `connection` may use.
 fn eligible_request_scopes<'a>(
     analysis: &'a AnalyzedProfile,
@@ -1562,16 +1706,15 @@ fn eligible_request_scopes<'a>(
     };
     // Backward compatibility: only HTTP/1.1 scopes stored without a transport need this
     // guess; revisit once every capture records its transport.
-    let guessed = move |scope: &AnalyzedProfileScope| {
-        scope.context.connection.transport.is_none()
-            && matches!(
-                protocol,
-                Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
-            )
-    };
+    let guessed = |scope: &AnalyzedProfileScope| scope.context.connection.transport.is_none();
     // Browsers send fetch metadata only in secure contexts. Over TLS, such a shape
     // captured without it (a plaintext page) is not one this browser would send there.
-    let metadata_only = required.is_secure()
+    let http1 = matches!(
+        protocol,
+        Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
+    );
+    let metadata_only = http1
+        && required.is_secure()
         && candidates().any(|(_index, scope, _distance)| has_fetch_metadata(scope));
     candidates().filter(move |(_index, scope, _distance)| {
         !metadata_only || has_fetch_metadata(scope) || !guessed(scope)
@@ -1865,21 +2008,6 @@ fn selection_flow(flow: &FlowKey) -> Result<CanonicalValue, ProfileDataError> {
         connection.ip_family = None;
     }
     flow.canonical(MAXIMUM_IDENTITY_BYTES)
-}
-
-fn request_scope_supports(analysis: &AnalyzedProfile, index: usize, version: Version) -> bool {
-    if matches!(
-        version,
-        Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
-    ) {
-        contains(analysis.components.h1.as_deref(), index)
-    } else if version == Version::HTTP_2 {
-        contains(analysis.components.h2.as_deref(), index)
-    } else if version == Version::HTTP_3 {
-        contains(analysis.components.h3.as_deref(), index)
-    } else {
-        false
-    }
 }
 
 fn flow_protocol(flow: &FlowKey) -> Result<Version, SelectionError> {

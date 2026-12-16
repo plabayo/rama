@@ -81,12 +81,19 @@ fn replay_form(capture: &TlsCapture) -> TlsCapture {
 pub(super) fn selected(
     connections: Vec<(ConnectionContext, Vec<CapturedSlot>)>,
 ) -> EmulationContext {
-    let flow = FlowKey::Http {
+    // A request is drawn on its connection, so each connection context records the request.
+    let mut contexts: Vec<ConnectionContext> = Vec::new();
+    for (context, _slots) in &connections {
+        if !contexts.contains(context) {
+            contexts.push(context.clone());
+        }
+    }
+    let flow = |connection| FlowKey::Http {
         version: HttpVersion::HTTP_3,
         method: "GET".parse().unwrap(),
         initiator: None,
         fetch: None,
-        connection: ConnectionContext::default(),
+        connection,
     };
     let request = HeaderCapture {
         completeness: ProfileCaptureCompleteness::Complete,
@@ -111,15 +118,18 @@ pub(super) fn selected(
             });
             (None, context, CaptureLevel::Connection, slots)
         })
-        .chain([(
-            Some(flow.clone()),
-            ConnectionContext::default(),
-            CaptureLevel::Request,
-            vec![CapturedSlot {
-                kind: CapturedSlotKind::Headers,
-                value: request,
-            }],
-        )]);
+        .chain(contexts.into_iter().map(|context| {
+            (
+                Some(flow(context.clone())),
+                context,
+                CaptureLevel::Request,
+                vec![CapturedSlot {
+                    kind: CapturedSlotKind::Headers,
+                    value: request.clone(),
+                }],
+            )
+        }))
+        .collect::<Vec<_>>();
     let mut windows = BTreeMap::new();
     for (sequence, (flow, connection, level, slots)) in (1..).zip(observations) {
         let prepared = ProfileCapture {
@@ -203,7 +213,7 @@ pub(super) fn selected(
                     tls_quic: true,
                     ..CapabilitySet::default()
                 },
-                flow,
+                flow: flow(ConnectionContext::default()),
                 pins: VariantPins::default(),
             },
             ProfileSeed([4; 32]),

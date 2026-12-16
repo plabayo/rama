@@ -234,6 +234,7 @@ fn request(context: ConnectionContext) -> SelectionRequest {
 }
 
 mod connection;
+mod drawable;
 mod flow;
 mod profile;
 mod request;
