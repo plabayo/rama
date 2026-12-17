@@ -7,12 +7,17 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from run import local, publish
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "browserstack"))
 from matrix import ENTRYPOINTS
+
+
+ORIGIN_ATTEMPTS = 3
+SESSION_ATTEMPTS = 2
 
 
 def grant():
@@ -51,10 +56,14 @@ def h3_outcome(receipt):
     return "partial" if "bootstrap" in reports else "negotiated"
 
 
-def journey(platform, output, collect, device=None):
+def journey(platform, output, collect, device=None, done=None, failures=None):
     token = grant()
-    failures = []
+    done = set() if done is None else done
+    failures = [] if failures is None else failures
     for origin, expected in ENTRYPOINTS:
+        # A replacement device session resumes after the origins already settled.
+        if origin in done:
+            continue
         print(platform, device, origin, flush=True)
         # Only TLS listeners accept site grants. Never send one over plaintext.
         target = origin + ("?rama-fp-site=" + token if origin.startswith("https:") else "")
@@ -66,21 +75,28 @@ def journey(platform, output, collect, device=None):
         if mode:
             target += "#" + mode
 
-        receipt = collect(target)
-        protocols = sorted(
-            {row["protocolName"] for row in receipt["results"] if row["protocolName"]}
-        )
-        print("Observed", protocols)
-        if expected == "h3":
-            receipt["h3"] = h3_outcome(receipt)
-        path = output / (origin.split(":")[0] + "-" + (expected or "auto") + ".json")
-        if device:
-            receipt.update(device=device[0], os_version=device[1])
-        try:
-            publish(platform, origin, path, receipt, expected, device, journey=mode)
-        except ValueError as error:
-            print(error, flush=True)
-            failures.append(origin)
+        # A device's resolver or radio can miss one origin; only a repeated miss fails it.
+        for attempt in range(ORIGIN_ATTEMPTS):
+            receipt = collect(target)
+            protocols = sorted(
+                {row["protocolName"] for row in receipt["results"] if row["protocolName"]}
+            )
+            print("Observed", protocols)
+            if expected == "h3":
+                receipt["h3"] = h3_outcome(receipt)
+            path = output / (origin.split(":")[0] + "-" + (expected or "auto") + ".json")
+            if device:
+                receipt.update(device=device[0], os_version=device[1])
+            try:
+                publish(platform, origin, path, receipt, expected, device, journey=mode)
+                break
+            except ValueError as error:
+                print(error, flush=True)
+                if attempt + 1 == ORIGIN_ATTEMPTS:
+                    failures.append(origin)
+                else:
+                    time.sleep(10)
+        done.add(origin)
     if failures:
         raise RuntimeError(f"Failed origins: {failures}")
 
@@ -99,8 +115,17 @@ def real_devices(platform, builds, output):
         (row / "libraries.json").write_bytes(app.with_suffix(".json").read_bytes())
         uploaded = upload(app)
         for phone in phones if index == 0 else phones[:1]:
-            with connect(platform, *phone, uploaded) as collect:
-                journey(platform, row / phone[1], collect, phone)
+            done, failures = set(), []
+            # A session whose app stops answering is replaced once, keeping settled origins.
+            for attempt in range(SESSION_ATTEMPTS):
+                try:
+                    with connect(platform, *phone, uploaded) as collect:
+                        journey(platform, row / phone[1], collect, phone, done, failures)
+                    break
+                except TimeoutError as error:
+                    if attempt + 1 == SESSION_ATTEMPTS:
+                        raise
+                    print("Replacing device session:", error, flush=True)
 
 
 if __name__ == "__main__":
