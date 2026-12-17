@@ -1938,13 +1938,16 @@ dependencies = [
 name = "rama-tcp"
 version = "0.6.0"
 dependencies = [
+ "bitflags",
  "libc",
  "parking_lot 0.13.0",
  "pin-project-lite",
  "rama-core",
+ "rama-crypto",
  "rama-net",
  "rama-utils",
  "rand",
+ "slab",
  "tokio",
  "windows-sys 0.101.0",
 ]
