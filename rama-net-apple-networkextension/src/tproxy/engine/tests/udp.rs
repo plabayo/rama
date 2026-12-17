@@ -150,7 +150,7 @@ fn udp_bridge_delivers_server_datagram() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {
@@ -321,7 +321,7 @@ fn assert_udp_service_panic_runs_close_epilogue(flow_id: u64, panic_while_pollin
     install_close_capture();
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let service: TestUdpService = if panic_while_polling {
                 service_fn(|_flow: crate::UdpFlow| async move {
@@ -905,7 +905,7 @@ fn udp_huge_lifetime_and_idle_timeout_still_reach_close_epilogue() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -955,7 +955,7 @@ fn udp_max_lifetime_has_distinct_close_reason() {
     install_close_capture();
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -1003,7 +1003,7 @@ fn udp_activity_draining_handler(
 ) -> TestHandler {
     TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received_tx = received_tx.clone();
             FlowAction::Intercept {
@@ -1289,7 +1289,7 @@ fn udp_loopback_multi_peer_service_owned_egress() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let replies = replies_clone.clone();
             let notify_tx = notify_tx.clone();
@@ -1402,7 +1402,7 @@ fn udp_session_requests_client_read_demand() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {
@@ -1450,7 +1450,7 @@ fn udp_zero_length_datagram_from_client_reaches_service() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received = received_clone.clone();
             let notify_tx = notify_tx.clone();
@@ -1523,7 +1523,7 @@ fn udp_zero_length_datagram_from_egress_reaches_service() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received = received_clone.clone();
             let notify_tx = notify_tx.clone();
@@ -1627,7 +1627,7 @@ fn udp_send_with_no_peer_is_delivered_to_callback_with_none() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -1677,7 +1677,7 @@ fn udp_send_with_no_peer_is_delivered_to_callback_with_none() {
 fn udp_activate_after_engine_stop_is_safe_noop() {
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {
@@ -1720,7 +1720,7 @@ fn udp_activate_after_engine_stop_is_safe_noop() {
 fn udp_double_activate_is_safe_noop() {
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {
@@ -1764,7 +1764,7 @@ fn udp_large_datagram_near_max_payload_roundtrips() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received_tx = received_tx.clone();
             FlowAction::Intercept {
@@ -1841,7 +1841,7 @@ fn udp_send_preserves_ipv6_scope_id_through_engine_callback() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let scoped_peer = scoped_peer;
             FlowAction::Intercept {
@@ -1899,7 +1899,7 @@ fn udp_max_payload_charge_survives_bytes_clones_and_resumes_after_final_drop() {
     let (received_tx, received_rx) = std::sync::mpsc::sync_channel(1);
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received_tx = received_tx.clone();
             FlowAction::Intercept {
@@ -2043,7 +2043,7 @@ fn udp_drop_counts_attribute_each_rejected_datagram_to_its_cause() {
 fn recv_forever_handler() -> TestHandler {
     TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {
@@ -2185,7 +2185,7 @@ fn udp_count_full_resumes_only_after_recv_releases_a_slot() {
     let (received_tx, received_rx) = std::sync::mpsc::sync_channel(1);
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let start_rx = start_rx.clone();
             let received_tx = received_tx.clone();
@@ -2269,7 +2269,7 @@ fn udp_global_release_wakes_a_stalled_flow_with_an_empty_local_queue() {
     let (b_probe_tx, b_probe_rx) = std::sync::mpsc::channel();
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received_tx = if meta.flow_id == FLOW_A {
                 a_tx.clone()
@@ -2393,7 +2393,7 @@ fn udp_default_global_budget_bounds_many_flows_and_engine_stop_releases_queues()
     const DATAGRAMS_PER_FLOW: usize = 4;
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -2456,7 +2456,7 @@ fn udp_default_global_budget_bounds_many_flows_and_engine_stop_releases_queues()
 fn udp_service_panic_releases_retained_ingress_and_closes_demand() {
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {

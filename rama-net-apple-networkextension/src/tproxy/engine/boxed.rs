@@ -29,6 +29,7 @@ pub type BoxedDemandSink = Arc<dyn Fn() + Send + Sync + 'static>;
 type BoxedUdpDemandSink = Arc<dyn Fn(u64) + Send + Sync + 'static>;
 
 trait BoxedTransparentProxyEngineInner: Send + Sync + 'static {
+    fn rule_updates(&self) -> &super::rules::RuleUpdates;
     fn transparent_proxy_config(&self) -> TransparentProxyConfig;
     fn udp_idle_timeout_ms(&self) -> u64;
     fn udp_channel_capacity(&self) -> usize;
@@ -66,6 +67,10 @@ impl<H> BoxedTransparentProxyEngineInner for TransparentProxyEngine<H>
 where
     H: TransparentProxyHandler,
 {
+    fn rule_updates(&self) -> &super::rules::RuleUpdates {
+        &self.rule_updates
+    }
+
     fn transparent_proxy_config(&self) -> TransparentProxyConfig {
         self.transparent_proxy_config()
     }
@@ -171,6 +176,10 @@ where
 pub struct BoxedTransparentProxyEngine(Box<dyn BoxedTransparentProxyEngineInner>);
 
 impl BoxedTransparentProxyEngine {
+    pub(crate) fn install_rule_writer(&self, apply: super::rules::Apply) {
+        self.0.rule_updates().install(apply);
+    }
+
     pub fn transparent_proxy_config(&self) -> TransparentProxyConfig {
         self.0.transparent_proxy_config()
     }
@@ -236,6 +245,20 @@ impl BoxedTransparentProxyEngine {
             .notify_network_change(status, preferred_interface, flags);
     }
 
+    /// Permanently close network rule updates for this engine without stopping flows.
+    ///
+    /// The Swift provider calls this before waiting for outstanding engine borrows.
+    /// A borrowed [`Self::handle_app_message`] may itself be waiting for a settings
+    /// callback that cannot run during teardown. Closing updates wakes those callers
+    /// and rejects new requests with [`std::io::ErrorKind::NotConnected`].
+    ///
+    /// Safe to repeat. A change already submitted to Apple may still take effect.
+    /// If you own the engine outright, [`Self::stop`] already closes rule updates.
+    pub fn stop_rule_updates(&self) {
+        self.0.rule_updates().stop();
+    }
+
+    /// Stop the engine, including any pending rule updates, and consume the handle.
     pub fn stop(self, reason: i32) {
         self.0.stop_box(reason);
     }

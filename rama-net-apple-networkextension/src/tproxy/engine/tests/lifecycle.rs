@@ -448,7 +448,7 @@ fn tcp_egress_options_override_flows_from_handler_to_session() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -522,8 +522,8 @@ fn tcp_egress_options_none_handler_returns_none_at_session() {
 fn app_message_can_return_reply() {
     let engine = build_engine(TestHandler {
         app_message_handler: Arc::new(|message| (message == b"ping").then(|| b"pong".to_vec())),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

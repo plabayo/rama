@@ -52,7 +52,7 @@ fn intercept_flow_has_promote_handle_in_extensions() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -149,7 +149,7 @@ fn promote_layer_wraps_inner_service_and_into_passthrough_completes() {
                 service: wrapped.boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -243,7 +243,7 @@ fn handler_running_into_passthrough(
                 service: service.boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -559,7 +559,7 @@ fn engine_promote_callback_fires_at_most_once_under_concurrent_into_passthrough(
                 service: service.boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -667,7 +667,7 @@ fn engine_promote_ok_drains_inflight_bytes_then_emits_eof_to_service() {
                 service: service.boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -866,7 +866,7 @@ fn engine_promote_ok_drains_both_ingress_and_egress_for_bidirectional_service() 
                 service: service.boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

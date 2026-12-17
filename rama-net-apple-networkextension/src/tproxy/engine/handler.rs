@@ -51,16 +51,15 @@ where
     reason = "short-lived per-flow value; boxing would add a hot-path allocation"
 )]
 pub enum FlowAction<S> {
-    /// Let the flow reach its destination uninspected.
+    /// Forward both directions through the provider without inspecting traffic.
+    /// This consumes a live session and an egress socket. The UDP default.
+    /// See [UDP socket lifetime](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
+    Relay,
+    /// Hand the entire socket back to the kernel. The TCP default.
     ///
-    /// A TCP flow is declined, so the system sends it directly. A UDP flow is
-    /// relayed untouched by the engine, as set by
-    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`]; declining it to
-    /// the kernel instead can panic the kernel, see
-    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
-    ///
-    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`]: crate::tproxy::TransparentProxyEngineBuilder::with_udp_passthrough
-    Passthrough,
+    /// **Warning:** declining UDP can panic the kernel on affected Macs (including M5)
+    /// during replay of buffered datagrams. Prefer [Self::Relay] for UDP.
+    Decline,
     /// Claim the flow and close it with an error.
     ///
     /// For a UDP flow this ends the app's socket for every destination, not
@@ -115,7 +114,8 @@ pub trait TransparentProxyHandler: Clone + Send + Sync + 'static {
         None
     }
 
-    /// Decide what to do with an incoming TCP flow.
+    /// Decide what to do with an incoming TCP flow. Defaults to [`FlowAction::Decline`].
+    /// Choose [`FlowAction::Relay`] to forward through the provider's egress connection.
     ///
     /// # Async-correctness contract
     ///
@@ -144,7 +144,7 @@ pub trait TransparentProxyHandler: Clone + Send + Sync + 'static {
         >,
     > + Send
     + '_ {
-        std::future::ready(FlowAction::<NopSvc>::Passthrough)
+        std::future::ready(FlowAction::<NopSvc>::Decline)
     }
 
     /// Decide what to do with an incoming UDP flow.
@@ -179,15 +179,8 @@ pub trait TransparentProxyHandler: Clone + Send + Sync + 'static {
     /// The same async-correctness contract as
     /// [`Self::match_tcp_flow`] applies — see that method for details.
     ///
-    /// [`FlowAction::Passthrough`] (the default) relays the flow's datagrams
-    /// untouched with the engine's built-in relay, unless
-    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`] chose
-    /// [`UdpPassthrough::Decline`]. Blocking or closing a UDP flow ends the
-    /// app's socket; see
-    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
-    ///
-    /// [`TransparentProxyEngineBuilder::with_udp_passthrough`]: crate::tproxy::TransparentProxyEngineBuilder::with_udp_passthrough
-    /// [`UdpPassthrough::Decline`]: crate::tproxy::UdpPassthrough::Decline
+    /// Defaults to [`FlowAction::Relay`]. Declining UDP risks a kernel panic.
+    /// Blocking or closing ends the app's socket for every destination.
     fn match_udp_flow(
         &self,
         _scope: WeakScope,
@@ -195,7 +188,7 @@ pub trait TransparentProxyHandler: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = FlowAction<impl Service<UdpFlow, Output = (), Error = Infallible>>>
     + Send
     + '_ {
-        std::future::ready(FlowAction::<NopSvc>::Passthrough)
+        std::future::ready(FlowAction::<NopSvc>::Relay)
     }
 
     /// Notification that the system is about to sleep. This is a

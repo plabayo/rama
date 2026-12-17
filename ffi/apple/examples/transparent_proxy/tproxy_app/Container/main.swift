@@ -53,6 +53,7 @@ final class ContainerController: NSObject, NSApplicationDelegate, @unchecked Sen
     var rotateCAMenuItem: NSMenuItem?
     var installCAMenuItem: NSMenuItem?
     var clearCAMenuItem: NSMenuItem?
+    var ruleEditor: NSWindow?
     var pingProviderMenuItem: NSMenuItem?
     /// Toggle for the SSLKEYLOG sink baked into the MITM relay
     /// at engine-construction time. Flipping it while the proxy

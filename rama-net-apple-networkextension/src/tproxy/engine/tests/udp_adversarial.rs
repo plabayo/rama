@@ -102,7 +102,7 @@ fn run_one_scenario(seed: u32) -> Vec<Action> {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let received = received_clone.clone();
             let service_exited = service_exited_cb.clone();

@@ -47,8 +47,8 @@ impl TestHandler {
     pub(super) fn passthrough() -> Self {
         Self {
             app_message_handler: Arc::new(|_| None),
-            tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
-            udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+            tcp_matcher: Arc::new(|_| FlowAction::Decline),
+            udp_matcher: Arc::new(|_| FlowAction::Relay),
             tcp_egress_options: None,
             on_sleep: None,
             on_wake: None,

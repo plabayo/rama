@@ -92,6 +92,11 @@ extension ContainerController {
         pingProviderItem.target = self
         menu.addItem(pingProviderItem)
 
+        let rulesItem = NSMenuItem(
+            title: "Network Rules…", action: #selector(editNetworkRules(_:)), keyEquivalent: "")
+        rulesItem.target = self
+        menu.addItem(rulesItem)
+
         let verifyItem = NSMenuItem(
             title: "Verify Upstream Certificates",
             action: #selector(toggleUpstreamVerificationAction(_:)), keyEquivalent: "")

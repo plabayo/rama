@@ -56,6 +56,7 @@ use crate::{
 mod network_path;
 pub use network_path::{TransparentProxyNetworkPath, TransparentProxyNetworkStatus};
 
+pub(crate) mod rules;
 mod svc_context;
 pub use self::svc_context::TransparentProxyServiceContext;
 
@@ -94,8 +95,8 @@ mod promote;
 pub use self::promote::{Promote, PromoteError, PromoteHandle, PromoteLayer};
 
 mod passthrough;
+pub use self::passthrough::UdpPassthroughDropCounts;
 use self::passthrough::UdpPassthroughRelay;
-pub use self::passthrough::{UdpPassthrough, UdpPassthroughDropCounts};
 
 /// Default deadline for flow-handler decisions. Tuned via
 /// [`TransparentProxyEngineBuilder::with_decision_deadline`].
@@ -142,7 +143,7 @@ pub enum DecisionDeadlineAction {
     /// the flow through.
     Block,
     /// Let the flow pass through unintercepted (treats it like
-    /// [`FlowAction::Passthrough`]). Use when failing-open is preferable to
+    /// [`FlowAction::Decline`]). Use when failing-open is preferable to
     /// failing-closed for your deployment. For a UDP flow a missed deadline is
     /// a refusal, not a handler verdict: the flow is declined only when
     /// [`crate::tproxy::TransparentProxyConfig::udp_flow_refusal_action`] is also
@@ -207,7 +208,7 @@ pub struct UdpDropCounts {
     pub ingress_closed: u64,
     /// Service datagrams sent after their flow's callbacks were closed.
     pub egress_closed: u64,
-    /// Datagrams the [`UdpPassthrough::Relay`] relay dropped.
+    /// Datagrams the [`FlowAction::Relay`] relay dropped.
     pub passthrough_relay: UdpPassthroughDropCounts,
 }
 
@@ -310,6 +311,7 @@ pub struct TransparentProxyEngine<H> {
     /// Startup snapshot exported to Swift and used to derive matching bridge
     /// limits for the lifetime of this engine.
     transparent_proxy_config: crate::tproxy::TransparentProxyConfig,
+    rule_updates: rules::RuleUpdates,
     tcp_flow_buffer_size: usize,
     tcp_channel_capacity: usize,
     udp_channel_capacity: usize,
@@ -322,7 +324,6 @@ pub struct TransparentProxyEngine<H> {
     tcp_paused_drain_max_wait: Option<Duration>,
     udp_max_flow_lifetime: Option<Duration>,
     udp_idle_timeout: Option<Duration>,
-    udp_passthrough: UdpPassthrough,
     udp_passthrough_relay: UdpPassthroughRelay,
     decision_deadline: Duration,
     decision_deadline_action: DecisionDeadlineAction,
@@ -342,6 +343,16 @@ impl<H> TransparentProxyEngine<H>
 where
     H: TransparentProxyHandler,
 {
+    /// Replace all included and excluded network rules for this provider generation.
+    /// See [`crate::tproxy::TransparentProxyServiceContext::replace_network_rules`].
+    pub async fn replace_network_rules(
+        &self,
+        rules: Vec<crate::tproxy::TransparentProxyNetworkRule>,
+    ) -> std::io::Result<()> {
+        self.rule_updates.replace(rules).await
+    }
+
+    /// Immutable startup configuration, including the original rules.
     pub fn transparent_proxy_config(&self) -> crate::tproxy::TransparentProxyConfig {
         self.transparent_proxy_config.clone()
     }
@@ -473,14 +484,8 @@ where
 
         let weak_scope = WeakScope::from(scope);
         let handler = self.handler.clone();
-        // Worst-case time we let a user-supplied app-message handler
-        // run. Apple's `NETransparentProxyProvider` dispatches
-        // `handleAppMessage` synchronously on its provider queue; a
-        // hung handler would otherwise wedge the entire provider's
-        // message dispatch indefinitely. `app_message_deadline` is
-        // independent of `decision_deadline` so callers can tune
-        // them separately; `None` falls back to `decision_deadline`
-        // for backward-compat.
+        // The FFI caller blocks with an engine lease until this future resolves.
+        // Bound its wait independently of the flow decision deadline.
         let deadline = self.app_message_deadline.unwrap_or(self.decision_deadline);
         let message_len = message.len();
         match try_block_on_async_task(rt, async move {
@@ -671,13 +676,10 @@ where
         let udp_egress_dropped_closed = self.udp_egress_dropped_closed.clone();
         let udp_max_flow_lifetime = self.udp_max_flow_lifetime;
         let udp_idle_timeout = self.udp_idle_timeout;
-        let passthrough_relay = match self.udp_passthrough {
-            UdpPassthrough::Relay => Some(self.udp_passthrough_relay.clone()),
-            UdpPassthrough::Decline => None,
-        };
+        let passthrough_relay = self.udp_passthrough_relay.clone();
         let decision_deadline = self.decision_deadline;
         // The provider could not decide: a deadline or panic is a refusal, so
-        // its passthrough follows the UDP refusal action, not `udp_passthrough`.
+        // its passthrough follows the UDP refusal action.
         let decision_deadline_action = match self.decision_deadline_action {
             DecisionDeadlineAction::Passthrough if refusal_action == FlowRefusalAction::Block => {
                 DecisionDeadlineAction::Block
@@ -811,8 +813,6 @@ struct TcpSessionPendingData {
     /// First normalized terminal reason across both directions; used by the
     /// single per-flow Dial9 close event.
     flow_close_reason: CloseReasonCell,
-    /// Per-flow metadata inserted into `TcpFlow` extensions at activate.
-    meta: TransparentProxyFlowMeta,
     /// Flow scope, observed only: the service task holds it, so a session kept without
     /// activation never holds up an engine stop.
     flow_scope: WeakScope,
@@ -879,8 +879,8 @@ pub fn tcp_egress_reporting_enabled() -> bool {
 }
 
 pub struct TransparentProxyTcpSession {
-    /// Retained beyond activation so asynchronous diagnostics keep their join key.
-    diagnostic_meta: Arc<TransparentProxyFlowMeta>,
+    /// Shared by the activated flow, close task and asynchronous diagnostics.
+    meta: Arc<TransparentProxyFlowMeta>,
     // ingress data path
     //
     // Shared with `promote::PromoteRegistry` so the promote fire
@@ -929,13 +929,13 @@ pub struct TransparentProxyTcpSession {
 impl TransparentProxyTcpSession {
     /// Stable Rust flow identifier, including after activation or cancellation.
     pub fn flow_id(&self) -> u64 {
-        self.diagnostic_meta.flow_id
+        self.meta.flow_id
     }
 
     /// Log a Swift establishment snapshot at the same level/privacy as closure.
     /// This observes metadata only and remains valid after cancellation.
     pub fn report_egress(&self, report: &TcpEgressReport<'_>) {
-        let meta = &self.diagnostic_meta;
+        let meta = &self.meta;
         tracing::info!(
             target: "rama_apple_ne::tproxy",
             flow_id = meta.flow_id,
@@ -1232,7 +1232,6 @@ impl TransparentProxyTcpSession {
             ingress_close_reason,
             egress_close_reason,
             flow_close_reason,
-            meta,
             flow_scope,
             rt_handle,
             egress_connect_options: _,
@@ -1240,8 +1239,7 @@ impl TransparentProxyTcpSession {
 
         let paused_drain_wait =
             tcp_paused_drain_max_wait.unwrap_or(DEFAULT_TCP_PAUSED_DRAIN_MAX_WAIT);
-        let remote_target = meta.remote_target();
-        let meta_arc = Arc::new(meta);
+        let remote_target = self.meta.remote_target();
 
         // ── ingress stream ──
         // read = client→service channel; write = service→client sink.
@@ -1267,7 +1265,7 @@ impl TransparentProxyTcpSession {
         let ingress_stream = TcpFlow::new(ingress_inner, Some(flow_scope.clone_weak()));
         // the flow runs in its scope, as inputs of the TCP and QUIC servers do
         attach_scope(ingress_stream.extensions(), &flow_scope);
-        ingress_stream.extensions().insert_arc(meta_arc);
+        ingress_stream.extensions().insert_arc(self.meta.clone());
         if let Some(remote) = remote_target {
             ingress_stream.extensions().insert(remote);
         }
@@ -1493,8 +1491,11 @@ where
     let flow_protocol = meta.protocol;
     #[cfg(feature = "dial9")]
     let flow_source_pid = meta.source_app_pid;
-    let decision =
-        tokio::time::timeout(decision_deadline, handler.match_tcp_flow(weak_scope, meta)).await;
+    let decision = tokio::time::timeout(
+        decision_deadline,
+        handler.match_tcp_flow(weak_scope.clone(), meta.clone()),
+    )
+    .await;
     drop(decision_permit);
     let Ok(flow_action) = decision else {
         emit_decision_deadline_event(
@@ -1517,9 +1518,22 @@ where
     };
 
     let (service, mut meta) = match flow_action {
-        FlowAction::Intercept { service, meta } => (service, meta),
+        FlowAction::Intercept { service, meta } => (Either::A(service), meta),
+        FlowAction::Relay => {
+            let relay =
+                rama_core::service::service_fn(move |bridge: BridgeIo<TcpFlow, NwTcpStream>| {
+                    let forward = rama_net::proxy::IoForwardService::new(weak_scope.clone());
+                    async move {
+                        if let Err(error) = forward.serve(bridge).await {
+                            tracing::debug!(flow_id, ?error, "TCP relay ended");
+                        }
+                        Ok::<_, std::convert::Infallible>(())
+                    }
+                });
+            (Either::B(relay), meta)
+        }
         FlowAction::Blocked => return SessionFlowAction::Blocked,
-        FlowAction::Passthrough => return SessionFlowAction::Passthrough,
+        FlowAction::Decline => return SessionFlowAction::Passthrough,
     };
     meta.intercept_decision = Some(crate::tproxy::types::TransparentProxyFlowAction::Intercept);
 
@@ -1578,8 +1592,8 @@ where
     //
     // Spawned on the held flow scope, which goes through `rama_core::rt::spawn`: with the
     // `dial9` feature on, this long-lived per-flow task gets wake-event tracking.
-    let diagnostic_meta = Arc::new(meta.clone());
-    let meta_for_close = diagnostic_meta.clone();
+    let meta = Arc::new(meta);
+    let meta_for_close = meta.clone();
     let counters_for_close = byte_counters.clone();
     let ingress_reason_cell = ingress_close_reason.clone();
     let egress_reason_cell = egress_close_reason.clone();
@@ -1805,14 +1819,13 @@ where
         ingress_close_reason,
         egress_close_reason,
         flow_close_reason,
-        meta,
         flow_scope: flow_scope.clone_weak(),
         rt_handle,
         egress_connect_options,
     };
 
     SessionFlowAction::Intercept(TransparentProxyTcpSession {
-        diagnostic_meta,
+        meta,
         client_tx: client_tx_shared,
         saw_client_bytes: false,
         saw_server_bytes: false,
@@ -2104,7 +2117,7 @@ async fn new_udp_session_flow_action<OnDatagram, OnClosed, OnDemand, H>(
     udp_egress_dropped_closed: Arc<AtomicU64>,
     udp_max_flow_lifetime: Option<Duration>,
     udp_idle_timeout: Option<Duration>,
-    passthrough_relay: Option<UdpPassthroughRelay>,
+    passthrough_relay: UdpPassthroughRelay,
     decision_deadline: Duration,
     decision_deadline_action: DecisionDeadlineAction,
     decision_permit: DecisionPermit,
@@ -2128,10 +2141,11 @@ where
         .and_then(|lifetime| tokio::time::Instant::now().checked_add(lifetime));
     #[cfg(feature = "dial9")]
     let flow_source_pid = meta.source_app_pid;
-    // A passthrough verdict carries no meta, so the relay keeps its own copy.
-    let passthrough_relay = passthrough_relay.map(|relay| (relay, meta.clone()));
-    let decision =
-        tokio::time::timeout(decision_deadline, handler.match_udp_flow(scope, meta)).await;
+    let decision = tokio::time::timeout(
+        decision_deadline,
+        handler.match_udp_flow(scope, meta.clone()),
+    )
+    .await;
     drop(decision_permit);
     let Ok(flow_action) = decision else {
         emit_decision_deadline_event(
@@ -2155,13 +2169,8 @@ where
     let (service, mut meta) = match flow_action {
         FlowAction::Intercept { service, meta } => (Either::A(service), meta),
         FlowAction::Blocked => return SessionFlowAction::Blocked,
-        FlowAction::Passthrough => {
-            let Some((relay, meta)) = passthrough_relay else {
-                return SessionFlowAction::Passthrough;
-            };
-            tracing::debug!(flow_id, "udp passthrough relayed by the engine");
-            (Either::B(relay), meta)
-        }
+        FlowAction::Decline => return SessionFlowAction::Passthrough,
+        FlowAction::Relay => (Either::B(passthrough_relay), meta),
     };
     meta.intercept_decision = Some(crate::tproxy::types::TransparentProxyFlowAction::Intercept);
 
@@ -2642,6 +2651,7 @@ impl<H> TransparentProxyEngine<H> {
             return;
         };
 
+        self.rule_updates.stop();
         tracing::info!(reason, "transparent proxy engine stopping");
         // Unlink deferred releases even if a wedged runtime never polls its
         // coordinator's shutdown branch. Late retained payload drops stay inert.

@@ -303,6 +303,16 @@ final class ProviderStaticHelperTests: XCTestCase {
             flowRefusalPassthrough: defaultFlowRefusalPassthrough)
     }
 
+    func testReplacementRejectsEntireBatchOnInvalidExclusion() {
+        let valid = tcpRule(remotePort: 443)
+        let invalid = tcpRule(remoteNetwork: "127.0.0.1", remotePrefix: 33, exclude: true)
+        XCTAssertThrowsError(try RamaTransparentProxyProvider.replacementSettings(
+            from: config([valid, invalid])))
+        XCTAssertThrowsError(try RamaTransparentProxyProvider.replacementSettings(
+            from: config([tcpRule(remotePort: 53)])))
+        XCTAssertNoThrow(try RamaTransparentProxyProvider.replacementSettings(from: config([valid])))
+    }
+
     func testBuildNetworkSettingsEmptyRules() {
         let settings = RamaTransparentProxyProvider.buildNetworkSettings(
             from: config([]))
