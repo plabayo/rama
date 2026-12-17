@@ -641,7 +641,7 @@ base64 = { workspace = true, optional = true, default-features = true }
 bytes = { workspace = true, features = ["std"], optional = true }
 pin-project-lite = { workspace = true, optional = true }
 rama-core = { workspace = true }
-rama-crypto = { workspace = true, optional = true }
+rama-crypto = { workspace = true, optional = true, features = ["pki"] }
 rama-dns = { workspace = true, optional = true }
 rama-fastcgi = { workspace = true, optional = true }
 rama-grpc = { workspace = true, optional = true, features = [
