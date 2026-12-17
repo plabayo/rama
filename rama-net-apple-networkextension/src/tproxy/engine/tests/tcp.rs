@@ -48,7 +48,7 @@ fn tcp_bridge_delivers_server_bytes() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -100,7 +100,7 @@ fn tcp_bridge_bounds_each_server_callback_to_exported_write_pump_cap() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -161,7 +161,7 @@ fn tcp_cancel_many_idle_sessions_suppresses_callbacks_and_stops_fast() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -241,7 +241,7 @@ fn tcp_cancel_after_activate_suppresses_close_callback_to_prevent_uaf() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -338,7 +338,7 @@ fn tcp_on_client_eof_drains_response_and_fires_close() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -399,7 +399,7 @@ fn tcp_on_client_bytes_signals_paused_when_ingress_channel_full() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -462,7 +462,7 @@ fn tcp_demand_callback_fires_after_ingress_channel_drains() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -516,7 +516,7 @@ fn tcp_bridge_write_failure_closes_ingress_channel() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -568,7 +568,7 @@ fn tcp_on_bytes_signals_closed_after_session_cancel() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -626,7 +626,7 @@ fn tcp_bridge_idle_timeout_unwinds_session() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -681,7 +681,7 @@ fn tcp_bridge_observes_per_flow_shutdown_via_session_cancel() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -740,7 +740,7 @@ fn tcp_cancel_after_activate_still_emits_close_telemetry() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -793,7 +793,7 @@ fn tcp_engine_stop_before_activate_emits_exactly_one_shutdown_close() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -845,7 +845,7 @@ fn assert_tcp_service_panic_runs_close_epilogue(flow_id: u64, panic_while_pollin
             };
             FlowAction::Intercept { meta, service }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1038,7 +1038,7 @@ fn tcp_client_eof_after_server_bytes_keeps_egress_alive() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1088,7 +1088,7 @@ fn tcp_client_eof_before_activate_with_no_bytes_fast_cancels() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1165,7 +1165,7 @@ fn tcp_client_eof_after_activate_with_no_bytes_half_closes() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1294,7 +1294,7 @@ fn terminal_state_at_close_with(
             meta,
             service: service.clone(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1357,7 +1357,7 @@ fn an_egress_end_before_activate_reaches_the_service() {
                 meta,
                 service: service.clone(),
             }),
-            udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+            udp_matcher: Arc::new(|_| FlowAction::Relay),
             tcp_egress_options: None,
             on_sleep: None,
             on_wake: None,
@@ -1425,7 +1425,7 @@ fn engine_stop_publishes_cancellation_inside_both_close_callbacks() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1646,7 +1646,7 @@ fn a_retained_pending_session_does_not_hold_the_engine_stop() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

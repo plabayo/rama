@@ -1250,6 +1250,80 @@ const _: () = {
     assert!(size_of::<PromoteConfirmStatus>() == 1);
 };
 
+/// Callback ownership for the exported `transparent_proxy_ffi!` macro.
+/// Public so the macro can expand in downstream crates. The callbacks
+/// are independent of the lifetime of the engine handle.
+#[doc(hidden)]
+pub struct RuleWriter {
+    context: *mut c_void,
+    apply: unsafe extern "C" fn(*mut c_void, *const TransparentProxyConfig, *mut c_void),
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+// SAFETY: the registration contract requires thread-safe Swift callbacks and context.
+unsafe impl Send for RuleWriter {}
+// SAFETY: the context is immutable and shared until the last writer drops.
+unsafe impl Sync for RuleWriter {}
+
+impl Drop for RuleWriter {
+    fn drop(&mut self) {
+        // SAFETY: registration transferred a single retain to this writer.
+        unsafe { (self.release)(self.context) }
+    }
+}
+
+type RuleCompletion = crate::tproxy::engine::rules::Completion;
+
+impl RuleWriter {
+    /// # Safety
+    /// Context must be retained for use on any thread until release. Apply
+    /// must copy borrowed config synchronously and complete exactly once.
+    pub unsafe fn install(
+        engine: &tproxy::BoxedTransparentProxyEngine,
+        context: *mut c_void,
+        apply: unsafe extern "C" fn(*mut c_void, *const TransparentProxyConfig, *mut c_void),
+        release: unsafe extern "C" fn(*mut c_void),
+    ) {
+        let writer = Self {
+            context,
+            apply,
+            release,
+        };
+        let mut startup = engine.transparent_proxy_config();
+        startup.set_rules(Vec::new());
+        engine.install_rule_writer(std::sync::Arc::new(move |rules, done| {
+            let config = TransparentProxyConfig::from_rust_type(&startup.clone().with_rules(rules));
+            writer.submit(config, done);
+        }));
+    }
+
+    fn submit(&self, config: TransparentProxyConfig, done: RuleCompletion) {
+        let token = Box::into_raw(Box::new(done)).cast();
+        // SAFETY: Swift borrows config only during apply and owns the completion
+        // token until it calls complete, including on synchronous rejection.
+        unsafe { (self.apply)(self.context, &raw const config, token) };
+        // SAFETY: the synchronous borrow has ended and submit owns all fields.
+        unsafe { config.free() };
+    }
+
+    /// # Safety
+    /// Token must be consumed once. Error is null or a valid C string for this call.
+    pub unsafe fn complete(token: *mut c_void, error: *const c_char) {
+        // SAFETY: token originates from submit and is returned exactly once.
+        let done = unsafe { Box::from_raw(token.cast::<RuleCompletion>()) };
+        let result = if error.is_null() {
+            Ok(())
+        } else {
+            // SAFETY: the caller keeps the NUL-terminated string alive for this call.
+            let message = unsafe { std::ffi::CStr::from_ptr(error) };
+            Err(std::io::Error::other(
+                message.to_string_lossy().into_owned(),
+            ))
+        };
+        done(result);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{net::IpAddr, num::NonZeroU32, ptr};

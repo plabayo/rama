@@ -140,6 +140,47 @@ const _: () = {
 #[macro_export]
 macro_rules! __transparent_proxy_ffi_emit {
     (($init:expr), ($engine_builder:expr)) => {
+        /// # Safety
+        /// A live engine and a retained thread-safe context are required. Apply
+        /// borrows the config during the call and must complete its token once.
+        // SAFETY: unique symbol per transparent_proxy_ffi expansion.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_install_rule_writer(
+            engine: *mut RamaTransparentProxyEngine,
+            context: *mut ::std::ffi::c_void,
+            apply: unsafe extern "C" fn(*mut ::std::ffi::c_void, *const RamaTransparentProxyConfig, *mut ::std::ffi::c_void),
+            release: unsafe extern "C" fn(*mut ::std::ffi::c_void),
+        ) {
+            // SAFETY: registration and engine lifetime are guaranteed by the caller.
+            let engine = unsafe { &*engine };
+            // SAFETY: Swift transfers the retained context under the contract above.
+            unsafe { $crate::ffi::tproxy::RuleWriter::install(engine, context, apply, release) }
+        }
+
+        /// # Safety
+        /// The engine must be live. This shared operation can race readers
+        /// and registration, and must precede the exclusive stop operation.
+        // SAFETY: unique symbol per transparent_proxy_ffi expansion.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_stop_rule_updates(
+            engine: *mut RamaTransparentProxyEngine,
+        ) {
+            // SAFETY: the caller holds a live engine under the shared reader contract.
+            unsafe { &*engine }.stop_rule_updates();
+        }
+
+        /// # Safety
+        /// Complete one outstanding token exactly once. Error is null on success
+        /// or a NUL-terminated string borrowed for this call.
+        // SAFETY: unique symbol per transparent_proxy_ffi expansion.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rama_transparent_proxy_complete_rule_update(
+            token: *mut ::std::ffi::c_void, error: *const ::std::ffi::c_char,
+        ) {
+            // SAFETY: caller provides a live single-use token and optional string.
+            unsafe { $crate::ffi::tproxy::RuleWriter::complete(token, error) }
+        }
+
         pub type RamaTransparentProxyEngine = $crate::tproxy::BoxedTransparentProxyEngine;
         pub type RamaTransparentProxyTcpSession = $crate::tproxy::TransparentProxyTcpSession;
         pub type RamaTransparentProxyUdpSession = $crate::tproxy::TransparentProxyUdpSession;

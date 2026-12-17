@@ -104,10 +104,21 @@ final class CoreEdgeCaseTests: XCTestCase {
 
     // MARK: - handleAppMessage in various engine states
 
+    private func sendMessage(_ core: TransparentProxyCore, _ data: Data) -> Data? {
+        let completed = expectation(description: "app message reply")
+        var response: Data?
+        core.handleAppMessage(data) { reply in
+            response = reply
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 2)
+        return response
+    }
+
     func testHandleAppMessageBeforeEngineAttached() {
         let core = TransparentProxyCore()
         // No `attachEngine` call — engine is nil.
-        let reply = core.handleAppMessage(Data("ping".utf8))
+        let reply = sendMessage(core, Data("ping".utf8))
         XCTAssertNil(reply, "handleAppMessage with no engine must short-circuit to nil")
     }
 
@@ -115,7 +126,7 @@ final class CoreEdgeCaseTests: XCTestCase {
         let core = TransparentProxyCore()
         core.attachEngine(makeEngine())
         core.detachEngine(reason: 0)
-        let reply = core.handleAppMessage(Data("ping".utf8))
+        let reply = sendMessage(core, Data("ping".utf8))
         XCTAssertNil(
             reply, "handleAppMessage after detachEngine must short-circuit to nil"
         )
@@ -130,7 +141,7 @@ final class CoreEdgeCaseTests: XCTestCase {
         // exercised end-to-end. The point isn't the reply content
         // (the demo's policy) but that the route doesn't crash and
         // returns a `Data` shape consistent with `nil = no reply`.
-        let reply = core.handleAppMessage(Data("ping".utf8))
+        let reply = sendMessage(core, Data("ping".utf8))
         // Either nil or non-nil is acceptable — we're testing the
         // routing, not the demo handler's choice. What we check is
         // that no exception was raised.
@@ -825,7 +836,7 @@ final class CoreEdgeCaseTests: XCTestCase {
         let core = TransparentProxyCore()
         core.attachEngine(makeEngine())
         defer { core.detachEngine(reason: 0) }
-        _ = core.handleAppMessage(Data())
+        _ = sendMessage(core, Data())
     }
 
     // MARK: - State transition after detachEngine
@@ -990,7 +1001,7 @@ final class CoreEdgeCaseTests: XCTestCase {
         // After cleanup, handleAppMessage must short-circuit (no
         // engine attached) and not crash.
         XCTAssertNil(
-            core.handleAppMessage(Data("ping".utf8)),
+            sendMessage(core, Data("ping".utf8)),
             "handleAppMessage after failed-startup teardown must return nil"
         )
 

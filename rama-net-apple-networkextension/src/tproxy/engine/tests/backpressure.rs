@@ -50,7 +50,7 @@ fn tcp_byte_stream_preserved_under_ingress_backpressure() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -138,7 +138,7 @@ fn tcp_byte_stream_preserved_under_egress_backpressure() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -234,7 +234,7 @@ fn tcp_ingress_resumes_via_read_demand_at_capacity_one() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

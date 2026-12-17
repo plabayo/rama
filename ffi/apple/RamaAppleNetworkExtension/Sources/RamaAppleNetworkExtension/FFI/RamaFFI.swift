@@ -614,33 +614,72 @@ private final class EngineLifetimeGate {
         return body(p)
     }
 
-    func stop(reason: Int32) {
+    private func drain() -> OpaquePointer? {
         condition.lock()
         let p = enginePtr
         enginePtr = nil
+        condition.unlock()
+
+        // A message reader may be awaiting a settings callback that cannot
+        // re-enter the provider lifecycle while detach holds its lock.
+        // Do not release Swift objects under the gate.
+        if let p { rama_transparent_proxy_stop_rule_updates(p) }
+
+        condition.lock()
         while readers > 0 {
             condition.wait()
         }
         condition.unlock()
+        return p
+    }
 
-        if let p {
+    func stop(reason: Int32) {
+        if let p = drain() {
             rama_transparent_proxy_engine_stop(p, reason)
         }
     }
 
     func freeIfStillOwned() {
-        condition.lock()
-        let p = enginePtr
-        enginePtr = nil
-        while readers > 0 {
-            condition.wait()
-        }
-        condition.unlock()
-
-        if let p {
+        if let p = drain() {
             rama_transparent_proxy_engine_free(p)
         }
     }
+}
+
+/// The Rust engine retains this writer until stop. Never capture the provider strongly.
+final class NetworkRuleWriter: Sendable {
+    typealias Apply = @Sendable ([RamaTransparentProxyRuleBridge], RuleUpdateCompletion) -> Void
+    let apply: Apply
+
+    init(_ apply: @escaping Apply) {
+        self.apply = apply
+    }
+}
+
+/// Single-use Rust completion independent of the lifetime of the engine handle.
+final class RuleUpdateCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: UnsafeMutableRawPointer?
+
+    init(_ token: UnsafeMutableRawPointer) {
+        self.token = token
+    }
+
+    func finish(_ error: String? = nil) {
+        let pending = lock.withLock {
+            let pending = token
+            token = nil
+            return pending
+        }
+        guard let pending else { return }
+        if let error {
+            error.withCString { rama_transparent_proxy_complete_rule_update(pending, $0) }
+        } else {
+            rama_transparent_proxy_complete_rule_update(pending, nil)
+        }
+    }
+
+    deinit { finish("provider dropped settings completion") }
 }
 
 final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
@@ -689,6 +728,48 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
         }
     }
 
+    private static func copyRules(_ out: RamaTransparentProxyConfig) -> [RamaTransparentProxyRuleBridge] {
+        var rules: [RamaTransparentProxyRuleBridge] = []
+        if let ptr = out.rules, out.rules_len > 0 {
+            let buffer: UnsafeBufferPointer<RamaTransparentProxyNetworkRule> =
+                UnsafeBufferPointer(start: ptr, count: Int(out.rules_len))
+            for cRule in buffer {
+                rules.append(
+                    RamaTransparentProxyRuleBridge(
+                        remoteNetwork: stringFromUtf8(
+                            cRule.remote_network_utf8,
+                            Int(cRule.remote_network_utf8_len)
+                        ),
+                        remotePrefix: cRule.remote_prefix_is_set ? cRule.remote_prefix : nil,
+                        remotePort: cRule.remote_port_is_set ? cRule.remote_port : nil,
+                        localNetwork: stringFromUtf8(
+                            cRule.local_network_utf8,
+                            Int(cRule.local_network_utf8_len)
+                        ),
+                        localPrefix: cRule.local_prefix_is_set ? cRule.local_prefix : nil,
+                        protocolRaw: cRule.protocol,
+                        exclude: cRule.exclude
+                    )
+                )
+            }
+        }
+
+        return rules
+    }
+
+    func installRuleWriter(_ writer: NetworkRuleWriter) {
+        lifetime.withEngine(default: ()) { engine in
+            rama_transparent_proxy_install_rule_writer(
+                engine, Unmanaged.passRetained(writer).toOpaque(),
+                { context, config, token in
+                    let writer = Unmanaged<NetworkRuleWriter>.fromOpaque(context).takeUnretainedValue()
+                    let rules = RamaTransparentProxyEngineHandle.copyRules(config.pointee)
+                    writer.apply(rules, RuleUpdateCompletion(token))
+                },
+                { context in Unmanaged<NetworkRuleWriter>.fromOpaque(context).release() })
+        }
+    }
+
     func config() -> RamaTransparentProxyConfigBridge? {
         lifetime.withEngine(default: Optional<RamaTransparentProxyConfigBridge>.none) {
             p -> RamaTransparentProxyConfigBridge? in
@@ -704,30 +785,7 @@ final class RamaTransparentProxyEngineHandle: @unchecked Sendable {
                 return nil
             }
 
-            var rules: [RamaTransparentProxyRuleBridge] = []
-            if let ptr = out.rules, out.rules_len > 0 {
-                let buffer: UnsafeBufferPointer<RamaTransparentProxyNetworkRule> =
-                    UnsafeBufferPointer(start: ptr, count: Int(out.rules_len))
-                for cRule in buffer {
-                    rules.append(
-                        RamaTransparentProxyRuleBridge(
-                            remoteNetwork: stringFromUtf8(
-                                cRule.remote_network_utf8,
-                                Int(cRule.remote_network_utf8_len)
-                            ),
-                            remotePrefix: cRule.remote_prefix_is_set ? cRule.remote_prefix : nil,
-                            remotePort: cRule.remote_port_is_set ? cRule.remote_port : nil,
-                            localNetwork: stringFromUtf8(
-                                cRule.local_network_utf8,
-                                Int(cRule.local_network_utf8_len)
-                            ),
-                            localPrefix: cRule.local_prefix_is_set ? cRule.local_prefix : nil,
-                            protocolRaw: cRule.protocol,
-                            exclude: cRule.exclude
-                        )
-                    )
-                }
-            }
+            let rules = Self.copyRules(out)
 
             return RamaTransparentProxyConfigBridge(
                 tunnelRemoteAddress: tunnelRemoteAddress,

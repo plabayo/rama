@@ -26,7 +26,7 @@ use rama::{
                 TransparentProxyEngine, TransparentProxyEngineBuilder, TransparentProxyFlowAction,
                 TransparentProxyFlowMeta, TransparentProxyHandler, TransparentProxyHandlerFactory,
                 TransparentProxyNetworkRule, TransparentProxyRuleProtocol,
-                TransparentProxyServiceContext, UdpPassthrough,
+                TransparentProxyServiceContext,
             },
         },
     },
@@ -49,6 +49,7 @@ mod dial9;
 mod http;
 mod policy;
 mod quic;
+mod rules;
 mod state;
 mod tcp;
 mod tls;
@@ -367,9 +368,6 @@ impl DemoConfiguredEngineBuilder {
                 .maybe_with_udp_write_pump_max_pending_bytes(
                     config.udp_write_pump_max_pending_bytes,
                 );
-            if config.udp_passthrough_decline {
-                self.inner = self.inner.with_udp_passthrough(UdpPassthrough::Decline);
-            }
         }
         self.inner = self.inner.maybe_with_opaque_config(opaque_config);
         self
@@ -384,10 +382,11 @@ impl DemoConfiguredEngineBuilder {
 
 #[derive(Clone)]
 struct DemoTransparentProxyHandler {
-    config: TransparentProxyConfig,
+    rules: Arc<rules::Editor>,
     concurrency_limiter: Arc<concurrency::ConcurrencyLimiter>,
     tcp_mitm_service: tcp::DemoTcpMitmService,
     udp_service: rama::service::BoxService<apple_ne::UdpFlow, (), Infallible>,
+    udp_passthrough_decline: bool,
     udp_passthrough_ports: Arc<[u16]>,
     udp_blocked_endpoints: Arc<[HostWithPort]>,
     udp_policy_scope: UdpPolicyScope,
@@ -403,6 +402,7 @@ struct DemoTransparentProxyHandler {
 #[derive(Debug, Deserialize)]
 struct AppMessageRequest {
     op: Option<String>,
+    rules: Option<Vec<rules::Row>>,
     sent_at: Option<String>,
     source: Option<String>,
 }
@@ -481,7 +481,7 @@ impl DemoTransparentProxyHandler {
             // CGNAT) at the kernel level: they take the default route untouched
             // and are never diverted to the provider. Prefer this zero-cost
             // tier for whole destination ranges; per-flow decisions return
-            // `Passthrough` from the handler instead.
+            // `Decline` or `Relay` from the handler instead.
             // Loopback is intentionally left handled.
             .with_exclude_ip_scopes(IpScopes::LOCAL.difference(IpScopes::LOOPBACK));
         if let Some(max_view_bytes) = demo_config.tcp_payload_view_max_bytes {
@@ -492,10 +492,11 @@ impl DemoTransparentProxyHandler {
         }
 
         Ok(Self {
-            config: proxy_config,
+            rules: Arc::new(rules::Editor::new(ctx, proxy_config)),
             concurrency_limiter,
             tcp_mitm_service,
             udp_service,
+            udp_passthrough_decline: demo_config.udp_passthrough_decline,
             udp_passthrough_ports,
             udp_blocked_endpoints,
             udp_policy_scope,
@@ -512,7 +513,7 @@ impl DemoTransparentProxyHandler {
 
 impl TransparentProxyHandler for DemoTransparentProxyHandler {
     fn transparent_proxy_config(&self) -> TransparentProxyConfig {
-        self.config.clone()
+        self.rules.startup_config().clone()
     }
 
     fn egress_tcp_connect_options(
@@ -551,9 +552,12 @@ impl TransparentProxyHandler for DemoTransparentProxyHandler {
             return None;
         };
 
-        // The provider-message channel is reserved for the simple ping demo.
-        // Richer commands (settings updates, CA install/uninstall) are
-        // exposed as typed XPC routes — see `demo_xpc_server.rs`.
+        match op {
+            "get-rules" => return self.rules.snapshot(),
+            "replace-rules" => return self.rules.replace(request.rules?).await,
+            _ => {}
+        }
+
         if op == "ping" {
             let reply = AppMessageReply {
                 op: "pong",
@@ -632,11 +636,11 @@ impl TransparentProxyHandler for DemoTransparentProxyHandler {
                             bundle_identifier,
                             "transparent proxy tcp concurrency admission rejected flow; passing through"
                         );
-                        FlowAction::Passthrough
+                        FlowAction::Decline
                     }
                 }
             }
-            TransparentProxyFlowAction::Passthrough => FlowAction::Passthrough,
+            TransparentProxyFlowAction::Passthrough => FlowAction::Decline,
             TransparentProxyFlowAction::Blocked => FlowAction::Blocked,
         })
     }
@@ -685,7 +689,13 @@ impl TransparentProxyHandler for DemoTransparentProxyHandler {
                 service: udp_service,
                 meta,
             },
-            TransparentProxyFlowAction::Passthrough => FlowAction::Passthrough,
+            TransparentProxyFlowAction::Passthrough => {
+                if self.udp_passthrough_decline {
+                    FlowAction::Decline
+                } else {
+                    FlowAction::Relay
+                }
+            }
             TransparentProxyFlowAction::Blocked => FlowAction::Blocked,
         })
     }

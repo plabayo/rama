@@ -850,6 +850,48 @@ private final class ProviderStartCompletion: @unchecked Sendable {
     }
 }
 
+/// The engine owns its writer. Keep only a weak link back to the provider.
+/// Generation admission protects settings submission against concurrent detach.
+private final class RuleTarget: @unchecked Sendable {
+    private weak var provider: RamaTransparentProxyProvider?
+    private let generation: UInt64
+    private let startup: RamaTransparentProxyConfigBridge
+
+    init(_ provider: RamaTransparentProxyProvider, generation: UInt64,
+         startup: RamaTransparentProxyConfigBridge) {
+        self.provider = provider
+        self.generation = generation
+        self.startup = startup
+    }
+
+    func apply(_ rules: [RamaTransparentProxyRuleBridge], _ done: RuleUpdateCompletion) {
+        guard let provider else {
+            done.finish("provider released")
+            return
+        }
+        let core = provider.core
+        var replacement = startup
+        replacement.rules = rules
+        do {
+            let settings = try RamaTransparentProxyProvider.replacementSettings(from: replacement)
+            let admitted = core.withActiveEngineGeneration(generation) {
+                provider.setTunnelNetworkSettings(settings) { [generation] error in
+                    // Even a synchronous completion must leave the admission
+                    // lease before checking the generation again.
+                    let message = error.map { String(describing: $0 as NSError) }
+                    DispatchQueue.global().async {
+                        let current = core.withActiveEngineGeneration(generation) {}
+                        done.finish(current ? message : "provider stopped or replaced")
+                    }
+                }
+            }
+            if !admitted { done.finish("provider stopped or replaced") }
+        } catch {
+            done.finish(error.localizedDescription)
+        }
+    }
+}
+
 public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
     /// The Apple-framework-free state machine, engine handle, and
     /// per-flow registration maps live here. This subclass exists
@@ -952,7 +994,8 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
         )
 
         let completion = ProviderStartCompletion(completionHandler)
-        setTunnelNetworkSettings(settings) { [core, completion] error in
+        let target = RuleTarget(self, generation: engineGeneration, startup: startup)
+        setTunnelNetworkSettings(settings) { [weak engine, core, completion] error in
             if let error {
                 if core.detachEngine(ifGeneration: engineGeneration, reason: 0) {
                     core.logLifecycleError("setTunnelNetworkSettings error: \(error)")
@@ -964,6 +1007,9 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
                 }
                 return
             }
+            engine?.installRuleWriter(NetworkRuleWriter { rules, done in
+                DispatchQueue.global().async { target.apply(rules, done) }
+            })
             Self.completeStartAfterSettingsSuccess(
                 core: core,
                 engineGeneration: engineGeneration
@@ -1009,7 +1055,7 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)? = nil
     ) {
-        completionHandler?(core.handleAppMessage(messageData))
+        core.handleAppMessage(messageData, completionHandler: completionHandler)
     }
 
     public override func sleep(completionHandler: @escaping () -> Void) {
@@ -1109,6 +1155,28 @@ public final class RamaTransparentProxyProvider: NETransparentProxyProvider {
                 + "initial_remote=\(remoteEndpoint?.description ?? "<unsupported-or-missing>")"
         )
         return callbackReturn
+    }
+
+    /// A live update must never silently omit an invalid exclusion or inclusion.
+    internal static func replacementSettings(from config: RamaTransparentProxyConfigBridge)
+        throws -> NETransparentProxyNetworkSettings
+    {
+        for (index, rule) in config.rules.enumerated() {
+            if rule.remotePort == 53
+                || (rule.remoteNetwork == nil && rule.remotePrefix != nil)
+                || (rule.localNetwork == nil && rule.localPrefix != nil)
+            {
+                throw NSError(domain: "RamaTransparentProxy.Rules", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "invalid network rule[\(index)]"])
+            }
+        }
+        var failure: String?
+        let settings = buildNetworkSettings(from: config, logError: { failure = $0 })
+        if let failure {
+            throw NSError(domain: "RamaTransparentProxy.Rules", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: failure])
+        }
+        return settings
     }
 
     /// Translate a transparent-proxy config (tunnel address +

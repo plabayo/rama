@@ -3,10 +3,10 @@
 pub use rama_net::process::{ProcessSocket, listening_sockets};
 
 use std::{
-    ffi::{OsString, c_int, c_void},
+    ffi::{OsStr, c_int, c_void},
     io,
     mem::size_of,
-    os::unix::ffi::OsStringExt,
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
     ptr,
 };
@@ -69,6 +69,20 @@ pub struct AuditToken {
 const _: () = assert!(size_of::<AuditToken>() == 32);
 
 impl AuditToken {
+    /// Resolve the executable using the full audit token, avoiding PID reuse.
+    /// Returns `None` if the process disappeared. Sandbox denial remains an error.
+    /// The path is a snapshot and cannot establish the binary's identity.
+    pub fn executable_path(&self) -> io::Result<Option<PathBuf>> {
+        let mut token = *self;
+        let mut buf = [0_u8; PROC_PIDPATHINFO_MAXSIZE];
+        // SAFETY: AuditToken has the C layout of audit_token_t. Both pointers
+        // are exclusively borrowed for this call and the size fits in u32.
+        let written = unsafe {
+            proc_pidpath_audittoken(&raw mut token, buf.as_mut_ptr().cast(), buf.len() as u32)
+        };
+        decode_process_path(&buf, written)
+    }
+
     pub const BYTE_LEN: usize = size_of::<Self>();
 
     #[must_use]
@@ -135,7 +149,12 @@ unsafe extern "C" {
 
 #[link(name = "proc")]
 unsafe extern "C" {
-    // `<libproc.h>`: `int proc_pidpath(int pid, void *buffer, uint32_t buffersize)`.
+    // Both path queries take a caller-owned output buffer (see <libproc.h>).
+    fn proc_pidpath_audittoken(
+        token: *mut AuditToken,
+        buffer: *mut c_void,
+        buffersize: u32,
+    ) -> c_int;
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
 }
 
@@ -145,13 +164,6 @@ const _: () = assert!(PROC_PIDPATHINFO_MAXSIZE <= u32::MAX as usize);
 fn last_os_error_as_absent() -> io::Result<Option<PathBuf>> {
     match io::Error::last_os_error().raw_os_error() {
         Some(code) if code == libc::ESRCH || code == libc::ENOENT => Ok(None),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-fn last_os_error_as_empty_vec() -> io::Result<Vec<String>> {
-    match io::Error::last_os_error().raw_os_error() {
-        Some(code) if code == libc::ESRCH || code == libc::ENOENT => Ok(Vec::new()),
         _ => Err(io::Error::last_os_error()),
     }
 }
@@ -166,48 +178,47 @@ pub fn pid_path(pid: i32) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
 
-    let mut buf = vec![0_u8; PROC_PIDPATHINFO_MAXSIZE];
+    let mut buf = [0_u8; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: `proc_pidpath` writes at most `buffersize` bytes to `buffer` and keeps
     // no pointer after returning. `buf` is a live, exclusively borrowed allocation
     // of `buf.len()` bytes; the const assert above makes `buf.len() as u32` lossless.
     let written = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    decode_process_path(&buf, written)
+}
+
+fn decode_process_path(buf: &[u8], written: c_int) -> io::Result<Option<PathBuf>> {
     if written <= 0 {
         return last_os_error_as_absent();
     }
 
-    let written = usize::try_from(written).unwrap_or(0).min(buf.len());
-    let len = buf[..written]
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(written);
-    buf.truncate(len);
-    Ok(Some(PathBuf::from(OsString::from_vec(buf))))
+    // Both libproc calls return the path length excluding the trailing NUL.
+    let path = buf
+        .get(..written as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid libproc path length"))?;
+    Ok(Some(PathBuf::from(OsStr::from_bytes(path))))
 }
 
-/// Read the sysctl value named by `mib` into `out`.
-///
-/// Returns the number of bytes the kernel wrote, never more than `out.len()`.
-fn sysctl_read(mib: &mut [c_int], out: &mut [u8]) -> io::Result<usize> {
-    let mib_len =
-        u32::try_from(mib.len()).map_err(|_overflow| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mut out_len = out.len();
-    // SAFETY: `sysctl(3)` reads `namelen` ints from `name`, writes at most `*oldlenp`
-    // bytes to `oldp` and stores the written length in `*oldlenp`; a null `newp` with
-    // `newlen == 0` sets nothing. `mib` is a live slice of `mib_len` ints, `out` is a
-    // live, exclusively borrowed slice of `out_len` bytes, and `out_len` is a live
-    // local; none is retained after the call.
+/// Query the required size with `None`, or read the process arguments into `out`.
+fn read_procargs(pid: i32, out: Option<&mut [u8]>) -> io::Result<usize> {
+    let mut mib = [CTL_KERN, KERN_PROCARGS2, pid];
+    let (ptr, mut out_len) = out.map_or((ptr::null_mut(), 0), |buf| {
+        (buf.as_mut_ptr().cast(), buf.len())
+    });
+    // SAFETY: sysctl reads the three MIB components and either reports the
+    // required length for a null pointer or writes into the borrowed slice.
+    // The length and buffer remain valid for the call. No pointers are retained.
     let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
-            mib_len,
-            out.as_mut_ptr().cast(),
+            mib.len() as u32,
+            ptr,
             &raw mut out_len,
             ptr::null_mut(),
             0,
         )
     };
     if rc == 0 {
-        Ok(out_len.min(out.len()))
+        Ok(out_len)
     } else {
         Err(io::Error::last_os_error())
     }
@@ -222,37 +233,34 @@ fn sysctl_read(mib: &mut [c_int], out: &mut [u8]) -> io::Result<usize> {
 ///
 /// # Cost
 ///
-/// Each call queries `KERN_ARGMAX` (typically 1 MiB on macOS) and then
-/// allocates a `Vec<u8>` of that size to fetch the per-PID PROCARGS2
-/// buffer. That's fine for low-frequency lookups (e.g. one per flow at
-/// admission time), but **do not** call this on a per-packet hot path
-/// — at line-rate flow churn the 1 MiB allocation per call dominates.
-/// Cache the result per-PID at the caller if you need it more than
-/// once for the same process.
+/// Each lookup queries the size of the process's argument and environment
+/// block before allocating a temporary buffer. This takes two syscalls and
+/// can still be expensive for large environments. Avoid per-packet lookups.
 pub fn pid_arguments(pid: i32) -> io::Result<Vec<String>> {
     if pid <= 0 {
         return Ok(Vec::new());
     }
 
-    let mut argmax = [0_u8; size_of::<c_int>()];
-    sysctl_read(&mut [CTL_KERN, KERN_ARGMAX], &mut argmax)?;
-    let argmax = c_int::from_ne_bytes(argmax);
-    if argmax <= 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut buf = vec![0_u8; argmax as usize];
-    let buf_len = match sysctl_read(&mut [CTL_KERN, KERN_PROCARGS2, pid], &mut buf) {
-        Ok(len) => len,
-        Err(err) => {
-            return match err.raw_os_error() {
-                Some(code) if code == libc::ESRCH || code == libc::ENOENT => {
-                    last_os_error_as_empty_vec()
-                }
-                _ => Err(err),
-            };
+    match read_arguments(pid) {
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {
+            Ok(Vec::new())
         }
-    };
+        result => result,
+    }
+}
+
+fn read_arguments(pid: i32) -> io::Result<Vec<String>> {
+    let size = read_procargs(pid, None)?;
+    // XNU can return just the tail of a larger block after exec. Leave one
+    // spare byte so a full buffer signals possible truncation.
+    let mut buf = vec![0_u8; size + 1];
+    let buf_len = read_procargs(pid, Some(&mut buf))?;
+    if buf_len >= buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "process arguments changed during lookup",
+        ));
+    }
     let buf = &buf[..buf_len];
 
     let Some(argc) = buf.first_chunk::<{ size_of::<c_int>() }>() else {
@@ -292,7 +300,28 @@ pub fn pid_arguments(pid: i32) -> io::Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuditToken, pid_arguments, pid_path};
+    use super::{
+        AuditToken, PROC_PIDPATHINFO_MAXSIZE, decode_process_path, pid_arguments, pid_path,
+    };
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn process_path_retains_only_the_reported_bytes() {
+        let mut buf = [0; PROC_PIDPATHINFO_MAXSIZE];
+        let raw = b"/bin/\xff";
+        buf[..raw.len()].copy_from_slice(raw);
+        let path = decode_process_path(&buf, raw.len() as i32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path.as_os_str().as_bytes(), raw);
+        assert!(path.capacity() < buf.len());
+        assert_eq!(
+            decode_process_path(&buf, buf.len() as i32 + 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn audit_token_rejects_invalid_byte_length() {
@@ -322,6 +351,32 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "libc marks Darwin Mach APIs deprecated")]
+    fn executable_path_checks_token_identity() {
+        let mut words = [0_u32; 8];
+        let mut count = 8;
+        // SAFETY: mach_task_self takes no arguments and returns our task port.
+        let task = unsafe { libc::mach_task_self() };
+        // SAFETY: TASK_AUDIT_TOKEN (mach/task_info.h) writes eight words
+        // to the supplied buffer for our own task port.
+        let result =
+            unsafe { libc::task_info(task, 15, words.as_mut_ptr().cast(), &raw mut count) };
+        assert_eq!(result, 0);
+        assert_eq!(count, 8);
+        let token = AuditToken::from_raw_words(words);
+        assert_eq!(
+            token.executable_path().unwrap(),
+            pid_path(token.pid()).unwrap()
+        );
+        // A stale PID version must never resolve to the current process.
+        words[7] ^= 1;
+        assert!(!matches!(
+            AuditToken::from_raw_words(words).executable_path(),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
     fn current_process_path_is_available() {
         let current = std::process::id() as i32;
         let path = pid_path(current)
@@ -339,6 +394,9 @@ mod tests {
         let current = std::process::id() as i32;
         let args = pid_arguments(current).expect("read process arguments");
         assert!(!args.is_empty(), "current process should expose argv");
-        assert!(!args[0].is_empty(), "argv[0] should not be empty");
+        assert_eq!(
+            args[0],
+            std::env::args_os().next().unwrap().to_string_lossy()
+        );
     }
 }

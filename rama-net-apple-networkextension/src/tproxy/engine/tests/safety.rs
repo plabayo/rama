@@ -36,7 +36,7 @@ fn tcp_cancel_serialises_against_inflight_user_callback() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -141,7 +141,7 @@ fn tcp_paused_wait_closes_within_max_wait_when_drain_never_fires() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -197,7 +197,7 @@ fn tcp_paused_wait_closes_within_max_wait_when_drain_never_fires() {
 fn udp_max_flow_lifetime_closes_stuck_service() {
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|_bridge: crate::UdpFlow| async move {
@@ -251,7 +251,7 @@ fn udp_max_flow_lifetime_closes_stuck_service() {
 fn udp_max_flow_lifetime_closes_session_that_never_activates() {
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|_bridge: crate::UdpFlow| async move {
@@ -303,7 +303,7 @@ fn udp_on_client_datagram_stops_demand_on_overflow() {
     use std::convert::Infallible;
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             // A service that never reads: the bridge channel saturates on
@@ -379,7 +379,7 @@ fn udp_on_client_close_runs_service_close_epilogue() {
     use std::convert::Infallible;
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             // Service runs forever — the close path is what brings
@@ -443,7 +443,7 @@ fn udp_on_client_close_runs_service_close_epilogue() {
 fn udp_on_client_close_suppresses_subsequent_dispatch() {
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|_bridge: crate::UdpFlow| async move {
@@ -526,7 +526,7 @@ fn udp_on_client_datagram_no_demand_after_receiver_dropped() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let exit_tx = service_exited_tx.clone();
             FlowAction::Intercept {
@@ -638,7 +638,7 @@ fn tcp_engine_stop_completes_when_on_server_bytes_callbacks_block() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

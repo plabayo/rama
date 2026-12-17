@@ -799,6 +799,19 @@ bool rama_transparent_proxy_initialize(const RamaTransparentProxyInitConfig* _Nu
 /// Caller must release it with `rama_transparent_proxy_config_free`.
 RamaTransparentProxyConfig* _Nullable rama_transparent_proxy_get_config(RamaTransparentProxyEngine* engine);
 
+/// Transfers one retain. Callbacks may run on any thread. Copy config before
+/// returning and complete each token once, even after the engine has stopped.
+void rama_transparent_proxy_install_rule_writer(
+    RamaTransparentProxyEngine* engine, void* context,
+    void (*apply)(void* context, const RamaTransparentProxyConfig* config, void* token),
+    void (*release)(void* context)
+);
+/// Permanently close the writer and wake outstanding callers before draining
+/// readers. This is a shared operation and does not consume the engine.
+void rama_transparent_proxy_stop_rule_updates(RamaTransparentProxyEngine* engine);
+/// Pass NULL for success or a borrowed NUL-terminated UTF-8 error message.
+void rama_transparent_proxy_complete_rule_update(void* token, const char* _Nullable error);
+
 /// Effective UDP idle timeout used by this engine, in milliseconds.
 /// Zero (the default) means no UDP idle expiration. Swift mirrors a non-zero
 /// value for its independent kernel-flow watchdog. Expiry ends the app's

@@ -22,29 +22,7 @@ use rama_utils::octets::kib;
 
 use crate::{Datagram, UdpFlow, UdpFlowSender, tproxy::TransparentProxyFlowMeta};
 
-/// What a handler's [`FlowAction::Passthrough`](super::FlowAction::Passthrough) does to a UDP
-/// flow.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum UdpPassthrough {
-    /// Intercept the flow and relay its datagrams untouched through one egress socket that
-    /// stands in for the app's socket. This is the default.
-    ///
-    /// Datagrams are accepted only from addresses the app has sent to on that flow.
-    ///
-    /// Such a flow counts toward the live-flow caps, holds one egress socket, and its
-    /// datagrams cross the provider, so DNS and other passed-through UDP depend on the
-    /// provider staying healthy.
-    #[default]
-    Relay,
-    /// Decline the flow to the kernel.
-    ///
-    /// The kernel then replays the flow's buffered datagrams, which can panic it on some
-    /// hardware and macOS versions; see
-    /// [UDP flows: what refusing or closing does to the app](crate::tproxy#udp-flows-what-refusing-or-closing-does-to-the-app).
-    Decline,
-}
-
-/// Datagrams the [`UdpPassthrough::Relay`] relay dropped, per cause.
+/// Datagrams the [`super::FlowAction::Relay`] relay dropped, per cause.
 ///
 /// Replies dropped on their way to the app are counted by the Apple provider's write pump.
 #[derive(Clone, Copy, Debug, Default)]
@@ -134,7 +112,7 @@ enum Event {
 }
 
 /// The relay serving a UDP flow whose handler verdict is
-/// [`FlowAction::Passthrough`](super::FlowAction::Passthrough).
+/// [`FlowAction::Relay`](super::FlowAction::Relay).
 ///
 /// One unconnected egress socket per flow mirrors the app's socket: each datagram goes to its
 /// own destination from the same source port, and datagrams are accepted only from addresses

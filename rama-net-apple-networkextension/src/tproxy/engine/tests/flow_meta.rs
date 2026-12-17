@@ -45,7 +45,7 @@ fn tcp_flow_exposes_meta_extension() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -78,7 +78,7 @@ fn udp_flow_exposes_meta_extension() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let seen_clone = seen_clone.clone();
             let notify_tx = notify_tx.clone();
@@ -166,7 +166,7 @@ fn flow_meta_records_intercept_decision_after_handler() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -250,7 +250,7 @@ fn tcp_flow_runs_in_its_flow_scope() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -275,7 +275,7 @@ fn udp_flow_runs_in_its_flow_scope() {
     let (notify_tx, notify_rx) = std::sync::mpsc::channel::<bool>();
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(move |meta| {
             let notify_tx = notify_tx.clone();
             FlowAction::Intercept {

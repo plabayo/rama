@@ -12,6 +12,19 @@ command (while the proxy is running) or the `--clean-secrets` launch flag; the
 sysext then creates a fresh CA the next time it initialises. The container app
 does not create or read the CA.
 
+## Live network rules
+
+Open **Network Rules…** to edit the running proxy’s include and exclude
+rules by protocol, destination IP or CIDR, and port. **Save** applies the
+full list for this session. Restarting restores the startup rules.
+
+On macOS 26.5.2 (25F84), an established TCP stream and UDP socket kept
+exchanging loopback traffic while we excluded their port and restored it.
+New flows followed the updated rules after each reply. The provider saw
+all 763 TCP and 763 UDP flows on an unchanged control port. We observed
+no WireGuard reassertion. This run cannot rule out a brief bypass window
+or guarantee that policy changes take effect by the time Save returns.
+
 ## Upstream certificate verification and demo denylist
 
 **Verify Upstream Certificates** in the menu enables Apple's platform verifier for new

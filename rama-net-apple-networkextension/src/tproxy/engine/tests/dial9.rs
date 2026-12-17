@@ -710,7 +710,7 @@ fn tcp_service_panic_pairs_dial9_open_and_close() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -767,7 +767,7 @@ fn tcp_engine_stop_before_activate_pairs_dial9_open_and_shutdown_close() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -801,7 +801,7 @@ fn udp_engine_stop_before_activate_pairs_dial9_open_and_shutdown_close() {
     let temp_dir = rama_utils::fs::tempdir().expect("create trace directory");
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -885,7 +885,7 @@ fn engine_stop_waits_for_tcp_close_epilogue_before_sealing_dial9() {
                 .boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -941,7 +941,7 @@ fn engine_stop_waits_for_udp_close_epilogue_before_sealing_dial9() {
     let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -1030,7 +1030,7 @@ fn tcp_egress_read_error_records_direction_correct_dial9_reason() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -1072,7 +1072,7 @@ fn udp_pre_activation_max_lifetime_records_decoded_dial9_reason() {
     let temp_dir = rama_utils::fs::tempdir().expect("create trace directory");
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -1248,7 +1248,7 @@ fn udp_echo_records_real_dial9_byte_totals() {
     let temp_dir = rama_utils::fs::tempdir().expect("create trace directory");
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|mut flow: crate::UdpFlow| async move {
@@ -1356,7 +1356,7 @@ fn external_promote_keeps_engine_dial9_session() {
                 service: service.boxed(),
             }
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

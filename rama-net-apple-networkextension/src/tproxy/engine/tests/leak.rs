@@ -23,7 +23,7 @@ fn tcp_drop_many_sessions_completes_in_bounded_time() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -75,7 +75,7 @@ fn engine_stop_with_live_sessions_drains_within_bound() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -123,7 +123,7 @@ fn engine_stop_drains_8192_pending_udp_close_epilogues() {
 
     let handler = TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|meta| FlowAction::Intercept {
             meta,
             service: service_fn(|flow: crate::UdpFlow| async move {
@@ -180,7 +180,7 @@ fn tcp_session_churn_does_not_grow_unboundedly() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,

@@ -86,6 +86,7 @@ final class TransparentProxyCore: @unchecked Sendable {
     // MARK: - Owned state
 
     private let stateQueue = DispatchQueue(label: "rama.tproxy.core.state")
+    private let messageQueue = DispatchQueue(label: "rama.tproxy.core.messages")
     private let lifecycleLock = NSRecursiveLock()
     private let flowLifecycleGroup = DispatchGroup()
     private var engineStorage: RamaTransparentProxyEngineHandle?
@@ -3134,13 +3135,21 @@ final class TransparentProxyCore: @unchecked Sendable {
 
     // MARK: - App-message routing
 
-    func handleAppMessage(_ messageData: Data) -> Data? {
+    /// Single hand-off to the serial message queue, invoked exactly once.
+    private final class ProviderMessageReply: @unchecked Sendable {
+        let body: (Data?) -> Void
+        init(_ body: @escaping (Data?) -> Void) { self.body = body }
+    }
+
+    func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         logDebug("handleAppMessage bytes=\(messageData.count)")
-        guard let engine else {
-            logDebug("handleAppMessage ignored because engine is unavailable")
-            return nil
+        // A message may await a settings callback. Keep Apple's delivery
+        // queue free and pin the request to the engine that received it.
+        let reply = completionHandler.map(ProviderMessageReply.init)
+        messageQueue.async { [engine] in
+            let response = engine?.handleAppMessage(messageData)
+            reply?.body(response)
         }
-        return engine.handleAppMessage(messageData)
     }
 
     // MARK: - Registration maps

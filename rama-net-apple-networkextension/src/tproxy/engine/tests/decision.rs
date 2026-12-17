@@ -163,7 +163,7 @@ impl TransparentProxyHandler for DecisionProbe {
     > {
         self.tcp_calls.fetch_add(1, Ordering::Relaxed);
         self.enter().await;
-        FlowAction::<TestTcpService>::Passthrough
+        FlowAction::<TestTcpService>::Decline
     }
 
     async fn match_udp_flow(
@@ -173,7 +173,7 @@ impl TransparentProxyHandler for DecisionProbe {
     ) -> FlowAction<impl Service<crate::UdpFlow, Output = (), Error = Infallible>> {
         self.udp_calls.fetch_add(1, Ordering::Relaxed);
         self.enter().await;
-        FlowAction::<TestUdpService>::Passthrough
+        FlowAction::<TestUdpService>::Relay
     }
 }
 
@@ -254,7 +254,7 @@ fn tcp_session_can_be_blocked() {
     let engine = build_engine(TestHandler {
         app_message_handler: Arc::new(|_| None),
         tcp_matcher: Arc::new(|_| FlowAction::Blocked),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Decline),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -272,7 +272,7 @@ fn tcp_session_can_be_blocked() {
 fn udp_session_can_be_blocked() {
     let engine = build_engine(TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|_| FlowAction::Blocked),
         tcp_egress_options: None,
         on_sleep: None,
@@ -291,8 +291,8 @@ fn udp_session_can_be_blocked() {
 fn app_message_panic_drops_message_without_aborting_engine() {
     let engine = build_engine(TestHandler {
         app_message_handler: Arc::new(|_| panic!("boom app message")),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -316,7 +316,7 @@ fn tcp_decision_panic_blocks_by_default() {
     let engine = build_engine(TestHandler {
         app_message_handler: Arc::new(|_| None),
         tcp_matcher: Arc::new(|_| panic!("boom tcp decision")),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Decline),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -338,7 +338,7 @@ fn tcp_decision_panic_honors_passthrough_action() {
         TestHandler {
             app_message_handler: Arc::new(|_| None),
             tcp_matcher: Arc::new(|_| panic!("boom tcp decision")),
-            udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+            udp_matcher: Arc::new(|_| FlowAction::Decline),
             tcp_egress_options: None,
             on_sleep: None,
             on_wake: None,
@@ -361,7 +361,7 @@ fn tcp_decision_panic_honors_passthrough_action() {
 fn udp_decision_panic_blocks_by_default() {
     let engine = build_engine(TestHandler {
         app_message_handler: Arc::new(|_| None),
-        tcp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        tcp_matcher: Arc::new(|_| FlowAction::Decline),
         udp_matcher: Arc::new(|_| panic!("boom udp decision")),
         tcp_egress_options: None,
         on_sleep: None,
@@ -529,7 +529,7 @@ fn decision_deadline_does_not_fire_for_fast_handlers() {
             )
             .boxed(),
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -942,7 +942,7 @@ fn decision_permit_recovers_after_deadline_and_panic() {
             panic_calls_for_handler.fetch_add(1, Ordering::Relaxed);
             panic!("synthetic decision panic")
         }),
-        udp_matcher: Arc::new(|_| FlowAction::Passthrough),
+        udp_matcher: Arc::new(|_| FlowAction::Relay),
         tcp_egress_options: None,
         on_sleep: None,
         on_wake: None,
@@ -980,11 +980,11 @@ fn fast_sequential_mass_decisions_are_never_shed() {
         app_message_handler: Arc::new(|_| None),
         tcp_matcher: Arc::new(move |_| {
             tcp_calls_for_handler.fetch_add(1, Ordering::Relaxed);
-            FlowAction::Passthrough
+            FlowAction::Decline
         }),
         udp_matcher: Arc::new(move |_| {
             udp_calls_for_handler.fetch_add(1, Ordering::Relaxed);
-            FlowAction::Passthrough
+            FlowAction::Relay
         }),
         tcp_egress_options: None,
         on_sleep: None,
@@ -1024,5 +1024,106 @@ fn fast_sequential_mass_decisions_are_never_shed() {
     assert_eq!(snapshot.active, 0);
     assert_eq!(snapshot.peak_active, 1);
     assert_eq!(snapshot.overload_refusals, 0);
+    engine.stop(0);
+}
+
+#[test]
+fn one_engine_can_relay_decline_block_and_intercept_both_protocols() {
+    let handler = TestHandler {
+        tcp_matcher: Arc::new(|meta| match meta.flow_id {
+            1 => FlowAction::Relay,
+            2 => FlowAction::Decline,
+            3 => FlowAction::Blocked,
+            _ => FlowAction::Intercept {
+                meta,
+                service: service_fn(|_: BridgeIo<crate::TcpFlow, crate::NwTcpStream>| async {
+                    Ok(())
+                })
+                .boxed(),
+            },
+        }),
+        udp_matcher: Arc::new(|meta| match meta.flow_id {
+            1 => FlowAction::Relay,
+            2 => FlowAction::Decline,
+            3 => FlowAction::Blocked,
+            _ => FlowAction::Intercept {
+                meta,
+                service: service_fn(|_: crate::UdpFlow| async { Ok(()) }).boxed(),
+            },
+        }),
+        ..TestHandler::passthrough()
+    };
+    let engine = build_engine(handler);
+    for id in [2, 1, 3, 4, 1] {
+        let mut tcp = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp);
+        let mut udp = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Udp);
+        tcp.flow_id = id;
+        udp.flow_id = id;
+        let tcp = engine.new_tcp_session(tcp, |_| TcpDeliverStatus::Accepted, || {}, || {});
+        let udp = engine.new_udp_session(udp, |_| {}, |_| {}, || {});
+        match id {
+            2 => assert!(matches!(
+                (tcp, udp),
+                (
+                    SessionFlowAction::Passthrough,
+                    SessionFlowAction::Passthrough
+                )
+            )),
+            3 => assert!(matches!(
+                (tcp, udp),
+                (SessionFlowAction::Blocked, SessionFlowAction::Blocked)
+            )),
+            _ => assert!(matches!(
+                (tcp, udp),
+                (
+                    SessionFlowAction::Intercept(_),
+                    SessionFlowAction::Intercept(_)
+                )
+            )),
+        }
+    }
+    engine.stop(0);
+}
+
+#[test]
+fn tcp_builtin_relay_forwards_both_directions() {
+    let engine = build_engine(TestHandler {
+        tcp_matcher: Arc::new(|_| FlowAction::Relay),
+        ..TestHandler::passthrough()
+    });
+    let (to_app, app) = std::sync::mpsc::channel();
+    let (to_peer, peer) = std::sync::mpsc::channel();
+    let SessionFlowAction::Intercept(mut session) = engine.new_tcp_session(
+        TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp),
+        move |bytes| {
+            to_app.send(bytes.to_vec()).unwrap();
+            TcpDeliverStatus::Accepted
+        },
+        || {},
+        || {},
+    ) else {
+        panic!("relay should claim TCP")
+    };
+    session.activate(
+        move |bytes| {
+            to_peer.send(bytes.to_vec()).unwrap();
+            TcpDeliverStatus::Accepted
+        },
+        || {},
+        || {},
+    );
+    let wait = Duration::from_secs(2);
+    assert_eq!(
+        session.on_client_bytes(b"request"),
+        TcpDeliverStatus::Accepted
+    );
+    assert_eq!(peer.recv_timeout(wait).unwrap(), b"request");
+    assert_eq!(
+        session.on_egress_bytes(b"reply"),
+        TcpDeliverStatus::Accepted
+    );
+    assert_eq!(app.recv_timeout(wait).unwrap(), b"reply");
+    session.on_client_eof();
+    session.on_egress_eof();
     engine.stop(0);
 }

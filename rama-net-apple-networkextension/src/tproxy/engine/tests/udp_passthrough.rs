@@ -584,7 +584,7 @@ impl TransparentProxyHandler for DefaultUdpHandler {
 }
 
 #[test]
-fn udp_default_match_udp_flow_is_relayed() {
+fn default_handler_declines_tcp_and_relays_udp() {
     let peer = EchoPeers::one(b"");
     let engine = TransparentProxyEngineBuilder::new(|_| {
         std::future::ready(Ok::<_, BoxError>(DefaultUdpHandler))
@@ -592,6 +592,15 @@ fn udp_default_match_udp_flow_is_relayed() {
     .with_runtime_factory(TestRuntimeFactory)
     .build()
     .expect("build engine");
+    assert!(matches!(
+        engine.new_tcp_session(
+            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp),
+            |_| TcpDeliverStatus::Accepted,
+            || {},
+            || {},
+        ),
+        SessionFlowAction::Passthrough
+    ));
     let mut flow =
         open_flow(&engine, udp_meta(0xFA55_0007, peer.addr())).expect("relayed default verdict");
     assert_eq!(
@@ -603,12 +612,14 @@ fn udp_default_match_udp_flow_is_relayed() {
 }
 
 #[test]
-fn udp_handler_passthrough_declines_when_configured() {
-    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler::passthrough()))
-        .with_runtime_factory(TestRuntimeFactory)
-        .with_udp_passthrough(UdpPassthrough::Decline)
-        .build()
-        .expect("build engine");
+fn udp_explicit_decline_returns_socket_to_kernel() {
+    let engine = TransparentProxyEngineBuilder::new(TestHandlerFactory(TestHandler {
+        udp_matcher: Arc::new(|_| FlowAction::Decline),
+        ..TestHandler::passthrough()
+    }))
+    .with_runtime_factory(TestRuntimeFactory)
+    .build()
+    .expect("build engine");
     let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
     assert!(matches!(
         engine.new_udp_session(udp_meta(0xFA55_0008, remote), |_| {}, |_| {}, || {}),
