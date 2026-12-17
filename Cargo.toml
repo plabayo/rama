@@ -15,6 +15,15 @@ categories = { workspace = true }
 authors = { workspace = true }
 rust-version = { workspace = true }
 resolver = "3"
+exclude = [
+    "/docs/**",
+    "!/docs/index.html",
+    "/ffi/**",
+    "/rama-fp/**",
+    "/.github/**",
+    "/scripts/**",
+    "/Package.swift",
+]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -9,6 +9,7 @@ keywords = ["io", "async", "proxy", "http", "rama"]
 categories = ["asynchronous", "network-programming", "web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
+exclude = ["/specifications/**"]
 
 [package.metadata.docs.rs]
 all-features = true

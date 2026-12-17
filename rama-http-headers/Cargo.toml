@@ -9,6 +9,7 @@ keywords = ["http", "headers", "rama"]
 categories = ["web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
+exclude = ["/specifications/**"]
 
 [package.metadata.cargo-public-api-crates]
 allowed = []
