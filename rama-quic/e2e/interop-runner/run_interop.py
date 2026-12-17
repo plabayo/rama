@@ -32,8 +32,9 @@ def execute(command, **kwargs):
     return subprocess.run(list(map(str, command)), check=True, **kwargs)
 
 
-def pull(reference, platform, attempts=4):
-    """Registries fail transiently (5xx, token errors); a pinned digest is safe to retry."""
+def pull(reference, platform, attempts=6):
+    """Registries fail transiently (5xx, token errors, minutes without an answer); a pinned
+    digest is safe to retry."""
     for attempt in range(1, attempts + 1):
         try:
             return execute(["docker", "pull", "--platform", platform, reference])
