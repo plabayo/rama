@@ -77,3 +77,64 @@ async fn maybe_pends_on_none() {
             .is_err()
     );
 }
+
+#[test]
+fn repoll_forwards_a_wake_at_the_budget_boundary() {
+    use std::{
+        future::poll_fn,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for limit in [0, 1, 7] {
+        let parent = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(parent.clone());
+        let mut cx = Context::from_waker(&waker);
+        let polls = std::cell::Cell::new(0);
+        let work = poll_fn(|cx| {
+            polls.set(polls.get() + 1);
+            if polls.get() > limit + 1 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let mut task = std::pin::pin!(super::repoll_on_wake(work, limit));
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), limit + 1);
+        assert_eq!(parent.0.load(Ordering::Relaxed), 1);
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repoll_accepts_cross_thread_wakes() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let send = tokio::spawn(async move {
+        for i in 0..4096 {
+            tx.send(i).await.unwrap();
+        }
+    });
+    let recv = super::repoll_on_wake(
+        async {
+            for i in 0..4096 {
+                assert_eq!(rx.recv().await, Some(i));
+            }
+        },
+        4,
+    );
+    time::timeout(Duration::from_secs(5), recv).await.unwrap();
+    send.await.unwrap();
+}

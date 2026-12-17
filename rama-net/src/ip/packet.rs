@@ -466,7 +466,9 @@ impl<'a> Iterator for Ipv6Extensions<'a> {
 }
 
 fn is_extension(value: u8) -> bool {
-    IpProtocol::new(value).is_ipv6_extension() && value != IpProtocol::ESP.value()
+    // Experimental assignments have no agreed header layout. Treat the
+    // payload as opaque, even when its first bytes resemble a next header.
+    matches!(value, 0 | 43 | 44 | 51 | 60 | 135 | 139 | 140)
 }
 
 fn extension(bytes: &[u8], offset: usize, kind: u8) -> Result<&[u8], IpPacketError> {
