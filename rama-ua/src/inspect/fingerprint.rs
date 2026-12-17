@@ -66,9 +66,12 @@ mod tests {
 
     use super::*;
     #[cfg(feature = "tls")]
-    use crate::profile::format::input::UserAgentProfileInput;
+    use crate::profile::{
+        fixture::{captured_profile, tcp_tls_slot},
+        model::identity::ProfileKey,
+    };
     use crate::{
-        UserAgentKind,
+        UserAgent, UserAgentKind,
         profile::{
             analysis::recorded::RecordedRequestHeaders, model::runtime_hints::RequestInitiator,
         },
@@ -221,9 +224,9 @@ mod tests {
             vec![CompressionAlgorithm::from(0)],
             Vec::new(),
         );
-        let mut row = UserAgentProfileInput::new(ua);
-        row.tls_client_hello = Some(hello.clone());
-        let database: UserAgentDatabase = [row.try_into_profile().unwrap()].into_iter().collect();
+        let key = ProfileKey::from_user_agent(&UserAgent::new(ua));
+        let profile = captured_profile(&key, vec![vec![tcp_tls_slot(&hello)]], Vec::new());
+        let database: UserAgentDatabase = [profile].into_iter().collect();
         let cache = FingerprintCache::new(&database);
         let (parts, ()) = Request::builder()
             .version(Version::HTTP_3)

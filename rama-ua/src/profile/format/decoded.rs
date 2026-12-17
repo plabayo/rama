@@ -2,7 +2,7 @@
 //!
 //! Canonical identity bytes remain the persistence boundary. This module exposes
 //! typed values for consumers that need fields, without an intermediate JSON tree.
-//! Structural and legacy values retain their validated canonical representation.
+//! Structural values retain their validated canonical representation.
 
 use super::canonical::{CanonicalDomain, CanonicalValue, ProfileDataError};
 #[cfg(feature = "tls")]

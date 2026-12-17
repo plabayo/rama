@@ -1,5 +1,4 @@
 use super::*;
-use CanonicalDomain::{Headers, Joint, LegacyField, Tls};
 use rama::ua::profile::{
     analysis::profile::ProfileAnalysisLimits,
     capture::{
@@ -149,7 +148,6 @@ fn embed_publishes_a_bounded_compiled_set() {
         input: input.clone(),
         output: output.clone(),
         replace: false,
-        include_legacy: false,
         exclude_user_agents: Vec::new(),
         max_input_bytes,
         max_output_bytes,
@@ -209,7 +207,6 @@ fn compact_recompiles_a_compiled_set_without_excluded_user_agents() {
         input: input.to_owned(),
         output: output.to_owned(),
         replace: false,
-        include_legacy: false,
         exclude_user_agents: exclude.iter().copied().map(Into::into).collect(),
         max_input_bytes: kib(64),
         max_output_bytes: kib(64),
@@ -305,23 +302,12 @@ fn export_orders_selected_scopes_canonically() {
     );
 }
 
-#[test]
-fn only_profiles_without_captured_flows_count_as_legacy_only() {
-    assert!(legacy_only([LegacyField, LegacyField]));
-    assert!(legacy_only([LegacyField, Tls]));
-    assert!(!legacy_only([LegacyField, Joint]));
-    assert!(!legacy_only([Joint, Headers]));
-    assert!(!legacy_only([]));
-}
-
 fn export_command(verbose: bool) -> ExportProfilesCommand {
     ExportProfilesCommand {
         output: PathBuf::from("profiles.bin"),
         days: 30,
         authorized: true,
-        import_legacy: false,
         replace: false,
-        include_legacy: false,
         embed: true,
         exclude_user_agents: vec!["excluded/1".into(), "absent/1".into()],
         max_profiles: 8,
@@ -352,7 +338,6 @@ fn every_reason() -> (ReadTally, ExportLeftOut) {
         ..ReadTally::default()
     };
     let left_out = ExportLeftOut {
-        legacy_only: vec!["legacy/1".into()],
         excluded: vec!["excluded/1".into()],
     };
     (read, left_out)
@@ -363,9 +348,9 @@ fn export_report_accounts_for_every_listed_profile() {
     let (read, left_out) = every_reason();
     let text = report(&export_command(false), &read, &left_out);
     let lines: Vec<_> = text.lines().collect();
-    // Two of four read profiles were left out by the export itself.
+    // One of four read profiles was left out by the export itself.
     assert!(lines[0].contains("8+ profiles"));
-    assert!(lines[0].contains("2 exported, 6+ left out"));
+    assert!(lines[0].contains("3 exported, 5+ left out"));
     // Each bound names the flag that changes it.
     assert!(text.lines().any(|line| line.contains("--max-profiles 8")));
     // The work bound line names the bound this export read under.
@@ -385,7 +370,6 @@ fn export_report_accounts_for_every_listed_profile() {
         assert!(unread(&command).contains(&bound));
     }
     assert!(text.lines().any(|line| line.contains("export days (2)")));
-    assert!(text.lines().any(|line| line.contains("--include-legacy")));
     assert!(text.lines().any(|line| line.contains("1 of 2 excluded")));
     assert!(
         text.lines()
@@ -407,8 +391,8 @@ fn verbose_export_report_lists_left_out_profiles_as_terminal_safe_text() {
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
         .collect();
-    assert_eq!(listed.len(), 6);
-    for label in ["unread/1", "days/1", "days/2", "legacy/1", "excluded/1"] {
+    assert_eq!(listed.len(), 5);
+    for label in ["unread/1", "days/1", "days/2", "excluded/1"] {
         assert!(listed.contains(&label));
         assert!(!quiet.contains(label));
     }

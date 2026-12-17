@@ -31,10 +31,7 @@ use crate::profile::{
         ProfileEvidence,
         window::{ProfileWindowLimits, RetainedBucketWindow},
     },
-    format::{
-        canonical::{CanonicalDomain, CanonicalValue, ProfileDataError, ValueId},
-        legacy::{LegacyField, LegacyFieldCapture, LegacyHttpProtocol},
-    },
+    format::canonical::{CanonicalDomain, CanonicalValue, ProfileDataError, ValueId},
     model::{
         identity::{FlowKey, ProfileKey},
         scope::ProfileObservationScope,
@@ -113,7 +110,6 @@ fn slot(
     maximum: usize,
 ) -> Result<CapturedSlotKind, ProfileDataError> {
     Ok(match domain {
-        CanonicalDomain::LegacyField => CapturedSlotKind::LegacyField,
         CanonicalDomain::Headers => CapturedSlotKind::Headers,
         CanonicalDomain::PseudoHeaders => CapturedSlotKind::PseudoHeaders,
         CanonicalDomain::RuntimeMetadata => CapturedSlotKind::RuntimeMetadata,
@@ -179,7 +175,6 @@ fn joint(
     }
     let kind = slot(value, domain, limits.value_bytes)?;
     let level = match kind {
-        CapturedSlotKind::LegacyField => CaptureLevel::Legacy,
         CapturedSlotKind::Headers
         | CapturedSlotKind::PseudoHeaders
         | CapturedSlotKind::RuntimeMetadata => CaptureLevel::Request,
@@ -358,22 +353,6 @@ pub fn analyze_profile_evidence(
                                     components[2] = true;
                                 }
                             }
-                        }
-                    }
-                    CapturedSlotKind::LegacyField => {
-                        let legacy =
-                            LegacyFieldCapture::from_canonical(&slot.value, limits.metadata_bytes)?;
-                        match legacy.field.protocol() {
-                            Some(LegacyHttpProtocol::Http1) => {
-                                components[0] = true;
-                            }
-                            Some(LegacyHttpProtocol::Http2) => {
-                                components[1] = true;
-                            }
-                            None if legacy.field == LegacyField::TcpTls => {
-                                components[3] = true;
-                            }
-                            None => (),
                         }
                     }
                     // A matched ECH outer adds no independent capability. Its

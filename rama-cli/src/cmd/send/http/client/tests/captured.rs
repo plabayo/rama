@@ -25,46 +25,56 @@ use rama::{
                 canonical::CanonicalDomain,
             },
             model::{
-                identity::{ConnectionContext, FlowKey, ProfileKey},
+                identity::{ConnectionContext, FlowKey, ProfileKey, Transport},
                 runtime_hints::RequestInitiator,
             },
             selection::{
                 DrawKey, ProfileSeed,
                 capabilities::CapabilitySet,
                 database::UserAgentDatabase,
-                variants::{EmulationContext, ProfileSelector, SelectionRequest, VariantPins},
+                variants::{
+                    EmulationContext, ProfileSelector, SelectionRequest, VariantPins, VersionOffer,
+                },
             },
         },
     },
 };
 
-fn captured_archive(unsupported_connection: bool) -> Vec<u8> {
-    captured_archive_for_flow(unsupported_connection, None, Method::GET)
+pub(super) fn captured_archive() -> Vec<u8> {
+    captured_archive_for_flow(None, Method::GET)
 }
 
-fn captured_archive_for_flow(
-    unsupported_connection: bool,
-    initiator: Option<RequestInitiator>,
-    method: Method,
-) -> Vec<u8> {
-    let slots = if unsupported_connection {
-        vec![CapturedSlot {
-            kind: CapturedSlotKind::QuicVersions,
-            value: OrderedProtocolCapture::capture(
-                ProfileCaptureCompleteness::Complete,
-                OrderNamespace::QuicVersion,
-                [(1, [])],
-                OrderCaptureLimits::default(),
-            )
-            .unwrap()
-            .canonical(OrderCaptureLimits::default())
-            .unwrap(),
-        }]
-        .into()
-    } else {
-        Box::default()
+fn captured_archive_for_flow(initiator: Option<RequestInitiator>, method: Method) -> Vec<u8> {
+    captured_archive_for_slots(Box::default(), initiator, method)
+}
+
+/// An HTTP/3 request on a QUIC connection recorded with a version list rama cannot send.
+fn captured_quic_archive() -> Vec<u8> {
+    let ordered = |namespace, entries: Vec<(u64, Vec<u8>)>| {
+        OrderedProtocolCapture::capture(
+            ProfileCaptureCompleteness::Complete,
+            namespace,
+            entries,
+            OrderCaptureLimits::default(),
+        )
+        .unwrap()
+        .canonical(OrderCaptureLimits::default())
+        .unwrap()
     };
-    captured_archive_for_slots(slots, initiator, method)
+    let slots = vec![
+        CapturedSlot {
+            kind: CapturedSlotKind::QuicVersions,
+            value: ordered(OrderNamespace::QuicVersion, vec![(1, Vec::new())]),
+        },
+        CapturedSlot {
+            kind: CapturedSlotKind::Http3Settings,
+            value: ordered(
+                OrderNamespace::Http3Setting,
+                vec![(1, 1024_u64.to_be_bytes().to_vec())],
+            ),
+        },
+    ];
+    captured_archive_for_version(slots.into(), Version::HTTP_3, None, Method::GET)
 }
 
 pub(super) fn captured_archive_for_slots(
@@ -72,9 +82,20 @@ pub(super) fn captured_archive_for_slots(
     initiator: Option<RequestInitiator>,
     method: Method,
 ) -> Vec<u8> {
+    captured_archive_for_version(slots, Version::HTTP_11, initiator, method)
+}
+
+fn captured_archive_for_version(
+    slots: Box<[CapturedSlot]>,
+    version: Version,
+    initiator: Option<RequestInitiator>,
+    method: Method,
+) -> Vec<u8> {
     let profile = ProfileKey::from_user_agent(&UserAgent::new(CUSTOM_PROFILE_USER_AGENT));
     let mut headers = HeaderMap::new();
-    headers.insert("host", HeaderValue::from_static("capture.invalid"));
+    if version == Version::HTTP_11 {
+        headers.insert("host", HeaderValue::from_static("capture.invalid"));
+    }
     headers.insert("accept", HeaderValue::from_static("application/pr10-test"));
     headers.insert(
         "user-agent",
@@ -82,17 +103,22 @@ pub(super) fn captured_archive_for_slots(
     );
     headers.insert("accept-language", HeaderValue::from_static("en-GB"));
     let policy = HeaderCapturePolicy::default();
+    // A QUIC connection recorded without its TLS offer is named as such.
+    let context = ConnectionContext {
+        transport: (version == Version::HTTP_3).then_some(Transport::Quic),
+        ..ConnectionContext::default()
+    };
     let request = ProfileCapture {
         revision: CAPTURE_REVISION,
         profile: profile.clone(),
         flow: Some(FlowKey::Http {
-            version: Version::HTTP_11,
+            version,
             method,
             initiator,
             fetch: None,
-            connection: ConnectionContext::default(),
+            connection: context.clone(),
         }),
-        connection: ConnectionContext::default(),
+        connection: context.clone(),
         joint: JointCapture {
             completeness: ProfileCaptureCompleteness::Complete,
             level: CaptureLevel::Request,
@@ -101,7 +127,7 @@ pub(super) fn captured_archive_for_slots(
                 value: policy
                     .capture(
                         ProfileCaptureCompleteness::Complete,
-                        Version::HTTP_11,
+                        version,
                         &headers,
                         None,
                     )
@@ -116,7 +142,7 @@ pub(super) fn captured_archive_for_slots(
         revision: CAPTURE_REVISION,
         profile: profile.clone(),
         flow: None,
-        connection: ConnectionContext::default(),
+        connection: context,
         joint: JointCapture {
             completeness: ProfileCaptureCompleteness::Complete,
             level: CaptureLevel::Connection,
@@ -217,7 +243,7 @@ async fn captured_archive_replays_headers_through_real_send_stack() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let directory = rama::utils::fs::tempdir().unwrap();
         let archive = directory.path().join("captured.json");
-        tokio::fs::write(&archive, captured_archive(false))
+        tokio::fs::write(&archive, captured_archive())
             .await
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -246,6 +272,19 @@ async fn captured_archive_replays_headers_through_real_send_stack() {
             &uri,
         ]);
         let client = new_hermetic(&cfg).await.unwrap();
+        let unknown = client
+            .serve(
+                Request::builder()
+                    .uri(uri.as_str())
+                    .header("user-agent", "not-a-real-emulatable-agent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert!(
+            unknown.is_err(),
+            "an explicit unknown User-Agent must not fall back to an unrelated profile"
+        );
         let response = client
             .serve(
                 Request::builder()
@@ -273,24 +312,28 @@ async fn captured_archive_replays_headers_through_real_send_stack() {
 #[tokio::test]
 async fn captured_http3_connector_lowers_unappliable_preferences() {
     // Exercise the connector boundary directly with a valid selected context.
-    // The unsupported connection component must fail before QUIC sends a packet.
-    let database = UserAgentDatabase::try_from_json_slice(&captured_archive(true)).unwrap();
+    let database = UserAgentDatabase::try_from_json_slice(&captured_quic_archive()).unwrap();
     let selected = database
         .select(
             &SelectionRequest {
                 client: ProfileSelector::default(),
                 required: CapabilitySet {
-                    h1: true,
+                    h3: true,
+                    quic: true,
                     ..CapabilitySet::default()
                 },
                 flow: FlowKey::Http {
-                    version: Version::HTTP_11,
+                    version: Version::HTTP_3,
                     method: Method::GET,
                     initiator: None,
                     fetch: None,
-                    connection: ConnectionContext::default(),
+                    connection: ConnectionContext {
+                        transport: Some(Transport::Quic),
+                        ..ConnectionContext::default()
+                    },
                 },
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             },
             ProfileSeed([1; 32]),
             DrawKey([2; 32]),
@@ -397,8 +440,7 @@ fn captured_draw_cli_requires_complete_exact_width_coordinates() {
 
 #[tokio::test]
 async fn captured_draw_cli_publishes_all_coordinates_and_variant_pins() {
-    let database =
-        Arc::new(UserAgentDatabase::try_from_json_slice(&captured_archive(false)).unwrap());
+    let database = Arc::new(UserAgentDatabase::try_from_json_slice(&captured_archive()).unwrap());
     let captured = database.iter().next().unwrap().captured.as_ref().unwrap();
     let mut pins = VariantPins::default();
     for scope in &captured.scopes {
@@ -412,7 +454,6 @@ async fn captured_draw_cli_publishes_all_coordinates_and_variant_pins() {
         {
             CaptureLevel::Connection => pins.connection = Some(value.id),
             CaptureLevel::Request => pins.request = Some(value.id),
-            CaptureLevel::Legacy => panic!("fresh fixture must not contain legacy tuples"),
         }
     }
     let connection = rama::utils::fmt::hex(&pins.connection.unwrap().0).to_string();
@@ -453,86 +494,11 @@ async fn captured_draw_cli_publishes_all_coordinates_and_variant_pins() {
 }
 
 #[tokio::test]
-async fn legacy_profile_files_are_emulated_through_real_send_stack() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let directory = rama::utils::fs::tempdir().unwrap();
-        let path = directory.path().join("profiles.json");
-        tokio::fs::write(&path, minimal_custom_emulation_profile_json())
-            .await
-            .unwrap();
-        let emulate = format!("--emulate={}", path.display());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let head = read_http_head(&mut stream).await;
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-                head
-            })
-            .await
-            .expect("bounded legacy replay server")
-        });
-        let _abort_server = AbortCapturedServer(server.abort_handle());
-        let uri = format!("http://{address}/legacy");
-        let output = directory.path().join("response");
-        let (seed, connection, request) = ("01".repeat(32), "02".repeat(32), "03".repeat(32));
-        let cfg = send_cfg(&[
-            &emulate,
-            "--http1.1",
-            "--emulate-seed",
-            &seed,
-            "--emulate-connection-key",
-            &connection,
-            "--emulate-request-key",
-            &request,
-            "--output",
-            output.to_str().unwrap(),
-            &uri,
-        ]);
-        let client = new_hermetic(&cfg).await.unwrap();
-        let unknown = client
-            .serve(
-                Request::builder()
-                    .uri(uri.as_str())
-                    .header("user-agent", "not-a-real-emulatable-agent")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-        assert!(
-            unknown.is_err(),
-            "an explicit unknown User-Agent must not fall back to an unrelated profile"
-        );
-        let response = client
-            .serve(
-                Request::builder()
-                    .uri(uri.as_str())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let head = server.await.unwrap();
-        let first = head.find(CUSTOM_PROFILE_FIRST).unwrap();
-        let ua = head.find(CUSTOM_PROFILE_USER_AGENT).unwrap();
-        let last = head.find(CUSTOM_PROFILE_LAST).unwrap();
-        assert!(first < ua && ua < last, "{head}");
-    })
-    .await
-    .expect("bounded legacy replay");
-}
-
-#[tokio::test]
 async fn captured_draw_cli_real_stack_rejects_unknown_variant_pins() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let directory = rama::utils::fs::tempdir().unwrap();
         let archive = directory.path().join("captured.json");
-        tokio::fs::write(&archive, captured_archive(false))
+        tokio::fs::write(&archive, captured_archive())
             .await
             .unwrap();
         for flag in ["--emulate-connection-variant", "--emulate-request-variant"] {
@@ -686,7 +652,7 @@ async fn captured_flow_cli_replays_each_selected_http_flow() {
             let archive = directory.path().join("captured.json");
             tokio::fs::write(
                 &archive,
-                captured_archive_for_flow(false, Some(flow), method.clone()),
+                captured_archive_for_flow(Some(flow), method.clone()),
             )
             .await
             .unwrap();

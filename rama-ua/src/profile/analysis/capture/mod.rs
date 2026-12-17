@@ -407,7 +407,6 @@ pub(in crate::profile) fn analyze_capture_bucket_preserving(
             | CanonicalDomain::QuicFlight
             | CanonicalDomain::H3Bootstrap
             | CanonicalDomain::H3Sequence
-            | CanonicalDomain::LegacyField
     ) {
         return Err(ProfileDataError::Invalid("capture analysis domain"));
     }

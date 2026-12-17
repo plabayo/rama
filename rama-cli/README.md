@@ -85,15 +85,8 @@ are analyzed at export time, so loading only decompresses and decodes them
 (`just update-embedded-profiles` refreshes it from the production fp database
 over Fly's WireGuard network, with `RAMA_FP_DATABASE_URL` set).
 `rama ua compact profiles.json --output embed_profiles.bin` compiles an existing
-archive the same way. Both leave out profiles that hold only imported legacy fields,
-since profile selection cannot draw them; `--include-legacy` keeps them. `rama ua view` and `rama ua compare` read archives and
+archive the same way. `rama ua view` and `rama ua compare` read archives and
 compiled sets; `rama ua view --embedded` shows the profiles built into the binary.
-
-`rama ua export --import-legacy --authorized --output profiles.json` imports the
-retained legacy rows into the counted store before exporting. Import is additive
-and restart-safe; source tables remain unchanged. Each non-null legacy field has
-conventional weight one and unknown history. Its day comes from the row's last
-update, which cannot recover individual fields' original capture times.
 
 `rama send --emulate=profiles.json --http1.1 http://localhost:8080/report`
 loads a counted export through captured-profile replay. Supply the
@@ -105,8 +98,7 @@ need a fresh capture. Captured TLS (TCP and QUIC), QUIC transport parameters and
 first-flight layout, H2 early frames and H3 SETTINGS, startup sequence and QPACK
 state are replayed where the stack can reproduce them; anything else is lowered,
 traced and reported in the preservation report, never failing the request.
-Archives exported from either storage partition load. Files in the older
-one-row-per-browser format are converted into captured profiles when loaded, and
+Archives exported from either storage partition load, and
 the bare `--emulate` flag uses the profiles embedded in the binary. A request's own
 `User-Agent` header picks a profile of the same browser (any platform if its own
 is missing); without one, any profile can be picked, and an unknown browser fails.

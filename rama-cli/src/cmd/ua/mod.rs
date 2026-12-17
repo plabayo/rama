@@ -56,16 +56,9 @@ pub(crate) struct ExportProfilesCommand {
     /// Export the authorized partition instead of public observations.
     #[arg(long)]
     pub authorized: bool,
-    /// Additively import retained legacy rows before export (writes fp_v2 only).
-    #[arg(long)]
-    pub import_legacy: bool,
     /// Replace an existing destination after a complete successful export.
     #[arg(long)]
     pub replace: bool,
-    /// Keep profiles holding only imported legacy fields. Profile selection draws only
-    /// captured flows, so such profiles cannot be emulated and are left out by default.
-    #[arg(long)]
-    pub include_legacy: bool,
     /// Write the precompiled profile set that rama-ua embeds.
     #[arg(long)]
     pub embed: bool,
@@ -97,10 +90,6 @@ pub(crate) struct CompactProfilesCommand {
     /// Replace an existing destination after a successful compaction.
     #[arg(long)]
     pub replace: bool,
-    /// Keep profiles holding only imported legacy fields. Profile selection draws only
-    /// captured flows, so such profiles cannot be emulated and are left out by default.
-    #[arg(long)]
-    pub include_legacy: bool,
     /// Leave out the profile recorded for this exact User-Agent; repeatable.
     #[arg(long = "exclude-user-agent", value_name = "USER_AGENT")]
     pub exclude_user_agents: Vec<Box<str>>,

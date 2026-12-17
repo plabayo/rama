@@ -10,7 +10,7 @@ use rama_ua::profile::{
         DrawKey, ProfileSeed,
         capabilities::CapabilitySet,
         database::UserAgentDatabase,
-        variants::{ProfileSelector, SelectionRequest, VariantPins},
+        variants::{ProfileSelector, SelectionRequest, VariantPins, VersionOffer},
     },
 };
 use tokio::time::timeout;
@@ -116,6 +116,7 @@ async fn derived_profiles_in_paired_only_and_mixed_databases_connect_without_ech
                                     connection: ConnectionContext::default(),
                                 },
                                 pins: VariantPins::default(),
+                                offer: VersionOffer::default(),
                             },
                             seed,
                             key,

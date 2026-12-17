@@ -1,8 +1,5 @@
 //! Counted fingerprint writes, serialized within each authorization partition.
 
-mod legacy;
-pub(super) use legacy::{LegacyRevision, ingest_legacy};
-
 mod export;
 pub(super) use export::{ProfileReadLimit, ScopeTruncation, load_profile, profile_ids};
 
@@ -223,7 +220,7 @@ async fn prepare_transaction<'a>(
         return Err(invalid("capture and bucket input limits"));
     }
     let prepared = capture.prepare(attempt.authorized, limits.capture)?;
-    prepare_batch_transaction(client, current_day, attempt, prepared, seed, limits, None).await
+    prepare_batch_transaction(client, current_day, attempt, prepared, seed, limits).await
 }
 
 async fn prepare_batch_transaction<'a>(
@@ -233,7 +230,6 @@ async fn prepare_batch_transaction<'a>(
     prepared: PreparedProfileCapture,
     seed: [u8; 32],
     limits: StoreLimits,
-    legacy: Option<&LegacyRevision>,
 ) -> Result<Option<Transaction<'a>>, BoxError> {
     if prepared.buckets.len() > limits.ingestion.buckets {
         return Err(bounded("joint plus component buckets"));
@@ -242,7 +238,7 @@ async fn prepare_batch_transaction<'a>(
     bound_transaction(&transaction).await?;
     let authorized = attempt.authorized;
     let row = transaction.query_one(
-        "SELECT watermark, profiles, flows, structures, buckets, runs, interned_values, canonical_bytes, sampler_seed, legacy_runs
+        "SELECT watermark, profiles, flows, structures, buckets, runs, interned_values, canonical_bytes, sampler_seed
          FROM fp_v2.quotas WHERE authorized = $1 FOR UPDATE", &[&authorized],
     ).await?;
     if i64::from(current_day) < row.try_get::<_, i64>(0)? {
@@ -262,29 +258,14 @@ async fn prepare_batch_transaction<'a>(
     {
         return Err(invalid("storage sampler seed"));
     }
-    if let Some(revision) = legacy
-        && revision.was_imported(&transaction, authorized).await?
-    {
-        return Ok(None);
-    }
-    let legacy_runs: i64 = row.try_get(9)?;
-    if legacy.is_some() && (legacy_runs < 0 || legacy_runs >= integer(limits.retained[4])?) {
-        return Err(bounded("legacy import run quota"));
-    }
     let run_id = CaptureRunId(attempt.observation.run);
     let run_row = transaction.query_opt(
-        "SELECT created_day, CASE WHEN octet_length(checkpoint::text)::bigint <= $3 THEN checkpoint::text END, legacy
+        "SELECT created_day, CASE WHEN octet_length(checkpoint::text)::bigint <= $3 THEN checkpoint::text END
          FROM fp_v2.runs WHERE authorized = $1 AND id = $2",
         &[&authorized, &&run_id.0[..], &integer(limits.checkpoint_bytes)?],
     ).await?;
     let new_run = run_row.is_none();
-    if legacy.is_some() && !new_run {
-        return Err(invalid("legacy import run collision"));
-    }
     let run = if let Some(row) = run_row {
-        if row.try_get::<_, bool>(2)? {
-            return Err(invalid("live ingestion cannot reuse a legacy run"));
-        }
         if row.try_get::<_, i64>(0)? != i64::from(run_id.created_day()) {
             return Err(invalid("stored run creation day"));
         }
@@ -351,36 +332,21 @@ async fn prepare_batch_transaction<'a>(
         .await?;
     }
     if new_run {
-        if legacy.is_some() {
-            transaction
-                .execute(
-                    "UPDATE fp_v2.quotas SET legacy_runs=legacy_runs+1 WHERE authorized=$1",
-                    &[&authorized],
-                )
-                .await?;
-        } else {
-            quota.change(4, 1)?;
-        }
+        quota.change(4, 1)?;
     }
     transaction
         .execute(
-            "INSERT INTO fp_v2.runs (authorized, id, created_day, checkpoint, legacy)
-         VALUES ($1, $2, $3, $4::text::jsonb, $5)
+            "INSERT INTO fp_v2.runs (authorized, id, created_day, checkpoint)
+         VALUES ($1, $2, $3, $4::text::jsonb)
          ON CONFLICT (authorized, id) DO UPDATE SET checkpoint = EXCLUDED.checkpoint",
             &[
                 &authorized,
                 &&run_id.0[..],
                 &i64::from(run_id.created_day()),
                 &checkpoint,
-                &legacy.is_some(),
             ],
         )
         .await?;
-    if let Some(revision) = legacy {
-        revision
-            .checkpoint(&transaction, authorized, current_day, run_id)
-            .await?;
-    }
     quota.validate()?;
     transaction
         .execute(
@@ -817,9 +783,9 @@ async fn save_bucket(
     Ok(())
 }
 
-/// Delete at most `rows` expired buckets, runs and rejection checkpoints, plus
-/// their bounded references. Shared values remain until their last reference ends.
-/// Returns whether another bounded pass may have work; no legacy table is touched.
+/// Delete at most `rows` expired buckets and runs, plus their bounded references.
+/// Shared values remain until their last reference ends.
+/// Returns whether another bounded pass may have work.
 pub(super) async fn prune(
     client: &mut Client,
     authorized: bool,
@@ -892,31 +858,13 @@ pub(super) async fn prune(
     let profiles: Vec<_> = profiles.into_iter().collect();
     let (flow_profiles, flows): (Vec<_>, Vec<_>) = flows.into_iter().unzip();
     let structures: Vec<_> = structures.into_iter().collect();
-    let expired = transaction.query(
+    let expired = transaction.execute(
         "DELETE FROM fp_v2.runs r USING
            (SELECT authorized,id FROM fp_v2.runs WHERE authorized=$1 AND created_day<$2 ORDER BY created_day,id LIMIT $3) old
-         WHERE r.authorized=old.authorized AND r.id=old.id RETURNING r.legacy",
+         WHERE r.authorized=old.authorized AND r.id=old.id",
         &[&authorized, &first, &maximum],
     ).await?;
-    let legacy_runs = expired.iter().try_fold(0_i64, |count, row| {
-        row.try_get::<_, bool>(0)
-            .map(|legacy| count + i64::from(legacy))
-    })?;
-    quota.change(4, -(i64::try_from(expired.len())? - legacy_runs))?;
-    transaction
-        .execute(
-            "UPDATE fp_v2.quotas SET legacy_runs=legacy_runs-$2 WHERE authorized=$1",
-            &[&authorized, &legacy_runs],
-        )
-        .await?;
-    more |= expired.len() == rows;
-    let expired = transaction.execute(
-        "DELETE FROM fp_v2.legacy_rejections r USING
-           (SELECT authorized,source_table,source_key FROM fp_v2.legacy_rejections
-            WHERE authorized=$1 AND rejected_day<$2 ORDER BY rejected_day,source_key LIMIT $3) old
-         WHERE r.authorized=old.authorized AND r.source_table=old.source_table AND r.source_key=old.source_key",
-        &[&authorized, &first, &maximum],
-    ).await?;
+    quota.change(4, -i64::try_from(expired)?)?;
     more |= usize::try_from(expired)? == rows;
     for (index, candidates, query) in [
         (5, &values, "DELETE FROM fp_v2.values v WHERE v.authorized=$1 AND v.id=ANY($2::bytea[])

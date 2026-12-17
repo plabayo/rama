@@ -25,7 +25,6 @@ use crate::profile::{
         quic::{QuicFlightCapture, QuicFlightCaptureLimits},
         runtime::RuntimeProfileCapture,
     },
-    format::legacy::{LegacyFieldCapture, LegacyHeaderCapture},
     model::{
         identity::{FlowKey, ProfileKey},
         scope::ProfileObservationScope,
@@ -58,9 +57,7 @@ pub enum CanonicalDomain {
     H3Sequence = 19,
     H3SequenceStructure = 20,
     QuicFlightStructure = 21,
-    LegacyHeaders = 22,
-    LegacyField = 23,
-    LegacyFieldStructure = 24,
+    // Tags 22 to 24 are retired and never reused.
     H3Bootstrap = 25,
     H3BootstrapStructure = 26,
 }
@@ -102,9 +99,6 @@ impl TryFrom<u16> for CanonicalDomain {
             19 => Ok(Self::H3Sequence),
             20 => Ok(Self::H3SequenceStructure),
             21 => Ok(Self::QuicFlightStructure),
-            22 => Ok(Self::LegacyHeaders),
-            23 => Ok(Self::LegacyField),
-            24 => Ok(Self::LegacyFieldStructure),
             25 => Ok(Self::H3Bootstrap),
             26 => Ok(Self::H3BootstrapStructure),
             _ => Err(ProfileDataError::Unsupported("canonical content domain")),
@@ -227,15 +221,6 @@ impl CanonicalValue {
         maximum_bytes: usize,
     ) -> Result<(), ProfileDataError> {
         match domain {
-            CanonicalDomain::LegacyHeaders => {
-                LegacyHeaderCapture::from_canonical(self, maximum_bytes)?;
-            }
-            CanonicalDomain::LegacyField => {
-                LegacyFieldCapture::from_canonical(self, maximum_bytes)?;
-            }
-            CanonicalDomain::LegacyFieldStructure => {
-                LegacyFieldCapture::validate_structure(self, maximum_bytes)?
-            }
             #[cfg(not(feature = "tls"))]
             CanonicalDomain::TlsStructure | CanonicalDomain::Tls => {
                 return Err(ProfileDataError::Unsupported("TLS profile component"));
@@ -538,9 +523,6 @@ mod tests {
             (19, CanonicalDomain::H3Sequence),
             (20, CanonicalDomain::H3SequenceStructure),
             (21, CanonicalDomain::QuicFlightStructure),
-            (22, CanonicalDomain::LegacyHeaders),
-            (23, CanonicalDomain::LegacyField),
-            (24, CanonicalDomain::LegacyFieldStructure),
             (25, CanonicalDomain::H3Bootstrap),
             (26, CanonicalDomain::H3BootstrapStructure),
         ] {

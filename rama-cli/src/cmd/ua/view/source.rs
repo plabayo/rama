@@ -174,24 +174,43 @@ fn file_rows(path: PathBuf, authorized: bool) -> Result<Vec<Row>, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rama::ua::profile::format::input::UserAgentProfileInput;
+    use rama::{
+        ua::profile::{
+            evidence::ProfileEvidence,
+            format::archive::{ProfileArchiveEntry, ProfileArchiveWriter},
+            model::identity::ProfileKey,
+        },
+        utils::octets::kib,
+    };
+
     #[test]
     fn viewer_loads_partial_profiles_and_escapes_terminal_controls() {
         let directory = TempDir::new_sync().unwrap();
         let file = directory.path().join("profiles.json");
-        std::fs::write(
-            &file,
-            serde_json::to_vec(&[UserAgentProfileInput::new("library/1.2\u{1b}[31m")]).unwrap(),
-        )
-        .unwrap();
+        let mut key = ProfileKey::new("library\u{1b}[31m");
+        key.user_agent = Some("library/1.2\u{1b}[31m".into());
+        let archive =
+            ProfileArchiveWriter::new(Vec::new(), false, 100, 14, ProfileArchiveLimits::default())
+                .unwrap()
+                .write_profile(ProfileArchiveEntry {
+                    evidence: ProfileEvidence {
+                        format_version: 1,
+                        profile: key.canonical(kib(16)).unwrap(),
+                        scopes: Box::default(),
+                    },
+                    sampler_seed: [0; 32],
+                })
+                .unwrap()
+                .finish()
+                .unwrap();
+        std::fs::write(&file, archive).unwrap();
         let rows = file_rows(file.clone(), false).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].summary().contains('\u{1b}'));
         assert!(!rows[0].client.contains('\u{1b}'));
         assert!(!rows[0].user_agent.contains('\u{1b}'));
         assert!(rows[0].summary().contains("none observed"));
-        assert!(rows[0].freshness.is_none());
-        std::fs::write(&file, br#"[{"uastr":"library","h1_settings":"invalid"}]"#).unwrap();
+        std::fs::write(&file, br#"[{"uastr":"library"}]"#).unwrap();
         file_rows(file, false).unwrap_err();
     }
 

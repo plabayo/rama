@@ -24,7 +24,7 @@ use rama_tls::{
 };
 use rama_ua::{
     PlatformKind, UserAgent, UserAgentKind,
-    profile::{format::input::UserAgentProfileInput, model::tls::TlsProfile},
+    profile::model::tls::{TlsProfile, WsClientConfigOverwrites},
 };
 
 use super::{
@@ -357,7 +357,6 @@ impl NativeLimits {
     }
 }
 
-/// Real browser ClientHellos retained as legacy profile rows.
 /// A recorded browser ClientHello with its User-Agent identity.
 pub(crate) struct BrowserTlsProfile {
     ua: UserAgent,
@@ -373,22 +372,26 @@ impl BrowserTlsProfile {
     }
 }
 
+/// Real browser ClientHellos, each with the User-Agent that sent it.
 pub(crate) fn browser_tls_profiles() -> Vec<BrowserTlsProfile> {
-    let rows: Vec<UserAgentProfileInput> = serde_json::from_slice(include_bytes!(
-        "../../../../rama-ua/src/profile/format/legacy/tests/browser_profiles.json"
-    ))
-    .unwrap();
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(include_bytes!("browser_client_hellos.json")).unwrap();
     rows.into_iter()
-        .map(|row| {
-            let ua = UserAgent::new(row.uastr);
+        .map(|mut row| {
+            let user_agent: String = serde_json::from_value(row["uastr"].take()).unwrap();
+            let client_hello: ClientHello =
+                serde_json::from_value(row["tls_client_hello"].take()).unwrap();
+            let ws_client_config_overwrites: Option<WsClientConfigOverwrites> =
+                serde_json::from_value(row["tls_ws_client_config_overwrites"].take()).unwrap();
+            let ua = UserAgent::new(user_agent);
             let (ua_kind, ua_version, platform) = (ua.ua_kind(), ua.ua_version(), ua.platform());
             BrowserTlsProfile {
-                tls: row.tls_client_hello.map(|client_hello| TlsProfile {
+                tls: Some(TlsProfile {
                     client_hello,
                     permute_extensions: ua_kind.is_some_and(|kind| {
                         TlsProfile::user_agent_permutes_extensions(kind, ua_version, platform)
                     }),
-                    ws_client_config_overwrites: row.tls_ws_client_config_overwrites,
+                    ws_client_config_overwrites,
                 }),
                 ua,
                 ua_kind,

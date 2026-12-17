@@ -4,23 +4,17 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use rama_core::{error::BoxError, extensions::Extension};
 use rama_http::{
-    HeaderMap, Version,
+    Version,
     headers::{ContentType, HeaderMapExt, SecFetchMode, SecPurpose, XRequestedWith},
     inspect::capture::{CaptureMetadata, CaptureStore, StoredRecord},
     proto::h2::{PseudoHeaderOrder, frame::EarlyFrameCapture},
 };
 use rama_inspect::search::matches_display;
-#[cfg(feature = "tls")]
-use rama_tls::inspect::TlsObservation;
 
 use crate::{
     UserAgent,
     profile::{
-        format::input::UserAgentProfileInput,
-        model::{
-            http::{Http1Settings, Http2Settings},
-            runtime_hints::RequestInitiator,
-        },
+        model::{http::Http2Settings, runtime_hints::RequestInitiator},
         selection::database::UserAgentDatabase,
     },
 };
@@ -88,53 +82,11 @@ impl ProfileInspector {
 
 mod export;
 mod protocol;
-pub use export::{ProfileExport, export_profiles};
+pub use export::ProfileExport;
 #[cfg(feature = "tls")]
 mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{append_quic_parameter_slots, tls_connection_slots};
-
-fn fill_profile(
-    profile: &mut UserAgentProfileInput,
-    parts: rama_http::request::Parts,
-    request_initiator: Option<RequestInitiator>,
-    h2_settings: Option<Http2Settings>,
-) {
-    if !matches!(
-        parts.version,
-        Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11 | Version::HTTP_2
-    ) {
-        return;
-    }
-    let destination = if parts.version == Version::HTTP_2 {
-        if profile.h2_settings.is_none() {
-            profile.h2_settings = h2_settings;
-        }
-        match request_initiator {
-            Some(RequestInitiator::Navigate) => &mut profile.h2_headers_navigate,
-            Some(RequestInitiator::Fetch) => &mut profile.h2_headers_fetch,
-            Some(RequestInitiator::Xhr) => &mut profile.h2_headers_xhr,
-            Some(RequestInitiator::Form) => &mut profile.h2_headers_form,
-            Some(RequestInitiator::Ws) => &mut profile.h2_headers_ws,
-            None => return,
-        }
-    } else {
-        profile.h1_settings.get_or_insert_with(|| Http1Settings {
-            title_case_headers: headers_are_title_case(&parts.headers),
-        });
-        match request_initiator {
-            Some(RequestInitiator::Navigate) => &mut profile.h1_headers_navigate,
-            Some(RequestInitiator::Fetch) => &mut profile.h1_headers_fetch,
-            Some(RequestInitiator::Xhr) => &mut profile.h1_headers_xhr,
-            Some(RequestInitiator::Form) => &mut profile.h1_headers_form,
-            Some(RequestInitiator::Ws) => &mut profile.h1_headers_ws,
-            None => return,
-        }
-    };
-    if destination.is_none() {
-        *destination = Some(parts.headers);
-    }
-}
 
 fn captured_request_initiator(
     parts: &rama_http::request::Parts,
@@ -172,16 +124,6 @@ fn captured_request_initiator(
     } else {
         RequestInitiator::Navigate
     })
-}
-
-fn headers_are_title_case(headers: &HeaderMap) -> bool {
-    !headers.is_empty()
-        && headers.keys().all(|name| {
-            name.as_original_str().split('-').all(|part| {
-                part.chars().next().is_none_or(|c| c.is_ascii_uppercase())
-                    && part.chars().skip(1).all(|c| c.is_ascii_lowercase())
-            })
-        })
 }
 
 /// An exact database User-Agent whose observed TLS or HTTP fingerprint matches.

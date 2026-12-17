@@ -44,11 +44,10 @@ impl UserAgentDatabase {
         Ok(Self::from_iter(profiles))
     }
 
-    /// Load a user-agent database from a JSON array of
-    /// [`UserAgentProfileInput`](crate::profile::format::input::UserAgentProfileInput) rows.
+    /// Load a user-agent database from a profile archive, as it was on the day it was
+    /// exported.
     ///
-    /// Complementary rows with the same User-Agent are merged and converted into
-    /// captured profiles; missing HTTP/1, HTTP/2 or TLS components are never synthesized.
+    /// Missing HTTP/1, HTTP/2 or TLS components are never synthesized.
     pub fn try_from_json_slice(bytes: &[u8]) -> Result<Self, rama_core::error::BoxError> {
         let profiles = crate::profile::format::input::try_load_profiles_json(bytes)?;
         Ok(Self::from_iter(profiles))

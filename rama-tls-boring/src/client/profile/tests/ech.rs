@@ -35,7 +35,9 @@ use rama_ua::profile::{
         DrawKey, ProfileSeed,
         capabilities::CapabilitySet,
         database::UserAgentDatabase,
-        variants::{EmulationContext, ProfileSelector, SelectionRequest, VariantPins},
+        variants::{
+            EmulationContext, ProfileSelector, SelectionRequest, VariantPins, VersionOffer,
+        },
     },
 };
 use rama_utils::octets::kib;
@@ -228,6 +230,7 @@ async fn derived_profiles_in_paired_only_and_mixed_databases_connect_without_ech
                                 connection: ConnectionContext::default(),
                             },
                             pins: VariantPins::default(),
+                            offer: VersionOffer::default(),
                         },
                         seed,
                         key,

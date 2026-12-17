@@ -6,7 +6,6 @@ use rama_core::telemetry::tracing;
 use rama_http::{HeaderMap, HeaderValue, Method, Version};
 #[cfg(feature = "tls")]
 use rama_tls::client::ClientHello;
-use rama_utils::octets::kib;
 
 #[cfg(feature = "tls")]
 use crate::profile::capture::tls::{TlsCapture, TlsCaptureLimits};
@@ -16,10 +15,7 @@ use crate::profile::{
         headers::{HeaderCapture, HeaderCapturePolicy, HeaderOccurrence, HeaderValueSource},
         joint::{CapturedSlotKind, JointCapture, JointCaptureLimits},
     },
-    format::{
-        canonical::{CanonicalDomain, CanonicalValue, ProfileDataError},
-        legacy::{LegacyFieldCapture, LegacyFieldValue},
-    },
+    format::canonical::{CanonicalDomain, CanonicalValue, ProfileDataError},
     model::{identity::FlowKey, runtime_hints::RequestInitiator, ua::UserAgentProfile},
 };
 
@@ -59,7 +55,6 @@ impl UserAgentProfile {
                     }),
                     _ => Ok(None),
                 },
-                CanonicalDomain::LegacyField => legacy_headers(&value),
                 _ => Ok(None),
             };
             match decoded {
@@ -96,14 +91,6 @@ impl UserAgentProfile {
         for (scope, value) in variants(analysis) {
             let captures = match scope.observations.domain {
                 CanonicalDomain::Joint if scope.flow.is_none() => joint_tls(&value, transport),
-                CanonicalDomain::LegacyField if transport == CapturedSlotKind::TcpTls => {
-                    LegacyFieldCapture::from_canonical(&value, kib(16)).map(|field| {
-                        match field.value {
-                            LegacyFieldValue::TcpTls(capture) => vec![capture],
-                            _ => Vec::new(),
-                        }
-                    })
-                }
                 _ => Ok(Vec::new()),
             };
             let captures = match captures {
@@ -151,23 +138,6 @@ fn joint_headers(value: &CanonicalValue) -> Result<Option<HeaderMap>, ProfileDat
     };
     let captured = HeaderCapture::from_canonical(&slot.value, &HeaderCapturePolicy::default())?;
     profile_headers(&captured.fields).map(Some)
-}
-
-fn legacy_headers(
-    value: &CanonicalValue,
-) -> Result<Option<RecordedRequestHeaders>, ProfileDataError> {
-    let field = LegacyFieldCapture::from_canonical(value, kib(16))?;
-    let (LegacyFieldValue::Headers(headers), Some((version, method, initiator))) =
-        (&field.value, field.field.request_flow())
-    else {
-        return Ok(None);
-    };
-    Ok(Some(RecordedRequestHeaders {
-        version,
-        method,
-        initiator: Some(initiator),
-        headers: profile_headers(&headers.fields)?,
-    }))
 }
 
 fn profile_headers(fields: &[HeaderOccurrence]) -> Result<HeaderMap, ProfileDataError> {

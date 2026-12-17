@@ -47,7 +47,7 @@ use crate::{
             database::UserAgentDatabase,
             variants::{
                 ConnectionSelection, EmulationContext, ProfileSelector, SelectionError,
-                SelectionRequest, VariantPins, bootstrap::ConnectionBootstrapRequest,
+                SelectionRequest, VariantPins, VersionOffer, bootstrap::ConnectionBootstrapRequest,
             },
         },
     },
@@ -312,41 +312,8 @@ where
 
 impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
     fn select<Body>(&self, req: &Request<Body>, detected: bool) -> Result<(), BoxError> {
-        if !is_auto(req) {
-            return self.select_once(req, None, true, detected);
-        }
-        // The profile's own versions are tried before any fallback to another identity.
-        for target in [None, Some(Version::HTTP_11), Some(Version::HTTP_2)] {
-            match self.select_once(req, target, false, detected) {
-                Err(error) => match error.downcast_ref::<SelectionError>() {
-                    // A profile may hold a version's requests without a connection for it.
-                    Some(
-                        SelectionError::MissingFlow
-                        | SelectionError::MissingCapabilities(_)
-                        | SelectionError::IncompatibleConnectionContext,
-                    ) => {}
-                    // No profile of this identity: only the relaxed selection can help.
-                    Some(SelectionError::MissingProfile) => break,
-                    _ => return Err(error),
-                },
-                Ok(()) => return Ok(()),
-            }
-        }
-        self.select_once(req, None, true, detected)
-    }
-
-    /// Select for the request, or for `target` when given; a selected `target` is set on it.
-    /// Only `relax` lets the selector loosen to another identity; `detected` marks a
-    /// User-Agent this layer read from the header rather than one the caller configured.
-    fn select_once<Body>(
-        &self,
-        req: &Request<Body>,
-        target: Option<Version>,
-        relax: bool,
-        detected: bool,
-    ) -> Result<(), BoxError> {
         let config = &self.config;
-        let required = required_capabilities(req, target).map_err(BoxError::from)?;
+        let required = required_capabilities(req).map_err(BoxError::from)?;
         let connection = req
             .extensions()
             .get_ref::<ConnectionContext>()
@@ -354,9 +321,7 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
             .unwrap_or_default();
         let flow = request_flow(
             req,
-            target
-                .or_else(|| req.target_http_version())
-                .unwrap_or(req.version()),
+            req.target_http_version().unwrap_or(req.version()),
             connection,
         )?;
         let seed = config.seed.unwrap_or_else(random_seed);
@@ -371,6 +336,12 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
                 .get_ref::<VariantPins>()
                 .copied()
                 .unwrap_or(config.pins),
+            // Without a caller's version or ALPN, the offer follows the profile's requests.
+            offer: if is_auto(req) {
+                VersionOffer::Narrowed
+            } else {
+                VersionOffer::Fixed
+            },
         };
         #[cfg(feature = "tls")]
         if req
@@ -385,21 +356,17 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
                     .is_ok_and(|resolution| resolution.config.is_some()),
             );
         }
-        let fallback = if relax {
-            req.extensions()
-                .get_ref::<ProfileSelectFallback>()
-                .copied()
-                .unwrap_or(config.select_fallback)
-        } else {
-            ProfileSelectFallback::Abort
-        };
+        let fallback = req
+            .extensions()
+            .get_ref::<ProfileSelectFallback>()
+            .copied()
+            .unwrap_or(config.select_fallback);
         let mut selected = self.source.select_profile(&request, seed, connection_key);
         // An auto-detected User-Agent is a preference, not a configured selector: without a
         // profile of that User-Agent, such as for `desktop firefox`, the browser family is
         // emulated. A profile that exists is never swapped for another identity, and a
         // configured `user_agent` (selector or extension) is only relaxed by the fallback policy.
-        if relax
-            && detected
+        if detected
             && matches!(&selected, Err(SelectionError::MissingProfile))
             && config.selector.user_agent.is_none()
             && request.client.user_agent.is_some()
@@ -421,17 +388,18 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
             selected = self.source.select_profile(&request, seed, connection_key);
         }
         let selected = selected?;
-        // An auto offer holds only the versions under which the profile can replay this
-        // request; a peer picking another would fail it after connecting.
-        let (target, selected) = match target {
-            None if is_auto(req) => match selected.for_flow_version() {
-                Some((version, narrowed)) => (Some(version), narrowed),
-                None => (None, selected),
-            },
-            target => (target, selected),
-        };
-        if let Some(target) = target {
-            req.extensions().insert(TargetHttpVersion(target));
+        // A narrowed offer holds the one version under which the profile replays this
+        // request; a peer picking the other would fail it after connecting.
+        if required.h1 && required.h2 {
+            let narrowed = selected.required();
+            let version = match (narrowed.h1, narrowed.h2) {
+                (true, false) => Some(Version::HTTP_11),
+                (false, true) => Some(Version::HTTP_2),
+                _ => None,
+            };
+            if let Some(version) = version {
+                req.extensions().insert(TargetHttpVersion(version));
+            }
         }
         let selected = Arc::new(
             if req.extensions().contains::<ConnectionBootstrapRequest>() {
@@ -801,15 +769,11 @@ fn is_auto<Body>(req: &Request<Body>) -> bool {
             .is_some_and(|protocol| protocol.is_secure())
 }
 
-fn required_capabilities<Body>(
-    req: &Request<Body>,
-    target: Option<Version>,
-) -> Result<CapabilitySet, SelectionError> {
-    let explicit = target.or_else(|| {
-        req.extensions()
-            .get_ref::<TargetHttpVersion>()
-            .map(|target| target.0)
-    });
+fn required_capabilities<Body>(req: &Request<Body>) -> Result<CapabilitySet, SelectionError> {
+    let explicit = req
+        .extensions()
+        .get_ref::<TargetHttpVersion>()
+        .map(|target| target.0);
     let version = explicit.unwrap_or(req.version());
     let configured = req.extensions().get_ref::<TlsAlpn>().cloned();
     if version == Version::HTTP_3 {

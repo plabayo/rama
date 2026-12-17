@@ -216,6 +216,7 @@ fn pins_replay(version: Version, flows: &[FlowKey]) -> Vec<bool> {
                 required,
                 flow: flow.clone(),
                 pins: VariantPins::default(),
+                offer: VersionOffer::default(),
             };
             query.pins.request = Some(pin);
             let selected = match database.select(&query, ProfileSeed([5; 32]), DrawKey([5; 32])) {
@@ -360,24 +361,65 @@ fn a_tcp_offer_narrows_to_the_one_version_holding_a_flow_of_the_request_kind() {
                     required: tcp,
                     flow: requested.clone(),
                     pins: VariantPins::default(),
+                    offer: VersionOffer::Narrowed,
                 },
                 ProfileSeed([1; 32]),
                 DrawKey([2; 32]),
             )
             .unwrap_or_else(|error| panic!("{requested:?}: {error}"));
-        let narrowed = selected.for_flow_version();
-        assert_eq!(
-            narrowed.as_ref().map(|(version, _)| *version),
-            expected,
-            "{requested:?}"
-        );
-        if let Some((version, narrowed)) = narrowed {
-            let required = narrowed.required();
-            assert_eq!(
-                (required.h1, required.h2),
-                (version == Version::HTTP_11, version == Version::HTTP_2)
-            );
-            assert!(required.tls_tcp);
-        }
+        let required = selected.required();
+        assert!(required.tls_tcp);
+        let narrowed = match (required.h1, required.h2) {
+            (true, false) => Some(Version::HTTP_11),
+            (false, true) => Some(Version::HTTP_2),
+            _ => None,
+        };
+        assert_eq!(narrowed, expected, "{requested:?}");
     }
+}
+
+#[test]
+fn a_selection_matches_a_flow_only_on_the_transport_of_its_connection() {
+    let select = |transport| {
+        let mut recorded = navigation(Version::HTTP_11);
+        if let FlowKey::Http { connection, .. } = &mut recorded {
+            connection.transport = Some(transport);
+        }
+        let database: UserAgentDatabase =
+            [UserAgentProfile::from_captured(analysis_with(&[recorded]))]
+                .into_iter()
+                .collect();
+        database.select(
+            &SelectionRequest {
+                client: ProfileSelector::default(),
+                required: run(Transport::TlsTcp, Version::HTTP_11),
+                flow: navigation(Version::HTTP_11),
+                pins: VariantPins::default(),
+                offer: VersionOffer::default(),
+            },
+            ProfileSeed([1; 32]),
+            DrawKey([2; 32]),
+        )
+    };
+    let selected = select(Transport::TlsTcp).unwrap();
+    let connection = selected
+        .connection(
+            &ConnectionContext::default(),
+            ProfileSeed([1; 32]),
+            DrawKey([2; 32]),
+        )
+        .unwrap();
+    selected
+        .request(
+            &connection,
+            &navigation(Version::HTTP_11),
+            &HeaderMap::new(),
+            ProfileSeed([1; 32]),
+            DrawKey([3; 32]),
+        )
+        .unwrap();
+    assert!(matches!(
+        select(Transport::Tcp),
+        Err(SelectionError::MissingFlow)
+    ));
 }

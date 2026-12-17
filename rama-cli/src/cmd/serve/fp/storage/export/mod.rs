@@ -16,7 +16,6 @@ use rama::{
                 ProfileArchiveEntry, ProfileArchiveLimits, ProfileArchiveWriter,
                 load_recorded_profile_archive_snapshot,
             },
-            canonical::CanonicalDomain,
             compiled::{
                 decode_compiled_profiles, encode_compiled_profiles, is_compiled_profile_set,
             },
@@ -143,19 +142,6 @@ impl StagedExport {
     }
 }
 
-/// Whether a profile holds only imported legacy fields, which selection cannot draw.
-fn legacy_only(domains: impl IntoIterator<Item = CanonicalDomain>) -> bool {
-    let mut legacy = false;
-    for domain in domains {
-        match domain {
-            CanonicalDomain::LegacyField => legacy = true,
-            CanonicalDomain::Joint => return false,
-            _ => {}
-        }
-    }
-    legacy
-}
-
 /// Whether the operator left this profile out by its exact User-Agent.
 fn excluded(user_agents: &[Box<str>], profile: &AnalyzedProfile) -> bool {
     profile
@@ -184,7 +170,6 @@ fn report_exclusions(
 /// Profiles the export read and then left out itself.
 #[derive(Debug, Default)]
 struct ExportLeftOut {
-    legacy_only: Vec<Box<str>>,
     excluded: Vec<Box<str>>,
 }
 
@@ -219,7 +204,7 @@ fn report_export(
     left_out: &ExportLeftOut,
 ) -> io::Result<()> {
     let verbose = command.verbose;
-    let exported = read.read - left_out.legacy_only.len() - left_out.excluded.len();
+    let exported = read.read - left_out.excluded.len();
     // Profiles past the count bound are neither counted nor read.
     let more = if read.over_count { "+" } else { "" };
     writeln!(
@@ -274,14 +259,6 @@ fn report_export(
             read.left_window.len(),
         )?;
         list_profiles(out, verbose, &read.left_window)?;
-    }
-    if !left_out.legacy_only.is_empty() {
-        writeln!(
-            out,
-            "Profile export: {} legacy-only profiles left out; --include-legacy keeps them.",
-            left_out.legacy_only.len(),
-        )?;
-        list_profiles(out, verbose, &left_out.legacy_only)?;
     }
     report_exclusions(out, &command.exclude_user_agents, left_out.excluded.len())?;
     list_profiles(out, verbose, &left_out.excluded)?;
@@ -345,20 +322,11 @@ pub(crate) async fn export_counted_profiles(
     )
     .await?;
     let day = source.day();
-    if command.import_legacy {
-        super::legacy::import_from_environment(command.authorized).await?;
-    }
-    let include_legacy = command.include_legacy;
     let mut left_out = ExportLeftOut::default();
     if command.embed {
         let (authorized, horizon) = (command.authorized, command.days);
         let mut profiles = Vec::new();
         while let Some(SourcedProfile { label, entry }) = source.next().await? {
-            if !include_legacy && legacy_only(entry.evidence.scopes.iter().map(|s| s.window.domain))
-            {
-                left_out.legacy_only.push(label);
-                continue;
-            }
             let analyzed = tokio::task::spawn_blocking(move || {
                 entry.analyze(authorized, day, horizon, ProfileAnalysisLimits::default())
             })
@@ -387,12 +355,7 @@ pub(crate) async fn export_counted_profiles(
             StagedExport::create(output, replace, authorized, day, days, limits)
         })
         .await??;
-        while let Some(SourcedProfile { label, entry }) = source.next().await? {
-            if !include_legacy && legacy_only(entry.evidence.scopes.iter().map(|s| s.window.domain))
-            {
-                left_out.legacy_only.push(label);
-                continue;
-            }
+        while let Some(SourcedProfile { entry, .. }) = source.next().await? {
             staged = tokio::task::spawn_blocking(move || staged.write(entry)).await??;
         }
         tokio::task::spawn_blocking(move || staged.finish()).await??;
@@ -432,13 +395,7 @@ pub(crate) fn compact_profile_archive(command: &CompactProfilesCommand) -> Resul
         .collect()
     };
     drop(bytes);
-    let profiles: Vec<_> = analyzed
-        .into_iter()
-        .filter(|profile| {
-            command.include_legacy
-                || !legacy_only(profile.scopes.iter().map(|scope| scope.observations.domain))
-        })
-        .collect();
+    let profiles = analyzed;
     let kept = profiles.len();
     let profiles: Vec<_> = profiles
         .into_iter()

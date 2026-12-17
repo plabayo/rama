@@ -423,7 +423,7 @@ impl App {
                     Span::styled(format!("{} observed", row.weight), NUMBER),
                     Span::styled(
                         row.freshness.as_ref().map_or_else(
-                            || " · legacy capture, history unknown".to_owned(),
+                            || " · history unknown".to_owned(),
                             |freshness| format!(" · {freshness}"),
                         ),
                         DIM,
@@ -610,10 +610,7 @@ fn profile_view(index: usize, row: &Row) -> ProfileView {
         .collect::<Vec<Vec<_>>>();
     let mut overview = Vec::new();
     match &row.profile.captured {
-        None => overview.push(Line::from(Span::styled(
-            "Legacy capture: original sample counts and freshness are unknown.",
-            DIM,
-        ))),
+        None => overview.push(Line::from(Span::styled("No captured observations.", DIM))),
         Some(captured) => {
             overview.push(Line::from(Span::styled("Layers", SECTION)));
             for (position, layer) in Layer::ALL.iter().enumerate().skip(1) {

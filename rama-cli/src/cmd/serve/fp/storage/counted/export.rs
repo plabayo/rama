@@ -149,6 +149,8 @@ pub(in super::super) struct ListedProfile {
 }
 
 /// At most `maximum` profiles with buckets in the export window, in export order.
+///
+/// Buckets of the retired domains 22 to 24 may remain stored; no export query reads them.
 pub(in super::super) async fn profile_ids(
     client: &Client,
     authorized: bool,

@@ -562,7 +562,17 @@ def compare_quic_captures(
                 "QUIC TLS/parameters/first flight have no matching retained joint: " + detail
             )
         if len(matches) != 1:
-            raise ValueError("ambiguous retained QUIC joint projection")
+            # Variant IDs, slot kinds and scope context only: never captured values.
+            first = candidates[matches[0]][2]
+            detail = "; ".join(
+                f"candidate {index}: variant={candidates[index][1][:16]}"
+                f" slots={sorted(candidates[index][2])}"
+                f" differs_from_first={sorted(kind for kind in set(first) | set(candidates[index][2]) if first.get(kind) != candidates[index][2].get(kind))}"
+                f" domain={candidates[index][4].get('domain')}"
+                f" context={json.dumps(candidates[index][4].get('context', {}).get('connection'), sort_keys=True)}"
+                for index in matches
+            )
+            raise ValueError("ambiguous retained QUIC joint projection: " + detail)
         _identity, variant, slots, profile, scope = candidates[matches[0]]
         if "Http3Bootstrap" in slots:
             bootstrap_insertions += verify_bootstrap(

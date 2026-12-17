@@ -1,4 +1,4 @@
-//! Additive fingerprint storage migrations, committed before a writer starts.
+//! Fingerprint storage migrations, committed before a writer starts.
 
 use rama::{
     error::{BoxError, BoxErrorExt as _, ErrorContext as _},
@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0005.sql"),
     include_str!("migrations/0006.sql"),
     include_str!("migrations/0007.sql"),
+    include_str!("migrations/0008.sql"),
 ];
 
 pub(super) async fn apply(client: &mut Client) -> Result<(), BoxError> {
@@ -120,6 +121,10 @@ mod checksums {
             [
                 60, 74, 11, 213, 17, 221, 133, 154, 5, 86, 210, 175, 108, 242, 240, 210, 28, 29,
                 86, 180, 155, 161, 29, 247, 94, 49, 162, 200, 73, 200, 98, 200,
+            ],
+            [
+                147, 174, 152, 70, 171, 231, 85, 101, 229, 229, 20, 148, 212, 14, 173, 5, 117, 251,
+                228, 119, 110, 230, 181, 43, 40, 18, 104, 68, 59, 255, 46, 179,
             ],
         ];
         assert_eq!(MIGRATIONS.len(), expected.len());

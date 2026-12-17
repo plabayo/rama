@@ -9,11 +9,13 @@ use rama::http::proto::h2::frame::{
 use rama::http::server::HttpServer;
 use rama::http::{Body, Response};
 use rama::http::{HeaderMap, HeaderName, HeaderValue};
+use rama::http::{Method, Version};
 use rama::net::client::EstablishedClientConnection;
 use rama::service::service_fn;
 use rama::tls::boring::client::TlsConnector;
 use rama::tls::boring::client::profile::compiler::ConnectionProfileCompiler;
 use rama::tls::boring::server::TlsAcceptorLayer;
+use rama::tls::client::ClientHello;
 use rama::tls::client::parse_client_hello;
 use rama::tls::client::{ServerVerifyMode, TlsClientConfig};
 use rama::tls::fingerprint::Ja4;
@@ -23,10 +25,23 @@ use rama::ua::layer::emulate::SelectedUserAgentProfile;
 use rama::ua::layer::emulate::{
     ProfileEmulateHttpConnectModifier, ProfileEmulateHttpRequestModifierLayer, ProfileEmulateLayer,
 };
-use rama::ua::profile::format::input::UserAgentProfileInput;
-use rama::ua::profile::model::http::{Http1Settings, Http2Settings};
+use rama::ua::profile::analysis::profile::{ProfileAnalysisLimits, analyze_profile_evidence};
+use rama::ua::profile::capture::CAPTURE_REVISION;
+use rama::ua::profile::capture::completeness::ProfileCaptureCompleteness;
+use rama::ua::profile::capture::headers::HeaderCapturePolicy;
+use rama::ua::profile::capture::http2::{H2Capture, H2CaptureLimits};
+use rama::ua::profile::capture::joint::{
+    CaptureLevel, CapturedSlot, CapturedSlotKind, JointCapture,
+};
+use rama::ua::profile::capture::observation::ProfileCapture;
+use rama::ua::profile::capture::tls::{TlsCapture, TlsCaptureLimits, TlsCaptureTransport};
+use rama::ua::profile::evidence::collector::ProfileEvidenceCollector;
+use rama::ua::profile::evidence::transaction::CaptureRunId;
+use rama::ua::profile::model::identity::{ConnectionContext, FetchContext, FlowKey, ProfileKey};
+use rama::ua::profile::model::runtime_hints::RequestInitiator;
+use rama::ua::profile::model::ua::UserAgentProfile;
 use rama::ua::profile::selection::database::UserAgentDatabase;
-use rama::ua::{PlatformKind, UserAgentKind};
+use rama::ua::{PlatformKind, UserAgent, UserAgentKind};
 use rama::{Layer, Service};
 use rama_http::layer::version_adapter::RequestVersionAdapter;
 use std::convert::Infallible;
@@ -276,16 +291,12 @@ async fn test_ua_emulation() {
             .to_str()
             .unwrap()
             .to_owned();
-        let mut row = UserAgentProfileInput::new(user_agent);
-        row.h1_settings = Some(Http1Settings::default());
-        row.h1_headers_navigate = Some(HeaderMap::default());
-        row.h2_settings = Some(Http2Settings {
-            early_frames: Some(marked_early_frames()),
-            ..Http2Settings::default()
-        });
-        row.h2_headers_navigate = Some(test_case.h2_headers_navigate);
-        row.tls_client_hello = Some(client_hello);
-        let profile = row.try_into_profile().expect(description);
+        let profile = captured_profile(
+            &user_agent,
+            &client_hello,
+            &marked_early_frames(),
+            &test_case.h2_headers_navigate,
+        );
         assert_eq!(profile.ua_kind, Some(test_case.ua_kind), "{description}");
         assert_eq!(profile.platform, test_case.ua_platform, "{description}");
         assert_eq!(profile.ua_version, test_case.ua_version, "{description}");
@@ -335,11 +346,21 @@ async fn test_ua_emulation() {
 #[tokio::test]
 #[ignore = "slow: emulates every embedded browser profile"]
 async fn test_ua_browser_profiles_are_all_resulting_in_correct_traffic_flow() {
-    // Legacy browser rows load as captured profiles, emulated one at a time.
-    let ua_db = UserAgentDatabase::try_from_json_slice(include_bytes!(
-        "../../rama-ua/src/profile/format/legacy/tests/browser_profiles.json"
-    ))
-    .unwrap();
+    // Every embedded profile recorded with a navigation over TLS, emulated one at a time.
+    let embedded = UserAgentDatabase::try_embedded().unwrap();
+    let ua_db: UserAgentDatabase = embedded
+        .iter()
+        .filter(|profile| {
+            let capabilities = profile.capabilities();
+            capabilities.tls_tcp
+                && profile.recorded_request_headers().iter().any(|recorded| {
+                    recorded.initiator == Some(RequestInitiator::Navigate)
+                        && recorded.method == Method::GET
+                        && matches!(recorded.version, Version::HTTP_11 | Version::HTTP_2)
+                })
+        })
+        .cloned()
+        .collect();
     assert!(!ua_db.is_empty(), "no profiles found");
 
     let counter = Arc::new(AtomicUsize::new(0));
@@ -472,6 +493,92 @@ where
 }
 
 use rama::net::test_utils::client::MockSocket;
+
+/// A profile recorded with one TLS connection carrying `early` and a navigation under
+/// each TCP HTTP version, the HTTP/2 one with `h2_headers`.
+fn captured_profile(
+    user_agent: &str,
+    hello: &ClientHello,
+    early: &EarlyFrameCapture,
+    h2_headers: &HeaderMap,
+) -> UserAgentProfile {
+    const DAY: u32 = 1;
+    let key = ProfileKey::from_user_agent(&UserAgent::new(user_agent.to_owned()));
+    let limits = ProfileAnalysisLimits::default();
+    let mut collector = ProfileEvidenceCollector::new(
+        &key,
+        false,
+        CaptureRunId::new(DAY, [0; 12]),
+        [0; 32],
+        DAY,
+        limits,
+    )
+    .unwrap();
+    let capture = |flow, level, slots: Vec<CapturedSlot>| ProfileCapture {
+        revision: CAPTURE_REVISION,
+        profile: key.clone(),
+        flow,
+        connection: ConnectionContext::default(),
+        joint: JointCapture {
+            completeness: ProfileCaptureCompleteness::Complete,
+            level,
+            slots: slots.into(),
+        },
+    };
+    let tls_limits = TlsCaptureLimits::default();
+    let h2_limits = H2CaptureLimits::default();
+    let connection = vec![
+        CapturedSlot {
+            kind: CapturedSlotKind::TcpTls,
+            value: TlsCapture::capture(
+                ProfileCaptureCompleteness::Complete,
+                TlsCaptureTransport::Tcp,
+                hello,
+                tls_limits,
+            )
+            .unwrap()
+            .canonical(tls_limits)
+            .unwrap(),
+        },
+        CapturedSlot {
+            kind: CapturedSlotKind::Http2EarlyFrames,
+            value: H2Capture::capture(early, h2_limits)
+                .unwrap()
+                .canonical(h2_limits)
+                .unwrap(),
+        },
+    ];
+    collector
+        .observe(DAY, &capture(None, CaptureLevel::Connection, connection))
+        .unwrap();
+    let policy = HeaderCapturePolicy::default();
+    for (version, headers) in [
+        (Version::HTTP_11, &HeaderMap::default()),
+        (Version::HTTP_2, h2_headers),
+    ] {
+        let flow = FlowKey::Http {
+            version,
+            method: Method::GET,
+            initiator: Some(RequestInitiator::Navigate),
+            fetch: FetchContext::from_headers(headers, limits.metadata_bytes).unwrap(),
+            connection: ConnectionContext::default(),
+        };
+        let slots = vec![CapturedSlot {
+            kind: CapturedSlotKind::Headers,
+            value: policy
+                .capture(ProfileCaptureCompleteness::Complete, version, headers, None)
+                .unwrap()
+                .canonical(&policy)
+                .unwrap(),
+        }];
+        collector
+            .observe(DAY, &capture(Some(flow), CaptureLevel::Request, slots))
+            .unwrap();
+    }
+    UserAgentProfile::from_captured(
+        analyze_profile_evidence(&collector.finish(), false, [0; 32], DAY, 1, limits).unwrap(),
+    )
+}
 
 /// A SETTINGS entry no implementation sends on its own.
 fn marked_setting() -> Setting {
