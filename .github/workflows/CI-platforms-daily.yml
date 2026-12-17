@@ -1001,6 +1001,7 @@ jobs:
           path: |
             ${{ runner.temp }}/browser-evidence/headers.pdml
             ${{ runner.temp }}/browser-evidence/reference.pcapng
+            ${{ runner.temp }}/browser-evidence/fp.log
 
   test-safari-desktop:
     # A manual run may name the jobs it wants; any other run takes them all.
@@ -1111,6 +1112,7 @@ jobs:
           path: |
             ${{ runner.temp }}/safari-*/report.json
             ${{ runner.temp }}/safari-*/server.log
+            ${{ runner.temp }}/safari-full-*/fp.log
             ${{ runner.temp }}/safari-full-*/*.json
             ${{ runner.temp }}/safari-full-*/*.pdml
             ${{ runner.temp }}/safari-full-*/*.pcapng
