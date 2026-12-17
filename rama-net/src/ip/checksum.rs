@@ -16,37 +16,55 @@ impl InternetChecksum {
     }
 
     /// Add bytes in network order.
+    #[inline]
     pub fn update(&mut self, mut bytes: &[u8]) {
-        if let Some(high) = self.high.take() {
-            if let Some((&low, rest)) = bytes.split_first() {
-                self.add(u16::from_be_bytes([high, low]));
-                bytes = rest;
-            } else {
-                self.high = Some(high);
+        if let Some(high) = self.high {
+            let Some((&low, rest)) = bytes.split_first() else {
                 return;
+            };
+            self.add(u16::from_be_bytes([high, low]));
+            bytes = rest;
+        }
+
+        // RFC 1071 §2. Sum native-endian words in parallel, then fold and
+        // convert once per block. Even all-ones input fits comfortably in
+        // u64. An even block size keeps the odd byte at the very end.
+        self.high = None;
+        for block in bytes.chunks(1 << 16) {
+            let (words, tail) = block.as_chunks::<4>();
+            let mut sum = words
+                .iter()
+                .map(|&word| u64::from(u32::from_ne_bytes(word)))
+                .sum::<u64>();
+            if let Some(pair) = tail.first_chunk::<2>() {
+                sum += u64::from(u16::from_ne_bytes(*pair));
             }
+            if tail.len() % 2 != 0 {
+                self.high = tail.last().copied();
+            }
+            // At most 2^14 words give a sum below 2^46. Folding to 32 bits
+            // leaves less than 2^32 + 2^14, so two 16-bit folds suffice.
+            sum = (sum & 0xffff_ffff) + (sum >> 32);
+            sum = (sum & 0xffff) + (sum >> 16);
+            sum = (sum & 0xffff) + (sum >> 16);
+            self.add(u16::from_be(sum as u16));
         }
-        let (pairs, remainder) = bytes.as_chunks::<2>();
-        for pair in pairs {
-            self.add(u16::from_be_bytes([pair[0], pair[1]]));
-        }
-        self.high = remainder.first().copied();
     }
 
+    #[inline]
     fn add(&mut self, word: u16) {
-        let sum = u32::from(self.sum) + u32::from(word);
-        // Two 16-bit words sum to at most 0x1fffe, so one carry fold fits u16.
-        self.sum = ((sum & 0xffff) + (sum >> 16)) as u16;
+        let (sum, carry) = self.sum.overflowing_add(word);
+        self.sum = sum + u16::from(carry);
     }
 
     /// Complemented checksum, suitable for writing in network byte order.
     /// Checking a complete valid message including its checksum yields zero.
     #[must_use]
+    #[inline]
     pub fn finish(mut self) -> u16 {
         if let Some(high) = self.high {
             self.add(u16::from(high) << 8);
         }
-        // Every addition is already folded, including the padded final byte.
         !self.sum
     }
 }

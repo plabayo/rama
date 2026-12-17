@@ -9,6 +9,7 @@ keywords = ["http", "headers", "mime", "rama"]
 categories = ["web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
+exclude = ["/fixtures/hpack/**"]
 
 [package.metadata.docs.rs]
 all-features = true

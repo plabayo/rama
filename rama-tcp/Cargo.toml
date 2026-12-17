@@ -9,6 +9,7 @@ keywords = ["io", "async", "tcp", "network", "rama"]
 categories = ["asynchronous", "network-programming", "web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
+exclude = ["/specifications/**"]
 
 [package.metadata.cargo-public-api-crates]
 allowed = []
@@ -32,14 +33,17 @@ default = []
 dial9 = ["dep:dial9", "dep:dial9-trace-format", "rama-core/dial9", "rama-net/dial9"]
 
 [dependencies]
+bitflags = { workspace = true }
 dial9 = { workspace = true, optional = true }
 dial9-trace-format = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 rama-core = { workspace = true, features = ["std"] }
+rama-crypto = { workspace = true, features = ["hmac"] }
 rama-net = { workspace = true, features = ["std"] }
 rama-utils = { workspace = true, features = ["std"] }
 rand = { workspace = true }
+slab = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "time"] }
 
 [target.'cfg(target_family = "unix")'.dependencies]
@@ -50,7 +54,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Network
 
 [dev-dependencies]
 ahash = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]
 workspace = true

@@ -355,18 +355,28 @@ pub struct IpPacketQuote {
 impl IpPacketQuote {
     /// Parse the header of an invoking packet quoted by an ICMP error.
     pub fn parse(bytes: &[u8]) -> Result<Self, IpPacketError> {
-        let packet = match bytes.first().map(|b| b >> 4) {
-            Some(4) => IpPacket::V4(super::Ipv4Packet::parse_inner(bytes, true)?),
-            Some(6) => IpPacket::V6(super::Ipv6Packet::parse_inner(bytes, true)?),
-            None => return Err(IpPacketError::Truncated),
-            _ => return Err(IpPacketError::Version),
-        };
-        Ok(Self {
+        Ok(parse_quote(bytes)?.into())
+    }
+}
+
+impl From<IpPacket<'_>> for IpPacketQuote {
+    fn from(packet: IpPacket<'_>) -> Self {
+        Self {
             source: packet.source(),
             destination: packet.destination(),
             protocol: packet.protocol(),
-        })
+        }
     }
+}
+
+// Only expose truncated packet views inside the IP module.
+pub(super) fn parse_quote(bytes: &[u8]) -> Result<IpPacket<'_>, IpPacketError> {
+    Ok(match bytes.first().map(|b| b >> 4) {
+        Some(4) => IpPacket::V4(super::Ipv4Packet::parse_inner(bytes, true)?),
+        Some(6) => IpPacket::V6(super::Ipv6Packet::parse_inner(bytes, true)?),
+        None => return Err(IpPacketError::Truncated),
+        _ => return Err(IpPacketError::Version),
+    })
 }
 
 /// The two ICMPv6 echo message kinds used by link-MTU verification.

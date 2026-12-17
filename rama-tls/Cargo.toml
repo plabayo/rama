@@ -45,7 +45,7 @@ nom = { workspace = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 rama-core = { workspace = true, features = ["std"] }
-rama-crypto = { workspace = true }
+rama-crypto = { workspace = true, features = ["pki"] }
 rama-dns = { workspace = true, optional = true }
 rama-inspect = { workspace = true, optional = true }
 rama-net = { workspace = true, features = ["std"] }

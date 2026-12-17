@@ -112,3 +112,6 @@ mod proxy_reuse;
     feature = "test-utils"
 ))]
 mod proxy_tls_leg;
+
+#[cfg(feature = "http-full")]
+mod userspace_tcp;

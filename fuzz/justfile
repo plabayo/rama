@@ -35,6 +35,8 @@ http-file SECONDS="0": (_run "http_file" SECONDS "-dict=fuzz/dictionaries/http_f
 
 http-date SECONDS="0": (_run "http_date" SECONDS "-max_len=64")
 
+ip-checksum SECONDS="0": (_run "ip_checksum" SECONDS "-max_len=262145")
+
 dns-txt-rr SECONDS="0": (_run "dns_txt_rr" SECONDS "-max_len=4096")
 
 uri-parse SECONDS="0": (_run "uri_parse" SECONDS "-max_len=65534")

@@ -6,6 +6,10 @@
 //! - Public and private keys
 //! - Signing
 //!
+//! The default `pki` feature includes HMAC and certificate support.
+//! For HMAC without certificate dependencies, disable default features
+//! and enable `hmac`. SHA-256 digests are always available.
+//!
 //! # Rama
 //!
 //! Crate used by the end-user `rama` crate and `rama` crate authors alike.
@@ -24,20 +28,29 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(test, allow(clippy::float_cmp))]
 
+#[cfg(feature = "pki")]
 mod asn1;
 
+#[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod cert;
 
 #[cfg(feature = "aws-lc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "aws-lc")))]
 pub mod jose;
 
+#[cfg(feature = "hmac")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hmac")))]
 pub mod hmac;
 
 pub mod digest;
 
+#[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod pem;
 
+#[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod pki_types {
     //! Pki types used by rama. Currently this is a re-export of the [`rustls-pki-types`][rustls_pki_types] crate.
     //!
@@ -55,10 +68,16 @@ pub mod native_certs;
 #[cfg_attr(docsrs, doc(cfg(feature = "native-certs")))]
 pub mod platform_verifier;
 
+#[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod ocsp;
 
+#[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod crl;
 
+#[cfg(feature = "pki")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod dep {
     //! Dependencies for rama crypto modules.
     //!

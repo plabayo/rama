@@ -205,6 +205,71 @@ pub unsafe trait IoBufMut: IoBuf + SetLen {
     }
 }
 
+mod private {
+    pub trait IoBufMutExtSealed {}
+    impl<B: super::IoBufMut + ?Sized> IoBufMutExtSealed for B {}
+}
+
+/// Safe length changes for every [`IoBufMut`].
+///
+/// They let an adapter hand an owned buffer to code that needs initialized
+/// memory (an `&mut [u8]` read target) without any `unsafe` of its own.
+pub trait IoBufMutExt: IoBufMut + private::IoBufMutExtSealed {
+    /// Make the initialized region exactly `len` bytes, zero-filling only the
+    /// bytes beyond the current initialized length.
+    ///
+    /// Returns `false`, leaving the buffer unchanged, when `len` exceeds the
+    /// buffer's capacity.
+    fn set_len_filled(&mut self, len: usize) -> bool;
+
+    /// Shrink the initialized region to at most `len` bytes.
+    fn truncate_init(&mut self, len: usize);
+}
+
+impl<B: IoBufMut + ?Sized> IoBufMutExt for B {
+    fn set_len_filled(&mut self, len: usize) -> bool {
+        let init = self.buf_len();
+        if let Some(missing) = len.checked_sub(init) {
+            let Some(tail) = self.spare_mut().get_mut(..missing) else {
+                return false;
+            };
+            tail.fill(MaybeUninit::new(0));
+        }
+        // SAFETY:
+        // Operation: `SetLen::set_len(len)` on `B`.
+        // Contract: the first `len` bytes of the storage `S` are initialized and
+        // `len` is at most the capacity.
+        // Evidence:
+        // - PRECONDITION (`IoBufMut` law 1, the `unsafe impl` contract of `B`):
+        //   `S[..init]` is initialized and `spare_mut()` is `S[init..]`, so the
+        //   capacity is `init + spare_mut().len()`.
+        // - LOCAL FACT: when `len <= init`, `S[..len]` lies in the initialized
+        //   prefix and within the capacity.
+        // - LOCAL FACT: otherwise `spare_mut().get_mut(..missing)` succeeded, so
+        //   `init + missing == len` is within the capacity, and `fill` just
+        //   initialized `S[init..len]` through the spare view.
+        // - PRECONDITION (law 3): `buf_len` and `spare_mut` changed neither
+        //   `buf_len()` nor `S` between the read of `init` and this call.
+        // Postcondition (law 2): `buf_len() == len`; the bytes of `S` are unchanged.
+        unsafe { self.set_len(len) };
+        true
+    }
+
+    fn truncate_init(&mut self, len: usize) {
+        let len = len.min(self.buf_len());
+        // SAFETY:
+        // Operation: `SetLen::set_len(len)` on `B`.
+        // Contract: the first `len` bytes of the storage `S` are initialized and
+        // `len` is at most the capacity.
+        // Evidence:
+        // - LOCAL FACT: `len <= buf_len()` by the `min` above.
+        // - PRECONDITION (`IoBufMut` law 1): `S[..buf_len()]` is initialized and
+        //   lies within the capacity, so `S[..len]` does too.
+        // Postcondition (law 2): `buf_len() == len`; the bytes of `S` are unchanged.
+        unsafe { self.set_len(len) };
+    }
+}
+
 /// A sub-range view `[begin, end)` of an owned [`IoBuf`], itself an [`IoBuf`].
 ///
 /// Created by [`IoBuf::slice`]; the underlying buffer is recovered with
@@ -881,24 +946,21 @@ mod tests {
         end.unwrap_err();
     }
 
+    /// Set `buf` to exactly `bytes`, through the safe length helper.
+    fn fill<B: IoBufMut>(buf: &mut B, bytes: &[u8]) {
+        assert!(buf.set_len_filled(bytes.len()));
+        buf.as_mut_slice().copy_from_slice(bytes);
+    }
+
     #[test]
     fn array_buf_try_into_array_requires_full_init() {
         let mut partial = ArrayBuf::<4>::new();
-        partial.spare_mut()[..2].copy_from_slice(&[MaybeUninit::new(b't'), MaybeUninit::new(b'e')]);
-        // SAFETY: the first 2 bytes were just written and 2 <= 4.
-        unsafe { partial.set_len(2) };
+        fill(&mut partial, b"te");
         let partial = partial.try_into_array().unwrap_err();
         assert_eq!(partial.as_init(), b"te");
 
         let mut full = ArrayBuf::<4>::new();
-        full.spare_mut()[..4].copy_from_slice(&[
-            MaybeUninit::new(b't'),
-            MaybeUninit::new(b'e'),
-            MaybeUninit::new(b's'),
-            MaybeUninit::new(b't'),
-        ]);
-        // SAFETY: all 4 bytes were just written.
-        unsafe { full.set_len(4) };
+        fill(&mut full, b"test");
 
         let Ok(full) = full.try_into_array() else {
             panic!("fully initialized ArrayBuf should convert to an array")
@@ -936,22 +998,52 @@ mod tests {
         assert_views(&mut bytes, b"abc", cap);
 
         let mut array = ArrayBuf::<8>::new();
-        array.spare_mut()[..3].copy_from_slice(&[
-            MaybeUninit::new(b'a'),
-            MaybeUninit::new(b'b'),
-            MaybeUninit::new(b'c'),
-        ]);
-        // SAFETY: the first 3 bytes were just written and 3 <= 8.
-        unsafe { array.set_len(3) };
+        fill(&mut array, b"abc");
         assert_views(&mut array, b"abc", 8);
 
         let mut view = vec.uninit();
         assert_views(&mut view, b"", cap - 3);
-        view.spare_mut()[..2].copy_from_slice(&[MaybeUninit::new(b'x'), MaybeUninit::new(b'y')]);
-        // SAFETY: the view's first 2 bytes were just written and 2 <= cap - 3.
-        unsafe { view.set_len(2) };
+        fill(&mut view, b"xy");
         assert_views(&mut view, b"xy", cap - 3);
         assert_eq!(view.into_inner(), b"abcxy");
+    }
+
+    #[test]
+    fn set_len_filled_zero_fills_only_past_the_initialized_prefix() {
+        let mut array = ArrayBuf::<8>::new();
+        fill(&mut array, b"abc");
+
+        assert!(array.set_len_filled(6));
+        assert_eq!(array.as_init(), b"abc\0\0\0");
+        assert!(array.set_len_filled(2));
+        assert_eq!(array.as_init(), b"ab");
+        // Beyond the capacity nothing changes.
+        assert!(!array.set_len_filled(9));
+        assert_eq!(array.as_init(), b"ab");
+        assert!(array.set_len_filled(8));
+        assert_eq!(array.as_init(), b"ab\0\0\0\0\0\0");
+
+        let mut vec = Vec::with_capacity(8);
+        vec.extend_from_slice(b"xy");
+        let mut view = vec.uninit();
+        let capacity = view.buf_capacity();
+        assert!(capacity >= 6);
+        assert!(view.set_len_filled(capacity));
+        let vec = view.into_inner();
+        // The view grows only past its base, which keeps the earlier bytes.
+        assert_eq!(&vec[..2], b"xy");
+        assert_eq!(vec.len(), 2 + capacity);
+    }
+
+    #[test]
+    fn truncate_init_never_grows() {
+        let mut vec = b"abcdef".to_vec();
+        vec.truncate_init(10);
+        assert_eq!(vec, b"abcdef");
+        vec.truncate_init(2);
+        assert_eq!(vec, b"ab");
+        vec.truncate_init(0);
+        assert!(vec.is_empty());
     }
 
     /// Keeps the replacement buffers reachable, so leak checkers do not report them.

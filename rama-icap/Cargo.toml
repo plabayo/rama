@@ -10,7 +10,7 @@ keywords = ["icap", "proxy", "async", "network", "rama"]
 categories = ["asynchronous", "network-programming", "web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
-exclude = ["tests/oracle/**"]
+exclude = ["tests/oracle/**", "/specifications/**"]
 
 [package.metadata.cargo-public-api-crates]
 allowed = []

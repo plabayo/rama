@@ -20,12 +20,27 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-default = []
-inspect = ["dep:rama-inspect", "dep:tokio", "dep:parking_lot"]
-aws-lc = ["dep:aws-lc-rs", "rcgen/aws_lc_rs", "x509-parser/verify-aws"]
-ring = ["dep:ring", "rcgen/ring", "x509-parser/verify"]
-boring = ["dep:rama-boring"]
+default = ["pki"]
+hmac = ["dep:hmac", "dep:rama-core", "dep:rand"]
+pki = [
+    "hmac",
+    "dep:base64",
+    "dep:rama-net",
+    "dep:rama-utils",
+    "dep:rustls-pki-types",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:time",
+    "dep:x509-parser",
+    "dep:yasna",
+    "dep:zeroize",
+]
+inspect = ["pki", "dep:rama-inspect", "dep:tokio", "dep:parking_lot"]
+aws-lc = ["pki", "dep:aws-lc-rs", "rcgen/aws_lc_rs", "x509-parser/verify-aws"]
+ring = ["pki", "dep:ring", "rcgen/ring", "x509-parser/verify"]
+boring = ["pki", "dep:rama-boring"]
 native-certs = [
+    "pki",
     "dep:webpki-root-certs",
     "dep:tokio",
     "tokio/rt",
@@ -39,6 +54,30 @@ native-certs = [
     "dep:libc",
     "dep:parking_lot",
 ]
+
+[dependencies]
+aws-lc-rs = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true, default-features = true }
+hmac = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+rama-boring = { workspace = true, optional = true }
+rama-core = { workspace = true, optional = true, features = ["std"] }
+rama-inspect = { workspace = true, optional = true }
+rama-net = { workspace = true, optional = true, features = ["std"] }
+rama-utils = { workspace = true, optional = true, features = ["std"] }
+rand = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+ring = { workspace = true, optional = true, features = ["std"] }
+rustls-pki-types = { workspace = true, optional = true, features = ["std"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true }
+time = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["io-util"] }
+webpki-root-certs = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+yasna = { workspace = true, optional = true, features = ["std", "time"] }
+zeroize = { workspace = true, optional = true, features = ["serde"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true, optional = true }
@@ -55,30 +94,6 @@ security-framework = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 schannel = { workspace = true, optional = true }
 windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading"] }
-
-[dependencies]
-aws-lc-rs = { workspace = true, optional = true }
-base64 = { workspace = true, default-features = true }
-hmac = { workspace = true }
-parking_lot = { workspace = true, optional = true }
-rama-boring = { workspace = true, optional = true }
-rama-core = { workspace = true, features = ["std"] }
-rama-inspect = { workspace = true, optional = true }
-rama-net = { workspace = true, features = ["std"] }
-rama-utils = { workspace = true, features = ["std"] }
-rand = { workspace = true }
-rcgen = { workspace = true, optional = true }
-ring = { workspace = true, optional = true, features = ["std"] }
-rustls-pki-types = { workspace = true, features = ["std"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-time.workspace = true
-tokio = { workspace = true, optional = true, features = ["io-util"] }
-webpki-root-certs = { workspace = true, optional = true }
-x509-parser = { workspace = true }
-yasna = { workspace = true, features = ["std", "time"] }
-zeroize = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 rama-inspect = { workspace = true, features = ["test-utils"] }

@@ -106,6 +106,11 @@ Packet parsing and construction in [`src/ip/`](../src/ip/):
 * [rfc792.txt](./ip/rfc792.txt) and [rfc4443.txt](./ip/rfc4443.txt) — ICMPv4/v6
   forwarding errors, bounded quotations and checksums. No deprecated Source
   Quench generation or RFC 4884 extension objects.
+  [IP dispatch](../src/ip/dispatch.rs) follows RFC 8200 §4 for upper-layer
+  lookup and RFC 4443 §2.4 for quoted protocols. See
+  `rfc792_short_quote_routes_to_tcp` and
+  `rfc4443_unknown_error_follows_quoted_extensions`. Each transport must
+  verify the quoted flow before applying an error.
 * [rfc1812.txt](./ip/rfc1812.txt) and [rfc8201.txt](./ip/rfc8201.txt) — hop limits,
   error suppression and Packet Too Big metadata; route/PMTU state belongs to callers.
 

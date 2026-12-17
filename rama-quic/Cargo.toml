@@ -9,6 +9,7 @@ keywords = ["io", "async", "quic", "network", "rama"]
 categories = ["asynchronous", "network-programming", "web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
+exclude = ["/specifications/**", "/e2e/**"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -58,7 +59,7 @@ lru-slab = { workspace = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 rama-core = { workspace = true, features = ["std"] }
-rama-crypto = { workspace = true }
+rama-crypto = { workspace = true, features = ["pki"] }
 rama-net = { workspace = true, features = ["std"] }
 rama-quic-proto = { workspace = true, features = ["std"] }
 rama-tls = { workspace = true }

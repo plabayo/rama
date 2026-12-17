@@ -5569,15 +5569,18 @@ name = "rama-tcp"
 version = "0.6.0"
 dependencies = [
  "ahash",
+ "bitflags 2.13.2",
  "dial9",
  "dial9-trace-format",
  "libc",
  "parking_lot 0.13.0",
  "pin-project-lite",
  "rama-core",
+ "rama-crypto",
  "rama-net",
  "rama-utils",
  "rand 0.10.5",
+ "slab",
  "tokio",
  "windows-sys 0.101.0",
 ]

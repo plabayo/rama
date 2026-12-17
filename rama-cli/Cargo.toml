@@ -10,6 +10,7 @@ categories = { workspace = true }
 authors = { workspace = true }
 rust-version = { workspace = true }
 default-run = "rama"
+exclude = ["/infra/**", "/scripts/**"]
 
 [package.metadata.docs.rs]
 all-features = true

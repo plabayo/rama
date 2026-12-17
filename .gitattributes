@@ -4,3 +4,6 @@ rama-cli/tests/fixtures/*.har -text
 rama-cli/tests/fixtures/*.qlog -text
 
 rama-cli/src/cmd/serve/fp/storage/migrations/*.sql -text
+
+# Preserve RFC Editor bytes, including spaces in fixed-width headings.
+**/specifications/**/rfc[0-9]*.txt -text whitespace=-blank-at-eol

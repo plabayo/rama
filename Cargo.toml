@@ -15,6 +15,15 @@ categories = { workspace = true }
 authors = { workspace = true }
 rust-version = { workspace = true }
 resolver = "3"
+exclude = [
+    "/docs/**",
+    "!/docs/index.html",
+    "/ffi/**",
+    "/rama-fp/**",
+    "/.github/**",
+    "/scripts/**",
+    "/Package.swift",
+]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -641,7 +650,7 @@ base64 = { workspace = true, optional = true, default-features = true }
 bytes = { workspace = true, features = ["std"], optional = true }
 pin-project-lite = { workspace = true, optional = true }
 rama-core = { workspace = true }
-rama-crypto = { workspace = true, optional = true }
+rama-crypto = { workspace = true, optional = true, features = ["pki"] }
 rama-dns = { workspace = true, optional = true }
 rama-fastcgi = { workspace = true, optional = true }
 rama-grpc = { workspace = true, optional = true, features = [

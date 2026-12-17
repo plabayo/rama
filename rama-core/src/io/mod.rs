@@ -48,8 +48,8 @@ pub use read_buf::poll_read_limited;
 mod owned;
 #[doc(inline)]
 pub use owned::{
-    ArrayBuf, AsyncReadOwned, AsyncWriteOwned, BufResult, BufSlot, IoBuf, IoBufMut, SetLen, Slice,
-    SplitIo, Uninit,
+    ArrayBuf, AsyncReadOwned, AsyncWriteOwned, BufResult, BufSlot, IoBuf, IoBufMut, IoBufMutExt,
+    SetLen, Slice, SplitIo, Uninit,
 };
 
 /// A generic transport of bytes is a type that implements `AsyncRead`, `AsyncWrite` and `Send`.

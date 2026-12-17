@@ -41,6 +41,10 @@ The reasons behind the creation of rama can be read in [the "Why Rama" chapter](
 
 TCP support for rama.
 
+The [userspace TCP example](examples/userspace_tcp.rs) exchanges bytes over
+an in-memory IP link with packet loss. It needs no device privileges. See the
+[RFC and test index](specifications/README.md).
+
 Crate used by the end-user `rama` crate.
 
 Learn more about `rama`:

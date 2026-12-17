@@ -451,8 +451,7 @@ fn checksum_matches_independent_odd_length_and_carry_vectors() {
     ] {
         assert_eq!(internet_checksum(bytes), expected);
     }
-    // A wide scalar sum is independent of the incremental implementation's
-    // per-word carry folding and buffering across odd slice boundaries.
+    // Compare native-endian blocks against a network-order scalar sum.
     fn reference(bytes: &[u8]) -> u16 {
         let mut sum: u64 = bytes
             .chunks(2)
@@ -463,6 +462,22 @@ fn checksum_matches_independent_odd_length_and_carry_vectors() {
         }
         !(sum as u16)
     }
+    // Exercise carry propagation and the odd byte on either side of a
+    // block boundary, including an unaligned start and empty updates.
+    let ones = vec![0xff; 131_076];
+    for len in [65_534, 65_535, 65_536, 65_537, 65_538, 131_073] {
+        let bytes = &ones[1..=len];
+        let expected = reference(bytes);
+        assert_eq!(internet_checksum(bytes), expected);
+        for split in [1, 2, 3, len - 3, len - 2, len - 1] {
+            let mut checksum = InternetChecksum::new();
+            checksum.update(&bytes[..split]);
+            checksum.update(&[]);
+            checksum.update(&bytes[split..]);
+            assert_eq!(checksum.finish(), expected);
+        }
+    }
+
     let bytes: Vec<_> = (0..131_073).map(|i| (i * 37 + 19) as u8).collect();
     for len in [1, 2, 3, 511, 512, 513, 65_535, 131_072, 131_073] {
         let expected = reference(&bytes[..len]);
@@ -486,7 +501,7 @@ fn ecn_ignores_dscp_bits() {
 
 #[test]
 fn extension_registry_and_reserved_bits_are_shared_with_quotes() {
-    for extension in [0, 43, 44, 51, 60, 135, 139, 140, 253, 254] {
+    for extension in [0, 43, 44, 51, 60, 135, 139, 140] {
         let length = if extension == 51 { 12 } else { 8 };
         let mut payload = [0; 24];
         payload[0] = IpProtocol::UDP.value();
@@ -735,5 +750,22 @@ fn forwarding_accepts_exact_buffers_and_preserves_short_buffers() {
             IpPacket::parse(&appended[1..]).unwrap().hop_limit(),
             packet.hop_limit() - 1
         );
+    }
+}
+
+#[test]
+fn checksum_covers_every_word_and_split_carry() {
+    for word in 0..=u16::MAX {
+        let [high, low] = word.to_be_bytes();
+        assert_eq!(internet_checksum(&[high, low]), !word);
+        let mut checksum = InternetChecksum::new();
+        checksum.update(&[high]);
+        checksum.update(&[]);
+        assert_eq!(checksum.clone().finish(), !(word & 0xff00));
+        checksum.update(&[low, 0xff, 0xff]);
+        // Adding negative zero preserves nonzero words and maps +0 to -0.
+        let expected = if word == 0 { 0 } else { !word };
+        assert_eq!(checksum.finish(), expected);
+        assert_eq!(internet_checksum(&[high, low, 0xff, 0xff]), expected);
     }
 }

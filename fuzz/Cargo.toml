@@ -184,6 +184,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tcp_state"
+path = "fuzz_targets/tcp_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip_checksum"
+path = "fuzz_targets/ip_checksum.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dns_message"
 path = "fuzz_targets/dns_message.rs"
 test = false
@@ -438,7 +452,7 @@ bench = false
 [dependencies]
 arbitrary = { workspace = true }
 libfuzzer-sys = { workspace = true, features = ["arbitrary-derive"] }
-rama = { path = "../", features = ["dns", "ua", "http-backend", "net", "html", "icap", "js", "quic", "ring", "rustls", "fuzz-utils", "unstable", "masque", "haproxy", "socks5", "ws", "grpc", "multipart"] }
+rama = { path = "../", features = ["tcp", "dns", "ua", "http-backend", "net", "html", "icap", "js", "quic", "ring", "rustls", "fuzz-utils", "unstable", "masque", "haproxy", "socks5", "ws", "grpc", "multipart"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

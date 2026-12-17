@@ -10,6 +10,7 @@ keywords = ["io", "async", "fastcgi", "network", "rama"]
 categories = ["asynchronous", "network-programming", "web-programming"]
 authors = { workspace = true }
 rust-version = { workspace = true }
+exclude = ["/specifications/**"]
 
 [package.metadata.cargo-public-api-crates]
 allowed = []
