@@ -1002,6 +1002,10 @@ jobs:
             ${{ runner.temp }}/browser-evidence/headers.pdml
             ${{ runner.temp }}/browser-evidence/reference.pcapng
             ${{ runner.temp }}/browser-evidence/fp.log
+            ${{ runner.temp }}/browser-evidence/inspected.json
+            ${{ runner.temp }}/browser-evidence/replay-inspected.json
+            ${{ runner.temp }}/browser-evidence/server.log
+            ${{ runner.temp }}/browser-evidence/*replay.log
 
   test-safari-desktop:
     # A manual run may name the jobs it wants; any other run takes them all.
