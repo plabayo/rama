@@ -168,7 +168,7 @@ pub(in super::super) async fn profile_ids(
             "SELECT p.id, CASE WHEN octet_length(p.canonical)::bigint <= $5 THEN p.canonical END
          FROM fp_v2.profiles p WHERE p.authorized=$1
          AND EXISTS (SELECT 1 FROM fp_v2.buckets b WHERE b.authorized=p.authorized
-          AND b.profile_id=p.id AND b.day BETWEEN $2 AND $3 AND b.domain NOT IN (22,23,24))
+          AND b.profile_id=p.id AND b.day BETWEEN $2 AND $3)
          ORDER BY p.id LIMIT $4",
             &[
                 &authorized,
@@ -239,7 +239,7 @@ pub(in super::super) async fn load_profile(
             "SELECT p.id, CASE WHEN octet_length(p.canonical)::bigint <= $5 THEN p.canonical END
          FROM fp_v2.profiles p WHERE p.authorized=$1 AND p.id=$2
          AND EXISTS (SELECT 1 FROM fp_v2.buckets b WHERE b.authorized=p.authorized
-          AND b.profile_id=p.id AND b.day BETWEEN $3 AND $4 AND b.domain NOT IN (22,23,24))",
+          AND b.profile_id=p.id AND b.day BETWEEN $3 AND $4)",
             &[
                 &authorized,
                 &&id.0[..],
@@ -267,7 +267,7 @@ pub(in super::super) async fn load_profile(
                     "SELECT max(",
                     scope_revision!(),
                     ") FROM fp_v2.buckets b
-                     WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND b.domain NOT IN (22,23,24)"
+                     WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4"
                 ),
                 &[&authorized, &&profile.id.0[..], &first_sql, &current_sql],
             ),
@@ -297,7 +297,7 @@ pub(in super::super) async fn load_profile(
               array_agg(b.day ORDER BY b.day)
              FROM fp_v2.buckets b JOIN fp_v2.structures s ON s.authorized=b.authorized AND s.id=b.structure_id
              LEFT JOIN fp_v2.flows f ON f.authorized=b.authorized AND f.profile_id=b.profile_id AND f.id=b.flow_id
-             WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND b.domain NOT IN (22,23,24) AND ",
+             WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND ",
              scope_revision!(),
              "=$7
              GROUP BY b.scope,b.scope_canonical,b.domain,b.structure_id,s.canonical,b.flow_id,f.canonical
@@ -308,7 +308,7 @@ pub(in super::super) async fn load_profile(
         ), transaction.query_one(
                 concat!(
                     "SELECT count(DISTINCT b.scope) FROM fp_v2.buckets b
-                     WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND b.domain NOT IN (22,23,24) AND ",
+                     WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND ",
                     scope_revision!(),
                     "<>$5"
                 ),
@@ -326,7 +326,7 @@ pub(in super::super) async fn load_profile(
                 .query_one(
                     concat!(
                         "SELECT count(DISTINCT b.scope) FROM fp_v2.buckets b
-                         WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND b.domain NOT IN (22,23,24) AND ",
+                         WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND ",
                         scope_revision!(),
                         "=$5"
                     ),
