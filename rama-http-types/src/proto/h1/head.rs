@@ -762,6 +762,14 @@ mod tests {
                 "ftp://user:pw@origin.example/f",
                 "GET ftp://user:pw@origin.example/f HTTP/1.1\r\n",
             ),
+            (
+                "ftp://jöhn:p ass@origin.example/f",
+                "GET ftp://j%C3%B6hn:p%20ass@origin.example/f HTTP/1.1\r\n",
+            ),
+            (
+                "http://jöhn:p ass@origin.example/f",
+                "GET http://origin.example/f HTTP/1.1\r\n",
+            ),
         ] {
             let request = Request::builder().uri(uri).body(()).unwrap();
             request

@@ -9,7 +9,7 @@ use core::{cmp::Ordering, fmt, hash::Hasher};
 use crate::std::{borrow::Cow, string::String, vec::Vec};
 
 use super::component_input::IntoUriComponent;
-use crate::byte_sets::{is_path_byte, is_query_fragment_byte};
+use crate::byte_sets::{is_path_byte, is_query_fragment_byte, is_userinfo_byte};
 
 use rama_core::bytes::BytesMut;
 
@@ -407,7 +407,7 @@ fn encode_preserving_pct<'a>(input: &'a [u8], is_allowed: impl Fn(u8) -> bool) -
 }
 
 fn write_encoded_preserving_pct(
-    f: &mut fmt::Formatter<'_>,
+    f: &mut impl fmt::Write,
     input: &[u8],
     is_allowed: fn(u8) -> bool,
 ) -> fmt::Result {
@@ -444,7 +444,7 @@ fn write_encoded_preserving_pct(
 /// # Safety
 ///
 /// The caller must ensure that every byte of `input` is ASCII.
-unsafe fn write_encoded_prefix(f: &mut fmt::Formatter<'_>, input: &[u8]) -> fmt::Result {
+unsafe fn write_encoded_prefix(f: &mut impl fmt::Write, input: &[u8]) -> fmt::Result {
     if input.is_empty() {
         return Ok(());
     }
@@ -453,7 +453,7 @@ unsafe fn write_encoded_prefix(f: &mut fmt::Formatter<'_>, input: &[u8]) -> fmt:
     f.write_str(unsafe { core::str::from_utf8_unchecked(input) })
 }
 
-fn write_pct_encoded(f: &mut fmt::Formatter<'_>, b: u8) -> fmt::Result {
+fn write_pct_encoded(f: &mut impl fmt::Write, b: u8) -> fmt::Result {
     let [high, low] = rama_utils::hex::encode_byte_upper(b);
     let bytes = [b'%', high, low];
     // SAFETY: `str::from_utf8_unchecked` requires valid UTF-8. `bytes` is the
@@ -522,6 +522,90 @@ fn extend_encoded_preserving_pct(
         }
     }
     out.append(&input[run..]);
+}
+
+// Classify a byte once for both literal runs and percent escapes. A raw
+// '%' is never a literal, even though it can start a valid triplet.
+const LITERAL: u8 = 1;
+const HEX: u8 = 2;
+const USERINFO_CLASS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let b = i as u8;
+        if is_userinfo_byte(b) && b != b'%' {
+            table[i] = if b.is_ascii_hexdigit() {
+                LITERAL | HEX
+            } else {
+                LITERAL
+            };
+        }
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn userinfo_prefix(mut input: &[u8]) -> usize {
+    let len = input.len();
+    let class = |b: u8| USERINFO_CLASS[b as usize];
+    // Check four literals together. Otherwise consume either two literals
+    // or a complete escape starting at one of the first two positions.
+    while let &[a, b, c, d, ref tail @ ..] = input {
+        let first = class(a) & class(b);
+        if first & class(c) & class(d) & LITERAL != 0 {
+            input = tail;
+        } else if first & LITERAL != 0 {
+            input = &input[2..];
+        } else if a == b'%' && class(b) & class(c) & HEX != 0 {
+            input = &input[3..];
+        } else if class(a) & LITERAL != 0 && b == b'%' && class(c) & class(d) & HEX != 0 {
+            input = tail;
+        } else {
+            return len - input.len() + usize::from(class(a) & LITERAL != 0);
+        }
+    }
+    // At most three bytes remain, so any escape must occupy the entire tail.
+    if matches!(input, [b'%', hi, lo] if class(*hi) & class(*lo) & HEX != 0) {
+        return len;
+    }
+    for (i, &b) in input.iter().enumerate() {
+        if class(b) & LITERAL == 0 {
+            return len - input.len() + i;
+        }
+    }
+    len
+}
+
+#[inline]
+pub(super) fn write_encoded_userinfo(out: &mut impl fmt::Write, mut input: &str) -> fmt::Result {
+    while !input.is_empty() {
+        let n = userinfo_prefix(input.as_bytes());
+        if n == input.len() {
+            return out.write_str(input);
+        }
+        // The entire prefix is ASCII, so this is a character boundary.
+        let (prefix, rest) = input.split_at(n);
+        if !prefix.is_empty() {
+            out.write_str(prefix)?;
+        }
+
+        // The first byte needs escaping. Emit adjacent raw bytes together
+        // so we only restart the block scan at a literal or valid escape.
+        let bytes = rest.as_bytes();
+        write_pct_encoded(out, bytes[0])?;
+        let mut end = rest.len();
+        for (i, &b) in bytes.iter().enumerate().skip(1) {
+            if is_userinfo_byte(b) && (b != b'%' || is_pct_triplet(bytes, i)) {
+                end = i;
+                break;
+            }
+            write_pct_encoded(out, b)?;
+        }
+        // The loop consumed any UTF-8 continuation bytes.
+        input = &rest[end..];
+    }
+    Ok(())
 }
 
 #[inline]
@@ -634,6 +718,81 @@ mod tests {
     use super::{encoded_path, encoded_query, extend_encoded_path, extend_encoded_query};
 
     use rama_core::bytes::BytesMut;
+
+    #[test]
+    fn userinfo_writer_follows_rfc3986() {
+        for byte in 0..=127u8 {
+            let expected = if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            };
+            let mut formatted = String::new();
+            super::write_encoded_userinfo(&mut formatted, &char::from(byte).to_string()).unwrap();
+            assert_eq!(formatted, expected);
+        }
+    }
+
+    #[test]
+    fn userinfo_prefix_stops_at_the_first_invalid_byte() {
+        // Include escapes that straddle a four-byte group or end at the tail.
+        for offset in 0..48 {
+            for byte in 0..=u8::MAX {
+                for field in [[byte, b'x', b'y'], [b'%', byte, b'F'], [b'%', b'0', byte]] {
+                    let mut input = [b'a'; 51];
+                    input[offset..offset + 3].copy_from_slice(&field);
+                    let encoded = super::encode_preserving_pct(&field, super::is_userinfo_byte);
+                    let expected = if encoded.as_bytes() == field {
+                        input.len()
+                    } else {
+                        offset
+                    };
+                    assert_eq!(
+                        super::userinfo_prefix(&input),
+                        expected,
+                        "{field:?} at {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn userinfo_escapes_at_every_offset() {
+        for offset in 0..48 {
+            let prefix = "a".repeat(offset);
+            for (raw, encoded) in [
+                ("%2f", "%2f"),
+                ("%Af%00%2B", "%Af%00%2B"),
+                ("%2f x", "%2f%20x"),
+                ("%2f%ZZ", "%2f%25ZZ"),
+                ("%G0", "%25G0"),
+                ("%0G", "%250G"),
+                ("%%41", "%25%41"),
+                (" %41", "%20%41"),
+                ("a %41", "a%20%41"),
+                ("%aabcd%20", "%aabcd%20"),
+                ("%a", "%25a"),
+                ("%", "%25"),
+                ("@ö", "%40%C3%B6"),
+                (" %20ö%2f%%AB", "%20%20%C3%B6%2f%25%AB"),
+                ("💡 ö@%GG", "%F0%9F%92%A1%20%C3%B6%40%25GG"),
+            ] {
+                for suffix in ["", "xyz", "wxyz%20"] {
+                    let input = format!("{prefix}{raw}{suffix}");
+                    let expected = format!("{prefix}{encoded}{suffix}");
+                    assert_eq!(
+                        super::userinfo_prefix(input.as_bytes()) == input.len(),
+                        input == expected,
+                        "{input}"
+                    );
+                    let mut formatted = String::new();
+                    super::write_encoded_userinfo(&mut formatted, &input).unwrap();
+                    assert_eq!(formatted, expected, "{input}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn direct_encoded_writers_match_string_views() {

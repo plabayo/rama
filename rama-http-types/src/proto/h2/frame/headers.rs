@@ -1432,6 +1432,12 @@ mod test {
         for (uri, authority, sensitive) in [
             ("https://user@example.com/", "example.com", false),
             ("ftp://user:pw@example.com/f", "user:pw@example.com", true),
+            (
+                "ftp://jöhn:p ass@example.com/f",
+                "j%C3%B6hn:p%20ass@example.com",
+                true,
+            ),
+            ("https://jöhn:p ass@example.com/", "example.com", false),
         ] {
             let mut pseudo = Pseudo::request(Method::GET, &uri.parse().unwrap(), None);
             let (value, never_indexed) = match pseudo.take_header(PseudoHeader::Authority) {

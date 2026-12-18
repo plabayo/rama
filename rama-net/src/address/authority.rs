@@ -822,10 +822,11 @@ impl<'a> AuthorityRef<'a> {
         port: OptPort,
     ) -> fmt::Result {
         match self.host {
+            HostRef::Name(domain) => writer.write_str(domain.as_str())?,
             HostRef::Address(IpAddr::V6(ip)) => write!(writer, "[{ip}]")?,
             _ => write!(writer, "{}", self.host)?,
         }
-        write!(writer, "{port}")
+        port.write_to(writer)
     }
 
     /// Write this authority's address as `host[:port]`, omitting userinfo.

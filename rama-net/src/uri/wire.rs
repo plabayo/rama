@@ -7,13 +7,14 @@
 //! fragments are never on the wire (RFC 9110 §7.1) and userinfo is
 //! forbidden for http(s) targets (RFC 9110 §4.2.4, RFC 9113 §8.3.1,
 //! RFC 9114 §4.3.1); other schemes keep it, identically in every version.
+//! Retained userinfo is percent-encoded per RFC 3986 §3.2.1, preserving valid escapes.
 //!
 //! These writers serialize a [`Uri`] into a caller-provided buffer
 //! according to the rules for each form. Most are HTTP-context; protocol
 //! gateways can use [`Uri::write_absolute_form_with_overrides`] to translate
 //! a scheme or port without reconstructing the URI themselves.
 
-use super::{Uri, UriInner, path_prefix};
+use super::{Uri, UriInner, encode, path_prefix};
 use crate::{
     Protocol,
     address::{AuthorityRef, OptPort},
@@ -146,10 +147,8 @@ impl Uri {
         if matches!(self.inner, UriInner::Asterisk) {
             return Err(WireError::AsteriskMismatch);
         }
-        if self.authority().is_none() {
-            return Err(WireError::NoAuthority);
-        }
-        write_host_port(self, buf)?;
+        let authority = self.authority().ok_or(WireError::NoAuthority)?;
+        write_host_port(authority, buf);
         Ok(())
     }
 
@@ -182,7 +181,7 @@ impl Uri {
         if let Some(scheme) = self.scheme() {
             write_userinfo_outside_http(scheme, authority, buf);
         }
-        write_host_port(self, buf)?;
+        write_host_port(authority, buf);
         Ok(())
     }
 
@@ -210,7 +209,8 @@ fn write_userinfo_outside_http(scheme: &Protocol, authority: AuthorityRef<'_>, b
     if let Some(userinfo) = authority.userinfo()
         && !scheme.is_http_based()
     {
-        buf.extend_from_slice(userinfo.as_str().as_bytes());
+        let result = encode::write_encoded_userinfo(&mut VecWriter(buf), userinfo.as_str());
+        debug_assert!(result.is_ok(), "VecWriter is infallible");
         buf.extend_from_slice(b"@");
     }
 }
@@ -221,25 +221,24 @@ fn write_userinfo_outside_http(scheme: &Protocol, authority: AuthorityRef<'_>, b
 ///
 /// IP-address rendering streams through a `fmt::Write` adapter into
 /// `buf` — no `to_string()` allocation per request.
-fn write_host_port(uri: &Uri, buf: &mut Vec<u8>) -> Result<(), WireError> {
-    let authority = uri.authority().ok_or(WireError::NoAuthority)?;
+fn write_host_port(authority: AuthorityRef<'_>, buf: &mut Vec<u8>) {
     let result = authority.write_address(&mut VecWriter(buf));
     debug_assert!(result.is_ok(), "VecWriter is infallible");
-    Ok(())
 }
 
 /// `scheme:[//[userinfo@]host[:port]]path[?query]`, userinfo only outside the
 /// HTTP family.
 fn write_http_absolute_form(uri: &Uri, scheme: &Protocol, buf: &mut Vec<u8>) {
     buf.extend_from_slice(scheme.as_str().as_bytes());
-    buf.push(b':');
-    if let Some(authority) = uri.authority() {
-        buf.extend_from_slice(b"//");
+    let authority = uri.authority();
+    if let Some(authority) = authority {
+        buf.extend_from_slice(b"://");
         write_userinfo_outside_http(scheme, authority, buf);
-        let result = authority.write_address_with_port(&mut VecWriter(buf), uri.port());
-        debug_assert!(result.is_ok(), "VecWriter is infallible");
+        write_host_port(authority, buf);
+    } else {
+        buf.push(b':');
     }
-    write_path_query(uri, buf, false);
+    write_path_query(uri, buf, authority.is_some());
 }
 
 fn write_absolute_form(
@@ -250,15 +249,16 @@ fn write_absolute_form(
 ) -> core::fmt::Result {
     writer.write_str(scheme.as_str())?;
     writer.write_str(":")?;
-    if let Some(authority) = uri.authority() {
+    let authority = uri.authority();
+    if let Some(authority) = authority {
         writer.write_str("//")?;
         if let Some(value) = authority.userinfo() {
-            writer.write_str(value.as_str())?;
+            encode::write_encoded_userinfo(writer, value.as_str())?;
             writer.write_str("@")?;
         }
         authority.write_address_with_port(writer, port)?;
     }
-    write_path_query_fmt(uri, writer)
+    write_path_query_fmt(uri, writer, authority.is_some())
 }
 
 /// [`fmt::Write`](core::fmt::Write) adapter that pushes formatted bytes straight
@@ -274,11 +274,9 @@ impl core::fmt::Write for VecWriter<'_> {
     }
 }
 
-/// Write `path[?query]` to `buf`. An empty path is written as `/`, and a rootless
-/// one gets a leading `/` when `rooted`: origin-form and `:path` carry an absolute
-/// path (RFC 9112 §3.2.1, RFC 9113 §8.3.1). Otherwise, as after a scheme, it is
-/// prefixed to read back as a path (see `path_prefix`). The fragment is skipped:
-/// HTTP forbids it in request-targets.
+/// Write `path[?query]`, using `/` for an empty path. Origin-form, `:path` and
+/// absolute URIs with an authority require a rooted path. Without an authority,
+/// disambiguate a leading `//` so it still parses as a path.
 fn write_path_query(uri: &Uri, buf: &mut Vec<u8>, rooted: bool) {
     match uri.path().filter(|path| !path.is_empty()) {
         Some(path) => {
@@ -287,8 +285,7 @@ fn write_path_query(uri: &Uri, buf: &mut Vec<u8>, rooted: bool) {
                     buf.push(b'/');
                 }
             } else {
-                let prefix = path_prefix(path.bytes, uri.authority().is_some());
-                buf.extend_from_slice(prefix.as_bytes());
+                buf.extend_from_slice(path_prefix(path.bytes, false).as_bytes());
             }
             path.write_encoded_to(buf);
         }
@@ -300,9 +297,13 @@ fn write_path_query(uri: &Uri, buf: &mut Vec<u8>, rooted: bool) {
     }
 }
 
-fn write_path_query_fmt(uri: &Uri, writer: &mut impl core::fmt::Write) -> core::fmt::Result {
+fn write_path_query_fmt(
+    uri: &Uri,
+    writer: &mut impl core::fmt::Write,
+    has_authority: bool,
+) -> core::fmt::Result {
     if let Some(path) = uri.path().filter(|path| !path.is_empty()) {
-        writer.write_str(path_prefix(path.bytes, uri.authority().is_some()))?;
+        writer.write_str(path_prefix(path.bytes, has_authority))?;
         writer.write_fmt(format_args!("{path}"))?;
     }
     if let Some(query) = uri.query() {

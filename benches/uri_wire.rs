@@ -26,6 +26,9 @@ const URI_SHAPES: &[&str] = &[
     "http://[2001:db8::8]:8080/resource?q=1",
     "http://proxy-target.example",
     "https://user:secret@proxy-target.example/a%2Fb?next=%2Fhome",
+    "ftp://user:pw@example.org/f",
+    "ftp://user%20name:p%2fw@example.org/f",
+    "ftp://jöhn:p ass@example.org/f",
 ];
 
 fn uri(shape: usize) -> Uri {
@@ -54,10 +57,26 @@ fn write_fmt_http_absolute_form(
 }
 
 /// HTTP/1 forward-proxy request-target hot path.
-#[divan::bench(args = [0_usize, 1, 2, 3], sample_count = 100)]
+#[divan::bench(args = [0_usize, 1, 2, 3, 4, 5, 6], sample_count = 100)]
 fn http_absolute_direct(bencher: divan::Bencher, shape: usize) {
     let uri = uri(shape);
     let mut output = Vec::with_capacity(128);
+    bencher.bench_local(|| {
+        output.clear();
+        black_box(&uri)
+            .write_http_absolute_form(&mut output)
+            .unwrap();
+        black_box(output.as_slice());
+        output.len()
+    });
+}
+
+/// Keep the escaped prefix identical so a late error exposes rescanning.
+#[divan::bench(args = ["", " x", "%ZZ", "ö"], sample_count = 100)]
+fn long_userinfo(bencher: divan::Bencher, suffix: &str) {
+    let prefix = "user%20name:p%2fw".repeat(16);
+    let uri = Uri::parse(format!("ftp://{prefix}{suffix}@example.org/f")).unwrap();
+    let mut output = Vec::with_capacity(512);
     bencher.bench_local(|| {
         output.clear();
         black_box(&uri)
