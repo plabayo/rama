@@ -2456,7 +2456,7 @@ async fn receive_scratch_pressure_preserves_one_slot_and_batching_resumes_afterw
         let mut single = ReceiveBatch::new(stride, 2, &scratch);
         let received = single.recv(&mut listener).await.unwrap();
         assert_eq!(received, 1);
-        let (metadata, slot) = single.entries(received).next().unwrap();
+        let (metadata, slot, _) = single.entries(received).next().unwrap();
         assert_eq!(metadata.peer, peer(1));
         assert_eq!(&slot[..metadata.len], b"a");
         drop(held);
@@ -2468,7 +2468,7 @@ async fn receive_scratch_pressure_preserves_one_slot_and_batching_resumes_afterw
         assert!(
             batch
                 .entries(received)
-                .map(|(metadata, slot)| (metadata.peer, &slot[..metadata.len]))
+                .map(|(metadata, slot, _)| (metadata.peer, &slot[..metadata.len]))
                 .eq([(peer(2), b"bc".as_slice()), (peer(3), b"def")])
         );
         drop(batch);

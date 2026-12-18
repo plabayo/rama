@@ -107,7 +107,7 @@ async fn read<S: DatagramSocket>(
                 return;
             }
         };
-        for (metadata, payload) in buffer.entries(batch) {
+        for (metadata, payload, observation) in buffer.entries(batch) {
             if let Err(error) = metadata.validate(payload.len()) {
                 tracing::trace!(%error, %local, peer = %metadata.peer, "dropped invalid datagram");
                 reader.drops.record(DropCause::Invalid, 1);
@@ -128,6 +128,7 @@ async fn read<S: DatagramSocket>(
             };
             let packet = OpeningPacket {
                 bound: Some(local),
+                observation,
                 datagram: RetainedDatagram {
                     payload: Bytes::copy_from_slice(&payload[..metadata.len]),
                     metadata: *metadata,

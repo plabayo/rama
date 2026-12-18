@@ -3,8 +3,7 @@ use std::io::IoSliceMut;
 use rama_utils::{macros::nonzero, octets::kib};
 
 use crate::{
-    DatagramError, DatagramMetadata, DatagramSocket, DatagramSocketExt as _,
-    QueueBudgetReservation, SharedQueueBudget,
+    DatagramError, DatagramMetadata, DatagramSocket, QueueBudgetReservation, SharedQueueBudget,
 };
 
 const BATCH_SIZE: usize = 8;
@@ -19,6 +18,7 @@ pub(super) fn scratch_budget() -> SharedQueueBudget {
 pub(super) struct ReceiveBatch {
     storage: Vec<u8>,
     stride: usize,
+    observations: [Option<Box<crate::userspace::Observation>>; BATCH_SIZE],
     metadata: [DatagramMetadata; BATCH_SIZE],
     _extra: Option<QueueBudgetReservation>,
 }
@@ -40,6 +40,7 @@ impl ReceiveBatch {
         Self {
             storage: vec![0; stride * slots],
             stride,
+            observations: std::array::from_fn(|_| None),
             metadata: [DatagramMetadata::empty(); BATCH_SIZE],
             _extra: extra,
         }
@@ -50,12 +51,17 @@ impl ReceiveBatch {
         socket: &mut impl DatagramSocket,
     ) -> Result<usize, DatagramError> {
         if self.storage.len() == self.stride {
-            return socket
-                .recv_batch(
+            let n = std::future::poll_fn(|cx| {
+                socket.poll_recv_observed(
+                    cx,
                     &mut [IoSliceMut::new(&mut self.storage)],
                     &mut self.metadata[..1],
+                    &mut self.observations[..1],
                 )
-                .await;
+            })
+            .await?;
+            crate::meta::validate_receive_count(n, 1)?;
+            return Ok(n);
         }
         let count = self.storage.len() / self.stride;
         let mut buffers: [_; BATCH_SIZE] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
@@ -65,15 +71,34 @@ impl ReceiveBatch {
         {
             *buffer = IoSliceMut::new(slot);
         }
-        socket
-            .recv_batch(&mut buffers[..count], &mut self.metadata[..count])
-            .await
+        let n = std::future::poll_fn(|cx| {
+            socket.poll_recv_observed(
+                cx,
+                &mut buffers[..count],
+                &mut self.metadata[..count],
+                &mut self.observations[..count],
+            )
+        })
+        .await?;
+        crate::meta::validate_receive_count(n, count)?;
+        Ok(n)
     }
 
     #[inline(always)]
-    pub(super) fn entries(&self, count: usize) -> impl Iterator<Item = (&DatagramMetadata, &[u8])> {
+    pub(super) fn entries(
+        &mut self,
+        count: usize,
+    ) -> impl Iterator<
+        Item = (
+            &DatagramMetadata,
+            &[u8],
+            Option<Box<crate::userspace::Observation>>,
+        ),
+    > {
         self.metadata[..count]
             .iter()
             .zip(self.storage.chunks_exact(self.stride))
+            .zip(self.observations.iter_mut())
+            .map(|((meta, buf), obs)| (meta, buf, obs.take()))
     }
 }

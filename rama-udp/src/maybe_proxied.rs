@@ -48,6 +48,19 @@ impl<A: DatagramSocket, B: DatagramSocket> DatagramSocket for MaybeProxied<A, B>
         }
     }
 
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        match self {
+            Self::Direct { conn } => conn.poll_recv_observed(cx, buffers, metadata, observations),
+            Self::Proxied { conn } => conn.poll_recv_observed(cx, buffers, metadata, observations),
+        }
+    }
+
     #[inline(always)]
     fn poll_discard(
         &mut self,

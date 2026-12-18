@@ -335,6 +335,16 @@ impl UdpSocketState {
         meta: &mut [RecvMeta],
     ) -> io::Result<usize> {
         let _ = self.gro_segments;
+        // As in apple::discard, a zero-byte Darwin recvmsg can report
+        // success without consuming a datagram or writing a peer address.
+        #[cfg(target_vendor = "apple")]
+        if bufs[0].is_empty() {
+            let mut scratch = [0];
+            let count = recv_single(&socket.0, &mut [IoSliceMut::new(&mut scratch)], meta)?;
+            meta[0].truncated |= meta[0].len != 0;
+            meta[0].len = 0;
+            return Ok(count);
+        }
         recv_single(&socket.0, bufs, meta)
     }
 

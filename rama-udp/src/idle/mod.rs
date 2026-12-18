@@ -239,6 +239,21 @@ impl<S: DatagramSocket> DatagramSocket for IdleDatagramSocket<S> {
             .receive(self.inner.poll_recv(cx, buffers, metadata), |&n| n != 0)
     }
 
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        self.idle.check(cx)?;
+        self.idle.receive(
+            self.inner
+                .poll_recv_observed(cx, buffers, metadata, observations),
+            |&n| n != 0,
+        )
+    }
+
     #[inline(always)]
     fn poll_discard(
         &mut self,

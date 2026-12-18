@@ -3,12 +3,13 @@
 //! Applications use the reexported Tokio [`UdpSocket`] and the simple bind
 //! helpers. Packet-oriented protocols use the runtime-neutral
 //! [`DatagramSocket`] and [`DatagramSender`] traits, with [`UdpPacketSocket`]
-//! as the Tokio-backed implementation. `test_utils` provides a deterministic
-//! in-memory backend when its feature is enabled.
+//! as the Tokio-backed implementation. [`userspace`] runs those traits
+//! over complete IP packets. [`DatagramSocketOwned`] and
+//! [`DatagramSenderOwned`] adapt borrowed backends to owned buffers.
+//! The optional test utilities include a deterministic in-memory backend.
 //!
-//! This crate reports socket implementation limits and ancillary capabilities.
-//! It does not infer a path MTU or provide congestion control, retransmission,
-//! or other upper-transport behavior.
+//! Congestion control and retransmission belong to the application or its
+//! upper transport protocol.
 //!
 //! # Rama
 //!
@@ -43,6 +44,12 @@ pub use connected::{
     PrefixedConnectedDatagrams,
 };
 pub use idle::{DatagramActivity, DatagramIdleTimeout, IdleDatagramSender, IdleDatagramSocket};
+
+mod owned;
+pub use owned::{
+    DatagramSenderOwned, DatagramSenderOwnedExt, DatagramSocketOwned, DatagramSocketOwnedExt,
+    OwnedSendDatagram,
+};
 
 mod meta;
 pub use meta::{
@@ -112,3 +119,5 @@ pub use socket::bind_udp_with_device;
 
 #[doc(inline)]
 pub use tokio_util::udp::UdpFramed;
+
+pub mod userspace;

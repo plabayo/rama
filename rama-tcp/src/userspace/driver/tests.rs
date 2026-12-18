@@ -6,15 +6,15 @@ fn receive_slots_follow_demand_and_reuse_storage() {
         let mut batch = ReceiveBatch::new(limit, 1500);
         assert_eq!(batch.as_mut().len(), limit.min(8));
         for _ in 0..4 {
-            batch.adjust(batch.width);
+            batch.adjust(batch.width());
         }
         let peak = limit.min(MAX_RECEIVE_BATCH);
         assert_eq!(batch.as_mut().len(), peak);
-        let last = batch.buffers[peak - 1].as_ptr();
+        let last = batch.as_mut()[peak - 1].as_ptr();
         batch.adjust(1);
         assert_eq!(batch.as_mut().len(), peak.min(2));
         for _ in 0..5 {
-            batch.adjust(batch.width);
+            batch.adjust(batch.width());
         }
         assert_eq!(batch.as_mut()[peak - 1].as_ptr(), last);
     }

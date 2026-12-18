@@ -115,3 +115,6 @@ mod proxy_tls_leg;
 
 #[cfg(feature = "http-full")]
 mod userspace_tcp;
+
+#[cfg(feature = "udp")]
+mod userspace_udp;

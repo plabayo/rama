@@ -191,6 +191,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "udp_fragments"
+path = "fuzz_targets/udp_fragments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_wire"
+path = "fuzz_targets/udp_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ip_checksum"
 path = "fuzz_targets/ip_checksum.rs"
 test = false

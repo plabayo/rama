@@ -79,6 +79,7 @@ type Receive = dyn Fn(
         &mut Context<'_>,
         &mut [IoSliceMut<'_>],
         &mut [DatagramMetadata],
+        Option<&mut [Option<Box<crate::userspace::Observation>>]>,
     ) -> Poll<Result<usize, DatagramError>>
     + Send
     + Sync;
@@ -252,13 +253,16 @@ impl DatagramGroup {
                 },
                 None => Box::new(ClosedSender),
             }),
-            receive: Box::new(move |cx, buffers, metadata| {
+            receive: Box::new(move |cx, buffers, metadata, observations| {
                 let mut owned = receive.lock();
                 let Some(socket) = owned.as_mut() else {
                     return Poll::Ready(Err(DatagramError::Closed));
                 };
 
-                let result = socket.poll_recv(cx, buffers, metadata);
+                let result = match observations {
+                    Some(obs) => socket.poll_recv_observed(cx, buffers, metadata, obs),
+                    None => socket.poll_recv(cx, buffers, metadata),
+                };
                 if received_size.load(Ordering::Relaxed) != 0 {
                     received_size.store(
                         socket.capabilities().min_receive_buffer_size,
@@ -437,6 +441,29 @@ impl DatagramSocket for DatagramSocketGroup {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
+        self.receive(cx, buffers, metadata, None)
+    }
+
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        crate::meta::validate_slots(buffers.len(), observations.len())?;
+        self.receive(cx, buffers, metadata, Some(observations))
+    }
+}
+
+impl DatagramSocketGroup {
+    fn receive(
+        &mut self,
+        cx: &Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        mut observations: Option<&mut [Option<Box<crate::userspace::Observation>>]>,
+    ) -> Poll<Result<usize, DatagramError>> {
         if buffers.len() != metadata.len() {
             return Poll::Ready(Err(DatagramError::ReceiveSlotMismatch {
                 buffers: buffers.len(),
@@ -478,7 +505,8 @@ impl DatagramSocket for DatagramSocketGroup {
             }
 
             let mut context = Context::from_waker(waker);
-            let received = (path.receive)(&mut context, buffers, metadata);
+            let received =
+                (path.receive)(&mut context, buffers, metadata, observations.as_deref_mut());
             match received {
                 Poll::Pending => {}
                 Poll::Ready(Err(error @ DatagramError::PayloadTooLarge { .. })) => {

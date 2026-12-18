@@ -120,6 +120,11 @@ impl<'a> SendDatagram<'a> {
         }
     }
 
+    /// Reborrow the endpoint and all ancillary settings with different storage.
+    pub(crate) const fn with_payload<'b>(self, payload: &'b [u8]) -> SendDatagram<'b> {
+        SendDatagram { payload, ..self }
+    }
+
     /// Options explicitly set on this descriptor. An empty set is a plain datagram.
     ///
     /// Use [`Self::validate`] to check payload limits and socket capabilities.
