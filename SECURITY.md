@@ -18,10 +18,19 @@ contract, see [ramaproxy.com](https://ramaproxy.com).
 
 ## Reporting a Vulnerability
 
-If you discover a vulnerability, please do the following:
+Please report vulnerabilities privately in English. You can either email
+security [at] plabayo [dot] tech or
+[submit a private vulnerability report on GitHub](https://github.com/plabayo/rama/security/advisories/new).
 
-- E-mail your findings to security [at] plabayo [dot] tech.
-- Or alternatively report it securely at <https://github.com/plabayo/rama/security/advisories>.
+To encrypt an email report, use the [Rama Security OpenPGP public key](https://ramaproxy.org/.well-known/rama-security.asc).
+Verify its fingerprint before sending sensitive details.
+
+```text
+95AB 97C3 EC3B 1A50 54E8  8840 6CE2 2FB4 F556 CB1D
+```
+
+When investigating and reporting a vulnerability, please follow these guidelines.
+
 - Do not take advantage of the vulnerability or problem you have discovered, for example by downloading more data than necessary to demonstrate the vulnerability or deleting or modifying other people's data.
 - Do not reveal the problem to others until it has been resolved.
 - Do not use attacks on physical security, social engineering, distributed denial of service, spam or applications of third parties.

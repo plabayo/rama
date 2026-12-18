@@ -1,0 +1,6 @@
+Contact: mailto:security@plabayo.tech
+Contact: https://github.com/plabayo/rama/security/advisories/new
+Encryption: https://ramaproxy.org/.well-known/rama-security.asc
+Preferred-Languages: en
+Canonical: https://ramaproxy.org/.well-known/security.txt
+Policy: https://github.com/plabayo/rama/blob/main/SECURITY.md

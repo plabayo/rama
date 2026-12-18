@@ -200,7 +200,7 @@ jobs:
         working-directory: ./docs
         run: |
           set -eux
-          mkdir -p www/book www/docs www/static
+          mkdir -p www/book www/docs www/static www/.well-known
           cp -r book/book/* www/book/
           # Linux at the root of /docs/ — the canonical default target.
           cp -r ../doc-artifacts/doc-linux/. www/docs/
@@ -215,6 +215,9 @@ jobs:
           cp trademark.html www/trademark.html
           cp sitemap.xml www/sitemap.xml
           cp robots.txt www/robots.txt
+          cp .well-known/rama-security.asc www/.well-known/
+          cp .well-known/security.txt www/.well-known/security.txt
+          date -u -d '+364 days' +'Expires: %Y-%m-%dT%H:%M:%SZ' >> www/.well-known/security.txt
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Preserve the cache pruning policy from setup-uv v6.
