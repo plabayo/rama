@@ -119,6 +119,93 @@ fn origin_form_direct_writers_preserve_valid_pct_and_escape_raw_text() {
 // ----------------------------------------------------------------------
 
 #[test]
+fn wire_userinfo_encodes_only_invalid_bytes() {
+    for (raw, encoded) in [
+        ("john doe", "john%20doe"),
+        ("jöhn:pä ss", "j%C3%B6hn:p%C3%A4%20ss"),
+        ("user@company", "user%40company"),
+        ("a%20b%2f+tag", "a%20b%2f+tag"),
+        ("100%", "100%25"),
+        ("%2", "%252"),
+        ("%ZZ", "%25ZZ"),
+        ("", ""),
+    ] {
+        let input = format!("ftp://{raw}@[::1]:2121/f?q=1#frag");
+        let uri = Uri::parse(input.as_str()).unwrap();
+        let authority = format!("{encoded}@[::1]:2121");
+        let expected = format!("ftp://{authority}/f?q=1");
+        let absolute = write_absolute(&uri).unwrap();
+        assert_eq!(absolute, expected);
+        let strict = Uri::parse_strict(absolute.as_str()).unwrap();
+        assert_eq!(write_absolute(&strict).unwrap(), absolute);
+        assert_eq!(write_h2_authority(&uri).unwrap(), authority);
+        let mut target = buf();
+        uri.write_http_absolute_form_with_default_scheme(&Protocol::HTTP, &mut target)
+            .unwrap();
+        assert_eq!(target, expected.as_bytes());
+        assert_eq!(
+            write_absolute_with_overrides(&uri, &Protocol::ICAP, OptPort::Unset).unwrap(),
+            format!("icap://{encoded}@[::1]/f?q=1"),
+        );
+        assert_eq!(uri.to_string(), input);
+    }
+}
+
+#[test]
+fn wire_userinfo_tracks_the_current_authority() {
+    let valid = Uri::parse_strict("ftp://a%2fb@example.com/f").unwrap();
+    let raw = Uri::parse("ftp://a b@example.com/f").unwrap();
+    let check = |uri: &Uri, expected: &str| {
+        assert_eq!(write_h2_authority(uri).unwrap(), expected);
+        assert_eq!(write_absolute(uri).unwrap(), format!("ftp://{expected}/f"));
+        assert_eq!(
+            write_absolute_with_overrides(uri, &Protocol::ICAP, OptPort::Unset).unwrap(),
+            format!("icap://{expected}/f"),
+        );
+    };
+    let mut uri = valid.clone();
+    uri.set_user_info(raw.userinfo().unwrap().into_owned());
+    check(&uri, "a%20b@example.com");
+    uri.set_user_info(valid.userinfo().unwrap().into_owned());
+    check(&uri, "a%2fb@example.com");
+    uri.set_authority(raw.authority().unwrap().into_owned());
+    check(&uri, "a%20b@example.com");
+    uri.set_authority(valid.authority().unwrap().into_owned());
+    check(&uri, "a%2fb@example.com");
+
+    for (source, expected) in [(valid, "a%2fb@example.com"), (raw, "a%20b@example.com")] {
+        check(&source, expected);
+        let mut edited = source.clone();
+        edited.set_path("f");
+        check(&edited, expected);
+        let resolved = source
+            .resolve(&Uri::parse_reference("/f").unwrap())
+            .unwrap();
+        check(&resolved, expected);
+        let mut rebuilt = Uri::from_authority(
+            Protocol::from_static("ftp"),
+            source.authority().unwrap().into_owned(),
+        );
+        rebuilt.set_path("f");
+        check(&rebuilt, expected);
+    }
+}
+
+#[test]
+fn default_scheme_controls_userinfo_emission() {
+    let uri = Uri::parse_reference("//a b@example.com/f").unwrap();
+    for (scheme, expected) in [
+        (Protocol::HTTP, "http://example.com/f"),
+        (Protocol::from_static("ftp"), "ftp://a%20b@example.com/f"),
+    ] {
+        let mut target = buf();
+        uri.write_http_absolute_form_with_default_scheme(&scheme, &mut target)
+            .unwrap();
+        assert_eq!(target, expected.as_bytes());
+    }
+}
+
+#[test]
 fn absolute_form_strips_userinfo_and_fragment() {
     let uri: Uri = parse_graceful("https://user:pw@example.com:8080/p?q=1#frag").unwrap();
     assert_eq!(
@@ -330,16 +417,20 @@ fn absolute_form_overrides_preserve_empty_paths_and_port_markers() {
 }
 
 #[test]
-fn absolute_form_override_reports_writer_failure() {
+fn absolute_form_override_reports_userinfo_writer_failure() {
     struct RejectOutput;
 
     impl core::fmt::Write for RejectOutput {
-        fn write_str(&mut self, _value: &str) -> core::fmt::Result {
-            Err(core::fmt::Error)
+        fn write_str(&mut self, value: &str) -> core::fmt::Result {
+            if value.contains('%') {
+                Err(core::fmt::Error)
+            } else {
+                Ok(())
+            }
         }
     }
 
-    let uri: Uri = parse_graceful("icaps://example.com/service").unwrap();
+    let uri: Uri = parse_graceful("icaps://a b@example.com/service").unwrap();
     assert_eq!(
         uri.write_absolute_form_with_overrides(
             &Protocol::ICAP,

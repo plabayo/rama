@@ -69,6 +69,17 @@ impl OptPort {
     pub const fn is_unset(self) -> bool {
         matches!(self, Self::Unset)
     }
+
+    pub(super) fn write_to(self, writer: &mut impl fmt::Write) -> fmt::Result {
+        match self {
+            Self::Unset => Ok(()),
+            Self::Empty => writer.write_str(":"),
+            Self::Set(n) => {
+                writer.write_str(":")?;
+                writer.write_str(itoa::Buffer::new().format(n))
+            }
+        }
+    }
 }
 
 impl From<u16> for OptPort {
@@ -101,14 +112,7 @@ impl fmt::Display for OptPort {
     /// `Unset` renders nothing; `Empty` renders `:`; `Set(n)` renders
     /// `:n`. Suitable for direct concatenation after a host.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unset => Ok(()),
-            Self::Empty => f.write_str(":"),
-            Self::Set(n) => {
-                f.write_str(":")?;
-                f.write_str(itoa::Buffer::new().format(*n))
-            }
-        }
+        self.write_to(f)
     }
 }
 

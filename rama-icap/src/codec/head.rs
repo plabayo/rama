@@ -2435,6 +2435,20 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "http")]
+    #[test]
+    fn prepared_uri_counts_encoded_userinfo_bytes() {
+        let uri = Uri::parse("icaps://jöhn:p ass@icap.test/scan").unwrap();
+        let expected = b"icap://j%C3%B6hn:p%20ass@icap.test:11344/scan";
+        let len = encoded_prepared_uri_len(&uri).unwrap();
+        assert_eq!(len, expected.len());
+        let mut bytes = vec![0; len];
+        let mut output = Output::new(&mut bytes);
+        write_prepared_uri(&uri, &mut output).unwrap();
+        assert_eq!(output.len(), len);
+        assert_eq!(bytes, expected);
+    }
+
     #[test]
     fn parses_request_head_without_copying_fields() {
         let src = b"REQMOD icap://icap.test/scan ICAP/1.0\r\n\

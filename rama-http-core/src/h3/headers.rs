@@ -1897,6 +1897,12 @@ mod tests {
         for (uri, authority, never_index) in [
             ("https://user@example.com/", "example.com", false),
             ("ftp://user:pw@example.com/f", "user:pw@example.com", true),
+            (
+                "ftp://jöhn:p ass@example.com/f",
+                "j%C3%B6hn:p%20ass@example.com",
+                true,
+            ),
+            ("https://jöhn:p ass@example.com/", "example.com", false),
         ] {
             let request = Request::builder().uri(uri).body(()).unwrap();
             let fields = decode(encode_request(&shared(), 0, &request).unwrap());
