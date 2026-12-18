@@ -396,7 +396,6 @@ mod server_pieces_tests {
 
     #[test]
     fn build_from_pieces_self_signed_with_alpn() {
-        crate::ensure_default_crypto_provider();
         let cfg = TlsServerConfig::new()
             .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
             .unwrap()
@@ -410,7 +409,6 @@ mod server_pieces_tests {
 
     #[test]
     fn modify_rustls_config_runs_last() {
-        crate::ensure_default_crypto_provider();
         let cfg = TlsServerConfig::new()
             .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
             .unwrap()
@@ -428,7 +426,6 @@ mod server_pieces_tests {
 
     #[test]
     fn missing_server_auth_errors() {
-        crate::ensure_default_crypto_provider();
         let cfg = TlsServerConfig::new().with_alpn_http_auto();
         TlsAcceptorData::try_from(&cfg).unwrap_err();
     }

@@ -391,7 +391,6 @@ mod tests {
 
     #[test]
     fn concurrent_first_connections_build_the_shared_config_once() {
-        crate::ensure_default_crypto_provider();
         let (chain, key) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let config = Arc::new(
             rustls::ServerConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
@@ -445,7 +444,6 @@ mod tests {
     #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn dynamic_selection_retains_the_native_name_when_observation_rejects_sni() {
-        crate::ensure_default_crypto_provider();
         let client =
             rustls::ClientConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
                 .with_safe_default_protocol_versions()
@@ -554,7 +552,6 @@ mod tests {
         let dynamic = selection == 1;
         let modified = selection == 2;
         let mutate = selection == 3;
-        crate::ensure_default_crypto_provider();
         let mut root_params = CertificateParams::default();
         root_params.distinguished_name = DistinguishedName::new();
         root_params

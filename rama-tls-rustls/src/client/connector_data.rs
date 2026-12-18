@@ -543,9 +543,7 @@ mod tests {
     use super::*;
     use crate::{
         client::{RustlsClientConfigExt as _, RustlsServerTrustCache},
-        dep::rustls::{
-            CertificateError, Error as RustlsError, crypto::CryptoProvider, pki_types::ServerName,
-        },
+        dep::rustls::{CertificateError, Error as RustlsError, pki_types::ServerName},
     };
 
     #[test]
@@ -595,7 +593,6 @@ mod tests {
 
     #[test]
     fn build_from_pieces_sets_alpn_and_flags() {
-        crate::ensure_default_crypto_provider();
         let ext = Extensions::new();
         ext.insert(TlsAlpn::http_auto());
         ext.insert(TlsServerVerify(ServerVerifyMode::Disable));
@@ -613,7 +610,6 @@ mod tests {
 
     #[test]
     fn build_empty_uses_defaults() {
-        crate::ensure_default_crypto_provider();
         let ext = Extensions::new();
         let config = RustlsTlsConnectorConfig::from_extensions(&ext);
         let data = TlsConnectorData::try_from(config).unwrap();
@@ -626,8 +622,6 @@ mod tests {
 
     #[test]
     fn build_applies_client_auth_from_der() {
-        crate::ensure_default_crypto_provider();
-
         let (cert_chain, private_key) = self_signed_client_auth().unwrap();
         let ext = Extensions::new();
         ext.insert(TlsClientAuth(ClientAuth::Single(ClientAuthData {
@@ -643,8 +637,6 @@ mod tests {
 
     #[test]
     fn modify_rustls_config_runs_last_and_overrides_common_pieces() {
-        crate::ensure_default_crypto_provider();
-
         let cfg = TlsClientConfig::new()
             .with_alpn_http_auto()
             .with_modify_rustls_config(|mut config| {
@@ -666,8 +658,6 @@ mod tests {
 
     #[test]
     fn modify_rustls_config_error_propagates() {
-        crate::ensure_default_crypto_provider();
-
         let cfg = TlsClientConfig::new()
             .with_modify_rustls_config(|_| Err(BoxError::from_static_str("boom")));
 
@@ -682,8 +672,6 @@ mod tests {
 
     #[test]
     fn pins_can_be_the_only_certificate_check() {
-        crate::ensure_default_crypto_provider();
-
         let ext = Extensions::new();
         ext.insert(TlsServerVerify(ServerVerifyMode::Disable));
         ext.insert(TlsServerCertPins::new(CertificateDer::from(vec![1, 2, 3])));
@@ -694,7 +682,6 @@ mod tests {
 
     #[test]
     fn custom_server_trust_anchors_build_default_verifier() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let config = TlsClientConfig::new()
             .try_with_server_trust_anchors([chain[1].clone()])
@@ -717,8 +704,6 @@ mod tests {
 
     #[test]
     fn exact_builtin_trust_policies_reuse_cached_stores() {
-        crate::ensure_default_crypto_provider();
-
         let roots = rustls_root_certs(&TlsServerTrust::native_roots()).unwrap();
         assert!(Arc::ptr_eq(&roots, &client_root_certs()));
 
@@ -728,7 +713,6 @@ mod tests {
 
     #[test]
     fn additional_trust_anchors_extend_native_and_webpki_roots() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let anchor = chain[1].clone();
 
@@ -751,7 +735,6 @@ mod tests {
 
     #[test]
     fn invalid_server_trust_anchor_is_rejected() {
-        crate::ensure_default_crypto_provider();
         let config = TlsClientConfig::new()
             .try_with_server_trust_anchors([CertificateDer::from(vec![1, 2, 3])])
             .unwrap();
@@ -764,7 +747,6 @@ mod tests {
 
     #[test]
     fn invalid_additional_server_trust_anchor_is_rejected() {
-        crate::ensure_default_crypto_provider();
         let trust = TlsServerTrust::webpki_roots()
             .try_with_additional_anchors([CertificateDer::from(vec![1, 2, 3])])
             .unwrap();
@@ -778,7 +760,6 @@ mod tests {
 
     #[test]
     fn custom_verifier_takes_precedence_over_trust_anchors() {
-        crate::ensure_default_crypto_provider();
         // the unparsable anchor proves the anchors are ignored
         let config = TlsClientConfig::new()
             .try_with_server_trust_anchors([CertificateDer::from(vec![1, 2, 3])])
@@ -793,7 +774,6 @@ mod tests {
 
     #[test]
     fn disabled_verification_ignores_invalid_trust_policy() {
-        crate::ensure_default_crypto_provider();
         let invalid =
             TlsServerTrustAnchors::try_new([CertificateDer::from(vec![1, 2, 3])]).unwrap();
         let config = TlsClientConfig::new()
@@ -808,7 +788,6 @@ mod tests {
 
     #[test]
     fn empty_root_store_with_pins_rejects_at_handshake() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         // A pin set scoped to another name makes the verifier pin-aware without applying.
         let config = TlsClientConfig::new().with_server_cert_pins(TlsServerCertPins::new(
@@ -828,7 +807,7 @@ mod tests {
         )
         .unwrap();
 
-        let provider = CryptoProvider::get_default().unwrap().clone();
+        let provider = crate::default_crypto_provider().unwrap();
         let verifier = roots_verifier(Arc::new(RootCertStore::empty()), provider).unwrap();
         let error = verifier
             .verify_server_cert(
@@ -847,7 +826,6 @@ mod tests {
 
     #[test]
     fn cached_verification_errors_keep_their_source() {
-        crate::ensure_default_crypto_provider();
         let invalid =
             TlsServerTrustAnchors::try_new([CertificateDer::from(vec![1, 2, 3])]).unwrap();
         let config = TlsClientConfig::new().with_server_trust(TlsServerTrust::custom(invalid));

@@ -151,7 +151,7 @@ mod tests;
 
 // Honor an application-installed provider. If two threads initialize rustls
 // concurrently, both must use the winner of install_default().
-fn ensure_default_crypto_provider() {
+fn default_crypto_provider() -> Result<Arc<CryptoProvider>, BoxError> {
     #[cfg(any(feature = "aws-lc", feature = "ring"))]
     if CryptoProvider::get_default().is_none() {
         #[cfg(feature = "aws-lc")]
@@ -164,10 +164,6 @@ fn ensure_default_crypto_provider() {
         let provider = rustls::crypto::ring::default_provider();
         let _installed = provider.install_default();
     }
-}
-
-fn default_crypto_provider() -> Result<Arc<CryptoProvider>, BoxError> {
-    ensure_default_crypto_provider();
     CryptoProvider::get_default().cloned().ok_or_else(|| {
         BoxError::from_static_str(
             "install a rustls CryptoProvider or enable the aws-lc or ring feature",

@@ -396,7 +396,6 @@ mod tests {
     #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[test]
     fn matching_pin_still_requires_child_verification() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let leaf = chain[0].clone();
         let ca = chain[1].clone();
@@ -433,7 +432,6 @@ mod tests {
     #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[test]
     fn spki_pin_matches_leaf_key_through_full_verification() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let leaf = chain[0].clone();
         let ca = chain[1].clone();
