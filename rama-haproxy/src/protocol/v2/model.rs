@@ -206,10 +206,16 @@ impl Header<'_> {
         }
     }
 
+    // Public fields allow callers to construct a header shorter than the
+    // fixed prefix. Parsed headers always have the full prefix.
+    fn payload_start(&self) -> usize {
+        self.header.len().min(MINIMUM_LENGTH)
+    }
+
     /// The length of this `Header`'s payload in bytes.
     #[must_use]
     pub fn length(&self) -> usize {
-        self.header[MINIMUM_LENGTH..].len()
+        self.header.len() - self.payload_start()
     }
 
     /// The total length of this `Header` in bytes.
@@ -235,13 +241,13 @@ impl Header<'_> {
         let length = self.length();
         let address_bytes = self.address_family().byte_length().unwrap_or(length);
 
-        MINIMUM_LENGTH + std::cmp::min(address_bytes, length)
+        self.payload_start() + address_bytes.min(length)
     }
 
     /// The bytes of the address portion of the payload.
     #[must_use]
     pub fn address_bytes(&self) -> &[u8] {
-        &self.header[MINIMUM_LENGTH..self.address_bytes_end()]
+        &self.header[self.payload_start()..self.address_bytes_end()]
     }
 
     /// The bytes of the `TypeLengthValue` portion of the payload.

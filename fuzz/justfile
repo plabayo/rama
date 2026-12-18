@@ -135,7 +135,7 @@ h3 SECONDS="0": (http-capsule SECONDS) (h3-frame SECONDS) (h3-settings SECONDS) 
 # Wire parsers of HTTP/1, PROXY protocol, WebSocket, SOCKS5, TLS ClientHello and gRPC.
 http1-server SECONDS="0": (_run "http1_server" SECONDS "-max_len=65536 -timeout=10")
 http1-client SECONDS="0": (_run "http1_client" SECONDS "-max_len=65536 -timeout=10")
-proxy-protocol SECONDS="0": (_run "proxy_protocol" SECONDS "-max_len=1024")
+proxy-protocol SECONDS="0": (_run "proxy_protocol" SECONDS "-dict=fuzz/dictionaries/proxy_protocol.dict -max_len=1024")
 ws-frame SECONDS="0": (_run "ws_frame" SECONDS "-max_len=65536 -timeout=10")
 socks5-codec SECONDS="0": (_run "socks5_codec" SECONDS "-max_len=1024")
 tls-client-hello SECONDS="0": (_run "tls_client_hello" SECONDS "-max_len=65536 -timeout=10")

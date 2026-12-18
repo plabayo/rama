@@ -163,6 +163,23 @@ mod tests {
     use model::{Type, TypeLengthValue};
 
     #[test]
+    fn short_caller_constructed_header_has_no_payload() {
+        for len in 0..MINIMUM_LENGTH {
+            let header = Header {
+                header: vec![0; len].into(),
+                version: Version::Two,
+                command: Command::Proxy,
+                protocol: Protocol::Unspecified,
+                addresses: Addresses::Unspecified,
+            };
+            assert_eq!(header.length(), 0);
+            assert!(header.address_bytes().is_empty());
+            assert!(header.tlv_bytes().is_empty());
+            assert!(header.tlvs().next().is_none());
+        }
+    }
+
+    #[test]
     fn no_tlvs() {
         let mut input: Vec<u8> = Vec::with_capacity(PROTOCOL_PREFIX.len());
 

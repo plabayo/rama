@@ -16,13 +16,8 @@ use std::net::{AddrParseError, Ipv4Addr, Ipv6Addr};
 use std::str::{FromStr, from_utf8};
 
 const ZERO: &str = "0";
-const NEWLINE: &str = "\n";
-const CARRIAGE_RETURN: char = '\r';
-
 /// The maximum length of a header in bytes.
 const MAX_LENGTH: usize = 107;
-/// The total number of parts in the header.
-const PARTS: usize = 7;
 
 /// Parses a text PROXY protocol header.
 /// The given string is expected to only include the header and to end in \r\n.
@@ -33,9 +28,8 @@ fn parse_header(header: &str) -> Result<Header<'_>, ParseError> {
         return Err(ParseError::HeaderTooLong);
     }
 
-    let mut iterator = header
-        .splitn(PARTS, [SEPARATOR, CARRIAGE_RETURN])
-        .peekable();
+    let line = header.strip_suffix(PROTOCOL_SUFFIX);
+    let mut iterator = line.unwrap_or(header).split(SEPARATOR);
 
     let prefix = iterator.next().ok_or(ParseError::MissingPrefix)?;
 
@@ -68,12 +62,9 @@ fn parse_header(header: &str) -> Result<Header<'_>, ParseError> {
                 destination_port,
             })
         }
-        Some(UNKNOWN) => {
-            while iterator.next_if(|&s| s != NEWLINE).is_some() {}
-
-            Addresses::Unknown
-        }
-        Some(protocol) if protocol.is_empty() && iterator.peek().is_none() => {
+        // The entire remainder of UNKNOWN is opaque, regardless of field count.
+        Some(UNKNOWN) => Addresses::Unknown,
+        Some("") if line.is_none() && iterator.next().is_none() => {
             return Err(ParseError::MissingProtocol);
         }
         Some(protocol)
@@ -87,12 +78,10 @@ fn parse_header(header: &str) -> Result<Header<'_>, ParseError> {
         None => return Err(ParseError::MissingProtocol),
     };
 
-    let newline = iterator
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or(ParseError::MissingNewLine)?;
-
-    if newline != NEWLINE {
+    if line.is_none() {
+        return Err(ParseError::MissingNewLine);
+    }
+    if addresses != Addresses::Unknown && iterator.next().is_some() {
         return Err(ParseError::InvalidSuffix);
     }
 
@@ -144,26 +133,42 @@ fn parse_addresses<'a, T: FromStr<Err = AddrParseError>, I: Iterator<Item = &'a 
     ))
 }
 
+// Locate a complete CRLF before slicing either representation. After CR,
+// taking one arbitrary byte could split a UTF-8 character in the str path.
+fn header_length(input: &[u8]) -> Result<usize, ParseError> {
+    let prefix = &input[..input.len().min(MAX_LENGTH)];
+    let Some(cr) = prefix.iter().position(|byte| matches!(byte, b'\r' | b'\n')) else {
+        if input.len() >= MAX_LENGTH {
+            return Err(ParseError::HeaderTooLong);
+        }
+        // Wait for the complete line before parsing possibly fragmented
+        // addresses or decoding a partial UTF-8 character in UNKNOWN.
+        if [b"PROXY TCP4 ".as_slice(), b"PROXY TCP6 ", b"PROXY UNKNOWN "]
+            .iter()
+            .any(|prefix| input.starts_with(prefix))
+        {
+            return Err(ParseError::MissingNewLine);
+        }
+        return Ok(input.len());
+    };
+    if input[cr] != b'\r' {
+        return Err(ParseError::InvalidSuffix);
+    }
+    if cr + PROTOCOL_SUFFIX.len() > MAX_LENGTH {
+        return Err(ParseError::HeaderTooLong);
+    }
+    match input.get(cr + 1) {
+        None => Err(ParseError::Partial),
+        Some(b'\n') => Ok(cr + PROTOCOL_SUFFIX.len()),
+        Some(_) => Err(ParseError::InvalidSuffix),
+    }
+}
+
 impl<'a> TryFrom<&'a str> for Header<'a> {
     type Error = ParseError;
 
     fn try_from(input: &'a str) -> Result<Self, Self::Error> {
-        let length = match input.find(CARRIAGE_RETURN) {
-            Some(suffix) => {
-                let end = suffix + PROTOCOL_SUFFIX.len();
-                if end > input.len() {
-                    // we found `\r` but the following `\n` is not yet available:
-                    // signal the caller this is a partial header rather than panicking
-                    // on an out-of-bounds slice.
-                    return Err(ParseError::Partial);
-                }
-                end
-            }
-            None if input.len() >= MAX_LENGTH => return Err(ParseError::HeaderTooLong),
-            None => input.len(),
-        };
-
-        parse_header(&input[..length])
+        parse_header(&input[..header_length(input.as_bytes())?])
     }
 }
 
@@ -171,22 +176,7 @@ impl<'a> TryFrom<&'a [u8]> for Header<'a> {
     type Error = BinaryParseError;
 
     fn try_from(input: &'a [u8]) -> Result<Self, Self::Error> {
-        let length = match input.iter().position(|&c| CARRIAGE_RETURN == (c as char)) {
-            Some(suffix) => {
-                let end = suffix + PROTOCOL_SUFFIX.len();
-                if end > input.len() {
-                    // we found `\r` but the following `\n` is not yet available:
-                    // signal the caller this is a partial header rather than panicking
-                    // on an out-of-bounds slice.
-                    return Err(ParseError::Partial.into());
-                }
-                end
-            }
-            None if input.len() >= MAX_LENGTH => return Err(ParseError::HeaderTooLong.into()),
-            None => input.len(),
-        };
-        let header = from_utf8(&input[..length])?;
-
+        let header = from_utf8(&input[..header_length(input)?])?;
         parse_header(header).map_err(BinaryParseError::Parse)
     }
 }
@@ -259,6 +249,45 @@ mod tests {
             Header::try_from(text.as_bytes()).unwrap_err(),
             ParseError::MissingNewLine.into()
         );
+    }
+
+    #[test]
+    fn reject_invalid_line_boundaries_in_both_representations() {
+        for text in [
+            "PROXY UNKNOWN \n UN&ம",
+            "PROXY UNKNOWN \n ignored\r\n",
+            "PROXY UNKNOWN\rம",
+            "PROXY TCP4 127.0.0.1 192.168.1.1 80 443 \n",
+        ] {
+            assert_eq!(Header::try_from(text), Err(ParseError::InvalidSuffix));
+            assert_eq!(
+                Header::try_from(text.as_bytes()),
+                Err(ParseError::InvalidSuffix.into())
+            );
+        }
+        let text = "PROXY UNKNOWN ம\r\npayload";
+        assert_eq!(Header::try_from(text).unwrap().addresses_str(), "ம");
+        assert_eq!(
+            Header::try_from(text.as_bytes()).unwrap().addresses_str(),
+            "ம"
+        );
+        assert_eq!(Header::new("", Addresses::Unknown).addresses_str(), "");
+    }
+
+    #[test]
+    fn valid_headers_are_incomplete_at_every_byte_boundary() {
+        use crate::protocol::PartialResult as _;
+        for line in [
+            "PROXY UNKNOWN one two three four five six ம\r\n",
+            "PROXY TCP4 127.0.0.1 192.168.1.1 80 443\r\n",
+            "PROXY TCP6 ::1 2001:db8::1 80 443\r\n",
+        ] {
+            for n in 0..line.len() {
+                let partial = Header::try_from(&line.as_bytes()[..n]);
+                assert!(partial.is_incomplete(), "offset {n}: {partial:?}");
+            }
+            assert_eq!(Header::try_from(line.as_bytes()).unwrap().header, line);
+        }
     }
 
     #[test]

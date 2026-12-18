@@ -925,6 +925,22 @@ mod test {
     }
 
     #[tokio::test]
+    async fn v1_unknown_requires_crlf_and_preserves_binary_payload() {
+        for peek in [false, true] {
+            let svc = HaProxyService::new(service_fn(echo)).with_peek(peek);
+            let request = |bytes: &[u8]| ServiceInput::new(std::io::Cursor::new(bytes.to_vec()));
+            svc.serve(request("PROXY UNKNOWN \n UN&ம".as_bytes()))
+                .await
+                .unwrap_err();
+            let response = svc
+                .serve(request(b"PROXY UNKNOWN ignored\r\n\xff\n"))
+                .await
+                .unwrap();
+            assert_eq!(response, b"\xff\n");
+        }
+    }
+
+    #[tokio::test]
     async fn test_haproxy_peek_with_haproxy_v1() {
         let proxy_svc = HaProxyService::new(service_fn(echo));
 
