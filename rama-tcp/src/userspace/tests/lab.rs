@@ -331,3 +331,82 @@ async fn shutdown_reports_a_stalled_drain_and_closes_the_link() {
         client.await.unwrap().unwrap_err();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn lost_data_does_not_block_another_stream_on_the_same_driver() {
+    let (x, y) = linked_pair(8.try_into().unwrap(), 1500.try_into().unwrap());
+    let trace = Capture::default();
+    let (a, ad) = Stack::new(
+        Link {
+            rx: x,
+            trace: trace.clone(),
+            width: Default::default(),
+            server: false,
+        },
+        Policy::default(),
+    )
+    .unwrap();
+    let (b, bd) = Stack::new(y, Policy::default()).unwrap();
+    let dst = "192.0.2.2:80".parse().unwrap();
+    let mut listener = b.listen(dst, None).unwrap();
+    let ad = tokio::spawn(ad.run());
+    let bd = tokio::spawn(bd.run());
+
+    let connect = |port| a.connect(([192, 0, 2, 1], port).into(), dst, None);
+    let (mut lossy, mut peer) = tokio::try_join!(connect(4000), listener.accept()).unwrap();
+    let (mut healthy, mut other) = tokio::try_join!(connect(4001), listener.accept()).unwrap();
+
+    // Link drops the first PSH. The other stream should transfer more
+    // than one congestion window before the first retransmission.
+    let start = tokio::time::Instant::now();
+    lossy.write_all(b"lost").await.unwrap();
+    let transmissions = || {
+        trace
+            .lock()
+            .iter()
+            .filter(|packet| {
+                let header = super::tcp(packet).header;
+                header.source == 4000 && header.flags.contains(Flags::PSH)
+            })
+            .count()
+    };
+    for _ in 0..64 {
+        if transmissions() != 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(transmissions(), 1);
+    let data = vec![0x5a; 64 * 1024];
+    let mut out = vec![0; data.len()];
+    tokio::try_join!(healthy.write_all(&data), other.read_exact(&mut out)).unwrap();
+    assert_eq!(out, data);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "healthy transfer exceeded the minimum retransmission timeout"
+    );
+    assert_eq!(
+        transmissions(),
+        1,
+        "loss probe or retransmission during healthy transfer after {:?}",
+        start.elapsed()
+    );
+
+    let mut retry = [0; 4];
+    tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut retry))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&retry, b"lost");
+    assert_eq!(transmissions(), 2);
+    out.fill(0);
+    tokio::try_join!(lossy.write_all(&data), peer.read_exact(&mut out)).unwrap();
+    assert_eq!(out, data);
+    for stream in [&mut lossy, &mut peer, &mut healthy, &mut other] {
+        stream.abort();
+    }
+    a.shutdown();
+    b.shutdown();
+    ad.await.unwrap().unwrap();
+    bd.await.unwrap().unwrap();
+}

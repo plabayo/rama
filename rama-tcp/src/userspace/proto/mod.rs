@@ -129,7 +129,6 @@ pub struct Connection {
     search_at: Time,
 
     ce: bool,
-    cwr: bool,
 }
 
 impl Connection {
@@ -216,7 +215,6 @@ impl Connection {
             path_probe: None,
             search_at: Time::ZERO,
             ce: false,
-            cwr: false,
         })
     }
 
@@ -520,6 +518,7 @@ impl Connection {
                             && limit < u32::from(self.mtu)
                         {
                             self.mtu = limit as u16;
+                            self.recovery.full_delivery = false;
                             // RFC 1191 §3 and RFC 8201 §5.3. Give a reported
                             // reduction ten minutes before testing a larger size.
                             self.search_high = self.policy.mtu;
@@ -658,7 +657,16 @@ impl Connection {
         if !f.contains(Flags::ACK) {
             return;
         }
-        if self.state == SynReceived && (h.ack != self.next || self.next == self.iss || offset != 0)
+        // RFC 9293 §3.10.7.4. The first data packet can carry the
+        // final ACK. If it is lost, later in-window data still confirms
+        // our SYN and can be buffered and SACKed across the gap.
+        // Keep the exact sequence check for a bare ACK, which gives
+        // us no data to retain or report across a gap.
+        if self.state == SynReceived
+            && (h.ack != self.next
+                || self.next == self.iss
+                || offset < 0
+                || (offset > 0 && s.payload.is_empty()))
         {
             return;
         }
@@ -703,15 +711,12 @@ impl Connection {
             if packet.ecn() == EcnCodepoint::Ce {
                 self.ce = true
             }
-            if f.contains(Flags::ECE)
-                && self.next != self.una
-                && self.recovery.marked(h.ack, self.next, self.mss())
-            {
-                self.cwr = true
+            if f.contains(Flags::ECE) && self.next != self.una {
+                self.recovery.marked(h.ack, self.next, self.mss());
             }
         }
         self.unanswered = 0;
-        self.acknowledge(now, s);
+        self.acknowledge(now, s, offered.timestamp.map(|(_, echo)| echo));
         if !self.persist_needed() {
             self.probe = None
         }
@@ -730,6 +735,8 @@ impl Connection {
             self.ack = Some(
                 if self.ack.is_some()
                     || offset != 0
+                    // RFC 5681 §4.2 includes partial gap fills.
+                    || self.rx.has_gap()
                     || self.rx.next.wrapping_sub(old) != s.payload.len() as u32
                     || f.contains(Flags::FIN)
                 {
@@ -749,7 +756,7 @@ impl Connection {
         }
     }
 
-    fn acknowledge(&mut self, now: Time, s: Segment<'_>) {
+    fn acknowledge(&mut self, now: Time, s: Segment<'_>, echo: Option<u32>) {
         let h = s.header;
         if before(h.ack, self.una) {
             return;
@@ -765,9 +772,49 @@ impl Connection {
             self.persist = Time::from_secs(1)
         }
         let mss = self.mss();
-        let mut fast_retry = false;
+        let duplicate = h.ack == self.una
+            && self.next != self.una
+            && s.payload.is_empty()
+            && self.window != 0
+            && !h.flags.contains(Flags::FIN);
+        self.recovery
+            .acknowledge_tail(h.ack, self.next, mss, |end| {
+                let sack = s
+                    .iter_options()
+                    .flatten()
+                    .find(|o| OptionKind::from(o[0]) == OptionKind::Sack);
+                if let Some(block) = sack {
+                    // Only the first SACK block can be a D-SACK.
+                    let mut edges = &block[2..];
+                    self.neg.sack
+                        && edges.len() >= 8
+                        && before(edges.get_u32(), end)
+                        && edges.get_u32() == end
+                } else {
+                    h.ack == end
+                        && h.ack == self.una
+                        && self.window == old
+                        && s.payload.is_empty()
+                        && !h.flags.contains(Flags::FIN)
+                }
+            });
         if h.ack != self.una {
             let n = h.ack.wrapping_sub(self.una);
+            // RFC 6298 §3 and RFC 7323 §4.3. A hole-filling retry can
+            // end exponential backoff if the echo identifies that copy.
+            // Measure elapsed time locally, never from a peer's clock.
+            // Progress resets the retry counter, but follow-up repairs
+            // can still be carrying a backed-off timer. After MTU
+            // fallback the retry may cover only part of the interval.
+            if self.recovery.timeout_recovery
+                && self.neg.timestamps
+                && let Some(head) = self.recovery.packets.front()
+                && head.distinct_retry_stamp
+                && n >= head.len().min(mss)
+                && echo == Some(self.policy.clock(head.sent).wrapping_add(self.clock_bias))
+            {
+                self.recovery.sample(now.saturating_sub(head.sent));
+            }
             self.una = h.ack;
             if let Some((end, size)) = self.path_probe
                 && !before(h.ack, end)
@@ -778,14 +825,6 @@ impl Connection {
             }
             self.tx.drain(..self.tx.len().min(n as usize));
             self.recovery.progress(now, h.ack, n, mss);
-            if self
-                .recovery
-                .packets
-                .front()
-                .is_some_and(|p| p.retried && p.end.wrapping_sub(p.start) > 0 && n >= mss)
-            {
-                self.recovery.retry = self.recovery.hole()
-            }
             if self.fin.is_some_and(|seq| seq.wrapping_add(1) == h.ack) {
                 self.fin = None;
                 match self.state {
@@ -795,15 +834,11 @@ impl Connection {
                     _ => {}
                 }
             }
-        } else if self.next != self.una
-            && s.payload.is_empty()
-            && self.window != 0
-            && old == self.window
-            && !h.flags.contains(Flags::FIN)
-        {
-            self.recovery.duplicates = self.recovery.duplicates.saturating_add(1);
-            fast_retry = self.recovery.duplicates == 3;
         }
+        // Even a full option area can carry at most four SACK blocks.
+        // Apply them together so wire order cannot suggest reordering.
+        let mut blocks = [(0, 0); wire::MAX_OPTIONS_LEN / 8];
+        let mut count = 0;
         if self.neg.sack {
             for o in s
                 .iter_options()
@@ -822,18 +857,49 @@ impl Connection {
                         self.recovery.reorder_steps = (self.recovery.reorder_steps + 1).min(4);
                     }
                     if before(lo, hi)
+                        && before(self.una, lo)
                         && between(lo, self.una, self.next)
                         && between(hi, lo, self.next)
+                        && let Some(slot) = blocks.get_mut(count)
                     {
-                        self.recovery.sack(lo, hi)
+                        *slot = (lo, hi);
+                        count += 1;
                     }
                 }
             }
         }
-        if fast_retry {
-            self.detect_loss(now, mss);
+        let new_sack = count != 0
+            && self
+                .recovery
+                .sack_blocks(now, &blocks[..count], duplicate, |sent| {
+                    // An out-of-order ACK may echo the last in-order
+                    // timestamp (RFC 7323 §4.3). Keep the RFC 8985 §6.2
+                    // guard and rely on the RTO if the echo is stale.
+                    !self.neg.timestamps
+                        || echo.is_some_and(|value| {
+                            !before(value, self.policy.clock(sent).wrapping_add(self.clock_bias))
+                        })
+                });
+        if duplicate
+            && (old == self.window || new_sack)
+            && self.recovery.duplicate_ack(
+                new_sack,
+                self.tx.len() > self.next.wrapping_sub(self.una) as usize,
+            )
+            && let Some(seq) = self.recovery.hole()
+        {
+            self.detect_loss(now, mss, seq);
         }
 
+        if self.recovery.retry.is_none() {
+            if self.recovery.fast_recovery() {
+                self.recovery.retry = self.recovery.next_lost(self.next);
+            } else if new_sack {
+                // A fresh SACK can free slow-start credit without
+                // advancing the cumulative ACK past a lost repair.
+                self.recovery.retry = self.recovery.timeout_repair(now, mss);
+            }
+        }
         // A shrinking window can strand outstanding data. Persist is
         // the only active retransmission timer until the window reopens.
         if self.persist_needed() {
@@ -847,9 +913,8 @@ impl Connection {
         }
     }
 
-    fn detect_loss(&mut self, now: Time, mss: u32) {
+    fn detect_loss(&mut self, now: Time, mss: u32, seq: u32) {
         let r = &mut self.recovery;
-        let Some(seq) = r.hole() else { return };
         // RFC 4821 §7.6.2. Suppress congestion reduction only when SACK
         // proves delivery of every segment following the missing probe.
         if let Some((end, _)) = self.path_probe
@@ -860,7 +925,7 @@ impl Connection {
             let interval = r.srtt.unwrap_or(r.rto).saturating_mul(r.cwnd.div_ceil(mss));
             self.search_at = now.saturating_add(interval);
         } else {
-            r.loss(self.next, mss);
+            r.loss(seq, self.next, mss);
         }
         r.retry = Some(seq);
     }
@@ -871,18 +936,47 @@ impl Connection {
             && matches!(self.state, Established | CloseWait)
     }
 
+    fn send_limit(&self, flight: u32) -> u32 {
+        let r = &self.recovery;
+        if flight >= self.window || !r.has_send_allowance() {
+            return self.window.min(r.cwnd);
+        }
+        self.window.min(r.send_limit(flight, self.mss()))
+    }
+
     fn can_send(&self) -> bool {
         let flight = self.next.wrapping_sub(self.una);
-        if flight != 0
-            && !self.policy.nodelay
-            && (self.tx.len() as u32).saturating_sub(flight) < self.mss()
+        let queued = self.tx.len() as u32;
+        if !matches!(self.state, Established | CloseWait)
+            || self.recovery.packets.len() >= MAX_FLIGHT
+            || !(flight < queued || self.close && self.tx.is_empty())
         {
             return false;
         }
-        matches!(self.state, Established | CloseWait)
-            && flight < self.window.min(self.recovery.cwnd)
-            && self.recovery.packets.len() < MAX_FLIGHT
-            && (flight < self.tx.len() as u32 || self.close && self.tx.is_empty())
+        let limit = self.send_limit(flight);
+        if flight >= limit {
+            return false;
+        }
+        if flight != 0 && !self.policy.nodelay && queued.saturating_sub(flight) < self.mss() {
+            return false;
+        }
+        // Avoid tiny congestion-window remainders in a bulk transfer.
+        // Limited Transmit has its own segment budget.
+        !(flight != 0
+            && limit < queued
+            && limit < self.window
+            && !self.recovery.limited_transmit()
+            && limit - flight < self.minimum_bulk_size())
+    }
+
+    fn minimum_bulk_size(&self) -> u32 {
+        let mss = self.mss();
+        if self.neg.sack && self.recovery.bulk_segment_size(mss) < mss {
+            // The second half of an odd SMSS is one byte shorter.
+            mss / 2
+        } else {
+            mss
+        }
     }
 
     // RFC 9293 §3.8.6.2.1. A write is pushed, so allow its entire
@@ -990,27 +1084,32 @@ impl Connection {
             }
 
             // Black-hole fallback when full-size packets repeatedly disappear.
-            if r.attempts >= 2 && self.tx.len() >= mss as usize {
+            // Evidence from this flight argues against an MTU black
+            // hole. Give full-sized repairs two more chances, but still
+            // fall back if the path changed after the SACK.
+            r.full_delivery |= r
+                .packets
+                .iter()
+                .any(|p| p.sacked && p.end.wrapping_sub(p.start) >= mss);
+            if r.attempts >= 2
+                && (!r.full_delivery || r.attempts >= 4)
+                && self.tx.len() >= mss as usize
+            {
                 let floor = if self.local.is_ipv4() { 576 } else { 1280 };
                 if self.mtu > floor {
                     self.search_high = self.mtu - 1;
                     self.search_at = now + PROBE_INTERVAL;
                 }
                 self.mtu = self.mtu.min(floor);
+                r.full_delivery = false;
                 mss = mss.min(u32::from(self.mtu) - 100);
             }
-            r.loss(self.next, mss);
-            r.cwnd = mss;
-            for p in &mut r.packets {
-                p.sacked = false
-            }
+            r.timeout_loss(self.next, self.next.wrapping_sub(self.una), mss);
             r.retry = Some(self.una);
-        } else if r.rack.is_some_and(|t| t <= now) {
-            r.rack = None;
-            r.tail = None;
-            self.detect_loss(now, mss);
-        } else if r.tail.is_some_and(|t| t <= now) {
-            r.probe_tail();
+        } else if r.rack.is_some_and(|t| t <= now)
+            && let Some(seq) = r.rack_expired(now, self.next, mss)
+        {
+            self.detect_loss(now, mss, seq);
         }
     }
 }

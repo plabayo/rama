@@ -77,15 +77,80 @@ impl Connection {
         if matches!(self.state, SynSent | SynReceived) {
             return self.send_syn.then(|| self.handshake_segment(now));
         }
+        // RFC 8985 §7.3. Prefer a single new segment to elicit an
+        // unambiguous ACK, even when the congestion window is full.
+        if self.recovery.tail.is_some_and(|at| at <= now) {
+            let flight = self.next.wrapping_sub(self.una);
+            let recovering = self.recovery.fast_recovery();
+            let limit = if recovering {
+                self.recovery
+                    .recovery_probe_end(flight, self.mss())
+                    .filter(|_| self.neg.sack)
+            } else {
+                (flight <= self.recovery.cwnd).then_some(self.window)
+            };
+            if let Some(limit) = limit
+                && matches!(self.state, super::Established | CloseWait)
+                && self.recovery.packets.len() < super::MAX_FLIGHT
+                && flight < self.window.min(self.tx.len() as u32)
+            {
+                let at = self.send_at();
+                if now >= at {
+                    let segment = self.fresh_segment(now, limit.min(self.window));
+                    self.recovery.probed(self.next);
+                    return Some(segment);
+                }
+                self.recovery.tail = Some(at).filter(|t| Some(*t) < self.recovery.timeout);
+            } else if recovering {
+                self.recovery.tail = None;
+                let mss = self.mss();
+                if limit.is_some()
+                    && matches!(self.state, super::Established | CloseWait)
+                    // FIN is sent separately after the data queue drains.
+                    // Keep its sequence number out of data probe accounting.
+                    && self.fin.is_none()
+                    && self.tx.len() == flight as usize
+                    && self.recovery.can_probe_repair(self.next, mss, self.window)
+                {
+                    let at = self.send_at();
+                    if now < at {
+                        self.recovery.tail = Some(at).filter(|t| Some(*t) < self.recovery.timeout);
+                    } else if let Some(segment) = self.retransmission(self.una, now, true) {
+                        return Some(segment);
+                    }
+                }
+            } else {
+                self.recovery.tail = None;
+                if let Some(seq) = self
+                    .recovery
+                    .packets
+                    .iter()
+                    .rev()
+                    .find(|p| !p.sacked)
+                    .map(|p| p.start)
+                    && let Some(segment) = self.retransmission(seq, now, false)
+                {
+                    let len = if segment.flags.contains(Flags::FIN) {
+                        1
+                    } else {
+                        segment.bytes.len() as u32
+                    };
+                    self.recovery.probed_tail(seq.wrapping_add(len));
+                    return Some(segment);
+                }
+            }
+        }
         // A shrinking window can exclude the tail probe. Still service
         // any ACK due on the same turn.
         if let Some(seq) = self.recovery.retry.take()
-            && let Some(segment) = self.retransmission(seq, now)
+            && let Some(segment) = self.retransmission(seq, now, false)
         {
             return Some(segment);
         }
         if self.can_send() && now >= self.send_at() {
-            return Some(self.fresh_segment(now));
+            return Some(
+                self.fresh_segment(now, self.send_limit(self.next.wrapping_sub(self.una))),
+            );
         }
         if self.persist_needed() && self.probe.is_some_and(|at| at <= now) {
             return self.persist_segment(now);
@@ -115,9 +180,9 @@ impl Connection {
         Transmission::control(self.iss, flags, policy)
     }
 
-    fn retransmission(&mut self, seq: u32, now: Time) -> Option<Transmission> {
+    fn retransmission(&mut self, seq: u32, now: Time, probe_repair: bool) -> Option<Transmission> {
         // Keep the independent RTO until cumulative progress.
-        self.recovery.rack = None;
+
         self.recovery.tail = None;
         if let Some((end, size)) = self.path_probe
             && before(seq, end)
@@ -152,18 +217,35 @@ impl Connection {
             }
         };
 
+        if probe_repair {
+            self.recovery.probed_repair(self.next, self.mss());
+        }
         if let Some(packet) = self.recovery.packets.iter_mut().find(|p| p.start == seq) {
+            packet.distinct_retry_stamp = self.recovery.timeout_recovery
+                && self.neg.timestamps
+                && now.saturating_sub(packet.sent) >= self.policy.timestamp_tick;
             packet.retried = true;
+            packet.timed_out = false;
+            packet.later_repair = false;
+            packet.loss_accounted = false;
+            packet.lost = false;
             packet.sent = now;
+            packet.sent_high = self.next;
             segment.bytes.end = segment
                 .bytes
                 .end
                 .min(packet.end.wrapping_sub(self.una) as usize);
+            if self.recovery.fast_recovery() {
+                self.recovery.retry = self.recovery.next_lost(self.next);
+                self.recovery.arm_tail(now);
+            } else if self.neg.sack {
+                self.recovery.retry = self.recovery.timeout_repair(now, self.mss());
+            }
         }
         Some(segment)
     }
 
-    fn fresh_segment(&mut self, now: Time) -> Transmission {
+    fn fresh_segment(&mut self, now: Time, limit: u32) -> Transmission {
         self.sws = None;
         let seq = self.next;
         let segment = if self.tx.is_empty() {
@@ -177,14 +259,13 @@ impl Connection {
             Transmission::control(seq, Flags::FIN | Flags::ACK, self.policy.close)
         } else {
             let start = seq.wrapping_sub(self.una) as usize;
-            let budget = self
-                .tx
-                .len()
-                .min(self.window.min(self.recovery.cwnd) as usize)
-                - start;
+            let budget = self.tx.len().min(limit as usize) - start;
             let count = self.data_len(now, start, budget);
             let mut flags = Flags::ACK;
-            flags.set(Flags::CWR, std::mem::take(&mut self.cwr));
+            flags.set(
+                Flags::CWR,
+                self.neg.ecn && std::mem::take(&mut self.recovery.cwr),
+            );
             self.next = seq.wrapping_add(count as u32);
             Transmission {
                 seq,
@@ -201,7 +282,18 @@ impl Connection {
     }
 
     fn data_len(&mut self, now: Time, start: usize, budget: usize) -> usize {
-        let normal = budget.min(self.mss() as usize);
+        let mss = self.mss() as usize;
+        // Outside fast recovery, send a full SMSS whenever doing so
+        // still leaves at least half a segment for the next send.
+        let normal = if budget < 2 * mss
+            && self.neg.sack
+            && (budget < mss + mss / 2 || self.recovery.fast_recovery())
+            && (self.window as usize).min(self.tx.len()) >= start + 2 * mss
+        {
+            self.recovery.bulk_payload(mss as u32, budget as u32) as usize
+        } else {
+            budget.min(mss)
+        };
         // Probe with new data only, once the path is stable and flight empty.
         if start != 0
             || self.search_high <= self.mtu
@@ -250,6 +342,9 @@ impl Connection {
         }
         if let Some(first) = self.recovery.packets.front_mut() {
             first.retried = true;
+            first.timed_out = false;
+            first.later_repair = false;
+            first.distinct_retry_stamp = false;
         }
 
         Some(Transmission {

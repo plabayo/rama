@@ -21,6 +21,10 @@ pub(super) struct Receive {
 }
 
 impl Receive {
+    pub(super) fn has_gap(&self) -> bool {
+        !self.ranges.is_empty()
+    }
+
     pub(super) fn sacks(&self, out: &mut [(u32, u32); 4]) -> usize {
         let mut order = [0; 4];
         for r in &self.ranges {
