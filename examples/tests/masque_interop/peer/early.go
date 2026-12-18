@@ -130,7 +130,9 @@ func requestEarly(address, caFile string) error {
 	if !roots.AppendCertsFromPEM(pem) {
 		return errors.New("no test roots")
 	}
-	config := &tls.Config{RootCAs: roots, ServerName: "localhost", NextProtos: []string{http3.NextProtoH3}, ClientSessionCache: tls.NewLRUClientSessionCache(4)}
+	// Offer only the initial share. A P-384 HelloRetryRequest rejects 0-RTT
+	// before the HTTP server can exercise its 425 recovery path.
+	config := &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}, RootCAs: roots, ServerName: "localhost", NextProtos: []string{http3.NextProtoH3}, ClientSessionCache: tls.NewLRUClientSessionCache(4)}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	dial := func() (*quic.Conn, *http3.ClientConn, net.PacketConn, error) {

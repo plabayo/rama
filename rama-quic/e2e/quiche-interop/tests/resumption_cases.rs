@@ -434,6 +434,11 @@ async fn quiche_resumes(
 /// offers early data.
 fn quiche_client_config_for(served: &Identity, early_data: bool) -> quiche::Config {
     let mut config = quiche_client_config(served);
+    // Keep the first key share acceptable to Rustls. A HelloRetryRequest
+    // would reject early data independently of the scenario's verdict.
+    config
+        .set_curves_list("X25519")
+        .expect("X25519 is supported");
     if early_data {
         config.enable_early_data();
     }
