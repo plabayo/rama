@@ -105,6 +105,15 @@ struct State {
 }
 
 impl State {
+    async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), BoxError> {
+        self.pending_reservation.grow(bytes.len() as u64)?;
+        // Arm recovery only once a write can have reached the file. A later
+        // rejected chunk must still recover any earlier writes.
+        self.recovery = true;
+        self.writer()?.write_all(bytes).await?;
+        Ok(())
+    }
+
     fn writer(&mut self) -> std::io::Result<&mut File> {
         self.file
             .as_mut()
@@ -175,6 +184,12 @@ impl Drop for ActiveAppend {
         if state.file.is_none() {
             return;
         }
+        if !state.recovery {
+            // No writes in flight. Do not retain the collection, its committed
+            // budget or the append permit in a background task.
+            state.file = None;
+            return;
+        }
         if Handle::try_current().is_err() {
             // Outside a runtime retain the original handle for the next append to
             // settle; reopening another handle must never race an unfinished write.
@@ -240,12 +255,10 @@ impl Service<AppendRecord> for FileCollection {
             state.pending_reservation.clear();
             state.recovery = false;
         }
-        state.recovery = true;
         let length = match input {
             AppendRecord::Bytes(bytes) => {
                 check_record_limit(bytes.len() as u64, self.0.factory.limits.record_bytes)?;
-                state.pending_reservation.grow(bytes.len() as u64)?;
-                state.writer()?.write_all(&bytes).await?;
+                state.write_chunk(&bytes).await?;
                 bytes.len() as u64
             }
             AppendRecord::Stream(mut source) => {
@@ -260,8 +273,7 @@ impl Service<AppendRecord> for FileCollection {
                         .checked_add(count as u64)
                         .ok_or_else(|| std::io::Error::other("capture length overflow"))?;
                     check_record_limit(length, self.0.factory.limits.record_bytes)?;
-                    state.pending_reservation.grow(count as u64)?;
-                    state.writer()?.write_all(&buffer[..count]).await?;
+                    state.write_chunk(&buffer[..count]).await?;
                 }
                 length
             }
@@ -326,6 +338,34 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_first_write_releases_permit_and_budget_synchronously() {
+        let store = FileStore::temporary(StorageLimits {
+            total_bytes: 4,
+            record_bytes: 4,
+        })
+        .unwrap();
+        let collection = store.serve(CreateCollection { id: 1 }).await.unwrap();
+        collection
+            .append(std::io::Cursor::new(b"full"))
+            .await
+            .unwrap();
+        for rejected in [
+            AppendRecord::bytes(Bytes::from_static(b"x")),
+            AppendRecord::new(std::io::Cursor::new(b"x")),
+        ] {
+            collection.serve(rejected).await.unwrap_err();
+            // The current-thread runtime cannot run background recovery
+            // between the error and these checks.
+            assert_eq!(
+                store.inner.appends.available_permits(),
+                MAX_CONCURRENT_APPENDS
+            );
+        }
+        drop(collection);
+        assert_eq!(store.inner.budget.used.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn cancelled_queued_open_keeps_admission_until_blocking_work_settles() {
