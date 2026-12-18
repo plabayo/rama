@@ -18,7 +18,8 @@ class PackPagesTest(unittest.TestCase):
             html = b"<!doctype html><h1>Documentation</h1>" * 200
             pages = ["docs/rama/index.html", "docs/macos/rama/index.html", "docs/windows/rama/index.html"]
             plain = ["book/index.html", "index.html", "docs/search.index/data.js", LOADER.as_posix()]
-            for name in pages + plain + [".git/config"]:
+            plain.extend([".well-known/security.txt", ".well-known/rama-security.asc"])
+            for name in pages + plain + [".git/config", "docs/.well-known/ignored.txt"]:
                 path = site / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(html)
