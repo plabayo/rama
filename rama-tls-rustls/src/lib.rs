@@ -24,6 +24,10 @@
 /// More info: <https://ramaproxy.org/book/intro/patterns.html#working-around-the-orphan-rule-in-specific-cases>
 pub struct RamaTlsRustlsCrateMarker;
 
+use rama_core::error::{BoxError, BoxErrorExt as _};
+use rustls::crypto::CryptoProvider;
+use std::sync::Arc;
+
 #[cfg(feature = "dial9")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dial9")))]
 pub mod dial9;
@@ -145,24 +149,31 @@ mod type_conversion;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(feature = "aws-lc", feature = "ring"))]
+// Honor an application-installed provider. If two threads initialize rustls
+// concurrently, both must use the winner of install_default().
 fn ensure_default_crypto_provider() {
-    use std::sync::Once;
-
-    static INSTALL_DEFAULT_PROVIDER: Once = Once::new();
-
-    INSTALL_DEFAULT_PROVIDER.call_once(|| {
-        if let Err(provider) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
-            rama_core::telemetry::tracing::debug!(
-                ?provider,
-                "rama-tls-rustls: failed to install aws-lc as the default rustls crypto provider"
-            );
-        }
-    });
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
+    if CryptoProvider::get_default().is_none() {
+        #[cfg(feature = "aws-lc")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(not(feature = "aws-lc"))]
+        #[expect(
+            deprecated,
+            reason = "the ring backend has no post-quantum key exchange"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let _installed = provider.install_default();
+    }
 }
 
-#[cfg(not(all(feature = "aws-lc", feature = "ring")))]
-fn ensure_default_crypto_provider() {}
+fn default_crypto_provider() -> Result<Arc<CryptoProvider>, BoxError> {
+    ensure_default_crypto_provider();
+    CryptoProvider::get_default().cloned().ok_or_else(|| {
+        BoxError::from_static_str(
+            "install a rustls CryptoProvider or enable the aws-lc or ring feature",
+        )
+    })
+}
 
 pub mod dep {
     //! Dependencies for rama rustls modules.

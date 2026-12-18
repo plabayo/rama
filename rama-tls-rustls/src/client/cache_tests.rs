@@ -90,7 +90,9 @@ fn origin() -> (Dial, CertificateDer<'static>) {
     })
     .unwrap();
     let anchor = cert_chain.last().unwrap().clone();
-    let server = ServerConfig::builder()
+    let server = ServerConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
         .unwrap();

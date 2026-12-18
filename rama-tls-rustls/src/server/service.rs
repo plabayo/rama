@@ -394,7 +394,9 @@ mod tests {
         crate::ensure_default_crypto_provider();
         let (chain, key) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(chain, key)
                 .unwrap(),
@@ -444,9 +446,12 @@ mod tests {
     #[tokio::test]
     async fn dynamic_selection_retains_the_native_name_when_observation_rejects_sni() {
         crate::ensure_default_crypto_provider();
-        let client = rustls::ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
+        let client =
+            rustls::ClientConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
         let mut client =
             ClientConnection::new(Arc::new(client), "selection.test".try_into().unwrap()).unwrap();
         let mut wire = Vec::new();
@@ -586,17 +591,20 @@ mod tests {
             generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(server_chain.last().unwrap().clone()).unwrap();
-        let client = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(
-                vec![
-                    leaf.der().clone(),
-                    intermediate.der().clone(),
-                    root.der().clone(),
-                ],
-                PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-            )
-            .unwrap();
+        let client =
+            rustls::ClientConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(
+                    vec![
+                        leaf.der().clone(),
+                        intermediate.der().clone(),
+                        root.der().clone(),
+                    ],
+                    PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                )
+                .unwrap();
         let client = TlsConnector::from(Arc::new(client));
         let config = TlsServerConfig::new()
             .with_client_verify(ClientVerifyMode::ClientAuth(vec![root.der().clone()]))

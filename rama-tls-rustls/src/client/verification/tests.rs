@@ -83,9 +83,13 @@ fn native_config_cache_is_bounded_and_shared_by_clones() {
             .client_config(key.clone(), || {
                 Ok(NativeClientConfig {
                     config: Arc::new(
-                        ClientConfig::builder()
-                            .with_root_certificates(RootCertStore::empty())
-                            .with_no_client_auth(),
+                        ClientConfig::builder_with_provider(
+                            crate::default_crypto_provider().unwrap(),
+                        )
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(RootCertStore::empty())
+                        .with_no_client_auth(),
                     ),
                     keylog: None,
                 })

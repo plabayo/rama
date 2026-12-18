@@ -37,9 +37,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 
 #[tokio::test]
 async fn server_sends_close_notify_when_response_body_errors() {
-    // rustls needs a process-default crypto provider for `ClientConfig::builder`.
-    _ = aws_lc_rs::default_provider().install_default();
-
     let acceptor_data = TlsServerConfig::default_http().unwrap();
 
     let svc = service_fn(|_req: Request| async move {
@@ -67,10 +64,13 @@ async fn server_sends_close_notify_when_response_body_errors() {
     });
 
     // ----- client: rustls connect (no verify) + read until EOF / error -----
-    let client_config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoServerCertVerifier::new()))
-        .with_no_client_auth();
+    let client_config =
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoServerCertVerifier::new()))
+            .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(client_config));
     let server_name = ServerName::try_from("localhost").unwrap().to_owned();

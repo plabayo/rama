@@ -78,8 +78,6 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for TlsAcceptorData {
     type Error = BoxError;
 
     fn try_from(value: super::config::RustlsTlsAcceptorConfig<'_>) -> Result<Self, Self::Error> {
-        crate::ensure_default_crypto_provider();
-
         // Dynamic escape hatch: resolve a full config per ClientHello, ignoring
         // the static pieces.
         if let Some(dynamic) = value.dynamic {
@@ -129,7 +127,6 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for rustls::ServerConfi
     type Error = BoxError;
 
     fn try_from(value: super::config::RustlsTlsAcceptorConfig<'_>) -> Result<Self, Self::Error> {
-        crate::ensure_default_crypto_provider();
         build_server_config(&value, None)
     }
 }
@@ -175,12 +172,12 @@ fn build_server_config_inner(
     } else {
         &versions
     };
-    let builder = match provider {
-        Some(provider) => rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)?,
-        None => rustls::ServerConfig::builder_with_protocol_versions(versions),
+    let provider = match provider {
+        Some(provider) => provider,
+        None => crate::default_crypto_provider()?,
     };
-    let provider = builder.crypto_provider().clone();
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)?;
 
     let mut client_verifier = None;
     let builder = match value.client_verify.map(|v| &v.0) {

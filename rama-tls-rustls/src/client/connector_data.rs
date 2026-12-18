@@ -73,7 +73,6 @@ impl TlsConnectorData {
         cache: &RustlsServerTrustCache,
     ) -> Result<Self, BoxError> {
         let value = RustlsTlsConnectorConfig::from_extensions(extensions);
-        crate::ensure_default_crypto_provider();
         // A cached configuration must not let a later policy skip a rejection.
         reject_unsupported(&value)?;
         let build = || {
@@ -96,7 +95,6 @@ impl TlsConnectorData {
         value: &RustlsTlsConnectorConfig<'_>,
         prepared: Option<&RustlsServerVerification>,
     ) -> Result<Self, BoxError> {
-        crate::ensure_default_crypto_provider();
         let (config, keylog) =
             build_native_client_config(value, None, prepared, ConfigOwner::Caller)?;
         Ok(Self::with_client_config(
@@ -135,7 +133,6 @@ impl RamaTryFrom<&rama_tls::client::TlsClientConfig, RamaTlsRustlsCrateMarker> f
     type Error = BoxError;
 
     fn rama_try_from(value: &rama_tls::client::TlsClientConfig) -> Result<Self, Self::Error> {
-        crate::ensure_default_crypto_provider();
         let extensions = value.as_extensions();
         build_client_config(
             &RustlsTlsConnectorConfig::from_extensions(extensions),
@@ -150,7 +147,6 @@ impl TryFrom<RustlsTlsConnectorConfig<'_>> for ClientConfig {
     type Error = BoxError;
 
     fn try_from(value: RustlsTlsConnectorConfig<'_>) -> Result<Self, Self::Error> {
-        crate::ensure_default_crypto_provider();
         build_client_config(&value, None, None, ConfigOwner::Caller)
     }
 }
@@ -293,13 +289,12 @@ fn build_native_client_config(
     } else {
         &versions
     };
-    let builder = match provider {
-        Some(provider) => {
-            ClientConfig::builder_with_provider(provider).with_protocol_versions(versions)?
-        }
-        None => ClientConfig::builder_with_protocol_versions(versions),
+    let provider = match provider {
+        Some(provider) => provider,
+        None => crate::default_crypto_provider()?,
     };
-    let provider = builder.crypto_provider().clone();
+    let builder =
+        ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions)?;
 
     let builder = builder.with_root_certificates(root_certs);
     let mut client_config = match value.client_auth.map(|auth| &auth.0) {

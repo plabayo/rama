@@ -1133,7 +1133,7 @@ jobs:
       # The engine's built-in builder runs the image build, so no buildx builder
       # image is pulled; Docker Hub pulls fall back to it when the mirror misses.
       - name: Set up Docker Engine
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           version: v29.3.0
           daemon-config: |

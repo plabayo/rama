@@ -402,9 +402,12 @@ mod tests {
         let ca = chain[1].clone();
         let mut roots = RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
-        let child = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let child = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::default_crypto_provider().unwrap(),
+        )
+        .build()
+        .unwrap();
         let verifier = PinnedServerCertVerifier::new(TlsServerCertPins::new(leaf.clone()), child);
 
         verifier
@@ -436,9 +439,12 @@ mod tests {
         let ca = chain[1].clone();
         let mut roots = RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
-        let child = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let child = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::default_crypto_provider().unwrap(),
+        )
+        .build()
+        .unwrap();
         let verifier = PinnedServerCertVerifier::new(
             TlsServerCertPins::new(TlsServerCertPin::spki_sha256_of(&leaf).unwrap()),
             child,

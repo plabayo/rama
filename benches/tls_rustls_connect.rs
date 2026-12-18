@@ -29,7 +29,10 @@ use rama::{
         rustls::{
             client::{ConnectorKindSecure, RustlsTlsConnectorConfig, TlsConnector},
             dep::{
-                rustls::{ServerConfig, crypto::aws_lc_rs},
+                rustls::{
+                    ServerConfig,
+                    crypto::{CryptoProvider, aws_lc_rs},
+                },
                 tokio_rustls::TlsAcceptor,
             },
             server::{TlsAcceptorLayer, TlsAcceptorService},
@@ -103,7 +106,9 @@ fn fixture(origin: Origin) -> Fixture {
     let anchor = cert_chain.last().unwrap().clone();
     let dial = match origin {
         Origin::Rustls => Dial::Rustls(TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(CryptoProvider::get_default().unwrap().clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(cert_chain, private_key)
                 .unwrap(),
