@@ -283,6 +283,45 @@ class NativeH3ResponseTests(unittest.TestCase):
         ), self.assertRaisesRegex(ValueError, "DATA differs"):
             native.response_sequences(data, 443)
 
+    def test_replay_assets_can_share_bootstrap_despite_stream_publication_order(self):
+        archive, flight, hello, request = comparison_fixture()
+        variants = archive["profiles"][0]["scopes"][0]["variants"]
+        variants[0]["weight"] = {"Counted": {"Exact": 1}}
+        first = variants[0]["capture"]["slots"][-1]["capture"]
+        first["events"].append({"Stream": {"stream_id": 6, "stream_type": 2}})
+        other = deepcopy(variants[0])
+        other["id"] = [2] * 32
+        events = other["capture"]["slots"][-1]["capture"]["events"]
+        events.insert(1, events.pop())
+        scopes = archive["profiles"][0]["scopes"]
+        scopes[0]["context"] = {"structure": [1]}
+        scopes.append({"variants": [other], "context": {"structure": [2]}})
+        seq = sequence_fixture()[7]
+        seq = replace(seq, streams=seq.streams + (StreamPrefix(6, 2, b""),))
+        settings = client_settings(settings_document(), 443)[7]
+        args = (
+            archive,
+            [flight, replace(flight, connection=8)],
+            [hello, replace(hello, connection=8)],
+            {7: settings, 8: settings},
+            [request, SimpleNamespace(**{**vars(request), "connection": 8})],
+            {7: seq, 8: seq},
+        )
+        with self.assertRaisesRegex(ValueError, "ambiguous retained"):
+            compare_quic_captures(*args, native_sequences={7: first})
+        result = compare_quic_captures(
+            *args, native_sequences={7: first}, collector_bootstrap=True
+        )
+        self.assertEqual(set(result["bootstrap_joints"]), {7, 8})
+        self.assertNotIn("connection_joints", result)
+        scopes[1]["context"]["authorized"] = True
+        with self.assertRaisesRegex(ValueError, "ambiguous retained"):
+            compare_quic_captures(*args, native_sequences={}, collector_bootstrap=True)
+        del scopes[1]["context"]["authorized"]
+        other["weight"]["Counted"]["Exact"] = 2
+        with self.assertRaisesRegex(ValueError, "collector count mismatch"):
+            compare_quic_captures(*args, native_sequences={7: first}, collector_bootstrap=True)
+
     def test_native_witness_never_combines_candidates_or_replaces_wire_facts(self):
         archive, flight, hello, request = comparison_fixture()
         variants = archive["profiles"][0]["scopes"][0]["variants"]
@@ -309,6 +348,9 @@ class NativeH3ResponseTests(unittest.TestCase):
             compare_quic_captures(*arguments)
         with self.assertRaisesRegex(ValueError, "ambiguous retained"):
             compare_quic_captures(*arguments, native_sequences={})
+        # Distinct prefixes are ambiguous even for Bootstrap-only lookups.
+        with self.assertRaisesRegex(ValueError, "ambiguous retained"):
+            compare_quic_captures(*arguments, native_sequences={}, collector_bootstrap=True)
         witnesses = {
             7: variants[0]["capture"]["slots"][-1]["capture"],
             8: longer["capture"]["slots"][-1]["capture"],

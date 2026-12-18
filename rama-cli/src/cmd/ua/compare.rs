@@ -43,6 +43,7 @@ pub(super) struct CompareCommand {
     #[arg(long, conflicts_with = "native_replay")]
     replay: bool,
     /// Compare native replay with its single-version TCP offer and stream-zero HTTP/3 bootstrap.
+    /// Check HTTP/3 event order within each stream independently.
     #[arg(long)]
     native_replay: bool,
     /// Read the authorized partition in both archives.

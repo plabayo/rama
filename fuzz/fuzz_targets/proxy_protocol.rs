@@ -15,6 +15,11 @@ use libfuzzer_sys::fuzz_target;
 use rama::proxy::haproxy::protocol::{HeaderResult, PartialResult as _};
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(text) = std::str::from_utf8(data)
+        && let Ok(header) = rama::proxy::haproxy::protocol::v1::Header::try_from(text)
+    {
+        _ = std::hint::black_box(header.addresses_str());
+    }
     let result = HeaderResult::parse(data);
     let _incomplete = std::hint::black_box(result.is_incomplete());
     match result {
@@ -33,6 +38,9 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         HeaderResult::V1(Ok(header)) => {
+            if !header.header.ends_with("\r\n") {
+                panic!("a v1 header is missing its CRLF");
+            }
             _ = std::hint::black_box((header.protocol(), header.addresses_str()));
             if !data.starts_with(header.header.as_bytes()) {
                 panic!("a v1 header covers bytes outside its input");

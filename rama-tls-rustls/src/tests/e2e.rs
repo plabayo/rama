@@ -73,8 +73,6 @@ async fn connect_to_pinned_server_with_auth<F>(
 where
     F: FnOnce(&[CertificateDer<'static>]) -> TlsServerCertPins,
 {
-    crate::ensure_default_crypto_provider();
-
     let (cert_chain, private_key) =
         generate_server_auth(generated_auth).expect("generated server auth");
     let trust_anchor = cert_chain.last().expect("certificate chain").clone();
@@ -113,8 +111,6 @@ async fn connect_to_server_with_trust<F>(make_trust: F) -> bool
 where
     F: FnOnce(&[CertificateDer<'static>]) -> TlsServerTrust,
 {
-    crate::ensure_default_crypto_provider();
-
     let (cert_chain, private_key) =
         generate_server_auth(GeneratedServerAuthConfig::default()).expect("generated server auth");
     let trust = make_trust(&cert_chain);
@@ -355,8 +351,6 @@ async fn connect_with_config<F>(
 where
     F: FnOnce(&[CertificateDer<'static>]) -> TlsClientConfig,
 {
-    crate::ensure_default_crypto_provider();
-
     let (cert_chain, private_key) =
         generate_server_auth(generated_auth).expect("generated server auth");
     let client_config = make_config(&cert_chain)
@@ -630,7 +624,6 @@ where
             Ok(())
         }
     }
-    crate::ensure_default_crypto_provider();
     let (cert_chain, private_key) =
         generate_server_auth(GeneratedServerAuthConfig::default()).expect("generated server auth");
     let server_name = Host::from_static("localhost");
@@ -706,8 +699,6 @@ async fn connects_with_alpn(
     offer: impl FnOnce(TlsClientConfig) -> TlsClientConfig,
     native: bool,
 ) -> bool {
-    crate::ensure_default_crypto_provider();
-
     let (cert_chain, private_key) =
         generate_server_auth(GeneratedServerAuthConfig::default()).expect("generated server auth");
     let trust_anchor = cert_chain.last().expect("certificate chain").clone();

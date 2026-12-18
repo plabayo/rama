@@ -928,6 +928,19 @@ fn peer_chains_are_in_the_summary_only_when_stored() {
     }
 }
 
+// A HelloRetryRequest rejects 0-RTT even when the ticket resumes. Keep
+// the server on BoringSSL's initial share regardless of rustls group ranking.
+#[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
+fn early_data_server_provider() -> Arc<rama_tls_rustls::dep::rustls::crypto::CryptoProvider> {
+    use rama_tls_rustls::dep::rustls::NamedGroup;
+
+    let mut provider = configured_provider();
+    Arc::make_mut(&mut provider)
+        .kx_groups
+        .retain(|group| group.name() == NamedGroup::X25519);
+    provider
+}
+
 #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
 #[test]
 fn both_directions_interoperate_with_rustls() {
@@ -950,12 +963,8 @@ fn both_directions_interoperate_with_rustls() {
         };
         let server: Arc<dyn crypto::ServerConfig> = if boring_client {
             Arc::new(
-                rustls::QuicServerConfig::from_rama(
-                    &server,
-                    rustls::configured_provider(),
-                    options,
-                )
-                .unwrap(),
+                rustls::QuicServerConfig::from_rama(&server, early_data_server_provider(), options)
+                    .unwrap(),
             )
         } else {
             Arc::new(QuicServerConfig::from_rama(&server, options).unwrap())
@@ -986,7 +995,7 @@ async fn udp_endpoints_exchange_streams_datagrams_and_early_data() {
         #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
         (
             &BoringTlsProvider::new() as &dyn TestTlsProvider,
-            &RustlsTlsProvider::new(configured_provider()) as &dyn TestTlsProvider,
+            &RustlsTlsProvider::new(early_data_server_provider()) as &dyn TestTlsProvider,
         ),
         #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
         (

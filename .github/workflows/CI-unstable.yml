@@ -7,6 +7,10 @@ env:
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: nightly
   RUST_TOOLCHAIN_NIGHTLY: nightly
+  # https://github.com/rust-lang/rust/issues/167796
+  # Since 2026-12-18, coherence alone cannot prove Send for the HAR worker.
+  # Remove both flags once the default solver accepts it again.
+  NIGHTLY_WORKAROUND: "-Znext-solver=coherence -Zhigher-ranked-assumptions=yes"
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
@@ -537,6 +541,8 @@ jobs:
           tools: just
       - name: Run transparent proxy FFI stress tests under ASan and Swift TSan
         working-directory: ./ffi/apple/examples/transparent_proxy
+        env:
+          RUSTFLAGS: ${{ env.NIGHTLY_WORKAROUND }}
         run: just test-e2e-sanitizers
 
   test-ffi-apple-ne-miri:
@@ -617,6 +623,8 @@ jobs:
           tool: just
       # Every smoke goes through `fuzz/justfile`, the same recipes developers run locally;
       # `RAMA_FUZZ_TARGET` above supplies the pinned triple.
+      - name: Keep the fuzz target flags alongside the nightly workaround
+        run: echo "RUSTFLAGS=$RUSTFLAGS $NIGHTLY_WORKAROUND" >> "$GITHUB_ENV"
       - name: fuzz — ua_parse
         run: just fuzz/ua 30
       - name: fuzz — http_header_x_robots_tag
@@ -721,9 +729,25 @@ jobs:
       - uses: ./.github/actions/install-tools
         with:
           tool: just,cargo-docs-rs@1.0.4
+      # Android's jni dependency hits lifetime errors on the same nightly, even
+      # under the old solver. Retry only these diagnostics on the last good
+      # nightly, and resume rolling automatically when the probe succeeds.
       - name: docs.rs per-crate build emulation
+        shell: bash
         run: |
-          just docsrs-check-full
+          rustup target add aarch64-linux-android
+          log="$RUNNER_TEMP/jni-check.log"
+          if RUSTFLAGS="$NIGHTLY_WORKAROUND" cargo check --locked --color never -p jni --target aarch64-linux-android 2>&1 | tee "$log"; then
+            just RUSTFLAGS="-D warnings $NIGHTLY_WORKAROUND" RUSTDOCFLAGS="-D warnings $NIGHTLY_WORKAROUND" docsrs-check-full
+          elif grep -Fq 'error[E0478]' "$log" && grep -Eq '/jni-[0-9.]+/src/refs/cast\.rs' "$log"; then
+            echo "::warning::Using nightly-2026-12-17 for Android JNI lifetime regression"
+            export RUST_TOOLCHAIN_NIGHTLY=nightly-2026-12-17
+            export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN_NIGHTLY"
+            rustup toolchain install "$RUST_TOOLCHAIN_NIGHTLY" --profile minimal
+            just docsrs-check-full
+          else
+            exit 1
+          fi
 
   edge-docs:
     # A manual run may name the jobs it wants; any other run takes them all.
@@ -767,7 +791,7 @@ jobs:
           tool: just,cargo-docs-rs@1.0.4
       - name: docs.rs settings on the native target
         run: |
-          just docsrs-check-native
+          just RUSTFLAGS="-D warnings ${{ env.NIGHTLY_WORKAROUND }}" RUSTDOCFLAGS="-D warnings ${{ env.NIGHTLY_WORKAROUND }}" docsrs-check-native
 
   refresh-docsrs-bindings:
     permissions:

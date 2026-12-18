@@ -741,27 +741,29 @@ pub struct ConnectorKindSecure;
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
     use rama_core::{ServiceInput, extensions::NoExtensionsTransfer, service::service_fn};
-    use rama_crypto::cert::generate_server_auth;
+
     use rama_net::{
         address::{Domain, HostWithPort},
         client::{
-            ConnectRequest, ConnectionErrorDomain, EstablishedClientConnection,
-            pool::ConnectionReuse, proxy_request,
+            ConnectRequest, ConnectionErrorDomain, EstablishedClientConnection, proxy_request,
         },
-        stream::service::EchoService,
         tls::{ServerName, TlsAlpn},
     };
     #[cfg(feature = "http")]
     use rama_tls::ProtocolVersion;
-    use rama_tls::{
-        client::{ServerVerifyMode, TlsServerVerify},
-        server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
-    };
+    use rama_tls::client::{ServerVerifyMode, TlsServerVerify};
 
     use super::*;
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
+    use {
+        rama_crypto::cert::generate_server_auth,
+        rama_net::{client::pool::ConnectionReuse, stream::service::EchoService},
+        rama_tls::server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
+        std::time::Duration,
+    };
 
     #[test]
     fn layered_connectors_own_independent_caches_and_clones_share() {
@@ -871,6 +873,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn discovery_rechecks_inner_connector_tls_overrides() {
         for disable_verification in [false, true] {
@@ -905,9 +908,11 @@ mod tests {
     }
 
     /// An input whose forwarded context names another host than its own target.
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[derive(ExtensionsRef)]
     struct ForwardedInput(rama_core::extensions::Extensions);
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     impl AuthorityInputExt for ForwardedInput {
         fn authority(&self) -> Option<rama_net::address::HostWithOptPort> {
             Some(Host::from_static("public.test").into())
@@ -918,6 +923,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     impl ProtocolInputExt for ForwardedInput {
         fn protocol(&self) -> Option<&Protocol> {
             Some(&Protocol::HTTPS)
@@ -926,6 +932,7 @@ mod tests {
 
     /// TLS SNI and server verification follow the input's own target, never its forwarded
     /// context: the certificate covers only the target.
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn sni_names_the_target_not_the_forwarded_authority() {
         let (cert_chain, private_key) =
@@ -966,6 +973,7 @@ mod tests {
         server_task.abort();
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn successful_origin_handshake_reports_effective_policy_scope() {
         let (cert_chain, private_key) =
@@ -1422,6 +1430,7 @@ mod tests {
             .expect("the origin's ECH requirement is not the proxy connection's");
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     fn leg_transport(
         io: tokio::io::DuplexStream,
     ) -> impl ConnectorService<ConnectRequest, Connection: Io + Unpin> {
@@ -1435,6 +1444,7 @@ mod tests {
         })
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn auto_handshakes_when_the_input_asks_for_tls() {
         for asks in [false, true] {
@@ -1475,6 +1485,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn a_nested_leg_handshake_ignores_origin_tls_inputs() {
         let (cert_chain, private_key) =
@@ -1519,6 +1530,7 @@ mod tests {
         drop(server_task.await);
     }
 
+    #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[tokio::test]
     async fn an_origin_verify_off_does_not_authenticate_the_peer_of_a_nested_leg() {
         let (cert_chain, private_key) =

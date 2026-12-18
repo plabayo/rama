@@ -598,7 +598,7 @@ mod pool_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "aws-lc", feature = "ring")))]
 mod authenticated_alias_tests {
     use rama_net::address::Domain;
     use rama_tls::{

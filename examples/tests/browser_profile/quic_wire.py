@@ -440,6 +440,61 @@ def client_settings(data, server_port, *, from_server=False):
     return result
 
 
+def same_bootstrap_projection(candidates, matches):
+    """Only independent stream publication order may differ."""
+    _, _, first, _, scope = candidates[matches[0]]
+
+    def projection(slots):
+        sequence = slots["Http3Sequence"]
+        events = sequence["events"]
+        return {
+            **slots,
+            "Http3Sequence": {
+                **sequence,
+                "events": [event for event in events if "Control" in event],
+                "streams": sorted(
+                    (event["Stream"] for event in events if "Stream" in event),
+                    key=lambda stream: stream["stream_id"],
+                ),
+            },
+        }
+
+    def context(scope):
+        # The structural digest and scope ID include publication order.
+        return {
+            key: value
+            for key, value in scope.get("context", {}).items()
+            if key != "structure"
+        }
+
+    expected = projection(first)
+    return all(
+        candidates[i][3] is candidates[matches[0]][3]
+        and candidates[i][4].get("domain") == scope.get("domain")
+        and context(candidates[i][4]) == context(scope)
+        and candidates[i][2] != first
+        and projection(candidates[i][2]) == expected
+        for i in matches[1:]
+    )
+
+
+def check_collector_counts(groups, weights):
+    """A fresh replay archive counts each connection once, including assets."""
+    for group, count in groups.items():
+        if len(group) == 1:
+            continue
+        remaining = 0
+        for i in group:
+            exact = weights[i].get("Counted", {}).get("Exact")
+            # An echoed response already identifies its exact native sequence.
+            witnessed = groups[(i,)]
+            if type(exact) is not int or exact <= 0 or witnessed > exact:
+                raise ValueError("invalid native H3 collector weight")
+            remaining += exact - witnessed
+        if remaining != count:
+            raise ValueError("native H3 collector count mismatch")
+
+
 def compare_quic_captures(
     archive,
     observed,
@@ -451,6 +506,7 @@ def compare_quic_captures(
     expected_per_variant_flow=None,
     expected_flows=FLOWS,
     native_sequences=None,
+    collector_bootstrap=False,
     operations=None,
     replay=False,
 ):
@@ -470,6 +526,7 @@ def compare_quic_captures(
     for flight in observed:
         flights[flight.connection].append(flight)
     candidates = []
+    weights = []
     for profile in archive["profiles"]:
         if profile["key"]["user_agent"] not in agents.values():
             continue
@@ -499,6 +556,7 @@ def compare_quic_captures(
                     type(value) is not int or not 0 <= value <= 255 for value in raw_id
                 ):
                     raise ValueError("invalid retained connection variant ID")
+                weights.append(variant.get("weight", {}))
                 candidates.append(
                     (
                         profile["key"]["user_agent"],
@@ -510,6 +568,11 @@ def compare_quic_captures(
                 )
     if native_sequences is not None and set(native_sequences) - set(agents):
         raise ValueError("native H3 attribution has an unknown connection")
+    if collector_bootstrap and (
+        replay or native_sequences is None or expected_per_variant_flow is not None
+    ):
+        raise ValueError("Bootstrap projection requires same-traffic collector evidence")
+    groups = Counter()
     checked = set()
     connections = {}
     bootstrap_connections = bootstrap_insertions = 0
@@ -561,7 +624,14 @@ def compare_quic_captures(
             raise ValueError(
                 "QUIC TLS/parameters/first flight have no matching retained joint: " + detail
             )
-        if len(matches) != 1:
+        # A fresh collector can publish concurrent streams in either order.
+        # Only the Bootstrap lookup may use an equivalent representative.
+        # Source selection and the replay policy still require exact identities.
+        if len(matches) != 1 and not (
+            collector_bootstrap
+            and connection not in native_sequences
+            and same_bootstrap_projection(candidates, matches)
+        ):
             # Variant IDs, slot kinds and scope context only: never captured values.
             first = candidates[matches[0]][2]
             detail = "; ".join(
@@ -585,10 +655,14 @@ def compare_quic_captures(
                 rebind_stream=replay,
             )
             bootstrap_connections += 1
+        groups[tuple(matches)] += 1
         checked.update(matches)
         connections[connection] = variant
     if len(checked) != len(candidates):
         raise ValueError("retained QUIC joint has no wire observation")
+    if collector_bootstrap:
+        check_collector_counts(groups, weights)
+        return {"bootstrap_joints": connections}
     matrix = Counter(
         (connections[request.connection], flow)
         for request in requests

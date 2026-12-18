@@ -80,7 +80,6 @@ impl Service<ConnectRequest> for Dial {
 
 /// An origin for `localhost` and the anchor of its chain.
 fn origin() -> (Dial, CertificateDer<'static>) {
-    crate::ensure_default_crypto_provider();
     let (cert_chain, private_key) = generate_server_auth(GeneratedServerAuthConfig::GeneratedCa {
         ca: Default::default(),
         leaf: LeafCertRequest {
@@ -90,7 +89,9 @@ fn origin() -> (Dial, CertificateDer<'static>) {
     })
     .unwrap();
     let anchor = cert_chain.last().unwrap().clone();
-    let server = ServerConfig::builder()
+    let server = ServerConfig::builder_with_provider(crate::default_crypto_provider().unwrap())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
         .unwrap();

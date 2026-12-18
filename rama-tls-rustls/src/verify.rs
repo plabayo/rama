@@ -396,15 +396,17 @@ mod tests {
     #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[test]
     fn matching_pin_still_requires_child_verification() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let leaf = chain[0].clone();
         let ca = chain[1].clone();
         let mut roots = RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
-        let child = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let child = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::default_crypto_provider().unwrap(),
+        )
+        .build()
+        .unwrap();
         let verifier = PinnedServerCertVerifier::new(TlsServerCertPins::new(leaf.clone()), child);
 
         verifier
@@ -430,15 +432,17 @@ mod tests {
     #[cfg(any(feature = "aws-lc", feature = "ring"))]
     #[test]
     fn spki_pin_matches_leaf_key_through_full_verification() {
-        crate::ensure_default_crypto_provider();
         let (chain, _) = generate_server_auth(GeneratedServerAuthConfig::default()).unwrap();
         let leaf = chain[0].clone();
         let ca = chain[1].clone();
         let mut roots = RootCertStore::empty();
         roots.add(ca.clone()).unwrap();
-        let child = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let child = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::default_crypto_provider().unwrap(),
+        )
+        .build()
+        .unwrap();
         let verifier = PinnedServerCertVerifier::new(
             TlsServerCertPins::new(TlsServerCertPin::spki_sha256_of(&leaf).unwrap()),
             child,

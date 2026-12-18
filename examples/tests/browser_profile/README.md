@@ -153,6 +153,18 @@ These sequence facts must match the same retained TLS/QUIC joint. Reports mark
 Http3Sequence as partially verified: packet arrival cannot establish the exact
 application first-request freeze or relative parser scheduling across streams.
 A later control frame does not invalidate an earlier captured prefix.
+Native archive comparison checks stream IDs and types, ordered control frames
+and encoder instructions independently, both standalone and inside a joint.
+Only cross-stream publication order is ignored for these sequences. Literal
+and ordinary replay comparisons retain the recorded interleaving.
+
+The replay collector can record different stream publication orders on fresh
+connections. Asset responses carry no native snapshot. For the collector's
+QPACK Bootstrap lookup only, candidates may differ in cross-stream order if
+their stream identities, ordered control frames, encoder instructions, request
+references and connection context agree. Exact counts must cover the remaining
+connections after accounting for response snapshots. This lookup never assigns
+a source variant or establishes a replay policy.
 
 `qpack_wire.py` verifies encoder instruction prefixes too. Raw prefixes determine
 instruction kinds, indices, capacities and Huffman flags; tshark independently

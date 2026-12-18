@@ -86,12 +86,13 @@ pub async fn run(args: Args, testcase: TestCase) -> Result<(), BoxError> {
         .with_alpn(smallvec![ApplicationProtocol::from(testcase.alpn())])
         .with_keylog(KeyLogIntent::Environment)
         .with_server_auth(auth);
-    let mut config = crate::server_tls_provider()
+    let early_data = matches!(testcase, TestCase::ZeroRtt | TestCase::Resumption);
+    let mut config = crate::server_tls_provider(early_data)
         .server_config(
             &tls,
             crate::tls_options()
                 // Some clients keep only early-data-capable tickets, so resumption issues them too.
-                .with_early_data(matches!(testcase, TestCase::ZeroRtt | TestCase::Resumption))
+                .with_early_data(early_data)
                 .with_early_data_context(b"rama-interop-runner-v1"),
         )?
         .with_transport_config(transport(scope.clone(), "server", testcase).await?);

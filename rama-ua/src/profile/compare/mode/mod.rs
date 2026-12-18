@@ -16,7 +16,7 @@ use crate::profile::{
     capture::{
         headers::HeaderCapturePolicy,
         http2::H2CaptureLimits,
-        http3::bootstrap::H3BootstrapLimits,
+        http3::{H3CapturedEvent, H3SequenceCaptureLimits, bootstrap::H3BootstrapLimits},
         joint::{CapturedSlotKind, JointCaptureLimits},
     },
     format::{
@@ -55,6 +55,7 @@ impl ComparisonMode {
             Self::NativeReplay => &[
                 "HTTP/2 SETTINGS acknowledgements",
                 "QPACK dynamic-table reference indexes (connection-local state)",
+                "HTTP/3 publication order across independent streams (stream IDs and per-stream order stay exact)",
                 "reference TCP ALPN narrowed to the sole captured TCP HTTP version",
                 "reference HTTP/3 bootstrap stream ID (rebound to native replay stream 0; observed binding stays exact)",
             ],
@@ -227,6 +228,19 @@ impl CaptureComparisonPolicy {
                 }
                 capture.canonical(bytes)?
             }
+            DecodedCapture::H3(mut capture) if self.mode == ComparisonMode::NativeReplay => {
+                // QUIC orders bytes within each stream. Independent readers can
+                // publish the same streams in different orders on fresh connections.
+                // Stable sorting keeps all control frames in their original order.
+                capture.events.sort_by_key(|event| match event {
+                    H3CapturedEvent::Stream { stream_id, .. } => *stream_id,
+                    H3CapturedEvent::Control { .. } => u64::MAX,
+                });
+                capture.canonical(H3SequenceCaptureLimits {
+                    bytes,
+                    ..Default::default()
+                })?
+            }
             DecodedCapture::H3Bootstrap(mut capture) => {
                 // The source stream proves where the initial recipe was observed.
                 // Native replay opens its first request on stream zero. Only the
@@ -253,6 +267,7 @@ impl CaptureComparisonPolicy {
                             | CapturedSlotKind::Http2EarlyFrames
                             | CapturedSlotKind::Headers
                             | CapturedSlotKind::PseudoHeaders
+                            | CapturedSlotKind::Http3Sequence
                             | CapturedSlotKind::Http3Bootstrap
                     ) && let Cow::Owned(projected) =
                         self.project_side(&slot.value, bytes, reference)?

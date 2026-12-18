@@ -15,7 +15,7 @@ use super::{
 };
 use crate::profile::{
     analysis::capture::VariantValue,
-    model::identity::{FlowKey, ResumptionContext},
+    model::identity::{FlowKey, ResumptionContext, Transport},
     selection::{
         capabilities::CapabilitySet,
         variants::{
@@ -518,11 +518,19 @@ fn records(user_agent: &str, version: Version) -> bool {
     }
 }
 
-/// How a profile refuses `version`: at the handshake, or at selection when it was recorded
-/// without the TLS of that transport or without a connection carrying that version's state.
-fn refuses(user_agent: &str, version: Version, error: &str) -> bool {
+/// Selection can reject an HTTPS navigation before the handshake.
+fn refuses(user_agent: &str, version: Version, error: &(dyn std::error::Error + 'static)) -> bool {
     let profile = embedded_profile(user_agent);
     let analysis = profile.captured.as_ref().unwrap();
+    if matches!(
+        error.downcast_ref::<SelectionError>(),
+        Some(SelectionError::MissingFlow)
+    ) {
+        // A plaintext navigation does not cover HTTPS. Selection checks the
+        // flow before capabilities, so a TCP-only capture can fail here first.
+        return !secure_flow_captured(&profile, version, RequestInitiator::Navigate);
+    }
+    let error = error.to_string();
     let components = &analysis.components;
     let (protocol, transport) = match version {
         Version::HTTP_3 => (&components.h3, &components.tls_quic),
@@ -636,9 +644,12 @@ async fn a_negotiated_version_serves_a_navigation_only_where_its_profile_holds_o
                 emulate_negotiated(embedded(), untargeted_navigation(&user_agent), version).await;
             let context = format!("{user_agent} {version:?}");
             if !held {
-                // Refused at the handshake, before any request is drawn or sent.
-                let error = emitted.unwrap_err().to_string();
-                assert!(refuses(&user_agent, version, &error), "{context}: {error}");
+                // Refused during selection or negotiation, before sending a request.
+                let error = emitted.unwrap_err();
+                assert!(
+                    refuses(&user_agent, version, error.as_ref()),
+                    "{context}: {error}"
+                );
                 continue;
             }
             let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -673,8 +684,11 @@ async fn an_alternative_serves_a_navigation_only_where_its_profile_holds_one() {
                 emulate_alternative(embedded(), untargeted_navigation(&user_agent), version).await;
             let context = format!("{user_agent} {version:?}");
             if !held {
-                let error = emitted.unwrap_err().to_string();
-                assert!(refuses(&user_agent, version, &error), "{context}: {error}");
+                let error = emitted.unwrap_err();
+                assert!(
+                    refuses(&user_agent, version, error.as_ref()),
+                    "{context}: {error}"
+                );
                 continue;
             }
             let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -748,7 +762,7 @@ async fn a_websocket_target_is_served_only_by_a_handshake_captured_in_its_form()
             // another kind of flow.
             assert_eq!(
                 holds(&user_agent, RequestInitiator::Ws, version).await,
-                websocket_captured(&profile, version),
+                secure_flow_captured(&profile, version, RequestInitiator::Ws),
                 "{user_agent} {version:?}"
             );
         }
@@ -808,11 +822,17 @@ fn untargeted(user_agent: &str, initiator: RequestInitiator) -> Request<()> {
     request
 }
 
-/// Whether `profile` captured a WebSocket handshake over `version`.
-fn websocket_captured(
+/// Untagged legacy captures remain eligible on either transport.
+fn secure_flow_captured(
     profile: &crate::profile::model::ua::UserAgentProfile,
     version: Version,
+    initiator: RequestInitiator,
 ) -> bool {
+    let transport = if version == Version::HTTP_3 {
+        Transport::QuicTls
+    } else {
+        Transport::TlsTcp
+    };
     profile
         .captured
         .as_ref()
@@ -824,9 +844,10 @@ fn websocket_captured(
                 &scope.flow,
                 Some(FlowKey::Http {
                     version: captured,
-                    initiator: Some(RequestInitiator::Ws),
+                    initiator: Some(observed),
                     ..
-                }) if *captured == version
+                }) if *captured == version && *observed == initiator
+                    && scope.context.connection.transport.is_none_or(|t| t == transport)
             )
         })
 }

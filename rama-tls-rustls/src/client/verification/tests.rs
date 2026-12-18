@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 use crate::client::connector_data::NativeClientConfig;
 use rama_tls::client::TlsClientConfig;
 #[cfg(any(feature = "aws-lc", feature = "ring"))]
@@ -65,7 +66,6 @@ fn derived_cache_is_shared_by_clones_and_respects_capacity() {
 #[cfg(any(feature = "aws-lc", feature = "ring"))]
 #[test]
 fn native_config_cache_is_bounded_and_shared_by_clones() {
-    crate::ensure_default_crypto_provider();
     let cache = RustlsServerTrustCache::new(NonZeroUsize::new(2).unwrap());
     let clone = cache.clone();
     let protocols = [
@@ -83,9 +83,13 @@ fn native_config_cache_is_bounded_and_shared_by_clones() {
             .client_config(key.clone(), || {
                 Ok(NativeClientConfig {
                     config: Arc::new(
-                        ClientConfig::builder()
-                            .with_root_certificates(RootCertStore::empty())
-                            .with_no_client_auth(),
+                        ClientConfig::builder_with_provider(
+                            crate::default_crypto_provider().unwrap(),
+                        )
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(RootCertStore::empty())
+                        .with_no_client_auth(),
                     ),
                     keylog: None,
                 })
@@ -107,7 +111,6 @@ fn native_config_cache_is_bounded_and_shared_by_clones() {
 fn cold_default_is_offloaded_and_custom_verification_skips_it() {
     const CHILD: &str = "RAMA_TEST_RUSTLS_COLD_TRUST";
     if let Some(path) = std::env::var_os(CHILD) {
-        crate::ensure_default_crypto_provider();
         let config =
             TlsClientConfig::new().with_cert_verifier(Arc::new(NoServerCertVerifier::new()));
         let cache = RustlsServerTrustCache::default();

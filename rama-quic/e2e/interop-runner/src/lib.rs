@@ -65,7 +65,19 @@ pub fn tls_provider() -> Arc<dyn QuicClientConfigProvider> {
     }
 }
 
-pub fn server_tls_provider() -> Arc<dyn QuicServerConfigProvider> {
+pub fn server_tls_provider(early_data: bool) -> Arc<dyn QuicServerConfigProvider> {
+    // quic-go sends an X25519 share. Ring has no hybrid group and would
+    // request P-384, precluding early data even with a valid ticket.
+    #[cfg(feature = "rustls-ring")]
+    if early_data {
+        use rama::{quic::tls::RustlsTlsProvider, tls::rustls::dep::rustls};
+        #[expect(deprecated, reason = "the runner explicitly tests ring")]
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        return Arc::new(RustlsTlsProvider::new(Arc::new(provider)));
+    }
+    #[cfg(not(feature = "rustls-ring"))]
+    let _ = early_data;
     #[cfg(feature = "boring")]
     {
         Arc::new(BoringTlsProvider::new())

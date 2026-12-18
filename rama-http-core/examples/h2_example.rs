@@ -35,7 +35,13 @@ const ALPN_H2: &str = "h2";
 pub async fn main() -> Result<(), BoxError> {
     let tls_client_config = std::sync::Arc::new({
         let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut c = tokio_rustls::rustls::ClientConfig::builder()
+        #[expect(
+            deprecated,
+            reason = "the ring backend has no post-quantum key exchange"
+        )]
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let mut c = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)
             .with_no_client_auth();
         c.alpn_protocols.push(ALPN_H2.as_bytes().to_owned());

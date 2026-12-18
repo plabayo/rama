@@ -153,6 +153,7 @@ def compare_native_connections(
     *,
     replay=False,
     same_traffic_native=False,
+    collector_bootstrap=False,
     operations=None,
 ):
     """Check this journey, optionally attributing its own collected snapshots.
@@ -187,6 +188,7 @@ def compare_native_connections(
                 headers,
                 sequence_evidence(data, port),
                 replay=replay,
+                collector_bootstrap=collector_bootstrap,
                 native_sequences=(
                     response_sequences(
                         data,
@@ -644,6 +646,7 @@ def verify_tls_replay(
             replay.headers,
             plan,
             same_traffic_native=True,
+            collector_bootstrap=True,
             **replay_operation_args,
         )
         h3_flows = set(operations.roles("h3"))
@@ -652,7 +655,7 @@ def verify_tls_replay(
             replay.headers,
             sections,
             expected_flows=h3_flows,
-            connection_joints=replay_connections["h3"]["connection_joints"],
+            connection_joints=replay_connections["h3"]["bootstrap_joints"],
             **replay_operation_args,
         )
         qpack_policy = compare_replay_policy(

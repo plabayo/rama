@@ -295,3 +295,95 @@ fn single_version_tcp_replay_requires_the_exact_narrowed_offer() {
         ComparisonMode::NativeReplay
     ));
 }
+
+#[test]
+fn native_replay_preserves_h3_stream_identity_and_control_order() {
+    use crate::profile::capture::{
+        http3::H3ClientSequenceCapture,
+        joint::{CaptureLevel, CapturedSlot, JointCapture},
+        order::{OrderNamespace, OrderedProtocolCapture},
+    };
+    let stream = |stream_id, stream_type| H3CapturedEvent::Stream {
+        stream_id,
+        stream_type,
+    };
+    let control = |frame_type| H3CapturedEvent::Control {
+        frame_type,
+        length: 0,
+        element_id: None,
+        value: Box::default(),
+    };
+    let sequence = |events: Vec<H3CapturedEvent>| {
+        H3ClientSequenceCapture {
+            completeness: ProfileCaptureCompleteness::Complete,
+            local_settings: OrderedProtocolCapture {
+                completeness: ProfileCaptureCompleteness::Complete,
+                namespace: OrderNamespace::Http3Setting,
+                fields: Box::default(),
+            },
+            events: events.into(),
+            encoder_instructions: Box::default(),
+        }
+        .canonical(H3SequenceCaptureLimits::default())
+        .unwrap()
+    };
+    let joint = |value| {
+        JointCapture {
+            completeness: ProfileCaptureCompleteness::Complete,
+            level: CaptureLevel::Connection,
+            slots: vec![CapturedSlot {
+                kind: CapturedSlotKind::Http3Sequence,
+                value,
+            }]
+            .into(),
+        }
+        .canonical(JointCaptureLimits::default())
+        .unwrap()
+    };
+    let original = sequence(vec![
+        stream(2, 0),
+        control(4),
+        control(0x21),
+        stream(6, 2),
+        stream(10, 3),
+        control(0x40),
+    ]);
+    let reordered = vec![
+        stream(10, 3),
+        stream(2, 0),
+        control(4),
+        control(0x21),
+        control(0x40),
+        stream(6, 2),
+    ];
+    let observed = sequence(reordered.clone());
+    for (a, b) in [
+        (original.clone(), observed.clone()),
+        (joint(original.clone()), joint(observed)),
+    ] {
+        let reference = &[a];
+        assert!(matches(reference, &b, ComparisonMode::NativeReplay));
+        for mode in [ComparisonMode::Literal, ComparisonMode::Replay] {
+            assert!(!matches(reference, &b, mode));
+        }
+    }
+    for mutation in 0..3 {
+        let mut changed = reordered.clone();
+        match mutation {
+            0 => changed.swap(3, 4),
+            1 => changed[0] = stream(14, 3),
+            _ => changed[0] = stream(10, 0x21),
+        }
+        let value = sequence(changed);
+        assert!(!matches(
+            std::slice::from_ref(&original),
+            &value,
+            ComparisonMode::NativeReplay
+        ));
+        assert!(!matches(
+            &[joint(original.clone())],
+            &joint(value),
+            ComparisonMode::NativeReplay
+        ));
+    }
+}

@@ -128,15 +128,14 @@ impl<'a> Header<'a> {
     /// The source and destination addresses portion of this `Header`.
     #[must_use]
     pub fn addresses_str(&self) -> &str {
-        let start = PROTOCOL_PREFIX.len() + SEPARATOR.len_utf8() + self.protocol().len();
-        let end = self.header.len() - PROTOCOL_SUFFIX.len();
-        let addresses = &self.header[start..end];
-
-        if addresses.starts_with(SEPARATOR) {
-            &addresses[SEPARATOR.len_utf8()..]
-        } else {
-            addresses
-        }
+        // Header::new also accepts caller-provided, unvalidated strings.
+        self.header
+            .strip_suffix(PROTOCOL_SUFFIX)
+            .and_then(|line| line.strip_prefix(PROTOCOL_PREFIX))
+            .and_then(|line| line.strip_prefix(SEPARATOR))
+            .and_then(|line| line.strip_prefix(self.protocol()))
+            .and_then(|line| line.strip_prefix(SEPARATOR))
+            .unwrap_or_default()
     }
 }
 

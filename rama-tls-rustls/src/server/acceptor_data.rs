@@ -78,8 +78,6 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for TlsAcceptorData {
     type Error = BoxError;
 
     fn try_from(value: super::config::RustlsTlsAcceptorConfig<'_>) -> Result<Self, Self::Error> {
-        crate::ensure_default_crypto_provider();
-
         // Dynamic escape hatch: resolve a full config per ClientHello, ignoring
         // the static pieces.
         if let Some(dynamic) = value.dynamic {
@@ -129,7 +127,6 @@ impl TryFrom<super::config::RustlsTlsAcceptorConfig<'_>> for rustls::ServerConfi
     type Error = BoxError;
 
     fn try_from(value: super::config::RustlsTlsAcceptorConfig<'_>) -> Result<Self, Self::Error> {
-        crate::ensure_default_crypto_provider();
         build_server_config(&value, None)
     }
 }
@@ -175,12 +172,12 @@ fn build_server_config_inner(
     } else {
         &versions
     };
-    let builder = match provider {
-        Some(provider) => rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)?,
-        None => rustls::ServerConfig::builder_with_protocol_versions(versions),
+    let provider = match provider {
+        Some(provider) => provider,
+        None => crate::default_crypto_provider()?,
     };
-    let provider = builder.crypto_provider().clone();
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)?;
 
     let mut client_verifier = None;
     let builder = match value.client_verify.map(|v| &v.0) {
@@ -399,7 +396,6 @@ mod server_pieces_tests {
 
     #[test]
     fn build_from_pieces_self_signed_with_alpn() {
-        crate::ensure_default_crypto_provider();
         let cfg = TlsServerConfig::new()
             .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
             .unwrap()
@@ -413,7 +409,6 @@ mod server_pieces_tests {
 
     #[test]
     fn modify_rustls_config_runs_last() {
-        crate::ensure_default_crypto_provider();
         let cfg = TlsServerConfig::new()
             .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
             .unwrap()
@@ -431,7 +426,6 @@ mod server_pieces_tests {
 
     #[test]
     fn missing_server_auth_errors() {
-        crate::ensure_default_crypto_provider();
         let cfg = TlsServerConfig::new().with_alpn_http_auto();
         TlsAcceptorData::try_from(&cfg).unwrap_err();
     }
