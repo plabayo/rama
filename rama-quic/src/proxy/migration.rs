@@ -561,13 +561,22 @@ mod tests {
         let client_config =
             crate::ClientConfig::try_from_rama_tls(&client_tls, crate::tls::TlsOptions::default())
                 .unwrap();
+        // The stress test keeps four sockets per flow alive. Requesting the
+        // production 7 MiB floor in each direction can exhaust Winsock buffers
+        // before any migration begins. These loopback exchanges are tiny.
         let server = Endpoint::build(WeakScope::detached())
             .with_server_config(server_config)
-            .bind_address(SocketAddress::local_ipv4(0))
+            .bind_address_with_socket_config(
+                SocketAddress::local_ipv4(0),
+                rama_udp::UdpSocketConfig::default(),
+            )
             .await
             .unwrap();
         let client = Endpoint::build(WeakScope::detached())
-            .bind_address(SocketAddress::local_ipv4(0))
+            .bind_address_with_socket_config(
+                SocketAddress::local_ipv4(0),
+                rama_udp::UdpSocketConfig::default(),
+            )
             .await
             .unwrap();
         let connecting = client
