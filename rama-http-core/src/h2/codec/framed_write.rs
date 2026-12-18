@@ -74,10 +74,13 @@ const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1_024;
 /// the max frame size can't be less than 16kb, so not even close).
 const CHAIN_THRESHOLD: usize = 256;
 
-/// Chain payloads bigger than this when vectored I/O is **not** enabled.
-/// A larger value in this scenario will reduce the number of small and
-/// fragmented data being sent, and hereby improve the throughput.
-const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 1024;
+/// Without vectored I/O, chain payloads at or above this size. Buffer smaller
+/// DATA frames together so they can share a write.
+const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 4096;
+
+/// Keep the first write of a chained frame near 1 KiB without copying a full
+/// batching threshold from a large payload. Includes the header and queued bytes.
+const CHAIN_PREFIX_TARGET: usize = 1024;
 
 // TODO: Make generic
 impl<T, B> FramedWrite<T, B>
@@ -269,8 +272,9 @@ where
                     // Encode the frame head to the buffer
                     head.encode(len, self.buf.get_mut());
 
-                    if self.buf.get_ref().remaining() < self.chain_threshold {
-                        let extra_bytes = self.chain_threshold - self.buf.remaining();
+                    let prefix = self.chain_threshold.min(CHAIN_PREFIX_TARGET);
+                    if self.buf.get_ref().remaining() < prefix {
+                        let extra_bytes = prefix - self.buf.remaining();
                         self.buf.get_mut().put(v.payload_mut().take(extra_bytes));
                     }
 
@@ -405,5 +409,59 @@ mod unstable {
         pub(in crate::h2::codec) fn get_ref(&self) -> &T {
             &self.inner
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn non_vectored_limits_chained_prefix() {
+        let id = frame::StreamId::from(1);
+        let payload = &[7u8; 16 * 1024][..];
+        let mut expected = BytesMut::new();
+        frame::Data::new(id, payload)
+            .unwrap()
+            .encode_chunk(&mut expected);
+        let io = tokio_test::io::Builder::new().write(&expected).build();
+        let mut writer = FramedWrite::new(io);
+        writer
+            .buffer(frame::Data::new(id, payload).unwrap().into())
+            .unwrap();
+        assert_eq!(writer.encoder.buf.remaining(), CHAIN_PREFIX_TARGET);
+        assert!(!writer.has_capacity());
+        std::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
+        assert!(writer.has_capacity());
+    }
+
+    #[tokio::test]
+    async fn non_vectored_batches_data_below_chain_threshold() {
+        let id = frame::StreamId::from(1);
+        let small = &[1u8; 1024][..];
+        let boundary = &[2u8; CHAIN_THRESHOLD_WITHOUT_VECTORED_IO][..];
+        let mut expected = BytesMut::new();
+        for payload in [small, small, boundary] {
+            frame::Data::new(id, payload)
+                .unwrap()
+                .encode_chunk(&mut expected);
+        }
+
+        let io = tokio_test::io::Builder::new().write(&expected).build();
+        let mut writer = FramedWrite::new(io);
+        for _ in 0..2 {
+            let data = frame::Data::new(id, small).unwrap();
+            writer.buffer(data.into()).unwrap();
+            assert!(writer.take_last_data_frame().is_some());
+            assert!(writer.has_capacity());
+        }
+
+        let data = frame::Data::new(id, boundary).unwrap();
+        writer.buffer(data.into()).unwrap();
+        assert!(!writer.has_capacity());
+        assert!(writer.take_last_data_frame().is_none());
+        std::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
+        assert!(writer.take_last_data_frame().is_some());
+        assert!(writer.has_capacity());
     }
 }
