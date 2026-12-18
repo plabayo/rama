@@ -15,6 +15,9 @@ env:
   # Rustdoc uses `--cfg docsrs`, which enables nightly-only `doc_cfg`
   # annotations. Track latest nightly, same as docs.rs does.
   RUSTDOC_TOOLCHAIN: nightly
+  # Same temporary HAR Send workaround as CI-unstable.yml.
+  # https://github.com/rust-lang/rust/issues/167796
+  NIGHTLY_WORKAROUND: "-Znext-solver=coherence -Zhigher-ranked-assumptions=yes"
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
   # rustdoc env shared by every doc job. Each job appends nothing platform-
   # specific; the platform comes from `--target` (or native target for
@@ -78,7 +81,8 @@ jobs:
       - name: cargo doc (linux)
         run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --all-features --no-deps -p rama
         env:
-          RUSTDOCFLAGS: ${{env.RUSTDOCFLAGS_BASE}}
+          RUSTFLAGS: ${{ env.NIGHTLY_WORKAROUND }}
+          RUSTDOCFLAGS: ${{ env.RUSTDOCFLAGS_BASE }} ${{ env.NIGHTLY_WORKAROUND }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: doc-linux
@@ -109,7 +113,8 @@ jobs:
       - name: cargo doc (macos)
         run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --all-features --no-deps -p rama
         env:
-          RUSTDOCFLAGS: ${{env.RUSTDOCFLAGS_BASE}}
+          RUSTFLAGS: ${{ env.NIGHTLY_WORKAROUND }}
+          RUSTDOCFLAGS: ${{ env.RUSTDOCFLAGS_BASE }} ${{ env.NIGHTLY_WORKAROUND }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: doc-macos
@@ -143,7 +148,8 @@ jobs:
       - name: cargo doc (windows)
         run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --all-features --no-deps -p rama
         env:
-          RUSTDOCFLAGS: ${{env.RUSTDOCFLAGS_BASE}}
+          RUSTFLAGS: ${{ env.NIGHTLY_WORKAROUND }}
+          RUSTDOCFLAGS: ${{ env.RUSTDOCFLAGS_BASE }} ${{ env.NIGHTLY_WORKAROUND }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: doc-windows
