@@ -931,10 +931,12 @@ mod tests {
             while let Some(result) = tasks.join_next().await {
                 result.unwrap();
             }
+            // Relay shutdown requests monitor cancellation. Wait for in-flight
+            // decisions to drop their permits within the test's outer timeout.
+            let _permits = gate.acquire_many(4).await.unwrap();
             assert_eq!(active.load(Ordering::Relaxed), 0);
             assert!(high_water.load(Ordering::Relaxed) <= 4);
             assert!(high_water.load(Ordering::Relaxed) > 0);
-            assert_eq!(gate.available_permits(), 4);
         })
         .await
         .unwrap();
