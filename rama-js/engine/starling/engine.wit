@@ -1,4 +1,4 @@
-package rama:js-engine@0.1.0;
+package rama:js-engine@0.2.0;
 
 interface types {
     enum error-kind {
@@ -58,13 +58,27 @@ interface types {
 }
 
 interface host {
-    use types.{outcome};
+    use types.{error-kind};
+
+    record failure {
+        kind: error-kind,
+        message: string,
+    }
+
+    variant reply {
+        undefined,
+        null,
+        boolean(bool),
+        number(f64),
+        snapshot(list<u8>),
+        failed(failure),
+    }
 
     invoke: func(
         callback-id: u32,
         object-id: option<u32>,
         arguments: list<u8>,
-    ) -> outcome;
+    ) -> reply;
 }
 
 interface runtime {

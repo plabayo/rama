@@ -12,7 +12,7 @@ use rama_core::error::{BoxError, BoxErrorExt, ErrorContext, ErrorExt, extra::Opa
 use rama_core::graceful::{Scope, WeakScope};
 use rama_core::telemetry::tracing;
 use rama_core::{Service, service::BoxService};
-use rama_js::{JsErrorKind, JsRuntime, JsRuntimeBuilder, JsWorker};
+use rama_js::{JsErrorKind, JsRuntime, JsRuntimeBuilder, JsStr, JsWorker};
 use rama_net::uri::Uri;
 use rama_utils::macros::generate_set_and_with;
 use rama_utils::str::arcstr::ArcStr;
@@ -41,11 +41,10 @@ pub enum PacUrlSanitize {
 
 /// Evaluates a PAC script to decide how a request should be proxied.
 ///
-/// The script comes from a provider on every lookup, and the worker is
-/// only rebuilt when the script actually changed — so an always-fetching
-/// provider stays affordable and a swapped script takes effect at once.
+/// A fixed script is shared across lookups. A dynamic provider is consulted
+/// on every lookup, so new script bytes take effect immediately.
 pub struct PacResolver {
-    provider: BoxService<Uri, PacScript, OpaqueError>,
+    source: ScriptSource,
     script_uri: Uri,
     /// re-registered per worker, so each runtime gets its own budget state
     runtime: JsRuntimeBuilder,
@@ -58,6 +57,11 @@ pub struct PacResolver {
     generation: AtomicUsize,
     /// how long an unresolved load or call keeps counting against the budget
     wedge_cooldown: Duration,
+}
+
+enum ScriptSource {
+    Fixed(PacScript),
+    Provider(BoxService<Uri, PacScript, OpaqueError>),
 }
 
 /// What the resolver remembers between lookups.
@@ -231,7 +235,6 @@ struct LoadedScript {
 /// before releasing that lock, so a changed script cannot build another
 /// worker in the gap before this call reaches the worker queue.
 struct CallTarget {
-    worker: JsWorker,
     entry_point: &'static str,
     budget: PacBudgetHandle,
     activity: WorkerActivity,
@@ -240,7 +243,6 @@ struct CallTarget {
 impl CallTarget {
     fn of(loaded: &LoadedScript) -> Self {
         Self {
-            worker: loaded.worker.clone(),
             entry_point: loaded.entry_point,
             budget: loaded.budget.clone(),
             activity: WorkerActivity::new(loaded.activity.clone()),
@@ -400,13 +402,11 @@ impl PacResolver {
     /// worker thread first: nothing else stops a script from looping over
     /// `dnsResolve` and turning one request into a burst of queries.
     async fn call_entry_point(
-        &self,
+        worker: &JsWorker,
         target: CallTarget,
-        url: String,
-        host: String,
+        args: (JsStr, JsStr),
     ) -> Result<rama_js::JsValue, rama_js::JsError> {
         let CallTarget {
-            worker,
             entry_point,
             budget,
             activity,
@@ -416,8 +416,7 @@ impl PacResolver {
         worker
             .run(move |runtime| {
                 let _activity = activity;
-                budget.arm();
-                runtime.call(entry_point, [url, host])
+                evaluate(runtime, &budget, entry_point, args)
             })
             .await
     }
@@ -429,32 +428,38 @@ impl PacResolver {
     /// bytes. What the script may spend while answering is bounded — see
     /// the [crate docs][crate].
     pub async fn find_proxy(&self, uri: &Uri) -> Result<PacDirectives, BoxError> {
-        let script = self
-            .provider
-            .serve(self.script_uri.clone())
-            .await
-            .context("obtain pac script")?;
-        let (url, host) = self.sanitize.apply(uri)?;
+        let provided;
+        let script = match &self.source {
+            ScriptSource::Fixed(script) => script,
+            ScriptSource::Provider(provider) => {
+                provided = provider
+                    .serve(self.script_uri.clone())
+                    .await
+                    .context("obtain pac script")?;
+                &provided
+            }
+        };
+        let args = self.sanitize.apply(uri)?;
 
-        let (target, script, generation) = {
+        let (target_worker, target, generation) = {
             let mut state = self.state.lock().await;
-            if state.has_live_culprit(&host, self.wedge_cooldown) {
-                return Err(abandoned_host_error(&host));
+            if state.has_live_culprit(&args.1, self.wedge_cooldown) {
+                return Err(abandoned_host_error(&args.1));
             }
             // a byte-identical script keeps its compiled worker, and a
             // byte-identical rejected script is not retried at all
             if state
                 .script
                 .as_ref()
-                .is_none_or(|state| *state.script() != script)
+                .is_none_or(|state| state.script() != script)
             {
-                let loaded = self.load(&mut state, script).await?;
+                let loaded = self.load(&mut state, script.clone()).await?;
                 state.script = Some(loaded);
             }
             match state.script.as_ref() {
                 Some(ScriptState::Loaded(loaded)) => (
+                    loaded.worker.clone(),
                     CallTarget::of(loaded),
-                    loaded.script.clone(),
                     loaded.generation,
                 ),
                 Some(ScriptState::Rejected { error, .. }) => {
@@ -465,10 +470,9 @@ impl PacResolver {
             }
         };
 
-        let target_worker = target.worker.clone();
-        let result = self
-            .call_entry_point(target, url.clone(), host.clone())
-            .await;
+        // Move both strings into the job. Rebuild them from the immutable
+        // request only on the rare worker failure paths.
+        let result = Self::call_entry_point(&target_worker, target, args).await;
 
         let value = match result {
             Ok(value) => value,
@@ -477,11 +481,12 @@ impl PacResolver {
             // caller and let this request fail
             Err(err) if err.kind() == JsErrorKind::Timeout && target_worker.is_abandoned() => {
                 tracing::warn!("pac js worker wedged by this lookup, replacing it: {err}");
+                let (_, host) = self.sanitize.apply(uri)?;
                 let mut state = self.state.lock().await;
                 state.mark_culprit(generation, &host);
                 if state.script.as_ref().and_then(ScriptState::generation) == Some(generation) {
                     state.script = None;
-                    match self.load(&mut state, script).await {
+                    match self.load(&mut state, script.clone()).await {
                         Ok(loaded) => state.script = Some(loaded),
                         Err(err) => tracing::debug!("pac worker not replaced yet: {err}"),
                     }
@@ -494,7 +499,8 @@ impl PacResolver {
                 // interrupt), or the script deleted its own entry point:
                 // either way this runtime cannot serve, so rebuild and retry
                 tracing::debug!("pac worker unusable for this lookup, respawning: {err}");
-                let target = {
+                let (url, host) = self.sanitize.apply(uri)?;
+                let (worker, target) = {
                     let mut state = self.state.lock().await;
                     if state.has_live_culprit(&host, self.wedge_cooldown) {
                         return Err(abandoned_host_error(&host));
@@ -507,11 +513,13 @@ impl PacResolver {
                         state.script = None;
                     }
                     if state.script.is_none() {
-                        let loaded = self.load(&mut state, script).await?;
+                        let loaded = self.load(&mut state, script.clone()).await?;
                         state.script = Some(loaded);
                     }
                     match state.script.as_ref() {
-                        Some(ScriptState::Loaded(loaded)) => CallTarget::of(loaded),
+                        Some(ScriptState::Loaded(loaded)) => {
+                            (loaded.worker.clone(), CallTarget::of(loaded))
+                        }
                         Some(ScriptState::Rejected { error, .. }) => {
                             return Err(BoxError::from_static_str(
                                 "pac script was rejected on respawn",
@@ -523,17 +531,14 @@ impl PacResolver {
                         }
                     }
                 };
-                self.call_entry_point(target, url, host)
+                Self::call_entry_point(&worker, target, (url, host))
                     .await
                     .context("call pac entry point after respawn")?
             }
             Err(err) => return Err(err).context("call pac entry point"),
         };
 
-        let result = value
-            .as_str()
-            .context("pac entry point did not return a string")?;
-        result.parse().context("parse pac result")
+        parse_verdict(&value)
     }
 }
 
@@ -619,35 +624,25 @@ impl LoadedScript {
         let (worker, budget) = bound
             .spawn_with(builder)
             .map_err(|err| LoadError::Environment(err.context("spawn pac worker")))?;
-        // the script's top level is script code too: without a budget of its
-        // own it could spend whatever the entry point is denied
-        let source = script.as_str().to_owned();
+        let source = script.clone();
+        let guest = use_guest_predicates(runtime);
         let load_budget = budget.clone();
-        if let Err(err) = worker
+        let extensions = env.ipv6_extensions();
+        // Install and probe on the same worker turn. Preserve the error
+        // boundary: only a verdict from the script can be cached.
+        let entry_point = worker
             .run(move |runtime| {
-                load_budget.arm();
-                runtime.exec(source)
+                install_script(runtime, &load_budget, guest, &source)?;
+                Ok(probe_entry_point(runtime, extensions))
             })
             .await
-        {
-            let kind = err.kind();
-            return Err(LoadError::classify(kind, err.context("execute pac script")));
-        }
-
-        // an environment without the ipv6-aware extensions has no `*Ex` half
-        // to offer, so it must not pick that entry point either
-        let has_ex = env.ipv6_extensions() && Self::probe(&worker, ENTRY_POINT_EX).await?;
-        let entry_point = if has_ex {
-            ENTRY_POINT_EX
-        } else {
-            let has_classic = Self::probe(&worker, ENTRY_POINT).await?;
-            if !has_classic {
-                return Err(LoadError::Script(BoxError::from_static_str(
+            .map_err(|err| LoadError::classify(err.kind(), err.context("execute pac script")))?
+            .map_err(|err| LoadError::Environment(err.context("probe pac entry point")))?
+            .ok_or_else(|| {
+                LoadError::Script(BoxError::from_static_str(
                     "pac script defines no FindProxyForURL(Ex) function",
-                )));
-            }
-            ENTRY_POINT
-        };
+                ))
+            })?;
 
         Ok(Self {
             script,
@@ -658,57 +653,106 @@ impl LoadedScript {
             activity,
         })
     }
+}
 
-    /// Whether the loaded script defines the global function `name`.
-    ///
-    /// The probe runs no script code, so its failure stays retryable, bounded by the spawn budget.
-    async fn probe(worker: &JsWorker, name: &'static str) -> Result<bool, LoadError> {
-        worker
-            .run(move |runtime| runtime.has_global_fn(name))
-            .await
-            .map_err(|err| LoadError::Environment(err.context("probe pac entry point")))
+fn use_guest_predicates(runtime: &JsRuntimeBuilder) -> bool {
+    // Winch runs the native predicates faster. Never bypass custom
+    // argument limits, regardless of the choice of backend.
+    #[cfg(not(target_os = "ios"))]
+    if runtime.backend() == rama_js::JsBackend::Native {
+        return false;
     }
+    runtime.snapshot_limits() == rama_js::JsSnapshotLimits::default()
+}
+
+fn install_script(
+    runtime: &mut JsRuntime,
+    budget: &PacBudgetHandle,
+    guest: bool,
+    script: &PacScript,
+) -> Result<(), rama_js::JsError> {
+    // Separate classic Scripts preserve directives, declarations and
+    // line numbers in the original PAC. Budget the top level too.
+    if guest {
+        runtime.exec(include_str!("env/predicates.js"))?;
+    }
+    budget.arm();
+    runtime.exec(script.as_str())
+}
+
+fn probe_entry_point(
+    runtime: &mut JsRuntime,
+    extensions: bool,
+) -> Result<Option<&'static str>, rama_js::JsError> {
+    if extensions && runtime.has_global_fn(ENTRY_POINT_EX)? {
+        return Ok(Some(ENTRY_POINT_EX));
+    }
+    Ok(runtime.has_global_fn(ENTRY_POINT)?.then_some(ENTRY_POINT))
+}
+
+fn evaluate(
+    runtime: &mut JsRuntime,
+    budget: &PacBudgetHandle,
+    entry_point: &'static str,
+    (url, host): (JsStr, JsStr),
+) -> Result<rama_js::JsValue, rama_js::JsError> {
+    budget.arm();
+    runtime.call(entry_point, [url, host])
+}
+
+fn parse_verdict(value: &rama_js::JsValue) -> Result<PacDirectives, BoxError> {
+    value
+        .as_str()
+        .context("pac entry point did not return a string")?
+        .parse()
+        .context("parse pac result")
 }
 
 impl PacUrlSanitize {
     /// The `(url, host)` pair to hand the script.
-    fn apply(self, uri: &Uri) -> Result<(String, String), BoxError> {
+    fn apply(self, uri: &Uri) -> Result<(JsStr, JsStr), BoxError> {
         let strip = match self {
             Self::All => true,
             Self::None => false,
             Self::HttpsOnly => uri.scheme().is_some_and(rama_net::Protocol::is_secure),
         };
 
-        // Credentials and fragments never belong in a script argument.
-        let mut url = uri.clone().without_user_info().without_fragment();
         if strip {
-            // browsers strip to the origin but keep the root path, and
-            // `shExpMatch(url, "https://*.corp/*")` relies on it
-            url = url.without_query();
-            url.path_mut().clear().ensure_trailing_slash();
-            // Nothing beyond the origin remains, so complete URI
-            // canonicalization cannot alter script-visible path or query
-            // semantics.
-            url = url.canonicalize();
-        } else {
-            // Preserve the path and query exactly as supplied while giving the
-            // script the browser-style canonical scheme and host presentation.
-            if let Some(scheme) = url.scheme().cloned() {
-                url.set_scheme(scheme.canonicalize());
-            }
-            let host = url
-                .host()
+            // Build only the canonical origin. This avoids copying the
+            // credentials, path, query and fragment just to discard them.
+            // HostWithOptPort preserves IPv6 brackets in the URL only.
+            let mut authority = uri
+                .host_with_opt_port()
                 .context("request uri has no host")?
                 .canonicalize();
-            url.set_host(host);
+            let url = if let Some(scheme) = uri.scheme().cloned() {
+                let scheme = scheme.canonicalize();
+                if let Some(default) = scheme.default_port()
+                    && authority.port_u16() == Some(default)
+                {
+                    authority.port = rama_net::address::OptPort::Unset;
+                }
+                format!("{scheme}://{authority}/")
+            } else {
+                format!("//{authority}/")
+            };
+            return Ok((url.into(), authority.host.to_str().into()));
         }
 
+        // Preserve the path and query exactly as supplied while giving the
+        // script the browser-style canonical scheme and host presentation.
+        let mut url = uri.clone().without_user_info().without_fragment();
+        if let Some(scheme) = url.scheme().cloned() {
+            url.set_scheme(scheme.canonicalize());
+        }
         let host = url
             .host()
             .context("request uri has no host")?
-            .to_str()
-            .into_owned();
-        Ok((url.to_string(), host))
+            .canonicalize();
+        url.set_host(host);
+
+        let host = url.host().context("request uri has no host")?.to_str();
+        Ok((url.to_string().into(), host.into()))
     }
 }
 
@@ -919,6 +963,11 @@ impl PacResolverBuilder {
     where
         P: Service<Uri, Output = PacScript, Error: std::error::Error + Send + Sync + 'static>,
     {
+        let provider = rama_core::layer::MapErr::into_opaque_error(provider).boxed();
+        self.build_source(ScriptSource::Provider(provider), script_uri)
+    }
+
+    fn prepare(&self) -> Result<(), BoxError> {
         #[cfg(feature = "js-disk-cache")]
         if let Some(cache) = self.javascript_disk_cache.as_ref()
             && let Err(error) = self
@@ -939,7 +988,7 @@ impl PacResolverBuilder {
         // script doing a couple of lookups can exhaust it during a dns
         // outage and poison its worker on every request
         if let Some(limit) = self.execution_time_limit
-            && limit <= self.env.dns_timeout() * 2
+            && limit <= self.env.dns_timeout().saturating_mul(2)
         {
             tracing::debug!(
                 "pac execution time limit ({limit:?}) leaves little room for dns lookups ({:?} each)",
@@ -947,6 +996,11 @@ impl PacResolverBuilder {
             );
         }
 
+        Ok(())
+    }
+
+    fn build_source(self, source: ScriptSource, script_uri: Uri) -> Result<PacResolver, BoxError> {
+        self.prepare()?;
         // a wedged worker never answers, so a lookup gets a deadline of
         // its own unless the operator asked for none at all
         let timeout = self.timeout.or_else(|| {
@@ -962,7 +1016,7 @@ impl PacResolverBuilder {
         let env = self.env;
 
         Ok(PacResolver {
-            provider: rama_core::layer::MapErr::into_opaque_error(provider).boxed(),
+            source,
             script_uri,
             runtime,
             env,
@@ -980,8 +1034,8 @@ impl PacResolverBuilder {
 
     /// Build a resolver serving a fixed script.
     pub fn build_static(self, script: impl Into<PacScript>) -> Result<PacResolver, BoxError> {
-        self.build(
-            crate::StaticPacScript::new(script),
+        self.build_source(
+            ScriptSource::Fixed(script.into()),
             Uri::from_static("pac:static"),
         )
     }
@@ -990,6 +1044,39 @@ impl PacResolverBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitized_origin_contract_matches_full_uri_canonicalization() {
+        for raw in [
+            "https://User:pass@EXAMPLE.Com:443/a/../b?q=secret#frag",
+            "https://example.net:8443/path?key=value",
+            "https://example.net:/",
+            "http://127.0.0.1:80/status",
+            "https://[::1]:443/a#b",
+            "https://[2001:db8::1]:8443/",
+            "wss://Foo.Example.:443/socket",
+            "custom://Example.net:8080/a/b",
+            "https://%65xample.com:443/a",
+            "https://x!foo.Example:0/a?secret",
+            "https://[::ffff:192.0.2.1]:8443/path",
+        ] {
+            let uri: Uri = raw.parse().unwrap();
+            for uri in [uri.clone().without_scheme(), uri] {
+                let mut expected = uri
+                    .clone()
+                    .without_user_info()
+                    .without_fragment()
+                    .without_query();
+                expected.path_mut().clear().ensure_trailing_slash();
+                let expected = expected.canonicalize();
+                let (url, host) = PacUrlSanitize::All.apply(&uri).unwrap();
+                assert_eq!(url.as_str(), expected.to_string(), "{raw}");
+                assert_eq!(host.as_str(), expected.host().unwrap().to_str(), "{raw}");
+            }
+        }
+        let missing: Uri = "/no-authority".parse().unwrap();
+        PacUrlSanitize::All.apply(&missing).unwrap_err();
+    }
 
     #[test]
     fn an_old_worker_is_charged_from_its_current_activity() {

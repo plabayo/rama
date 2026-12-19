@@ -1,3 +1,4 @@
+import { artifactInputs, manifest } from "./artifact-inputs.mjs";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -15,4 +16,9 @@ const expected = (await readFile(checksum, "utf8")).trim().split(/\s+/, 1)[0];
 const actual = digest.digest("hex");
 if (actual !== expected) {
   throw new Error(`rama-js-engine.wasm has sha256 ${actual}, expected ${expected}`);
+}
+
+const recorded = (await readFile(manifest, "utf8")).replaceAll("\r\n", "\n");
+if (recorded !== await artifactInputs()) {
+  throw new Error("Engine build inputs changed. Rebuild the patched component as described in README.md.");
 }

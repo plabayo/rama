@@ -10,8 +10,9 @@
 //! [`SystemProxyLayer`][rama_net::client::SystemProxyLayer] when the operating
 //! system supplies the script URL.
 //!
-//! Scripts are evaluated on a [`JsWorker`][rama_js::JsWorker]: compiled
-//! once, called per request. Only run scripts you trust at least as much
+//! [`PacResolver`] evaluates scripts on a [`JsWorker`][rama_js::JsWorker].
+//! A loaded script is compiled once and called per request.
+//! Only run scripts you trust at least as much
 //! as your configuration files — see the
 //! [rama-js docs][rama_js#isolation-and-limits] on the
 //! reach of its limits.

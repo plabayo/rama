@@ -1780,3 +1780,169 @@ async fn the_ex_entry_point_follows_the_extensions_setting() {
         .expect_err("no entry point this environment can call");
     assert!(format!("{err}").contains("pac"), "{err}");
 }
+
+#[tokio::test]
+async fn domain_scan_matches_host_predicate_even_with_modified_intrinsics() {
+    let resolver = crate::resolver_builder()
+        .build_static(
+            r#"
+        const original = dnsDomainIs;
+        String.prototype.charCodeAt = function () { return 0; };
+        String.prototype.indexOf = function () { return -1; };
+        function FindProxyForURL(url, host) {
+            if (isPlainHostName(host) || !isPlainHostName("printer") ||
+                isPlainHostName("::1") || !isPlainHostName("not:an:ip") ||
+                dnsDomainLevels("a..b.") !== 3 || dnsDomainLevels(null) !== 0 ||
+                !localHostOrDomainIs("WWW", host) ||
+                localHostOrDomainIs("ww", host) ||
+                !localHostOrDomainIs("é", "é.net") ||
+                original.length !== 2 ||
+                !original(host, ".EXAMPLE.COM...") ||
+                !original("example.COM.", "ample.com") ||
+                original("example.com", ".example.com") ||
+                original("x[", "{") ||
+                original("a\ud800com", ".com") ||
+                !original("a.\ud800", ".\ufffd") ||
+                original("xcom.", ".com") ||
+                !original("a.CoM.", ".com") ||
+                !original("", "...") ||
+                original("aé.com", "6.com") ||
+                !original("wéb", "éb") ||
+                original("É", "é") ||
+                !original("\ud800", "\ufffd") ||
+                original(null, "com") ||
+                !original("x".repeat(300), "X")) {
+                return "PROXY wrong.example:8080";
+            }
+            return "DIRECT";
+        }
+    "#,
+        )
+        .unwrap();
+    let url = "https://www.example.com/".parse().unwrap();
+    assert_eq!(
+        resolver.find_proxy(&url).await.unwrap().to_string(),
+        "DIRECT"
+    );
+}
+
+#[tokio::test]
+async fn scan_contract_preserves_late_hits_order_and_script_mutation() {
+    let resolver = crate::resolver_builder()
+        .build_static(
+            r#"
+            const prefixes = [], domains = [];
+            for (let i = 0; i < 494; ++i) prefixes["prefix-" + i + ".invalid"] = "bad";
+            for (let i = 0; i < 397; ++i) domains["domain-" + i + ".invalid"] = "bad";
+            prefixes["www."] = "PROXY first:80";
+            domains[".EXAMPLE.net..."] = "PROXY second:80";
+            domains["net"] = "PROXY third:80";
+            function FindProxyForURL(url, host) {
+                for (const k in prefixes) {
+                    if (host.substring(0, k.length) === k) {
+                        const result = prefixes[k];
+                        delete prefixes[k];
+                        return result;
+                    }
+                }
+                for (const k in domains) {
+                    if (dnsDomainIs(host, k)) {
+                        const result = domains[k];
+                        delete domains[k];
+                        return result;
+                    }
+                }
+                return "DIRECT";
+            }
+            "#,
+        )
+        .unwrap();
+    let url = uri("https://www.example.net/");
+    for expected in [
+        "PROXY first:80",
+        "PROXY second:80",
+        "PROXY third:80",
+        "DIRECT",
+    ] {
+        assert_eq!(
+            resolver.find_proxy(&url).await.unwrap().to_string(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn short_predicates_still_observe_custom_snapshot_limits() {
+    let runtime = crate::runtime_builder()
+        .with_snapshot_limits(rama_js::JsSnapshotLimits::default().with_max_string_bytes(100));
+    let resolver = crate::resolver_builder()
+        .with_runtime(runtime)
+        .build_static(
+            r#"
+            function FindProxyForURL(url, host) {
+                try { dnsDomainIs("a".repeat(150), "a"); }
+                catch (e) { return "DIRECT"; }
+                return "PROXY wrong:80";
+            }
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        resolver
+            .find_proxy(&uri("https://a.com/"))
+            .await
+            .unwrap()
+            .to_string(),
+        "DIRECT"
+    );
+}
+
+#[tokio::test]
+async fn scoped_worker_dns_can_poll_timers() {
+    use rama_core::futures::{Stream, stream};
+    use rama_dns::client::resolver::DnsAddressResolver;
+    use rama_net::address::Domain;
+    #[derive(Debug, Clone)]
+    struct Delayed;
+    impl DnsAddressResolver for Delayed {
+        type Error = BoxError;
+        fn lookup_ipv4(
+            &self,
+            _: Domain,
+        ) -> impl Stream<Item = Result<std::net::Ipv4Addr, Self::Error>> + Send + '_ {
+            stream::once(async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(std::net::Ipv4Addr::LOCALHOST)
+            })
+        }
+        fn lookup_ipv6(
+            &self,
+            _: Domain,
+        ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Self::Error>> + Send + '_ {
+            stream::empty()
+        }
+    }
+    let scope = Scope::new();
+    let resolver = crate::resolver_builder()
+        .with_scope(scope.clone())
+        .with_env(rama_pac::PacEnv::new().with_dns_resolver(Delayed))
+        .build_static(
+            "function FindProxyForURL(u,h) {
+                return dnsResolve(h)==='127.0.0.1' ? 'PROXY p:80' : 'DIRECT';
+            }",
+        )
+        .unwrap();
+    assert_eq!(
+        resolver
+            .find_proxy(&uri("https://a.example/"))
+            .await
+            .unwrap()
+            .to_string(),
+        "PROXY p:80"
+    );
+    scope.cancel(Cause::Owner);
+    tokio::time::timeout(TEST_WATCHDOG, scope.join())
+        .await
+        .unwrap()
+        .unwrap();
+}

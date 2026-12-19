@@ -105,7 +105,9 @@ pub async fn run(command: PacCommand) -> Result<(), BoxError> {
 }
 
 pub(super) fn warm_up_javascript_engine(backend: rama::js::JsBackend) -> Result<(), BoxError> {
-    let blueprint = JsRuntime::builder().with_backend(backend);
+    let blueprint = JsRuntime::builder()
+        .with_backend(backend)
+        .without_loop_iteration_limit();
     let Some(home) = home_dir() else {
         tracing::debug!("home directory unavailable; javascript disk cache disabled");
         return blueprint.warm_up().context("warm up javascript engine");
@@ -134,6 +136,9 @@ pub(crate) enum JsBackendArg {
     #[cfg(not(target_os = "ios"))]
     #[default]
     Native,
+    /// Optimize native code for repeated evaluations at a higher startup cost.
+    #[cfg(all(not(target_os = "ios"), feature = "js-cranelift"))]
+    Cranelift,
     #[cfg(any(target_os = "ios", feature = "js-interpreter"))]
     #[cfg_attr(target_os = "ios", default)]
     Interpreter,
@@ -144,6 +149,8 @@ impl From<JsBackendArg> for rama::js::JsBackend {
         match value {
             #[cfg(not(target_os = "ios"))]
             JsBackendArg::Native => Self::Native,
+            #[cfg(all(not(target_os = "ios"), feature = "js-cranelift"))]
+            JsBackendArg::Cranelift => Self::Cranelift,
             #[cfg(any(target_os = "ios", feature = "js-interpreter"))]
             JsBackendArg::Interpreter => Self::Interpreter,
         }
@@ -165,6 +172,13 @@ mod backend_tests {
             rama::js::JsBackend::from(JsBackendArg::from_str("native", false).unwrap()),
             rama::js::JsBackend::Native
         );
+        #[cfg(feature = "js-cranelift")]
+        assert_eq!(
+            rama::js::JsBackend::from(JsBackendArg::from_str("cranelift", false).unwrap()),
+            rama::js::JsBackend::Cranelift
+        );
+        #[cfg(not(feature = "js-cranelift"))]
+        JsBackendArg::from_str("cranelift", false).unwrap_err();
         #[cfg(feature = "js-interpreter")]
         assert_eq!(
             rama::js::JsBackend::from(JsBackendArg::from_str("interpreter", false).unwrap()),

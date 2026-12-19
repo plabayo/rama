@@ -202,6 +202,10 @@ fn native_script_evaluator_is_not_exposed_to_loaded_code() {
         runtime
             .eval(
                 "typeof globalThis.__rama_evaluate_script__ === 'undefined'\
+                 && typeof globalThis.__rama_bind_host__ === 'undefined'\
+                 && typeof globalThis.__rama_invoke_encoded__ === 'undefined'\
+                 && typeof globalThis.__rama_configure_codec__ === 'undefined'\
+                 && typeof globalThis.__rama_string_snapshot__ === 'undefined'\
                  && typeof globalThis.__rama_take_parse_failure__ === 'undefined'",
             )
             .unwrap(),
@@ -211,6 +215,7 @@ fn native_script_evaluator_is_not_exposed_to_loaded_code() {
         runtime
             .eval(
                 "typeof evaluateScript === 'undefined'\
+                 && typeof stringSnapshot === 'undefined'\
                  && typeof takeParseFailure === 'undefined'\
                  && typeof hostObjectMetadata === 'undefined'\
                  && typeof markedErrorKinds === 'undefined'\
@@ -1627,6 +1632,10 @@ fn an_accessor_entry_point_is_not_invoked() {
         )
         .unwrap();
 
+    // A forged inherited descriptor value must never count as an own value.
+    runtime
+        .exec("Object.hasOwn = () => true; Object.prototype.value = function() {}")
+        .unwrap();
     assert!(!runtime.has_global_fn("evil").unwrap());
     let err = runtime.call("evil", [1.0]).unwrap_err();
     assert_eq!(err.kind(), JsErrorKind::NotFound);
@@ -1870,4 +1879,789 @@ fn a_faked_array_length_never_becomes_a_size() {
         .eval("var a = []; Object.defineProperty(a, 'length', { value: 1.5 }); a")
         .unwrap_err();
     assert!(!err.message().is_empty());
+}
+
+#[test]
+fn scalar_callbacks_and_snapshots_round_trip() {
+    let mut runtime = crate::runtime_builder()
+        .with_fn("pair", |a: String, b: String| format!("{b}{a}"))
+        .with_fn("identity", |n: f64| n)
+        .with_fn("yes", || true)
+        .build()
+        .unwrap();
+    runtime
+        .exec(
+            r#"
+        function flip(a, b) { return pair(a, b); }
+        function numbers(xs) { return xs.map(identity); }
+        function chain() {
+            Promise.resolve().then(() => Promise.resolve().then(() => {
+                globalThis.answer = pair("é", "😀");
+            }));
+            return yes();
+        }
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.call("chain", [] as [JsValue; 0]).unwrap(),
+        JsValue::Bool(true)
+    );
+    assert_eq!(runtime.eval("answer").unwrap().as_str(), Some("😀é"));
+    let long = "a".repeat(256);
+    assert_eq!(
+        runtime.call("flip", ["", &long]).unwrap().as_str(),
+        Some(long.as_str())
+    );
+    let values: Vec<f64> = (0..128).map(|i| f64::from(i) + 0.25).collect();
+    let input = JsValue::from(values);
+    assert_eq!(runtime.call("numbers", [input.clone()]).unwrap(), input);
+    assert_eq!(
+        runtime.eval("Object.is(identity(-0), -0)").unwrap(),
+        JsValue::Bool(true)
+    );
+}
+
+#[test]
+fn callback_strings_observe_the_combined_utf8_budget() {
+    let mut runtime = crate::runtime_builder()
+        .with_snapshot_limits(JsSnapshotLimits::default().with_max_string_bytes(8))
+        .with_fn("both", |_: String, _: String| true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        runtime.eval("both('😀', '😀')").unwrap(),
+        JsValue::Bool(true)
+    );
+    assert_eq!(
+        runtime.eval("both('😀', '😀x')").unwrap_err().kind(),
+        JsErrorKind::LimitExceeded
+    );
+}
+
+#[test]
+fn string_snapshots_keep_lengths_and_replacement_characters() {
+    let mut runtime = crate::runtime_builder()
+        .with_fn("copy", |s: String| s)
+        .with_fn("join", |s: String, t: String| format!("{s}{t}"))
+        .build()
+        .unwrap();
+    // Exercise both short inline strings and ropes that need flattening.
+    runtime
+        .exec(
+            r#"
+        const piece = "é😀\0";
+        function build(n) {
+            let rope = "";
+            for (let i = 0; i < n; ++i) rope += piece;
+            return join(copy(rope), "\ud800");
+        }
+    "#,
+        )
+        .unwrap();
+    for n in [0, 1, 37, 256, 10000] {
+        let expected = format!("{}�", "é😀\0".repeat(n));
+        assert_eq!(
+            runtime.call("build", [n as f64]).unwrap().as_str(),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[test]
+fn synchronous_exports_drain_nested_jobs_after_success_and_throw() {
+    let mut js = crate::runtime_builder()
+        .with_fn("add", |n: f64| n + 1.)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+      let count = 0;
+      function tick(fail) {
+        Promise.resolve().then(() => Promise.resolve().then(() => { count = add(count); }));
+        if (fail) throw { count };
+        return count;
+      }
+    "#,
+    )
+    .unwrap();
+    for i in 0..32 {
+        assert!(js.has_global_fn("tick").unwrap());
+        assert!(!js.has_global_fn("missing").unwrap());
+        if i % 2 == 0 {
+            assert_eq!(
+                js.call("tick", [false]).unwrap().as_f64(),
+                Some(f64::from(i))
+            );
+        } else {
+            assert_eq!(
+                js.call("tick", [true]).unwrap_err().kind(),
+                JsErrorKind::Throw
+            );
+        }
+    }
+    assert_eq!(js.eval("count").unwrap().as_f64(), Some(32.));
+}
+
+#[test]
+fn numeric_prefix_reads_each_property_once_and_preserves_wire_offsets() {
+    let mut js = crate::runtime_builder().build().unwrap();
+    js.exec(
+        r#"
+      let reads;
+      function mixed(n, at) {
+        reads = 0;
+        const values = Array.from({length:n}, (_, i) => i + .5);
+        Object.defineProperty(values, at, {get() {
+          ++reads;
+          values[at + 1] = -0;
+          return "😀".repeat(3000);
+        }});
+        return values;
+      }
+    "#,
+    )
+    .unwrap();
+    for n in [7_usize, 8, 128, 1024, 1025] {
+        for at in [0, n / 2, n - 2] {
+            let value = js.call("mixed", [n as f64, at as f64]).unwrap();
+            let array = value.as_array().unwrap().as_slice();
+            assert_eq!(array.len(), n);
+            assert_eq!(array[at].as_str().unwrap(), "😀".repeat(3000));
+            assert_eq!(
+                array[at + 1].as_f64().unwrap().to_bits(),
+                (-0.0_f64).to_bits()
+            );
+            assert_eq!(js.eval("reads").unwrap().as_f64(), Some(1.));
+            if at + 2 < n {
+                assert_eq!(array[n - 1].as_f64(), Some(n as f64 - 0.5));
+            }
+        }
+    }
+    js.eval("Object.defineProperty([1,2,3,4,5,6,7,8], 7, {get(){throw 1}})")
+        .unwrap_err();
+}
+
+#[test]
+fn string_wire_round_trips_empty_unaligned_and_growing_payloads() {
+    let mut js = crate::runtime_builder()
+        .with_fn("combine", |a: String, b: String| format!("{b}{a}"))
+        .build()
+        .unwrap();
+    js.exec("function transfer(a,b) { return combine(a,b) }")
+        .unwrap();
+    for n in [
+        0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32, 63, 64, 255, 256, 4095, 65535, 262144, 0,
+    ] {
+        let text = "\u{feff}é\0😀".repeat(n);
+        for (a, b) in [
+            ("", text.as_str()),
+            (text.as_str(), ""),
+            ("a", text.as_str()),
+        ] {
+            let expected = format!("{b}{a}");
+            assert_eq!(
+                js.call("transfer", [a, b])
+                    .unwrap_or_else(|e| panic!("{}+{} bytes: {e}", a.len(), b.len()))
+                    .as_str(),
+                Some(expected.as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn wire_copy_ignores_shadowed_typed_array_metadata() {
+    let mut js = crate::runtime_builder()
+        .with_fn("same", |a: String| a)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        for (const name of ["byteLength","byteOffset","buffer"]) {
+          Object.defineProperty(Uint8Array.prototype, name, {
+            get() { throw new Error("shadowed " + name); }
+          });
+        }
+        function transfer() { return same("é😀"); }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        js.call("transfer", [] as [JsValue; 0]).unwrap().as_str(),
+        Some("é😀")
+    );
+}
+
+#[test]
+fn native_entry_and_callback_fallback_ignore_inherited_codec_metadata() {
+    let mut js = crate::runtime_builder()
+        .with_fn("pass", |value: JsValue| value)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        function unexpected() { throw new Error("accessed inherited codec state"); }
+        for (const key of ["nodes", "stringBytes", "active", "bytes", "view", "offset"])
+            Object.defineProperty(Object.prototype, key, {get: unexpected, set: unexpected});
+        for (const key of ["length", "byteLength", "buffer", "byteOffset"])
+            Object.defineProperty(Uint8Array.prototype, key, {get: unexpected});
+        function roundTrip(values) {
+            let reads = 0;
+            const result = pass({ get list() { ++reads; return values; }, text: "é😀" });
+            if (reads !== 1 || result.text !== "é😀") throw "snapshot changed";
+            return result.list;
+        }
+    "#,
+    )
+    .unwrap();
+    // Cross both sides of the native reader's container bound. The getter
+    // also forces the general writer even for the short list.
+    for count in [1, 512, 513] {
+        let input = JsValue::Array(vec![JsValue::Number(12.5); count].into());
+        assert_eq!(js.call("roundTrip", [input.clone()]).unwrap(), input);
+    }
+}
+
+#[test]
+fn native_entry_exception_classification_survives_throwing_prototype_checks() {
+    let mut js = crate::runtime_builder().build().unwrap();
+    js.exec(
+        r#"
+        function revoked() {
+            const p = Proxy.revocable({}, {});
+            p.revoke();
+            throw p.proxy;
+        }
+        function trapping() {
+            throw new Proxy({}, {getPrototypeOf() { throw "inspection failed"; }});
+        }
+        "#,
+    )
+    .unwrap();
+    for name in ["revoked", "trapping"] {
+        let error = js.call(name, [] as [JsValue; 0]).unwrap_err();
+        assert_eq!(error.kind(), JsErrorKind::Throw);
+        assert_eq!(js.eval("1+1").unwrap(), JsValue::Number(2.));
+    }
+}
+
+#[test]
+fn wire_buffer_survives_spill_and_post_return_reuse() {
+    let mut js = crate::runtime_builder()
+        .with_fn("size", |x: String| x.len() as f64)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+      function exercise(n) {
+        const input = "x".repeat(n);
+        for (let i = 0; i < 4; ++i) {
+          if (size(input) !== n) throw "corrupt input";
+        }
+        return input;
+      }
+    "#,
+    )
+    .unwrap();
+    // A one-string callback has ten header bytes. Exercise exact fit,
+    // a one-byte spill and repeated reuse after post-return.
+    for n in [4085_usize, 4086, 4087, 0, 16384, 4086, 1] {
+        let result = js.call("exercise", [n as f64]).unwrap();
+        assert_eq!(result.as_str().unwrap(), "x".repeat(n));
+    }
+}
+
+#[test]
+fn scalar_callbacks_keep_special_values_and_errors() {
+    let mut js = crate::runtime_builder()
+        .with_fn("pass", |x: f64| x)
+        .with_fn("nothing", || JsValue::Undefined)
+        .with_fn("nil", || JsValue::Null)
+        .with_fn("no", || false)
+        .with_fn("fail", || -> Result<bool, JsError> {
+            Err(JsError::throw("callback error"))
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        js.eval(
+            r#"
+        [0, -0, NaN, Infinity, -Infinity, 1.25, Number.MIN_VALUE].every(n => Object.is(pass(n), n))
+        && nothing() === undefined && nil() === null && no() === false
+        && nothing.length === 0 && nothing(Symbol(), 1n) === undefined
+        && pass(1, Symbol()) === 1
+    "#
+        )
+        .unwrap(),
+        JsValue::Bool(true)
+    );
+    assert!(
+        js.eval("fail()")
+            .unwrap_err()
+            .to_string()
+            .contains("callback error")
+    );
+    assert_eq!(js.eval("pass(3)").unwrap().as_f64(), Some(3.));
+}
+
+#[test]
+fn callback_contract_preserves_fresh_errors_and_caller_stacks() {
+    let mut js = crate::runtime_builder()
+        .with_fn("fail", || -> Result<bool, JsError> {
+            Err(JsError::throw("oops"))
+        })
+        .with_fn("typed", |n: f64| n)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        const OriginalError = Error, OriginalTypeError = TypeError;
+        Error = TypeError = () => { throw "mutable global used"; };
+        function caller(fn) {
+            try { fn(); } catch (e) { return e; }
+            throw "missing exception";
+        }
+        const first = caller(fail);
+        first.message = "mutated";
+        const second = caller(fail), type = caller(typed);
+        if (first === second || second.constructor !== OriginalError ||
+            second.message !== "fail: oops" || !second.stack.includes("caller") ||
+            type.constructor !== OriginalTypeError || !type.stack.includes("caller")) {
+            throw "callback exception contract";
+        }
+    "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn callback_contract_keeps_distinct_failures_and_exact_ascii_boundaries() {
+    let mut js = crate::runtime_builder()
+        .with_fn("fail", |text: String| -> Result<bool, JsError> {
+            Err(JsError::throw(text))
+        })
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        function receive(text) {
+            try { fail(text); } catch (e) { return e; }
+            throw "missing callback failure";
+        }
+        for (const n of [0, 9, 10, 11, 57, 58, 59, 64, 65]) {
+            const text = "x".repeat(n);
+            const first = receive(text);
+            const second = receive(text);
+            first.message = "changed";
+            if (second === first || second.message !== "fail: " + text ||
+                second.fileName !== first.fileName || second.lineNumber !== first.lineNumber ||
+                second.columnNumber !== first.columnNumber || !second.stack.includes("receive"))
+                throw "error identity or location";
+        }
+        const retained = receive("a\0b");
+        for (let i = 0; i < 1000; ++i) {
+            const e = receive("bad\0" + i);
+            if (e.message !== "fail: bad\0" + i) throw "stale failure";
+        }
+        if (retained.message !== "fail: a\0b") throw "lost message";
+    "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn native_entry_contract_switches_between_inline_and_vector_arguments() {
+    let mut js = crate::runtime_builder().build().unwrap();
+    js.exec(
+        r#"
+        function args(a, b, c) {
+            "use strict";
+            if (this !== globalThis || a !== arguments[0] ||
+                b !== arguments[1] || c !== arguments[2]) {
+                throw "receiver or formal argument mismatch";
+            }
+            return Array.from(arguments);
+        }
+    "#,
+    )
+    .unwrap();
+    for count in [0, 1, 2, 3, 64, 65, 2, 1, 0] {
+        let input: Vec<JsValue> = (0..count)
+            .map(|i| JsValue::from(format!("argument-{i}\0😀")))
+            .collect();
+        let actual = js.call("args", input.clone()).unwrap();
+        assert_eq!(actual, JsValue::Array(input.into()));
+    }
+}
+
+#[test]
+fn callback_contract_short_string_boundaries() {
+    let mut js = crate::runtime_builder()
+        .with_fn("copy", |s: String| s)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        function bounce(value) { return copy(value); }
+        for (const n of [0,1,7,8,9,15,16,17,31,32,63,64,65]) {
+            const s = "x".repeat(n);
+            if (copy(s) !== s) throw "ascii";
+            for (let i=0; i<=n; ++i) {
+                for (const c of ["\0", "\x7f", "\x80", "é", "語", "😀"]) {
+                    const value = s.slice(0,i) + c + s.slice(i);
+                    if (copy(value) !== value) throw "wrong string";
+                }
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65] {
+        let s = "a".repeat(n);
+        assert_eq!(
+            js.call("bounce", [s.as_str()]).unwrap().as_str(),
+            Some(s.as_str())
+        );
+    }
+}
+
+#[test]
+fn callback_contract_preserves_error_text_and_recovers_between_calls() {
+    let mut js = crate::runtime_builder()
+        .with_fn("fail", |s: String| -> Result<bool, JsError> {
+            Err(JsError::throw(s))
+        })
+        .with_fn("pass", |s: String| s)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        const messages = ["\uFEFFbad\0😀", "a".repeat(4086) + "😀", "b".repeat(4087) + "😀"];
+        for (let i = 0; i < 30; ++i) {
+            const s = messages[i % 3];
+            const expected = "fail: " + (i % 3 === 2 ? s.slice(0, -2) + "… (truncated)" : s);
+            let caught = false;
+            try { fail(pass(s)); } catch (e) {
+                caught = e.constructor === Error && pass(e.message) === expected;
+            }
+            if (!caught) throw "wrong error text";
+        }
+    "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn substring_and_iteration_preserve_js_semantics() {
+    for builder in [
+        crate::runtime_builder(),
+        crate::runtime_builder().without_loop_iteration_limit(),
+    ] {
+        let mut js = builder.build().unwrap();
+        assert_eq!(
+            js.eval(include_str!("substring-and-iteration.js")).unwrap(),
+            JsValue::Bool(true)
+        );
+    }
+}
+
+#[test]
+fn native_callbacks_keep_construction_arity_and_identity() {
+    let mut js = crate::runtime_builder()
+        .with_fn("pair", |x: JsValue, y: JsValue| {
+            JsValue::Array(vec![x, y].into())
+        })
+        .with_fn("inc", |n: f64| n + 1.)
+        .with_fn("nargs", |args: rama_js::JsArgs| args.len() as f64)
+        .with_fn("sum3", |x: f64, y: f64, z: f64| x + y + z)
+        .build()
+        .unwrap();
+    assert_eq!(
+        js.eval(
+            r#"
+        (() => {
+          if (sum3.length !== 3 || sum3(1,2,3,Symbol()) !== 6 ||
+              nargs.length !== 0 || nargs() !== 0 || nargs(1,{},3) !== 3) return false;
+          for (const n of [1,11,12,13,48]) {
+            if (nargs(...Array(n).fill(42)) !== n) return false;
+          }
+          class Sub extends inc {}
+          const child = new Sub(2);
+          if (!(child instanceof Sub && child instanceof inc) ||
+              inc.prototype.constructor !== inc || inc.length !== 1 ||
+              pair.length !== 2 || inc.bind(null, 4)() !== 5) return false;
+          Object.defineProperty(inc, "length", {value: 9});
+          if (inc(2, Symbol()) !== 3 || new Proxy(inc, {})(3) !== 4) return false;
+          const values = [null, true, false, undefined, -0, NaN, 1.25, Infinity,
+                          "é", "😀", "\0", "\uFEFFx", "語".repeat(165), "x".repeat(512)];
+          for (const a of values) {
+            for (const b of values) {
+              const [x,y] = pair(a,b);
+              if (!Object.is(x, a) || !Object.is(y, b)) return false;
+            }
+          }
+          return true;
+        })()
+        "#
+        )
+        .unwrap(),
+        JsValue::Bool(true)
+    );
+}
+
+#[test]
+fn native_callbacks_return_copied_strings_and_run_once_on_errors() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut js = crate::runtime_builder()
+        .with_fn("copy", move |s: String| -> Result<String, JsError> {
+            seen.fetch_add(1, Ordering::SeqCst);
+            if s == "fail" {
+                return Err(JsError::throw("a callback error".repeat(100)));
+            }
+            Ok(s)
+        })
+        .with_fn("pass", |x: JsValue| x)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        const sizes = [0,1,10,11,12,16,167,168,501,502,503,4096,65536];
+        let saved = [];
+        for (const n of sizes) {
+            const s = "x".repeat(n);
+            saved.push(copy(s));
+            if (copy("語".repeat(n)) !== "語".repeat(n)) throw "wrong utf8";
+        }
+        let caught = false;
+        try { copy("fail"); } catch (e) { caught = e.message.includes("callback error"); }
+        if (!caught || copy("\uFEFF\0😀\ud800") !== "\uFEFF\0😀\uFFFD") throw "lost data";
+        let reads = 0;
+        const obj = pass({ get key() { ++reads; return copy("nested"); } });
+        if (obj.key !== "nested" || reads !== 1 ||
+            saved.some((s, i) => s !== "x".repeat(sizes[i]))) throw "lost ownership";
+    "#,
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 29);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn native_callback_panic_poisons_the_store() {
+    let mut js = crate::runtime_builder()
+        .with_fn("explode", || -> bool {
+            std::panic::resume_unwind(Box::new("host panic"))
+        })
+        .build()
+        .unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| js.exec("explode()")));
+    caught.unwrap_err();
+    assert!(js.is_poisoned());
+    assert_eq!(js.exec("1").unwrap_err().kind(), JsErrorKind::Setup);
+}
+
+#[test]
+fn native_entry_contract_reuses_keys_and_buffers_without_reusing_bindings() {
+    let mut js = crate::runtime_builder().build().unwrap();
+    for length in [0, 1, 63, 64, 65, 255, 256, 257, 64] {
+        let name = "f".repeat(length);
+        js.exec(format!("globalThis['{name}'] = x => x")).unwrap();
+        assert!(js.has_global_fn(&name).unwrap());
+        for size in [0, 245, 246, 247, 8192, 1] {
+            let value = "z".repeat(size);
+            let result = js.call(&name, [value.as_str()]).unwrap();
+            assert_eq!(result.as_str(), Some(value.as_str()));
+        }
+        js.exec(format!("globalThis['{name}'] = () => 'new'"))
+            .unwrap();
+        assert_eq!(js.call(&name, [0.0]).unwrap().as_str(), Some("new"));
+        js.exec(format!("delete globalThis['{name}']")).unwrap();
+        assert!(!js.has_global_fn(&name).unwrap());
+    }
+    js.exec(r#"globalThis["a\0b"] = () => 1; globalThis["a\0c"] = () => 2;"#)
+        .unwrap();
+    for (name, n) in [("a\0b", 1.), ("a\0c", 2.), ("a\0b", 1.)] {
+        assert_eq!(js.call(name, [0.0]).unwrap().as_f64(), Some(n));
+    }
+}
+
+#[test]
+fn native_entry_does_not_replay_side_effects_or_cache_bindings() {
+    let mut js = crate::runtime_builder()
+        .with_fn("pass", |x: JsValue| x)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        let events = "";
+        function changing() {
+            events += "c";
+            globalThis.changing = () => 99;
+            const inner = { get n() { events += "n"; return 3 } };
+            return {
+                inner,
+                get other() { events += "o"; return pass({ get x() { events += "x"; return 4 } }) },
+                tail: new Proxy({ key: true }, {
+                    ownKeys(t) { events += "k"; return Reflect.ownKeys(t) },
+                    get(t,k) { events += "g"; return t[k] }
+                })
+            };
+        }
+        globalThis["\0😀"] = function() { return this === globalThis };
+        function throws() {
+            events += "t";
+            throw { value: [1, null, "é"] };
+        }
+    "#,
+    )
+    .unwrap();
+    let first = js.call("changing", [] as [JsValue; 0]).unwrap();
+    let expected = js
+        .eval("({inner:{n:3}, other:{x:4}, tail:{key:true}})")
+        .unwrap();
+    assert_eq!(first, expected);
+    assert_eq!(
+        js.call("changing", [] as [JsValue; 0]).unwrap().as_f64(),
+        Some(99.)
+    );
+    assert!(js.has_global_fn("\0😀").unwrap());
+    assert_eq!(
+        js.call("\0😀", [] as [JsValue; 0]).unwrap(),
+        JsValue::Bool(true)
+    );
+    let err = js.call("throws", [] as [JsValue; 0]).unwrap_err();
+    assert_eq!(err.kind(), JsErrorKind::Throw);
+    assert_eq!(js.eval("events").unwrap().as_str(), Some("coxnkgt"));
+}
+
+#[test]
+fn native_entry_structures_keep_own_data_and_fallback_boundaries() {
+    let mut js = crate::runtime_builder()
+        .with_fn("pass", |x: JsValue| x)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        function identity(o) { return o; }
+        function wrap(o) { return pass(o); }
+        function count(...values) { return values.length; }
+        function hole() {
+            const a = [1,,3];
+            Object.setPrototypeOf(a, { get 1() { return 2 } });
+            return a;
+        }
+        function data() {
+            const o = Object.create(null);
+            o["__proto__"] = "own";
+            o["\0😀"] = [true, false, undefined, -0, null];
+            Object.defineProperty(o, "hidden", {value:"visible"});
+            o[Symbol()] = 42;
+            o.skipped = () => 1;
+            return o;
+        }
+    "#,
+    )
+    .unwrap();
+    let value = js.call("data", [] as [JsValue; 0]).unwrap();
+    assert_eq!(
+        value,
+        js.eval(
+            r#"({["__proto__"]:"own",["\0😀"]:[true,false,undefined,-0,null],hidden:"visible"})"#
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        js.call("hole", [] as [JsValue; 0]).unwrap(),
+        js.eval("[1,2,3]").unwrap()
+    );
+    for name in ["identity", "wrap"] {
+        assert_eq!(js.call(name, [value.clone()]).unwrap(), value);
+        for n in [0, 1, 7, 8, 9, 16] {
+            let item = js
+                .eval(format!("{}0{}", "[".repeat(n), "]".repeat(n)))
+                .unwrap();
+            assert_eq!(js.call(name, [item.clone()]).unwrap(), item);
+        }
+        for n in [511, 512, 513, 2042, 2043, 2044, 4096] {
+            let s = "x".repeat(n);
+            assert_eq!(
+                js.call(name, [s.as_str()]).unwrap().as_str(),
+                Some(s.as_str())
+            );
+        }
+    }
+    for n in [0, 1, 63, 64, 65, 512, 513] {
+        let args = vec![JsValue::Null; n];
+        assert_eq!(js.call("count", args).unwrap().as_f64(), Some(n as f64));
+    }
+}
+
+#[test]
+fn native_entry_enforces_budgets_even_for_omitted_keys() {
+    let mut js = crate::runtime_builder()
+        .with_snapshot_limits(
+            JsSnapshotLimits::default()
+                .with_max_nodes(3)
+                .with_max_string_bytes(5),
+        )
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        function exact(){return {a:"😀", [Symbol()]:42}}
+        function extra(){return {a:"😀", [Symbol()]:42, skip(){}}}
+        function bytes(){return {aa:"😀"}}
+        function cycle(){const x={}; x.self=x; return x}
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        js.call("exact", [] as [JsValue; 0]).unwrap(),
+        js.eval("({a:'😀'})").unwrap()
+    );
+    for name in ["extra", "bytes"] {
+        assert_eq!(
+            js.call(name, [] as [JsValue; 0]).unwrap_err().kind(),
+            JsErrorKind::LimitExceeded
+        );
+    }
+    assert_eq!(
+        js.call("cycle", [] as [JsValue; 0]).unwrap_err().kind(),
+        JsErrorKind::Conversion
+    );
+}
+
+#[test]
+fn native_entry_and_large_fallback_do_not_call_inherited_setters() {
+    let mut js = crate::runtime_builder()
+        .with_fn("pass", |x: JsValue| x)
+        .build()
+        .unwrap();
+    js.exec(
+        r#"
+        let hits = 0;
+        function verify(xs) {
+            const out = pass(xs);
+            return out[0] + out[out.length - 1];
+        }
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true, set() { ++hits; }
+        });
+        Object.defineProperty(Object.prototype, "get", {
+            configurable: true, value: () => { ++hits; }
+        });
+    "#,
+    )
+    .unwrap();
+    for n in [1, 128, 512, 513] {
+        let input = JsValue::Array(vec![JsValue::from(7.); n].into());
+        assert_eq!(js.call("verify", [input]).unwrap().as_f64(), Some(14.));
+    }
+    assert_eq!(js.eval("hits").unwrap().as_f64(), Some(0.));
 }

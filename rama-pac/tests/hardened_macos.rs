@@ -35,6 +35,15 @@ fn hardened_runtime_without_executable_memory_entitlements() {
         assert_eq!(result, 0);
         assert_ne!(status & 0x0001_0000, 0, "CS_RUNTIME must be set");
 
+        #[cfg(feature = "js-cranelift")]
+        assert_eq!(
+            rama_js::JsRuntime::builder()
+                .with_backend(rama_js::JsBackend::Cranelift)
+                .warm_up()
+                .unwrap_err()
+                .kind(),
+            rama_js::JsErrorKind::Setup
+        );
         let error = rama_js::JsRuntime::warm_up().unwrap_err();
         assert_eq!(error.kind(), rama_js::JsErrorKind::Setup);
         assert!(

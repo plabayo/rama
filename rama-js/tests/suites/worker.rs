@@ -298,6 +298,140 @@ async fn replacement_worker_does_not_inherit_globals() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_contract_survives_stale_wakes_and_idle_bursts() {
+    for capacity in [0, 1, 16] {
+        for scope in [None, Some(Scope::new())] {
+            let worker = JsWorker::builder()
+                .maybe_with_scope(scope.clone())
+                .with_queue_capacity(capacity)
+                .spawn(crate::runtime_builder())
+                .unwrap();
+            let thread = worker.run(|_| Ok(std::thread::current())).await.unwrap();
+            tokio::time::timeout(TEST_WATCHDOG, async {
+                for _ in 0..8 {
+                    // Both an empty inbox wake and a token left by a job
+                    // must be harmless. Neither one signifies a new job.
+                    thread.unpark();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let count = Arc::new(AtomicUsize::new(0));
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for _ in 0..32 {
+                        let worker = worker.clone();
+                        let count = count.clone();
+                        tasks.spawn(async move {
+                            worker
+                                .run(move |_| {
+                                    std::thread::current().unpark();
+                                    count.fetch_add(1, Ordering::Relaxed);
+                                    Ok(std::thread::current().id())
+                                })
+                                .await
+                        });
+                    }
+                    while let Some(answer) = tasks.join_next().await {
+                        assert_eq!(answer.unwrap().unwrap(), thread.id());
+                    }
+                    assert_eq!(count.load(Ordering::Relaxed), 32);
+                }
+            })
+            .await
+            .unwrap();
+            if let Some(scope) = scope {
+                scope.cancel(Cause::Owner);
+                tokio::time::timeout(TEST_WATCHDOG, scope.join())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    worker.eval("1").await.unwrap_err().kind(),
+                    JsErrorKind::Setup
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dispatch_contract_death_releases_accepted_and_waiting_jobs() {
+    for capacity in [0, 1, 4] {
+        let gate = WorkerGate::default();
+        let worker = JsWorker::builder()
+            .with_queue_capacity(capacity)
+            .spawn(crate::runtime_builder())
+            .unwrap();
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let active = worker.clone();
+        let block = gate.clone();
+        let first = tokio::spawn(async move {
+            active
+                .run(move |_| -> Result<(), rama_js::JsError> {
+                    let _sent = started.send(());
+                    block.block();
+                    panic!("worker panic with a backlog")
+                })
+                .await
+        });
+        wait.await.unwrap();
+        let mut pending = Vec::new();
+        for _ in 0..capacity + 2 {
+            let mut job = Box::pin(worker.run(|_| Ok(())));
+            poll_pending(job.as_mut());
+            pending.push(job);
+        }
+        gate.release();
+        tokio::time::timeout(TEST_WATCHDOG, async {
+            assert_eq!(first.await.unwrap().unwrap_err().kind(), JsErrorKind::Setup);
+            for job in pending {
+                assert_eq!(job.await.unwrap_err().kind(), JsErrorKind::Setup);
+            }
+            assert_eq!(
+                worker.eval("1").await.unwrap_err().kind(),
+                JsErrorKind::Setup
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dispatch_contract_rendezvous_cancellation_and_reuse() {
+    let worker = JsWorker::builder()
+        .with_queue_capacity(0)
+        .spawn(crate::runtime_builder())
+        .unwrap();
+    let (started, wait) = tokio::sync::oneshot::channel();
+    let gate = WorkerGate::default();
+    let block = gate.clone();
+    let active = worker.clone();
+    let first = tokio::spawn(async move {
+        active
+            .run(move |_| {
+                let _sent = started.send(());
+                block.block();
+                Ok(())
+            })
+            .await
+    });
+    wait.await.unwrap();
+    let mut cancelled = Box::pin(worker.eval("globalThis.leaked = true"));
+    poll_pending(cancelled.as_mut());
+    drop(cancelled);
+    gate.release();
+    first.await.unwrap().unwrap();
+    tokio::time::timeout(TEST_WATCHDOG, async {
+        for _ in 0..8 {
+            assert_eq!(
+                worker.eval("typeof leaked").await.unwrap().as_str(),
+                Some("undefined")
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn panicking_host_fn_kills_the_worker_loudly() {
     let worker =
@@ -410,6 +544,39 @@ async fn scoped_worker_requires_tokio_runtime() {
     .unwrap();
     assert_eq!(err.kind(), JsErrorKind::Setup);
     assert!(err.message().contains("tokio runtime"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn scoped_worker_deadline_wakes_an_idle_worker() {
+    // Don't charge a cold compilation against this test's scope.
+    let builder = crate::runtime_builder();
+    builder.warm_up().unwrap();
+    let scope = Scope::new().with_timeout(Duration::from_secs(2));
+    let (guard, exited) = tokio::sync::oneshot::channel::<()>();
+    let worker = JsWorker::builder()
+        .with_scope(scope.clone())
+        .with_thread_guard(Arc::new(guard))
+        .spawn(builder)
+        .unwrap();
+    worker
+        .run(|_| {
+            tokio::runtime::Handle::try_current().unwrap_err();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Keep the sender open. No scope observer, job or explicit cancellation
+    // should be needed to wake the parked thread when its deadline fires.
+    tokio::time::timeout(TEST_WATCHDOG, exited)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(scope.is_cancelled());
+    assert_eq!(
+        worker.eval("1").await.unwrap_err().kind(),
+        JsErrorKind::Setup
+    );
 }
 
 #[tokio::test]

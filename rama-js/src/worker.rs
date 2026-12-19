@@ -1,10 +1,11 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use rama_core::graceful::Scope;
+use rama_core::graceful::{Cancelled, Scope};
 use rama_core::telemetry::tracing;
 use rama_utils::macros::generate_set_and_with;
 
@@ -14,32 +15,44 @@ use crate::value::JsValue;
 
 const WORKER_STACK_SIZE: usize = rama_utils::octets::mib(4);
 
-type JobFn = Box<dyn FnOnce(&mut JsRuntime) + Send>;
+// Only the dedicated worker waits here. The queue retains the waker
+// when empty. An unpark between poll_recv and park leaves a token, and
+// a stale token or spurious wake just causes another poll. Never run
+// user code between a pending poll and parking.
+struct WorkerWake(std::thread::Thread);
 
-struct Job {
-    state: Arc<JobState>,
-    run: JobFn,
-}
+impl Wake for WorkerWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
 
-impl Job {
-    fn execute(self, runtime: &mut JsRuntime) {
-        if self
-            .state
-            .status
-            .compare_exchange(JOB_QUEUED, JOB_RUNNING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            // A caller whose timeout elapsed while this job was still queued
-            // cancels it. In particular, no abandoned caller can leave a
-            // delayed state mutation behind.
-            debug_assert_eq!(self.state.status.load(Ordering::Acquire), JOB_CANCELLED);
-            return;
-        }
-
-        let _completion = JobCompletion(&self.state);
-        (self.run)(runtime);
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
     }
 }
+
+fn receive(
+    inbox: &mut tokio::sync::mpsc::Receiver<Job>,
+    wake: &Waker,
+    mut stop: Option<&mut Cancelled>,
+) -> Option<Job> {
+    let mut cx = Context::from_waker(wake);
+    loop {
+        // Check shutdown first even under sustained load. Both the
+        // scope and the channel wake this same dedicated thread.
+        if let Some(stop) = stop.as_deref_mut()
+            && std::pin::Pin::new(stop).poll(&mut cx).is_ready()
+        {
+            return None;
+        }
+        match inbox.poll_recv(&mut cx) {
+            Poll::Ready(job) => return job,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut JsRuntime) + Send>;
 
 struct JobCompletion<'a>(&'a JobState);
 
@@ -60,6 +73,23 @@ impl JobState {
         }
     }
 
+    fn execute(&self, run: impl FnOnce()) {
+        if self
+            .status
+            .compare_exchange(JOB_QUEUED, JOB_RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // A caller whose timeout elapsed while this job was still queued
+            // cancels it. In particular, no abandoned caller can leave a
+            // delayed state mutation behind.
+            debug_assert_eq!(self.status.load(Ordering::Acquire), JOB_CANCELLED);
+            return;
+        }
+
+        let _completion = JobCompletion(self);
+        run();
+    }
+
     fn cancel_if_queued(&self) -> bool {
         self.status
             .compare_exchange(
@@ -76,11 +106,15 @@ impl JobState {
     }
 }
 
-struct CancelQueuedJob(Arc<JobState>);
+struct CancelQueuedJob<'a>(&'a JobState);
 
-impl Drop for CancelQueuedJob {
+impl Drop for CancelQueuedJob<'_> {
     fn drop(&mut self) {
-        self.0.cancel_if_queued();
+        // Jobs never transition back to queued. Avoid writing to the
+        // worker's cache line on the usual completed reply path.
+        if self.0.status.load(Ordering::Acquire) == JOB_QUEUED {
+            self.0.cancel_if_queued();
+        }
     }
 }
 
@@ -117,21 +151,23 @@ const JOB_CANCELLED: u8 = 3;
 /// than continuing on a runtime in unknown state).
 #[derive(Clone)]
 pub struct JsWorker {
-    jobs: flume::Sender<Job>,
-    // closes when the worker thread exits: jobs racing into the dying
-    // queue would otherwise leave their callers waiting forever
-    death: tokio::sync::watch::Receiver<()>,
+    inner: Arc<WorkerInner>,
+}
+
+struct WorkerInner {
+    jobs: tokio::sync::mpsc::Sender<Job>,
+    handoff: Option<Arc<tokio::sync::Semaphore>>,
     timeout: Option<Duration>,
     // The exact running job that exceeded its timeout. Tracking the job,
     // rather than a shared progress counter, makes timeout/completion races
     // and concurrent queued timeouts unambiguous.
-    stuck: Arc<Mutex<Option<Arc<JobState>>>>,
+    stuck: Mutex<Option<Arc<JobState>>>,
 }
 
 impl fmt::Debug for JsWorker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JsWorker")
-            .field("timeout", &self.timeout)
+            .field("timeout", &self.inner.timeout)
             .field("abandoned", &self.is_abandoned())
             .finish_non_exhaustive()
     }
@@ -231,32 +267,25 @@ impl JsWorkerBuilder {
     /// Spawn a worker thread owning a fresh [`JsRuntime`]
     /// built from the given builder.
     pub fn spawn(self, runtime: JsRuntimeBuilder) -> Result<JsWorker, JsError> {
-        let (jobs, inbox) = flume::bounded::<Job>(self.queue_capacity);
-        let (ready, built) = flume::bounded(1);
-        let (death_tx, death) = tokio::sync::watch::channel(());
-
-        let ctrl = match &self.scope {
-            Some(scope) => {
-                let handle = tokio::runtime::Handle::try_current().map_err(|_e| {
-                    JsError::new(
-                        JsErrorKind::Setup,
-                        "a scoped js worker requires an ambient tokio runtime",
-                    )
-                })?;
-                let (ctrl_tx, ctrl_rx) = flume::bounded::<()>(1);
-                let weak = scope.clone_weak();
-                let mut death = death.clone();
-                handle.spawn(async move {
-                    tokio::select! {
-                        _ = weak.cancelled() => {
-                            let _sent = ctrl_tx.send_async(()).await;
-                        }
-                        _ = death.changed() => {}
-                    }
-                });
-                Some(ctrl_rx)
-            }
-            None => None,
+        let capacity = self
+            .queue_capacity
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let (jobs, mut inbox) = tokio::sync::mpsc::channel::<Job>(capacity);
+        // A zero-capacity queue can only accept work when the worker
+        // is ready to receive it. The single channel slot carries that job.
+        let handoff = (self.queue_capacity == 0).then(|| Arc::new(tokio::sync::Semaphore::new(0)));
+        let receiver_ready = handoff.clone();
+        let (ready, built) = std::sync::mpsc::sync_channel(1);
+        let ctrl = if let Some(scope) = &self.scope {
+            let handle = tokio::runtime::Handle::try_current().map_err(|_e| {
+                JsError::new(
+                    JsErrorKind::Setup,
+                    "a scoped js worker requires an ambient tokio runtime",
+                )
+            })?;
+            Some((handle, scope.cancelled()))
+        } else {
+            None
         };
         let scope = self.scope;
         let thread_guard = self.thread_guard;
@@ -264,10 +293,6 @@ impl JsWorkerBuilder {
             .name("rama-js-worker".to_owned())
             .stack_size(WORKER_STACK_SIZE)
             .spawn(move || {
-                // both dropped when the thread exits, even by panic unwind:
-                // the death watch resolves waiting callers, the scope
-                // lets a pending drain complete
-                let _death_tx = death_tx;
                 let _scope = scope;
                 let _thread_guard = thread_guard;
 
@@ -281,38 +306,34 @@ impl JsWorkerBuilder {
                         return;
                     }
                 };
+                let mut ctrl = ctrl;
+                let wake = Waker::from(Arc::new(WorkerWake(std::thread::current())));
                 loop {
-                    let next = match &ctrl {
-                        Some(ctrl) => flume::Selector::new()
-                            .recv(&inbox, |job| job.ok())
-                            .recv(ctrl, |_stop| None)
-                            .wait(),
-                        None => inbox.recv().ok(),
-                    };
-                    match next {
-                        Some(job) => {
-                            job.execute(&mut runtime);
-                            // a poisoned runtime cannot serve further
-                            // jobs: exit fail-loud, like a panic would
-                            if runtime.is_poisoned() {
-                                return;
-                            }
+                    if let Some(slots) = &receiver_ready {
+                        slots.add_permits(1);
+                    }
+                    let next = match &mut ctrl {
+                        Some((handle, stop)) => {
+                            // A scope can arm a Tokio deadline. Enter only
+                            // while waiting so DNS and user callbacks always
+                            // run outside the runtime context.
+                            let _entered = handle.enter();
+                            receive(&mut inbox, &wake, Some(stop))
                         }
-                        None => break,
+                        None => receive(&mut inbox, &wake, None),
+                    };
+                    let Some(job) = next else { break };
+                    job(&mut runtime);
+                    if runtime.is_poisoned() {
+                        return;
                     }
                 }
-                // graceful stop: finish only the jobs accepted by the cutoff;
-                // an open-ended drain would keep admitting senders blocked on
-                // a full queue, letting a backlog extend shutdown indefinitely
-                for _ in 0..inbox.len() {
-                    match inbox.try_recv() {
-                        Ok(job) => {
-                            job.execute(&mut runtime);
-                            if runtime.is_poisoned() {
-                                return;
-                            }
-                        }
-                        Err(_) => break,
+                // Refuse new jobs before draining the accepted backlog.
+                inbox.close();
+                while let Ok(job) = inbox.try_recv() {
+                    job(&mut runtime);
+                    if runtime.is_poisoned() {
+                        return;
                     }
                 }
             })
@@ -325,10 +346,12 @@ impl JsWorkerBuilder {
 
         built.recv().map_err(|_e| worker_gone())??;
         Ok(JsWorker {
-            jobs,
-            death,
-            timeout: self.timeout,
-            stuck: Arc::new(Mutex::new(None)),
+            inner: Arc::new(WorkerInner {
+                jobs,
+                handoff,
+                timeout: self.timeout,
+                stuck: Mutex::new(None),
+            }),
         })
     }
 }
@@ -356,7 +379,7 @@ impl JsWorker {
     /// retires the worker for good, so spawn a replacement.
     #[must_use]
     pub fn is_abandoned(&self) -> bool {
-        let mut stuck = self.stuck.lock();
+        let mut stuck = self.inner.stuck.lock();
         if stuck.as_ref().is_some_and(|job| job.is_running()) {
             true
         } else {
@@ -376,61 +399,86 @@ impl JsWorker {
         F: FnOnce(&mut JsRuntime) -> Result<T, JsError> + Send + 'static,
         T: Send + 'static,
     {
+        let (reply, output) = tokio::sync::oneshot::channel();
+        let Some(limit) = self.inner.timeout else {
+            // With no timeout there is no abandonment to track. Claim
+            // the job at the receiver liveness check. A caller dropped
+            // before this point has closed the channel, so skip its work.
+            self.submit(Box::new(move |runtime| {
+                if !reply.is_closed() {
+                    let _sent = reply.send(f(runtime));
+                }
+            }))
+            .await?;
+            return output.await.map_err(|_e| worker_gone())?;
+        };
         if self.is_abandoned() {
             return Err(abandoned());
         }
 
+        // A timeout must distinguish queued, running and completed jobs
+        // even after the response channel closes.
         let state = Arc::new(JobState::queued());
-        let _cancel_queued = CancelQueuedJob(state.clone());
+        let _cancel_queued = CancelQueuedJob(&state);
         let wait = async {
-            let (reply, output) = tokio::sync::oneshot::channel();
-            self.jobs
-                .send_async(Job {
-                    state: state.clone(),
-                    run: Box::new(move |runtime| {
-                        let _sent = reply.send(f(runtime));
-                    }),
-                })
-                .await
-                .map_err(|_e| worker_gone())?;
-            let mut death = self.death.clone();
-            tokio::select! {
-                biased;
-                output = output => output.map_err(|_e| worker_gone())?,
-                _ = death.changed() => Err(worker_gone()),
-            }
+            let job = state.clone();
+            self.submit(Box::new(move |runtime| {
+                job.execute(|| {
+                    let _sent = reply.send(f(runtime));
+                });
+            }))
+            .await?;
+            output.await.map_err(|_e| worker_gone())?
         };
-        match self.timeout {
-            Some(limit) => match tokio::time::timeout(limit, wait).await {
-                Ok(result) => result,
-                Err(_elapsed) => {
-                    let message = if state.cancel_if_queued() {
-                        tracing::warn!(
-                            "js worker job exceeded its {limit:?} timeout before it began: \
+        match tokio::time::timeout(limit, wait).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                let message = if state.cancel_if_queued() {
+                    tracing::warn!(
+                        "js worker job exceeded its {limit:?} timeout before it began: \
                              cancelling the queued job"
-                        );
-                        "js worker job timed out before it began and was cancelled"
-                    } else if state.is_running() {
-                        let mut stuck = self.stuck.lock();
-                        if state.is_running() {
-                            *stuck = Some(state);
-                        }
-                        tracing::warn!(
-                            "js worker job exceeded its {limit:?} timeout while running: abandoning \
+                    );
+                    "js worker job timed out before it began and was cancelled"
+                } else if state.is_running() {
+                    let mut stuck = self.inner.stuck.lock();
+                    if state.is_running() {
+                        *stuck = Some(state.clone());
+                    }
+                    tracing::warn!(
+                        "js worker job exceeded its {limit:?} timeout while running: abandoning \
                              the worker until that job completes, its host callback cannot be interrupted"
-                        );
-                        "js worker job timed out; the worker is abandoned until that job completes"
-                    } else {
-                        // Completion and the tokio timeout may become ready in
-                        // the same poll. The timeout still wins this call, but
-                        // a completed job must not retire the worker.
-                        "js worker job timed out as it completed"
-                    };
-                    Err(JsError::new(JsErrorKind::Timeout, message))
-                }
-            },
-            None => wait.await,
+                    );
+                    "js worker job timed out; the worker is abandoned until that job completes"
+                } else {
+                    // Completion and the tokio timeout may become ready in
+                    // the same poll. The timeout still wins this call, but
+                    // a completed job must not retire the worker.
+                    "js worker job timed out as it completed"
+                };
+                Err(JsError::new(JsErrorKind::Timeout, message))
+            }
         }
+    }
+
+    async fn submit(&self, job: Job) -> Result<(), JsError> {
+        let jobs = &self.inner.jobs;
+        if let Some(slots) = &self.inner.handoff {
+            tokio::select! {
+                slot = slots.acquire() => slot.map_err(|_closed| worker_gone())?.forget(),
+                () = jobs.closed() => return Err(worker_gone()),
+            }
+        }
+        // Keep the uncontended path synchronous. This also makes
+        // claiming a rendezvous slot and submitting its job atomic
+        // with respect to cancellation of this future.
+        match jobs.try_send(job) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(job)) => {
+                jobs.send(job).await.map_err(|_closed| worker_gone())?
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Err(worker_gone()),
+        }
+        Ok(())
     }
 
     /// Evaluate a script on the worker's runtime,
@@ -483,7 +531,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_a_queued_run_future_cancels_its_job() {
+        for timeout in [None, Some(Duration::from_secs(30))] {
+            check_queued_cancellation(timeout).await;
+        }
+    }
+
+    async fn check_queued_cancellation(timeout: Option<Duration>) {
         let worker = JsWorker::builder()
+            .maybe_with_timeout(timeout)
             .with_queue_capacity(1)
             .spawn(crate::JsRuntime::builder())
             .unwrap();
@@ -515,7 +570,7 @@ mod tests {
                 .await
         });
         tokio::time::timeout(Duration::from_secs(30), async {
-            while worker.jobs.len() != 1 {
+            while worker.inner.jobs.capacity() != 0 {
                 tokio::task::yield_now().await;
             }
         })

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Winch/Pulley PAC startup and evaluation in fresh processes.
+"""Compare Winch, Cranelift and Pulley PAC startup and evaluation in fresh processes.
 
 Run from anywhere: python3 scripts/bench-pac.py --runs 3 --output /tmp/pac.json
 Only the Python standard library and Cargo are needed. Builds use bench profile.
@@ -45,15 +45,20 @@ def build(features):
     raise RuntimeError("Cargo did not report the PAC benchmark executable")
 
 
-def measure(binary, cache, mode, run):
+def measure(binary, backend, cache, mode, run):
     env = dict(os.environ)
-    env.pop("RAMA_PAC_BENCH_CACHE", None)
+    # Cold-start measurements expect the single representative row.
+    for option in ("CACHE", "SCAN", "SERIAL", "DIRECT", "DISPATCH", "SCOPED", "TASK"):
+        env.pop(f"RAMA_PAC_BENCH_{option}", None)
+    env["RAMA_PAC_BENCH_BACKEND"] = "default" if backend == "winch" else backend
     if cache is not None:
         env["RAMA_PAC_BENCH_CACHE"] = str(cache)
     result = subprocess.run([binary], cwd=ROOT, env=env, text=True,
                             stdout=subprocess.PIPE, check=True, timeout=300)
     row, = csv.DictReader(io.StringIO(result.stdout))
-    return {"backend": row["backend"], "mode": mode, "run": run,
+    if row["backend"] != backend:
+        raise RuntimeError(f"Expected {backend}, measured {row['backend']}")
+    return {"backend": backend, "mode": mode, "run": run,
             **{key: float(value) for key, value in row.items() if key != "backend"}}
 
 
@@ -73,19 +78,19 @@ def main():
     if platform.system() == "Darwin":
         metadata["cpu"] = capture("sysctl", "-n", "machdep.cpu.brand_string")
     rows = []
-    # Finish both builds before timing, then alternate backend order between
-    # repetitions to reduce bias from machine load, temperature, and ordering.
-    binaries = [build(features) for features in
-                ["js-disk-cache", "js-disk-cache,js-interpreter"]]
+    # Feature flags only make backends available. Select one explicitly
+    # per process and rotate their order between runs.
+    binary = build("js-disk-cache,js-cranelift,js-interpreter")
+    backends = ["winch", "cranelift", "pulley"]
     for run in range(1, args.runs + 1):
-        order = binaries if run % 2 else reversed(binaries)
-        for binary in order:
+        offset = (run - 1) % len(backends)
+        for backend in backends[offset:] + backends[:offset]:
             with tempfile.TemporaryDirectory(prefix="rama-pac-bench-") as cache:
                 for mode in ["disabled", "empty", "warm"]:
                     if mode == "warm" and not any(path.is_file() and path.stat().st_size
                                                   for path in Path(cache).rglob("*")):
                         raise RuntimeError("The empty-cache run did not populate its cache")
-                    row = measure(binary, None if mode == "disabled" else cache, mode, run)
+                    row = measure(binary, backend, None if mode == "disabled" else cache, mode, run)
                     rows.append(row)
                     print(f"{row['backend']} {mode} run {run}: {row['mean_us']:.1f} us/request", file=sys.stderr)
                     # Preserve every completed measurement if a later run fails.

@@ -1,0 +1,45 @@
+diff --git a/js/src/shell/js.cpp b/js/src/shell/js.cpp
+index c09a9a4c9..f847f25af 100644
+--- a/js/src/shell/js.cpp
++++ b/js/src/shell/js.cpp
+@@ -67,6 +67,7 @@
+ #endif
+ 
+ #include "jsapi.h"
++#include RAMA_TEST_ADAPTER
+ #include "jsfriendapi.h"
+ #include "jstypes.h"
+ #include "fmt/format.h"
+@@ -10153,6 +10154,20 @@ static const JSFunctionSpecWithHelp shell_functions[] = {
+ "  argument sets the source buffer. Subsequent calls without an argument\n"
+ "  then read from this buffer line by line.\n"),
+ 
++    JS_FN_HELP("configureCodec", rama::snapshot::configure, 8, 0,
++"configureCodec(...)", "Configure snapshots."),
++    JS_FN_HELP("testEntry", testEntry, 1, 0,
++"testEntry(op)", "Native entry harness."),
++    JS_FN_HELP("invokeEncoded", rama::host_call::invoke_encoded, 4, 0,
++"invokeEncoded(id, receiver, arguments, decoder)",
++"  Native encoded callback test."),
++    JS_FN_HELP("bindHost", rama::host_call::bind, 3, 0,
++"bindHost(id, n, pair)",
++"  Native callback test."),
++    JS_FN_HELP("snapshot", rama::js_engine::script_evaluator::string_snapshot, 2, 0,
++"snapshot(array, str[, str])",
++"  Test Rama snapshot encoding."),
++
+     JS_FN_HELP("print", Print, 0, 0,
+ "print([exp ...])",
+ "  Evaluate and print expressions to stdout."),
+diff --git a/js/src/shell/moz.build b/js/src/shell/moz.build
+index e8ca9e67a..da4c271f5 100644
+--- a/js/src/shell/moz.build
++++ b/js/src/shell/moz.build
+@@ -36,6 +36,7 @@ if CONFIG["FUZZING_JS_FUZZILLI"] and CONFIG["OS_ARCH"] == "Linux":
+     OS_LIBS += ["rt"]
+ 
+ DEFINES["EXPORT_JS_API"] = True
++DEFINES["RAMA_TEST_ADAPTER"] = '"RAMA_NATIVE/shell.h"'
+ 
+ LOCAL_INCLUDES += [
+     "!..",

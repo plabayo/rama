@@ -27,23 +27,28 @@
 //!
 //! # Compilation startup
 //!
-//! The embedded WebAssembly engine component is compiled once per process,
-//! with parallel compilation where the platform supports it. Applications can
-//! call [`JsRuntime::warm_up`] during startup to move that work out of a
-//! latency-sensitive first evaluation. The optional `disk-cache` feature adds
+//! The embedded WebAssembly component is compiled once per backend and
+//! fuel policy (loop limit enabled or disabled). All finite budgets share
+//! one compilation. Use [`JsRuntimeBuilder::warm_up`] on the configured
+//! builder to move that work out of a latency-sensitive first evaluation.
+//! The optional `disk-cache` feature adds
 //! `JsRuntime::warm_up_with_disk_cache`, which can reuse compiled code across
 //! process starts from an application-selected directory confined to a trusted
 //! filesystem root.
 //!
-//! # Interpreter backend
+//! # Backend selection
+//!
+//! Winch is the native default outside iOS. Enable `cranelift` and select
+//! `JsBackend::Cranelift` for optimizing native compilation when repeated
+//! evaluations justify more startup work. Both native compilers require
+//! executable memory. Each backend has its own disk-cache configuration.
 //!
 //! Enable `interpreter`, then explicitly select `JsBackend::Interpreter` with
 //! [`JsRuntimeBuilder::with_backend`] to use Wasmtime's Pulley bytecode interpreter.
 //! Enabling the feature alone, including through Cargo feature unification, keeps
 //! the default Winch backend. iOS only supports Pulley and uses it by default.
 //! Interpreted runtimes avoid executable memory and its macOS hardened-runtime
-//! entitlement. Both backends can coexist, with independent shared engines and
-//! cache configurations. JavaScript APIs and limits are the same, but interpreter
+//! entitlement. JavaScript APIs and limits are the same, but interpreter
 //! execution and initial compilation are slower.
 //!
 //! `disk-cache` remains useful with `interpreter`: Cranelift still compiles

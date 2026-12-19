@@ -252,6 +252,9 @@ impl FromStr for PacDirectives {
     /// an error, as routing on it would be a guess. Only the first
     /// [`PacDirectives::MAX_PARSED_TOKENS`] tokens are read.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "DIRECT" {
+            return Ok(Self::direct());
+        }
         let mut directives = Vec::new();
         let mut first_error = None;
         let mut tokens = s.split(';');

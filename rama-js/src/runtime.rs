@@ -24,6 +24,9 @@ pub enum JsBackend {
     #[cfg(not(target_os = "ios"))]
     #[default]
     Native,
+    /// Optimize native code for repeated evaluations at a higher startup cost.
+    #[cfg(all(not(target_os = "ios"), feature = "cranelift"))]
+    Cranelift,
     /// Compile to Pulley bytecode without executable memory.
     #[cfg(any(target_os = "ios", feature = "interpreter"))]
     #[cfg_attr(target_os = "ios", default)]
@@ -61,7 +64,7 @@ impl JsRuntime {
     /// Applications may call this during startup to keep the one-time Wasm
     /// compilation cost out of a latency-sensitive first evaluation.
     pub fn warm_up() -> Result<(), JsError> {
-        Engine::warm_up(JsBackend::default())
+        Self::builder().warm_up()
     }
 
     /// Compile and validate the private engine component using a persistent
@@ -84,11 +87,7 @@ impl JsRuntime {
         cache_root: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<(), JsError> {
-        Engine::warm_up_with_disk_cache(
-            JsBackend::default(),
-            cache_root.as_ref(),
-            cache_dir.as_ref(),
-        )
+        Self::builder().warm_up_with_disk_cache(cache_root, cache_dir)
     }
 
     /// Evaluate a single script with the default runtime configuration,
@@ -132,7 +131,9 @@ impl JsRuntime {
         I: IntoIterator<Item = V>,
         V: Into<JsValue>,
     {
-        let args: Vec<JsValue> = args.into_iter().map(Into::into).collect();
+        // Keep the common case of one or two arguments on the stack.
+        let args: rama_utils::collections::smallvec::SmallVec<[JsValue; 2]> =
+            args.into_iter().map(Into::into).collect();
         self.engine.call(name.as_ref(), &args)
     }
 
@@ -145,7 +146,8 @@ impl JsRuntime {
     }
 
     /// Returns `true` once an operation trapped inside the WebAssembly engine,
-    /// for example after exhausting fuel, time, stack, or memory. The script
+    /// for example after exhausting fuel, time, stack, or memory, or after
+    /// a host callback unwound through the engine. The script
     /// was aborted mid-execution, so every later operation
     /// fails with [`JsErrorKind::Setup`][crate::JsErrorKind::Setup].
     #[must_use]
@@ -257,8 +259,11 @@ impl JsRuntimeBuilder {
     }
 
     /// Initialize this blueprint's backend without constructing a runtime.
+    ///
+    /// Runtimes with and without a loop limit use separate compiled code.
+    /// Set the limit policy before warming up to avoid a second compilation.
     pub fn warm_up(&self) -> Result<(), JsError> {
-        Engine::warm_up(self.backend)
+        Engine::warm_up(self.backend, self.loop_iteration_limit.is_some())
     }
 
     /// Initialize this blueprint's backend with a persistent compilation cache.
@@ -273,7 +278,12 @@ impl JsRuntimeBuilder {
         cache_root: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<(), JsError> {
-        Engine::warm_up_with_disk_cache(self.backend, cache_root.as_ref(), cache_dir.as_ref())
+        Engine::warm_up_with_disk_cache(
+            self.backend,
+            self.loop_iteration_limit.is_some(),
+            cache_root.as_ref(),
+            cache_dir.as_ref(),
+        )
     }
 
     /// Default instruction-fuel budget, expressed in approximate loop
@@ -344,6 +354,18 @@ impl JsRuntimeBuilder {
             self.execution_time_limit = limit;
             self
         }
+    }
+
+    /// The execution backend selected for runtimes built from this blueprint.
+    #[must_use]
+    pub const fn backend(&self) -> JsBackend {
+        self.backend
+    }
+
+    /// Limits applied when copying values out of the JS engine.
+    #[must_use]
+    pub const fn snapshot_limits(&self) -> JsSnapshotLimits {
+        self.snapshot_limits
     }
 
     generate_set_and_with! {

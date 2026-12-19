@@ -1,0 +1,175 @@
+diff --git a/js/src/builtin/String.js b/js/src/builtin/String.js
+index 6e05cbb62..ba5ea8f7a 100644
+--- a/js/src/builtin/String.js
++++ b/js/src/builtin/String.js
+@@ -538,4 +538,15 @@ function String_substring(start, end) {
+   var len = str.length;
+ 
++  // For a primitive prefix bound there is no user coercion to run.
++  if (start === 0 && typeof end === "number") {
++    if (end >= len) {
++      return str;
++    }
++    if (!(end > 0)) {
++      return "";
++    }
++    return SubstringKernel(str, 0, end | 0);
++  }
++
+   // Step 4.
+   var intStart = ToInteger(start);
+diff --git a/js/src/vm/PortableBaselineInterpret.cpp b/js/src/vm/PortableBaselineInterpret.cpp
+index 25a9a1a9f..3813873f6 100644
+--- a/js/src/vm/PortableBaselineInterpret.cpp
++++ b/js/src/vm/PortableBaselineInterpret.cpp
+@@ -16,4 +16,5 @@
+ 
+ #include "mozilla/Maybe.h"
++#include "mozilla/WrappingOperations.h"
+ 
+ #include <algorithm>
+@@ -56,4 +57,5 @@
+ #include "vm/Opcodes.h"
+ #include "vm/PlainObject.h"
++#include "vm/SelfHosting.h"
+ #include "vm/Shape.h"
+ #include "vm/TypeofEqOperand.h"  // TypeofEqOperand
+@@ -3748,5 +3750,5 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
+         int32_t lhs = int32_t(READ_REG(lhsId.id()));
+         int32_t rhs = int32_t(READ_REG(rhsId.id()));
+-        int32_t result = lhs * rhs;
++        int32_t result = mozilla::WrappingMultiply(lhs, rhs);
+         retValue = Int32Value(result).asRawBits();
+         PREDICT_RETURN();
+@@ -6553,4 +6555,14 @@ PBIResult PortableBaselineInterpret(JSContext* cx_, State& state, Stack& stack,
+           }
+ 
++          // A numeric accumulator plus a primitive predicate result
++          // cannot concatenate or run user conversion. NumberValue
++          // preserves overflow to double and the sign rules for zero.
++          if (v1.isNumber() && v0.isBoolean()) {
++            double sum = v1.toNumber() + (v0.toBoolean() ? 1.0 : 0.0);
++            VIRTPOP();
++            VIRTSPWRITE(0, StackVal(NumberValue(sum)));
++            NEXT_IC();
++            END_OP(Add);
++          }
+           MutableHandleValue lhs = SPHANDLEMUT(1);
+           MutableHandleValue rhs = SPHANDLEMUT(0);
+@@ -7044,7 +7056,22 @@ PBIResult PortableBaselineInterpret(JSContext* cx_, State& state, Stack& stack,
+           HandleValue rval = SPHANDLE(0);
+           if (v0.isString() && v1.isString()) {
+-            PUSH_EXIT_FRAME();
+-            if (!js::StrictlyEqual(cx, lval, rval, &result)) {
+-              GOTO_ERROR();
++            // Identity and unequal lengths settle these cases without
++            // flattening a rope, allocating, or entering a VM exit frame.
++            JSString* a = v0.toString();
++            JSString* b = v1.toString();
++            if (a == b) {
++              result = true;
++            } else if (a->length() != b->length() ||
++                       (a->isAtom() && b->isAtom())) {
++              result = false;
++            } else if (a->isLinear() && b->isLinear()) {
++              // The three exclusions above are EqualChars' preconditions.
++              // Linear strings need neither flattening nor a GC frame.
++              result = EqualChars(&a->asLinear(), &b->asLinear());
++            } else {
++              PUSH_EXIT_FRAME();
++              if (!js::StrictlyEqual(cx, lval, rval, &result)) {
++                GOTO_ERROR();
++              }
+             }
+           } else {
+@@ -7350,4 +7377,16 @@ PBIResult PortableBaselineInterpret(JSContext* cx_, State& state, Stack& stack,
+       CASE(GetBoundName) {
+         static_assert(JSOpLength_GetProp == JSOpLength_GetBoundName);
++        // Primitive strings have an immutable own length in UTF-16 units.
++        // Objects (including boxed strings) still go through the property IC.
++        if (HybridICs && JSOp(*pc) == JSOp::GetProp &&
++            VIRTSP(0).asValue().isString() &&
++            frame->script()->getName(pc) ==
++                ctx.frameMgr.cxForLocalUseOnly()->names().length) {
++          static_assert(JS::MaxStringLength <= INT32_MAX);
++          int32_t length = VIRTSP(0).asValue().toString()->length();
++          VIRTSPWRITE(0, StackVal(Int32Value(length)));
++          NEXT_IC();
++          END_OP(GetProp);
++        }
+         IC_POP_ARG(0);
+         IC_ZERO_ARG(1);
+@@ -7581,4 +7620,18 @@ PBIResult PortableBaselineInterpret(JSContext* cx_, State& state, Stack& stack,
+         Value v = IteratorMore(&VIRTSP(0).asValue().toObject());
+         VIRTPUSH(StackVal(v));
++#ifndef TRACE_INTERP
++        // ForInEmitter tests the sentinel with IsNoIter; JumpIfTrue.
++        // On a live key the branch falls through. Leave the key on the
++        // stack and consume the branch IC just as JumpIfTrue would.
++        if (!Specialized && !frame->isDebuggee() &&
++            !v.isMagic(JS_NO_ITER_VALUE) &&
++            JSOp(pc[JSOpLength_MoreIter]) == JSOp::IsNoIter &&
++            JSOp(pc[JSOpLength_MoreIter + JSOpLength_IsNoIter]) ==
++                JSOp::JumpIfTrue) {
++          NEXT_IC();
++          ADVANCE_AND_DISPATCH(JSOpLength_MoreIter + JSOpLength_IsNoIter +
++                               JSOpLength_JumpIfTrue);
++        }
++#endif
+         END_OP(MoreIter);
+       }
+@@ -7880,4 +7933,41 @@ PBIResult PortableBaselineInterpret(JSContext* cx_, State& state, Stack& stack,
+               break;
+             }
++#ifndef TRACE_INTERP
++            // Use the private self-hosted name, never the JS-visible
++            // function name or the property through which it was called.
++            if (HybridICs && op == JSOp::Call && argc == 2 &&
++                !frame->isDebuggee() && firstArg[1].asValue().isString() &&
++                firstArg[0].asValue().isInt32() &&
++                firstArg[0].asValue().toInt32() == 0 &&
++                firstArg[-1].asValue().isInt32()) {
++              JSFunction* target = &callee.toObject().as<JSFunction>();
++              PropertyName* name = target->isSelfHostedBuiltin()
++                                       ? GetClonedSelfHostedFunctionName(target)
++                                       : nullptr;
++              if (name && StringEqualsLiteral(name, "String_substring") &&
++                  target->realm() == ctx.frameMgr.cxForLocalUseOnly()->realm()) {
++                // In reverse stack order: end, start, receiver, callee.
++                // The receiver stays on the traced stack across allocation.
++                JSString* str = firstArg[1].asValue().toString();
++                int32_t end = firstArg[-1].asValue().toInt32();
++                if (end <= 0) {
++                  str = ctx.frameMgr.cxForLocalUseOnly()->names().empty_;
++                } else if (size_t(end) < str->length()) {
++                  if (!str->isLinear()) {
++                    break;
++                  }
++                  PUSH_EXIT_FRAME();
++                  str = NewDependentString(cx, str, 0, end);
++                  if (!str) {
++                    GOTO_ERROR();
++                  }
++                }
++                VIRTPOPN(3);
++                VIRTSPWRITE(0, StackVal(StringValue(str)));
++                NEXT_IC();
++                END_OP(Call);
++              }
++            }
++#endif
+             ReservedRooted<JSFunction*> func(
+                 &state.fun0, &callee.toObject().as<JSFunction>());
+@@ -9438,7 +9528,10 @@ bool PortableBaselineTrampoline(JSContext* cx, size_t argc, Value* argv,
+       PUSH(StackVal(UndefinedValue()));
+     }
+-    for (size_t i = 0; i < argc + 1; i++) {
+-      PUSH(StackVal(argv[argc - 1 - i]));
++    for (size_t i = argc; i > 0; --i) {
++      PUSH(StackVal(argv[i - 1]));
+     }
++    // CallArgs::array() points just past this, even for zero arguments.
++    // Read it explicitly instead of wrapping a size_t index to SIZE_MAX.
++    PUSH(StackVal(argv[-1]));
+   }
+   PUSHNATIVE(StackValNative(calleeToken));

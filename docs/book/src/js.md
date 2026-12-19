@@ -64,11 +64,10 @@ releases callers whose job takes too long.
 These limits apply to JavaScript. Your own host functions run as normal Rust code
 outside the sandbox, so keep them short and non-blocking.
 
-Two related features exist: `js-interpreter` adds a bytecode interpreter backend
-for platforms that do not allow executable memory (select it with
-[`JsBackend::Interpreter`]; iOS always uses it), and `js-disk-cache` reuses compiled
-code across process starts. Call `JsRuntime::warm_up` at startup to move the
-one-time engine compilation out of the first request.
+Winch starts quickly and is the default outside iOS. Cranelift can speed up
+repeated calls. Pulley works on hosts that restrict executable memory and
+is the default on iOS. Each runtime keeps its backend for its lifetime.
+See [Choosing a PAC runtime](./proxies/operate/pac_runtime.md) for proxy use.
 
 ## Users
 
@@ -91,5 +90,4 @@ API docs:
 [`JsHostObject`]: https://ramaproxy.org/docs/rama/js/struct.JsHostObject.html
 [`JsNamespace`]: https://ramaproxy.org/docs/rama/js/struct.JsNamespace.html
 [`JsSnapshotLimits`]: https://ramaproxy.org/docs/rama/js/struct.JsSnapshotLimits.html
-[`JsBackend::Interpreter`]: https://ramaproxy.org/docs/rama/js/enum.JsBackend.html#variant.Interpreter
 [`JsWorkerBuilder::with_timeout`]: https://ramaproxy.org/docs/rama/js/struct.JsWorkerBuilder.html#method.with_timeout

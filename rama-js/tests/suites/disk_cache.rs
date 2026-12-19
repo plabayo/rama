@@ -36,6 +36,17 @@ fn disk_cache_is_materialized_and_process_wide() -> Result<(), Box<dyn std::erro
     crate::runtime_builder().warm_up_with_disk_cache(root.path(), "compiled")?;
     assert!(contains_nonempty_file(&cache_dir)?);
 
+    // Fuel is a compilation option, but trust in the cache directory
+    // must not change when the other mode is initialized later.
+    let other = crate::runtime_builder().without_loop_iteration_limit();
+    let err = other
+        .warm_up_with_disk_cache(root.path(), "other")
+        .unwrap_err();
+    assert_eq!(err.kind(), JsErrorKind::Setup);
+    other.warm_up()?;
+    other.warm_up_with_disk_cache(root.path(), "compiled")?;
+    assert_eq!(other.build()?.eval("6 * 7")?.as_f64(), Some(42.0));
+
     let error = crate::runtime_builder()
         .warm_up_with_disk_cache(root.path(), "other")
         .unwrap_err();
