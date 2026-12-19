@@ -11,11 +11,10 @@
 //!   octets equivalent to their decoded form (`exa%2Cmple` ≡ `exa,mple`,
 //!   `EXAMPLE.com` ≡ `example.com`).
 //! - Scheme (§6.2.2.1): ASCII case-insensitive via the `Protocol` enum.
-//! - Path / query / fragment: **byte-exact** (case-sensitive,
-//!   pct-encoding preserved). Per §6.2.2.2 only the host normalises
-//!   pct-encoded equivalences; paths and queries stay strict.
+//! - Userinfo / path / query / fragment: encoded identity with
+//!   case-insensitive hex digits in valid percent escapes.
 //!
-//! `Uri::canonicalize` is the operation that bridges those last three —
+//! `Uri::canonicalize` performs additional normalization —
 //! e.g. it pct-decodes unreserved bytes inside the path. So
 //! `https://example.com/a%62c` ≢ `https://example.com/abc` at the `Uri`
 //! level, but `uri.canonicalize() == other.canonicalize()` does hold.
@@ -65,6 +64,10 @@ fn eq_lazy_owned_after_mutation() {
 
 #[test]
 fn eq_distinguishes_path_difference() {
+    let rooted = Uri::parse_reference("/a").unwrap();
+    let relative = Uri::parse_reference("a").unwrap();
+    assert_ne!(rooted, relative);
+    assert_ne!(rooted.cmp(&relative), core::cmp::Ordering::Equal);
     let a = Uri::parse("https://example.com/a").unwrap();
     let b = Uri::parse("https://example.com/b").unwrap();
     assert_ne!(a, b);
@@ -94,6 +97,7 @@ fn path_ref_string_eq_preserves_encoded_slash_boundary() {
     let path = uri.path_ref_or_root();
 
     assert_eq!(path, "/a%2Fb");
+    assert_eq!(path, "/a%2fb");
     assert_ne!(path, "/a/b");
     assert_eq!(path.segment_count(), 1);
 }
@@ -154,6 +158,35 @@ fn hashmap_lookup_works_across_lazy_owned_boundary() {
     let mut owned = Uri::parse("https://example.com/p").unwrap();
     owned.set_path("/p"); // forces Owned form
     assert!(m.contains_key(&owned));
+
+    // Valid escape digits fold independently of the original wire spelling.
+    let lower = "https://u%3ap@exa%2cmple/%af?x=%c3%a9#%2f";
+    let upper = "https://u%3Ap@exa%2Cmple/%AF?x=%C3%A9#%2F";
+    let a = Uri::parse(lower).unwrap();
+    let mut b = Uri::parse(upper).unwrap();
+    b.set_scheme(crate::Protocol::HTTPS);
+    assert_eq!(a, b);
+    assert_eq!(a.cmp(&b), core::cmp::Ordering::Equal);
+    assert_eq!(a.to_string(), lower);
+    assert_eq!(b.to_string(), upper);
+    assert_eq!(a.clone().canonicalize(), b.clone().canonicalize());
+    m.insert(a, ());
+    assert!(m.contains_key(&b));
+
+    // The projected escape can straddle a hash block. Exercise both
+    // owned and borrowed views with a write-boundary-sensitive hasher.
+    let mut keys = ahash::AHashMap::default();
+    for n in [61, 62, 63, 64] {
+        let prefix = "x".repeat(n);
+        let auth = crate::address::Authority::try_from(format!("{prefix}/@example.com")).unwrap();
+        let raw = Uri::parse("https://example.com/p")
+            .unwrap()
+            .with_authority(auth);
+        let parsed = Uri::parse(raw.to_string().replace("%2F", "%2f")).unwrap();
+        assert_eq!(raw.cmp(&parsed), core::cmp::Ordering::Equal);
+        keys.insert(raw, n);
+        assert_eq!(keys.get(&parsed), Some(&n));
+    }
 }
 
 #[test]
@@ -183,15 +216,21 @@ fn hash_consistent_with_eq_for_pct_encoded_host() {
 }
 
 #[test]
-fn hash_consistent_with_eq_for_host_case() {
+fn hash_consistent_with_eq_for_host_and_scheme_case() {
     // §6.2.2.1: host comparison is ASCII case-insensitive — hash follows.
     use crate::test_hash::hash;
 
-    let a = Uri::parse("https://EXAMPLE.com/p").unwrap();
-    let b = Uri::parse("https://example.com/p").unwrap();
-    assert_eq!(a, b);
-
-    assert_eq!(hash(&a), hash(&b));
+    for (left, right) in [
+        ("https://EXAMPLE.com/p", "https://example.com/p"),
+        ("Redis://example.com/p", "redis://example.com/p"),
+    ] {
+        let a = Uri::parse(left).unwrap();
+        let b = Uri::parse(right).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.cmp(&b), core::cmp::Ordering::Equal);
+        assert_eq!(hash(&a), hash(&b));
+        assert_eq!(a.scheme_str().unwrap(), left.split_once(':').unwrap().0);
+    }
 }
 
 // ---- Ord / PartialOrd -----------------------------------------------------

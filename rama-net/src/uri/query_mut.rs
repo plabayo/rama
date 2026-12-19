@@ -149,8 +149,8 @@ impl<'a> QueryMut<'a> {
         removed
     }
 
-    /// Replace-or-append: remove every pair named `name` (form-decoded
-    /// comparison, see [`remove`](Self::remove)), then append `name=value`
+    /// Replace every pair whose form-decoded name equals the literal
+    /// input name, then append `name=value`
     /// under the [`push_pair`](Self::push_pair) encoding policy. The pair
     /// always ends up last, regardless of where the old ones sat.
     pub fn set_pair(
@@ -158,7 +158,10 @@ impl<'a> QueryMut<'a> {
         name: impl IntoUriComponent,
         value: impl IntoUriComponent,
     ) -> &mut Self {
-        self.remove(&*name.as_uri_component_bytes());
+        {
+            let literal = name.as_uri_component_bytes();
+            self.retain(|pair| form_decode_bytes(pair.name_bytes()) != literal);
+        }
         self.push_pair(name, value)
     }
 

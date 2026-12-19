@@ -61,6 +61,16 @@ fn collect_filtered_pairs_into_query() {
 
 #[test]
 fn ref_equality_hash_and_order_use_encoded_view() {
+    for (left, right) in [("%af", "%AF"), ("%aF", "%Af"), ("ö", "%c3%b6")] {
+        let a = QueryRef::from_raw_str(left);
+        let b = QueryRef::from_raw_str(right);
+        assert_eq!(a, b);
+        assert_eq!(a.cmp(&b), core::cmp::Ordering::Equal);
+        assert_eq!(hash(&a), hash(&b));
+    }
+    for (left, right) in [("%ag", "%Ag"), ("%a", "%A"), ("%2fa", "%2FA"), ("ab", "AB")] {
+        assert_ne!(QueryRef::from_raw_str(left), QueryRef::from_raw_str(right));
+    }
     let raw = QueryRef::from_raw_str("msg=hello world");
     let encoded = QueryRef::from_raw_str("msg=hello%20world");
 
@@ -69,6 +79,32 @@ fn ref_equality_hash_and_order_use_encoded_view() {
     assert_eq!(raw.cmp(&encoded), core::cmp::Ordering::Equal);
 
     assert_eq!(hash(&raw), hash(&encoded));
+    // Hashers may distinguish writes even if their concatenation is identical.
+    let mut map = ahash::AHashMap::default();
+    map.insert(raw, 1);
+    assert_eq!(map.get(&encoded), Some(&1));
+    // The escape ends on a hash block boundary or spans it.
+    for prefix_len in [61, 62, 63, 64] {
+        let prefix = "x".repeat(prefix_len);
+        let raw = format!("{prefix} ");
+        let escaped = format!("{prefix}%20");
+        let mut map = ahash::AHashMap::default();
+        map.insert(QueryRef::from_raw_str(&raw), 1);
+        assert_eq!(map.get(&QueryRef::from_raw_str(&escaped)), Some(&1));
+    }
+    // Cover a leading percent sign and a space followed by hex
+    // digits. Only a percent sign can start a percent triplet.
+    for (input, wire) in [("%", "%25"), ("a%", "a%25"), (" ab", "%20ab")] {
+        let literal = QueryRef::from_raw_str(input);
+        let escaped = QueryRef::from_raw_str(wire);
+        assert_eq!(literal, escaped);
+        assert_eq!(hash(&literal), hash(&escaped));
+    }
+    // Unreserved literals must not all collapse onto their escaped spellings.
+    assert_ne!(
+        hash(&QueryRef::from_raw_str("a%")),
+        hash(&QueryRef::from_raw_str("%61%25"))
+    );
 }
 
 #[test]

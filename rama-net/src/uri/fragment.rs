@@ -22,10 +22,9 @@ use percent_encoding::percent_decode;
 ///
 /// `Default` produces an empty fragment (zero bytes — distinct from
 /// "no fragment"; that distinction lives on [`super::Uri::fragment`] /
-/// [`super::Uri::set_fragment`]). `Display` writes the raw on-wire
-/// bytes (no leading `#`). `Hash` / `PartialOrd` / `Ord` are bytewise —
-/// fragments are case-sensitive and pct-encoding-preserving per RFC
-/// 3986 §3.5.
+/// [`super::Uri::set_fragment`]). `Display` writes the encoded fragment
+/// (no leading `#`). Comparison and hashing use this view with
+/// case-insensitive hex digits in valid percent escapes.
 #[derive(Debug, Clone, Default)]
 pub struct Fragment {
     pub(crate) bytes: BytesMut,

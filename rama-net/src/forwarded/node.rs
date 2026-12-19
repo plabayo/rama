@@ -195,9 +195,17 @@ impl From<(Domain, u16)> for NodeId {
 
 impl From<(Domain, Option<u16>)> for NodeId {
     fn from((domain, port): (Domain, Option<u16>)) -> Self {
+        // Preserve the interpretation the emitted node will have on reparse.
+        let name = if port.is_none() && domain.as_str().eq_ignore_ascii_case(UNKNOWN_STR) {
+            NodeName::Unknown
+        } else if let Ok(ip) = domain.as_str().parse::<IpAddr>() {
+            NodeName::Ip(ip)
+        } else {
+            // A wildcard domain's `*` is not a valid obfnode character.
+            NodeName::Obf(ObfNode::from_str_lossy(domain.as_str()))
+        };
         Self {
-            // lossy: a wildcard domain's `*` is not a valid obfnode char
-            name: NodeName::Obf(ObfNode::from_str_lossy(domain.as_str())),
+            name,
             port: port.map(NodePort::Num),
         }
     }
@@ -612,7 +620,13 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_domain_node_id_is_lossy_obfnode() {
+    fn domain_node_ids_round_trip_with_lossy_wildcards() {
+        for name in ["unknown", "127.0.0.1", "example.com"] {
+            for port in [None, Some(80)] {
+                let node = NodeId::from((Domain::from_static(name), port));
+                assert_eq!(node.to_string().parse::<NodeId>().unwrap(), node);
+            }
+        }
         let node = NodeId::from((Domain::from_static("*.example.com"), 8080));
         assert_eq!(node.to_string(), "_.example.com:8080");
         assert_eq!(node.port(), Some(8080));

@@ -2509,6 +2509,17 @@ mod tests {
             assert_matches!(routes.as_ref().unwrap().as_slice(), [ProxyRoute::Direct]);
         }
         assert_matches!(seen[4].as_ref().unwrap().as_slice(), [ProxyRoute::Proxy(_)]);
+
+        #[cfg(feature = "idna")]
+        {
+            let direct = SystemProxyConfig::default().with_http_proxy(proxy(
+                Protocol::HTTP,
+                "system.proxy",
+                8080,
+            ));
+            let uri = Uri::parse("http://ｌｏｃａｌｈｏｓｔ/").unwrap();
+            assert_matches!(direct.fixed_route(&uri), Some(ProxyRoute::Direct));
+        }
     }
 
     #[tokio::test]
@@ -2540,6 +2551,12 @@ mod tests {
         ] {
             service.serve(TestInput::new(uri)).await.unwrap();
         }
+
+        #[cfg(feature = "idna")]
+        service
+            .serve(TestInput::new("http://ｌｏｃａｌｈｏｓｔ/"))
+            .await
+            .unwrap();
 
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(

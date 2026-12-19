@@ -162,6 +162,21 @@ fn form_decoding_shapes() {
 
 #[test]
 fn encoded_view_escapes_form_plus_and_preserves_pct_triplets() {
+    use crate::{test_hash::hash, uri::QueryPairRef};
+
+    let a = QueryPairRef::from_raw(b"%aa=%2b");
+    let b = QueryPairRef::from_raw(b"%AA=%2B");
+    let plus = QueryPairRef::from_raw(b"%aa=+");
+    assert_eq!(a, b);
+    assert_ne!(a, plus);
+    assert_eq!(a.to_string(), "%aa=%2b");
+    let (a, b, plus) = (a.into_owned(), b.into_owned(), plus.into_owned());
+    assert_eq!(a, b);
+    assert_ne!(a, plus);
+    assert_eq!(a.to_string(), "%aa=%2b");
+    assert_eq!(hash(&a), hash(&b));
+    assert_ne!(hash(&a), hash(&plus));
+
     for (input, want) in [
         ("/p?a=b+c", &[("a", Some("b%2Bc"))][..]),
         ("/p?a=b%20c", &[("a", Some("b%20c"))]),

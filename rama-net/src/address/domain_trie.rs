@@ -140,7 +140,7 @@ impl<T> DomainTrie<T> {
     /// independent.
     pub fn insert_domain(&mut self, domain: impl AsDomainRef, value: T) -> &mut Self {
         let s = domain.domain_as_str();
-        let (apex, is_subtree) = match s.strip_prefix("*.") {
+        let (apex, is_subtree) = match s.strip_prefix('.').unwrap_or(s).strip_prefix("*.") {
             Some(rest) => (rest, true),
             None => (s, false),
         };
@@ -457,6 +457,8 @@ mod test {
 
     #[test]
     fn wildcard_matches_apex_and_descendants() {
+        let dotted = DomainTrie::new().with_insert_domain(".*.example.com", "v");
+        assert!(dotted.is_match("example.com") && dotted.is_match("foo.example.com"));
         let m = DomainTrie::new().with_insert_domain("*.example.com", "v");
         assert_eq!(
             m.get("example.com"),

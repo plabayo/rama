@@ -287,6 +287,12 @@ fn push_segments_shapes() {
 
 #[test]
 fn push_segments_encodes_each_piece() {
+    let mut typed = parse_graceful("/base").unwrap();
+    typed
+        .path_mut()
+        .push_segments(PathRef::from_raw_str("a%20b/c%2Fd"))
+        .push_segments("x%20y");
+    assert_eq!(typed.to_string(), "/base/a%20b/c%2Fd/x%2520y");
     // `/` splits into separate segments; other non-pchar bytes are
     // percent-encoded within each piece.
     let mut uri: Uri = parse_graceful("/p").unwrap();

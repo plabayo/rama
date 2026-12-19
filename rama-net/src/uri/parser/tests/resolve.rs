@@ -289,6 +289,37 @@ fn resolved_uri_reparses_to_same_string() {
 
 #[test]
 fn resolve_too_long_result_returns_typed_error() {
+    for prefix in ["http://[::1]/", "http://[::1]:8080/"] {
+        let base = Uri::parse(prefix).unwrap();
+        for len in [65534, 65535] {
+            let path = "a".repeat(len - prefix.len());
+            let reference = Uri::parse_reference(path.as_str()).unwrap();
+            match base.resolve(&reference) {
+                Ok(uri) => {
+                    assert_eq!(len, 65534);
+                    assert_eq!(uri.to_string().len(), len);
+                }
+                Err(ResolveError::ResultTooLong { len: actual }) => {
+                    assert_eq!(len, 65535);
+                    assert_eq!(actual, len);
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+    // A literal percent in graceful input grows to three bytes on display.
+    let base = Uri::parse("http://a/").unwrap();
+    for suffix in ["%", "?%", "#%"] {
+        let raw = "a".repeat(65535 - "http://a/".len() - suffix.len() - 2) + suffix;
+        let reference = Uri::parse_reference(raw.as_str()).unwrap();
+        assert!(
+            matches!(
+                base.resolve(&reference),
+                Err(ResolveError::ResultTooLong { len: 65535 })
+            ),
+            "{suffix}"
+        );
+    }
     // The cap is `parser::MAX_URI_LEN = u16::MAX - 1` (65534).
     // Build an absolute-path reference that fits under the cap on its
     // own but, prepended with the base's `scheme://authority`, pushes

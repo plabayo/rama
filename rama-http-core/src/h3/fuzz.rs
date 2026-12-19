@@ -952,12 +952,22 @@ mod tests {
                 ],
                 2,
             ),
+            // A scheme that cannot round-trip through a URI is refused.
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "-"),
+                    (authority, "example.com"),
+                    (path, "/"),
+                ],
+                0,
+            ),
             // An empty-port Host is not the same authority, so it is replaced.
             (
                 &[
                     (path, ""),
                     (method, "v"),
-                    (scheme, "-"),
+                    (scheme, "x"),
                     (authority, "-"),
                     (host, "-:"),
                 ],
@@ -968,7 +978,7 @@ mod tests {
                 &[
                     (path, ""),
                     (method, "~"),
-                    (scheme, "-"),
+                    (scheme, "x"),
                     (authority, "\u{fffd}"),
                     (host, "bad host"),
                 ],
@@ -989,7 +999,7 @@ mod tests {
                 &[
                     (path, ""),
                     (method, "v"),
-                    (scheme, "-"),
+                    (scheme, "x"),
                     (authority, "@"),
                     (host, "ee.e-ehhhhhhhhhh"),
                 ],
@@ -1007,7 +1017,7 @@ mod tests {
             ),
             // Accepted like H1/H2, but a Host unusable as the only authority is not sent on.
             (
-                &[(path, ""), (method, "~"), (scheme, "-"), (host, "bad host")],
+                &[(path, ""), (method, "~"), (scheme, "x"), (host, "bad host")],
                 2,
             ),
             // Bare asterisk targets keep their scheme in an extension.

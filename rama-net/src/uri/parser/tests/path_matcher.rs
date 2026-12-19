@@ -202,6 +202,15 @@ fn char_optional() {
 
 #[test]
 fn root_and_empty_edges() {
+    for pattern in ["/", "//", "///", "/a//"] {
+        for path in ["/", "//", "///", "/a//"] {
+            assert_eq!(
+                PathPattern::new(pattern).is_match(p(path)),
+                pattern == path,
+                "{pattern} vs {path}"
+            );
+        }
+    }
     assert!(PathPattern::new("/").is_match(p("/")));
     assert!(!PathPattern::new("/a").is_match(p("/")));
     assert!(PathPattern::new("/a").is_match(p("/a")));
@@ -801,6 +810,13 @@ fn path_router_exact_middle_catch_all_uses_exact_captures() {
 fn path_router_matches_dynamic_prefix_and_captures() {
     use crate::uri::PathRouter;
 
+    let mut ambiguous = PathRouter::new();
+    ambiguous.insert_prefix("/{*}/b", ());
+    for (bound, expected) in [(2, "a"), (3, "a/b")] {
+        let found = ambiguous.match_prefix_within(p("/a/b/b"), bound).unwrap();
+        assert_eq!(found.matched_segment_count(), bound);
+        assert_eq!(found.captures().glob(), Some(expected));
+    }
     let mut router = PathRouter::new();
     router.insert_prefix("/users/{id}", "user");
 

@@ -133,6 +133,7 @@ ahash = { workspace = true }
 itertools = { workspace = true, default-features = true }
 quickcheck = { workspace = true }
 quickcheck_macros = { workspace = true }
+postcard = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-test = { workspace = true }
