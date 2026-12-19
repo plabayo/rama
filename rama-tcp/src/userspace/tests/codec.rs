@@ -317,7 +317,7 @@ fn retry_template_sets_the_payload_limit() {
     .unwrap();
     let (mut a, mut b) = endpoints(false, p, Policy::default());
     establish(&mut a, &mut b);
-    a.write(&[42; 1448]);
+    a.write(&[42; 1444]);
     let first = send(&mut a, 5);
     assert_eq!(first.len(), 1496);
     let retry = send(&mut a, 49);

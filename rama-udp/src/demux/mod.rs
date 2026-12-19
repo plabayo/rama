@@ -295,13 +295,13 @@ impl<S: DatagramSocket> DatagramDemux<S> {
                         }
                         Err(error) => return Err(error),
                     };
-                    for (metadata, payload) in buffer.entries(batch) {
+                    for (metadata, payload, observation) in buffer.entries(batch) {
                         if let Err(error) = metadata.validate(payload.len()) {
                             tracing::trace!(%error, peer = %metadata.peer, "dropped invalid datagram");
                             self.drops.record(DropCause::Invalid, 1);
                             continue;
                         }
-                        self.route_counted(Packet::Borrowed { metadata, payload: &payload[..metadata.len] }, reply.as_ref(), &mut pending, &budgets, &context);
+                        self.route_counted(Packet::Borrowed { metadata, observation, payload: &payload[..metadata.len] }, reply.as_ref(), &mut pending, &budgets, &context);
                     }
                     continue;
                 }
@@ -409,9 +409,13 @@ impl<S: DatagramSocket> DatagramDemux<S> {
         };
         if let Some(ingress) = ingress {
             match packet {
-                Packet::Borrowed { metadata, payload } => {
-                    ingress.deliver_validated(metadata, None, || Bytes::copy_from_slice(payload))
-                }
+                Packet::Borrowed {
+                    metadata,
+                    payload,
+                    observation,
+                } => ingress.deliver_validated(metadata, None, observation, || {
+                    Bytes::copy_from_slice(payload)
+                }),
                 Packet::Staged(packet) => packet.deliver(&ingress),
             }
             .map_err(DropCause::from)?;
@@ -671,11 +675,12 @@ impl<Svc> ServeContext<Svc> {
 
 #[expect(
     clippy::large_enum_variant,
-    reason = "queue reply packets without a separate allocation"
+    reason = "keep staged reply payloads inline"
 )]
 enum Packet<'a> {
     Borrowed {
         metadata: &'a DatagramMetadata,
+        observation: Option<Box<crate::userspace::Observation>>,
         payload: &'a [u8],
     },
     Staged(OpeningPacket),
@@ -693,10 +698,13 @@ impl Packet<'_> {
     fn stage(self, budgets: &QueueBudgets) -> Result<OpeningPacket, DropCause> {
         match self {
             Self::Borrowed {
-                metadata, payload, ..
+                metadata,
+                payload,
+                observation,
             } => Ok(OpeningPacket {
                 charge: budgets.reserve(metadata.len)?,
                 bound: None,
+                observation,
                 datagram: RetainedDatagram {
                     metadata: *metadata,
                     payload: Bytes::copy_from_slice(payload),
@@ -708,6 +716,7 @@ impl Packet<'_> {
 }
 
 struct OpeningPacket {
+    observation: Option<Box<crate::userspace::Observation>>,
     bound: Option<SocketAddress>,
     datagram: RetainedDatagram,
     charge: Charge,
@@ -716,9 +725,12 @@ struct OpeningPacket {
 impl OpeningPacket {
     #[inline(always)]
     fn deliver(self, ingress: &DatagramIngress) -> Result<(), AdmissionError> {
-        ingress.deliver_validated(&self.datagram.metadata, Some(self.charge), || {
-            self.datagram.payload
-        })
+        ingress.deliver_validated(
+            &self.datagram.metadata,
+            Some(self.charge),
+            self.observation,
+            || self.datagram.payload,
+        )
     }
 }
 
@@ -886,7 +898,25 @@ impl<T: DatagramSender + Clone> DatagramSocket for DemuxedSocket<T> {
     ) -> Poll<Result<usize, DatagramError>> {
         validate_slots(buffers.len(), metadata.len())?;
         self.check_idle(cx)?;
-        let count = ready!(self.channel.poll_receive(cx, buffers, metadata))?;
+        let count = ready!(self.channel.poll_receive(cx, buffers, metadata, None))?;
+        self.idle.reset();
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        validate_slots(buffers.len(), metadata.len())?;
+        validate_slots(buffers.len(), observations.len())?;
+        self.check_idle(cx)?;
+        let count = ready!(
+            self.channel
+                .poll_receive(cx, buffers, metadata, Some(observations))
+        )?;
         self.idle.reset();
         Poll::Ready(Ok(count))
     }

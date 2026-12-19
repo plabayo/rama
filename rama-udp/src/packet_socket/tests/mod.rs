@@ -764,3 +764,31 @@ fn transmit_preparation_applies_the_bound_interface_and_checks_it() {
         PacketSender::prepare_transmit(&packet, explicit, true, 3, None, &caps).unwrap();
     assert_eq!(transmit.destination, explicit.into_std());
 }
+
+#[cfg(target_vendor = "apple")]
+#[tokio::test]
+async fn empty_receive_slot_does_not_invent_packets_on_stale_readiness() {
+    let (mut receiver, socket) = bind_pair(false).await;
+    let destination = receiver.local_addr().unwrap();
+    let mut sender = socket.create_sender();
+    for data in [b"".as_slice(), b"x", b"oversize", b""] {
+        sender
+            .send(SendDatagram::new(destination, data))
+            .await
+            .unwrap();
+        let meta = receiver.recv(&mut []).await.unwrap();
+        assert_eq!(meta.len, 0);
+        assert_eq!(meta.truncated, !data.is_empty());
+        assert_eq!(meta.peer, socket.local_addr().unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            receiver
+                .poll_recv(
+                    &mut cx,
+                    &mut [IoSliceMut::new(&mut [])],
+                    &mut [DatagramMetadata::empty()]
+                )
+                .is_pending()
+        );
+    }
+}

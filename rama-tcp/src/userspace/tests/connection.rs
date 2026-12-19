@@ -61,7 +61,9 @@ fn handshake_loss_wrap_reordering_and_close() {
         a.shutdown();
         let fin = send(&mut a, 4014);
         assert_eq!(tcp(&fin).header.flags, Flags::FIN | Flags::ACK);
-        assert_eq!(a.deadline(), Some(T::from_millis(10014)));
+        // The retry was echoed unambiguously. Its 3 ms RTT permits a FIN
+        // probe after two RTTs plus the delayed ACK allowance.
+        assert_eq!(a.deadline(), Some(T::from_millis(4060)));
         deliver(&mut b, 10015, &send(&mut a, 10014));
         assert_eq!(b.events().state, State::CloseWait);
         assert_eq!(b.write(b"reply"), 5);
@@ -347,4 +349,98 @@ fn timestamp_before_first_ack_uses_the_peer_syn_boundary() {
         crate::userspace::Offer::read(tcp(&ack).options).timestamp,
         Some((1002, 1001))
     );
+}
+
+#[test]
+fn later_data_confirms_the_syn_when_the_first_data_ack_is_lost() {
+    for v6 in [false, true] {
+        let (mut a, mut b) = endpoints(v6, Policy::default(), Policy::default());
+        let syn = send(&mut a, 0);
+        deliver(&mut b, 1, &syn);
+        deliver(&mut a, 2, &send(&mut b, 1));
+
+        let data = (0..2400).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        assert_eq!(a.write(&data), data.len());
+        let first = send(&mut a, 2);
+        let later = send(&mut a, 3);
+        let start = tcp(&first).header.seq;
+        assert!(tcp(&later).header.seq < start); // Sequence space wrapped.
+        // The same acknowledgment cannot complete an unsent SYN-ACK.
+        let (_, mut passive) = endpoints(v6, Policy::default(), Policy::default());
+        deliver(&mut passive, 1, &syn);
+        deliver(
+            &mut passive,
+            4,
+            &changed(&later, |h| h.ack = h.ack.wrapping_sub(1)),
+        );
+        assert_eq!(passive.events().state, State::SynReceived);
+
+        for invalid in [
+            changed(&later, |h| h.ack = h.ack.wrapping_sub(1)),
+            changed(&later, |h| h.flags.set(Flags::SYN, true)),
+            changed(&later, |h| h.flags.set(Flags::RST, true)),
+            changed(&later, |h| h.ack = h.ack.wrapping_add(1)),
+            changed(&later, |h| h.seq = start.wrapping_sub(1)),
+            changed(&later, |h| h.seq = start.wrapping_add(1 << 30)),
+        ] {
+            deliver(&mut b, 4, &invalid);
+            assert_eq!(b.events().state, State::SynReceived);
+        }
+
+        deliver(&mut b, 5, &later);
+        assert_eq!(b.events().state, State::Established);
+        let ack = send(&mut b, 5);
+        assert_eq!(tcp(&ack).header.ack, start);
+        assert_eq!(
+            crate::userspace::Offer::read(tcp(&ack).options).timestamp,
+            Some((5, 0))
+        );
+        assert!(
+            tcp(&ack)
+                .iter_options()
+                .flatten()
+                .any(|o| OptionKind::from(o[0]) == OptionKind::Sack)
+        );
+        let mut bytes = vec![0; data.len()];
+        assert_eq!(b.read(T::from_millis(5), &mut bytes), 0);
+        deliver(&mut b, 6, &first);
+        let filled = send(&mut b, 6);
+        assert_eq!(
+            crate::userspace::Offer::read(tcp(&filled).options).timestamp,
+            Some((6, 2))
+        );
+        assert_eq!(b.read(T::from_millis(6), &mut bytes), data.len());
+        assert_eq!(bytes, data);
+    }
+}
+
+#[test]
+fn out_of_order_handshake_requires_data_and_valid_timestamps() {
+    let (mut a, mut b) = endpoints(false, Policy::default(), Policy::default());
+    deliver(&mut b, 1, &send(&mut a, 0));
+    deliver(&mut a, 2, &send(&mut b, 1));
+    let ack = send(&mut a, 2);
+    deliver(&mut b, 3, &changed(&ack, |h| h.seq = h.seq.wrapping_add(1)));
+    assert_eq!(b.events().state, State::SynReceived);
+
+    a.write(b"data");
+    let later = changed(&send(&mut a, 4), |h| h.seq = h.seq.wrapping_add(1));
+    let ip = IpPacket::parse(&later).unwrap();
+    let offset = later.len() - ip.upper_layer_payload().unwrap().len();
+    let mut stale = [255; 12];
+    stale[..4].copy_from_slice(&[1, 1, 8, 10]);
+    for options in [[1; 12], stale] {
+        let mut packet = later.clone();
+        let segment = Segment {
+            options: &options,
+            ..tcp(&later)
+        };
+        segment
+            .encode(ip.source(), ip.destination(), &mut packet[offset..])
+            .unwrap();
+        deliver(&mut b, 5, &packet);
+        assert_eq!(b.events().state, State::SynReceived);
+    }
+    deliver(&mut b, 6, &later);
+    assert_eq!(b.events().state, State::Established);
 }

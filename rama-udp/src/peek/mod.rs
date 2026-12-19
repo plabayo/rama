@@ -154,6 +154,25 @@ impl<S: DatagramSocket> DatagramSocket for PrefixedDatagramSocket<S> {
         Poll::Ready(Ok(1))
     }
 
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        if self.prefix.is_empty() {
+            return self
+                .inner
+                .poll_recv_observed(cx, buffers, metadata, observations);
+        }
+        // Caller-provided retained bytes have no IP observation.
+        crate::meta::validate_slots(buffers.len(), observations.len())?;
+        let n = std::task::ready!(self.poll_recv(cx, buffers, metadata))?;
+        observations[0] = None;
+        Poll::Ready(Ok(n))
+    }
+
     fn poll_discard(
         &mut self,
         cx: &mut Context<'_>,

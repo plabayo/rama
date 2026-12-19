@@ -94,6 +94,60 @@ pub trait PacketSender: Send + Debug + 'static {
     fn capabilities(&self) -> PacketCapabilities;
 }
 
+/// A reusable batch of receive buffers that adapts to packet demand.
+///
+/// The borrowed adapter must initialize each offered buffer up to the
+/// link MTU. Offer a small prefix on sparse links and grow when it fills.
+/// Keep ownership and the offered width stable across pending polls.
+#[derive(Debug)]
+pub struct ReceiveBatch {
+    buffers: Vec<Vec<u8>>,
+    width: usize,
+    limit: usize,
+    packet_size: usize,
+}
+
+impl ReceiveBatch {
+    /// Initially offer up to eight slots, growing on full batches.
+    #[must_use]
+    pub fn new(max_batch: usize, packet_size: usize) -> Self {
+        let limit = max_batch.clamp(1, Self::LIMIT);
+        let width = limit.min(8);
+        Self {
+            width,
+            limit,
+            packet_size,
+            buffers: (0..width)
+                .map(|_| Vec::with_capacity(packet_size))
+                .collect(),
+        }
+    }
+
+    /// Maximum receive width shared by userspace transports.
+    pub const LIMIT: usize = 32;
+
+    /// Current number of buffers to pair with metadata slots.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Double the last receive count and retain spare buffers for later bursts.
+    pub fn adjust(&mut self, received: usize) {
+        self.width = received.saturating_mul(2).clamp(1, self.limit);
+        if self.width > self.buffers.len() {
+            self.buffers
+                .resize_with(self.width, || Vec::with_capacity(self.packet_size));
+        }
+    }
+}
+
+impl AsMut<[Vec<u8>]> for ReceiveBatch {
+    fn as_mut(&mut self) -> &mut [Vec<u8>] {
+        &mut self.buffers[..self.width]
+    }
+}
+
 /// Description of one received packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]

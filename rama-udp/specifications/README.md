@@ -9,4 +9,15 @@ Official RFC Editor texts used by `rama-udp`:
 - [`rfc8085.txt`](rfc8085.txt): UDP usage requirements (`packet`, `service`).
 
 RFC 4301 and RFC 6040 update tunnel handling; RFC 9768 updates TCP feedback.
-RFC 9868 UDP Options are also outside this raw datagram layer.
+
+Userspace UDP follows [IPv6 §8.1](../../rama-net/specifications/ip/rfc8200.txt)
+and [path MTU discovery](../../rama-net/specifications/ip/rfc8201.txt).
+[RFC 9868](rfc9868.txt) is opt-in via \`SocketOptions::udp_options\`.
+EOL and NOP frame the options. APC reports CRC32C failures without
+dropping user data. MDS is a hint. MRDS limits explicit UDP FRAG sends,
+defaulting to two fragments (§11.6). Applications choose whether to
+echo the latest REQ token in RES. Unknown SAFE options remain observable.
+Unsupported UNSAFE options and overlapping fragment sets are rejected.
+
+Kernel sockets use plain UDP. [RFC 6864 §4.3](../../rama-tcp/specifications/rfc6864.txt)
+governs ID reuse when IPv4 DF is clear.

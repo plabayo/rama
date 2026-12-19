@@ -135,6 +135,7 @@ impl From<AdmissionError> for DatagramIngressError {
 }
 
 struct Queued {
+    observation: Option<Box<crate::userspace::Observation>>,
     _charge: Charge,
     payload: Bytes,
     metadata: QueuedMetadata,
@@ -218,7 +219,7 @@ impl DatagramIngress {
         {
             return Err(DatagramIngressError::Invalid);
         }
-        self.deliver_validated(&metadata, None, payload)
+        self.deliver_validated(&metadata, None, None, payload)
             .map_err(DatagramIngressError::from)
     }
 
@@ -250,6 +251,7 @@ impl DatagramIngress {
         &self,
         metadata: &DatagramMetadata,
         charge: Option<Charge>,
+        observation: Option<Box<crate::userspace::Observation>>,
         payload: impl FnOnce() -> Bytes,
     ) -> Result<(), AdmissionError> {
         let Some(queue) = self.0.queue.upgrade().filter(|queue| !queue.tx.is_closed()) else {
@@ -275,6 +277,7 @@ impl DatagramIngress {
         let queued = Queued {
             _charge: charge,
             payload,
+            observation,
             metadata: QueuedMetadata(*metadata),
         };
         // Publication can wake the receiver before send returns.
@@ -412,6 +415,7 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
         cx: &mut Context<'_>,
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
+        mut observations: Option<&mut [Option<Box<crate::userspace::Observation>>]>,
     ) -> Poll<Result<usize, DatagramError>> {
         let Some(queue) = &mut self.queue else {
             return Poll::Ready(Err(DatagramError::Closed));
@@ -422,7 +426,7 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
             .zip(metadata)
             .take(self.receive.max_receive_batch)
         {
-            let entry = match queue.poll_entry(cx) {
+            let mut entry = match queue.poll_entry(cx) {
                 Poll::Ready(Some(entry)) => entry,
                 Poll::Ready(None) if count == 0 => return Poll::Ready(Err(DatagramError::Closed)),
                 Poll::Pending if count == 0 => return Poll::Pending,
@@ -440,7 +444,15 @@ impl<S: DatagramSender + Clone> DatagramChannelSocket<S> {
                     max: buffer.len(),
                 }));
             }
-            *output = receive(queue, cx, buffer, entry, self.coalesce);
+            let coalesce = if entry.observation.is_some() {
+                1
+            } else {
+                self.coalesce
+            };
+            if let Some(obs) = &mut observations {
+                obs[count] = entry.observation.take();
+            }
+            *output = receive(queue, cx, buffer, entry, coalesce);
             count += 1;
         }
         Poll::Ready(Ok(count))
@@ -485,7 +497,19 @@ impl<S: DatagramSender + Clone> DatagramSocket for DatagramChannelSocket<S> {
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
         validate_slots(buffers.len(), metadata.len())?;
-        self.poll_receive(cx, buffers, metadata)
+        self.poll_receive(cx, buffers, metadata, None)
+    }
+
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        validate_slots(buffers.len(), metadata.len())?;
+        validate_slots(buffers.len(), observations.len())?;
+        self.poll_receive(cx, buffers, metadata, Some(observations))
     }
 
     fn poll_discard(

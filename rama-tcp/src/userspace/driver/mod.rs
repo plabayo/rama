@@ -16,7 +16,7 @@ use rama_crypto::hmac::HmacSha2;
 use rama_net::ip::{
     IpProtocol,
     dispatch::{Dispatcher, Input},
-    io::{PacketMetadata, PacketReceiverOwned, PacketSenderOwned},
+    io::{PacketMetadata, PacketReceiverOwned, PacketSenderOwned, ReceiveBatch},
 };
 use slab::Slab;
 use std::{
@@ -53,7 +53,7 @@ type Pending = oneshot::Sender<io::Result<Stream>>;
 
 const MAX_SEND_BATCH: usize = 32;
 
-const MAX_RECEIVE_BATCH: usize = 32;
+const MAX_RECEIVE_BATCH: usize = ReceiveBatch::LIMIT;
 
 const MAX_PENDING_REPLIES: usize = 32;
 
@@ -568,7 +568,7 @@ impl Stack {
         };
         stack.policy(None)?;
         let receive = ReceiveBatch::new(a.max_receive_batch, a.max_packet_size);
-        let initial = receive.width;
+        let initial = receive.width();
         let driver = Driver {
             stack: stack.clone(),
             rx,
@@ -756,46 +756,6 @@ impl Stack {
     /// Live flows, excluding the compact TIME-WAIT records.
     pub fn flow_count(&self) -> usize {
         self.table.lock().flows.len()
-    }
-}
-
-// The borrowed adapter must initialize each offered buffer up to the
-// link MTU. Offer a small prefix on sparse links and grow when it fills.
-// Keep ownership and the offered width stable across pending polls.
-struct ReceiveBatch {
-    buffers: Vec<Vec<u8>>,
-    width: usize,
-    limit: usize,
-    packet_size: usize,
-}
-
-impl ReceiveBatch {
-    fn new(max_batch: usize, packet_size: usize) -> Self {
-        let limit = max_batch.min(MAX_RECEIVE_BATCH);
-        let width = limit.min(8);
-        Self {
-            width,
-            limit,
-            packet_size,
-            buffers: (0..width)
-                .map(|_| Vec::with_capacity(packet_size))
-                .collect(),
-        }
-    }
-
-    // Double the last receive count and retain spare buffers for later bursts.
-    fn adjust(&mut self, received: usize) {
-        self.width = (received * 2).min(self.limit);
-        if self.width > self.buffers.len() {
-            self.buffers
-                .resize_with(self.width, || Vec::with_capacity(self.packet_size));
-        }
-    }
-}
-
-impl AsMut<[Vec<u8>]> for ReceiveBatch {
-    fn as_mut(&mut self) -> &mut [Vec<u8>] {
-        &mut self.buffers[..self.width]
     }
 }
 
@@ -1165,12 +1125,12 @@ impl<R: PacketReceiverOwned> Driver<R> {
                         Err(e) => return Poll::Ready(Err(io::Error::other(e))),
                     };
                     let mut batch = self.receive.take().ok_or_else(invalid)?;
-                    if n == 0 || n > batch.width {
+                    if n == 0 || n > batch.width() {
                         return Poll::Ready(Err(invalid()));
                     }
                     let mut table = self.stack.table.lock();
                     let now = self.origin.elapsed();
-                    for b in &batch.buffers[..n] {
+                    for b in &batch.as_mut()[..n] {
                         let _result = self.dispatch.dispatch(b, |proto, input| {
                             if proto != IpProtocol::TCP {
                                 return None;
@@ -1189,7 +1149,7 @@ impl<R: PacketReceiverOwned> Driver<R> {
                         waker.wake();
                     }
                     batch.adjust(n);
-                    self.metadata.resize(batch.width, PacketMetadata::new(0));
+                    self.metadata.resize(batch.width(), PacketMetadata::new(0));
                     self.receive.fill(batch);
                     work = Some(n.max(work.unwrap_or_default()));
                 }

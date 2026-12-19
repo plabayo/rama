@@ -126,6 +126,17 @@ impl crate::udp::DatagramSocket for NoProxyConnection {
     }
 
     #[inline(always)]
+    fn poll_recv_observed(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+        _: &mut [std::io::IoSliceMut<'_>],
+        _: &mut [crate::udp::DatagramMetadata],
+        _: &mut [Option<Box<crate::udp::userspace::Observation>>],
+    ) -> std::task::Poll<Result<usize, crate::udp::DatagramError>> {
+        match *self {}
+    }
+
+    #[inline(always)]
     fn poll_discard(
         &mut self,
         _: &mut std::task::Context<'_>,

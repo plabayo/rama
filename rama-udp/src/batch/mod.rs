@@ -67,6 +67,22 @@ pub trait DatagramSocket: rama_net::stream::Socket + Debug {
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>>;
 
+    /// Receive with optional per-entry IP wire observations. Providers
+    /// without wire visibility set the corresponding slots to None.
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        crate::meta::validate_slots(buffers.len(), observations.len())?;
+        let count = std::task::ready!(self.poll_recv(cx, buffers, metadata))?;
+        crate::meta::validate_receive_count(count, buffers.len())?;
+        observations[..count].fill(None);
+        Poll::Ready(Ok(count))
+    }
+
     /// Consume and discard up to `limit` receive entries, or register for readiness.
     ///
     /// A successful call consumes at least one entry. Empty and truncated datagrams each
@@ -146,6 +162,16 @@ impl<S: DatagramSocket> DatagramSocket for DatagramIo<S> {
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
         (**self).poll_recv(cx, buffers, metadata)
+    }
+
+    fn poll_recv_observed(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        observations: &mut [Option<Box<crate::userspace::Observation>>],
+    ) -> Poll<Result<usize, DatagramError>> {
+        (**self).poll_recv_observed(cx, buffers, metadata, observations)
     }
 
     #[inline]

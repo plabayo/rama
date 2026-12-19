@@ -8,8 +8,7 @@ mod builder;
 mod error;
 mod model;
 
-mod crc32c;
-pub(crate) use crc32c::Crc32cHasher;
+pub(crate) use rama_net::codec::crc32c::Crc32cHasher;
 
 pub use crate::protocol::ip::{IPv4, IPv6};
 pub use builder::{Builder, WriteToHeader, Writer};

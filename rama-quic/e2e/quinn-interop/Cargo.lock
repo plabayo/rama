@@ -2053,10 +2053,12 @@ version = "0.6.0"
 dependencies = [
  "ahash",
  "libc",
+ "lru-slab",
  "parking_lot 0.13.0",
  "rama-core",
  "rama-net",
  "rama-utils",
+ "rand",
  "tokio",
  "tokio-util",
  "windows-sys 0.101.0",

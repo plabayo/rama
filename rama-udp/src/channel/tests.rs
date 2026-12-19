@@ -456,7 +456,7 @@ fn discard_counts_owned_entries_and_releases_budget() {
     ingress.try_deliver_copy(native, b"abcdef").unwrap();
     ingress.try_deliver_copy(packet(0), b"").unwrap();
     ingress
-        .deliver_validated(&truncated, None, || Bytes::from_static(b"gh"))
+        .deliver_validated(&truncated, None, None, || Bytes::from_static(b"gh"))
         .unwrap();
     assert_eq!(budget.queued(), 8);
 
