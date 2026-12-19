@@ -621,7 +621,11 @@ impl<T: EventDataRead> DecodeState<T> {
                     }
                     self.ready.push_back(event);
                 }
-                Err(err) => return self.absorb(err, false),
+                Err(err) if self.lenient => {
+                    // Dispatch consumed the blank line. Scanning for another would drop the next event.
+                    self.reset_after_error(err);
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -649,6 +653,10 @@ impl<T: EventDataRead> DecodeState<T> {
         self.mode = ScanMode::Recovering {
             saw_content: mid_line,
         };
+        self.reset_after_error(err);
+    }
+
+    fn reset_after_error(&mut self, err: BoxError) {
         self.builder = EventBuilder::default();
         self.event_len = 0;
         let carry = std::mem::take(&mut self.carry);
@@ -1781,6 +1789,27 @@ mod tests {
             let events = decode_in_chunks(&mut decoder, input.as_bytes(), chunk_size).unwrap();
             assert_eq!(events.len(), 3);
             assert!(events.iter().all(|event| event.data().unwrap() == "é\n🚀"));
+        }
+    }
+
+    #[test]
+    fn regression_lenient_json_resumes_after_dispatch_error() {
+        for sep in ["\n", "\r\n"] {
+            let input = format!("data: bad{sep}{sep}data: 1{sep}{sep}data: 2{sep}{sep}");
+            let mut strict = EventDecoder::<JsonEventData<u32>>::new();
+            decode_in_chunks(&mut strict, input.as_bytes(), input.len()).unwrap_err();
+            for width in 1..=input.len() {
+                let mut decoder = EventDecoder::<JsonEventData<u32>>::new().with_lenient(true);
+                let events = decode_in_chunks(&mut decoder, input.as_bytes(), width).unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .map(|e| e.data().unwrap().0)
+                        .collect::<Vec<_>>(),
+                    [1, 2]
+                );
+                assert_eq!(decoder.resync_count(), 1);
+            }
         }
     }
 

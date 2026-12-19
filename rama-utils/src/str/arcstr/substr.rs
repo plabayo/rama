@@ -193,8 +193,7 @@ impl Substr {
 
     /// Extract a substr of this substr.
     ///
-    /// If the result would be empty, a new strong reference to our parent is
-    /// not created.
+    /// Even an empty range retains the parent so its byte offset is preserved.
     ///
     /// # Examples
     /// ```

@@ -128,7 +128,9 @@ impl<R: ReadAt> BlockCache<R> {
     pub fn new(inner: R, config: &BlockCacheConfig) -> io::Result<Self> {
         let size = inner.size()?;
         let block_size = config.block_size.get();
-        let blocks = config.budget / block_size;
+        let reachable = usize::try_from(size.div_ceil(block_size as u64)).unwrap_or(usize::MAX);
+        let budget_blocks = config.budget / block_size;
+        let blocks = budget_blocks.min(reachable);
         let shard_count = if blocks == 0 {
             0
         } else {
@@ -140,10 +142,14 @@ impl<R: ReadAt> BlockCache<R> {
         let shards = (0..shard_count)
             .map(|i| {
                 // spread the remainder so the shards add up to the budget
-                let capacity = blocks / shard_count + usize::from(i < blocks % shard_count);
+                // Reserve for reachable data only, but let a shard grow into
+                // its budget when the hash distributes blocks unevenly.
+                let reserve = blocks / shard_count + usize::from(i < blocks % shard_count);
+                let capacity =
+                    budget_blocks / shard_count + usize::from(i < budget_blocks % shard_count);
                 Mutex::new(Shard {
-                    index: HashMap::with_capacity(capacity),
-                    slots: Vec::with_capacity(capacity),
+                    index: HashMap::with_capacity(reserve),
+                    slots: Vec::with_capacity(reserve),
                     capacity,
                     hand: 0,
                 })
@@ -175,7 +181,7 @@ impl<R: ReadAt> BlockCache<R> {
         self.size == 0
     }
 
-    /// Whether blocks are kept at all (the budget holds at least one block).
+    /// Whether the source is non-empty and the budget holds at least one block.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         !self.shards.is_empty()
@@ -466,6 +472,15 @@ mod tests {
 
     #[test]
     fn shards_never_exceed_blocks() {
+        let tiny = BlockCache::new(Counting::new(65), &config(kib(64), 64, 16)).unwrap();
+        assert_eq!(tiny.shards.len(), 2);
+        assert_eq!(
+            tiny.shards
+                .iter()
+                .map(|s| s.lock().slots.capacity())
+                .sum::<usize>(),
+            2
+        );
         let cache = BlockCache::new(Counting::new(100), &config(128, 64, 16)).unwrap();
         assert_eq!(cache.shards.len(), 2);
         let auto = BlockCache::new(Counting::new(100), &BlockCacheConfig::new(kib(4))).unwrap();
