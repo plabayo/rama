@@ -1,7 +1,7 @@
 //! `file:` URI paths, as defined by
 //! [RFC 8089](https://datatracker.ietf.org/doc/html/rfc8089).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::{PathRef, Uri};
 use crate::address::{AuthorityRef, Domain, Host};
@@ -55,6 +55,9 @@ impl std::error::Error for FileUriError {}
 /// everywhere else there is no such path, so it is refused rather than
 /// read from the local filesystem.
 ///
+/// Unix paths preserve decoded bytes. Other platforms replace invalid
+/// UTF-8 with the Unicode replacement character.
+///
 /// Percent-escapes are decoded per segment; a segment that decodes to a
 /// path separator is rejected rather than silently traversing. Callers
 /// should [`Uri::canonicalize`] first so `.`/`..` are resolved, and open
@@ -63,28 +66,45 @@ pub fn file_uri_path(uri: &Uri) -> Result<PathBuf, FileUriError> {
     if uri.scheme() != Some(&crate::Protocol::FILE) {
         return Err(FileUriError::NotAFileUri);
     }
-    let remote_host = match uri.authority() {
-        Some(authority) if !is_local_authority(authority) => Some(unc_host(authority)?),
-        _ => None,
-    };
-
+    let remote = uri
+        .authority()
+        .filter(|authority| !is_local_authority(*authority));
+    #[cfg(not(windows))]
+    if remote.is_some() {
+        return Err(FileUriError::NonLocalAuthority);
+    }
+    #[cfg(windows)]
+    let remote_host = remote.map(unc_host).transpose()?;
     let decoded = decode_path(uri.path().ok_or(FileUriError::MissingPath)?)?;
     if decoded.is_empty() {
         return Err(FileUriError::MissingPath);
     }
-    if remote_host.is_none() && !is_absolute_local_path(&decoded) {
-        return Err(FileUriError::RelativePath);
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+        if !decoded.starts_with(b"/") {
+            return Err(FileUriError::RelativePath);
+        }
+        Ok(PathBuf::from(OsString::from_vec(decoded)))
     }
-
-    match remote_host {
-        Some(host) => Ok(PathBuf::from(format!(
-            "\\\\{host}{}",
-            to_unc_separators(&decoded)
-        ))),
-        None => Ok(Path::new(trim_windows_drive_prefix(&decoded)).to_path_buf()),
+    #[cfg(not(unix))]
+    {
+        let decoded = String::from_utf8_lossy(&decoded);
+        #[cfg(windows)]
+        if let Some(host) = remote_host {
+            return Ok(PathBuf::from(format!(
+                "\\\\{host}{}",
+                to_unc_separators(&decoded)
+            )));
+        }
+        if !is_absolute_local_path(&decoded) {
+            return Err(FileUriError::RelativePath);
+        }
+        Ok(PathBuf::from(trim_windows_drive_prefix(&decoded)))
     }
 }
 
+#[cfg(not(unix))]
 fn is_absolute_local_path(path: &str) -> bool {
     #[cfg(not(windows))]
     {
@@ -106,14 +126,16 @@ fn is_absolute_local_path(path: &str) -> bool {
 /// Only windows has a filesystem path that names another host; elsewhere
 /// reading the local path instead would serve a different file than the one
 /// asked for.
+#[cfg(windows)]
 fn unc_host(authority: AuthorityRef<'_>) -> Result<String, FileUriError> {
-    if cfg!(not(windows)) || authority.userinfo().is_some() || !authority.port().is_unset() {
+    if authority.userinfo().is_some() || !authority.port().is_unset() {
         return Err(FileUriError::NonLocalAuthority);
     }
     Ok(authority.host().to_string())
 }
 
 /// UNC paths are `\\`-separated.
+#[cfg(windows)]
 fn to_unc_separators(path: &str) -> String {
     path.replace('/', "\\")
 }
@@ -132,6 +154,7 @@ fn is_local_authority(authority: AuthorityRef<'_>) -> bool {
 
 /// On windows `file:///C:/x` parses with path `/C:/x`; the leading slash
 /// is dropped to get `C:/x`. On unix it IS the absolute-path indicator.
+#[cfg(not(unix))]
 fn trim_windows_drive_prefix(path: &str) -> &str {
     #[cfg(windows)]
     {
@@ -149,25 +172,25 @@ fn trim_windows_drive_prefix(path: &str) -> &str {
     path
 }
 
-fn decode_path(path: PathRef<'_>) -> Result<String, FileUriError> {
-    let rooted = path.as_encoded_str().as_ref().starts_with('/');
-    let mut decoded = String::new();
+fn decode_path(path: PathRef<'_>) -> Result<Vec<u8>, FileUriError> {
+    let rooted = path.bytes.starts_with(b"/");
+    let mut decoded = Vec::with_capacity(path.bytes.len());
     if rooted {
-        decoded.push('/');
+        decoded.push(b'/');
     }
 
     for (index, segment) in path.segments().enumerate() {
-        let segment = segment.as_decoded_str();
-        if segment.contains('/') || cfg!(windows) && segment.contains('\\') {
+        let segment = segment.match_bytes(true);
+        if segment.contains(&b'/') || cfg!(windows) && segment.contains(&b'\\') {
             return Err(FileUriError::SeparatorInSegment);
         }
-        if segment.contains('\0') {
+        if segment.contains(&b'\0') {
             return Err(FileUriError::NulInSegment);
         }
         if index > 0 {
-            decoded.push('/');
+            decoded.push(b'/');
         }
-        decoded.push_str(&segment);
+        decoded.extend_from_slice(&segment);
     }
 
     Ok(decoded)
@@ -183,6 +206,17 @@ mod tests {
 
     #[test]
     fn decodes_each_segment() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            assert_eq!(
+                file_uri_path(&uri("file:///a%FF"))
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes(),
+                b"/a\xff"
+            );
+        }
         assert_eq!(
             file_uri_path(&uri("file:///tmp/a%20b/report.txt")).unwrap(),
             PathBuf::from("/tmp/a b/report.txt"),

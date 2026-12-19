@@ -292,59 +292,52 @@ fn extend_pct_encoded(out: &mut impl AppendBytes, b: u8) {
     out.append(&[b'%', high, low]);
 }
 
-#[derive(Debug, Clone)]
-struct EncodedBytes<'a> {
-    input: &'a [u8],
-    is_allowed: fn(u8) -> bool,
-    index: usize,
-    pending: [u8; 3],
-    pending_index: usize,
-    pending_len: usize,
+/// Identity only. Valid triplets keep their octet and use uppercase hex.
+/// Wire writers above and below preserve the original spelling.
+struct IdentityBytes<'a, F> {
+    rest: &'a [u8],
+    literal: F,
+    pending: [u8; 2],
+    len: usize,
 }
 
-impl<'a> EncodedBytes<'a> {
+impl<'a, F> IdentityBytes<'a, F> {
     #[inline]
-    fn new(input: &'a [u8], is_allowed: fn(u8) -> bool) -> Self {
+    fn new(rest: &'a [u8], literal: F) -> Self {
         Self {
-            input,
-            is_allowed,
-            index: 0,
-            pending: [0; 3],
-            pending_index: 0,
-            pending_len: 0,
+            rest,
+            literal,
+            pending: [0; 2],
+            len: 0,
         }
     }
 }
 
-impl Iterator for EncodedBytes<'_> {
+impl<F: Fn(u8) -> bool> Iterator for IdentityBytes<'_, F> {
     type Item = u8;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pending_index < self.pending_len {
-            let b = self.pending[self.pending_index];
-            self.pending_index += 1;
+        if self.len != 0 {
+            self.len -= 1;
+            return Some(self.pending[self.len]);
+        }
+
+        let (&b, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        let [high, low] = if b == b'%'
+            && let [hi, lo, tail @ ..] = rest
+            && let Some(byte) = rama_utils::hex::decode_pair(*hi, *lo)
+        {
+            self.rest = tail;
+            rama_utils::hex::encode_byte_upper(byte)
+        } else if (self.literal)(b) {
             return Some(b);
-        }
-
-        let b = *self.input.get(self.index)?;
-        if b == b'%' && is_pct_triplet(self.input, self.index) {
-            self.pending = [b'%', self.input[self.index + 1], self.input[self.index + 2]];
-            self.pending_index = 1;
-            self.pending_len = 3;
-            self.index += 3;
-            return Some(b'%');
-        }
-
-        self.index += 1;
-        if b != b'%' && (self.is_allowed)(b) {
-            return Some(b);
-        }
-
-        let [high, low] = rama_utils::hex::encode_byte_upper(b);
-        self.pending = [b'%', high, low];
-        self.pending_index = 1;
-        self.pending_len = 3;
+        } else {
+            rama_utils::hex::encode_byte_upper(b)
+        };
+        self.pending = [low, high];
+        self.len = 2;
         Some(b'%')
     }
 }
@@ -461,43 +454,76 @@ fn write_pct_encoded(f: &mut impl fmt::Write, b: u8) -> fmt::Result {
     f.write_str(unsafe { core::str::from_utf8_unchecked(&bytes) })
 }
 
-fn encoded_eq_preserving_pct(a: &[u8], b: &[u8], is_allowed: fn(u8) -> bool) -> bool {
-    // Identical bytes encode identically; only differing bytes need the byte walk.
-    a == b || EncodedBytes::new(a, is_allowed).eq(EncodedBytes::new(b, is_allowed))
+// A malformed percent sign is quoted in paths, queries and fragments.
+// Lenient userinfo and raw query pairs preserve it.
+fn segment_literal(b: u8) -> bool {
+    b != b'%' && is_segment_byte(b)
 }
 
-fn encoded_cmp_preserving_pct(a: &[u8], b: &[u8], is_allowed: fn(u8) -> bool) -> Ordering {
-    EncodedBytes::new(a, is_allowed).cmp(EncodedBytes::new(b, is_allowed))
+fn query_literal(b: u8) -> bool {
+    b != b'%' && is_query_fragment_byte(b)
 }
 
-fn hash_encoded_preserving_pct<H: Hasher>(state: &mut H, input: &[u8], is_allowed: fn(u8) -> bool) {
+#[inline]
+pub(super) fn identity_eq(a: &[u8], b: &[u8], literal: impl Fn(u8) -> bool + Copy) -> bool {
+    a == b || IdentityBytes::new(a, literal).eq(IdentityBytes::new(b, literal))
+}
+
+#[inline]
+pub(crate) fn identity_cmp(a: &[u8], b: &[u8], literal: impl Fn(u8) -> bool + Copy) -> Ordering {
+    IdentityBytes::new(a, literal).cmp(IdentityBytes::new(b, literal))
+}
+
+const HASH_BLOCK: usize = 64;
+
+/// Give equal components identical hasher write boundaries. Borrow complete
+/// blocks until the first byte requiring quoting or triplet case folding.
+#[inline]
+pub(crate) fn hash_identity<H: Hasher>(state: &mut H, input: &[u8], literal: impl Fn(u8) -> bool) {
     let mut i = 0;
-    let mut start = 0;
     while i < input.len() {
-        match input[i] {
-            b'%' if is_pct_triplet(input, i) => i += 3,
-            b'%' => {
-                state.write(&input[start..i]);
-                hash_pct_encoded(state, input[i]);
-                i += 1;
-                start = i;
+        let b = input[i];
+        if b == b'%' {
+            if !is_pct_triplet(input, i)
+                || input[i + 1].is_ascii_lowercase()
+                || input[i + 2].is_ascii_lowercase()
+            {
+                break;
             }
-            b if is_allowed(b) => i += 1,
-            b => {
-                state.write(&input[start..i]);
-                hash_pct_encoded(state, b);
-                i += 1;
-                start = i;
-            }
+            i += 3;
+        } else if literal(b) {
+            i += 1;
+        } else {
+            break;
         }
     }
-    state.write(&input[start..]);
+    if i == input.len() {
+        for chunk in input.chunks(HASH_BLOCK) {
+            state.write(chunk);
+        }
+        state.write_u8(0xff);
+        return;
+    }
+    let (prefix, rest) = input.split_at(i);
+    let (blocks, tail) = prefix.as_chunks::<HASH_BLOCK>();
+    for chunk in blocks {
+        state.write(chunk);
+    }
+    let mut block = [0; HASH_BLOCK];
+    let mut len = tail.len();
+    block[..len].copy_from_slice(tail);
+    for byte in IdentityBytes::new(rest, literal) {
+        block[len] = byte;
+        len += 1;
+        if len == block.len() {
+            state.write(&block);
+            len = 0;
+        }
+    }
+    if len != 0 {
+        state.write(&block[..len]);
+    }
     state.write_u8(0xff);
-}
-
-fn hash_pct_encoded<H: Hasher>(state: &mut H, b: u8) {
-    let [high, low] = rama_utils::hex::encode_byte_upper(b);
-    state.write(&[b'%', high, low]);
 }
 
 fn extend_encoded_preserving_pct(
@@ -640,17 +666,17 @@ pub(super) fn write_encoded_segment(f: &mut fmt::Formatter<'_>, input: &[u8]) ->
 
 #[inline]
 pub(super) fn encoded_segment_eq(a: &[u8], b: &[u8]) -> bool {
-    encoded_eq_preserving_pct(a, b, is_segment_byte)
+    identity_eq(a, b, segment_literal)
 }
 
 #[inline]
 pub(super) fn encoded_segment_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    encoded_cmp_preserving_pct(a, b, is_segment_byte)
+    identity_cmp(a, b, segment_literal)
 }
 
 #[inline]
 pub(super) fn hash_encoded_segment<H: Hasher>(state: &mut H, input: &[u8]) {
-    hash_encoded_preserving_pct(state, input, is_segment_byte);
+    hash_identity(state, input, segment_literal);
 }
 
 #[inline]
@@ -670,17 +696,17 @@ pub(super) fn extend_encoded_query(out: &mut impl AppendBytes, input: &[u8]) {
 
 #[inline]
 pub(super) fn encoded_query_eq(a: &[u8], b: &[u8]) -> bool {
-    encoded_eq_preserving_pct(a, b, is_query_fragment_byte)
+    identity_eq(a, b, query_literal)
 }
 
 #[inline]
 pub(super) fn encoded_query_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    encoded_cmp_preserving_pct(a, b, is_query_fragment_byte)
+    identity_cmp(a, b, query_literal)
 }
 
 #[inline]
 pub(super) fn hash_encoded_query<H: Hasher>(state: &mut H, input: &[u8]) {
-    hash_encoded_preserving_pct(state, input, is_query_fragment_byte);
+    hash_identity(state, input, query_literal);
 }
 
 #[inline]
@@ -695,17 +721,17 @@ pub(super) fn write_encoded_fragment(f: &mut fmt::Formatter<'_>, input: &[u8]) -
 
 #[inline]
 pub(super) fn encoded_fragment_eq(a: &[u8], b: &[u8]) -> bool {
-    encoded_eq_preserving_pct(a, b, is_query_fragment_byte)
+    identity_eq(a, b, query_literal)
 }
 
 #[inline]
 pub(super) fn encoded_fragment_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    encoded_cmp_preserving_pct(a, b, is_query_fragment_byte)
+    identity_cmp(a, b, query_literal)
 }
 
 #[inline]
 pub(super) fn hash_encoded_fragment<H: Hasher>(state: &mut H, input: &[u8]) {
-    hash_encoded_preserving_pct(state, input, is_query_fragment_byte);
+    hash_identity(state, input, query_literal);
 }
 
 #[inline]

@@ -29,9 +29,8 @@ use percent_encoding::percent_decode;
 /// `Default` produces an empty query (zero bytes — distinct from
 /// "no query"; the distinction is owned by [`super::Uri::query`] /
 /// [`super::Uri::set_query`]). `Display` writes the explicitly encoded
-/// query view (no leading `?`). `Hash` / `PartialOrd` / `Ord` use that
-/// same encoded view, so raw component text and its pct-encoded spelling
-/// compare consistently.
+/// query view (no leading `?`). Comparison and hashing use this view
+/// with case-insensitive hex digits in valid percent escapes.
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     pub(crate) bytes: BytesMut,
@@ -422,7 +421,9 @@ impl core::error::Error for QueryDeserializeError {
 /// [`QueryMut::drain`](super::QueryMut::drain) — popping a pair off a
 /// query doesn't copy the byte content (the buffer is refcount-shared
 /// with the source).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Pair identity preserves the raw form spelling except for hex case in
+/// valid percent escapes. In particular, `+` and `%2B` have different meanings.
+#[derive(Debug, Clone, Eq)]
 pub struct QueryPair {
     raw: Bytes,
     /// Byte offset of `=` within `raw`, or `None` for a bare key.
@@ -496,6 +497,18 @@ impl QueryPair {
     }
 }
 
+impl PartialEq for QueryPair {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl Hash for QueryPair {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        super::encode::hash_identity(state, &self.raw, |_| true);
+    }
+}
+
 impl core::fmt::Display for QueryPair {
     #[inline(always)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -509,7 +522,7 @@ impl core::fmt::Display for QueryPair {
 /// Decoded views apply the form-urlencoded convention (`+` → space,
 /// `%XX` → byte) — distinct from [`QueryRef::as_decoded_str`] which only
 /// percent-decodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct QueryPairRef<'a> {
     raw: &'a [u8],
     /// Byte offset of `=` within `raw`, or `None` for a bare key.
@@ -594,6 +607,12 @@ impl<'a> QueryPairRef<'a> {
     #[inline(always)]
     pub(super) fn value_bytes(self) -> Option<&'a [u8]> {
         self.eq_at.map(|i| &self.raw[i as usize + 1..])
+    }
+}
+
+impl PartialEq for QueryPairRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        super::encode::identity_eq(self.raw, other.raw, |_| true)
     }
 }
 

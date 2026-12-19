@@ -789,30 +789,13 @@ impl<T> PathRouter<T> {
         let matched = self.root.match_prefix(segments, 0)?;
         let captures = if !matched.route.has_captures {
             PathCaptures::empty(&matched.route.pattern.names)
-        } else if segments.len() == content.len() {
-            matched.route.pattern.captures(path)?
         } else {
-            // Captures come from the segments this lookup may cover, not from the whole path.
-            let mut covered = String::new();
-            for segment in segments {
-                covered.push('/');
-                covered.push_str(segment.as_ref());
-            }
-            let captures = matched
+            // Bind exactly the prefix chosen by the trie. A second unbounded
+            // prefix search could stop at an earlier occurrence of a literal.
+            matched
                 .route
                 .pattern
-                .captures(PathRef::from_raw_str(&covered))?;
-            PathCaptures {
-                names: captures.names,
-                bindings: captures
-                    .bindings
-                    .into_iter()
-                    .map(|binding| Binding {
-                        value: Cow::Owned(binding.value.into_owned()),
-                        ..binding
-                    })
-                    .collect(),
-            }
+                .captures_with_prefix_mode(path, false, Some(matched.consumed))?
         };
         Some(PathRouteMatch {
             value: &matched.route.value,
@@ -1261,7 +1244,7 @@ impl PathPattern {
         // Split on `/`. An empty `body` (root pattern `/`) yields no
         // segments, which together with `TrailingSlash::Required` matches
         // exactly `/`.
-        if !body.is_empty() {
+        if !body.is_empty() || raw == b"/" && trailing != TrailingSlash::Forbidden {
             for seg in body.split(|&b| b == b'/') {
                 match parse_catchall(seg) {
                     Some(CatchAll::Anon) => {
@@ -1485,17 +1468,18 @@ impl PathPattern {
     /// ```
     #[must_use]
     pub fn captures<'p>(&self, path: PathRef<'p>) -> Option<PathCaptures<'_, 'p>> {
-        self.captures_with_prefix_mode(path, self.prefix)
+        self.captures_with_prefix_mode(path, self.prefix, None)
     }
 
     fn captures_exact<'p>(&self, path: PathRef<'p>) -> Option<PathCaptures<'_, 'p>> {
-        self.captures_with_prefix_mode(path, false)
+        self.captures_with_prefix_mode(path, false, None)
     }
 
     fn captures_with_prefix_mode<'p>(
         &self,
         path: PathRef<'p>,
         prefix: bool,
+        consumed: Option<usize>,
     ) -> Option<PathCaptures<'_, 'p>> {
         // A capture-free pattern binds nothing, so the allocation-free match decides it.
         if self.capture_free && !self.prefix && !prefix {
@@ -1505,7 +1489,7 @@ impl PathPattern {
         }
         // Leading literal segments match positionally, so a miss on one settles
         // the pattern before the path is split and collected.
-        let mut segments = path.segments();
+        let mut segments = path.segments().take(consumed.unwrap_or(usize::MAX));
         let mut all: SmallVec<[Cow<'p, [u8]>; 8]> = SmallVec::new();
         for segment in &self.segments {
             let PatternSegment::Normal {
@@ -1527,7 +1511,7 @@ impl PathPattern {
         // A prefix match ignores trailing segments + trailing-slash policy, so
         // it matches against all segments; a full match trims the trailing-`/`
         // marker and enforces the policy.
-        let segs: &[Cow<'p, [u8]>] = if prefix {
+        let segs: &[Cow<'p, [u8]>] = if prefix || consumed.is_some() {
             &all
         } else {
             self.check_trailing(&all)?

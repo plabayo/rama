@@ -128,13 +128,24 @@ impl ProxyProtocol {
     }
 
     fn from_scheme_name(name: &str) -> Result<Self, BoxError> {
+        let protocol = Protocol::try_from(name).context("parse the protocol of a proxy scheme")?;
+        if name.eq_ignore_ascii_case("masque") {
+            return Err(BoxError::from_static_str(
+                "masque is not a proxy scheme: use h3+udp:// or an http scheme with a path template",
+            ));
+        }
+        Ok(protocol.into())
+    }
+}
+
+impl From<Protocol> for ProxyProtocol {
+    fn from(protocol: Protocol) -> Self {
         let http = |version, secure| Self::Http {
             version: Some(version),
             secure,
             path_template: None,
         };
-        let protocol = Protocol::try_from(name).context("parse the protocol of a proxy scheme")?;
-        Ok(match_ignore_ascii_case_str! {
+        match_ignore_ascii_case_str! {
             match(protocol.as_str()) {
                 "h1" => http(Version::HTTP_11, true),
                 "h2" => http(Version::HTTP_2, true),
@@ -144,12 +155,9 @@ impl ProxyProtocol {
                 "https" => Self::HTTPS,
                 "socks5" => Self::SOCKS5,
                 "socks5h" => Self::SOCKS5H,
-                "masque" => return Err(BoxError::from_static_str(
-                    "masque is not a proxy scheme: use h3+udp:// or an http scheme with a path template",
-                )),
                 _ => Self::Custom(SmolStr::new(protocol.as_str())),
             }
-        })
+        }
     }
 }
 

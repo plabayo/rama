@@ -350,6 +350,13 @@ fn retain_drops_empty_fragments() {
 
 #[test]
 fn set_pair_replaces_all_and_appends_last() {
+    let mut keys = parse_graceful("/p?c++=spaces&A=letter").unwrap();
+    for value in [1, 2] {
+        keys.query_mut()
+            .set_pair("c++", value)
+            .set_pair("%41", value);
+    }
+    assert_eq!(keys.to_string(), "/p?c++=spaces&A=letter&c%2B%2B=2&%2541=2");
     let mut uri: Uri = parse_graceful("/p?page=1&sort=asc&page=2").unwrap();
     uri.query_mut().set_pair("page", 3);
     assert_eq!(uri.to_string(), "/p?sort=asc&page=3");

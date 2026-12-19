@@ -149,14 +149,17 @@ pub(super) fn resolve(base: &Uri, reference: &Uri, mode: ResolveMode) -> Result<
 
     // Cap the result so it can round-trip through the parser (which uses
     // u16 offsets internally).
-    let total = serialized_len(&owned);
-    if total > MAX_URI_LEN {
-        return Err(ResolveError::ResultTooLong { len: total });
-    }
-
-    Ok(Uri {
+    let needs_count = may_exceed_limit(&owned);
+    let uri = Uri {
         inner: UriInner::Owned(Arc::new(owned)),
-    })
+    };
+    if needs_count {
+        let len = display_len(&uri);
+        if len > MAX_URI_LEN {
+            return Err(ResolveError::ResultTooLong { len });
+        }
+    }
+    Ok(uri)
 }
 
 // ---------------------------------------------------------------------------
@@ -290,12 +293,9 @@ pub(super) fn remove_dot_segments_graceful(input: &[u8]) -> BytesMut {
 // Size estimation for the cap check
 // ---------------------------------------------------------------------------
 
-/// Estimate the serialized byte length of `owned` (matches what `Display`
-/// would emit). Used to enforce the [`MAX_URI_LEN`] cap on the resolved
-/// URI without an extra `to_string()` allocation.
-fn serialized_len(owned: &OwnedUriRef) -> usize {
-    use core::fmt::Write as _;
-
+/// Avoid scanning ordinary paths, queries and fragments. Each raw byte
+/// may expand to at most one percent triplet when the URI is displayed.
+fn may_exceed_limit(owned: &OwnedUriRef) -> bool {
     let mut n = 0;
     if let Some(scheme) = &owned.scheme {
         n += scheme.as_str().len() + 1; // ":" suffix
@@ -305,25 +305,8 @@ fn serialized_len(owned: &OwnedUriRef) -> usize {
         if let Some(ui) = &auth.user_info {
             n += ui.as_bytes().len() + 1; // "@" suffix
         }
-        // Host length without materialising a `String`: drive `Display`
-        // into a write-counting adapter that just accumulates the byte
-        // length of every fragment.
-        let mut counter = FmtLenCounter(0);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "FmtLenCounter::write_str is infallible by construction"
-        )]
-        let _ = write!(&mut counter, "{}", auth.address.host);
-        n += counter.0;
-        match auth.address.port {
-            crate::address::OptPort::Unset => {}
-            crate::address::OptPort::Empty => {
-                n += 1; // bare ":"
-            }
-            crate::address::OptPort::Set(port) => {
-                n += 1 + port_decimal_len(port); // ":" + digits
-            }
-        }
+        // Count the same brackets and port delimiters as the authority writer.
+        n += display_len(&auth.address);
     }
     n += owned.path.len();
     n += path_prefix(&owned.path, owned.authority.is_some()).len();
@@ -333,29 +316,26 @@ fn serialized_len(owned: &OwnedUriRef) -> usize {
     if let Some(f) = &owned.fragment {
         n += 1 + f.bytes.len(); // "#" + bytes
     }
-    n
+    n > MAX_URI_LEN / 3
 }
 
-/// [`fmt::Write`] sink that accumulates the byte length of everything
-/// written to it, discarding the bytes themselves. Lets [`serialized_len`]
-/// compute a `Host` (or any other `Display`) rendered size with zero
-/// allocation.
+fn display_len(value: &impl core::fmt::Display) -> usize {
+    use core::fmt::Write as _;
+    let mut counter = FmtLenCounter(0);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the counting sink is infallible"
+    )]
+    let _ = write!(&mut counter, "{value}");
+    counter.0
+}
+
+/// Count rendered bytes without allocating a string.
 struct FmtLenCounter(usize);
 
 impl core::fmt::Write for FmtLenCounter {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         self.0 += s.len();
         Ok(())
-    }
-}
-
-#[inline]
-fn port_decimal_len(port: u16) -> usize {
-    match port {
-        0..=9 => 1,
-        10..=99 => 2,
-        100..=999 => 3,
-        1000..=9999 => 4,
-        _ => 5,
     }
 }

@@ -290,7 +290,11 @@ impl Domain {
         let mut b = DomainBuilder::new();
         b.push_label_segments(sub.domain_as_str())?;
         b.append(self)?;
-        b.finish()
+        if self.is_fqdn() {
+            b.finish_fqdn()
+        } else {
+            b.finish()
+        }
     }
 
     /// Promote this [`Domain`] to a wildcard.
@@ -357,7 +361,11 @@ impl Domain {
         other.is_sub_of(self)
     }
 
-    /// Compare the registrable domain
+    /// Whether these names are equal or share a registrable domain.
+    ///
+    /// Identical public suffixes compare equal under [`Domain`] identity
+    /// (for example, `com` and `COM.`). Different names without a registrable
+    /// domain do not match one another.
     ///
     /// # Example
     ///
@@ -378,9 +386,21 @@ impl Domain {
     /// ```
     #[must_use]
     pub fn have_same_registrable_domain(&self, other: &Self) -> bool {
-        let this_rd = psl::domain_str(self.as_str());
-        let other_rd = psl::domain_str(other.as_str());
-        this_rd == other_rd
+        // Identity is sufficient even when neither name has a registrable
+        // domain, and avoids the PSL lookup for this common case.
+        if self.as_str() == other.as_str() {
+            return true;
+        }
+        let mut left = [0; MAX_NAME_LEN + 1];
+        let mut right = [0; MAX_NAME_LEN + 1];
+        let this = self.psl_name(&mut left);
+        let other = other.psl_name(&mut right);
+        // Validated names have no empty interior labels. Only the optional
+        // leading and trailing dots are ignored by Domain identity.
+        if this.trim_matches('.') == other.trim_matches('.') {
+            return true;
+        }
+        psl::domain_str(this).is_some_and(|domain| Some(domain) == psl::domain_str(other))
     }
 
     /// Get the public suffix of the domain
@@ -395,7 +415,23 @@ impl Domain {
     /// ```
     #[must_use]
     pub fn suffix(&self) -> Option<&str> {
-        psl::suffix_str(self.as_str())
+        let mut scratch = [0; MAX_NAME_LEN + 1];
+        let name = self.psl_name(&mut scratch);
+        let suffix = psl::suffix_str(name)?;
+        let start = name.trim_end_matches('.').len().checked_sub(suffix.len())?;
+        Some(&self.as_str()[start..start + suffix.len()])
+    }
+
+    // Domain is validated ASCII, up to MAX_NAME_LEN plus a root dot.
+    fn psl_name<'a>(&'a self, scratch: &'a mut [u8; MAX_NAME_LEN + 1]) -> &'a str {
+        let name = self.as_str();
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return name;
+        }
+        let dst = &mut scratch[..name.len()];
+        dst.copy_from_slice(name.as_bytes());
+        dst.make_ascii_lowercase();
+        core::str::from_utf8(dst).unwrap_or(name)
     }
 
     /// Gets the length of domain
@@ -521,7 +557,12 @@ impl<'a> DomainRef<'a> {
     #[must_use]
     pub fn as_unicode(&self) -> crate::std::borrow::Cow<'a, str> {
         let s = self.as_str();
-        if memchr::memmem::find(s.as_bytes(), b"xn--").is_none() {
+        if !s.split('.').any(|label| {
+            label
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"xn--"))
+        }) {
             return crate::std::borrow::Cow::Borrowed(s);
         }
         let (unicode, _result) = idna::domain_to_unicode(s);
@@ -698,6 +739,70 @@ impl TryFrom<Vec<u8>> for Domain {
     }
 }
 
+#[cfg(feature = "idna")]
+pub(super) fn is_loopback_idn(input: &str) -> bool {
+    use crate::address::ip::IntoCanonicalIpAddr as _;
+
+    // As in domain_to_ascii, but keep the output local. A longer result
+    // cannot pass DomainRef validation even with the optional root dot.
+    struct Output {
+        bytes: [u8; MAX_NAME_LEN + 1],
+        len: usize,
+    }
+    impl fmt::Write for Output {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            // Keep the sink infallible. The Punycode encoder can treat a
+            // write error as an internal overflow. Count excess bytes so
+            // we reject the whole name instead of validating a prefix.
+            let end = self.len.saturating_add(s.len());
+            if let Some(dst) = self.bytes.get_mut(self.len..end) {
+                dst.copy_from_slice(s.as_bytes());
+            }
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut out = Output {
+        bytes: [0; MAX_NAME_LEN + 1],
+        len: 0,
+    };
+    if write_idn_ascii(input, &mut out).is_err() {
+        return false;
+    }
+    let Some(bytes) = out.bytes.get(..out.len) else {
+        return false;
+    };
+    DomainRef::try_from(bytes).is_ok_and(|name| {
+        name.is_loopback()
+            || name
+                .as_str()
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.into_canonical_ip_addr().is_loopback())
+    })
+}
+
+/// Use the same UTS #46 options as idna::domain_to_ascii for both owned
+/// domains and temporary views. Domain validation enforces DNS length limits.
+#[cfg(feature = "idna")]
+fn write_idn_ascii(input: &str, output: &mut impl fmt::Write) -> Result<(), DomainParseError> {
+    use idna::uts46::{AsciiDenyList, ErrorPolicy, Hyphens, ProcessingSuccess, Uts46};
+    match Uts46::new().process(
+        input.as_bytes(),
+        AsciiDenyList::EMPTY,
+        Hyphens::Allow,
+        ErrorPolicy::FailFast,
+        |_, _, _| false,
+        output,
+        None,
+    ) {
+        Ok(ProcessingSuccess::Passthrough) => output
+            .write_str(input)
+            .map_err(|_err| DomainParseError::idna_processing()),
+        Ok(ProcessingSuccess::WroteToSink) => Ok(()),
+        Err(_) => Err(DomainParseError::idna_processing()),
+    }
+}
+
 /// Convert a non-ASCII domain string to its ASCII-Compatible Encoding
 /// (ACE / Punycode) via UTS #46 non-transitional processing.
 ///
@@ -708,7 +813,9 @@ impl TryFrom<Vec<u8>> for Domain {
 fn idn_to_ascii(input: &str) -> Result<String, DomainParseError> {
     #[cfg(feature = "idna")]
     {
-        idna::domain_to_ascii(input).map_err(|_e| DomainParseError::idna_processing())
+        let mut output = String::new();
+        write_idn_ascii(input, &mut output)?;
+        Ok(output)
     }
 
     #[cfg(not(feature = "idna"))]
@@ -1297,6 +1404,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regression_domain_case_in_derived_views() {
+        let d = Domain::from_static("www.Example.CO.UK");
+        assert_eq!(d.suffix(), Some("CO.UK"));
+        assert!(d.have_same_registrable_domain(&Domain::from_static("example.co.uk")));
+        assert!(
+            !Domain::from_static("com").have_same_registrable_domain(&Domain::from_static("org"))
+        );
+        assert!(
+            Domain::from_static("com").have_same_registrable_domain(&Domain::from_static("COM."))
+        );
+        #[cfg(feature = "idna")]
+        assert_eq!(
+            Domain::from_static("XN--BCHER-KVA.example").as_unicode(),
+            "bücher.example"
+        );
+    }
+
+    #[test]
     fn canonicalize_lowercases_the_presentation() {
         assert_eq!(
             Domain::from_static("EXAMPLE.Com").canonicalize().as_str(),
@@ -1531,6 +1656,7 @@ mod tests {
     #[test]
     fn as_sub_success() {
         let test_cases = vec![
+            ("example.com.", "www", "www.example.com."),
             ("example.com", "www", "www.example.com"),
             ("fp.ramaproxy.org", "h1", "h1.fp.ramaproxy.org"),
             (
@@ -1544,7 +1670,7 @@ mod tests {
             let domain = Domain::from_static(domain_raw);
             let msg = format!("{:?}", (domain_raw, sub, expected_output));
             let subdomain = domain.try_as_sub(sub).expect(&msg);
-            assert_eq!(expected_output, subdomain);
+            assert_eq!(expected_output, subdomain.as_str());
         }
     }
 
@@ -1832,12 +1958,25 @@ mod tests {
         // With trailing dot (FQDN form), total bytes = 254, still accepted.
         let fqdn = format!("{prefix}.");
         assert_eq!(fqdn.len(), 254);
-        Domain::try_from(fqdn)
+        let upper = Domain::try_from(fqdn.to_ascii_uppercase()).unwrap();
+        let domain = Domain::try_from(fqdn)
             .expect("FQDN with trailing dot should be accepted at 254 octets total");
+        assert_eq!(upper.suffix(), Some("A".repeat(62).as_str()));
+        assert!(domain.have_same_registrable_domain(&upper));
         // But 254 effective octets (no trailing dot) is rejected.
         let too_long = format!("{prefix}c");
         assert_eq!(too_long.len(), 254);
         Domain::try_from(too_long).unwrap_err();
+
+        #[cfg(feature = "idna")]
+        {
+            // The limit applies after IDNA conversion, including the root dot.
+            let name = format!("{l63}.{l63}.{l63}.{}.ｌｏｃａｌｈｏｓｔ.", "a".repeat(51));
+            assert!(super::is_loopback_idn(&name));
+            // Punycode output itself can cross the buffer boundary.
+            assert!(!super::is_loopback_idn(&"ä".repeat(254)));
+            assert!(!super::is_loopback_idn(&name.replacen('.', ".b.", 1)));
+        }
     }
 
     /// Regression: `is_valid_name` (the const validator behind

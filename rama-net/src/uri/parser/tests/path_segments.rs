@@ -214,6 +214,13 @@ fn decoded_invalid_utf8_uses_replacement_char() {
 fn encoded_path_and_segment_preserve_valid_pct_only() {
     let path = PathRef::from_raw_str("/hello world/%2F/%zz/%");
     assert_eq!(path.as_encoded_str(), "/hello%20world/%2F/%25zz/%25");
+    let encoded = PathRef::from_raw_str("/hello%20world/%2f/%25zz/%25");
+    assert_eq!(path, encoded);
+    assert_eq!(path.cmp(&encoded), core::cmp::Ordering::Equal);
+    assert_eq!(
+        crate::test_hash::hash(&path),
+        crate::test_hash::hash(&encoded)
+    );
 
     let segments: Vec<_> = path
         .segments()

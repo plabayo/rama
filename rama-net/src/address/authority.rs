@@ -23,6 +23,8 @@ use crate::{
 /// credential (the *decoded, logical* layer) call [`UserInfo::to_basic`],
 /// which percent-decodes and validates; [`From<Basic>`](UserInfo) is the
 /// percent-encoding reverse. The two types are kept distinct on purpose.
+/// A leniently parsed userinfo may contain raw URI delimiters; `Display`
+/// quotes `/`, `?`, and `#` so reparsing does not change the host.
 ///
 /// Parsing: an unbracketed IPv6 address never carries a port (`::1:80` is one
 /// address); a port requires brackets (`[::1]:80`).
@@ -715,7 +717,7 @@ impl TryFrom<&[u8]> for Authority {
 ///
 /// `PartialEq` / `Eq` / `Hash` follow the same component-wise rules as
 /// the owned [`Authority`] (case-insensitive host via `HostRef`'s impl,
-/// strict equality on userinfo / port), so the two types are
+/// rendered userinfo and exact port), so the two types are
 /// interchangeable as collection keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AuthorityRef<'a> {

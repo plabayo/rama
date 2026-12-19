@@ -94,6 +94,22 @@ fn canonicalize_owned(mut owned: OwnedUriRef) -> OwnedUriRef {
     // segments like `.` / `..` that collapse to empty still get the
     // `/` rewrite below).
     owned.path = remove_dot_segments_graceful(&owned.path);
+    // Without a protective dot a relative first segment containing a colon
+    // would be parsed as a scheme on the next round trip.
+    if owned.scheme.is_none()
+        && owned.authority.is_none()
+        && owned
+            .path
+            .as_ref()
+            .split(|&b| b == b'/')
+            .next()
+            .is_some_and(|first| first.contains(&b':'))
+    {
+        let mut path = BytesMut::with_capacity(2 + owned.path.len());
+        path.extend_from_slice(b"./");
+        path.extend_from_slice(&owned.path);
+        owned.path = path;
+    }
 
     // 4. Empty path → `/` when authority is present (§6.2.3).
     if owned.authority.is_some() && owned.path.is_empty() {

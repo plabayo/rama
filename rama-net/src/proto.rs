@@ -72,7 +72,48 @@ enum ProtocolKind {
     /// Has no default port — `data:` is not a network protocol.
     Data,
     /// Custom protocol.
-    Custom(SmolStr),
+    Custom(CustomScheme),
+}
+
+// Retain the spelling for display, but use the same ASCII folding for
+// identity as comparison against a string. Built-ins keep enum comparisons.
+#[derive(Debug, Clone, Eq)]
+struct CustomScheme(SmolStr);
+
+impl PartialEq for CustomScheme {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Ord for CustomScheme {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(other.0.bytes().map(|b| b.to_ascii_lowercase()))
+    }
+}
+
+impl PartialOrd for CustomScheme {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl core::hash::Hash for CustomScheme {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.len());
+        // Fold into a stack buffer so hashing a scheme does not call the
+        // hasher once per byte or allocate for long custom schemes.
+        for chunk in self.0.as_bytes().chunks(64) {
+            let mut folded = [0; 64];
+            for (dst, src) in folded.iter_mut().zip(chunk) {
+                *dst = src.to_ascii_lowercase();
+            }
+            state.write(&folded[..chunk.len()]);
+        }
+    }
 }
 
 impl Protocol {
@@ -223,7 +264,7 @@ impl Protocol {
         } else if eq_ignore_ascii_case!(s, Self::DATA_SCHEME) {
             ProtocolKind::Data
         } else if validate_scheme_str(s) {
-            ProtocolKind::Custom(SmolStr::new_static(s))
+            ProtocolKind::Custom(CustomScheme(SmolStr::new_static(s)))
         } else {
             panic!("invalid static protocol str");
         })
@@ -396,7 +437,7 @@ impl Protocol {
             ProtocolKind::Socks5h => Self::SOCKS5H_SCHEME,
             ProtocolKind::File => Self::FILE_SCHEME,
             ProtocolKind::Data => Self::DATA_SCHEME,
-            ProtocolKind::Custom(s) => s.as_ref(),
+            ProtocolKind::Custom(s) => s.0.as_ref(),
         }
     }
 
@@ -408,12 +449,12 @@ impl Protocol {
     #[must_use]
     pub fn canonicalize(self) -> Self {
         match self.0 {
-            ProtocolKind::Custom(scheme)
+            ProtocolKind::Custom(CustomScheme(scheme))
                 if scheme.bytes().any(|byte| byte.is_ascii_uppercase()) =>
             {
-                Self(ProtocolKind::Custom(SmolStr::new(
+                Self(ProtocolKind::Custom(CustomScheme(SmolStr::new(
                     scheme.to_ascii_lowercase(),
-                )))
+                ))))
             }
             _ => self,
         }
@@ -466,7 +507,7 @@ impl TryFrom<&str> for Protocol {
         // cap scheme length (RFC 3986 doesn't either), so a custom scheme
         // > 23 bytes is a valid graceful input and must not abort.
         Ok(try_to_convert_str_to_non_custom_protocol(s)?
-            .unwrap_or_else(|| Self(ProtocolKind::Custom(SmolStr::new(s)))))
+            .unwrap_or_else(|| Self(ProtocolKind::Custom(CustomScheme(SmolStr::new(s))))))
     }
 }
 
@@ -475,7 +516,7 @@ impl TryFrom<String> for Protocol {
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
         Ok(try_to_convert_str_to_non_custom_protocol(&s)?
-            .unwrap_or(Self(ProtocolKind::Custom(SmolStr::new(s)))))
+            .unwrap_or(Self(ProtocolKind::Custom(CustomScheme(SmolStr::new(s))))))
     }
 }
 
@@ -484,7 +525,7 @@ impl TryFrom<&String> for Protocol {
 
     fn try_from(s: &String) -> Result<Self, Self::Error> {
         Ok(try_to_convert_str_to_non_custom_protocol(s)?
-            .unwrap_or_else(|| Self(ProtocolKind::Custom(SmolStr::new(s)))))
+            .unwrap_or_else(|| Self(ProtocolKind::Custom(CustomScheme(SmolStr::new(s))))))
     }
 }
 
@@ -500,7 +541,7 @@ impl PartialEq<str> for Protocol {
     fn eq(&self, other: &str) -> bool {
         match &self.0 {
             ProtocolKind::Https => other.eq_ignore_ascii_case(Self::HTTPS_SCHEME),
-            ProtocolKind::Http => other.eq_ignore_ascii_case(Self::HTTP_SCHEME) || other.is_empty(),
+            ProtocolKind::Http => other.eq_ignore_ascii_case(Self::HTTP_SCHEME),
             ProtocolKind::Icap => other.eq_ignore_ascii_case(Self::ICAP_SCHEME),
             ProtocolKind::Icaps => other.eq_ignore_ascii_case(Self::ICAPS_SCHEME),
             ProtocolKind::Socks5 => other.eq_ignore_ascii_case(Self::SOCKS5_SCHEME),
@@ -509,7 +550,7 @@ impl PartialEq<str> for Protocol {
             ProtocolKind::Wss => other.eq_ignore_ascii_case(Self::WSS_SCHEME),
             ProtocolKind::File => other.eq_ignore_ascii_case(Self::FILE_SCHEME),
             ProtocolKind::Data => other.eq_ignore_ascii_case(Self::DATA_SCHEME),
-            ProtocolKind::Custom(s) => other.eq_ignore_ascii_case(s),
+            ProtocolKind::Custom(s) => other.eq_ignore_ascii_case(&s.0),
         }
     }
 }
@@ -586,11 +627,11 @@ const fn validate_scheme_str(s: &str) -> bool {
 }
 
 const fn validate_scheme_slice(s: &[u8]) -> bool {
-    if s.is_empty() || s.len() > MAX_SCHEME_LEN {
+    if s.is_empty() || s.len() > MAX_SCHEME_LEN || !s[0].is_ascii_alphabetic() {
         return false;
     }
 
-    let mut i = 0;
+    let mut i = 1;
     while i < s.len() {
         if SCHEME_CHARS[s[i] as usize] == 0 {
             return false;
@@ -671,6 +712,22 @@ mod tests {
             "custom"
         );
         assert_eq!(Protocol::HTTPS.canonicalize(), Protocol::HTTPS);
+
+        use core::hash::{Hash, Hasher};
+        for name in [
+            "Custom",
+            "ThisIsALongerCustomProtocolNameWithMixedCASE1234567890",
+        ] {
+            let upper = Protocol::try_from(name).unwrap();
+            let lower = Protocol::try_from(name.to_ascii_lowercase()).unwrap();
+            let hash = |value: &Protocol| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                value.hash(&mut hasher);
+                hasher.finish()
+            };
+            assert_eq!(upper, lower);
+            assert_eq!(hash(&upper), hash(&lower));
+        }
     }
 
     #[test]
@@ -742,6 +799,9 @@ mod tests {
 
     #[test]
     fn empty_scheme_rejected() {
+        assert_ne!(Protocol::HTTP, "");
+        assert_ne!("", Protocol::HTTP);
+        assert_eq!("HtTp", Protocol::HTTP);
         // Per RFC 3986 §3.1 `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-"
         // / "." )` — empty is not valid. Reject explicitly rather than
         // silently defaulting to HTTP.
@@ -750,11 +810,15 @@ mod tests {
     }
 
     #[test]
-    fn try_from_rejects_non_ascii_scheme() {
+    fn try_from_rejects_invalid_scheme_bytes() {
         // RFC 3986 §3.1: scheme is ASCII only. `validate_scheme_str`
         // catches non-ASCII bytes via the byte-set LUT (all entries
         // above 0x7F are 0). Confirms the typed constructor enforces
         // the same constraint as the parser's per-byte byte-set check.
+        for invalid in ["1http", "+http", ".http", "-http"] {
+            Protocol::try_from(invalid).unwrap_err();
+        }
+        Protocol::try_from("a1+.-").unwrap();
         Protocol::try_from("müncheme").unwrap_err();
         Protocol::try_from("ab cd").unwrap_err();
         Protocol::try_from("ab\0").unwrap_err();

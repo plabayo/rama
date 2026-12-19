@@ -406,6 +406,8 @@ impl<'a> HostRef<'a> {
     /// through its pct-decoded form: bytes that decode to a loopback IP
     /// or the `localhost` name also return `true`. Bracketed IPvFuture
     /// literals have no typed counterpart and are never loopback.
+    /// With `idna`, Unicode names are also classified after the same domain
+    /// normalization used by [`Host::canonicalize`].
     ///
     /// IPv4-mapped IPv6 addresses are canonicalized before this check, so
     /// `::ffff:127.0.0.1` is recognized as loopback. This is **not**
@@ -420,15 +422,22 @@ impl<'a> HostRef<'a> {
             Self::Name(domain) => domain.is_loopback(),
             // Bridge pct-encoded / alternate bytes through their decoded
             // form, decoded once: a loopback IP literal, else the
-            // `localhost` name. `as_unicode` borrows when there's no `%`,
-            // so the common path doesn't allocate. Bracketed IPvFuture
-            // parses as neither and is not loopback.
+            // `localhost` name. IDNA can also map Unicode names to localhost;
+            // use the same domain promotion as canonicalize on that cold path.
+            // `as_unicode` borrows when there's no `%`, so ASCII hosts do not
+            // need the IDNA parser. Bracketed IPvFuture parses as neither.
             Self::Uninterpreted(host) => {
                 let decoded = host.as_unicode();
-                decoded
+                let loopback = decoded
                     .parse::<IpAddr>()
                     .map(|ip| ip.into_canonical_ip_addr().is_loopback())
-                    .unwrap_or_else(|_| super::domain::is_loopback_name(&decoded))
+                    .unwrap_or_else(|_| super::domain::is_loopback_name(&decoded));
+                #[cfg(feature = "idna")]
+                let loopback = loopback
+                    || (!host.is_bracketed()
+                        && !decoded.is_ascii()
+                        && super::domain::is_loopback_idn(&decoded));
+                loopback
             }
         }
     }
@@ -583,7 +592,7 @@ impl PartialEq<Ipv4Addr> for Host {
             Self::Name(_) => false,
             Self::Address(ip) => match ip {
                 IpAddr::V4(ip) => ip == other,
-                IpAddr::V6(ip) => ip.to_ipv4().map(|ip| ip == *other).unwrap_or_default(),
+                IpAddr::V6(ip) => ip.to_ipv4_mapped() == Some(*other),
             },
             // Semantic equivalence: pct-decoded bytes might be a v4
             // dotted-quad or a v4-mapped v6. Decode once via the
@@ -593,7 +602,7 @@ impl PartialEq<Ipv4Addr> for Host {
             // always return `Err` and so never match an IP.
             Self::Uninterpreted(host) => match IpAddr::try_from(host) {
                 Ok(IpAddr::V4(ip)) => ip == *other,
-                Ok(IpAddr::V6(ip)) => ip.to_ipv4().map(|ip| ip == *other).unwrap_or_default(),
+                Ok(IpAddr::V6(ip)) => ip.to_ipv4_mapped() == Some(*other),
                 Err(_) => false,
             },
         }
@@ -1358,10 +1367,28 @@ mod tests {
         assert!(!reg_host("example.com").is_loopback());
         assert!(!reg_host("8.8.8.8").is_loopback());
         assert!(!bracketed_host("v1.fe80::a").is_loopback());
+
+        #[cfg(feature = "idna")]
+        for (name, expected) in [
+            ("ｌｏｃａｌｈｏｓｔ", true),
+            ("service.ｌｏｃａｌｈｏｓｔ", true),
+            ("bücher.example", false),
+        ] {
+            let uri = crate::uri::Uri::parse(format!("http://{name}/")).unwrap();
+            let host = uri.host().unwrap().into_owned();
+            let canonical = host.clone().canonicalize();
+            assert_eq!(host, canonical);
+            assert_eq!(host.is_loopback(), canonical.is_loopback(), "{name}");
+            assert_eq!(host.is_loopback(), expected, "{name}");
+        }
     }
 
     #[test]
     fn compare_host_with_ipv4_bidirectional() {
+        let loopback = Host::Address("::1".parse().unwrap());
+        let v4 = Ipv4Addr::new(0, 0, 0, 1);
+        assert_ne!(loopback, v4);
+        assert_ne!(v4, loopback);
         let test_cases = [
             (
                 true,
