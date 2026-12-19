@@ -1,9 +1,11 @@
-#include "encode.h"
 #include "extension-api.h"
+#include "host-call.h"
+#include "string-snapshot.h"
 
 #include <js/CompilationAndEvaluation.h>
 #include <js/CompileOptions.h>
 #include <js/SourceText.h>
+#include <js/StableStringChars.h>
 
 #include <utility>
 
@@ -16,19 +18,21 @@ bool evaluate_script(JSContext *cx, unsigned argc, JS::Value *vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   last_evaluation_failed_during_parse = false;
 
-  if (args.length() != 1) {
+  if (args.length() != 1 || !args[0].isString()) {
     JS_ReportErrorASCII(
         cx, "Rama script evaluation expects exactly one source argument");
     return false;
   }
 
-  auto encoded = core::encode(cx, args.get(0));
-  if (!encoded) {
-    return false;
-  }
-
-  JS::SourceText<mozilla::Utf8Unit> source;
-  if (!source.init(cx, std::move(encoded.ptr), encoded.len)) {
+  // initTwoByte owns or stabilizes the decoded characters across GC.
+  // SourceText borrows the explicit length (including embedded NULs).
+  // Compile consumes that borrow synchronously. Reverse destruction order
+  // keeps chars alive through source destruction on every exit path.
+  JS::AutoStableStringChars chars(cx);
+  JS::SourceText<char16_t> source;
+  if (!chars.initTwoByte(cx, args[0].toString()) ||
+      !source.init(cx, chars.twoByteChars(), chars.length(),
+                   JS::SourceOwnership::Borrowed)) {
     return false;
   }
 
@@ -61,6 +65,16 @@ bool take_parse_failure(JSContext *cx, unsigned argc, JS::Value *vp) {
 
 bool install(api::Engine *engine) {
   return JS_DefineFunction(engine->cx(), engine->global(),
+                           "__rama_configure_codec__",
+                           rama::snapshot::configure, 8, 0) &&
+         JS_DefineFunction(engine->cx(), engine->global(),
+                           "__rama_invoke_encoded__",
+                           rama::host_call::invoke_encoded, 4, 0) &&
+         JS_DefineFunction(engine->cx(), engine->global(), "__rama_bind_host__",
+                           rama::host_call::bind, 3, 0) &&
+         JS_DefineFunction(engine->cx(), engine->global(),
+                           "__rama_string_snapshot__", string_snapshot, 3, 0) &&
+         JS_DefineFunction(engine->cx(), engine->global(),
                            "__rama_evaluate_script__", evaluate_script, 1, 0) &&
          JS_DefineFunction(engine->cx(), engine->global(),
                            "__rama_take_parse_failure__", take_parse_failure, 0,

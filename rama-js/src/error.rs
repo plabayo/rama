@@ -76,6 +76,10 @@ impl JsError {
         &self.message
     }
 
+    pub(crate) fn into_message(self) -> String {
+        self.message.into_string()
+    }
+
     /// The thrown script value, if this error
     /// carries one (only for [`JsErrorKind::Throw`]).
     #[must_use]

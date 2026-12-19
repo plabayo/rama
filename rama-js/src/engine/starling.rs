@@ -34,7 +34,7 @@ pub(crate) mod bindings {
     });
 }
 
-use bindings::rama::js_engine::host::Host;
+use bindings::rama::js_engine::host::{Failure, Host, Reply};
 use bindings::rama::js_engine::types::{
     ErrorKind, HostFunction, HostMember, HostMemberKind, NamedValue, Outcome, RuntimeOptions,
     SnapshotLimits,
@@ -63,14 +63,18 @@ struct ComponentLimits {
 }
 
 struct SharedEngineSlot {
-    engine: OnceLock<SharedEngine>,
+    // Fuel checks are compiled into Wasm. Keep both modes lazy, sharing
+    // the backend's initialization lock and disk-cache policy.
+    metered: OnceLock<SharedEngine>,
+    unmetered: OnceLock<SharedEngine>,
     init: Mutex<()>,
 }
 
 impl SharedEngineSlot {
     const fn new() -> Self {
         Self {
-            engine: OnceLock::new(),
+            metered: OnceLock::new(),
+            unmetered: OnceLock::new(),
             init: Mutex::new(()),
         }
     }
@@ -78,6 +82,11 @@ impl SharedEngineSlot {
 
 fn shared_engine_slot(backend: JsBackend) -> &'static SharedEngineSlot {
     match backend {
+        #[cfg(all(not(target_os = "ios"), feature = "cranelift"))]
+        JsBackend::Cranelift => {
+            static SLOT: SharedEngineSlot = SharedEngineSlot::new();
+            &SLOT
+        }
         #[cfg(not(target_os = "ios"))]
         JsBackend::Native => {
             static SLOT: SharedEngineSlot = SharedEngineSlot::new();
@@ -91,9 +100,10 @@ fn shared_engine_slot(backend: JsBackend) -> &'static SharedEngineSlot {
     }
 }
 
-fn shared_engine(backend: JsBackend) -> Result<&'static SharedEngine, JsError> {
+fn shared_engine(backend: JsBackend, metered: bool) -> Result<&'static SharedEngine, JsError> {
     initialize_shared_engine(
         backend,
+        metered,
         #[cfg(feature = "disk-cache")]
         None,
     )
@@ -102,44 +112,69 @@ fn shared_engine(backend: JsBackend) -> Result<&'static SharedEngine, JsError> {
 #[cfg(feature = "disk-cache")]
 fn shared_engine_with_disk_cache(
     backend: JsBackend,
+    metered: bool,
     cache_root: &Path,
     cache_dir: &Path,
 ) -> Result<&'static SharedEngine, JsError> {
     let cache_dir = resolve_cache_dir(cache_root, cache_dir)?;
-    let shared = initialize_shared_engine(backend, Some(cache_dir.clone()))?;
+    let shared = initialize_shared_engine(backend, metered, Some(cache_dir.clone()))?;
     if shared.cache_dir.as_ref() != Some(&cache_dir) {
-        return Err(JsError::new(
-            JsErrorKind::Setup,
-            "the javascript engine was already initialized with a different disk-cache configuration",
-        ));
+        return Err(cache_conflict());
     }
     Ok(shared)
 }
 
+#[cfg(feature = "disk-cache")]
+fn cache_conflict() -> JsError {
+    JsError::new(
+        JsErrorKind::Setup,
+        "the javascript engine was already initialized with a different disk-cache configuration",
+    )
+}
+
 fn initialize_shared_engine(
     backend: JsBackend,
+    metered: bool,
     #[cfg(feature = "disk-cache")] cache_dir: Option<PathBuf>,
 ) -> Result<&'static SharedEngine, JsError> {
     let slot = shared_engine_slot(backend);
-    if let Some(shared) = slot.engine.get() {
+    let engine = if metered {
+        &slot.metered
+    } else {
+        &slot.unmetered
+    };
+    if let Some(shared) = engine.get() {
         return Ok(shared);
     }
     let _guard = slot.init.lock();
-    if let Some(shared) = slot.engine.get() {
+    if let Some(shared) = engine.get() {
         return Ok(shared);
     }
+    // The first successful initialization pins the cache location (or
+    // absence of one) across both modes, even on concurrent first use.
+    #[cfg(feature = "disk-cache")]
+    let cache_dir = match slot.metered.get().or_else(|| slot.unmetered.get()) {
+        Some(shared) => {
+            if cache_dir.is_some() && cache_dir != shared.cache_dir {
+                return Err(cache_conflict());
+            }
+            shared.cache_dir.clone()
+        }
+        None => cache_dir,
+    };
     let shared = build_shared_engine(
         backend,
+        metered,
         #[cfg(feature = "disk-cache")]
         cache_dir,
     )?;
-    slot.engine.set(shared).map_err(|_shared| {
+    engine.set(shared).map_err(|_shared| {
         JsError::new(
             JsErrorKind::Setup,
             "javascript engine was initialized concurrently",
         )
     })?;
-    slot.engine.get().ok_or_else(|| {
+    engine.get().ok_or_else(|| {
         JsError::new(
             JsErrorKind::Setup,
             "javascript engine initialization did not persist",
@@ -182,6 +217,10 @@ fn resolve_cache_dir(cache_root: &Path, cache_dir: &Path) -> Result<PathBuf, JsE
 fn wasm_config(backend: JsBackend) -> Result<Config, JsError> {
     let mut config = Config::new();
     match backend {
+        #[cfg(all(not(target_os = "ios"), feature = "cranelift"))]
+        JsBackend::Cranelift => {
+            config.strategy(Strategy::Cranelift);
+        }
         #[cfg(not(target_os = "ios"))]
         JsBackend::Native => {
             config.strategy(Strategy::Winch);
@@ -206,24 +245,35 @@ fn wasm_config(backend: JsBackend) -> Result<Config, JsError> {
         }
     }
     config
-        .consume_fuel(true)
         .epoch_interruption(true)
         .max_wasm_stack(WASM_STACK_SIZE);
     configure_wasm_features(&mut config);
     Ok(config)
 }
 
+#[cfg(target_os = "macos")]
+fn wasm_uses_executable_memory(backend: JsBackend) -> bool {
+    match backend {
+        JsBackend::Native => true,
+        #[cfg(feature = "cranelift")]
+        JsBackend::Cranelift => true,
+        #[cfg(feature = "interpreter")]
+        JsBackend::Interpreter => false,
+    }
+}
+
 fn build_shared_engine(
     backend: JsBackend,
+    metered: bool,
     #[cfg(feature = "disk-cache")] cache_dir: Option<PathBuf>,
 ) -> Result<SharedEngine, JsError> {
     #[cfg(target_os = "macos")]
-    if backend == JsBackend::Native {
+    if wasm_uses_executable_memory(backend) {
         super::macos::require_executable_memory_entitlement()?;
     }
 
-    #[cfg_attr(not(feature = "disk-cache"), expect(unused_mut))]
     let mut config = wasm_config(backend)?;
+    config.consume_fuel(metered);
 
     #[cfg(feature = "disk-cache")]
     if let Some(cache_dir) = cache_dir.as_ref() {
@@ -319,7 +369,6 @@ fn component_limits(component: &Component) -> Result<ComponentLimits, JsError> {
     })
 }
 
-#[derive(Clone)]
 enum CallbackEntry {
     Global {
         name: JsStr,
@@ -338,6 +387,7 @@ struct HostObjectEntry {
 }
 
 struct HostState {
+    poisoned: bool,
     callbacks: Vec<CallbackEntry>,
     objects: Vec<HostObjectEntry>,
     classes: Vec<Arc<HostClass>>,
@@ -348,12 +398,16 @@ struct HostState {
 impl bindings::rama::js_engine::types::Host for HostState {}
 
 impl Host for HostState {
-    fn invoke(&mut self, callback_id: u32, object_id: Option<u32>, arguments: Vec<u8>) -> Outcome {
+    fn invoke(&mut self, callback_id: u32, object_id: Option<u32>, arguments: Vec<u8>) -> Reply {
+        // A panic in user code can unwind past Wasmtime without returning a
+        // trap to Engine. The suspended adapter has live stack allocations.
+        // Leave the store poisoned on unwind, even if the caller catches it.
+        self.poisoned = true;
+        let mut failed_host = None;
         let result = decode_arguments(&arguments, self.snapshot_limits).and_then(|arguments| {
             let callback = self
                 .callbacks
                 .get(callback_id as usize)
-                .cloned()
                 .ok_or_else(|| JsError::new(JsErrorKind::Setup, "unknown host callback"))?;
             match callback {
                 CallbackEntry::Global { name, function } => {
@@ -365,7 +419,7 @@ impl Host for HostState {
                     }
                     function
                         .call(arguments)
-                        .map_err(|err| prefixed_host_error(&name, &err))
+                        .inspect_err(|_| failed_host = Some(name))
                 }
                 CallbackEntry::HostObject {
                     name,
@@ -378,58 +432,62 @@ impl Host for HostState {
                     let object = self.objects.get(object_id as usize).ok_or_else(|| {
                         JsError::throw(format!("{name}: invalid host object receiver"))
                     })?;
-                    if object.class_id != class_id {
+                    if object.class_id != *class_id {
                         return Err(JsError::throw(format!(
                             "{name}: incompatible host object receiver"
                         )));
                     }
                     object
                         .resource
-                        .call(&callback, arguments)
-                        .map_err(|err| prefixed_host_error(&name, &err))
+                        .call(callback, arguments)
+                        .inspect_err(|_| failed_host = Some(name))
                 }
             }
         });
 
-        match result.and_then(|value| encode_value(&value, self.snapshot_limits)) {
-            Ok(payload) => success_outcome(payload),
-            Err(error) => error_outcome(&error),
-        }
+        // decode_arguments produces owned values. Wasmtime transferred the
+        // incoming list to us, so its storage can now hold the outgoing list.
+        let outcome = match result
+            .and_then(|value| callback_reply(arguments, &value, self.snapshot_limits))
+        {
+            Ok(reply) => reply,
+            Err(error) => Reply::Failed(callback_failure(error, failed_host)),
+        };
+        self.poisoned = false;
+        outcome
     }
-}
-
-fn prefixed_host_error(name: &JsStr, error: &JsError) -> JsError {
-    JsError::new(error.kind(), format!("{name}: {}", error.message()))
 }
 
 pub(crate) struct Engine {
     store: Store<HostState>,
     bindings: bindings::Engine,
     snapshot_limits: JsSnapshotLimits,
-    loop_iteration_limit: Option<u64>,
-    execution_time_limit: Option<Duration>,
-    poisoned: bool,
+    fuel: Option<u64>,
+    deadline_ticks: u64,
+    arguments: Vec<u8>,
     not_send: PhantomData<Rc<()>>,
 }
 
 impl Engine {
-    pub(crate) fn warm_up(backend: JsBackend) -> Result<(), JsError> {
-        shared_engine(backend).map(|_engine| ())
+    pub(crate) fn warm_up(backend: JsBackend, metered: bool) -> Result<(), JsError> {
+        shared_engine(backend, metered).map(|_engine| ())
     }
 
     #[cfg(feature = "disk-cache")]
     pub(crate) fn warm_up_with_disk_cache(
         backend: JsBackend,
+        metered: bool,
         cache_root: &Path,
         cache_dir: &Path,
     ) -> Result<(), JsError> {
-        shared_engine_with_disk_cache(backend, cache_root, cache_dir).map(|_engine| ())
+        shared_engine_with_disk_cache(backend, metered, cache_root, cache_dir).map(|_engine| ())
     }
 
     pub(crate) fn new(config: EngineConfig) -> Result<Self, JsError> {
-        let shared = shared_engine(config.backend)?;
+        let shared = shared_engine(config.backend, config.loop_iteration_limit.is_some())?;
         let options = runtime_options(config.strict, config.snapshot_limits)?;
         let state = HostState {
+            poisoned: false,
             callbacks: Vec::new(),
             objects: Vec::new(),
             classes: Vec::new(),
@@ -446,9 +504,11 @@ impl Engine {
             .map_err(|err| setup_engine_error("failed to create javascript engine store", &err))?;
         store.limiter(|state| &mut state.limits);
         store.epoch_deadline_trap();
-        store
-            .set_fuel(u64::MAX)
-            .map_err(|err| setup_engine_error("failed to configure fuel", &err))?;
+        if config.loop_iteration_limit.is_some() {
+            store
+                .set_fuel(u64::MAX)
+                .map_err(|err| setup_engine_error("failed to configure fuel", &err))?;
+        }
         store.set_epoch_deadline(SETUP_DEADLINE_TICKS);
 
         let mut linker = Linker::new(&shared.engine);
@@ -467,9 +527,18 @@ impl Engine {
             store,
             bindings,
             snapshot_limits: config.snapshot_limits,
-            loop_iteration_limit: config.loop_iteration_limit,
-            execution_time_limit: config.execution_time_limit,
-            poisoned: false,
+            // The budgets are fixed at construction. Each operation still
+            // resets any fuel budget and sets a fresh epoch deadline.
+            fuel: config.loop_iteration_limit.map(|limit| {
+                FUEL_BASE.saturating_add(limit.saturating_mul(FUEL_PER_LOOP_ITERATION))
+            }),
+            deadline_ticks: config
+                .execution_time_limit
+                .map_or(SETUP_DEADLINE_TICKS, |limit| {
+                    let ticks = limit.as_nanos().div_ceil(EPOCH_INTERVAL.as_nanos());
+                    u64::try_from(ticks).unwrap_or(u64::MAX / 2).max(1)
+                }),
+            arguments: Vec::new(),
             not_send: PhantomData,
         };
         for (name, entry) in config.globals {
@@ -479,11 +548,11 @@ impl Engine {
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.store.data().poisoned
     }
 
     fn ensure_not_poisoned(&self) -> Result<(), JsError> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(JsError::new(
                 JsErrorKind::Setup,
                 "js runtime is poisoned: a previous operation trapped inside the wasm engine",
@@ -511,12 +580,22 @@ impl Engine {
     }
 
     pub(crate) fn call(&mut self, name: &str, args: &[JsValue]) -> Result<JsValue, JsError> {
-        let arguments = encode_arguments_for_guest(args, self.snapshot_limits)?;
+        let mut arguments = encode_arguments_for_guest(
+            std::mem::take(&mut self.arguments),
+            args,
+            self.snapshot_limits,
+        )?;
         self.prepare_operation()?;
         let result =
             self.bindings
                 .rama_js_engine_runtime()
                 .call_call(&mut self.store, name, &arguments);
+        // Wasmtime has finished lowering the borrowed bytes. Reuse only
+        // small allocations, never a high-water mark from an oversized call.
+        if arguments.capacity() <= 4096 {
+            arguments.clear();
+            self.arguments = arguments;
+        }
         self.finish_value(result)
     }
 
@@ -669,29 +748,23 @@ impl Engine {
 
     fn prepare_setup(&mut self) -> Result<(), JsError> {
         self.ensure_not_poisoned()?;
-        self.store
-            .set_fuel(u64::MAX)
-            .map_err(|err| setup_engine_error("failed to configure fuel", &err))?;
+        if self.fuel.is_some() {
+            self.store
+                .set_fuel(u64::MAX)
+                .map_err(|err| setup_engine_error("failed to configure fuel", &err))?;
+        }
         self.store.set_epoch_deadline(SETUP_DEADLINE_TICKS);
         Ok(())
     }
 
     fn prepare_operation(&mut self) -> Result<(), JsError> {
         self.ensure_not_poisoned()?;
-        let fuel = self.loop_iteration_limit.map_or(u64::MAX, |limit| {
-            FUEL_BASE.saturating_add(limit.saturating_mul(FUEL_PER_LOOP_ITERATION))
-        });
-        self.store
-            .set_fuel(fuel)
-            .map_err(|err| setup_engine_error("failed to configure fuel", &err))?;
-        let ticks = self
-            .execution_time_limit
-            .map_or(SETUP_DEADLINE_TICKS, |limit| {
-                let interval_nanos = EPOCH_INTERVAL.as_nanos();
-                let ticks = limit.as_nanos().div_ceil(interval_nanos);
-                u64::try_from(ticks).unwrap_or(u64::MAX / 2).max(1)
-            });
-        self.store.set_epoch_deadline(ticks);
+        if let Some(fuel) = self.fuel {
+            self.store
+                .set_fuel(fuel)
+                .map_err(|err| setup_engine_error("failed to configure fuel", &err))?;
+        }
+        self.store.set_epoch_deadline(self.deadline_ticks);
         Ok(())
     }
 
@@ -710,7 +783,7 @@ impl Engine {
     }
 
     fn trap_error(&mut self, error: &wasmtime::Error) -> JsError {
-        self.poisoned = true;
+        self.store.data_mut().poisoned = true;
         if let Some(trap) = error.chain().find_map(|cause| cause.downcast_ref::<Trap>()) {
             return match trap {
                 Trap::Interrupt => JsError::new(
@@ -811,24 +884,47 @@ fn setup_global_error(name: &str, message: &str) -> JsError {
     )
 }
 
-fn success_outcome(payload: Vec<u8>) -> Outcome {
-    Outcome {
-        ok: true,
-        kind: None,
-        message: String::new(),
-        payload,
-        thrown: None,
+fn callback_reply(
+    buffer: Vec<u8>,
+    value: &JsValue,
+    limits: JsSnapshotLimits,
+) -> Result<Reply, JsError> {
+    // A scalar at depth zero costs exactly one node and no string bytes.
+    // The full encoder handles zero budgets and all variable-size values.
+    if limits.max_nodes() != 0 {
+        match value {
+            JsValue::Undefined => return Ok(Reply::Undefined),
+            JsValue::Null => return Ok(Reply::Null),
+            JsValue::Bool(b) => return Ok(Reply::Boolean(*b)),
+            JsValue::Number(n) => return Ok(Reply::Number(*n)),
+            _ => {}
+        }
     }
+    encode_into(buffer, value, limits).map(Reply::Snapshot)
 }
 
-fn error_outcome(error: &JsError) -> Outcome {
-    Outcome {
-        ok: false,
-        kind: Some(error_kind_to_wit(error.kind())),
-        message: bounded_format(format_args!("{}", error.message())),
-        payload: Vec::new(),
-        thrown: None,
-    }
+fn callback_failure(error: JsError, host: Option<&JsStr>) -> Failure {
+    let kind = error_kind_to_wit(error.kind());
+    // Prefix only errors returned by the host. Write directly into the
+    // owned WIT string, without building an unbounded intermediate error.
+    let message = if let Some(name) = host {
+        let text = error.message();
+        let size = name.len().saturating_add(2).saturating_add(text.len());
+        if size <= MAX_ERROR_MESSAGE_BYTES {
+            let mut out = String::with_capacity(size);
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(text);
+            out
+        } else {
+            bounded_format(format_args!("{name}: {text}"))
+        }
+    } else if error.message().len() <= MAX_ERROR_MESSAGE_BYTES {
+        error.into_message()
+    } else {
+        bounded_format(format_args!("{}", error.message()))
+    };
+    Failure { kind, message }
 }
 
 fn error_kind_to_wit(kind: JsErrorKind) -> ErrorKind {
@@ -943,13 +1039,6 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(limits: JsSnapshotLimits) -> Self {
-        Self {
-            output: Vec::new(),
-            state: SnapshotState::new(limits),
-        }
-    }
-
     fn value(&mut self, value: &JsValue, depth: usize, node_reserved: bool) -> Result<(), JsError> {
         if depth > self.state.limits.max_depth() {
             return Err(JsError::new(
@@ -1037,16 +1126,33 @@ impl Encoder {
 }
 
 fn encode_value(value: &JsValue, limits: JsSnapshotLimits) -> Result<Vec<u8>, JsError> {
-    let mut encoder = Encoder::new(limits);
+    encode_into(Vec::new(), value, limits)
+}
+
+fn encode_into(
+    mut output: Vec<u8>,
+    value: &JsValue,
+    limits: JsSnapshotLimits,
+) -> Result<Vec<u8>, JsError> {
+    output.clear();
+    let mut encoder = Encoder {
+        output,
+        state: SnapshotState::new(limits),
+    };
     encoder.value(value, 0, false)?;
     Ok(encoder.output)
 }
 
 fn encode_arguments_for_guest(
+    output: Vec<u8>,
     arguments: &[JsValue],
     limits: JsSnapshotLimits,
 ) -> Result<Vec<u8>, JsError> {
-    let mut encoder = Encoder::new(limits);
+    let mut encoder = Encoder {
+        output,
+        state: SnapshotState::new(limits),
+    };
+    encoder.output.clear();
     let length = arguments.len();
     if length > limits.max_array_length() {
         return Err(JsError::new(
@@ -1059,6 +1165,8 @@ fn encode_arguments_for_guest(
     }
     encoder.state.reserve_nodes(1)?;
     encoder.state.reserve_nodes(length)?;
+    // Cover the header and typical short string/number arguments in one allocation.
+    encoder.output.reserve(5 + length.min(8) * 32);
     encoder.output.push(6);
     encoder.length(length)?;
     for argument in arguments {
@@ -1106,24 +1214,7 @@ impl<'a> Decoder<'a> {
                 JsValue::Number(f64::from_le_bytes(bytes))
             }
             5 => JsValue::String(self.string()?.into()),
-            6 => {
-                let length = self.u32()? as usize;
-                if length > self.state.limits.max_array_length() {
-                    return Err(JsError::new(
-                        JsErrorKind::LimitExceeded,
-                        format!(
-                            "js array length {length} exceeds the snapshot maximum of {}",
-                            self.state.limits.max_array_length()
-                        ),
-                    ));
-                }
-                self.state.reserve_nodes(length)?;
-                let mut values = Vec::with_capacity(length);
-                for _ in 0..length {
-                    values.push(self.value(depth + 1, true)?);
-                }
-                JsValue::Array(JsArray::from(values))
-            }
+            6 => JsValue::Array(JsArray::from(self.array(depth)?)),
             7 => {
                 let length = self.u32()? as usize;
                 if length > self.state.limits.max_object_properties() {
@@ -1136,6 +1227,10 @@ impl<'a> Decoder<'a> {
                     ));
                 }
                 self.state.reserve_nodes(length)?;
+                // Every entry needs at least a key length and a value tag.
+                if length > (self.input.len() - self.offset) / 5 {
+                    return Err(JsError::conversion("truncated object from wasm engine"));
+                }
                 let mut entries = Vec::with_capacity(length);
                 for _ in 0..length {
                     let key: JsStr = self.string()?.into();
@@ -1148,6 +1243,37 @@ impl<'a> Decoder<'a> {
         })
     }
 
+    fn array(&mut self, depth: usize) -> Result<Vec<JsValue>, JsError> {
+        let length = self.u32()? as usize;
+        if length > self.state.limits.max_array_length() {
+            return Err(JsError::new(
+                JsErrorKind::LimitExceeded,
+                format!(
+                    "js array length {length} exceeds the snapshot maximum of {}",
+                    self.state.limits.max_array_length()
+                ),
+            ));
+        }
+        self.state.reserve_nodes(length)?;
+        if length > self.input.len() - self.offset {
+            return Err(JsError::conversion("truncated array from wasm engine"));
+        }
+        let mut values = Vec::with_capacity(length);
+        for _ in 0..length {
+            values.push(self.value(depth + 1, true)?);
+        }
+        Ok(values)
+    }
+
+    fn finish(self) -> Result<(), JsError> {
+        if self.offset != self.input.len() {
+            return Err(JsError::conversion(
+                "trailing bytes after value from wasm engine",
+            ));
+        }
+        Ok(())
+    }
+
     fn byte(&mut self) -> Result<u8, JsError> {
         Ok(self.take(1)?[0])
     }
@@ -1158,10 +1284,10 @@ impl<'a> Decoder<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
 
-    fn string(&mut self) -> Result<String, JsError> {
+    fn string(&mut self) -> Result<&'a str, JsError> {
         let length = self.u32()? as usize;
         self.state.reserve_string_bytes(length)?;
-        String::from_utf8(self.take(length)?.to_vec())
+        std::str::from_utf8(self.take(length)?)
             .map_err(|_error| JsError::conversion("invalid utf-8 from wasm engine"))
     }
 
@@ -1236,22 +1362,28 @@ impl SnapshotState {
 fn decode_value(input: &[u8], limits: JsSnapshotLimits) -> Result<JsValue, JsError> {
     let mut decoder = Decoder::new(input, limits);
     let value = decoder.value(0, false)?;
-    if decoder.offset != input.len() {
-        return Err(JsError::conversion(
-            "trailing bytes after value from wasm engine",
-        ));
-    }
+    decoder.finish()?;
     Ok(value)
 }
 
 fn decode_arguments(input: &[u8], limits: JsSnapshotLimits) -> Result<Vec<JsValue>, JsError> {
-    let value = decode_value(input, limits)?;
-    match value {
-        JsValue::Array(arguments) => Ok(arguments.to_vec()),
-        _ => Err(JsError::conversion(
-            "host function arguments are not an array",
-        )),
+    // A zero-argument call still spends the outer array node. No
+    // element, depth or byte budget is consumed by an empty list.
+    if input == [6, 0, 0, 0, 0] && limits.max_nodes() != 0 {
+        return Ok(Vec::new());
     }
+    // The host callback consumes its arguments. Avoid promoting the outer
+    // vector to a shared JsArray only to clone every element back out.
+    let mut decoder = Decoder::new(input, limits);
+    decoder.state.reserve_nodes(1)?;
+    if decoder.byte()? != 6 {
+        return Err(JsError::conversion(
+            "host function arguments are not an array",
+        ));
+    }
+    let args = decoder.array(0)?;
+    decoder.finish()?;
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -1295,7 +1427,11 @@ mod tests {
         // permissions and merely checking which backend was selected.
         let component = Component::from_binary(&engine, COMPONENT).unwrap();
         let serialized = component.serialize().unwrap();
-        // SAFETY: these unmodified bytes were just serialized by this engine.
+        // SAFETY: Wasmtime Component::deserialize accepts the unmodified
+        // output of Component::serialize for a compatible engine. The
+        // component above was compiled from our embedded bytes by this
+        // very engine. The fresh Vec stays local and is borrowed immutably
+        // for the call, with no external data or mutable aliases.
         let reloaded = unsafe { Component::deserialize(&engine, &serialized) }.unwrap();
         drop((component, reloaded, engine));
         assert_eq!(memory.0.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -1316,14 +1452,168 @@ mod tests {
         assert!(format!("{error:#}").contains("executable memory forbidden by test"));
     }
 
+    // Independent of the guest encoder and of the wire constants in the adapter.
+    // The same fixture crosses the actual wasm32 ABI in test-artifact.mjs.
+    #[test]
+    fn wire_contract_covers_all_tags_and_reused_buffers() {
+        let limits = crate::JsSnapshotLimits::default();
+        let data = [
+            6, 7, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 128, 5, 6, 0, 0, 0, 0xc3, 0xa9,
+            0xf0, 0x9f, 0x98, 0x80, 7, 1, 0, 0, 0, 1, 0, 0, 0, b'x', 3,
+        ];
+        let value = super::decode_value(&data, limits).unwrap();
+        let args = super::decode_arguments(&data, limits).unwrap();
+        assert_eq!(args.len(), 7);
+        assert!(args[0].is_undefined() && args[1].is_null());
+        assert_eq!(args[2].as_bool(), Some(false));
+        assert_eq!(args[3].as_bool(), Some(true));
+        assert_eq!(args[4].as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(args[5].as_str(), Some("é😀"));
+        assert_eq!(
+            super::encode_arguments_for_guest(vec![0xaa; 64], &args, limits).unwrap(),
+            data
+        );
+        assert_eq!(super::encode_value(&value, limits).unwrap(), data);
+        let input = vec![0xaa; 4096];
+        let ptr = input.as_ptr();
+        let output = super::encode_into(input, &value, limits).unwrap();
+        assert_eq!(output.as_ptr(), ptr);
+        assert_eq!(output, data);
+        for end in 0..data.len() {
+            super::decode_arguments(&data[..end], limits).unwrap_err();
+            super::decode_value(&data[..end], limits).unwrap_err();
+        }
+        let mut extra = output;
+        extra.push(0);
+        super::decode_arguments(&extra, limits).unwrap_err();
+        super::decode_value(&extra, limits).unwrap_err();
+    }
+
+    #[test]
+    fn wire_contract_rejects_bad_tags_utf8_and_impossible_lengths() {
+        let limits = crate::JsSnapshotLimits::default()
+            .with_max_nodes(usize::MAX)
+            .with_max_array_length(usize::MAX)
+            .with_max_object_properties(usize::MAX);
+        for bytes in [
+            &[8][..],
+            &[255],
+            &[5, 1, 0, 0, 0, 0xff],
+            &[7, 1, 0, 0, 0, 1, 0, 0, 0, 0xff, 0],
+            &[6, 255, 255, 255, 255],
+            &[7, 255, 255, 255, 255],
+        ] {
+            super::decode_value(bytes, limits).unwrap_err();
+            super::decode_arguments(bytes, limits).unwrap_err();
+        }
+        super::decode_arguments(&[3], limits).unwrap_err();
+    }
+
+    #[test]
+    fn callback_contract_keeps_scalar_limits_and_error_tags() {
+        use super::{JsError, JsErrorKind as Kind, JsValue, Reply, callback_reply};
+        let limits = crate::JsSnapshotLimits::default().with_max_nodes(1);
+        for value in [
+            JsValue::Undefined,
+            JsValue::Null,
+            JsValue::Bool(true),
+            JsValue::Number(-0.0),
+        ] {
+            let error = callback_reply(Vec::new(), &value, limits.with_max_nodes(0)).unwrap_err();
+            assert_eq!(error.kind(), Kind::LimitExceeded);
+            assert!(!matches!(
+                callback_reply(vec![0xaa; 32], &value, limits).unwrap(),
+                Reply::Snapshot(_) | Reply::Failed(_)
+            ));
+        }
+        let error = callback_reply(
+            Vec::new(),
+            &JsValue::from("é"),
+            limits.with_max_string_bytes(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), Kind::LimitExceeded);
+        super::decode_arguments(&[6, 0, 0, 0, 0], limits.with_max_nodes(0)).unwrap_err();
+        for (kind, tag) in [
+            (Kind::Parse, 0),
+            (Kind::Throw, 1),
+            (Kind::Timeout, 1),
+            (Kind::LimitExceeded, 2),
+            (Kind::Conversion, 3),
+            (Kind::NotFound, 4),
+            (Kind::Setup, 5),
+        ] {
+            for n in [0, 4092, 4093, 4096, 4097] {
+                let message = "x".repeat(n) + "😀";
+                let error = super::callback_failure(JsError::new(kind, message.clone()), None);
+                assert_eq!(error.kind as u8, tag);
+                let expected = if n <= 4092 {
+                    message
+                } else {
+                    "x".repeat(n.min(4096)) + "… (truncated)"
+                };
+                assert_eq!(error.message, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn callback_contract_bounds_the_entire_prefixed_message() {
+        for name in [
+            "".to_owned(),
+            "x".repeat(4094),
+            "x".repeat(4095),
+            "é".repeat(3000),
+        ] {
+            for text in ["", "abc", "😀"] {
+                let expected = format!("{name}: {text}");
+                let failure = super::callback_failure(
+                    super::JsError::conversion(text),
+                    Some(&super::JsStr::from(name.clone())),
+                );
+                let limit = super::MAX_ERROR_MESSAGE_BYTES;
+                if expected.len() <= limit {
+                    assert_eq!(failure.message, expected);
+                } else {
+                    let end = expected.floor_char_boundary(limit);
+                    assert_eq!(
+                        failure.message,
+                        format!("{}… (truncated)", &expected[..end])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compilation_contract_separates_fuel_modes_on_each_backend() {
+        for backend in [
+            crate::JsBackend::default(),
+            #[cfg(all(feature = "cranelift", not(target_os = "ios")))]
+            crate::JsBackend::Cranelift,
+            #[cfg(all(feature = "interpreter", not(target_os = "ios")))]
+            crate::JsBackend::Interpreter,
+        ] {
+            for metered in [false, true, false] {
+                let shared = shared_engine(backend, metered).unwrap();
+                let again = shared_engine(backend, metered).unwrap();
+                assert!(std::ptr::eq(shared, again));
+                let store = wasmtime::Store::try_new(&shared.engine, ()).unwrap();
+                assert_eq!(store.get_fuel().is_ok(), metered);
+            }
+        }
+    }
+
     #[test]
     fn embedded_component_resource_shape_is_stable() {
-        let limits = shared_engine(crate::JsBackend::default())
+        let limits = shared_engine(crate::JsBackend::default(), true)
             .unwrap()
             .component_limits;
         assert_eq!(limits.memories, 1);
         assert_eq!(limits.tables, 2);
-        assert_eq!(limits.table_elements, 7_309);
+        // The interpreter handles prefixes without an extra native
+        // substring trampoline. Verify this against the core Wasm table.
+        assert_eq!(limits.table_elements, 7_315);
     }
 
     #[test]
@@ -1362,6 +1652,41 @@ mod tests {
                 Component::from_binary(&engine, COMPONENT).is_err(),
                 "embedded component does not require {name}",
             );
+        }
+    }
+
+    #[test]
+    fn wire_contract_applies_the_same_limits_to_arguments_and_return_values() {
+        use super::{JsErrorKind, decode_arguments, decode_value};
+        // [{a: [true, null]}] spends five nodes, including the argument list.
+        let bytes = [
+            6, 1, 0, 0, 0, 7, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 6, 2, 0, 0, 0, 3, 1,
+        ];
+        let exact = crate::JsSnapshotLimits::default()
+            .with_max_depth(3)
+            .with_max_nodes(5)
+            .with_max_array_length(2)
+            .with_max_object_properties(1)
+            .with_max_string_bytes(1);
+        let args = decode_arguments(&bytes, exact).unwrap();
+        assert_eq!(
+            decode_value(&bytes, exact).unwrap(),
+            super::JsValue::Array(args.into())
+        );
+        for limits in [
+            exact.with_max_depth(2),
+            exact.with_max_nodes(4),
+            exact.with_max_array_length(0),
+            exact.with_max_array_length(1),
+            exact.with_max_object_properties(0),
+            exact.with_max_string_bytes(0),
+        ] {
+            for error in [
+                decode_arguments(&bytes, limits).unwrap_err(),
+                decode_value(&bytes, limits).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), JsErrorKind::LimitExceeded, "{error}");
+            }
         }
     }
 }

@@ -16,15 +16,34 @@ const EXECUTABLE_MEMORY_ENTITLEMENT: &str =
 
 type SecTaskRef = *const c_void;
 
+// The macOS csops ABI uses pid_t (signed int), unsigned int,
+// void * and size_t, returning int. This system call has no callbacks.
 unsafe extern "C" {
-    /// XNU `<sys/codesign.h>`: for `CS_OPS_STATUS`, copies the `u32`
-    /// code-signing flags to `user_address`, writing at most `user_size` bytes.
+    /// # Safety
+    ///
+    /// Use only CS_OPS_STATUS. For the duration of this synchronous call,
+    /// supply an exclusive writable u32 and pass its size. XNU's
+    /// bsd/kern/kern_proc.c (csops_internal) copies sizeof(uint32_t)
+    /// bytes for this operation regardless of the supplied user_size.
     fn csops(pid: c_int, ops: c_uint, user_address: *mut c_void, user_size: usize) -> c_int;
 }
 
+// Security/SecTask.h declares both functions with the C ABI.
+// SecTaskRef is an opaque pointer, the remaining refs use Core Foundation
+// bindings, and the optional error out parameter has one extra indirection.
+// Neither function takes a Rust callback or transfers a Rust allocation.
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
+    /// # Safety
+    ///
+    /// Pass null or a live CF allocator. A non-null result transfers
+    /// one owned reference to the caller under the Create rule.
     fn SecTaskCreateFromSelf(allocator: core_foundation::base::CFAllocatorRef) -> SecTaskRef;
+    /// # Safety
+    ///
+    /// Keep a valid task and CFString alive through this call. Use null
+    /// for the optional error pointer. A non-null result transfers one
+    /// owned reference under the Copy rule.
     fn SecTaskCopyValueForEntitlement(
         task: SecTaskRef,
         entitlement: CFStringRef,
@@ -56,14 +75,17 @@ fn hardened_runtime_enabled() -> Result<bool, JsError> {
             format!("the current process ID is invalid on macOS: {err}"),
         )
     })?;
-    // SAFETY: `csops` writes at most `user_size` bytes to `user_address`:
-    // `&mut status` is an exclusive, aligned `u32` and `user_size` is its size.
+    // SAFETY: XNU CS_OPS_STATUS synchronously copies the flags to the
+    // supplied buffer without retaining it. The exclusive, aligned local
+    // spans exactly size_of::<u32>() writable bytes for the whole call.
+    // It starts initialized and all resulting bit patterns are valid u32.
+    // Only the success path interprets the flags.
     let result = unsafe {
         csops(
             pid,
             CS_OPS_STATUS,
             ptr::from_mut(&mut status).cast(),
-            mem::size_of_val(&status),
+            mem::size_of::<u32>(),
         )
     };
     if result != 0 {

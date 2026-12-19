@@ -4,10 +4,12 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "verify": "node verify-artifact.mjs"
+    "verify": "node verify-artifact.mjs && node --test test-artifact.mjs",
+    "test:bindings": "node --test test-bindings.mjs"
   },
   "dependencies": {
     "@bytecodealliance/componentize-js": "0.22.0",
-    "@bytecodealliance/weval": "file:weval-disabled"
+    "@bytecodealliance/weval": "file:weval-disabled",
+    "oxc-parser": "0.76.0"
   }
 }

@@ -35,7 +35,7 @@ See the `[features]` table in
 | HTTP | `http`, `http-backend`, `http-full`, `ws`, `multipart`, `html`, `rss`, `http-hyperium` |
 | RPC and gateways | `grpc`, `grpc-full`, `ttrpc`, `fastcgi`, `icap` |
 | Proxies | `proxy`, `socks5`, `haproxy`, `masque`, `pac`, `proxy-memory-db`, `proxy-csv`, `proxy-live-update`, `proxy-full` |
-| Scripting | `js`, `js-interpreter`, `js-disk-cache` |
+| Scripting | `js`, `js-cranelift`, `js-interpreter`, `js-disk-cache` |
 | Inspection and emulation | `inspect`, `ua`, `ua-embed-profiles` |
 | Platform | `net-apple-networkextension`, `net-apple-xpc` |
 | Observability | `opentelemetry`, `dial9` |

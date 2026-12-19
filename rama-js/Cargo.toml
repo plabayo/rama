@@ -21,11 +21,11 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 disk-cache = ["wasmtime/cache"]
+cranelift = ["wasmtime/cranelift"]
 interpreter = ["wasmtime/cranelift", "wasmtime/pulley"]
 
 [dependencies]
 ahash = { workspace = true }
-flume = { workspace = true }
 parking_lot = { workspace = true }
 rama-core = { workspace = true, features = ["std"] }
 rama-net = { workspace = true, features = ["std"] }
@@ -92,3 +92,7 @@ path = "tests/e2e/interpreter_worker.rs"
 required-features = ["interpreter"]
 # Slow: run with `just test-js-interpreter`.
 test = false
+
+[[bench]]
+name = "boundary"
+harness = false

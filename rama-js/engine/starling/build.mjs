@@ -1,6 +1,7 @@
-import { componentize } from "@bytecodealliance/componentize-js";
+import { artifactInputs, manifest } from "./artifact-inputs.mjs";
+import { componentize, synchronousEmbedding } from "./sync-bindings.mjs";
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -15,6 +16,7 @@ const componentizeBuild = `${buildRoot}/componentize-js-build`;
 const customEngine = `${componentizeSource}/lib/starlingmonkey_embedding.wasm`;
 const emptyWptRoot = `${buildRoot}/empty-wpt`;
 const buildConfigurationRevision = "pinned-toolchains-v1";
+const spiderMonkeyRevision = "9dab3d6f643e926a340c391ea30968e940390dec";
 const spiderMonkeyHash = "c57dc83d93dc04198882b44fea49cd3cb01e0b267bf99fae3b058cb158da684b";
 const spiderMonkeyUrl = "https://github.com/bytecodealliance/StarlingMonkey/releases/download/libspidermonkey_FIREFOX_147_0_4_RELEASE_STARLING/spidermonkey-static-release.tar.gz";
 
@@ -82,7 +84,7 @@ async function output(command, args, options = {}) {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.on("error", reject);
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       if (code === 0) {
         resolve(stdout.trim());
       } else {
@@ -207,11 +209,41 @@ async function prepareBuildConfiguration() {
   return marker;
 }
 
+// Reuse the pinned ThinLTO archive, replacing only the two translation
+// units that contain the portable interpreter and self-hosted strings.
+async function specializeSpiderMonkey(upstream, sdk, objects) {
+  const local = `${buildRoot}/specialized`;
+  await mkdir(local, { recursive: true });
+  const units = ["PortableBaselineInterpret.o", "Unified_cpp_js_src25.o"];
+  const unified = await readFile(`${objects}/Unified_cpp_js_src25.cpp`, "utf8");
+  const source = unified.match(/^#include "(.+)\/js\/src\/vm\/SelfHosting\.cpp"$/m)?.[1];
+  if (!source || await output("git", ["rev-parse", "HEAD"], { cwd: source }) !== spiderMonkeyRevision ||
+      await sha256(`${objects}/js-confdefs.h`) !== await sha256(`${upstream}/include/js-confdefs.h`)) {
+    throw new Error("SpiderMonkey revision, configuration or unified build layout changed");
+  }
+  // Verify that the source tree used for the unified build has both
+  // changes. As with other local builds the object directory must be trusted.
+  await run("git", ["apply", "--reverse", "--check", `${root}/spidermonkey.patch`], { cwd: source });
+  await cp(`${upstream}/include`, `${local}/include`, { recursive: true });
+  const archive = `${local}/libspidermonkey.a`;
+  await copyFile(`${upstream}/libspidermonkey.a`, archive);
+  const ar = process.platform === "win32" ? "llvm-ar.exe" : "llvm-ar";
+  const members = (await output(`${sdk}/bin/${ar}`, ["t", archive])).split(/\r?\n/);
+  if (!units.every(unit => members.filter(name => name === unit).length === 1)) {
+    throw new Error("SpiderMonkey archive layout changed");
+  }
+  await run(`${sdk}/bin/${ar}`, ["rs", archive, ...units.map(unit => `${objects}/${unit}`)]);
+  return local;
+}
+
 async function prepareCustomEngine() {
   await mkdir(emptyWptRoot, { recursive: true });
   await writeFile(`${emptyWptRoot}/unused`, "unused build dependency override\n");
-  const spiderMonkey = await prepareSpiderMonkey();
+  const upstream = await prepareSpiderMonkey();
   const toolchains = await prepareToolchains();
+  const spiderMonkey = process.env.RAMA_JS_SM_OBJECTS
+    ? await specializeSpiderMonkey(upstream, toolchains["wasi-sdk"], process.env.RAMA_JS_SM_OBJECTS)
+    : upstream;
   const buildConfigurationMarker = await prepareBuildConfiguration();
   if (!(await exists(`${componentizeSource}/.git`))) {
     await run("git", [
@@ -245,6 +277,8 @@ async function prepareCustomEngine() {
     );
   }
 
+  const embedding = await readFile(`${componentizeSource}/embedding/embedding.cpp`, "utf8");
+  await writeFile(`${buildRoot}/sync-embedding.cpp`, synchronousEmbedding(embedding));
   await run("cmake", [
     "-S", componentizeSource,
     "-B", componentizeBuild,
@@ -272,11 +306,19 @@ async function prepareCustomEngine() {
   await run("cmake", [
     "--build", componentizeBuild,
     "--target", "starlingmonkey_embedding",
-    "--parallel",
+    "--parallel", process.env.CMAKE_BUILD_PARALLEL_LEVEL ?? "6",
   ]);
   return customEngine;
 }
 
+if (process.argv.includes("--prepare")) {
+  await prepareToolchains();
+  process.exit(0);
+}
+if (!process.env.RAMA_JS_SM_OBJECTS) {
+  console.warn("Building the stock SpiderMonkey control. See README.md for the patched build.");
+}
+const inputs = await artifactInputs();
 const engine = await prepareCustomEngine();
 
 const { component } = await componentize({
@@ -284,13 +326,25 @@ const { component } = await componentize({
   witPath: fileURLToPath(new URL("engine.wit", import.meta.url)),
   worldName: "engine",
   engine,
+  // Enable SpiderMonkey's portable baseline interpreter in the snapshot.
+  // StarlingMonkey reads this at initialization, before creating the realms.
+  env: { ENABLE_PBL: "1" },
   enableAot: false,
   disableFeatures: ["stdio", "random", "clocks", "http", "fetch-event"],
 });
 
+// Keep the stock control separate from the release artifact.
+if (!process.env.RAMA_JS_SM_OBJECTS) {
+  await writeFile(`${buildRoot}/stock.wasm`, component);
+  process.exit(0);
+}
+if (inputs !== await artifactInputs()) {
+  throw new Error("Engine sources changed during the build");
+}
 const artifact = fileURLToPath(new URL("rama-js-engine.wasm", import.meta.url));
 await writeFile(artifact, component);
 await writeFile(
   new URL("rama-js-engine.wasm.sha256", import.meta.url),
   `${await sha256(artifact)}  rama-js-engine.wasm\n`,
 );
+await writeFile(manifest, inputs);

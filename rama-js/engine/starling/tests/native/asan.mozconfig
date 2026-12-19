@@ -1,0 +1,14 @@
+mk_add_options MOZ_OBJDIR=$RAMA_SM_ASAN_BUILD
+ac_add_options --enable-project=js
+ac_add_options --enable-address-sanitizer
+ac_add_options --disable-jemalloc
+ac_add_options --disable-jit
+ac_add_options --enable-portable-baseline-interp
+ac_add_options --disable-tests
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+ac_add_options --disable-clang-plugin
+ac_add_options --without-intl-api
+ac_add_options --enable-optimize=-O1
+ac_add_options --disable-bootstrap
+ac_add_options --disable-shared-js

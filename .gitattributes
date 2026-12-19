@@ -7,3 +7,6 @@ rama-cli/src/cmd/serve/fp/storage/migrations/*.sql -text
 
 # Preserve RFC Editor bytes, including spaces in fixed-width headings.
 **/specifications/**/rfc[0-9]*.txt -text whitespace=-blank-at-eol
+
+# A blank context line in a unified diff carries one required space.
+rama-js/engine/starling/**/*.patch whitespace=-blank-at-eol

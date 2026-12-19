@@ -5310,7 +5310,6 @@ version = "0.6.0"
 dependencies = [
  "ahash",
  "core-foundation",
- "flume",
  "parking_lot 0.13.0",
  "rama-core",
  "rama-net",
