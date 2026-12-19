@@ -55,6 +55,9 @@ impl std::error::Error for FileUriError {}
 /// everywhere else there is no such path, so it is refused rather than
 /// read from the local filesystem.
 ///
+/// On Windows, a local path may be rooted on the current drive (`/x`) or
+/// specify a drive root (`C:/x`). Drive-relative paths such as `C:x` are rejected.
+///
 /// Unix paths preserve decoded bytes. Other platforms replace invalid
 /// UTF-8 with the Unicode replacement character.
 ///
@@ -97,10 +100,13 @@ pub fn file_uri_path(uri: &Uri) -> Result<PathBuf, FileUriError> {
                 to_unc_separators(&decoded)
             )));
         }
-        if !is_absolute_local_path(&decoded) {
+        // Check the filesystem spelling: /C:foo becomes C:foo, which
+        // Windows resolves relative to the drive's working directory.
+        let path = trim_windows_drive_prefix(&decoded);
+        if !is_absolute_local_path(path) {
             return Err(FileUriError::RelativePath);
         }
-        Ok(PathBuf::from(trim_windows_drive_prefix(&decoded)))
+        Ok(PathBuf::from(path))
     }
 }
 
@@ -344,7 +350,43 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_drive_relative_paths_are_rejected() {
+        for raw in [
+            "file:///C:",
+            "file:///C:report.txt",
+            "file:/d:report.txt",
+            "file://localhost/C%3Areport.txt",
+            "file:C:report.txt",
+        ] {
+            assert_eq!(
+                file_uri_path(&uri(raw)),
+                Err(FileUriError::RelativePath),
+                "{raw}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_decodes_segments_once() {
+        for raw in ["file:///C:/a%5Cb", "file://server/share/a%5cb"] {
+            assert_eq!(
+                file_uri_path(&uri(raw)),
+                Err(FileUriError::SeparatorInSegment),
+                "{raw}"
+            );
+        }
+        let path = file_uri_path(&uri("file:///C:/a%255Cb/%FF")).unwrap();
+        assert_eq!(path.as_os_str(), "C:/a%5Cb/\u{fffd}");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_drive_letter_loses_its_leading_slash() {
+        for raw in ["file:C:/", "file:///C:/", "file://localhost/C:/"] {
+            let path = file_uri_path(&uri(raw)).unwrap();
+            assert_eq!(path.as_os_str(), "C:/", "{raw}");
+        }
         assert_eq!(
             file_uri_path(&uri("file:///C:/Users/x")).unwrap(),
             PathBuf::from("C:/Users/x"),
