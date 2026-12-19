@@ -41,14 +41,12 @@ jobs:
         platforms: arm64
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - name: Build rama without registry credentials
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: rama-cli/infra/Dockerfile
-        build-args: RAMA_CLI_FEATURES=dial9-s3
-        push: false
-        platforms: linux/amd64
-        outputs: type=oci,dest=${{ runner.temp }}/rama.tar
+      run: |
+        bash scripts/ci/build-oci.sh \
+          --file rama-cli/infra/Dockerfile \
+          --build-arg RAMA_CLI_FEATURES=dial9-s3 \
+          --platform linux/amd64 \
+          --output "type=oci,dest=$RUNNER_TEMP/rama.tar"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: rama-oci
@@ -56,14 +54,12 @@ jobs:
         if-no-files-found: error
         retention-days: 1
     - name: Build rama-quic-interop without registry credentials
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: rama-quic/e2e/interop-runner/Dockerfile
-        build-args: TLS_BACKEND=boring
-        push: false
-        platforms: linux/amd64,linux/arm64
-        outputs: type=oci,dest=${{ runner.temp }}/rama-quic-interop.tar
+      run: |
+        bash scripts/ci/build-oci.sh \
+          --file rama-quic/e2e/interop-runner/Dockerfile \
+          --build-arg TLS_BACKEND=boring \
+          --platform linux/amd64,linux/arm64 \
+          --output "type=oci,dest=$RUNNER_TEMP/rama-quic-interop.tar"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: rama-quic-interop-oci
@@ -86,14 +82,12 @@ jobs:
         platforms: arm64
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - name: Build rama-quic-interop Rustls/ring without registry credentials
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: rama-quic/e2e/interop-runner/Dockerfile
-        build-args: TLS_BACKEND=rustls-ring
-        push: false
-        platforms: linux/amd64,linux/arm64
-        outputs: type=oci,dest=${{ runner.temp }}/rama-quic-interop-rustls-ring.tar
+      run: |
+        bash scripts/ci/build-oci.sh \
+          --file rama-quic/e2e/interop-runner/Dockerfile \
+          --build-arg TLS_BACKEND=rustls-ring \
+          --platform linux/amd64,linux/arm64 \
+          --output "type=oci,dest=$RUNNER_TEMP/rama-quic-interop-rustls-ring.tar"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: rama-quic-interop-rustls-ring-oci
