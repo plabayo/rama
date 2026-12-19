@@ -367,7 +367,7 @@ impl ServiceBinding {
             let number = u16::from(key);
             let invalid =
                 || ServiceBindingParseError(ServiceBindingParseErrorKind::InvalidParamValue(key));
-            if key == SvcParamKey::Invalid {
+            if key == SvcParamKey::Invalid || SvcParamKey::from(number) != key {
                 return Err(ServiceBindingParseError(
                     ServiceBindingParseErrorKind::InvalidParamKey,
                 ));
@@ -386,7 +386,9 @@ impl ServiceBinding {
                         ));
                     }
                     if keys.is_empty()
-                        || keys.contains(&SvcParamKey::Invalid)
+                        || keys.iter().any(|&key| {
+                            key == SvcParamKey::Invalid || SvcParamKey::from(u16::from(key)) != key
+                        })
                         || keys
                             .windows(2)
                             .any(|pair| u16::from(pair[0]) >= u16::from(pair[1]))

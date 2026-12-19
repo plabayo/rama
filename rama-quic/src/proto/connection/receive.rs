@@ -796,7 +796,8 @@ impl Connection {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
         let allocated = packet.allocated;
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(packet.payload.freeze())? {
+        let mut frames = frame::Iter::new(packet.payload.freeze())?;
+        while let Some(result) = frames.next() {
             let frame = result?;
             let span = match frame {
                 Frame::Padding { .. } => continue,
@@ -829,7 +830,7 @@ impl Connection {
                 _ => {
                     let mut err =
                         TransportError::PROTOCOL_VIOLATION("illegal frame type in handshake");
-                    err.frame = Some(frame.ty());
+                    err.frame = frames.last_type();
                     return Err(err);
                 }
             }
