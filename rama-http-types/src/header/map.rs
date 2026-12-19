@@ -787,8 +787,15 @@ impl<T> HeaderMap<T> {
             *e = Pos::none();
         }
 
+        // Clear secondary values even when a primary value's Drop unwinds.
+        struct ClearExtras<'a, T>(&'a mut Vec<T>);
+        impl<T> Drop for ClearExtras<'_, T> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let _extras = ClearExtras(&mut self.extra_values);
         self.entries.clear();
-        self.extra_values.clear();
     }
 
     /// Returns the number of headers the map can hold without reallocating.
@@ -2281,6 +2288,7 @@ impl<T> HeaderMap<T> {
             .get_or_insert_with(Box::default)
             .reserved
             .push(ReservedPosition { key, order });
+        self.compact_order_if_sparse();
         Ok(())
     }
 
@@ -2453,6 +2461,47 @@ impl<T> HeaderMap<T> {
     #[inline]
     fn push_order(&mut self, link: Link) {
         self.order.push(Some(link));
+        self.compact_order_if_sparse();
+    }
+
+    #[inline]
+    fn compact_order_if_sparse(&mut self) {
+        // Reclaim tombstones only after enough edits to amortize a full pass.
+        if self.order.len() >= 64 && self.order.len() / 2 > self.len() {
+            self.compact_order();
+        }
+    }
+
+    #[cold]
+    fn compact_order(&mut self) {
+        let live = self.len();
+        let reserved = self
+            .cold
+            .as_mut()
+            .map_or(&mut [][..], |cold| cold.reserved.as_mut_slice());
+        if self.order.len() / 2 <= live + reserved.len() {
+            return;
+        }
+        reserved.sort_unstable_by_key(|r| r.order);
+        let mut pending = reserved.iter_mut().peekable();
+        let mut write = 0;
+        for read in 0..self.order.len() {
+            let slot = self.order[read];
+            match slot {
+                Some(Link::Entry(i)) => self.entries[i].order = write,
+                Some(Link::Extra(i)) => self.extra_values[i].order = write,
+                None => {
+                    if let Some(r) = pending.next_if(|r| r.order == read) {
+                        r.order = write;
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            self.order[write] = slot;
+            write += 1;
+        }
+        self.order.truncate(write);
     }
 
     #[inline]
@@ -5797,8 +5846,11 @@ fn clear_with_panicking_drop_keeps_ordered_iteration_sound() {
 
     let mut map: HeaderMap<ManuallyAllocated> = HeaderMap::default();
     map.insert("x-panic", ManuallyAllocated::new(1, true));
+    map.append("x-panic", ManuallyAllocated::new(3, false));
 
-    let _ = catch_unwind(AssertUnwindSafe(|| map.clear()));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.clear())).is_err());
+    assert_eq!(map.len(), 0);
+    assert!(map.is_empty());
 
     // A stale order slot would name the new entry a second time, and the
     // ordered iterator would then move its value out twice.
@@ -6624,6 +6676,7 @@ fn order_holes_and_repeated_values_are_not_limited_by_table_capacity() {
         map.insert("x-churn", HeaderValue::from_static("value"));
         map.remove("x-churn");
     }
+    assert!(map.order.len() < 128);
     for _ in 0..70_000 {
         map.append("set-cookie", HeaderValue::from_static("a=b"));
     }
@@ -6901,6 +6954,16 @@ fn reserving_same_name_twice_keeps_first_reservation() {
     map.reserve_position("x-reserved");
     map.insert("x-a", HeaderValue::from_static("a"));
     map.reserve_position("X-Reserved");
+    for _ in 0..128 {
+        map.reserve_position("x-temp");
+        map.retain_names(|name| name != "x-temp");
+    }
+    assert!(map.order.len() < 64);
+    for _ in 0..128 {
+        map.append("x-edit", HeaderValue::from_static("1"));
+        map.append("x-edit", HeaderValue::from_static("2"));
+        map.remove("x-edit");
+    }
     map.insert("x-b", HeaderValue::from_static("b"));
     map.insert("X-Reserved", HeaderValue::from_static("r"));
 

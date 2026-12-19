@@ -15,6 +15,7 @@ pin_project! {
     /// potential errors returned by the wrapped iterator.
     pub struct JsonReadStream<T, S> {
         engine: NdjsonEngine<T>,
+        eof: bool,
         #[pin]
         bytes_stream: S
     }
@@ -26,6 +27,7 @@ impl<T, S> JsonReadStream<T, S> {
     pub fn new(bytes_stream: S) -> Self {
         Self {
             engine: NdjsonEngine::new(),
+            eof: false,
             bytes_stream,
         }
     }
@@ -35,6 +37,7 @@ impl<T, S> JsonReadStream<T, S> {
     pub fn new_with_config(bytes_stream: S, config: ParseConfig) -> Self {
         Self {
             engine: NdjsonEngine::with_config(config),
+            eof: false,
             bytes_stream,
         }
     }
@@ -61,6 +64,9 @@ where
                 return Poll::Ready(Some(result.context("json-deserialize next value")));
             }
 
+            if *this.eof {
+                return Poll::Ready(None);
+            }
             let bytes = ready!(this.bytes_stream.as_mut().poll_next(cx));
 
             match bytes {
@@ -70,12 +76,8 @@ where
                     return Poll::Ready(Some(Err(err)));
                 }
                 None => {
+                    *this.eof = true;
                     this.engine.finalize();
-                    return Poll::Ready(
-                        this.engine
-                            .pop()
-                            .map(|res| res.context("json-deserialize last value")),
-                    );
                 }
             }
         }
@@ -211,7 +213,13 @@ mod tests {
 
     #[tokio::test]
     async fn stream_with_parse_rest_handles_valid_finalization() {
-        let stream = stream::once(async { Ok::<_, Infallible>("{\"key\":1,\"value\":2}") });
+        // Unlike stream::once, this source rejects any poll after EOF.
+        let mut polls = 0;
+        let stream = stream::poll_fn(move |_| {
+            polls += 1;
+            assert!(polls <= 2);
+            Poll::Ready((polls == 1).then_some(Ok::<_, Infallible>(r#"{"key":1,"value":2}"#)))
+        });
         let config = ParseConfig::default().with_parse_rest(true);
         let mut ndjson_stream = pin!(JsonReadStream::<TestStruct, _>::new_with_config(
             stream, config

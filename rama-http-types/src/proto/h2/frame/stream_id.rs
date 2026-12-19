@@ -154,7 +154,7 @@ impl<'de> Deserialize<'de> for StreamId {
         D: serde::Deserializer<'de>,
     {
         let n = u32::deserialize(deserializer)?;
-        Ok(Self(n))
+        Self::checked(n).map_err(serde::de::Error::custom)
     }
 }
 
@@ -187,6 +187,13 @@ mod tests {
 
     #[test]
     fn checked_errors_when_high_bit_set() {
+        for raw in [0, STREAM_ID_MASK - 1, STREAM_ID_MASK, u32::MAX] {
+            let input = serde::de::value::U32Deserializer::<serde::de::value::Error>::new(raw);
+            assert_eq!(
+                StreamId::deserialize(input).ok(),
+                StreamId::checked(raw).ok()
+            );
+        }
         assert_matches!(
             StreamId::checked(STREAM_ID_MASK | 1),
             Err(Error::ReservedStreamIdBit),
