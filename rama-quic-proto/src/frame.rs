@@ -28,10 +28,15 @@ use arbitrary::Arbitrary;
 pub struct FrameType(u64);
 
 impl FrameType {
-    /// A frame type from its wire value; unregistered values are retained.
-    #[must_use]
-    pub const fn from_u64(value: u64) -> Self {
-        Self(value)
+    /// Construct a frame type from a QUIC wire value, including unregistered codes.
+    ///
+    /// # Errors
+    /// Returns [`crate::VarIntBoundsExceeded`] if `value` exceeds 62 bits.
+    pub const fn from_u64(value: u64) -> Result<Self, crate::VarIntBoundsExceeded> {
+        match VarInt::from_u64(value) {
+            Ok(_) => Ok(Self(value)),
+            Err(err) => Err(err),
+        }
     }
 
     /// The type's value on the wire, numbered by RFC 9000 §19.
@@ -53,6 +58,14 @@ impl FrameType {
         } else {
             None
         }
+    }
+}
+
+impl TryFrom<u64> for FrameType {
+    type Error = crate::VarIntBoundsExceeded;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::from_u64(value)
     }
 }
 
@@ -250,6 +263,8 @@ impl Frame {
         }
     }
 
+    /// Representative frame type. Optional wire flags may be lost during decoding.
+    /// Use [`Iter::last_type`] for the exact type in a transport error.
     pub fn ty(&self) -> FrameType {
         match *self {
             Self::Padding { .. } => FrameType::PADDING,
@@ -725,6 +740,12 @@ impl Iter {
         })
     }
 
+    /// The most recently decoded type, including all flags as received.
+    #[must_use]
+    pub fn last_type(&self) -> Option<FrameType> {
+        self.last_ty
+    }
+
     fn take_len(&mut self) -> Result<Bytes, UnexpectedEnd> {
         let len = bounded_len(self.bytes.get_var()?, self.bytes.remaining())?;
         Ok(self.bytes.split_to(len))
@@ -914,6 +935,7 @@ impl Iterator for Iter {
         if !self.bytes.has_remaining() {
             return None;
         }
+        self.last_ty = None;
         match self.try_next() {
             Ok(x) => Some(Ok(x)),
             Err(e) => {
@@ -1238,6 +1260,16 @@ mod test {
         );
     }
 
+    #[test]
+    fn original_frame_type_keeps_optional_wire_flags() {
+        // STREAM with explicit zero offset and length, followed by DATAGRAM with length.
+        let mut frames = Iter::new(Bytes::from_static(&[0x0e, 0, 0, 0, 0x31, 0])).unwrap();
+        for ty in [0x0e, 0x31] {
+            frames.next().unwrap().unwrap();
+            assert_eq!(frames.last_type(), Some(FrameType::from_u64(ty).unwrap()));
+        }
+    }
+
     fn frames(buf: Vec<u8>) -> Vec<Frame> {
         Iter::new(Bytes::from(buf))
             .unwrap()
@@ -1374,12 +1406,16 @@ mod test {
 
     #[test]
     fn transport_close_respects_budget_for_every_error_code_width() {
+        FrameType::from_u64(1 << 62).unwrap_err();
+        FrameType::try_from(u64::MAX).unwrap_err();
+        let max_type = FrameType::from_u64(VarInt::MAX.into_inner()).unwrap();
+        assert_eq!(max_type.as_u64(), VarInt::MAX.into_inner());
         for code in [0, 0x100, 16_384, 1 << 30] {
             let mut code_bytes = Vec::new();
             code_bytes.write_var(code);
             let close = ConnectionClose {
                 error_code: coding::Codec::decode(&mut code_bytes.as_slice()).unwrap(),
-                frame_type: Some(FrameType::ACK_FREQUENCY),
+                frame_type: Some(max_type),
                 reason: Bytes::from(vec![b'x'; 60]),
             };
             let mut encoded = Vec::new();

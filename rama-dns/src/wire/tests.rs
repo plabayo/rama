@@ -1741,6 +1741,14 @@ fn decoded_service_binding_constructor_matches_wire_validation() {
     assert_eq!(constructed, parsed);
 
     for params in [
+        vec![SvcParam::Unknown {
+            key: SvcParamKey::Unknown(3),
+            value: Default::default(),
+        }],
+        vec![SvcParam::Unknown {
+            key: SvcParamKey::Unknown(u16::MAX),
+            value: Default::default(),
+        }],
         vec![SvcParam::Port(443), SvcParam::Port(8443)],
         vec![SvcParam::Port(443), SvcParam::Alpn(protocols)],
         vec![SvcParam::Mandatory(

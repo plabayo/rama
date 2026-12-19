@@ -204,7 +204,14 @@ impl fmt::Display for ProfileError {
             }
             Self::ValueTooLong(id) => write!(f, "transport parameter {id} has a value too long"),
             Self::ConnectionIdLength(len) => {
-                write!(f, "connection ID length {len} is outside 0..=20")
+                if *len < 8 {
+                    write!(
+                        f,
+                        "Initial destination connection ID length {len} is outside 8..=20"
+                    )
+                } else {
+                    write!(f, "connection ID length {len} is outside 0..=20")
+                }
             }
             Self::InitialDatagramSize(size) => {
                 write!(f, "Initial datagram size {size} is outside 1200..=65527")
@@ -1326,5 +1333,13 @@ mod tests {
                 value: Vec::new(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn regression_initial_cid_diagnostic() {
+        let err = ConnectionIdProfile::standard()
+            .try_with_initial_destination_len(5)
+            .unwrap_err();
+        assert!(alloc::format!("{err}").contains("8..=20"));
     }
 }

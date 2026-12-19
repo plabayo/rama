@@ -169,7 +169,8 @@ impl Connection {
         let mut is_probing_packet = true;
         let mut close = None;
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(payload)? {
+        let mut frames = frame::Iter::new(payload)?;
+        while let Some(result) = frames.next() {
             let frame = result?;
             let span = match frame {
                 Frame::Padding { .. } => continue,
@@ -199,7 +200,7 @@ impl Connection {
             // dispatch can acknowledge packets, retire CIDs, store tokens or validate paths.
             if packet.header.is_0rtt() && !frame.is_allowed_in_0rtt() {
                 let mut err = TransportError::PROTOCOL_VIOLATION("illegal frame type in 0-RTT");
-                err.frame = Some(frame.ty());
+                err.frame = frames.last_type();
                 return Err(err);
             }
             ack_eliciting |= frame.is_ack_eliciting();
@@ -1185,9 +1186,20 @@ mod tests {
                 };
                 let result =
                     conn.process_payload(now, conn.path.remote, conn.path.local, 0, packet, None);
+                if let Err(error) = &result {
+                    let mut close_wire = Vec::new();
+                    frame::Close::from(error.clone()).encode(&mut close_wire, 1200);
+                    let mut decoded = frame::Iter::new(close_wire.into()).unwrap();
+                    assert!(matches!(
+                        decoded.next().unwrap().unwrap(),
+                        frame::Frame::Close(frame::Close::Connection(close))
+                            if close.frame_type() == Some(ty)
+                    ));
+                }
                 if !result.as_ref().is_err_and(|error| {
                     error.code == TransportErrorCode::PROTOCOL_VIOLATION
                         && error.reason == "illegal frame type in 0-RTT"
+                        && error.frame == Some(ty)
                 }) {
                     mismatches.push((side, ty, result));
                 }

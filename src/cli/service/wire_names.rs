@@ -122,7 +122,10 @@ pub fn named_transport_parameter(id: TransportParameterId) -> Named<u64> {
 #[cfg(feature = "quic")]
 #[must_use]
 pub fn quic_frame_name(frame_type: u64) -> CodepointName {
-    CodepointName::from_parts(QuicFrameType::from_u64(frame_type).name(), false, false)
+    let name = QuicFrameType::from_u64(frame_type)
+        .ok()
+        .and_then(QuicFrameType::name);
+    CodepointName::from_parts(name, false, false)
 }
 
 /// An HTTP/3 setting identifier (RFC 9114 §7.2.4).
@@ -215,6 +218,7 @@ mod tests {
         assert_eq!(quic_frame_name(0x06).as_str(), "CRYPTO");
         assert_eq!(quic_frame_name(0x0a).as_str(), "STREAM");
         assert_eq!(quic_frame_name(0x4243).as_str(), "unknown");
+        assert_eq!(quic_frame_name(u64::MAX).as_str(), "unknown");
     }
 
     #[test]
