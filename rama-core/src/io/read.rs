@@ -178,7 +178,7 @@ impl<const N: usize> StackReader<N> {
 
     /// Skip up to n bytes, less if n < m
     pub fn skip(&mut self, n: usize) {
-        self.offset = (self.offset + n).min(self.len);
+        self.offset = self.offset.saturating_add(n).min(self.len);
     }
 
     /// How many bytes are there remaining
@@ -634,6 +634,10 @@ mod test {
 
     #[tokio::test]
     async fn test_stack_reader_from_prefix() {
+        let mut reader = StackReader::from_prefix(*b"abc", 2);
+        reader.skip(1);
+        reader.skip(usize::MAX);
+        assert_eq!(reader.remaining(), 0);
         TestCase::<5, _> {
             reader: StackReader::from_prefix(*b"hello", 0),
             expected_reads: &["", ""],

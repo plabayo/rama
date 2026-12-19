@@ -107,6 +107,8 @@ pub(super) enum User {
     /// User tried to send a request target its method cannot carry, such as a CONNECT
     /// without a port.
     InvalidTarget,
+    /// A streaming request cannot be framed on this connection.
+    LengthRequired,
     /// User tried to respond with a 1xx (not 101) response code.
     UnsupportedStatusCode,
 
@@ -377,6 +379,11 @@ impl Error {
     }
 
     #[cold]
+    pub(super) fn new_length_required() -> Self {
+        Self::new_user(User::LengthRequired)
+    }
+
+    #[cold]
     pub(super) fn new_user_target() -> Self {
         Self::new_user(User::InvalidTarget)
     }
@@ -470,6 +477,9 @@ impl Error {
             Kind::User(User::BodyWriteAborted) => "user body write aborted",
             Kind::User(User::Service) => "error from user's Service",
             Kind::User(User::UnexpectedHeader) => "user sent unexpected header",
+            Kind::User(User::LengthRequired) => {
+                "HTTP/1.0 streaming request requires a valid Content-Length"
+            }
             Kind::User(User::InvalidTarget) => "user sent an invalid request target",
             Kind::User(User::UnsupportedStatusCode) => {
                 "response has 1xx status code, not supported by server"

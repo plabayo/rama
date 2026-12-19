@@ -744,6 +744,11 @@ where
                         return Poll::Pending;
                     }
                     self.conn.write_head(head, body_type);
+                    // If the request head could not be encoded, no response can arrive.
+                    // Deliver the error to the waiting client before polling the peer.
+                    if T::is_client() {
+                        self.conn.take_error()?;
+                    }
                 } else {
                     self.close();
                     return Poll::Ready(Ok(()));

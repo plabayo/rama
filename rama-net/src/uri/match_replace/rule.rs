@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize, de::Error as _, ser::Error as _};
 /// The **pattern** is a literal byte string with `*` wildcards:
 ///
 /// - `*` matches any (possibly empty) sequence of bytes.
-/// - Matching is **case-sensitive**.
+/// - Matching is **ASCII case-insensitive**.
 /// - The pattern is matched against the **entire** textual `Uri`
 ///   (for example `"https://a/b\\?c"`), not just a path segment.
 /// - Notice in the previous example that `?` is escaped
@@ -103,6 +103,12 @@ use serde::{Deserialize, Serialize, de::Error as _, ser::Error as _};
 ///   adjusts this. If your formatter includes a `?`, include the query part you
 ///   want, for example `"…?$1"` if your pattern captured it.
 ///
+/// # Serialization
+///
+/// Human-readable formats preserve explicit query overrides. Other formats
+/// keep the original two fields (`pattern` and `template`). Serialization
+/// fails if the query setting cannot be inferred from those fields.
+///
 /// # Errors
 ///
 /// `try_new` can fail when:
@@ -145,27 +151,52 @@ impl fmt::Debug for UriMatchReplaceRule {
     }
 }
 
+fn default_query_overwrite(ptn: &Wildcard<'_>, includes_query: bool) -> bool {
+    !includes_query && ptn.pattern().last() == Some(&b'*')
+}
+
 impl Serialize for UriMatchReplaceRule {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        #[derive(Debug, Serialize)]
-        struct Presentation<'a> {
-            pattern: Cow<'a, str>,
-            template: Cow<'a, str>,
+        #[derive(Serialize)]
+        #[serde(rename = "Presentation")]
+        struct Legacy<'a> {
+            pattern: &'a str,
+            template: &'a str,
         }
 
-        let presentation = Presentation {
-            pattern: Cow::Borrowed(
-                core::str::from_utf8(self.ptn.pattern()).map_err(S::Error::custom)?,
-            ),
-            template: Cow::Borrowed(
-                core::str::from_utf8(self.fmt.template()).map_err(S::Error::custom)?,
-            ),
-        };
+        #[derive(Serialize)]
+        struct Presentation<'a> {
+            pattern: &'a str,
+            template: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            include_query_overwrite: Option<bool>,
+        }
 
-        presentation.serialize(serializer)
+        let pattern = core::str::from_utf8(self.ptn.pattern()).map_err(S::Error::custom)?;
+        let template = core::str::from_utf8(self.fmt.template()).map_err(S::Error::custom)?;
+        let inferred = default_query_overwrite(&self.ptn, self.ptn_include_query);
+        if serializer.is_human_readable() {
+            Presentation {
+                pattern,
+                template,
+                include_query_overwrite: (self.include_query_overwrite != inferred)
+                    .then_some(self.include_query_overwrite),
+            }
+            .serialize(serializer)
+        } else {
+            // Positional formats cannot distinguish an old two-field sequence
+            // from a truncated new one. Keep the old representation and fail
+            // explicitly when an override cannot be represented in it.
+            if self.include_query_overwrite != inferred {
+                return Err(S::Error::custom(
+                    "URI rewrite query override requires a human-readable serializer",
+                ));
+            }
+            Legacy { pattern, template }.serialize(serializer)
+        }
     }
 }
 
@@ -174,14 +205,36 @@ impl<'de> Deserialize<'de> for UriMatchReplaceRule {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Debug, Deserialize)]
-        struct Presentation {
+        #[derive(Deserialize)]
+        #[serde(rename = "Presentation")]
+        struct Legacy {
             pattern: String,
             template: String,
         }
 
-        let Presentation { pattern, template } = Presentation::deserialize(deserializer)?;
-        Self::try_new(pattern, template).map_err(D::Error::custom)
+        #[derive(Deserialize)]
+        struct Presentation {
+            pattern: String,
+            template: String,
+            include_query_overwrite: Option<bool>,
+        }
+
+        let (pattern, template, include_query_overwrite) = if deserializer.is_human_readable() {
+            let presentation = Presentation::deserialize(deserializer)?;
+            (
+                presentation.pattern,
+                presentation.template,
+                presentation.include_query_overwrite,
+            )
+        } else {
+            let legacy = Legacy::deserialize(deserializer)?;
+            (legacy.pattern, legacy.template, None)
+        };
+        let mut rule = Self::try_new(pattern, template).map_err(D::Error::custom)?;
+        if let Some(value) = include_query_overwrite {
+            rule.include_query_overwrite = value;
+        }
+        Ok(rule)
     }
 }
 
@@ -240,7 +293,7 @@ impl UriMatchReplaceRule {
         // assume by default that ending on `*` for a pattern without `?`
         // means we should include query, but you can overwrite this to
         // anyway not include it.
-        let include_query_overwrite = !ptn_include_query && ptn.pattern().last() == Some(&b'*');
+        let include_query_overwrite = default_query_overwrite(&ptn, ptn_include_query);
         Ok(Self {
             ptn,
             fmt,
@@ -551,6 +604,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_positional_rule_format() {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            pattern: &'a str,
+            template: &'a str,
+        }
+
+        let bytes = postcard::to_allocvec(&Legacy {
+            pattern: "http://*",
+            template: "https://$1",
+        })
+        .unwrap();
+        let rule: UriMatchReplaceRule = postcard::from_bytes(&bytes).unwrap();
+        assert!(rule.include_query_overwrite);
+        assert_eq!(postcard::to_allocvec(&rule).unwrap(), bytes);
+        postcard::to_allocvec(&rule.with_include_query_overwrite(false)).unwrap_err();
+    }
+
+    #[test]
     fn deserialize_serialize_uri_match_replace_rule() {
         for raw_json_input in [
             r##"{"pattern":"http://*","template":"https://$1"}"##,
@@ -561,6 +633,11 @@ mod tests {
             let rule: UriMatchReplaceRule = serde_json::from_str(raw_json_input).unwrap();
             let raw_json_output = serde_json::to_string(&rule).unwrap();
             assert_eq!(raw_json_input, raw_json_output);
+            let opposite = !rule.include_query_overwrite;
+            let changed = rule.with_include_query_overwrite(opposite);
+            let restored: UriMatchReplaceRule =
+                serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+            assert_eq!(restored.include_query_overwrite, opposite);
         }
     }
 }

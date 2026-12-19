@@ -81,6 +81,12 @@ fn owned_round_trip_preserves_bytes() {
 
 #[test]
 fn ref_equality_hash_and_order_use_encoded_view() {
+    let a = FragmentRef::from_raw_str("%aB").into_owned();
+    let b = FragmentRef::from_raw_str("%Ab").into_owned();
+    assert_eq!(a, b);
+    assert_eq!(a.cmp(&b), core::cmp::Ordering::Equal);
+    assert_eq!(hash(&a), hash(&b));
+    assert_eq!(a.to_string(), "%aB");
     let raw = FragmentRef::from_raw_str("hello world");
     let encoded = FragmentRef::from_raw_str("hello%20world");
 

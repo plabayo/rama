@@ -131,6 +131,7 @@ cc = { workspace = true }
 [dev-dependencies]
 ahash = { workspace = true }
 itertools = { workspace = true, default-features = true }
+postcard = { workspace = true }
 quickcheck = { workspace = true }
 quickcheck_macros = { workspace = true }
 serde_json = { workspace = true }

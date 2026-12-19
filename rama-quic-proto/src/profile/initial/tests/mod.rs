@@ -170,3 +170,24 @@ fn reordered_consecutive_bursts_keep_wire_order_and_build_by_number() {
     reordered_flight([10, 8]).unwrap_err();
     reordered_flight([9, 9]).unwrap_err();
 }
+
+#[test]
+fn regression_initial_number_fits_recorded_width() {
+    for width in 1..=4 {
+        let limit = 1u64 << (width * 8);
+        for number in [limit - 1, limit] {
+            let packet = InitialPacket::try_new(
+                number,
+                width,
+                1250,
+                0,
+                vec![InitialFrame::Crypto { offset: 0, len: 10 }],
+            );
+            assert_eq!(
+                packet.is_ok(),
+                PacketNumber::initial(number, width).is_some(),
+                "{number} at width {width}"
+            );
+        }
+    }
+}

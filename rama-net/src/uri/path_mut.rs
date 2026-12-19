@@ -154,7 +154,11 @@ impl<'a> PathMut<'a> {
     pub fn push_segments(&mut self, segments: impl IntoUriComponent) -> &mut Self {
         let bytes = segments.as_uri_component_bytes();
         for piece in bytes.split(|&b| b == b'/') {
-            self.push_segment(piece);
+            if segments.is_already_uri_component() {
+                self.push_segment(super::PathSegment::new(piece));
+            } else {
+                self.push_segment(piece);
+            }
         }
         self
     }

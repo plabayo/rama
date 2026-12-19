@@ -263,13 +263,14 @@ impl PartialEq for PathRef<'_> {
     fn eq(&self, other: &Self) -> bool {
         // Identical bytes split into identical segments.
         self.bytes == other.bytes
-            || self
-                .segments()
-                .zip_longest(other.segments())
-                .all(|segment_pair| {
-                    let (segment_a, segment_b) = segment_pair.left_and_right();
-                    segment_a == segment_b
-                })
+            || self.bytes.starts_with(b"/") == other.bytes.starts_with(b"/")
+                && self
+                    .segments()
+                    .zip_longest(other.segments())
+                    .all(|segment_pair| {
+                        let (segment_a, segment_b) = segment_pair.left_and_right();
+                        segment_a == segment_b
+                    })
     }
 }
 
@@ -277,6 +278,13 @@ impl Eq for PathRef<'_> {}
 
 impl Ord for PathRef<'_> {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        let rooted = self
+            .bytes
+            .starts_with(b"/")
+            .cmp(&other.bytes.starts_with(b"/"));
+        if !rooted.is_eq() {
+            return rooted;
+        }
         for segment_pair in self.segments().zip_longest(other.segments()) {
             match segment_pair.left_and_right() {
                 (None, None) => (),
@@ -331,7 +339,11 @@ impl<'a> PartialEq<PathRef<'a>> for &str {
 
 impl Hash for PathRef<'_> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        let mut separator = "";
+        let mut separator = if self.bytes.starts_with(b"/") {
+            "/"
+        } else {
+            ""
+        };
         for segment in self.segments() {
             separator.hash(state);
             separator = "/";

@@ -674,7 +674,7 @@ impl Server {
                         "previous header wrote newline but set is_name_written"
                     );
 
-                    if must_write_chunked {
+                    if std::mem::take(&mut must_write_chunked) {
                         extend(dst, b", chunked\r\n");
                     } else {
                         extend(dst, b"\r\n");
@@ -1066,13 +1066,20 @@ impl Http1Transaction for Client {
                 headers.remove(header::CONTENT_LENGTH);
             }
 
-            // Extensions are ready for use and don't need to do any special wrapping here
-            let extensions = ctx.prepared_extensions.take().unwrap_or_else(|| {
-                warn!(
-                    "prepared_extensions should always be set in ParseContext but it was missing; falling back to default; report bug in rama"
-                );
-                Default::default()
-            });
+            // An interim response gets its own metadata while the final head
+            // retains the prepared request context, even within the same read.
+            let extensions =
+                if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
+                    ctx.prepared_extensions
+                        .as_ref()
+                        .map(Extensions::fork)
+                        .unwrap_or_default()
+                } else {
+                    ctx.prepared_extensions.take().unwrap_or_else(|| {
+                        warn!("missing prepared request extensions for final response");
+                        Default::default()
+                    })
+                };
 
             if let Some(reason) = reason {
                 // SAFETY: `ReasonPhrase::from_bytes_unchecked` has a semantic
@@ -1157,7 +1164,7 @@ impl Http1Transaction for Client {
             return Err(crate::Error::new_user_header());
         }
 
-        let body = Self::set_length(&mut msg.head, msg.body);
+        let body = Self::set_length(&mut msg.head, msg.body)?;
 
         let init_cap = 30 + msg.head.headers.len() * AVERAGE_HEADER_SIZE;
         dst.reserve(init_cap);
@@ -1263,11 +1270,14 @@ impl Client {
         }
     }
 
-    fn set_length(head: &mut EncodeHead<'_, RequestLine>, body: Option<BodyLength>) -> Encoder {
+    fn set_length(
+        head: &mut EncodeHead<'_, RequestLine>,
+        body: Option<BodyLength>,
+    ) -> crate::Result<Encoder> {
         let Some(body) = body else {
             head.headers.remove(header::TRANSFER_ENCODING);
             headers::drop_undeliverable_content_length(&mut head.headers);
-            return Encoder::length(0);
+            return Ok(Encoder::length(0));
         };
 
         // A capture/inspection body may still need polling to finish bookkeeping
@@ -1279,7 +1289,7 @@ impl Client {
             && !head.headers.contains_key(header::CONTENT_LENGTH)
             && !head.headers.contains_key(header::TRANSFER_ENCODING)
         {
-            return Encoder::length(0);
+            return Ok(Encoder::length(0));
         }
 
         // HTTP/1.0 doesn't know about chunked
@@ -1310,22 +1320,26 @@ impl Client {
         }
         let mut should_remove_con_len = false;
 
+        // Without usable framing, these methods default to an empty request.
+        let assume_empty = matches!(head.subject.0, Method::GET | Method::HEAD | Method::CONNECT);
         if !can_chunked {
             // Chunked isn't legal, so if it is set, we need to remove it.
             if headers.remove(header::TRANSFER_ENCODING).is_some() {
                 trace!("removing illegal transfer-encoding header");
             }
 
-            return if let Some(len) = existing_con_len {
+            return Ok(if let Some(len) = existing_con_len {
                 Encoder::length(len)
             } else if let BodyLength::Known(len) = body {
                 set_content_length(headers, len)
-            } else {
-                // HTTP/1.0 client requests without a content-length
-                // cannot have any body at all.
+            } else if assume_empty {
                 headers.remove(header::CONTENT_LENGTH);
                 Encoder::length(0)
-            };
+            } else {
+                // A zero encoder would silently discard the stream after
+                // a keep-alive peer downgraded this connection to HTTP/1.0.
+                return Err(crate::Error::new_length_required());
+            });
         }
 
         // If the user set a transfer-encoding, respect that. Let's just
@@ -1364,17 +1378,11 @@ impl Client {
                 } else if matches!(body, BodyLength::Unknown) {
                     // A valid Content-Length would have been used above: drop invalid ones.
                     should_remove_con_len = true;
-                    // GET, HEAD, and CONNECT almost never have bodies.
-                    //
-                    // So instead of sending a "chunked" body with a 0-chunk,
-                    // assume no body here. If you *must* send a body,
-                    // set the headers explicitly.
-                    match head.subject.0 {
-                        Method::GET | Method::HEAD | Method::CONNECT => Some(Encoder::length(0)),
-                        _ => {
-                            te.insert(HeaderValue::from_static("chunked"));
-                            Some(Encoder::chunked())
-                        }
+                    if assume_empty {
+                        Some(Encoder::length(0))
+                    } else {
+                        te.insert(HeaderValue::from_static("chunked"));
+                        Some(Encoder::chunked())
                     }
                 } else {
                     None
@@ -1394,7 +1402,7 @@ impl Client {
             if should_remove_con_len {
                 headers.remove(header::CONTENT_LENGTH);
             }
-            return encoder;
+            return Ok(encoder);
         }
 
         // User didn't set transfer-encoding, AND we know body length,
@@ -1404,7 +1412,7 @@ impl Client {
             unreachable!("BodyLength::Unknown would set chunked");
         };
 
-        set_content_length(headers, len)
+        Ok(set_content_length(headers, len))
     }
 
     fn obs_fold_line(all: &mut [u8], idx: &mut HeaderIndices) {
@@ -2622,7 +2630,7 @@ mod tests {
 
         let mut bytes = BytesMut::from(
             "\
-         HTTP/1.1 200 OK\r\n\
+         HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n\
          \r\n\
          ",
         );
@@ -3045,7 +3053,13 @@ mod tests {
         }
     }
 
-    fn encode_request(mut head: MessageHead<RequestLine>, body: BodyLength) -> (Encoder, String) {
+    fn encode_request(head: MessageHead<RequestLine>, body: BodyLength) -> (Encoder, String) {
+        try_encode_request(head, body).unwrap()
+    }
+    fn try_encode_request(
+        mut head: MessageHead<RequestLine>,
+        body: BodyLength,
+    ) -> crate::Result<(Encoder, String)> {
         let mut vec = Vec::new();
         let encoder = Client::encode(
             Encode {
@@ -3062,9 +3076,8 @@ mod tests {
                 strict_connect_framing: false,
             },
             &mut vec,
-        )
-        .unwrap();
-        (encoder, String::from_utf8(vec).unwrap())
+        )?;
+        Ok((encoder, String::from_utf8(vec).unwrap()))
     }
 
     #[test]
@@ -3183,12 +3196,56 @@ mod tests {
         }
     }
 
-    /// Whatever frames an unknown body, a Content-Length that cannot is not sent along.
+    #[tokio::test]
+    async fn regression_streaming_post_after_http10_response() {
+        use rama_core::{ServiceInput, bytes::Bytes, futures::stream};
+        use rama_http_types::{Body, Request};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (mut sender, conn) = crate::client::conn::http1::handshake(ServiceInput::new(io))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
+        let server = tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            let n = peer.read(&mut buf).await.unwrap();
+            assert!(buf[..n].ends_with(b"\r\n\r\n"));
+            let response =
+                b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+            peer.write_all(response).await.unwrap();
+            let n = peer.read(&mut buf).await.unwrap();
+            if n > 0 {
+                drop(peer.write_all(response).await);
+            }
+            buf[..n].to_vec()
+        });
+        sender
+            .send_request(Request::new(Body::empty()))
+            .await
+            .unwrap();
+        sender.ready().await.unwrap();
+        let body = Body::from_stream(stream::iter([Ok::<_, std::convert::Infallible>(
+            Bytes::from_static(b"payload"),
+        )]));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sender.send_request(Request::post("/").body(body).unwrap()),
+        )
+        .await
+        .unwrap();
+        drop(sender);
+        let wire = server.await.unwrap();
+        driver.await.unwrap().unwrap();
+        assert!(wire.is_empty(), "{}", String::from_utf8_lossy(&wire));
+        assert!(result.unwrap_err().to_string().contains("Content-Length"));
+    }
+
     #[test]
     fn client_request_framing_an_unknown_body_drops_invalid_content_length() {
         let framings = [
             (Method::POST, Version::HTTP_11, "POST / HTTP/1.1\r\n", true),
             (Method::GET, Version::HTTP_11, "GET / HTTP/1.1\r\n", false),
+            (Method::GET, Version::HTTP_10, "GET / HTTP/1.0\r\n", false),
             (Method::POST, Version::HTTP_10, "POST / HTTP/1.0\r\n", false),
         ];
         for values in CONTENT_LENGTHS {
@@ -3196,14 +3253,19 @@ mod tests {
                 let case = format!("{values:?} {request_line:?}");
                 let mut head = MessageHead {
                     version,
-                    subject: RequestLine(method, "/".parse().unwrap()),
+                    subject: RequestLine(method.clone(), "/".parse().unwrap()),
                     ..Default::default()
                 };
                 for &value in values {
                     head.headers
                         .append("content-length", HeaderValue::from_static(value));
                 }
-                let (encoder, wire) = encode_request(head, BodyLength::Unknown);
+                let result = try_encode_request(head, BodyLength::Unknown);
+                if version == Version::HTTP_10 && method == Method::POST && values != ["10"] {
+                    assert!(result.is_err(), "{case}");
+                    continue;
+                }
+                let (encoder, wire) = result.unwrap();
                 if values == ["10"] {
                     assert!(!encoder.is_chunked() && !encoder.is_eof(), "{case}");
                     assert_eq!(
@@ -3610,6 +3672,7 @@ mod tests {
                 .as_ref(),
         );
     }
+
     #[test]
     fn test_client_request_encode_orig_and_title_case() {
         use rama_http_types::header::HeaderValue;
@@ -4416,6 +4479,32 @@ mod tests {
             lines_named(&lines, "transfer-encoding:"),
             ["transfer-encoding: gzip, chunked"]
         );
+    }
+
+    #[test]
+    fn regression_chunked_suffix_stays_on_transfer_encoding() {
+        let (lines, _) = encode_framing(
+            Method::GET,
+            200,
+            Version::HTTP_11,
+            &[
+                ("transfer-encoding", "gzip"),
+                ("connection", "keep-alive"),
+                ("trailer", "digest"),
+            ],
+            Some(None),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            lines_named(&lines, "transfer-encoding:"),
+            ["transfer-encoding: gzip, chunked"]
+        );
+        assert_eq!(
+            lines_named(&lines, "connection:"),
+            ["connection: keep-alive"]
+        );
+        assert_eq!(lines_named(&lines, "trailer:"), ["trailer: digest"]);
     }
 
     #[test]

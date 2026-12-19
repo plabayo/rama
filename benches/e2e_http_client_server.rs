@@ -121,6 +121,15 @@ enum HttpVersion {
     Http2,
 }
 
+impl From<HttpVersion> for Version {
+    fn from(version: HttpVersion) -> Self {
+        match version {
+            HttpVersion::Http1 => Self::HTTP_11,
+            HttpVersion::Http2 => Self::HTTP_2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tls {
     None,
@@ -275,7 +284,10 @@ fn get_http_proxy_service_boxed<Input>(params: TestParameters) -> BoxService<Inp
 where
     Input: ExtensionsRef + Io,
 {
-    let handler = move |req: Request| async move {
+    let handler = move |mut req: Request| async move {
+        // The http:// proxy receives HTTP/1.1 even when the benchmark
+        // origin requires prior-knowledge HTTP/2 on the next hop.
+        *req.version_mut() = params.version.into();
         let client = get_inner_client(params.version, params.tls);
         match client.serve(req).await {
             Ok(resp) => {
@@ -487,13 +499,7 @@ fn bench_http_transport(bencher: divan::Bencher, params: TestParameters) {
         })
         .bench_local_values(|(client, body)| {
             rt.block_on(async {
-                let req = client
-                    .post(&url)
-                    .version(match params.version {
-                        HttpVersion::Http1 => Version::HTTP_11,
-                        HttpVersion::Http2 => Version::HTTP_2,
-                    })
-                    .body(body);
+                let req = client.post(&url).version(params.version.into()).body(body);
 
                 let req_with_maybe_proxy = match params.proxy {
                     Proxy::None => req,
@@ -512,6 +518,7 @@ fn bench_http_transport(bencher: divan::Bencher, params: TestParameters) {
                     .await
                     .expect("request timed out")
                     .expect("Request failed");
+                assert_eq!(resp.status(), rama::http::StatusCode::OK);
                 let body = tokio::time::timeout(REQUEST_TIMEOUT, resp.into_body().collect())
                     .await
                     .expect("response body collection timed out")
@@ -999,10 +1006,10 @@ fn spawn_load_proxy(
                     } else {
                         Either::B(load_client(params.version, true))
                     };
-                    let egress_version = match (params.mode, params.version) {
-                        (LoadMode::ReverseH3, _) => Version::HTTP_3,
-                        (_, HttpVersion::Http1) => Version::HTTP_11,
-                        (_, HttpVersion::Http2) => Version::HTTP_2,
+                    let egress_version = if params.mode == LoadMode::ReverseH3 {
+                        Version::HTTP_3
+                    } else {
+                        params.version.into()
                     };
                     let handler = service_fn(move |mut req: Request| {
                         let egress = egress.clone();
@@ -1151,10 +1158,7 @@ fn bench_http_proxy_load(bencher: divan::Bencher, params: LoadParameters) {
                                 for _ in 0..LOAD_ROUNDS {
                                     let req = client
                                         .post(&url)
-                                        .version(match params.version {
-                                            HttpVersion::Http1 => Version::HTTP_11,
-                                            HttpVersion::Http2 => Version::HTTP_2,
-                                        })
+                                        .version(params.version.into())
                                         .header(ORIGIN_HEADER, origin.to_string())
                                         .body(body.clone());
                                     let req = match params.mode {

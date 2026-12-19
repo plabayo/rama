@@ -99,7 +99,9 @@ impl TokenBucket {
 
         let deficit = need - self.level_scaled;
         let wait_nanos = deficit.div_ceil(self.rate.units() as u128);
-        let retry_at = now.saturating_add(u64::try_from(wait_nanos).unwrap_or(u64::MAX));
+        let retry_at = self
+            .last_refill
+            .saturating_add(u64::try_from(wait_nanos).unwrap_or(u64::MAX));
         Acquire::RetryAt(retry_at)
     }
 
@@ -253,7 +255,9 @@ mod tests {
         assert_eq!(bucket.try_acquire(SEC, 10), Acquire::Granted);
         // clock goes backwards: no refill, no panic
         assert_eq!(bucket.available(0), 0);
-        assert_matches!(bucket.try_acquire(0, 1), Acquire::RetryAt(_));
+        let deadline = SEC + SEC / 10;
+        assert_eq!(bucket.try_acquire(0, 1), Acquire::RetryAt(deadline));
+        assert_eq!(bucket.try_acquire(deadline, 1), Acquire::Granted);
     }
 
     #[test]

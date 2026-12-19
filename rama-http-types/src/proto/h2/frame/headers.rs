@@ -480,8 +480,8 @@ impl fmt::Debug for Headers {
 pub struct ParseU64Error;
 
 pub fn parse_u64(src: &[u8]) -> Result<u64, ParseU64Error> {
-    if src.len() > 19 {
-        // At danger for overflow...
+    if src.is_empty() || src.len() > 19 {
+        // Require at least one digit and avoid overflow.
         return Err(ParseU64Error);
     }
 
@@ -1410,6 +1410,8 @@ mod test {
             (&[][..], true),
             (&["0"][..], true),
             (&["0", "0"][..], true),
+            (&[""][..], false),
+            (&["00"][..], true),
             (&["5"][..], false),
             (&["0", "5"][..], false),
             (&["5", "0"][..], false),

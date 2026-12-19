@@ -323,9 +323,14 @@ impl Extensions {
     /// [`Self::iter_ref`] and [`Self::iter_arc`] still walk past the boundary.
     #[must_use]
     pub fn fork_connection(&self, transfer: &dyn ExtensionsTransfer) -> Self {
-        let child = Self::with_parent(Some(self.clone()), true);
+        let child = self.connection_level();
         transfer.transfer(self, &child);
         child
+    }
+
+    #[inline]
+    fn connection_level(&self) -> Self {
+        Self::with_parent(Some(self.clone()), true)
     }
 
     /// Whether this level was created by [`Self::fork_connection`].
@@ -415,6 +420,10 @@ impl Extensions {
         for entry in base.store().entries.iter() {
             if entry.scope().is_connection() {
                 self.store_or_alloc().push(entry.clone());
+            } else if let Some(inner) = Self::wrapped(entry) {
+                // Splice only the facts lookup reaches. The wrappers themselves
+                // remain available through the base for flow-scoped lookups.
+                self.extend_connection_defaults(inner);
             }
         }
     }
@@ -477,8 +486,12 @@ impl Extensions {
     ///
     /// The other [`Extensions`]s will be appended behind the current ones
     pub fn extend(&self, other: &Self) {
-        for ext in other.store().entries.iter() {
-            self.store_or_alloc().push(ext.clone());
+        let entries = other.store().entries.iter();
+        if entries.len() != 0 {
+            let store = self.store_or_alloc();
+            for ext in entries {
+                store.push(ext.clone());
+            }
         }
     }
 
@@ -501,10 +514,30 @@ impl Extensions {
         if let Some(parent) = other.parent() {
             self.extend_chain_seen(parent, past_boundary || other.is_connection_boundary());
         }
+        if !past_boundary {
+            self.extend(other);
+            return;
+        }
+        let mut target = None;
         for entry in other.store().entries.iter() {
-            if !past_boundary || !entry.scope().is_connection() {
-                self.store_or_alloc().push(entry.clone());
-            }
+            let visible = if let Some(inner) = Self::wrapped(entry) {
+                // A fresh boundary cannot duplicate an existing wrapper.
+                // Keep its parent live for later flow writes, but give each
+                // copy its own level for connection-specific writes.
+                let level = inner.connection_level();
+                if entry.erased_type_id() == TypeId::of::<Ingress<Self>>() {
+                    TypeErasedExtension::new(Ingress(level))
+                } else {
+                    TypeErasedExtension::new(Egress(level))
+                }
+            } else if entry.scope().is_connection() {
+                continue;
+            } else {
+                entry.clone()
+            };
+            target
+                .get_or_insert_with(|| self.store_or_alloc())
+                .push(visible);
         }
     }
 
@@ -1443,6 +1476,36 @@ mod tests {
 
     #[test]
     fn extend_chain_keeps_what_a_connection_boundary_hides_hidden() {
+        for ingress in [false, true] {
+            let wrapped = Extensions::new();
+            wrapped.insert(NegotiatedAlpn(7));
+            wrapped.insert(RetryBudget(2));
+            let source = wrapped.clone();
+            let base = Extensions::new();
+            if ingress {
+                base.insert(Ingress(wrapped));
+            } else {
+                base.insert(Egress(wrapped));
+            }
+            let child = base.fork_connection(&NoExtensionsTransfer::new());
+            let target = Extensions::new();
+            target.extend_chain(&child);
+            assert_eq!(target.get_ref::<NegotiatedAlpn>(), None);
+            assert_eq!(target.get_ref::<RetryBudget>(), Some(&RetryBudget(2)));
+            // A copy observes later flow writes but owns its connection facts.
+            source.insert(RetryBudget(4));
+            assert_eq!(target.get_ref::<RetryBudget>(), Some(&RetryBudget(4)));
+            let visible = if ingress {
+                &target.get_ref::<Ingress<Extensions>>().unwrap().0
+            } else {
+                &target.get_ref::<Egress<Extensions>>().unwrap().0
+            };
+            visible.insert(NegotiatedAlpn(9));
+            assert_eq!(source.get_ref::<NegotiatedAlpn>(), Some(&NegotiatedAlpn(7)));
+            let second = Extensions::new();
+            second.extend_chain(&child);
+            assert!(second.get_ref::<NegotiatedAlpn>().is_none());
+        }
         let outer = Extensions::new();
         outer.insert(NegotiatedAlpn(1));
         outer.insert(RetryBudget(3));
@@ -1757,6 +1820,14 @@ mod tests {
 
     #[test]
     fn with_base_takes_only_what_its_base_answers_for_its_own_connection() {
+        let wrapped = Extensions::new();
+        wrapped.insert(NegotiatedAlpn(8));
+        let defaults = Extensions::new();
+        defaults.insert(Egress(wrapped));
+        let view = Extensions::new()
+            .fork_connection(&NoExtensionsTransfer::new())
+            .with_base(&defaults);
+        assert_eq!(view.get_ref::<NegotiatedAlpn>(), Some(&NegotiatedAlpn(8)));
         let base_parent = Extensions::new();
         base_parent.insert(NegotiatedAlpn(7));
         let base = base_parent.fork_connection(&NoExtensionsTransfer::new());
@@ -2371,20 +2442,12 @@ mod tests {
         }
 
         fn connection_defaults(&self) -> Vec<ModelEntry> {
-            let mut entries = match &self.parent {
-                Some(parent) if !self.connection_boundary => parent.connection_defaults(),
-                _ => Vec::new(),
-            };
-            entries.extend(
-                self.level
-                    .borrow()
-                    .iter()
-                    .filter(|entry| {
-                        matches!(entry, ModelEntry::Value(kind, _) if filler_scope(*kind).is_connection())
-                    })
-                    .cloned(),
-            );
-            entries
+            // Model the lookup contract directly, independently of storage
+            // layout and the traversal used by the implementation.
+            (0..MODEL_KINDS)
+                .filter(|&kind| filler_scope(kind).is_connection())
+                .filter_map(|kind| self.get(kind).map(|value| ModelEntry::Value(kind, value)))
+                .collect()
         }
 
         fn get(&self, kind: usize) -> Option<u32> {

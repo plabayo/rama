@@ -216,6 +216,8 @@ fn canonicalize_empty_path_stays_empty_for_opaque_uri() {
 
 #[test]
 fn canonicalize_removes_dot_segments() {
+    let relative = Uri::parse_reference("./a:b").unwrap().canonicalize();
+    assert_eq!(relative.to_string(), "./a:b");
     let uri = Uri::parse("http://example.com/a/./b/../c").unwrap();
     let canonical = uri.canonicalize();
     assert_eq!(canonical.path().unwrap().as_encoded_str(), "/a/c");
@@ -416,6 +418,11 @@ fn try_with_host_consuming_form() {
 
 #[test]
 fn canonicalize_is_idempotent() {
+    let malformed = Uri::parse("http://h/%%34%31?%%34%31#%%34%31")
+        .unwrap()
+        .canonicalize();
+    assert_eq!(malformed.to_string(), "http://h/%2541?%2541#%2541");
+    assert_eq!(malformed.clone().canonicalize(), malformed);
     let once = Uri::parse_canonical("http://exa%6Dple.com:80/a/../b").unwrap();
     let twice = once.clone().canonicalize();
     assert_eq!(once.to_string(), twice.to_string());

@@ -60,8 +60,7 @@ impl TryFrom<PacketData> for InitialPacket {
 
     fn try_from(data: PacketData) -> Result<Self, Self::Error> {
         PacketizationProfile::standard().try_with_initial_datagram_size(data.datagram_size)?;
-        if PacketNumber::new(data.number, 0).is_none()
-            || !(1..=4).contains(&data.number_len)
+        if PacketNumber::initial(data.number, data.number_len).is_none()
             || data.frames.len() > MAX_FRAMES
             || data.trailing_bytes >= data.datagram_size
         {

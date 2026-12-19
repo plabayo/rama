@@ -14,13 +14,15 @@ const HEADER: usize = 4;
 ///
 /// Before the header arrives, only received bytes are retained in bounded sparse fragments;
 /// a high offset cannot force a large allocation. Once the header arrives, fragments are
-/// copied into one buffer sized to the bounded message, and later data is written in place. Every byte seen twice must agree, including
-/// retransmissions after the ClientHello is complete: an inspector and the endpoint that later
+/// copied into one buffer sized to the bounded message, and later data is written in place.
+/// Every byte seen twice must agree, including retransmissions after the ClientHello is complete:
+/// an inspector and the endpoint that later
 /// accepts the attempt cannot be shown different names or protocol offers.
 ///
 /// The message, and with it the buffer, is bounded by [`CaptureLimits::client_hello_bytes`];
 /// the disjoint ranges and pre-header fragments by [`CaptureLimits::crypto_fragments`]. Data past the end of
-/// the ClientHello is not needed and is ignored.
+/// the ClientHello is ignored once its length is known. Before then, every held byte
+/// could belong to the message, so conflicting retransmissions are rejected immediately.
 #[derive(Debug)]
 pub struct ClientHelloAssembly {
     max_message: usize,

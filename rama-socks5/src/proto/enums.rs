@@ -169,11 +169,29 @@ impl From<&BoxError> for ReplyKind {
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::UnexpectedEof => {
                         Self::TtlExpired
                     }
+                    // An opaque I/O wrapper may carry a more specific cause.
+                    std::io::ErrorKind::Other => continue,
                     _ => Self::ConnectionRefused,
                 };
             }
         }
 
-        Self::ConnectionRefused
+        if rama_core::error::is_timeout_error(err.as_ref()) {
+            Self::TtlExpired
+        } else {
+            Self::ConnectionRefused
+        }
     }
+}
+
+#[test]
+fn regression_timeout_reply() {
+    let err: BoxError = Box::new(rama_core::error::TimeoutError::new());
+    assert_eq!(ReplyKind::from(&err), ReplyKind::TtlExpired);
+    let wrapped: BoxError = Box::new(std::io::Error::other(rama_core::error::TimeoutError::new()));
+    assert_eq!(ReplyKind::from(&wrapped), ReplyKind::TtlExpired);
+    let elapsed: BoxError = Box::<rama_core::layer::timeout::Elapsed>::default();
+    assert_eq!(ReplyKind::from(&elapsed), ReplyKind::TtlExpired);
+    let err: BoxError = Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    assert_eq!(ReplyKind::from(&err), ReplyKind::ConnectionRefused);
 }

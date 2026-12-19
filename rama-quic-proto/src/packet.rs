@@ -873,10 +873,11 @@ impl ProtectedHeader {
         grease_quic_bit: bool,
     ) -> Result<Self, PacketDecodeError> {
         let first = buf.get::<u8>()?;
-        if !grease_quic_bit && first & FIXED_BIT == 0 {
-            return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
-        }
+        let missing_fixed_bit = !grease_quic_bit && first & FIXED_BIT == 0;
         if first & LONG_HEADER_FORM == 0 {
+            if missing_fixed_bit {
+                return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
+            }
             let spin = first & SPIN_BIT != 0;
 
             Ok(Self::Short {
@@ -885,7 +886,10 @@ impl ProtectedHeader {
             })
         } else {
             let version = buf.get::<Version>()?;
-
+            // Version Negotiation leaves the low seven bits unused.
+            if missing_fixed_bit && !version.is_negotiation() {
+                return Err(PacketDecodeError::InvalidHeader("fixed bit unset"));
+            }
             let dst_cid = ConnectionId::decode_long(buf)
                 .ok_or(PacketDecodeError::InvalidHeader("malformed cid"))?;
             let src_cid = ConnectionId::decode_long(buf)
@@ -1255,6 +1259,20 @@ impl SpaceId {
 mod tests {
     use super::*;
 
+    #[test]
+    fn regression_version_negotiation_unused_bit() {
+        let parser = FixedLengthConnectionIdParser::new(0);
+        for first in [0x80, 0xc0] {
+            for grease in [true, false] {
+                let wire = [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                RoutingPacket::decode(&wire, &parser, &[Version::V1], grease).unwrap();
+            }
+        }
+        RoutingPacket::decode(&[0], &parser, &[Version::V1], false).unwrap_err();
+        let ordinary = [0x80, 0, 0, 0, 1, 0, 0, 0, 1, 0];
+        RoutingPacket::decode(&ordinary, &parser, &[Version::V1], false).unwrap_err();
+        RoutingPacket::decode(&ordinary, &parser, &[Version::V1], true).unwrap();
+    }
     fn long_packet(version: Version, ty: LongHeaderType, token_len: u64, length: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.push(ty.to_byte(version.to_wire().unwrap()));

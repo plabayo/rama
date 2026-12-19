@@ -312,22 +312,6 @@ impl Default for ProxyProtocol {
     }
 }
 
-impl From<Protocol> for ProxyProtocol {
-    fn from(protocol: Protocol) -> Self {
-        if protocol == Protocol::HTTP {
-            Self::HTTP
-        } else if protocol == Protocol::HTTPS {
-            Self::HTTPS
-        } else if protocol == Protocol::SOCKS5 {
-            Self::SOCKS5
-        } else if protocol == Protocol::SOCKS5H {
-            Self::SOCKS5H
-        } else {
-            Self::Custom(SmolStr::new(protocol.as_str()))
-        }
-    }
-}
-
 impl TryFrom<&str> for ProxyAddress {
     type Error = BoxError;
 
@@ -815,6 +799,9 @@ mod tests {
             (ProxyProtocol::SOCKS5H_UDP_TLS, "socks5h+udp+tls"),
             (ProxyProtocol::connect_udp(Version::HTTP_3), "h3+udp"),
         ] {
+            if !scheme.contains('+') {
+                assert_eq!(ProxyProtocol::from(Protocol::from_static(scheme)), protocol);
+            }
             assert_eq!(protocol.to_string(), scheme);
             assert_eq!(ProxyProtocol::try_from_scheme(scheme).unwrap(), protocol);
         }

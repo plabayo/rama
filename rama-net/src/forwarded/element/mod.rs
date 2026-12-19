@@ -167,7 +167,7 @@ impl From<HostWithOptPort> for ForwardedAuthority {
 impl From<HostWithPort> for ForwardedAuthority {
     #[inline(always)]
     fn from(value: HostWithPort) -> Self {
-        Self::new(value.into())
+        Self(value.into())
     }
 }
 
@@ -185,6 +185,9 @@ impl ForwardedElement {
         }
         if let Some(proto) = other.proto {
             self.proto = Some(proto);
+        }
+        if let Some(version) = other.proto_version {
+            self.proto_version = Some(version);
         }
         if let Some(extensions) = other.extensions {
             match &mut self.extensions {
@@ -720,6 +723,19 @@ mod tests {
 
     #[test]
     fn merged_extension_names_remain_case_insensitively_unique() {
+        let mut hop = ForwardedElement::new_forwarded_version(ForwardedVersion::HTTP_10);
+        hop.merge(ForwardedElement::new_forwarded_host(
+            HostWithPort::local_ipv6(8443),
+        ));
+        assert_eq!(
+            hop.forwarded_host().unwrap().0.port,
+            crate::address::OptPort::Set(8443)
+        );
+        assert_eq!(hop.forwarded_version(), Some(ForwardedVersion::HTTP_10));
+        hop.merge(ForwardedElement::new_forwarded_version(
+            ForwardedVersion::HTTP_11,
+        ));
+        assert_eq!(hop.forwarded_version(), Some(ForwardedVersion::HTTP_11));
         let mut element = ForwardedElement::try_from("for=_a;Ext=1").unwrap();
         element.merge(ForwardedElement::try_from("for=_b;ext=2").unwrap());
         let reparsed = ForwardedElement::try_from(element.to_string().as_str()).unwrap();

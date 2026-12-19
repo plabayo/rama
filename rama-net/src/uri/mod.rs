@@ -122,6 +122,7 @@ mod component_input;
 pub use component_input::IntoUriComponent;
 
 mod encode;
+pub(crate) use encode::{hash_identity, identity_cmp};
 mod input;
 #[doc(inline)]
 pub use input::IntoUriInput;
@@ -707,6 +708,8 @@ impl Uri {
     /// [`try_from_authority`](Self::try_from_authority). For the scheme-less
     /// CONNECT request-target shape, use
     /// [`from_authority_form`](Self::from_authority_form).
+    /// Raw `/`, `?`, and `#` in a leniently parsed userinfo are quoted when
+    /// rendered so the structured host survives a display-and-parse round trip.
     ///
     /// # Example
     ///
@@ -1464,7 +1467,9 @@ impl Uri {
     /// absent in the URI grammar, so this is the canonical "no path"
     /// state, not a removal.
     pub fn unset_path(&mut self) -> &mut Self {
-        self.to_mut().path = BytesMut::new();
+        if !self.is_asterisk() {
+            self.to_mut().path = BytesMut::new();
+        }
         self
     }
 
@@ -1537,7 +1542,9 @@ impl Uri {
         /// re-encoding. Pair with [`set_query_from_bytes`](Self::set_query_from_bytes)
         /// when you have raw bytes that need pct-encoding.
         pub fn query(mut self, query: Option<Query>) -> Self {
-            self.to_mut().query = query;
+            if query.is_some() || !self.is_asterisk() {
+                self.to_mut().query = query;
+            }
             self
         }
     }
@@ -1591,7 +1598,9 @@ impl Uri {
     /// relative-reference. Shortcut for the `None` arm of
     /// [`maybe_set_scheme`](Self::maybe_set_scheme).
     pub fn unset_scheme(&mut self) -> &mut Self {
-        self.to_mut().scheme = None;
+        if !self.is_asterisk() {
+            self.to_mut().scheme = None;
+        }
         self
     }
 
@@ -1606,8 +1615,10 @@ impl Uri {
     /// to [`set_scheme`](Self::set_scheme); `None` is equivalent to
     /// [`unset_scheme`](Self::unset_scheme).
     pub fn maybe_set_scheme(&mut self, scheme: impl Into<Option<crate::Protocol>>) -> &mut Self {
-        self.to_mut().scheme = scheme.into();
-        self
+        match scheme.into() {
+            Some(scheme) => self.set_scheme(scheme),
+            None => self.unset_scheme(),
+        }
     }
 
     /// Consuming form of [`maybe_set_scheme`](Self::maybe_set_scheme).
@@ -1697,7 +1708,9 @@ impl Uri {
     /// Remove the fragment entirely (no `#` on the wire — distinct from
     /// an empty-fragment `#` per §3.5).
     pub fn unset_fragment(&mut self) -> &mut Self {
-        self.to_mut().fragment = None;
+        if !self.is_asterisk() {
+            self.to_mut().fragment = None;
+        }
         self
     }
 
@@ -1711,7 +1724,9 @@ impl Uri {
     rama_utils::macros::generate_set_and_with! {
         /// Set or remove the authority (userinfo + host + port).
         pub fn authority(mut self, authority: Option<crate::address::Authority>) -> Self {
-            self.to_mut().authority = authority;
+            if authority.is_some() || !self.is_asterisk() {
+                self.to_mut().authority = authority;
+            }
             self
         }
     }
@@ -1854,6 +1869,9 @@ impl Uri {
         user_info: impl Into<Option<crate::address::UserInfo>>,
     ) -> &mut Self {
         let user_info = user_info.into();
+        if user_info.is_none() && self.authority().is_none() {
+            return self;
+        }
         let owned = self.to_mut();
         match &mut owned.authority {
             Some(authority) => {
@@ -2082,8 +2100,9 @@ impl core::fmt::Debug for Uri {
 // `Option<AuthorityRef>`, `Option<PathRef>`, …) whose own Eq/Hash/Ord
 // impls carry the right RFC 3986 semantics — case-insensitive on scheme
 // + host (§6.2.2.1), pct-encoded/decoded equivalence on host bytes
-// (§6.2.2.2 — via `UninterpretedHostRef` and `DomainRef`), strict on
-// userinfo / path / query / fragment.
+// (§6.2.2.2 — via `UninterpretedHostRef` and `DomainRef`). Userinfo, path,
+// query and fragment fold only the hex digits of valid percent escapes
+// in their encoded views.
 //
 // Zero allocation per call: no Display materialization, no string
 // scratch buffers. Identity fast paths (same `Asterisk` tag, or
@@ -2457,6 +2476,14 @@ mod from_authority_tests {
             ("example.com", "http://example.com"),
             ("example.com:8080", "http://example.com:8080"),
             ("user@example.com", "http://user@example.com"),
+            ("a/b@example.com", "http://a%2Fb@example.com"),
+            ("a?b@example.com", "http://a%3Fb@example.com"),
+            ("a#b@example.com", "http://a%23b@example.com"),
+            ("a%2Fb@example.com", "http://a%2Fb@example.com"),
+            ("a/ö@example.com", "http://a%2Fö@example.com"),
+            ("a/?#b@example.com", "http://a%2F%3F%23b@example.com"),
+            ("a%/b@example.com", "http://a%%2Fb@example.com"),
+            ("a@b@example.com", "http://a@b@example.com"),
             (
                 "user:pass@example.com:8080",
                 "http://user:pass@example.com:8080",
@@ -2466,9 +2493,41 @@ mod from_authority_tests {
             ("[2001:db8::1]", "http://[2001:db8::1]"),
         ] {
             let auth = Authority::try_from(auth_str).unwrap();
-            let from_ctor = Uri::from_authority(Protocol::HTTP, auth);
+            let expected_authority = expected.strip_prefix("http://").unwrap();
+            assert_eq!(
+                auth.to_string(),
+                expected_authority,
+                "authority: {auth_str}"
+            );
+            assert_eq!(
+                Uri::from_authority_form(auth.clone()).to_string(),
+                expected_authority,
+                "authority form: {auth_str}"
+            );
+            let rendered = Authority::try_from(expected_authority).unwrap();
+            assert_eq!(auth, rendered, "{auth_str}");
+            assert_eq!(
+                auth.user_info.cmp(&rendered.user_info),
+                core::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                crate::test_hash::hash(&auth),
+                crate::test_hash::hash(&rendered)
+            );
+            let from_ctor = Uri::from_authority(Protocol::HTTP, auth.clone());
             let from_parse = Uri::parse(expected).unwrap();
+            let owned = Uri::parse("http://placeholder")
+                .unwrap()
+                .with_authority(auth);
 
+            assert_eq!(
+                owned.host_str(),
+                Uri::parse(owned.to_string()).unwrap().host_str(),
+                "owned host: {auth_str}"
+            );
+
+            assert_eq!(owned, from_ctor, "{auth_str}");
+            assert_eq!(owned.cmp(&from_parse), core::cmp::Ordering::Equal);
             assert_eq!(from_ctor.to_string(), expected, "wire form: {auth_str}");
             assert_eq!(
                 from_ctor.to_string(),

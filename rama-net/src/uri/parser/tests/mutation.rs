@@ -299,6 +299,14 @@ fn set_fragment_encodes_truncated_percent_triplet() {
 
 #[test]
 fn unset_and_without_fragment() {
+    let target = parse_graceful("*").unwrap();
+    assert!(target.clone().without_fragment().is_asterisk());
+    assert!(target.clone().without_scheme().is_asterisk());
+    assert!(target.clone().maybe_with_scheme(None).is_asterisk());
+    assert!(target.clone().without_authority().is_asterisk());
+    assert!(target.clone().without_query().is_asterisk());
+    assert!(target.clone().without_path().is_asterisk());
+    assert!(target.without_user_info().is_asterisk());
     let mut uri: Uri = parse_graceful("/p#section").unwrap();
     uri.unset_fragment();
     assert_eq!(uri.to_string(), "/p");

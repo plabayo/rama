@@ -4,7 +4,8 @@
 //!
 //! Conventionally `user[:password]` but the grammar allows any
 //! pchar-without-`@` byte sequence (and pct-encoded `@`). The raw on-wire
-//! bytes are preserved verbatim; read the percent-decoded logical view
+//! bytes are preserved; `Display` escapes structural URI delimiters if a
+//! lenient authority parser accepted them. Read the percent-decoded logical view
 //! via [`UserInfo::as_decoded_str`] / [`UserInfo::username_decoded`] /
 //! [`UserInfo::password_decoded`], split on the raw `:` via
 //! [`UserInfo::split_user_password`], or cross into HTTP Basic-Auth (which
@@ -12,6 +13,10 @@
 //! [`From<Basic>`](UserInfo) — percent-encodes back into wire form.
 
 use crate::std::{borrow::Cow, string::String};
+use core::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+};
 
 use crate::user::Basic;
 
@@ -66,6 +71,10 @@ fn reject_decoded_control(s: &str) -> Result<(), BoxError> {
 
 /// Raw RFC 3986 userinfo bytes. Cheap to clone.
 ///
+/// Equality, ordering and hashing ignore hex case in valid percent escapes.
+/// Only the structural delimiters quoted by Display compare like their escapes.
+/// Use `as_str()` to compare the original spellings.
+///
 /// # Logging safety
 ///
 /// The [`Debug`](core::fmt::Debug) impl redacts the password portion (anything
@@ -74,7 +83,7 @@ fn reject_decoded_control(s: &str) -> Result<(), BoxError> {
 /// `Debug`-print of a [`Uri`](crate::uri::Uri) would otherwise leak
 /// credentials into observability sinks. The user portion is rendered raw;
 /// pct-encoded bytes are not decoded for the Debug view.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Eq)]
 pub struct UserInfo {
     bytes: ByteStr,
 }
@@ -98,10 +107,9 @@ impl UserInfo {
         }
     }
 
-    /// Construct from already-validated text (no `@` or control
-    /// characters). Skips the grammar check — only callable from inside the
-    /// crate; the grammar is a semantic precondition, UTF-8 is carried by
-    /// the type.
+    /// Construct from text screened by a graceful authority parser. It may
+    /// contain bytes outside the strict userinfo grammar; `Display` quotes
+    /// structural URI delimiters so its host remains unambiguous.
     #[must_use]
     pub(crate) fn from_byte_str(bytes: ByteStr) -> Self {
         Self { bytes }
@@ -170,9 +178,36 @@ impl UserInfo {
     }
 }
 
+impl PartialEq for UserInfo {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl PartialOrd for UserInfo {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UserInfo {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.view().cmp(&other.view())
+    }
+}
+
+impl Hash for UserInfo {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.view().hash(state);
+    }
+}
+
 impl core::fmt::Display for UserInfo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.as_str())
+        fmt_unambiguous_userinfo(self.as_str(), f)
     }
 }
 
@@ -386,7 +421,7 @@ impl TryFrom<UserInfo> for Basic {
 ///
 /// `Debug` follows [`UserInfo`]'s redacting policy (password portion
 /// rendered as `"***"`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Eq)]
 pub struct UserInfoRef<'a> {
     bytes: &'a str,
 }
@@ -493,10 +528,84 @@ impl<'a> From<&'a UserInfo> for UserInfoRef<'a> {
     }
 }
 
+impl PartialEq for UserInfoRef<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl PartialOrd for UserInfoRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UserInfoRef<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (a, b) = (self.as_bytes(), other.as_bytes());
+        if a == b {
+            return Ordering::Equal;
+        }
+        // A shared '%' can start a triplet on just one side. Compare from
+        // there, even when the first differing byte comes later.
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            if x == y {
+                if x != b'%' {
+                    continue;
+                }
+            } else if literal(x) && literal(y) {
+                return x.cmp(&y);
+            }
+            return crate::uri::identity_cmp(&a[i..], &b[i..], literal);
+        }
+        a.len().cmp(&b.len())
+    }
+}
+
+impl Hash for UserInfoRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        crate::uri::hash_identity(state, self.as_bytes(), literal);
+    }
+}
+
+fn first_delimiter(bytes: &[u8]) -> Option<usize> {
+    memchr::memchr3(b'/', b'?', b'#', bytes)
+}
+
+fn escape(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'/' => Some("%2F"),
+        b'?' => Some("%3F"),
+        b'#' => Some("%23"),
+        _ => None,
+    }
+}
+
+fn literal(byte: u8) -> bool {
+    escape(byte).is_none()
+}
+
 impl core::fmt::Display for UserInfoRef<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.as_str())
+        fmt_unambiguous_userinfo(self.as_str(), f)
     }
+}
+
+/// Quote only bytes that would terminate an authority when a leniently
+/// parsed userinfo is embedded in a URI. Other raw spellings stay intact.
+fn fmt_unambiguous_userinfo(
+    mut input: &str,
+    f: &mut core::fmt::Formatter<'_>,
+) -> core::fmt::Result {
+    while let Some(i) = first_delimiter(input.as_bytes()) {
+        f.write_str(&input[..i])?;
+        f.write_str(escape(input.as_bytes()[i]).ok_or(core::fmt::Error)?)?;
+        input = &input[i + 1..];
+    }
+    f.write_str(input)
 }
 
 // ---- Redacting Debug ------------------------------------------------------
@@ -544,6 +653,30 @@ mod tests {
 
     #[test]
     fn from_static_str() {
+        // Credential separators and pre-existing escapes retain their meaning.
+        let separator = UserInfo::from_static("a:b");
+        let escaped = UserInfo::from_static("a%3Ab");
+        assert!(separator > escaped);
+        assert_ne!(separator.view(), escaped.view());
+        assert!(separator.view() > escaped.view());
+        assert_eq!(
+            crate::test_hash::hash(&separator),
+            crate::test_hash::hash(&separator.view())
+        );
+        assert_ne!(
+            crate::test_hash::hash(&separator),
+            crate::test_hash::hash(&escaped)
+        );
+        assert!(UserInfo::from_static("a") < separator);
+        let lower = UserInfo::from_static("%afb");
+        let upper = UserInfo::from_static("%AFb");
+        assert_eq!(lower, upper);
+        assert_eq!(lower.cmp(&upper), core::cmp::Ordering::Equal);
+        assert_eq!(
+            crate::test_hash::hash(&lower),
+            crate::test_hash::hash(&upper)
+        );
+        assert_eq!(lower.to_string(), "%afb");
         let u = UserInfo::from_static("alice");
         assert_eq!(u.as_bytes(), b"alice");
         assert_eq!(u.as_str(), "alice");
