@@ -1,5 +1,7 @@
 //! Proxy utilities and types.
 
+pub mod backend;
+
 #[cfg(feature = "dial9")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dial9")))]
 pub mod dial9;

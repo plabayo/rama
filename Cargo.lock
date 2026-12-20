@@ -5075,6 +5075,7 @@ dependencies = [
  "rama-core",
  "rama-net",
  "rama-tcp",
+ "rama-udp",
  "rama-utils",
  "tokio",
  "tokio-test",

@@ -27,10 +27,12 @@ targets = [
 
 [features]
 default = []
+udp = ["dep:rama-udp"]
 
 [dependencies]
 rama-core = { workspace = true, features = ["std"] }
 rama-net = { workspace = true, features = ["std"] }
+rama-udp = { workspace = true, optional = true }
 rama-utils = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "io-std"] }
 

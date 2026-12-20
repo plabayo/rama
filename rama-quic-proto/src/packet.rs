@@ -114,10 +114,18 @@ impl<'a> RoutingPacket<'a> {
         })
     }
 
+    #[inline(always)]
     pub fn dst_cid(&self) -> &ConnectionId {
         self.header.dst_cid()
     }
 
+    /// Whether this packet carries an Initial header.
+    #[inline(always)]
+    pub fn is_initial(&self) -> bool {
+        matches!(self.header, ProtectedHeader::Initial(_))
+    }
+
+    #[inline(always)]
     pub fn is_initial_or_0rtt(&self) -> bool {
         matches!(
             self.header,
@@ -129,6 +137,7 @@ impl<'a> RoutingPacket<'a> {
         )
     }
 
+    #[inline(always)]
     pub fn data(&self) -> &'a [u8] {
         self.data
     }

@@ -12,16 +12,21 @@ use rama::{
     graceful::WeakScope,
     io::Bridge,
     net::client::ConnectRequest,
-    net::{availability::NetworkChanges, socket::SocketOptions, stream::Socket as _},
+    net::{
+        address::SocketAddress, availability::NetworkChanges, socket::SocketOptions,
+        stream::Socket as _,
+    },
     service::service_fn,
     udp::proxy::{
         DatagramForwardService, DatagramRecovery, DatagramRecoveryConfig,
-        DatagramRecoveryFailureAction, EcnPolicy, Peer, UdpConnector,
+        DatagramRecoveryFailureAction, DatagramRouter, EcnPolicy, Peer, RoutedDatagrams,
+        UdpConnector,
     },
     udp::{
-        DatagramCapabilities, DatagramDemux, DatagramError, DatagramSender, DatagramSenderExt as _,
-        DatagramSocket, DatagramSocketExt as _, DemuxBytes, DemuxConfig, DemuxedSocket,
-        SendDatagram, UdpPacketSender, UdpPacketSocket, UdpSocketConfig, UdpSocketFactory,
+        DatagramCapabilities, DatagramDemux, DatagramError, DatagramMetadata, DatagramSender,
+        DatagramSenderExt as _, DatagramSocket, DatagramSocketExt as _, DemuxBytes, DemuxConfig,
+        DemuxedSocket, SendDatagram, UdpPacketSender, UdpPacketSocket, UdpSocketConfig,
+        UdpSocketFactory,
     },
     utils::octets,
 };
@@ -44,7 +49,7 @@ fn main() {
         eprintln!(
             "SendDatagram={}B DatagramMetadata={}B DatagramCapabilities={}B",
             size_of::<SendDatagram<'_>>(),
-            size_of::<rama::udp::DatagramMetadata>(),
+            size_of::<DatagramMetadata>(),
             size_of::<DatagramCapabilities>(),
         );
     }
@@ -194,10 +199,7 @@ fn sender_creation(bencher: divan::Bencher, handles: usize) {
 /// each QUIC connection. Path creation and the first sender lookup are warmed up beforehand.
 #[divan::bench(args = [1, 16, 64])]
 fn grouped_ready_senders(bencher: divan::Bencher, paths: usize) {
-    use rama::{
-        net::address::SocketAddress,
-        udp::{DatagramMetadata, DatagramSocketGroup},
-    };
+    use rama::{net::address::SocketAddress, udp::DatagramSocketGroup};
     use std::{io, io::IoSliceMut, num::NonZeroUsize};
     #[derive(Debug)]
     struct ReadySocket {
@@ -279,16 +281,65 @@ fn grouped_ready_senders(bencher: divan::Bencher, paths: usize) {
     });
 }
 
-/// Native forwarding baseline versus opt-in recovery with no network changes.
+// The benchmark forwards the same unframed payload on both sockets.
+const FORWARD_PAYLOAD_BYTES: usize = 1200;
+
+struct Route {
+    client: SocketAddress,
+    backend: SocketAddress,
+}
+
+impl DatagramRouter for Route {
+    #[inline(always)]
+    fn max_ingress_payload(&self, _: &DatagramMetadata) -> usize {
+        FORWARD_PAYLOAD_BYTES
+    }
+
+    #[inline(always)]
+    fn max_egress_payload(&self, _: &DatagramMetadata) -> usize {
+        FORWARD_PAYLOAD_BYTES
+    }
+
+    fn to_egress<'a>(
+        &'a mut self,
+        peer: SocketAddress,
+        _: SocketAddress,
+        data: &'a [u8],
+    ) -> Option<SendDatagram<'a>> {
+        (peer == self.client).then(|| SendDatagram::new(self.backend, data))
+    }
+
+    fn accepts_reply(&self, peer: SocketAddress) -> bool {
+        peer == self.backend
+    }
+
+    fn to_ingress<'a>(
+        &'a mut self,
+        _: SocketAddress,
+        _: SocketAddress,
+        data: &'a [u8],
+    ) -> Option<SendDatagram<'a>> {
+        Some(SendDatagram::new(self.client, data))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Forwarding {
+    Fixed,
+    Recovery,
+    Routed,
+}
+
+/// Native forwarding baseline, idle recovery and shared-socket routing.
 /// Setup is excluded; every measured batch verifies delivery. No telemetry recorder is enabled.
-#[divan::bench(args = [false, true])]
-fn forwarding_recovery_idle(bencher: divan::Bencher, enabled: bool) {
+#[divan::bench(args = [Forwarding::Fixed, Forwarding::Recovery, Forwarding::Routed])]
+fn forwarding(bencher: divan::Bencher, mode: Forwarding) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let (mut pair, forwarding) = runtime.block_on(async {
-        let mut pair = NativePair::new(32, 1200).await;
+        let mut pair = NativePair::new(32, FORWARD_PAYLOAD_BYTES).await;
         let destination = pair.receiver.local_addr().unwrap();
         let ingress = UdpPacketSocket::bind(([127, 0, 0, 1], 0)).await.unwrap();
         pair.destination = ingress.local_addr().unwrap();
@@ -300,14 +351,6 @@ fn forwarding_recovery_idle(bencher: divan::Bencher, enabled: bool) {
             .await
             .unwrap()
             .conn;
-        let peers = Bridge::datagrams(
-            Peer {
-                socket: ingress,
-                address: client_address,
-                source_ip: None,
-            },
-            Peer::connected(egress).unwrap(),
-        );
         let forward = DatagramForwardService::new(
             rama::utils::macros::nonzero!(octets::kib(64)),
             EcnPolicy::Discard,
@@ -315,7 +358,29 @@ fn forwarding_recovery_idle(bencher: divan::Bencher, enabled: bool) {
         let task = tokio::spawn(async move {
             // Retain the client receive owner for the entire association.
             let _client = client;
-            if enabled {
+            if matches!(mode, Forwarding::Routed) {
+                forward
+                    .serve(RoutedDatagrams {
+                        bridge: Bridge::datagrams(ingress, egress),
+                        router: Route {
+                            client: client_address,
+                            backend: destination,
+                        },
+                        scope: WeakScope::detached(),
+                    })
+                    .await
+                    .unwrap();
+                return;
+            }
+            let peers = Bridge::datagrams(
+                Peer {
+                    socket: ingress,
+                    address: client_address,
+                    source_ip: None,
+                },
+                Peer::connected(egress).unwrap(),
+            );
+            if matches!(mode, Forwarding::Recovery) {
                 let recovery = DatagramRecovery::new(
                     NetworkChanges::new(),
                     DatagramRecoveryConfig {
@@ -471,7 +536,6 @@ fn demux_ingress(
 fn demux_reply_ingress(bencher: divan::Bencher, count: usize) {
     use parking_lot::Mutex;
     use rama::net::{address::SocketAddress, stream::Socket};
-    use rama::udp::DatagramMetadata;
     use std::io::{self, IoSliceMut};
 
     #[derive(Debug)]
@@ -574,7 +638,7 @@ fn udp_channel_ingress(
 ) {
     use rama::{
         bytes::Bytes,
-        udp::{DatagramChannelConfig, DatagramChannelSocket, DatagramMetadata, SharedQueueBudget},
+        udp::{DatagramChannelConfig, DatagramChannelSocket, SharedQueueBudget},
     };
     use std::{
         io::IoSliceMut,

@@ -25,6 +25,8 @@ use crate::{
 #[cfg(target_os = "linux")]
 mod linux_segments;
 
+mod routed;
+
 fn config(bytes: usize) -> DatagramForwardService {
     DatagramForwardService::new(NonZeroUsize::new(bytes).unwrap(), EcnPolicy::Preserve)
 }
@@ -470,6 +472,7 @@ impl DatagramSender for ScriptedSender {
 #[derive(Debug)]
 struct ScriptedSocket {
     inner: MemoryDatagramSocket,
+    receive_failure: Option<fn() -> DatagramError>,
     failures: Arc<Mutex<VecDeque<fn() -> DatagramError>>>,
 }
 
@@ -499,6 +502,9 @@ impl DatagramSocket for ScriptedSocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
+        if let Some(failure) = self.receive_failure.take() {
+            return Poll::Ready(Err(failure()));
+        }
         self.inner.poll_recv(cx, buffers, metadata)
     }
 }
@@ -546,6 +552,7 @@ async fn forward_after_failure(
     let failures = Arc::new(Mutex::new(VecDeque::from([failure])));
     let egress = Peer {
         socket: ScriptedSocket {
+            receive_failure: None,
             inner: up,
             failures,
         },
@@ -700,6 +707,7 @@ async fn a_closed_destination_drains_the_other_direction_within_its_deadline() {
         let address = up.peer_addr().unwrap();
         let egress = Peer {
             socket: ScriptedSocket {
+                receive_failure: None,
                 inner: up,
                 failures: failures.clone(),
             },

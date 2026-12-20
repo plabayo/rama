@@ -1837,6 +1837,7 @@ dependencies = [
  "rama-dns",
  "rama-fastcgi",
  "rama-grpc",
+ "rama-haproxy",
  "rama-http",
  "rama-http-backend",
  "rama-http-core",
@@ -2053,6 +2054,17 @@ dependencies = [
  "quote",
  "rama-grpc-build",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "rama-haproxy"
+version = "0.6.0"
+dependencies = [
+ "rama-core",
+ "rama-net",
+ "rama-udp",
+ "rama-utils",
+ "tokio",
 ]
 
 [[package]]

@@ -1518,6 +1518,7 @@ dependencies = [
  "rama-core",
  "rama-crypto",
  "rama-fastcgi",
+ "rama-haproxy",
  "rama-http",
  "rama-http-backend",
  "rama-http-core",
@@ -1678,6 +1679,17 @@ dependencies = [
  "rama-utils",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "rama-haproxy"
+version = "0.6.0"
+dependencies = [
+ "rama-core",
+ "rama-net",
+ "rama-udp",
+ "rama-utils",
+ "tokio",
 ]
 
 [[package]]
