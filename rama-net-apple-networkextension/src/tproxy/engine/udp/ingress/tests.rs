@@ -334,8 +334,8 @@ fn coordinator_never_over_wakes_and_acked_delivery_advances_fifo() {
     assert_eq!(global.snapshot().retained_bytes, 0);
 }
 
-#[test]
-fn partial_discovery_lease_admits_small_datagram_after_large_drop() {
+#[tokio::test(start_paused = true)]
+async fn partial_discovery_lease_admits_small_datagram_after_large_drop() {
     let global = Arc::new(UdpIngressBudget::new(100));
     let holder = UdpIngressFlowControl::new(100, global.clone(), Arc::new(|_| {}));
     let retained = holder.try_copy_payload(&[0; 90]).expect("reserve 90");
@@ -364,6 +364,13 @@ fn partial_discovery_lease_admits_small_datagram_after_large_drop() {
 
     let probe_id = waiter.global_probe_id.load(Ordering::Acquire);
     assert_ne!(probe_id, 0);
+
+    // Consumption reads Tokio time internally. Exercise the last instant before expiry.
+    let before_expiry = DEFAULT_UDP_INGRESS_PROBE_LEASE
+        .checked_sub(Duration::from_nanos(1))
+        .expect("positive probe lease");
+    tokio::time::advance(before_expiry).await;
+    let now = tokio::time::Instant::now();
     assert_eq!(
         global.try_consume_probe_lease(&waiter, probe_id, 5),
         ProbeLeaseConsumption::AwaitingAck,
@@ -554,8 +561,8 @@ async fn already_leased_waiters_quiesce_until_earliest_lease_expiry() {
     assert_eq!(snapshot.global_waiters, 0);
 }
 
-#[test]
-fn active_lease_blocks_barging_until_exact_acked_owner_consumes_it() {
+#[tokio::test(start_paused = true)]
+async fn active_lease_blocks_barging_until_exact_acked_owner_consumes_it() {
     let global = Arc::new(UdpIngressBudget::new(10));
     let holder = UdpIngressFlowControl::new(10, global.clone(), Arc::new(|_| {}));
     let retained = holder.try_copy_payload(&[0; 10]).expect("fill budget");
@@ -724,8 +731,8 @@ fn acked_owner_can_grow_lease_into_unclaimed_headroom() {
     assert_eq!(global.snapshot().charged_bytes, 0);
 }
 
-#[test]
-fn zero_length_delivery_only_consumes_an_acked_lease() {
+#[tokio::test(start_paused = true)]
+async fn zero_length_delivery_only_consumes_an_acked_lease() {
     let global = Arc::new(UdpIngressBudget::new(10));
     let holder = UdpIngressFlowControl::new(10, global.clone(), Arc::new(|_| {}));
     let retained = holder.try_copy_payload(&[0; 10]).expect("fill budget");
