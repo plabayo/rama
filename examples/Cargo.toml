@@ -590,9 +590,12 @@ name = "dial9_local"
 path = "src/dial9_local.rs"
 required-features = ["dial9", "http-full"]
 
-# Each feature forwards to the matching `rama` feature, so per-example `required-features`
-# read the same as they did when these lived in the `rama` crate. `ttrpc` additionally
-# wires up protobuf codegen (see its comment below).
+[[bin]]
+name = "ingress_proxy"
+path = "src/ingress_proxy.rs"
+required-features = ["http-full", "quic", "quic-tls", "haproxy", "udp"]
+
+# Most required-features mirror rama. The quic-tls marker accepts either TLS backend.
 [features]
 dial9 = ["rama/dial9", "dep:dial9"]
 pac = ["rama/pac", "http-full"]
@@ -604,7 +607,7 @@ quic = ["rama/quic", "tls"]
 dns = ["rama/dns"]
 dns-hickory = ["dns", "rama/dns-hickory"]
 unix = ["rama/unix"]
-http-full = ["rama/http-full", "dns", "compression"]
+http-full = ["rama/http-full", "dns", "compression", "quic"]
 ua = ["rama/ua"]
 ua-embed-profiles = ["ua", "rama/ua-embed-profiles"]
 icap = ["rama/icap"]

@@ -177,6 +177,8 @@ Other locations that demonstrate how to make and run a Transparent Proxy:
 
 ### HaProxy
 
+- [TCP and QUIC ingress](./src/ingress_proxy.rs) demonstrates
+  round-robin balancing across two backends for HTTP/1.1, HTTP/2 and HTTP/3.
 - [`haproxy_client_ip.rs`](./src/haproxy_client_ip.rs) -
   shows how to support, optionally, HaProxy (v1/v2) in a rama web service,
   supporting load balancers that support the propagation of client IP address.
