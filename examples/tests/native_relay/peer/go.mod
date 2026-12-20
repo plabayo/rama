@@ -6,7 +6,7 @@ toolchain go1.26.8
 
 require (
 	github.com/gobwas/ws v1.6.1
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	golang.org/x/net v0.65.0
 )
 
