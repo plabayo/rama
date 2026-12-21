@@ -883,6 +883,37 @@ async fn ip_fragmentation_respects_the_original_packet_length_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn reserved_fragment_id_refuses_only_the_current_send() {
+    let (a, _peer) = link();
+    let (stack, _driver) = Stack::new(a, Policy::default()).unwrap();
+    let socket = stack.bind(addr(1)).unwrap();
+    let mut sender = socket.create_sender();
+    let options = SendOptions {
+        dont_fragment: Some(false),
+        identification: Some(7),
+        ..Default::default()
+    };
+    let datagram = SendDatagram::new(addr(2), &[42; 2000]);
+    let first = sender.send_ip_fragmented(&datagram, options).await.unwrap();
+    let err = sender
+        .send_ip_fragmented(&datagram, options)
+        .await
+        .unwrap_err();
+    assert_eq!(err.send_failure(), crate::SendFailure::Datagram);
+    assert!(matches!(err,DatagramError::Io(e) if e.kind()==std::io::ErrorKind::AddrNotAvailable));
+
+    {
+        let state = stack.0.state.lock();
+        assert_eq!(state.outgoing.len(), first.packets);
+        assert_eq!(state.bytes, first.packet_len);
+        assert!(state.writers.is_empty());
+    }
+
+    tokio::time::advance(Duration::from_secs(120)).await;
+    sender.send_ip_fragmented(&datagram, options).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelled_ip_send_never_queues_a_prefix() {
     let (a, _peer) = link();
     let (stack, driver) = Stack::new(

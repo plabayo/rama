@@ -38,7 +38,10 @@ use ahash::HashMap;
 use parking_lot::Mutex;
 use rama_net::{
     address::SocketAddress,
-    ip::io::{PacketIoError, PacketReceiverOwned, PacketSenderOwned},
+    ip::{
+        fragment::{Limits as FragmentLimits, Reassembler},
+        io::{PacketIoError, PacketReceiverOwned, PacketSenderOwned},
+    },
 };
 use rama_utils::octets::mib;
 use std::{
@@ -219,7 +222,7 @@ impl Stack {
     pub fn with_ip_reassembly<R: PacketReceiverOwned>(
         endpoint: R,
         policy: Policy,
-        limits: rama_net::ip::fragment::Limits,
+        limits: FragmentLimits,
     ) -> Result<(Self, Driver<R>), PacketIoError> {
         Self::build(endpoint, policy, rand::random, Some(limits))
     }
@@ -228,7 +231,7 @@ impl Stack {
         endpoint: R,
         policy: Policy,
         entropy: fn() -> (u16, u16),
-        limits: Option<rama_net::ip::fragment::Limits>,
+        limits: Option<FragmentLimits>,
     ) -> Result<(Self, Driver<R>), PacketIoError> {
         let caps = endpoint.capabilities_owned();
         if !(28..=65575).contains(&caps.max_packet_size)
@@ -260,7 +263,7 @@ impl Stack {
         let driver = Driver {
             stack: stack.clone(),
             receiver: endpoint,
-            fragments: limits.map(|l| Box::new(rama_net::ip::fragment::Reassembler::new(l))),
+            fragments: limits.map(|l| Box::new(Reassembler::new(l))),
             sender,
         };
         Ok((stack, driver))

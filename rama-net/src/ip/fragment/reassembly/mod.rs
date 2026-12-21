@@ -8,7 +8,7 @@ use crate::std::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use core::{net::IpAddr, time::Duration};
+use core::{error, fmt, mem, net::IpAddr, ops::Range, time::Duration};
 
 mod pieces;
 use pieces::{Packed, Pieces};
@@ -20,13 +20,22 @@ use pieces::{Packed, Pieces};
 /// individual allocations can temporarily duplicate its bytes. Dispatch
 /// can retain one additional completed packet buffer (at most 65,575 bytes).
 /// A zero cap disables admission. IPv6 sources share a quota per /64.
+/// Full caches reject new sets without evicting live ones. Capacity
+/// returns on completion, rejection of a conflicting set or expiry.
+/// Drive [Reassembler::expire_one] even when the link is idle.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Maximum number of live sets across all scopes.
     pub datagrams: usize,
+    /// Maximum live sets for one source across scopes.
     pub datagrams_per_source: usize,
+    /// Maximum retained wire bytes across all scopes.
     pub bytes: usize,
+    /// Maximum retained wire bytes for one source.
     pub bytes_per_source: usize,
+    /// Maximum retained fragments, excluding the borrowed completing fragment.
     pub fragments: usize,
+    /// Maximum fragments per packet, including the completing fragment.
     pub fragments_per_datagram: usize,
 }
 
@@ -49,11 +58,8 @@ impl Limits {
     }
 
     #[inline]
-    fn check(&self, usage: Usage, source: Usage, pieces: usize, len: usize) -> Result<(), Error> {
-        if (pieces == 0
-            && (usage.datagrams >= self.datagrams || source.datagrams >= self.datagrams_per_source))
-            || usage.fragments >= self.fragments
-            || pieces >= self.fragments_per_datagram
+    fn check_storage(&self, usage: Usage, source: Usage, len: usize) -> Result<(), Error> {
+        if usage.fragments >= self.fragments
             || len > self.bytes - usage.bytes
             || len > self.bytes_per_source - source.bytes
         {
@@ -67,8 +73,11 @@ impl Limits {
 /// Live fragments only. Excludes indexes, spare capacity and completed packets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// Incomplete datagrams across all ingress scopes.
     pub datagrams: usize,
+    /// Retained wire bytes, including headers.
     pub bytes: usize,
+    /// Fragments held by the incomplete datagrams.
     pub fragments: usize,
 }
 
@@ -103,7 +112,9 @@ impl Key {
 /// and apply link-specific suppression and rate limits before sending.
 #[derive(Debug)]
 pub struct Expired {
+    /// Ingress scope supplied by the caller.
     pub scope: u64,
+    /// Original offset-zero packet, if it arrived before expiry.
     pub first: Option<Box<[u8]>>,
 }
 
@@ -114,7 +125,7 @@ struct Queue {
     bytes: usize,
     payload: usize,
     // Bounds include holes. Once the final fragment arrives, end is fixed.
-    bounds: core::ops::Range<usize>,
+    bounds: Range<usize>,
     has_last: bool,
     // Zero until the offset-zero fragment establishes the header length.
     first_header: usize,
@@ -429,11 +440,18 @@ impl Reassembler {
         };
 
         let len = incoming.wire.len();
-        self.limits.check(self.usage, source, 0, len)?;
+        if self.usage.datagrams >= self.limits.datagrams
+            || source.datagrams >= self.limits.datagrams_per_source
+            || self.limits.fragments_per_datagram == 0
+        {
+            return Err(Error::Limit);
+        }
+
+        self.limits.check_storage(self.usage, source, len)?;
         let mut q = Queue::new(now, incoming.start);
 
         if self.usage.datagrams == 0 {
-            q.pieces = Pieces::Packed(core::mem::take(&mut self.spare));
+            q.pieces = Pieces::Packed(mem::take(&mut self.spare));
             q.store(incoming, marks, self.limits.queue_bytes());
             self.single = Some((key, q));
         } else {
@@ -460,6 +478,15 @@ impl Reassembler {
     /// overlap discards the set silently (RFC 5722 §4, also applied to IPv4).
     /// Admission failure preserves existing queues. A set expires 60 seconds
     /// after first arrival (RFC 1122 §3.3.2 and RFC 8200 §4.5).
+    ///
+    /// IPv6 requires a complete TCP, UDP or ICMPv6 header in fragment zero.
+    /// Other IPv6 upper layers return [Error::Unsupported] because their
+    /// header lengths cannot be verified here (RFC 7112). IPv4 reassembly
+    /// is independent of the upper-layer protocol.
+    ///
+    /// Duplicate comparison includes all headers. Mixed Not-ECT and ECN-capable
+    /// markings discard the set. This conservative policy also covers mixtures
+    /// without CE, which RFC 3168 §5.3 leaves unspecified.
     pub fn push(
         &mut self,
         scope: u64,
@@ -468,7 +495,7 @@ impl Reassembler {
     ) -> Result<Option<Vec<u8>>, Error> {
         if self.accept(scope, now, packet)? {
             completed(&self.output)?;
-            Ok(Some(core::mem::take(&mut self.output)))
+            Ok(Some(mem::take(&mut self.output)))
         } else {
             Ok(None)
         }
@@ -544,16 +571,11 @@ impl Reassembler {
             Ok(true) => {}
         }
 
-        // A single queue accounts for the entire source quota.
-        let source = if single {
-            None
-        } else {
-            Some(self.sources.get_mut(&key.source()).ok_or(Error::Conflict)?)
-        };
-
-        let len = incoming.wire.len();
-        let used = source.as_deref().copied().unwrap_or(self.usage);
-        self.limits.check(self.usage, used, q.pieces.len(), len)?;
+        // A completing fragment counts towards the work limit but borrows
+        // the receive buffer. It releases storage even if the cache is full.
+        if q.pieces.len() >= self.limits.fragments_per_datagram {
+            return Err(Error::Limit);
+        }
 
         if q.completes(&incoming) {
             let q = self.remove(key).ok_or(Error::Conflict)?;
@@ -566,6 +588,17 @@ impl Reassembler {
 
             return Ok(true);
         }
+
+        // A single queue accounts for the entire source quota.
+        let source = if single {
+            None
+        } else {
+            Some(self.sources.get_mut(&key.source()).ok_or(Error::Conflict)?)
+        };
+
+        let len = incoming.wire.len();
+        let used = source.as_deref().copied().unwrap_or(self.usage);
+        self.limits.check_storage(self.usage, used, len)?;
 
         self.usage.add(len);
         if let Some(source) = source {
@@ -621,12 +654,14 @@ impl Reassembler {
 /// Source of an ingress rejection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchError {
+    /// Reassembly rejected a fragment or its set.
     Fragment(Error),
+    /// Parsing or protocol dispatch failed.
     Dispatch(DropReason),
 }
 
-impl core::fmt::Display for DispatchError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Fragment(e) => e.fmt(f),
             Self::Dispatch(reason) => write!(f, "IP dispatch rejected packet: {reason:?}"),
@@ -634,4 +669,4 @@ impl core::fmt::Display for DispatchError {
     }
 }
 
-impl core::error::Error for DispatchError {}
+impl error::Error for DispatchError {}

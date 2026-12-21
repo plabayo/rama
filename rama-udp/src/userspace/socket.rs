@@ -4,7 +4,10 @@ use crate::{
     SendDatagram, meta::validate_slots,
 };
 use rama_core::bytes::BufMut;
-use rama_net::address::SocketAddress;
+use rama_net::{
+    address::SocketAddress,
+    ip::{IpPacket, fragment::Fragmenter},
+};
 use std::{
     future::poll_fn,
     io::{self, IoSliceMut},
@@ -333,6 +336,11 @@ impl Sender {
     /// Allow IP source fragmentation for this datagram only. IPv4 also
     /// requires explicit DF clearance. The complete fragment set must fit
     /// the send queue. Does not enable UDP options or RFC 9868 FRAG.
+    ///
+    /// Queue pressure suspends the send. An unavailable fragment ID returns
+    /// [io::ErrorKind::AddrNotAvailable] immediately, including when an
+    /// explicitly requested IPv4 ID is still reserved. Only ICMP quotations
+    /// of the first fragment contain the UDP header needed for path feedback.
     pub async fn send_ip_fragmented(
         &mut self,
         datagram: &SendDatagram<'_>,
@@ -619,12 +627,24 @@ impl Sender {
                 *identification = id;
             } else {
                 if split {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WouldBlock).into()));
+                    return Poll::Ready(Err(
+                        io::Error::from(io::ErrorKind::AddrNotAvailable).into()
+                    ));
                 }
                 *dont_fragment = true;
                 forced_df = true;
             }
         }
+
+        let ipv6_id = if split && local.is_ipv6() {
+            state
+                .ipv6_ids
+                .get_or_insert_default()
+                .take((src, peer.ip()), now)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?
+        } else {
+            0
+        };
 
         let mut bytes = if split {
             Vec::new()
@@ -641,20 +661,8 @@ impl Sender {
 
         let mut quoted_len = packet_len;
         if split {
-            use rama_net::ip::{IpPacket, fragment::Fragmenter};
-
-            let id = if local.is_ipv6() {
-                state
-                    .ipv6_ids
-                    .get_or_insert_default()
-                    .take((src, peer.ip()), now)
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?
-            } else {
-                0
-            };
-
             let packet = IpPacket::parse(&bytes).map_err(io::Error::other)?;
-            let mut plan = Fragmenter::new(packet, mtu, id).map_err(io::Error::other)?;
+            let mut plan = Fragmenter::new(packet, mtu, ipv6_id).map_err(io::Error::other)?;
             debug_assert_eq!((packets, wire_len), (plan.remaining(), plan.wire_len()));
             quoted_len = plan.next_len();
 

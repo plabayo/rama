@@ -1,9 +1,14 @@
 //! Exercise arbitrary checked packets and sequences that reach range admission.
 #![no_main]
+#![expect(
+    clippy::unwrap_used,
+    reason = "an aligned offset and bounded payload must encode successfully"
+)]
+
 use libfuzzer_sys::fuzz_target;
 use rama::net::ip::{
-    IpPacket,
-    dispatch::Dispatcher,
+    IpPacket, IpProtocol, Ipv4Header,
+    dispatch::{Dispatcher, Input},
     fragment::{Fragmenter, Limits, Reassembler, Usage},
 };
 use std::time::Duration;
@@ -34,26 +39,52 @@ fuzz_target!(|bytes: &[u8]| {
     for op in bytes.as_chunks::<12>().0.iter().take(256) {
         now += Duration::from_secs(u64::from(op[0] >> 4));
         _ = cache.expire_one(now);
-        let mut wire = [0u8; 112];
-        wire[0] = 0x60;
-        wire[1] = op[1] & 0x30;
-        wire[6] = 44;
-        wire[23] = op[0] & 1;
-        wire[39] = 2;
-        wire[40] = 17;
-        wire[42] = op[2] & 1;
-        wire[43] = op[3] & 0xf9;
-        wire[47] = op[1] & 3;
+
+        let mut wire = [0u8; 120];
         let n = 8 * (1 + usize::from(op[2] >> 5));
-        wire[5] = (8 + n) as u8;
-        wire[48..56].copy_from_slice(&op[4..]);
+        let offset = u16::from_be_bytes([op[2] & 1, op[3] & 0xf8]);
+        let more = op[3] & 1 != 0;
+        let id = op[1] & 3;
+        let src = op[0] & 1;
+
+        let len = if op[0] & 4 != 0 {
+            // Keep the IPv4 checksum valid as the sequence mutates.
+            let mut header = Ipv4Header::new(
+                [192, 0, 2, src].into(),
+                [192, 0, 2, 2].into(),
+                IpProtocol::UDP,
+            )
+            .with_identification(u16::from(id))
+            .try_with_fragment(offset, more)
+            .unwrap();
+            header.traffic_class = (op[1] >> 4) & 3;
+
+            let mut payload = [0; 64];
+            payload[..8].copy_from_slice(&op[4..]);
+            header.encode(&[], &payload[..n], &mut wire).unwrap()
+        } else {
+            // The same set can mix bare and Hop-by-Hop fragment headers.
+            let at = if op[0] & 8 != 0 { 48 } else { 40 };
+            wire[0] = 0x60;
+            wire[1] = op[1] & 0x30;
+            wire[5] = (at - 40 + 8 + n) as u8;
+            wire[if at == 40 { 6 } else { 40 }] = IpProtocol::FRAGMENT.value();
+            wire[23] = src;
+            wire[39] = 2;
+            wire[at] = IpProtocol::UDP.value();
+            wire[at + 2..at + 4].copy_from_slice(&(offset | u16::from(more)).to_be_bytes());
+            wire[at + 7] = id;
+            wire[at + 8..at + 16].copy_from_slice(&op[4..]);
+            at + 8 + n
+        };
+
         _ = cache.dispatch(
             u64::from(op[0] & 2),
             now,
             &mut dispatcher,
-            &wire[..48 + n],
+            &wire[..len],
             |_, input| {
-                if let rama::net::ip::dispatch::Input::Packet { packet, .. } = input {
+                if let Input::Packet { packet, .. } = input {
                     assert!(!packet.fragment().is_some_and(|f| f.is_fragmented()));
                 }
                 Some(())

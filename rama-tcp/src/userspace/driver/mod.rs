@@ -1176,9 +1176,7 @@ impl<R: PacketReceiverOwned> Driver<R> {
                             }
                         } else {
                             // Drop only this packet. Publish dispatch counters after the batch.
-                            let Ok(()) = self.dispatch.dispatch(b, route) else {
-                                continue;
-                            };
+                            _ = self.dispatch.dispatch(b, route);
                         }
                     }
 

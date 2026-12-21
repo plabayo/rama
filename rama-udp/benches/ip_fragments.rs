@@ -1,10 +1,19 @@
 //! Run with cargo bench -p rama-udp --bench ip_fragments.
-use rama_net::ip::io::memory::linked_pair;
+use rama_net::ip::{
+    IpPacket, IpProtocol, Ipv4Header, Ipv6Header,
+    dispatch::Dispatcher,
+    fragment::{Fragmenter, Reassembler, Usage},
+    io::memory::linked_pair,
+};
 use rama_udp::{
     DatagramSenderExt, DatagramSocket, DatagramSocketExt, SendDatagram,
     userspace::{Policy, Stack},
 };
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    hint::black_box,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 #[expect(clippy::print_stdout, reason = "benchmark results")]
 fn report(label: &str, start: Instant, mut samples: Vec<u64>) {
@@ -83,13 +92,6 @@ async fn plain(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
 
 #[expect(clippy::print_stdout, reason = "benchmark results")]
 fn fragments(v6: bool, size: usize) -> Result<(), Box<dyn std::error::Error>> {
-    use rama_net::ip::{
-        IpPacket, IpProtocol, Ipv4Header, Ipv6Header,
-        dispatch::Dispatcher,
-        fragment::{Fragmenter, Reassembler, Usage},
-    };
-    use std::{hint::black_box, time::Duration};
-
     let mut bytes = vec![0; size + 40];
     let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
     let n = if v6 {

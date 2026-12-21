@@ -234,6 +234,71 @@ fn pressure_is_bounded_and_recoverable() {
 }
 
 #[test]
+fn completion_releases_a_full_cache_without_an_extra_slot() {
+    for (original, mtu) in [(v4(0, false, 80), 60), (v6(17, &[42; 80]), 88)] {
+        let parts = split(&original, mtu);
+        assert_eq!(parts.len(), 2);
+
+        for sets in [1, 2] {
+            let bytes = sets * parts[0].len();
+            let mut cache = Reassembler::new(Limits {
+                datagrams: sets,
+                datagrams_per_source: sets,
+                bytes,
+                bytes_per_source: bytes,
+                fragments: sets,
+                fragments_per_datagram: 2,
+            });
+
+            // Fill every storage budget. The second scope forces tree storage.
+            for (scope, part) in parts.iter().take(sets).enumerate() {
+                assert_eq!(cache.push(scope as u64, ZERO, parse(part)), Ok(None));
+            }
+
+            assert_eq!(cache.usage().bytes, bytes);
+            for scope in 0..sets {
+                let packet = parse(&parts[1 - scope]);
+                assert_eq!(
+                    cache.push(scope as u64, ZERO, packet).unwrap().as_ref(),
+                    Some(&original)
+                );
+            }
+
+            assert_eq!(cache.usage(), Usage::default());
+            assert_eq!(cache.deadline(), None);
+        }
+    }
+}
+
+#[test]
+fn duplicate_headers_and_ecn_policy_are_checked_before_completion() {
+    let mut parts = split(&v6(17, &[42; 80]), 88);
+    let mut cache = Reassembler::default();
+    let first = parse(&parts[0]);
+    assert_eq!(cache.push(1, ZERO, first), Ok(None));
+
+    let mut changed = parts[0].clone();
+    changed[7] -= 1;
+    assert_eq!(cache.push(1, ZERO, parse(&changed)), Err(Error::Overlap));
+    assert_eq!(cache.usage(), Usage::default());
+
+    for marking in [1, 2, 3] {
+        assert_eq!(cache.push(1, ZERO, parse(&parts[0])), Ok(None));
+        set_traffic_class(&mut parts[1], marking).unwrap();
+        assert_eq!(cache.push(1, ZERO, parse(&parts[1])), Err(Error::Conflict));
+        assert_eq!(cache.usage(), Usage::default());
+    }
+
+    parts[0][40] = 253;
+    assert_eq!(cache.push(1, ZERO, parse(&parts[1])), Ok(None));
+    assert_eq!(
+        cache.push(1, ZERO, parse(&parts[0])),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(cache.usage(), Usage::default());
+}
+
+#[test]
 fn copied_options_df_and_ecn() {
     let mut buf = [0; 108];
     let mut h = Ipv4Header::new(

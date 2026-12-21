@@ -21,6 +21,7 @@ pub use reassembly::{DispatchError, Expired, Limits, Reassembler, Usage};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// An IP packet failed validation.
     Packet(IpPacketError),
     /// IPv4 DF prohibits fragmentation.
     DontFragment,
