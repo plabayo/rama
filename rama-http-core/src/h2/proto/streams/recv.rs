@@ -231,6 +231,14 @@ impl Recv {
             };
         }
 
+        // RFC 9110 §§8.6, 15.3.5: a 204 has no content, even without a length
+        // field. A successful CONNECT instead carries tunnel data (§9.3.6).
+        let no_content = frame.pseudo().status == Some(rama_http_types::StatusCode::NO_CONTENT)
+            && !matches!(stream.content_length, ContentLength::Connect);
+        if no_content {
+            stream.content_length = ContentLength::Remaining(0);
+        }
+
         let ignore_content_length = match stream.content_length {
             ContentLength::Head => {
                 // Not counted, as a HEAD response has no content, but its lines
@@ -271,6 +279,11 @@ impl Recv {
                 return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
             };
 
+            if no_content && content_length != 0 {
+                proto_err!(stream: "nonzero content-length on 204; stream={:?}", stream.id);
+                return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+            }
+
             // CONNECT requests have no HTTP content: subsequent DATA is
             // tunnel traffic (RFC 9110 section 9.3.6 / RFC 9113 section 8.5).
             // Validate the field syntax, but do not count tunnel bytes
@@ -284,10 +297,7 @@ impl Recv {
             if !is_connect
                 && frame.is_end_stream()
                 && content_length > 0
-                && frame
-                    .pseudo()
-                    .status
-                    .is_none_or(|status| status != 204 && status != 304)
+                && frame.pseudo().status != Some(rama_http_types::StatusCode::NOT_MODIFIED)
             {
                 proto_err!(stream: "recv_headers with END_STREAM: content-length is not zero; stream={:?};", stream.id);
                 return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
@@ -329,7 +339,11 @@ impl Recv {
 
         let stream_id = frame.stream_id();
         let header_size = frame.calculate_header_list_size();
-        let (pseudo, fields) = frame.into_parts();
+        let (pseudo, mut fields) = frame.into_parts();
+        if no_content {
+            // Tolerate Content-Length: 0 from real origins, but do not expose it.
+            fields.remove(header::CONTENT_LENGTH);
+        }
 
         if pseudo.protocol.is_some()
             && counts.peer().is_server()
