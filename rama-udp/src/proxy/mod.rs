@@ -1,4 +1,4 @@
-//! Bounded, packet-preserving forwarding between two fixed UDP peers: the datagram
+//! Bounded, packet-preserving forwarding between fixed or routed UDP peers: the datagram
 //! counterpart of forwarding a byte stream untouched.
 //!
 //! This is address translation, not an IP tunnel. Payloads and datagram boundaries
@@ -7,6 +7,9 @@
 //! receive metadata. No QUIC parsing, retransmission or congestion control occurs.
 
 use std::{error::Error, fmt, io::ErrorKind, net::IpAddr, num::NonZeroUsize, time::Duration};
+
+mod routed;
+pub use routed::{DatagramRouter, RoutedDatagrams};
 
 mod connected;
 mod drain;
@@ -38,6 +41,9 @@ use crate::{
 
 mod egress;
 pub use egress::{SharedPortEgress, SharedPortEgressConfig};
+
+/// A [Bridge] between two datagram sockets, built with [Bridge::datagrams].
+pub type DatagramBridge<Ingress, Egress> = Bridge<DatagramIo<Ingress>, DatagramIo<Egress>>;
 
 /// ECN behavior selected before either direction starts sending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +87,17 @@ pub enum PacketErrorPolicy {
     FailAll,
     /// Drop a datagram that cannot be forwarded on its own (too large for
     /// the path, the peer's payload limit or the receive buffer; refused by a
-    /// transient resource shortage) and keep forwarding. An unreachable or refusing
-    /// peer, a datagram from another peer, and an unusable socket still end forwarding.
+    /// transient resource shortage) and keep forwarding. On a fixed association
+    /// an unreachable or unexpected peer ends forwarding. On [RoutedDatagrams]
+    /// an unreachable destination only loses that packet, so other clients
+    /// can continue. Unusable sockets and invalid send descriptors are fatal.
     DropPacketLocal,
 }
 
-/// Per-association memory and metadata policy.
+/// Forward a fixed [DatagramBridge] or a shared [RoutedDatagrams] bridge.
+/// Both use the same receive budget, ECN policy and packet error policy.
+/// Fixed peers can drain one remaining direction after the other closes.
+/// A routed bridge has no per-peer close signal. Its scope controls shutdown.
 #[derive(Debug, Clone, Copy)]
 pub struct DatagramForwardService {
     /// Receive-buffer bytes in each direction, including any GRO grouping.
@@ -143,7 +154,7 @@ impl From<DatagramError> for DatagramForwardError {
     }
 }
 
-impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>>
+impl<A: DatagramSocket, B: DatagramSocket> Service<DatagramBridge<Peer<A>, Peer<B>>>
     for DatagramForwardService
 {
     type Output = ();
@@ -159,7 +170,7 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<Peer<A>>, D
         Bridge {
             mut ingress,
             mut egress,
-        }: Bridge<DatagramIo<Peer<A>>, DatagramIo<Peer<B>>>,
+        }: DatagramBridge<Peer<A>, Peer<B>>,
     ) -> Result<(), DatagramForwardError> {
         let ingress = &mut *ingress;
         let egress = &mut *egress;
@@ -206,7 +217,7 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<Peer<A>>, D
 
 /// Forward between two connected sockets, as [`Peer::connected`] makes them: a
 /// [`DatagramToProxyBridge`] association, for example.
-impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, DatagramIo<B>>>
+impl<A: DatagramSocket, B: DatagramSocket> Service<DatagramBridge<A, B>>
     for DatagramForwardService
 {
     type Output = ();
@@ -214,7 +225,7 @@ impl<A: DatagramSocket, B: DatagramSocket> Service<Bridge<DatagramIo<A>, Datagra
 
     async fn serve(
         &self,
-        Bridge { ingress, egress }: Bridge<DatagramIo<A>, DatagramIo<B>>,
+        Bridge { ingress, egress }: DatagramBridge<A, B>,
     ) -> Result<(), Self::Error> {
         use crate::DatagramTransport::{Connected, Network};
         match (
@@ -286,10 +297,13 @@ impl DatagramForwardService {
         error: &DatagramError,
         destination: impl Into<Option<SocketAddress>>,
     ) -> bool {
-        if self.packet_errors == PacketErrorPolicy::FailAll || error.is_destination_unreachable() {
+        !error.is_destination_unreachable() && self.drop_packet_error(error, destination.into())
+    }
+
+    fn drop_packet_error(&self, error: &DatagramError, destination: Option<SocketAddress>) -> bool {
+        if self.packet_errors == PacketErrorPolicy::FailAll {
             return false;
         }
-        let destination = destination.into();
         match (error.send_failure(), error) {
             (SendFailure::TooLarge, _) | (_, DatagramError::PayloadTooLarge { .. }) => {
                 tracing::trace!(%error, ?destination, "dropped datagram too large to forward");
@@ -439,6 +453,14 @@ impl DatagramForwardService {
                 actual: metadata.peer,
             });
         }
+        self.validate_metadata(metadata, capacity)
+    }
+
+    fn validate_metadata(
+        &self,
+        metadata: &DatagramMetadata,
+        capacity: usize,
+    ) -> Result<(), DatagramForwardError> {
         metadata.validate(capacity).map_err(|error| match error {
             InvalidDatagramMetadata::Truncated => DatagramForwardError::Truncated,
             InvalidDatagramMetadata::Length | InvalidDatagramMetadata::Segments => {

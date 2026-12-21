@@ -25,3 +25,6 @@
 pub mod client;
 pub mod protocol;
 pub mod server;
+
+#[cfg(feature = "udp")]
+pub mod datagram;

@@ -521,7 +521,7 @@ mmap = ["std", "rama-net?/mmap"]
 dns = ["std", "net", "dep:rama-dns", "rama-socks5?/dns", "rama-tls?/dns"]
 dns-hickory = ["dns", "rama-dns/hickory"]
 tcp = ["std", "net", "dep:rama-tcp"]
-udp = ["std", "net", "dep:rama-udp"]
+udp = ["std", "net", "dep:rama-udp", "rama-haproxy?/udp"]
 # QUIC v1 transport over `udp`, with backend-neutral TLS types. Select a built-in
 # TLS/crypto backend explicitly, or supply an external provider.
 quic = [
@@ -927,6 +927,11 @@ harness = false
 name = "pool_contention"
 required-features = ["net"]
 harness = false
+
+[[bench]]
+name = "ingress_proxy"
+harness = false
+required-features = ["quic", "haproxy", "ring"]
 
 [[bench]]
 name = "io_forward"

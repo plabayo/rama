@@ -22,6 +22,19 @@ mod http_version_proxy;
     )
 ))]
 mod quic_client_server;
+
+#[cfg(all(
+    feature = "http-full",
+    feature = "haproxy",
+    feature = "quic",
+    feature = "udp",
+    any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "ring", feature = "aws-lc"))
+    )
+))]
+mod ingress_proxy;
+
 #[cfg(all(feature = "http-full", feature = "boring"))]
 mod quic_h3_mitm_proxy;
 #[cfg(all(

@@ -72,6 +72,17 @@ impl HaProxyLayer<protocol::Udp> {
 
 impl<P> HaProxyLayer<P> {
     rama_utils::macros::generate_set_and_with! {
+        /// Use the original client and public listener addresses for this
+        /// PROXY v2 connection. Capture both from the trusted accepted socket
+        /// before dialing the private peer. Do not reuse the configured layer
+        /// across clients. Downgrading to v1 discards the override.
+        pub fn original_addresses(mut self, client: SocketAddress, listener: SocketAddress) -> Self {
+            self.version.original_addresses = Some((client, listener));
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Attach a raw bytes payload to the PROXY v2 header, written
         /// verbatim after the address block.
         ///
@@ -362,19 +373,21 @@ where
     async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
         let EstablishedClientConnection { input, mut conn } = self.inner.connect(input).await?;
 
-        let src = {
-            proxy_source(&input, &conn).ok_or_else(|| {
+        let (src, peer_addr) = if let Some(pair) = self.version.original_addresses {
+            pair
+        } else {
+            let src = proxy_source(&input, &conn).ok_or_else(|| {
                 ConnectionError::local(
                     BoxError::from_static_str("PROXY client (v2): missing src socket address"),
                     ConnectionErrorKind::InvalidInput,
                 )
-            })?
+            })?;
+            let peer = conn.peer_addr().map_err(|error| {
+                ConnectionError::local(error, ConnectionErrorKind::Internal)
+                    .context("PROXY client (v2): read peer address")
+            })?;
+            (src, peer)
         };
-
-        let peer_addr = conn.peer_addr().map_err(|error| {
-            ConnectionError::local(error, ConnectionErrorKind::Internal)
-                .context("PROXY client (v2): read peer address")
-        })?;
         let builder = match (src.ip_addr(), peer_addr.ip_addr()) {
             (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => v2::Builder::with_addresses(
                 v2::Version::Two | v2::Command::Proxy,
@@ -479,6 +492,7 @@ pub mod version {
     ///
     /// See [`crate::protocol`] for more information.
     pub struct Two {
+        pub(crate) original_addresses: Option<(SocketAddress, SocketAddress)>,
         pub(crate) payload: Option<Bytes>,
         pub(crate) tlvs: Vec<(crate::protocol::v2::Type, Bytes)>,
         pub(crate) crc32c: bool,

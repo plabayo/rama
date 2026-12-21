@@ -9,6 +9,8 @@
 
 [Examples](https://github.com/plabayo/rama/tree/main/examples):
 
+- [TCP and QUIC ingress](https://github.com/plabayo/rama/blob/main/examples/src/ingress_proxy.rs) demonstrates
+  round-robin balancing across two backends for HTTP/1.1, HTTP/2 and HTTP/3.
 - [/examples/src/haproxy_client_ip.rs](https://github.com/plabayo/rama/blob/main/examples/src/haproxy_client_ip.rs):
   shows how to support, optionally, HaProxy (v1/v2) in a rama web service,
   supporting load balancers that support the propagation of client IP address.

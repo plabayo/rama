@@ -73,6 +73,8 @@ QUIC follows the same service model as TCP and UDP:
   a QUIC stream proxy that terminates TLS on both sides and relays each client stream.
 - [/examples/src/quic_h3_mitm_proxy.rs](https://github.com/plabayo/rama/blob/main/examples/src/quic_h3_mitm_proxy.rs):
   peek each ClientHello, terminate HTTP/3 for selected server names and forward everything else.
+- [TCP and QUIC ingress](https://github.com/plabayo/rama/blob/main/examples/src/ingress_proxy.rs) demonstrates
+  round-robin balancing across two backends for HTTP/1.1, HTTP/2 and HTTP/3.
 - [/examples/src/http3_client_server.rs](https://github.com/plabayo/rama/blob/main/examples/src/http3_client_server.rs):
   HTTP/3 on top of QUIC, see the [HTTP/3](./http/http3.md) chapter.
 
