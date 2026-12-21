@@ -749,7 +749,26 @@ async fn a_caller_alpn_keeps_an_alternative_from_switching_the_profile_version()
             .unwrap_err();
         // A QUIC capture need not also have both TCP versions. In that
         // case the explicit H1+H2 offer must fail before dialing.
-        let capabilities = embedded_profile(&user_agent).capabilities();
+        let profile = embedded_profile(&user_agent);
+        // H1 over plaintext contributes a capability but cannot serve an HTTPS
+        // navigation. Selection checks the flows for the offer before dialing.
+        if matches!(
+            error.downcast_ref::<SelectionError>(),
+            Some(SelectionError::MissingFlow)
+        ) {
+            assert!(
+                [Version::HTTP_11, Version::HTTP_2]
+                    .into_iter()
+                    .any(|version| !secure_flow_captured(
+                        &profile,
+                        version,
+                        RequestInitiator::Navigate
+                    )),
+                "{user_agent}: {error}"
+            );
+            continue;
+        }
+        let capabilities = profile.capabilities();
         if capabilities.h1 && capabilities.h2 {
             assert!(
                 error.to_string().contains("HTTP/3"),
