@@ -353,7 +353,7 @@ mod tests {
             .without_tls_support()
             .with_default_http_connector::<Body>()
             .without_connection_pool()
-            .with_socks5()
+            .with_socks5_connect()
             .with_http_connect()
             .build()
             .into_parts();

@@ -403,7 +403,7 @@ fn get_inner_client(
         .without_tls_support()
         .with_default_http_connector()
         .without_connection_pool()
-        .with_socks5()
+        .with_socks5_connect()
         .with_http_connect()
         .with_http_forward()
         .build();
@@ -734,7 +734,7 @@ fn load_client(
                 .without_tls_support()
                 .with_default_http_connector()
                 .without_connection_pool()
-                .with_socks5()
+                .with_socks5_connect()
                 .with_http_connect()
                 .with_http_forward()
                 .build(),

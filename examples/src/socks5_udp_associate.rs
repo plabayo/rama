@@ -20,7 +20,10 @@
 use rama::{
     extensions::Extensions,
     graceful::WeakScope,
-    net::{address::SocketAddress, user::credentials::basic},
+    net::{
+        address::{HostWithPort, SocketAddress},
+        user::credentials::basic,
+    },
     proxy::socks5::{
         Socks5Acceptor, Socks5Client,
         server::{
@@ -132,7 +135,7 @@ async fn main() {
         .await
         .expect("client read 'PONG'");
 
-    assert_eq!(recv_udp_server_addr, udp_server_addr);
+    assert_eq!(recv_udp_server_addr, HostWithPort::from(udp_server_addr));
     assert_eq!(b"PONG", &buf[..n]);
 
     tracing::info!("ping-pong (with pong uppercased to PONG) succeeded, bye now!")
@@ -169,11 +172,13 @@ async fn spawn_socks5_server() -> SocketAddress {
 
 fn udp_packet_inspect(
     dir: RelayDirection,
-    _addr: SocketAddress,
+    _addr: &HostWithPort,
     data: &[u8],
 ) -> Result<UdpInspectAction, Infallible> {
     match dir {
-        RelayDirection::South => Ok(UdpInspectAction::Forward),
-        RelayDirection::North => Ok(UdpInspectAction::Modify(data.to_ascii_uppercase().into())),
+        RelayDirection::EgressToIngress => Ok(UdpInspectAction::Forward),
+        RelayDirection::IngressToEgress => {
+            Ok(UdpInspectAction::Modify(data.to_ascii_uppercase().into()))
+        }
     }
 }

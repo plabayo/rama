@@ -244,6 +244,20 @@ impl Default for DatagramMetadata {
     }
 }
 
+/// Copies as much of `payload` as fits into `buffer`, and reports what arrived.
+///
+/// The caller fills in what only it knows, such as [`DatagramMetadata::peer`].
+#[must_use]
+pub fn copy_datagram_payload(payload: &[u8], buffer: &mut [u8]) -> DatagramMetadata {
+    let copied = payload.len().min(buffer.len());
+    buffer[..copied].copy_from_slice(&payload[..copied]);
+    let mut metadata = DatagramMetadata::empty();
+    metadata.len = copied;
+    metadata.original_len = payload.len();
+    metadata.truncated = copied < payload.len();
+    metadata
+}
+
 /// UDP implementation and ancillary-I/O capabilities of a socket.
 ///
 /// This is a snapshot. A backend can lower an offload limit after the kernel or

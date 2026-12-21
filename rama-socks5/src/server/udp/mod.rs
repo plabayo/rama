@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use rama_core::{
     Service,
-    combinators::Either,
     error::BoxError,
     extensions::{ExtensionsRef, ExtensionsTransfer, SharedExtensionsTransfer},
     io::Io,
@@ -14,7 +13,7 @@ use rama_net::{
     socket::SocketService,
     stream::{DefaultExtensionsTransfer, SocketInfo},
 };
-use rama_udp::{UdpSocket, bind_udp_with_address};
+use rama_udp::{MAX_UDP_PAYLOAD_IPV6, UdpSocket, bind_udp_with_address};
 use rama_utils::macros::generate_set_and_with;
 
 #[cfg(feature = "dns")]
@@ -32,6 +31,15 @@ pub use inspect::{
 
 mod relay;
 pub use relay::{DeclaredClientUdpAddressPolicy, UnspecifiedClientUdpAddressPolicy};
+
+pub mod egress;
+pub use egress::{
+    ConnectorDatagramEgress, ConnectorUdpEgress, DatagramEgress, DatagramEgressConfig,
+    DirectDatagramEgress, DirectUdpEgress, ReceivedDatagram, UdpEgressFactory,
+};
+
+#[cfg(test)]
+pub(crate) mod test_egress;
 
 #[cfg(feature = "dns")]
 type MaybeDnsResolver = Option<BoxDnsAddressResolver>;
@@ -100,8 +108,12 @@ impl Service<SocketAddress> for DefaultUdpBinder {
     }
 }
 
+/// The binder a [`DefaultUdpRelay`] binds its sockets with.
+pub type DefaultUdpRelayBinder = DefaultTimeout<DefaultUdpBinder>;
+
 /// Default binder [`Service`] type.
-pub type DefaultUdpRelay = UdpRelay<DefaultTimeout<DefaultUdpBinder>, DirectUdpRelay>;
+pub type DefaultUdpRelay =
+    UdpRelay<DefaultUdpRelayBinder, DirectUdpEgress<DefaultUdpRelayBinder>, DirectUdpRelay>;
 
 /// Only "useful" public [`Socks5UdpAssociator`] implementation,
 /// which actually is able to accept udp-relay requests and process them.
@@ -114,22 +126,25 @@ pub type DefaultUdpRelay = UdpRelay<DefaultTimeout<DefaultUdpBinder>, DirectUdpR
 ///
 /// You can customise the [`UdpRelay`] fully by creating it using [`UdpRelay::new`]
 /// or overwrite any of the default components using [`UdpRelay::with_binder`],
-/// [`UdpRelay::with_sync_inspector`] and [`UdpRelay::with_async_inspector`].
+/// [`UdpRelay::with_egress`], [`UdpRelay::with_sync_inspector`] and
+/// [`UdpRelay::with_async_inspector`].
+///
+/// An association lives as long as the TCP connection that asked for it ([RFC 1928] §7), so
+/// it has no lifetime of its own. A client that disappears without closing that connection
+/// is noticed by TCP keepalive on the listener.
+///
+/// [RFC 1928]: https://datatracker.ietf.org/doc/html/rfc1928
 #[derive(Debug, Clone)]
-pub struct UdpRelay<B, I> {
+pub struct UdpRelay<B, E, I> {
     binder: B,
+    egress: E,
     inspector: I,
 
-    #[cfg(feature = "dns")]
-    dns_resolver: MaybeDnsResolver,
+    bind_ingress_address: SocketAddress,
+    reply_address: Option<SocketAddress>,
 
-    bind_north_address: SocketAddress,
-    bind_south_address: SocketAddress,
-
-    north_buffer_size: usize,
-    south_buffer_size: usize,
-
-    relay_timeout: Option<Duration>,
+    ingress_buffer_size: usize,
+    egress_buffer_size: usize,
 
     unspecified_client_udp_address_policy: UnspecifiedClientUdpAddressPolicy,
     declared_client_udp_address_policy: DeclaredClientUdpAddressPolicy,
@@ -137,38 +152,37 @@ pub struct UdpRelay<B, I> {
     extensions_transfer: SharedExtensionsTransfer,
 }
 
-impl<B> UdpRelay<B, DirectUdpRelay> {
-    /// Create a new [`UdpRelay`].
+impl<B: Clone> UdpRelay<B, DirectUdpEgress<B>, DirectUdpRelay> {
+    /// `binder` binds the client-side socket and the socket an association's destinations
+    /// are reached from.
     pub fn new(binder: B) -> Self {
         Self {
+            egress: DirectUdpEgress::new(binder.clone()),
             binder,
             inspector: DirectUdpRelay::default(),
-            #[cfg(feature = "dns")]
-            dns_resolver: Default::default(),
-            bind_north_address: SocketAddress::default_ipv4(0),
-            bind_south_address: SocketAddress::default_ipv4(0),
-            north_buffer_size: 4096,
-            south_buffer_size: 4096,
-            relay_timeout: None,
+            bind_ingress_address: SocketAddress::default_ipv4(0),
+            reply_address: None,
+            ingress_buffer_size: MAX_UDP_PAYLOAD_IPV6,
+            egress_buffer_size: MAX_UDP_PAYLOAD_IPV6,
             unspecified_client_udp_address_policy: UnspecifiedClientUdpAddressPolicy::default(),
             declared_client_udp_address_policy: DeclaredClientUdpAddressPolicy::default(),
             extensions_transfer: DefaultExtensionsTransfer::new().into_shared(),
         }
     }
+}
 
+impl<B, E> UdpRelay<B, E, DirectUdpRelay> {
     /// Overwrite the [`UdpRelay`]'s [`SyncUdpInspector`] [`UdpInspector`]
     /// that can be used to inspect / modify a udp packet to be relayed synchronously.
-    pub fn with_sync_inspector<T>(self, inspector: T) -> UdpRelay<B, SyncUdpInspector<T>> {
+    pub fn with_sync_inspector<T>(self, inspector: T) -> UdpRelay<B, E, SyncUdpInspector<T>> {
         UdpRelay {
             binder: self.binder,
+            egress: self.egress,
             inspector: SyncUdpInspector(inspector),
-            #[cfg(feature = "dns")]
-            dns_resolver: self.dns_resolver,
-            bind_north_address: self.bind_north_address,
-            bind_south_address: self.bind_south_address,
-            north_buffer_size: self.north_buffer_size,
-            south_buffer_size: self.south_buffer_size,
-            relay_timeout: self.relay_timeout,
+            bind_ingress_address: self.bind_ingress_address,
+            reply_address: self.reply_address,
+            ingress_buffer_size: self.ingress_buffer_size,
+            egress_buffer_size: self.egress_buffer_size,
             unspecified_client_udp_address_policy: self.unspecified_client_udp_address_policy,
             declared_client_udp_address_policy: self.declared_client_udp_address_policy,
             extensions_transfer: self.extensions_transfer,
@@ -177,17 +191,15 @@ impl<B> UdpRelay<B, DirectUdpRelay> {
 
     /// Overwrite the [`UdpRelay`]'s [`AsyncUdpInspector`] [`Service`]
     /// that can be used to inspect / modify a udp packet to be relayed asynchronously.
-    pub fn with_async_inspector<T>(self, inspector: T) -> UdpRelay<B, AsyncUdpInspector<T>> {
+    pub fn with_async_inspector<T>(self, inspector: T) -> UdpRelay<B, E, AsyncUdpInspector<T>> {
         UdpRelay {
             binder: self.binder,
+            egress: self.egress,
             inspector: AsyncUdpInspector(inspector),
-            #[cfg(feature = "dns")]
-            dns_resolver: self.dns_resolver,
-            bind_north_address: self.bind_north_address,
-            bind_south_address: self.bind_south_address,
-            north_buffer_size: self.north_buffer_size,
-            south_buffer_size: self.south_buffer_size,
-            relay_timeout: self.relay_timeout,
+            bind_ingress_address: self.bind_ingress_address,
+            reply_address: self.reply_address,
+            ingress_buffer_size: self.ingress_buffer_size,
+            egress_buffer_size: self.egress_buffer_size,
             unspecified_client_udp_address_policy: self.unspecified_client_udp_address_policy,
             declared_client_udp_address_policy: self.declared_client_udp_address_policy,
             extensions_transfer: self.extensions_transfer,
@@ -195,94 +207,100 @@ impl<B> UdpRelay<B, DirectUdpRelay> {
     }
 }
 
-impl<B, I> UdpRelay<B, I> {
-    /// Overwrite the [`UdpRelay`]'s bind [`SocketService`],
-    /// used to open a socket, return the address and
-    /// wait for an incoming connection which it will return.
-    pub fn with_binder<T>(self, binder: T) -> UdpRelay<T, I> {
+impl<B, E, I> UdpRelay<B, E, I> {
+    /// Bind the client-side socket with `binder`. The egress keeps the one it was built
+    /// with, see [`Self::with_egress`].
+    pub fn with_binder<T>(self, binder: T) -> UdpRelay<T, E, I> {
         UdpRelay {
             binder,
+            egress: self.egress,
             inspector: self.inspector,
-            #[cfg(feature = "dns")]
-            dns_resolver: self.dns_resolver,
-            bind_north_address: self.bind_north_address,
-            bind_south_address: self.bind_south_address,
-            north_buffer_size: self.north_buffer_size,
-            south_buffer_size: self.south_buffer_size,
-            relay_timeout: self.relay_timeout,
+            bind_ingress_address: self.bind_ingress_address,
+            reply_address: self.reply_address,
+            ingress_buffer_size: self.ingress_buffer_size,
+            egress_buffer_size: self.egress_buffer_size,
             unspecified_client_udp_address_policy: self.unspecified_client_udp_address_policy,
             declared_client_udp_address_policy: self.declared_client_udp_address_policy,
             extensions_transfer: self.extensions_transfer,
         }
     }
 
+    /// What carries the datagrams of an association to their destinations.
+    pub fn with_egress<T>(self, egress: T) -> UdpRelay<B, T, I> {
+        UdpRelay {
+            binder: self.binder,
+            egress,
+            inspector: self.inspector,
+            bind_ingress_address: self.bind_ingress_address,
+            reply_address: self.reply_address,
+            ingress_buffer_size: self.ingress_buffer_size,
+            egress_buffer_size: self.egress_buffer_size,
+            unspecified_client_udp_address_policy: self.unspecified_client_udp_address_policy,
+            declared_client_udp_address_policy: self.declared_client_udp_address_policy,
+            extensions_transfer: self.extensions_transfer,
+        }
+    }
+
+    /// Reach every destination over a connection `connector` opens for it.
+    pub fn with_connector_egress<C>(self, connector: C) -> UdpRelay<B, ConnectorUdpEgress<C>, I> {
+        self.with_egress(ConnectorUdpEgress::new(connector))
+    }
+
     generate_set_and_with! {
-        /// Define the [`SocketAddress`] to bind to, for both north and south direction.
+        /// Define the [`SocketAddress`] to bind to, for the ingress direction.
         ///
         /// By default it binds the udp sockets at `0.0.0.0:0`.
-        pub fn bind_address(mut self, address: impl Into<SocketAddress>) -> Self {
-            let address = address.into();
-            self.bind_north_address = address;
-            self.bind_south_address = address;
+        pub fn bind_ingress_address(mut self, address: impl Into<SocketAddress>) -> Self {
+            self.bind_ingress_address = address.into();
             self
         }
     }
 
     generate_set_and_with! {
-        /// Define the [`SocketAddress`] to bind to, for the north direction.
+        /// Define the [`SocketAddress`] the UDP ASSOCIATE reply advertises, for a relay whose
+        /// clients reach its ingress socket at another address than the one it is bound to, such
+        /// as one behind address-rewriting NAT.
         ///
-        /// By default it binds the udp sockets at `0.0.0.0:0`.
-        pub fn bind_north_address(mut self, address: impl Into<SocketAddress>) -> Self {
-            self.bind_north_address = address.into();
+        /// By default the bound address is advertised. The UDP counterpart of
+        /// [`Connector::with_hide_local_address`].
+        ///
+        /// [`Connector::with_hide_local_address`]: crate::server::Connector::with_hide_local_address
+        pub fn reply_address(mut self, address: Option<SocketAddress>) -> Self {
+            self.reply_address = address;
             self
         }
     }
 
     generate_set_and_with! {
-        /// Define the [`SocketAddress`] to bind to, for the south direction.
-        ///
-        /// By default it binds the udp sockets at `0.0.0.0:0`.
-        pub fn bind_south_address(mut self, address: impl Into<SocketAddress>) -> Self {
-            self.bind_south_address = address.into();
-            self
-        }
-    }
-
-    generate_set_and_with! {
-        /// Set the size of the buffer used to read south traffic.
+        /// Bytes per egress read, a coalesced group included. Defaults to
+        /// [`MAX_UDP_PAYLOAD_IPV6`].
         ///
         /// Datagrams larger than this buffer are dropped, never forwarded truncated.
-        pub fn buffer_size_south(mut self, n: usize) -> Self {
-            self.south_buffer_size = n;
+        pub fn buffer_size_egress(mut self, n: usize) -> Self {
+            self.egress_buffer_size = n;
             self
         }
     }
 
     generate_set_and_with! {
-        /// Set the size of the buffer used to read north traffic.
+        /// Set the size of the buffer used to read ingress traffic. Defaults to
+        /// [`MAX_UDP_PAYLOAD_IPV6`].
         ///
         /// Datagrams larger than this buffer are dropped, never forwarded truncated.
-        pub fn buffer_size_north(mut self, n: usize) -> Self {
-            self.north_buffer_size = n;
+        pub fn buffer_size_ingress(mut self, n: usize) -> Self {
+            self.ingress_buffer_size = n;
             self
         }
     }
 
     generate_set_and_with! {
-        /// Set the size of the buffer used to read both north and south traffic.
+        /// Set the size of the buffer used to read both ingress and egress traffic. Defaults to
+        /// [`MAX_UDP_PAYLOAD_IPV6`].
         ///
         /// Datagrams larger than this buffer are dropped, never forwarded truncated.
         pub fn buffer_size(mut self, n: usize) -> Self {
-            self.north_buffer_size = n;
-            self.south_buffer_size = n;
-            self
-        }
-    }
-
-    generate_set_and_with! {
-        /// Define the relay timeout for this socks5 UDP server.
-        pub fn relay_timeout(mut self, timeout: Option<Duration>) -> Self {
-            self.relay_timeout = timeout;
+            self.ingress_buffer_size = n;
+            self.egress_buffer_size = n;
             self
         }
     }
@@ -303,7 +321,7 @@ impl<B, I> UdpRelay<B, I> {
     generate_set_and_with! {
         /// Set how a UDP ASSOCIATE relay treats a client UDP address the request declares.
         ///
-        /// Defaults to [`DeclaredClientUdpAddressPolicy::Trust`].
+        /// Defaults to [`DeclaredClientUdpAddressPolicy::RequireTcpPeerIp`].
         pub fn declared_client_udp_address_policy(
             mut self,
             policy: DeclaredClientUdpAddressPolicy,
@@ -327,15 +345,35 @@ impl<B, I> UdpRelay<B, I> {
     }
 }
 
+impl<B, Bind, I> UdpRelay<B, DirectUdpEgress<Bind>, I> {
+    generate_set_and_with! {
+        /// Bind address of both directions. Defaults to `0.0.0.0:0`.
+        pub fn bind_address(mut self, address: impl Into<SocketAddress>) -> Self {
+            let address = address.into();
+            self.bind_ingress_address = address;
+            self.egress.set_bind_address(address);
+            self
+        }
+    }
+
+    generate_set_and_with! {
+        /// Bind address of the egress direction. Defaults to `0.0.0.0:0`.
+        pub fn bind_egress_address(mut self, address: impl Into<SocketAddress>) -> Self {
+            self.egress.set_bind_address(address);
+            self
+        }
+    }
+}
+
 #[cfg(feature = "dns")]
-impl<B, I> UdpRelay<B, I> {
+impl<B, Bind, I> UdpRelay<B, DirectUdpEgress<Bind>, I> {
     generate_set_and_with! {
         /// Attach the default [`DnsAddressResolver`] to this [`UdpRelay`].
         ///
         /// It will be used to best-effort resolve the domain name,
         /// in case a domain name is passed to forward to the target server.
         pub fn default_dns_resolver(mut self) -> Self {
-            self.dns_resolver = Some(::rama_dns::client::GlobalDnsResolver::new().into_box_dns_address_resolver());
+            self.egress.set_default_dns_resolver();
             self
         }
     }
@@ -346,7 +384,7 @@ impl<B, I> UdpRelay<B, I> {
         /// It will be used to best-effort resolve the domain name,
         /// in case a domain name is passed to forward to the target server.
         pub fn dns_resolver(mut self, resolver: Option<BoxDnsAddressResolver>) -> Self {
-            self.dns_resolver = resolver;
+            self.egress.maybe_set_dns_resolver(resolver);
             self
         }
     }
@@ -357,7 +395,7 @@ impl<B, I> UdpRelay<B, I> {
     /// in case a domain name is passed to forward to the target server.
     #[must_use]
     pub fn with_dns_address_resolver(mut self, resolver: impl DnsAddressResolver) -> Self {
-        self.dns_resolver = Some(resolver.into_box_dns_address_resolver());
+        self.egress.set_dns_address_resolver(resolver);
         self
     }
 
@@ -366,7 +404,7 @@ impl<B, I> UdpRelay<B, I> {
     /// It will be used to best-effort resolve the domain name,
     /// in case a domain name is passed to forward to the target server.
     pub fn set_dns_address_resolver(&mut self, resolver: impl DnsAddressResolver) -> &mut Self {
-        self.dns_resolver = Some(resolver.into_box_dns_address_resolver());
+        self.egress.set_dns_address_resolver(resolver);
         self
     }
 }
@@ -376,18 +414,18 @@ impl Default for DefaultUdpRelay {
         let relay = Self::new(DefaultTimeout::new(
             DefaultUdpBinder::default(),
             Duration::from_secs(30),
-        ))
-        .with_relay_timeout(Duration::from_secs(300));
+        ));
         #[cfg(feature = "dns")]
         let relay = relay.with_default_dns_resolver();
         relay
     }
 }
 
-impl<B, I, S> Socks5UdpAssociatorSeal<S> for UdpRelay<B, I>
+impl<B, E, I, S> Socks5UdpAssociatorSeal<S> for UdpRelay<B, E, I>
 where
     B: SocketService<Socket = UdpSocket>,
-    I: UdpPacketProxy,
+    E: UdpEgressFactory,
+    I: UdpPacketProxy<E::Egress>,
     S: Io + Unpin + ExtensionsRef,
 {
     async fn accept_udp_associate(
@@ -460,16 +498,16 @@ where
             );
         }
 
-        let socket_north = match self
+        let socket_ingress = match self
             .binder
-            .bind_socket_with_address(self.bind_north_address)
+            .bind_socket_with_address(self.bind_ingress_address)
             .await
         {
             Ok(twin) => twin,
             Err(err) => {
                 let err = err.into();
 
-                tracing::debug!("udp north socket bind failed: {err:?}",);
+                tracing::debug!("udp ingress socket bind failed: {err:?}",);
 
                 let reply_kind = ReplyKind::GeneralServerFailure;
                 Reply::error_reply(reply_kind)
@@ -477,18 +515,18 @@ where
                     .await
                     .map_err(|err| {
                         Error::io(err)
-                            .with_context("write server reply: udp north socket bind failed")
+                            .with_context("write server reply: udp ingress socket bind failed")
                     })?;
-                return Err(Error::aborted("udp north socket bind failed")
+                return Err(Error::aborted("udp ingress socket bind failed")
                     .with_context(reply_kind)
                     .with_source(err));
             }
         };
 
-        let socket_north_address = match socket_north.local_addr() {
+        let socket_ingress_address = match socket_ingress.local_addr() {
             Ok(addr) => addr,
             Err(err) => {
-                tracing::debug!("retrieve local addr of north (udp) socket failed: {err:?}");
+                tracing::debug!("retrieve local addr of ingress (udp) socket failed: {err:?}");
                 let reply_kind = ReplyKind::GeneralServerFailure;
                 Reply::error_reply(reply_kind)
                     .write_to(&mut stream)
@@ -503,67 +541,47 @@ where
             }
         };
 
-        let socket_south = match self
-            .binder
-            .bind_socket_with_address(self.bind_south_address)
-            .await
-        {
-            Ok(twin) => twin,
+        let egress = match self.egress.create_egress(&extensions).await {
+            Ok(egress) => egress,
             Err(err) => {
-                let err = err.into();
+                tracing::debug!(?err, "udp egress creation failed");
 
-                tracing::debug!("udp south socket bind failed: {err:?}",);
-
-                let reply_kind = ReplyKind::GeneralServerFailure;
+                let reply_kind = (&err).into();
                 Reply::error_reply(reply_kind)
                     .write_to(&mut stream)
                     .await
                     .map_err(|err| {
-                        Error::io(err)
-                            .with_context("write server reply: udp south socket bind failed")
+                        Error::io(err).with_context("write server reply: udp egress failed")
                     })?;
-                return Err(Error::aborted("udp south socket bind failed")
+                return Err(Error::aborted("udp egress failed")
                     .with_context(reply_kind)
                     .with_source(err));
             }
         };
 
-        Reply::new(socket_north_address)
+        let reply_address = match self.reply_address {
+            Some(address) => HostWithPort::from(address),
+            None => HostWithPort::from(socket_ingress_address),
+        };
+        Reply::new(reply_address)
             .write_to(&mut stream)
             .await
             .map_err(|err| {
-                Error::io(err)
-                    .with_context("write server reply: udp associate: north+south sockets ready")
+                Error::io(err).with_context(
+                    "write server reply: udp associate: client socket and egress ready",
+                )
             })?;
 
         let mut empty = tokio::io::empty();
         let mut drop_stream_fut = std::pin::pin!(tokio::io::copy(&mut stream, &mut empty));
-        let mut timeout_fut = std::pin::pin!(match self.relay_timeout {
-            Some(timeout) => Either::A(tokio::time::sleep(timeout)),
-            None => Either::B(std::future::pending::<()>()),
-        });
 
-        #[cfg(feature = "dns")]
         let udp_relay = self.inspector.proxy_udp_packets(
             extensions,
             client_address,
-            socket_north,
-            self.north_buffer_size,
-            socket_south,
-            self.south_buffer_size,
-            self.dns_resolver.clone(),
-            self.unspecified_client_udp_address_policy,
-            tcp_peer,
-        );
-
-        #[cfg(not(feature = "dns"))]
-        let udp_relay = self.inspector.proxy_udp_packets(
-            extensions,
-            client_address,
-            socket_north,
-            self.north_buffer_size,
-            socket_south,
-            self.south_buffer_size,
+            socket_ingress,
+            self.ingress_buffer_size,
+            egress,
+            self.egress_buffer_size,
             self.unspecified_client_udp_address_policy,
             tcp_peer,
         );
@@ -575,15 +593,6 @@ where
                     network.peer.port = %client_address.port(),
                     "socks5 server: udp associate: tcp stream dropped from client: drop relay",
                 );
-            }
-
-            _ = &mut timeout_fut => {
-                tracing::debug!(
-                    network.peer.address = %client_address.ip_addr(),
-                    network.peer.port = %client_address.port(),
-                    "socks5 server: udp associate: timeout reached: drop relay",
-                );
-                return Err(Error::io(std::io::Error::new(std::io::ErrorKind::TimedOut, "relay timeout reached")));
             }
 
             Err(err) = udp_relay => {
