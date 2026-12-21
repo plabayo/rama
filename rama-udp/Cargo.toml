@@ -57,3 +57,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "test-util"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "ip_fragments"
+harness = false

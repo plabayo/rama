@@ -408,6 +408,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ip_fragments"
+path = "fuzz_targets/ip_fragments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "masque_connect_ip"
 path = "fuzz_targets/masque_connect_ip.rs"
 test = false

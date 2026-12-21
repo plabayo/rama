@@ -240,6 +240,7 @@ pub struct TransportOptions {
 /// validation are performed once, before entering the send queue.
 #[derive(Clone, Copy, Default)]
 struct Outgoing<'a> {
+    ip_fragment: bool,
     bytes: &'a [u8],
     repeat: bool,
     mrds: Option<wire::Mrds>,
@@ -291,6 +292,7 @@ impl Sender {
         }
         let mut storage = [0; 28];
         let raw = Outgoing {
+            ip_fragment: false,
             bytes: options.write(datagram.payload(), &mut storage),
             repeat: options.per_fragment,
             mrds: options.mrds,
@@ -319,10 +321,26 @@ impl Sender {
             return Err(invalid());
         }
         let raw = Outgoing {
+            ip_fragment: false,
             bytes: surplus,
             repeat: false,
             mrds: report.mrds,
             response: report.response,
+        };
+        poll_fn(|cx| self.submit::<false, true>(cx, datagram, options, raw, None)).await
+    }
+
+    /// Allow IP source fragmentation for this datagram only. IPv4 also
+    /// requires explicit DF clearance. The complete fragment set must fit
+    /// the send queue. Does not enable UDP options or RFC 9868 FRAG.
+    pub async fn send_ip_fragmented(
+        &mut self,
+        datagram: &SendDatagram<'_>,
+        options: SendOptions,
+    ) -> Result<SendReport, DatagramError> {
+        let raw = Outgoing {
+            ip_fragment: true,
+            ..Default::default()
         };
         poll_fn(|cx| self.submit::<false, true>(cx, datagram, options, raw, None)).await
     }
@@ -360,9 +378,15 @@ impl Sender {
     ) -> Poll<Result<SendReport, DatagramError>> {
         let surplus = if EXTENDED { outgoing.bytes } else { &[] };
         let mut capabilities = self.capabilities();
-        if FRAGMENT {
-            capabilities.max_payload_ipv4 = 65527;
-            capabilities.max_payload_ipv6 = 65527;
+        if FRAGMENT || outgoing.ip_fragment {
+            // UDP FRAG splits before IP encoding. IP fragmentation still
+            // requires the original datagram to fit the IP length field.
+            capabilities.max_payload_ipv4 = if FRAGMENT {
+                crate::MAX_UDP_PAYLOAD_IPV6
+            } else {
+                crate::MAX_UDP_PAYLOAD_IPV4
+            };
+            capabilities.max_payload_ipv6 = crate::MAX_UDP_PAYLOAD_IPV6;
         }
         d.validate(capabilities)?;
         let policy = &self.stack.0.policy;
@@ -409,6 +433,7 @@ impl Sender {
             .traffic_class
             .or(defaults.traffic_class)
             .unwrap_or_default();
+
         let mut header = wire::Header {
             source: local,
             destination: peer,
@@ -437,6 +462,7 @@ impl Sender {
         if header.hop_limit == 0 {
             return Poll::Ready(Err(invalid()));
         }
+
         let checksum = options.checksum.or(defaults.checksum).unwrap_or_default();
         let payload = d.payload();
         let offset = if local.is_ipv4() { 20 } else { 40 };
@@ -452,10 +478,12 @@ impl Sender {
         {
             return Poll::Ready(Err(invalid()));
         }
+
         let requested = options
             .max_packet_size
             .or(defaults.max_packet_size)
             .unwrap_or(self.stack.0.mtu);
+
         let mut guard = self.stack.0.state.lock();
         let state = &mut *guard;
         let now = Instant::now();
@@ -481,6 +509,7 @@ impl Sender {
             )
             .into()));
         }
+
         let mtu = requested
             .min(self.stack.0.mtu)
             .min(policy.send_bytes)
@@ -490,6 +519,7 @@ impl Sender {
                     .and_then(|p| p.mtu)
                     .map_or(usize::MAX, |m| m as usize),
             );
+
         if FRAGMENT && packet_len > mtu {
             let limit = summary
                 .and_then(|p| p.mrds)
@@ -526,17 +556,52 @@ impl Sender {
             }
             return Poll::Ready(Ok(report));
         }
-        if packet_len > mtu {
+
+        let split = outgoing.ip_fragment && packet_len > mtu;
+        let (packets, wire_len) = if split {
+            // UDP emits fixed base headers. Compute admission before reserving
+            // an ID, allocating or copying data on a pending send.
+            let prefix = if local.is_ipv4() { 20 } else { 48 };
+            let stride = mtu.saturating_sub(prefix) & !7;
+            if stride == 0
+                || matches!(
+                    header.ip,
+                    wire::IpFields::V4 {
+                        dont_fragment: true,
+                        ..
+                    }
+                )
+            {
+                return Poll::Ready(Err(DatagramError::PayloadTooLarge {
+                    len: payload.len(),
+                    max: mtu.saturating_sub(overhead),
+                }));
+            }
+
+            let data = packet_len - offset;
+            let count = 1 + data.saturating_sub(mtu - prefix).div_ceil(stride);
+            (count, data + count * prefix)
+        } else {
+            (1, packet_len)
+        };
+
+        if (!split && packet_len > mtu)
+            || packets > policy.send_queue
+            || wire_len > policy.send_bytes
+        {
             return Poll::Ready(Err(DatagramError::PayloadTooLarge {
                 len: payload.len(),
                 max: mtu.saturating_sub(overhead),
             }));
         }
-        if state.outgoing.len() >= policy.send_queue || packet_len > policy.send_bytes - state.bytes
+
+        if packets > policy.send_queue - state.outgoing.len()
+            || wire_len > policy.send_bytes - state.bytes
         {
             state.writers.insert(self.id, cx.waker().clone());
             return Poll::Pending;
         }
+
         let mut forced_df = false;
         if let wire::IpFields::V4 {
             dont_fragment,
@@ -544,9 +609,7 @@ impl Sender {
         } = &mut header.ip
             && !*dont_fragment
         {
-            // Every packet fits the path. On ID exhaustion preserve the
-            // requested bits and make the datagram atomic instead of
-            // emitting a second fragmentable datagram with the same ID.
+            // On ID exhaustion only packets that already fit can fall back to DF.
             if let Some(id) = state.ids.reserve(
                 src,
                 peer.ip(),
@@ -555,23 +618,66 @@ impl Sender {
             ) {
                 *identification = id;
             } else {
+                if split {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WouldBlock).into()));
+                }
                 *dont_fragment = true;
                 forced_df = true;
             }
         }
-        let mut bytes = state.free.pop().unwrap_or_default();
+
+        let mut bytes = if split {
+            Vec::new()
+        } else {
+            state.free.pop().unwrap_or_default()
+        };
         bytes.resize(packet_len, 0);
         header
             .encode(payload, surplus, checksum, &mut bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
         let mut quote = [0; 8];
         quote.copy_from_slice(&bytes[offset..offset + 8]);
+
+        let mut quoted_len = packet_len;
+        if split {
+            use rama_net::ip::{IpPacket, fragment::Fragmenter};
+
+            let id = if local.is_ipv6() {
+                state
+                    .ipv6_ids
+                    .get_or_insert_default()
+                    .take((src, peer.ip()), now)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?
+            } else {
+                0
+            };
+
+            let packet = IpPacket::parse(&bytes).map_err(io::Error::other)?;
+            let mut plan = Fragmenter::new(packet, mtu, id).map_err(io::Error::other)?;
+            debug_assert_eq!((packets, wire_len), (plan.remaining(), plan.wire_len()));
+            quoted_len = plan.next_len();
+
+            let original = state.outgoing.len();
+            while plan.next_len() != 0 {
+                let mut buf = state.free.pop().unwrap_or_default();
+                buf.resize(plan.next_len(), 0);
+                if let Err(e) = plan.write_next(&mut buf) {
+                    state.outgoing.truncate(original);
+                    return Poll::Ready(Err(io::Error::other(e).into()));
+                }
+                state.outgoing.push_back(buf);
+            }
+        } else {
+            state.outgoing.push_back(bytes);
+        }
+
         let summary = binding.paths.touch_slot(slot, path, policy, now);
         summary.sent = summary.sent.saturating_add(1);
         summary.sent_bytes = summary.sent_bytes.saturating_add(payload.len() as u64);
-        summary.quote = Some((quote, packet_len as u32));
-        state.bytes += packet_len;
-        state.outgoing.push_back(bytes);
+        summary.quote = Some((quote, quoted_len as u32));
+        state.bytes += wire_len;
+
         let wake = state.driver.take();
         drop(guard);
         if let Some(w) = wake {
@@ -579,8 +685,8 @@ impl Sender {
         }
         Poll::Ready(Ok(SendReport {
             header,
-            packet_len,
-            packets: 1,
+            packet_len: wire_len,
+            packets,
             effective_mtu: mtu,
             forced_df,
             size_clamped: mtu < requested,

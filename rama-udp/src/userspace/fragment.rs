@@ -37,7 +37,7 @@ pub(super) struct Ids {
 }
 
 impl Ids {
-    fn take(&mut self, path: Path, now: Instant) -> Option<u32> {
+    pub(super) fn take(&mut self, path: impl std::hash::Hash, now: Instant) -> Option<u32> {
         let key = self.hash.hash_one(path);
         let seq = self
             .sequences

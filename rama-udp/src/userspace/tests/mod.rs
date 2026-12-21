@@ -234,6 +234,18 @@ async fn matched_icmp_only() {
         .send(SendDatagram::new(addr(2), &[0; 1253]))
         .await
         .unwrap_err();
+    let split = sender
+        .send_ip_fragmented(
+            &SendDatagram::new(addr(2), &[0; 1400]),
+            SendOptions {
+                dont_fragment: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(split.effective_mtu, 1280);
+    assert_eq!(split.packets, 2);
     sender.send(SendDatagram::new(addr(2), &[])).await.unwrap();
     assert!(!report(3, 0));
     assert_eq!(
@@ -740,4 +752,260 @@ async fn burst_wakes_each_reader_after_enqueue_and_survives_drops() {
     let mut buf = [0];
     sockets[0].recv(&mut buf).await.unwrap();
     assert_eq!(buf, [42]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reversed_ip_fragments_reach_udp_once() {
+    use rama_net::ip::io::PacketReceiverExt;
+
+    for (local, dst) in [
+        (addr(1), addr(2)),
+        (
+            "[2001:db8::1]:4000".parse().unwrap(),
+            "[2001:db8::2]:7000".parse().unwrap(),
+        ),
+    ] {
+        let (a, mut capture) = link();
+        let (inject, b) = link();
+        let (client, tx) = Stack::new(a, Policy::default()).unwrap();
+        let (server, rx) =
+            Stack::with_ip_reassembly(b, Policy::default(), Default::default()).unwrap();
+
+        let socket = client.bind(local).unwrap();
+        let mut sender = socket.create_sender();
+        let mut listener = server.bind(dst).unwrap();
+        let mut wire = inject.create_sender().unwrap();
+
+        let payload: Vec<_> = (0..4003).map(|i| (i % 251) as u8).collect();
+        let datagram = SendDatagram::new(dst, &payload);
+        sender.send(datagram).await.unwrap_err();
+        if local.is_ipv4() {
+            sender
+                .send_ip_fragmented(&datagram, SendOptions::default())
+                .await
+                .unwrap_err();
+        }
+
+        let opts = SendOptions {
+            dont_fragment: Some(false),
+            max_packet_size: Some(1280),
+            ..Default::default()
+        };
+
+        let exercise = async {
+            let mut last_id = None;
+            for _ in 0..2 {
+                let report = sender.send_ip_fragmented(&datagram, opts).await.unwrap();
+                assert_eq!(report.packets, 4);
+
+                let mut packets = Vec::new();
+                for _ in 0..report.packets {
+                    let mut buf = vec![0; 1500];
+                    let n = capture.recv(&mut buf).await.unwrap().len;
+                    assert!(n <= 1280);
+                    buf.truncate(n);
+                    packets.push(buf);
+                }
+
+                let id = IpPacket::parse(&packets[0])
+                    .unwrap()
+                    .fragment()
+                    .unwrap()
+                    .identification;
+                assert_ne!(last_id, Some(id));
+                last_id = Some(id);
+                assert_eq!(
+                    report.packet_len,
+                    packets.iter().map(Vec::len).sum::<usize>()
+                );
+
+                let mut out = [0; 4096];
+                for b in packets[1..].iter().rev() {
+                    wire.send(b).await.unwrap();
+                }
+                tokio::time::timeout(Duration::from_millis(1), listener.recv(&mut out))
+                    .await
+                    .unwrap_err();
+
+                wire.send(&packets[0]).await.unwrap();
+                let meta = listener.recv(&mut out).await.unwrap();
+                assert_eq!(&out[..meta.len], payload);
+                assert_eq!(meta.peer, local);
+                tokio::time::timeout(Duration::from_millis(1), listener.recv(&mut out))
+                    .await
+                    .unwrap_err();
+            }
+        };
+
+        tokio::select! {
+            r=tx.run()=>panic!("sender stopped {r:?}"),
+            r=rx.run()=>panic!("receiver stopped {r:?}"),
+            r=tokio::time::timeout(Duration::from_secs(2),exercise)=>r.unwrap()
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ip_fragmentation_respects_the_original_packet_length_limit() {
+    for (local, dst, max) in [
+        (addr(1), addr(2), crate::MAX_UDP_PAYLOAD_IPV4),
+        (
+            "[2001:db8::1]:4000".parse().unwrap(),
+            "[2001:db8::2]:7000".parse().unwrap(),
+            crate::MAX_UDP_PAYLOAD_IPV6,
+        ),
+    ] {
+        // A link large enough for a maximum IPv6 packet also fits lengths
+        // that are unrepresentable in the IPv4 Total Length field.
+        let (a, _peer) = linked_pair(2.try_into().unwrap(), 65575.try_into().unwrap());
+        let (stack, _driver) = Stack::new(a, Policy::default()).unwrap();
+        let socket = stack.bind(local).unwrap();
+        let mut sender = socket.create_sender();
+        let payload = vec![42; max + 1];
+
+        for mtu in [65575, 1500] {
+            let options = SendOptions {
+                dont_fragment: Some(false),
+                max_packet_size: Some(mtu),
+                ..Default::default()
+            };
+            let too_long = SendDatagram::new(dst, &payload);
+            assert!(matches!(
+                sender.send_ip_fragmented(&too_long,options).await,
+                Err(DatagramError::PayloadTooLarge{len,max:limit}) if len==max+1 && limit==max
+            ));
+
+            let exact = SendDatagram::new(dst, &payload[..max]);
+            let sent = sender.send_ip_fragmented(&exact, options).await.unwrap();
+            assert_eq!(sent.packets > 1, mtu == 1500);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_ip_send_never_queues_a_prefix() {
+    let (a, _peer) = link();
+    let (stack, driver) = Stack::new(
+        a,
+        Policy {
+            send_queue: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let socket = stack.bind(addr(1)).unwrap();
+    let mut sender = socket.create_sender();
+    sender
+        .send(SendDatagram::new(addr(2), b"first"))
+        .await
+        .unwrap();
+
+    let opts = SendOptions {
+        dont_fragment: Some(false),
+        ..Default::default()
+    };
+    let d = SendDatagram::new(addr(2), &[0; 2000]);
+    tokio::time::timeout(Duration::from_secs(1), sender.send_ip_fragmented(&d, opts))
+        .await
+        .unwrap_err();
+    assert_eq!(stack.0.state.lock().outgoing.len(), 1);
+
+    let huge = SendDatagram::new(addr(2), &[0; 4000]);
+    sender.send_ip_fragmented(&huge, opts).await.unwrap_err();
+
+    drop(driver);
+    assert!(stack.0.state.lock().outgoing.is_empty());
+    sender.send_ip_fragmented(&d, opts).await.unwrap_err();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_ip_expiry_releases_capacity_without_cancelling_receive() {
+    use rama_net::ip::fragment::{Fragmenter, Limits};
+
+    let (a, b) = link();
+    let mut tx = a.create_sender().unwrap();
+    let limits = Limits {
+        datagrams: 1,
+        ..Default::default()
+    };
+    let (stack, driver) = Stack::with_ip_reassembly(b, Policy::default(), limits).unwrap();
+    let mut listener = stack.bind(addr(2)).unwrap();
+    let task = tokio::spawn(driver.run());
+
+    let mut wire = [0; 1500];
+    for id in [1, 2] {
+        let mut bytes = packet(addr(1), addr(2), &[id; 128]);
+        bytes[4..6].copy_from_slice(&u16::from(id).to_be_bytes());
+        bytes[6] = 0;
+        bytes[10..12].fill(0);
+        let sum = internet_checksum(&bytes[..20]);
+        bytes[10..12].copy_from_slice(&sum.to_be_bytes());
+        let mut plan = Fragmenter::new(IpPacket::parse(&bytes).unwrap(), 100, 0).unwrap();
+        let n = plan.write_next(&mut wire).unwrap();
+        tx.send(&wire[..n]).await.unwrap();
+        if id == 1 {
+            // The second ID can enter a one-slot cache only if the timer
+            // drained the first queue while no receive was ready.
+            tokio::time::sleep(Duration::from_secs(61)).await;
+        } else {
+            let n = plan.write_next(&mut wire).unwrap();
+            tx.send(&wire[..n]).await.unwrap();
+        }
+    }
+
+    let mut out = [0; 128];
+    let meta = tokio::time::timeout(Duration::from_secs(1), listener.recv(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.len, 128);
+    assert_eq!(out, [2; 128]);
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn fragment_rejection_is_packet_local() {
+    for enabled in [false, true] {
+        let (a, b) = link();
+        let mut sender = a.create_sender().unwrap();
+        let (stack, driver) = if enabled {
+            Stack::with_ip_reassembly(b, Policy::default(), Default::default()).unwrap()
+        } else {
+            Stack::new(b, Policy::default()).unwrap()
+        };
+        let mut socket = stack.bind(addr(2)).unwrap();
+        let task = tokio::spawn(driver.run());
+
+        let mut first = [0; 36];
+        Ipv4Header::new(
+            [192, 0, 2, 1].into(),
+            [192, 0, 2, 2].into(),
+            IpProtocol::UDP,
+        )
+        .try_with_fragment(0, true)
+        .unwrap()
+        .encode(&[], &[42; 16], &mut first)
+        .unwrap();
+        sender.send(&first).await.unwrap();
+
+        // Same offset with different bytes invalidates the queued set.
+        first[35] ^= 1;
+        sender.send(&first).await.unwrap();
+        sender.send(&packet(addr(1), addr(2), b"ok")).await.unwrap();
+
+        let mut data = [0; 2];
+        tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"ok");
+        assert_eq!(
+            stack.counters().rejected_fragments,
+            if enabled { 1 } else { 2 }
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
 }

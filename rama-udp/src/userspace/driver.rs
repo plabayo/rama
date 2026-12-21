@@ -4,7 +4,8 @@ use super::{
 use crate::DatagramError;
 use rama_net::ip::{
     IpProtocol,
-    dispatch::{Dispatcher, Input},
+    dispatch::{Dispatcher, DropReason, Input},
+    fragment::{DispatchError, Reassembler},
     icmp::IcmpErrorKind,
     io::{
         PacketIoError, PacketMetadata, PacketReceiverOwned, PacketReceiverOwnedExt,
@@ -23,6 +24,7 @@ use tokio::time::Instant;
 pub struct Driver<R: PacketReceiverOwned> {
     pub(super) stack: Stack,
     pub(super) receiver: R,
+    pub(super) fragments: Option<Box<Reassembler>>,
     pub(super) sender: R::Sender,
 }
 
@@ -53,7 +55,7 @@ impl<R: PacketReceiverOwned + Send> Driver<R> {
     /// backpressured. Cancellation drops both owned operations.
     pub async fn run(mut self) -> Result<(), PacketIoError> {
         tokio::select! {
-            result=receive(&self.stack,&mut self.receiver)=>result,
+            result=receive(&self.stack,&mut self.receiver,self.fragments.as_deref_mut())=>result,
             result=transmit(&self.stack,&mut self.sender)=>result,
         }
     }
@@ -62,7 +64,9 @@ impl<R: PacketReceiverOwned + Send> Driver<R> {
 async fn receive<R: PacketReceiverOwned + Send>(
     stack: &Stack,
     receiver: &mut R,
+    mut fragments: Option<&mut Reassembler>,
 ) -> Result<(), PacketIoError> {
+    let origin = Instant::now();
     let caps = receiver.capabilities_owned();
     let mut buffers = ReceiveBatch::new(caps.max_receive_batch, caps.max_packet_size);
     let mut metadata = [PacketMetadata::default(); ReceiveBatch::LIMIT];
@@ -71,22 +75,81 @@ async fn receive<R: PacketReceiverOwned + Send>(
     loop {
         let (count, next) = {
             let width = buffers.width();
-            receiver.recv_owned(buffers, &mut metadata[..width]).await
+            let receive = receiver.recv_owned(buffers, &mut metadata[..width]);
+
+            if let Some(cache) = fragments.as_deref_mut().filter(|c| c.deadline().is_some()) {
+                // Retain the same owned receive across timer wakes.
+                tokio::pin!(receive);
+                loop {
+                    let now = origin.elapsed();
+                    for _ in 0..ReceiveBatch::LIMIT {
+                        if cache.expire_one(now).is_none() {
+                            break;
+                        }
+                    }
+
+                    let Some(deadline) = cache.deadline() else {
+                        break receive.await;
+                    };
+
+                    tokio::select! {
+                        result=&mut receive=>break result,
+                        _=tokio::time::sleep_until(origin+deadline)=>{}
+                    }
+                }
+            } else {
+                receive.await
+            }
         };
+
         buffers = next;
         let count = count?;
         if count == 0 || count > buffers.width() {
             return Err(PacketIoError::MalformedPacket);
         }
+
         let packets = &buffers.as_mut()[..count];
+        let now = fragments
+            .as_ref()
+            .map(|_| origin.elapsed())
+            .unwrap_or_default();
+
+        let mut dispatch = |packet: &[u8], pending: Option<&mut Vec<Waker>>| {
+            let route = |protocol, input: Input<'_>| {
+                (protocol == IpProtocol::UDP).then(|| {
+                    stack.route(input, ObservationSource::PacketLink, |w| match pending {
+                        Some(readers) => readers.push(w),
+                        None => w.wake(),
+                    })
+                })
+            };
+
+            // Drops are local to this packet. Pending fragments and misses
+            // for other protocols must not count as reassembly failures.
+            let rejected = if let Some(cache) = &mut fragments {
+                matches!(
+                    cache.dispatch(0, now, &mut dispatcher, packet, route),
+                    Err(DispatchError::Fragment(_))
+                )
+            } else {
+                matches!(
+                    dispatcher.dispatch(packet, route),
+                    Err(DropReason::NeedsReassembly)
+                )
+            };
+
+            if rejected {
+                let mut state = stack.0.state.lock();
+                let count = &mut state.counters.rejected_fragments;
+                *count = count.saturating_add(1);
+            }
+        };
+
         if let [packet] = packets {
             if packet.len() != metadata[0].len {
                 return Err(PacketIoError::MalformedPacket);
             }
-            let _outcome = dispatcher.dispatch(packet, |protocol, input| {
-                (protocol == IpProtocol::UDP)
-                    .then(|| stack.route(input, ObservationSource::PacketLink, Waker::wake))
-            });
+            dispatch(packet, None);
         } else {
             // Publish each burst before waking readers. Otherwise a reader can
             // race the driver and repeatedly drain a partially filled queue.
@@ -98,14 +161,11 @@ async fn receive<R: PacketReceiverOwned + Send>(
                     if packet.len() != meta.len {
                         return Err(PacketIoError::MalformedPacket);
                     }
-                    let _outcome = dispatcher.dispatch(packet, |protocol, input| {
-                        (protocol == IpProtocol::UDP).then(|| {
-                            stack.route(input, ObservationSource::PacketLink, |w| pending.0.push(w))
-                        })
-                    });
+                    dispatch(packet, Some(pending.0));
                 }
             }
         }
+
         buffers.adjust(count);
         tokio::task::consume_budget().await;
     }

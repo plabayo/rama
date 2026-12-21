@@ -16,6 +16,9 @@
 //! packets selected for local delivery and feed [proto::Connection].
 //! That layer owns no device, random generator or runtime timer.
 //!
+//! [Driver::with_ip_reassembly] accepts fragmented traffic from peers.
+//! Transmit still uses MSS and path MTU and keeps IPv4 DF set.
+//!
 //! See the `userspace_tcp` example for two layouts and a lossy memory link.
 //! This implementation is experimental. Live kernel interoperability is unverified.
 
