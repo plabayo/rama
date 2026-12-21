@@ -14,7 +14,8 @@ use super::{
     *,
 };
 use crate::profile::{
-    analysis::capture::VariantValue,
+    analysis::{capture::VariantValue, fingerprint::RecordedFingerprintCache},
+    model::app::{AppIdentity, AppTemplate},
     model::identity::{FlowKey, ResumptionContext, Transport},
     selection::{
         capabilities::CapabilitySet,
@@ -635,6 +636,33 @@ async fn a_caller_alpn_offer_selects_only_a_profile_serving_the_request_under_ea
     );
 }
 
+/// The selection key stays literal even when the published and wire products change.
+fn assert_selected_product(emitted: &Request<()>, original: &str) {
+    let profile = EmulationContext::of(emitted.extensions())
+        .unwrap()
+        .selected
+        .profile();
+    assert_eq!(profile.ua_str(), Some(original));
+    let selected = emitted
+        .extensions()
+        .get_ref::<SelectedUserAgentProfile>()
+        .unwrap();
+    let wire = emitted.headers()[header::USER_AGENT].to_str().unwrap();
+    assert_eq!(selected.user_agent_header.as_deref(), Some(wire));
+    if profile.key.app_templates.is_empty() {
+        assert_eq!(wire, original);
+    } else {
+        assert!(wire.starts_with(header::identity()));
+        assert!(
+            profile
+                .key
+                .app_templates
+                .iter()
+                .any(|template| template.render(None).unwrap().1 == wire)
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_negotiated_version_serves_a_navigation_only_where_its_profile_holds_one() {
     for user_agent in embedded_user_agents() {
@@ -653,16 +681,7 @@ async fn a_negotiated_version_serves_a_navigation_only_where_its_profile_holds_o
                 continue;
             }
             let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
-            let selected = emitted
-                .extensions()
-                .get_ref::<SelectedUserAgentProfile>()
-                .unwrap();
-            assert_eq!(
-                selected.user_agent_header.as_deref(),
-                Some(user_agent.as_str()),
-                "{context}"
-            );
-            assert_eq!(emitted.headers()["user-agent"], user_agent.as_str());
+            assert_selected_product(&emitted, &user_agent);
             // Some navigations were captured without Fetch metadata.
             assert!(
                 emitted
@@ -693,7 +712,7 @@ async fn an_alternative_serves_a_navigation_only_where_its_profile_holds_one() {
             }
             let emitted = emitted.unwrap_or_else(|error| panic!("{context}: {error}"));
             assert_eq!(emitted.version(), version, "{context}");
-            assert_eq!(emitted.headers()["user-agent"], user_agent.as_str());
+            assert_selected_product(&emitted, &user_agent);
             match version {
                 Version::HTTP_2 => {
                     assert!(
@@ -790,10 +809,8 @@ async fn selected_target(
         .extensions()
         .get_ref::<TargetHttpVersion>()
         .map(|target| target.0);
-    let selected = request
-        .extensions()
-        .get_ref::<SelectedUserAgentProfile>()
-        .and_then(|selected| selected.user_agent_header.as_deref().map(str::to_owned));
+    let selected = EmulationContext::of(request.extensions())
+        .and_then(|context| context.selected.profile().ua_str().map(str::to_owned));
     Ok((target, selected))
 }
 
@@ -919,6 +936,41 @@ async fn embedded_platform_and_client_selectors_replay_captured_headers() {
 }
 
 #[tokio::test]
+async fn embedded_mobile_apps_replay_plaintext_http() {
+    for (selector, client) in [
+        ("android dalvik", UserAgentKind::Dalvik),
+        ("android okhttp", UserAgentKind::OkHttp),
+        ("android cronet", UserAgentKind::Cronet),
+        ("ios urlsession", UserAgentKind::UrlSession),
+        ("ios alamofire", UserAgentKind::Alamofire),
+    ] {
+        let request = Request::builder()
+            .uri("http://example.com/")
+            .version(Version::HTTP_11)
+            .extension(TargetHttpVersion(Version::HTTP_11))
+            .extension(UserAgent::new(selector))
+            .body(())
+            .unwrap();
+        let emitted = emulate_seeded(embedded(), request, [1; 32])
+            .await
+            .unwrap_or_else(|err| panic!("{selector}: {err}"));
+        let selected = emitted
+            .extensions()
+            .get_ref::<SelectedUserAgentProfile>()
+            .unwrap();
+        assert_eq!(selected.ua_kind, Some(client), "{selector}");
+        assert!(
+            emitted.extensions().contains::<RequestSelection>(),
+            "{selector}"
+        );
+        assert_eq!(
+            emitted.headers()[header::USER_AGENT].to_str().unwrap(),
+            selected.user_agent_header.as_deref().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unknown_detected_user_agent_selects_its_browser_family_when_untargeted() {
     let mut request = untargeted_navigation_request();
     request
@@ -1036,4 +1088,103 @@ async fn an_extended_connect_fills_the_captured_websocket_key_slot() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn app_identity_precedence_and_seeded_alternatives() {
+    let mut profile = embedded_database()
+        .iter()
+        .find(|p| {
+            p.ua_kind == Some(UserAgentKind::Cronet)
+                && p.captured.as_ref().unwrap().scopes.iter().any(|s| {
+                    matches!(&s.flow, Some(FlowKey::Http { connection, method, .. })
+                        if connection.transport == Some(Transport::Tcp)
+                            && method == rama_http::Method::GET)
+                })
+        })
+        .cloned()
+        .unwrap();
+    let ua = profile.ua_str().unwrap().to_owned();
+    let request = || {
+        Request::builder()
+            .uri("http://example.com/")
+            .version(Version::HTTP_11)
+            .extension(TargetHttpVersion(Version::HTTP_11))
+            .extension(UserAgent::new(ua.clone()))
+            .body(())
+            .unwrap()
+    };
+    let service = AppIdentity::new("Maps", "2").unwrap();
+    let layer =
+        |profile| ProfileEmulateLayer::new(Arc::new(UserAgentDatabase::from_iter([profile])));
+    profile.key.app_templates.clear();
+    let literal = emulate_seeded(
+        layer(profile.clone()).with_app_identity(service.clone()),
+        request(),
+        [1; 32],
+    )
+    .await
+    .unwrap();
+    assert_eq!(literal.headers()[header::USER_AGENT], ua);
+    for text in ["{name}/{version} (A)", "{name}/{version} (B)"] {
+        profile
+            .key
+            .app_templates
+            .push(AppTemplate::try_from(Box::<str>::from(text)).unwrap());
+    }
+    let default = emulate_seeded(layer(profile.clone()), request(), [1; 32])
+        .await
+        .unwrap();
+    assert!(
+        default.headers()[header::USER_AGENT]
+            .to_str()
+            .unwrap()
+            .starts_with(header::identity())
+    );
+    let layer = layer(profile).with_app_identity(service);
+    let mut choices = std::collections::BTreeSet::new();
+    for seed in 0..16 {
+        let emitted = emulate_seeded(layer.clone(), request(), [seed; 32])
+            .await
+            .unwrap();
+        let product = emitted.headers()[header::USER_AGENT].to_str().unwrap();
+        assert!(matches!(product, "Maps/2 (A)" | "Maps/2 (B)"));
+        choices.insert(product.to_owned());
+        let custom = request();
+        custom
+            .extensions()
+            .insert(AppIdentity::new("Weather", "5").unwrap());
+        let emitted = emulate_seeded(layer.clone(), custom, [seed; 32])
+            .await
+            .unwrap();
+        assert_eq!(
+            emitted.headers()[header::USER_AGENT],
+            product.replace("Maps/2", "Weather/5")
+        );
+    }
+    assert_eq!(choices.len(), 2);
+}
+
+#[test]
+fn default_product_lookup_requires_an_unambiguous_capture() {
+    let database = embedded_database();
+    let mut profiles = database.iter().filter(|p| p.ua_str().is_some());
+    let mut first = profiles.next().unwrap().clone();
+    let mut other = profiles
+        .find(|p| p.ua_str() != first.ua_str())
+        .unwrap()
+        .clone();
+    let template = AppTemplate::try_from(Box::<str>::from("test {name}/{version}")).unwrap();
+    let header = template.header(None).unwrap();
+    let wire = header.to_str().unwrap();
+    first.key.app_templates = [template.clone()].into_iter().collect();
+    other.key.app_templates = [template].into_iter().collect();
+    let db = UserAgentDatabase::from_iter([first.clone()]);
+    let cache = RecordedFingerprintCache::new(&db);
+    assert!(std::ptr::eq(
+        cache.get(&db, wire).unwrap(),
+        cache.get(&db, first.ua_str().unwrap()).unwrap()
+    ));
+    let db = UserAgentDatabase::from_iter([first, other]);
+    assert!(RecordedFingerprintCache::new(&db).get(&db, wire).is_none());
 }

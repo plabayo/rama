@@ -67,6 +67,7 @@ use rama::{
 mod collection;
 mod data;
 mod endpoints;
+mod plaintext;
 mod sites;
 mod state;
 mod storage;
@@ -672,11 +673,22 @@ where
     type Error = S::Error;
 
     async fn serve(&self, mut req: Request<Body>) -> Result<Self::Output, Self::Error> {
+        let cleartext = req.extensions().contains::<CleartextConnection>();
+        let now = SystemTime::now();
+        if cleartext
+            && self
+                .storage_auth
+                .as_deref()
+                .is_some_and(|secret| plaintext::authorized(&req, secret, None, now))
+        {
+            req.extensions().insert(StorageAuthorized);
+        }
         // A site host receives no storage cookie: a page's site token authorizes it.
-        if let Some(grant) = self
-            .site_tokens
-            .as_ref()
-            .and_then(|tokens| tokens.grant(&req, SystemTime::now()))
+        if !cleartext
+            && let Some(grant) = self
+                .site_tokens
+                .as_ref()
+                .and_then(|tokens| tokens.grant(&req, now))
         {
             if grant.authorized {
                 req.extensions().insert(StorageAuthorized);
@@ -689,6 +701,9 @@ where
                 .filter_map(|(k, v)| {
                     if k.eq_ignore_ascii_case("rama-storage-auth") {
                         if self.storage_auth.as_deref().is_some_and(|expected| {
+                            if cleartext {
+                                return plaintext::authorized(&req, expected, Some(v), now);
+                            }
                             !expected.is_empty()
                                 && expected.len() == v.len()
                                 && memcmp::eq(expected.as_bytes(), v.as_bytes())

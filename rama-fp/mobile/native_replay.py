@@ -10,6 +10,25 @@ REPLAYS = [case for case in SCENARIOS if case.get("replay")]
 GET = next(case for case in SCENARIOS if case["name"] == "get")
 
 
+def check_plaintext(path, platform):
+    required = {case["method"] for case in REPLAYS}
+    clients = set()
+    for entry in json.loads(path.read_text())["profiles"]:
+        analysis = entry["analysis"]
+        client = analysis["key"]["client"]
+        clients.add(client)
+        flows = [s["flow"]["Http"] for s in analysis["scopes"] if s["flow"]]
+        if any(f["version"] != "HTTP/1.1" or f["connection"]["transport"] != "Tcp" for f in flows):
+            raise ValueError(f"{client} unexpected transport in plaintext archive")
+        methods = {f["method"] for f in flows if f["initiator"] == "navigate"}
+        if required - methods:
+            raise ValueError(f"{client} plaintext missing {required - methods}")
+        if client in WS and not any(f["initiator"] == "ws" for f in flows):
+            raise ValueError(f"{client} missing plaintext WebSocket")
+    if clients != set(CLIENTS[platform]):
+        raise ValueError(f"unexpected plaintext profiles {clients}")
+
+
 def check_export(path, platform, replayed=False, h1_only=False):
     profiles = {}
     h3 = set()

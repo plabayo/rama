@@ -2,11 +2,13 @@
 
 use std::str;
 
+use super::app::AppTemplate;
 use rama_core::extensions::Extension;
 use rama_http::{
     HeaderMap, HeaderName, Method, Version,
     header::{SEC_FETCH_DEST, SEC_FETCH_MODE, SEC_FETCH_SITE, SEC_FETCH_USER},
 };
+use rama_utils::collections::smallvec::SmallVec;
 use serde::{Deserialize, Serialize};
 
 use crate::{DeviceKind, PlatformKind, UserAgent};
@@ -27,6 +29,9 @@ pub struct ProfileKey {
     pub platform: Option<PlatformKind>,
     pub device: Option<DeviceKind>,
     pub user_agent: Option<Box<str>>,
+    /// Verified alternatives recorded at capture. An empty list preserves the literal header.
+    #[serde(default)]
+    pub app_templates: SmallVec<[AppTemplate; 1]>,
 }
 
 impl ProfileKey {
@@ -37,6 +42,7 @@ impl ProfileKey {
             platform: None,
             device: None,
             user_agent: None,
+            app_templates: SmallVec::new(),
         }
     }
 
@@ -54,6 +60,7 @@ impl ProfileKey {
             platform: user_agent.platform(),
             device: user_agent.device(),
             user_agent: Some(user_agent.header_str().into()),
+            app_templates: SmallVec::new(),
         }
     }
 
@@ -85,6 +92,16 @@ impl ProfileKey {
             Some(DeviceKind::Mobile) => 2,
         })?;
         optional_text(&mut writer, self.user_agent.as_deref())?;
+        // Preserve the canonical bytes and ids of every pre-template capture.
+        if !self.app_templates.is_empty() {
+            if self.user_agent.is_none() || self.app_templates.len() > 32 {
+                return Err(ProfileDataError::Invalid("app templates"));
+            }
+            writer.u8(self.app_templates.len() as u8)?;
+            for template in &self.app_templates {
+                writer.bytes(template.as_str().as_bytes())?;
+            }
+        }
         Ok(writer.finish())
     }
 
@@ -112,6 +129,20 @@ impl ProfileKey {
             _ => return Err(ProfileDataError::Invalid("device tag")),
         };
         let user_agent = read_optional_text(&mut reader, maximum_bytes)?;
+        let mut app_templates = SmallVec::new();
+        if !reader.is_finished() {
+            let count = reader.u8()?;
+            if !(1..=32).contains(&count) {
+                return Err(ProfileDataError::Invalid("app template count"));
+            }
+            app_templates.reserve_exact(usize::from(count));
+            for _ in 0..count {
+                app_templates.push(AppTemplate::try_from(read_text(
+                    &mut reader,
+                    maximum_bytes,
+                )?)?);
+            }
+        }
         reader.finish()?;
         let key = Self {
             client,
@@ -119,6 +150,7 @@ impl ProfileKey {
             platform,
             device,
             user_agent,
+            app_templates,
         };
         if key.canonical(maximum_bytes)?.bytes != value.bytes {
             return Err(ProfileDataError::Invalid("noncanonical profile key"));

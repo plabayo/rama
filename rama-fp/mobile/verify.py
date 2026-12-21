@@ -28,6 +28,7 @@ from native_replay import (
     GET,
     REPLAYS,
     check_export,
+    check_plaintext,
     compare,
     connection_variant,
     h3_post_variants,
@@ -199,6 +200,12 @@ def capture_direct(args, root, env, native):
                     if quic_ca:
                         command("adb", "shell", "am", "force-stop", PACKAGE)
                 publish(args.platform, origin, args.output / f"{run}.json", receipt)
+
+        # Keep the isolated plaintext observations separate from TLS captures.
+        if name == "http":
+            plaintext = args.output / "mobile-http.json"
+            command(args.rama, "ua", "export", "--output", plaintext, env=env)
+            check_plaintext(plaintext, args.platform)
 
         # Snapshot before recording H2. A single-version profile deliberately
         # narrows ALPN, which the shared native replay comparison accounts for.

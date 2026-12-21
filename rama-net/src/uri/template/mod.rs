@@ -13,7 +13,10 @@ use core::{fmt, ops::Range};
 use crate::std::{borrow::Cow, boxed::Box, string::String, sync::Arc, vec::Vec};
 
 use percent_encoding::{percent_decode, percent_encode};
-use rama_utils::collections::smallvec::SmallVec;
+use rama_utils::{
+    collections::smallvec::SmallVec,
+    str::template::{Segment, segments},
+};
 
 use super::{
     PathMatchOptions, PathPattern, PathRef, QueryRef,
@@ -242,37 +245,27 @@ impl UriTemplate {
         let mut parts = Vec::new();
         let mut names: Vec<Range<u32>> = Vec::new();
         let mut literal_len = 0;
-        let mut literal_start = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'{' => {
-                    if literal_start < i {
-                        parts.push(Part::Literal(range(literal_start, i)));
-                        literal_len += i - literal_start;
-                    }
-                    let close = bytes[i..]
-                        .iter()
-                        .position(|&b| b == b'}')
-                        .map(|p| i + p)
-                        .ok_or(UriTemplateError::UnclosedExpression { offset: i })?;
-                    parts.push(parse_expression(source, i, close, &mut names)?);
-                    i = close + 1;
-                    literal_start = i;
+        for segment in segments(source) {
+            match segment {
+                Ok(Segment::Literal { offset, text }) => {
+                    let end = offset + text.len();
+                    validate_literal(text.as_bytes(), offset)?;
+                    parts.push(Part::Literal(range(offset, end)));
+                    literal_len += text.len();
                 }
-                b'%' => {
-                    if !is_pct_triplet(bytes, i) {
-                        return Err(UriTemplateError::InvalidPercentEncoding { offset: i });
-                    }
-                    i += 3;
+                Ok(Segment::Expression { offset, text }) => {
+                    parts.push(parse_expression(
+                        source,
+                        offset,
+                        offset + text.len() + 1,
+                        &mut names,
+                    )?);
                 }
-                b if is_template_literal_byte(b) => i += 1,
-                _ => return Err(UriTemplateError::InvalidLiteral { offset: i }),
+                Err(offset) if bytes[offset] == b'{' => {
+                    return Err(UriTemplateError::UnclosedExpression { offset });
+                }
+                Err(offset) => return Err(UriTemplateError::InvalidLiteral { offset }),
             }
-        }
-        if literal_start < bytes.len() {
-            parts.push(Part::Literal(range(literal_start, bytes.len())));
-            literal_len += bytes.len() - literal_start;
         }
         Ok(Self(Arc::new(Inner {
             source: source.into(),
@@ -469,6 +462,27 @@ fn is_valid_varname(name: &str) -> bool {
         }
     }
     true
+}
+
+fn validate_literal(mut bytes: &[u8], start: usize) -> Result<(), UriTemplateError> {
+    let end = start + bytes.len();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'%' if is_pct_triplet(bytes, 0) => &bytes[3..],
+            b'%' => {
+                return Err(UriTemplateError::InvalidPercentEncoding {
+                    offset: end - bytes.len(),
+                });
+            }
+            b if is_template_literal_byte(b) => rest,
+            _ => {
+                return Err(UriTemplateError::InvalidLiteral {
+                    offset: end - bytes.len(),
+                });
+            }
+        };
+    }
+    Ok(())
 }
 
 fn is_pct_triplet(bytes: &[u8], i: usize) -> bool {

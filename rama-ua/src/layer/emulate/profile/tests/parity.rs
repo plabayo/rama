@@ -609,7 +609,12 @@ async fn class_hints_select_a_profile_of_their_class_and_never_reach_the_wire() 
                 assert_eq!(Some(wire), selected.user_agent_header.as_deref());
                 let parsed = UserAgent::new(wire.to_owned());
                 if let Some(device) = device {
-                    assert_eq!(parsed.device(), Some(device), "{hint}: {wire}");
+                    // CFNetwork and OkHttp can omit the device from the wire header.
+                    // In that case the authorized capture supplies the platform.
+                    let observed = parsed
+                        .device()
+                        .or_else(|| selected.platform.map(|p| p.device()));
+                    assert_eq!(observed, Some(device), "{hint}: {wire}");
                 }
                 if let Some(platform) = platform {
                     assert_eq!(selected.platform, Some(platform), "{hint}: {wire}");

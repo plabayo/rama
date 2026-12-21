@@ -18,6 +18,7 @@
 //! disruption, harm, or degradation to third-party services.
 
 mod connect;
+pub use crate::profile::model::app::AppIdentity;
 pub use connect::{ProfileEmulateHttpConnectModifier, ProfileEmulateHttpConnectModifierLayer};
 
 mod profile;

@@ -11,6 +11,7 @@ use rama::{
     http::{
         HeaderValue, Version,
         header::COOKIE,
+        headers::{HttpRequestBuilderExt as _, SecFetchDest, SecFetchMode, SecPurpose},
         proto::{
             h2::{PseudoHeader, PseudoHeaderOrder},
             h3::observation::{
@@ -38,28 +39,23 @@ fn initial_request(connection: &Extensions) -> Request<()> {
 
 fn initial_request_with_purpose(
     connection: &Extensions,
-    purpose: Option<&'static str>,
+    purpose: Option<SecPurpose>,
 ) -> Request<()> {
-    let mut input = request("/report?h3_probe=1");
-    *input.version_mut() = Version::HTTP_3;
-    input
-        .headers_mut()
-        .insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
-    input
-        .headers_mut()
-        .insert("sec-fetch-dest", HeaderValue::from_static("document"));
-    input.headers_mut().append(
-        COOKIE,
-        HeaderValue::from_static("rama-storage-auth=private-canary"),
-    );
+    let mut builder = Request::builder()
+        .uri("/report?h3_probe=1")
+        .version(Version::HTTP_3)
+        .header(USER_AGENT, "unknown-client/7")
+        .typed_header(SecFetchMode::Navigate)
+        .typed_header(SecFetchDest::Document)
+        .header(COOKIE, "rama-storage-auth=private-canary");
     if let Some(purpose) = purpose {
-        input
-            .headers_mut()
-            .insert("sec-purpose", HeaderValue::from_static(purpose));
+        builder = builder.typed_header(purpose);
     }
-    input
-        .headers_mut()
-        .insert("x-bootstrap", HeaderValue::from_static("fresh request"));
+    // The encoder binding below references the last field.
+    let input = builder
+        .header("x-bootstrap", "fresh request")
+        .body(())
+        .unwrap();
     input.extensions().insert(
         [
             PseudoHeader::Method,
@@ -131,12 +127,8 @@ pub(super) fn later_request(
     let mut input = initial_request(connection);
     *input.method_mut() = Method::POST;
     *input.uri_mut() = Uri::parse("/api/fetch/number/1").unwrap();
-    input
-        .headers_mut()
-        .insert("sec-fetch-mode", HeaderValue::from_static("same-origin"));
-    input
-        .headers_mut()
-        .insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+    input.headers_mut().typed_insert(SecFetchMode::SameOrigin);
+    input.headers_mut().typed_insert(SecFetchDest::Empty);
     input.headers_mut().remove("x-bootstrap");
     if !authorized {
         input.headers_mut().remove(COOKIE);
@@ -296,7 +288,7 @@ async fn speculative_initial_navigation_keeps_its_bootstrap_but_not_the_navigato
     let connection = Extensions::new();
     connection.insert(CollectionLease::default());
     connection.insert(collector::tests::observed());
-    let mut first = initial_request_with_purpose(&connection, Some("prefetch;prerender"));
+    let mut first = initial_request_with_purpose(&connection, Some(SecPurpose::prerender()));
     *first.uri_mut() = Uri::parse("/").unwrap();
     let native = first
         .extensions()

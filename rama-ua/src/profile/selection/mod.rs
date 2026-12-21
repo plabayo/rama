@@ -53,6 +53,8 @@ pub enum DrawDomain {
     NetworkHints = 6,
     /// Independent connection-scoped reserved identifiers a client generates.
     ReservedIdentifiers = 7,
+    /// Independent choice among equivalent native User-Agent layouts.
+    AppTemplate = 8,
 }
 
 /// Every logical draw is independent of scheduling and other draw consumption.

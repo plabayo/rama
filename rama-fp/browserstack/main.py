@@ -52,6 +52,7 @@ from browser_automation.workflow import (
     run_capture_flow,
     run_ech_capture,
 )
+from plaintext import plaintext_grant
 from matrix import ENTRYPOINTS, desktop_permutations, mobile_configs
 from receipts import (
     checked_partial_protocols,
@@ -266,7 +267,6 @@ def run_session(
     }
     provider.update(userName=username, accessKey=access_key, source="python:rama-fp")
     cookies = {
-        "rama-storage-auth": storage_cookie,
         "source-device-name": capability.get("deviceName", ""),
         "source-os-name": capability.get("os", ""),
         "source-os-version": capability.get("osVersion", ""),
@@ -324,6 +324,8 @@ def run_session(
                 try:
                     stage = "session_identity"
                     receipt["actual"] = identity(driver.capabilities, secrets=secrets)
+                    auth = storage_cookie if secure else plaintext_grant(storage_cookie, origin)
+                    session_cookies = {"rama-storage-auth": auth, **cookies}
                     visits = []
                     unsupported = None
                     for visit in range(2 if origin in REVISITED else 1):
@@ -333,7 +335,7 @@ def run_session(
                             result = run_capture_flow(
                                 driver,
                                 origin,
-                                cookies=None if visit else cookies,
+                                cookies=None if visit else session_cookies,
                                 expected_protocol=protocol,
                                 sites=secure,
                                 new_connections_after=origin in REVISITED and not visit,
@@ -381,7 +383,7 @@ def run_session(
                         stage = "ech_connection"
                         try:
                             receipt["ech"] = run_ech_capture(
-                                driver, ech_origin, cookies=cookies, expected_protocol=protocol
+                                driver, ech_origin, cookies=session_cookies, expected_protocol=protocol
                             )
                         except UnsupportedFlow as error:
                             # One visit to a new origin: a browser may stay on TCP there.

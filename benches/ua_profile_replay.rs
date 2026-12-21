@@ -17,6 +17,7 @@ use rama::{
         layer::emulate::ProfileEmulateLayer,
         profile::{
             model::{
+                app::{AppIdentity, AppTemplate},
                 identity::{ConnectionContext, FlowKey},
                 runtime_hints::RequestInitiator,
                 ua::UserAgentProfile,
@@ -31,6 +32,7 @@ use rama::{
             },
         },
     },
+    utils::str::TextTemplate,
 };
 use std::{
     convert::Infallible,
@@ -322,5 +324,34 @@ fn select_profile(bencher: Bencher<'_, '_>, case: &str) {
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));
         black_box(matches!(polled, Poll::Ready(Ok(_))))
+    });
+}
+
+// Compile outside the measured loop, as the profile loader does.
+const APP_LAYOUT: &str = "{name}/{version} ({package}; build:{build}; iOS 26.5.0) Alamofire/5.12.2";
+
+#[divan::bench(args=[false,true])]
+fn app_template_header(bencher: Bencher, custom: bool) {
+    let t = AppTemplate::try_from(Box::<str>::from(APP_LAYOUT)).unwrap();
+    let identity = custom.then(|| AppIdentity::new("Maps", "2.1").unwrap());
+    let _ = t.header(identity.as_ref()).unwrap();
+    bencher.bench_local(|| t.header(black_box(identity.as_ref())).unwrap());
+}
+
+#[divan::bench]
+fn app_template_reuse(bencher: Bencher) {
+    let template = TextTemplate::try_bind(APP_LAYOUT, |name| {
+        ["name", "version", "package", "build"]
+            .iter()
+            .position(|&key| key == name)
+    })
+    .unwrap();
+    let fields = ["Maps", "2.1", "org.example.maps", "314"];
+    let mut out = String::with_capacity(128);
+    bencher.bench_local(|| {
+        out.clear();
+        let fields = black_box(&fields);
+        template.render_into(&mut out, |&i| fields[i]);
+        black_box(out.as_str());
     });
 }

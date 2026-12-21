@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).parent
-PACKAGE = "org.ramaproxy.fp"
+IDENTITIES = json.loads((ROOT / "../../rama-cli/src/cmd/serve/fp/identities.json").read_text())
+PACKAGE = IDENTITIES[os.getenv("RAMA_PROBE", "primary")]["package"]
 CLIENTS = {"android": ("Dalvik", "OkHttp", "Cronet"), "ios": ("UrlSession", "Alamofire")}
 WS = {"UrlSession", "Alamofire", "OkHttp"}
 SCENARIOS = json.loads((ROOT / "assets/scenarios.json").read_text())
@@ -105,7 +106,7 @@ def local(platform, target, proxy_port=None, *, quic_ca=None):
             "start",
             *(["--activity-multiple-task", "--ez", "quic", "true"] if quic_ca else []),
             "-n",
-            PACKAGE + "/.MainActivity",
+            PACKAGE + "/org.ramaproxy.fp.MainActivity",
             "--es",
             "target",
             target,

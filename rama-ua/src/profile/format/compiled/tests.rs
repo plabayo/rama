@@ -49,7 +49,7 @@ fn legacy_frame(version: u8, set: &WireSet) -> Vec<u8> {
             .map(|profile| WireProfile {
                 format_version: profile.format_version,
                 classifier_revision: profile.classifier_revision,
-                key: profile.key,
+                key: profile.key.into(),
                 current_day: profile.current_day,
                 horizon: profile.horizon,
                 components: profile.components,
@@ -130,9 +130,9 @@ fn legacy_layouts_load_with_unknown_transports_and_recorded_ones_round_trip() {
     let ech = has_paired_ech(profiles).unwrap();
     let legacy = legacy_frame(
         if ech {
-            ECH_FORMAT_VERSION
+            u8::from(FormatVersion::LegacyEch)
         } else {
-            FORMAT_VERSION
+            u8::from(FormatVersion::Legacy)
         },
         &compiled(profiles),
     );
@@ -158,9 +158,9 @@ fn legacy_layouts_load_with_unknown_transports_and_recorded_ones_round_trip() {
     assert_eq!(
         encoded[MAGIC.len()],
         if ech {
-            ECH_TRANSPORT_FORMAT_VERSION
+            u8::from(FormatVersion::TemplatesEch)
         } else {
-            TRANSPORT_FORMAT_VERSION
+            u8::from(FormatVersion::Templates)
         }
     );
     let loaded = decode_compiled_profiles(&encoded).unwrap();
@@ -186,8 +186,8 @@ fn embedded_set_round_trips_exactly() {
     assert!(is_compiled_profile_set(&encoded));
     // Deterministic output: a set in the written layout re-encodes to the same bytes.
     if matches!(
-        EMBEDDED[MAGIC.len()],
-        TRANSPORT_FORMAT_VERSION | ECH_TRANSPORT_FORMAT_VERSION
+        FormatVersion::try_from(EMBEDDED[MAGIC.len()]).unwrap(),
+        FormatVersion::Templates | FormatVersion::TemplatesEch
     ) {
         assert_eq!(encoded, EMBEDDED);
     }
@@ -284,7 +284,7 @@ fn foreign_stale_empty_and_corrupt_sets_are_refused() {
     let current = frame(&set).unwrap();
     assert_eq!(decode_compiled_profiles(&current).unwrap().len(), 1);
     let mut previous = current;
-    previous[MAGIC.len()] = FORMAT_VERSION - 1;
+    previous[MAGIC.len()] = u8::from(FormatVersion::Legacy) - 1;
     assert!(is_compiled_profile_set(&previous));
     let error = decode_compiled_profiles(&previous).unwrap_err();
     assert!(error.to_string().contains("format version"), "{error}");
@@ -308,29 +308,31 @@ fn baseline_sets_refuse_paired_ech_slots() {
     let profiles = decode_compiled_profiles(EMBEDDED).unwrap();
     assert!(has_paired_ech(&profiles).unwrap());
     let encoded = encode_compiled_profiles(&profiles).unwrap();
-    assert_eq!(encoded[MAGIC.len()], ECH_TRANSPORT_FORMAT_VERSION);
+    assert_eq!(encoded[MAGIC.len()], u8::from(FormatVersion::TemplatesEch));
     let mut baseline = encoded.clone();
-    baseline[MAGIC.len()] = TRANSPORT_FORMAT_VERSION;
+    baseline[MAGIC.len()] = u8::from(FormatVersion::Templates);
     let error = decode_compiled_profiles(&baseline).unwrap_err();
     assert!(error.to_string().contains("paired ECH"), "{error}");
     let legacy = legacy_frame(
-        ECH_FORMAT_VERSION,
+        u8::from(FormatVersion::LegacyEch),
         &compiled(&with_transport(&profiles, None)),
     );
     decode_compiled_profiles(&legacy).unwrap();
     let mut baseline = legacy;
-    baseline[MAGIC.len()] = FORMAT_VERSION;
+    baseline[MAGIC.len()] = u8::from(FormatVersion::Legacy);
     let error = decode_compiled_profiles(&baseline).unwrap_err();
     assert!(error.to_string().contains("paired ECH"), "{error}");
 
     let mut unknown = encoded;
-    unknown[MAGIC.len()] = ECH_TRANSPORT_FORMAT_VERSION + 1;
+    unknown[MAGIC.len()] = u8::from(FormatVersion::TemplatesEch) + 1;
     let error = format!("{:?}", decode_compiled_profiles(&unknown).unwrap_err());
     for supported in [
-        FORMAT_VERSION,
-        ECH_FORMAT_VERSION,
-        TRANSPORT_FORMAT_VERSION,
-        ECH_TRANSPORT_FORMAT_VERSION,
+        u8::from(FormatVersion::Legacy),
+        u8::from(FormatVersion::LegacyEch),
+        u8::from(FormatVersion::Transport),
+        u8::from(FormatVersion::TransportEch),
+        u8::from(FormatVersion::Templates),
+        u8::from(FormatVersion::TemplatesEch),
     ] {
         assert!(
             error.contains(&format!("\"supported\": {supported}")),
@@ -343,7 +345,7 @@ fn baseline_sets_refuse_paired_ech_slots() {
 fn sets_without_a_content_size_are_refused() {
     let profiles = decode_compiled_profiles(EMBEDDED).unwrap();
     let mut unsized_frame = MAGIC.to_vec();
-    unsized_frame.push(TRANSPORT_FORMAT_VERSION);
+    unsized_frame.push(u8::from(FormatVersion::Templates));
     let mut encoder = zstd::Encoder::new(&mut unsized_frame, 1).unwrap();
     encoder
         .write_all(&postcard::to_allocvec(&compiled(&profiles[..1])).unwrap())

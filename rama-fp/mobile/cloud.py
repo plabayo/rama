@@ -15,6 +15,9 @@ from run import local, publish
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "browserstack"))
 from matrix import ENTRYPOINTS
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from plaintext import plaintext_grant
+
 
 ORIGIN_ATTEMPTS = 3
 SESSION_ATTEMPTS = 2
@@ -65,19 +68,20 @@ def journey(platform, output, collect, device=None, done=None, failures=None):
         if origin in done:
             continue
         print(platform, device, origin, flush=True)
-        # Only TLS listeners accept site grants. Never send one over plaintext.
-        target = origin + ("?rama-fp-site=" + token if origin.startswith("https:") else "")
         # BrowserStack's plaintext proxy stalls WebSocket upgrades. Run the
         # echoes over WSS there and keep both WS and WSS on direct runners.
         mode = expected if expected in ("h2", "h3") else None
         if device and origin.startswith("http:"):
             mode = "http"
-        if mode:
-            target += "#" + mode
 
         # A device's resolver or radio can miss one origin; only a repeated miss fails it.
         for attempt in range(ORIGIN_ATTEMPTS):
-            receipt = collect(target)
+            if origin.startswith("http:"):
+                short = plaintext_grant(os.environ["RAMA_FP_STORAGE_COOKIE"], origin)
+                target = origin + "?rama-fp-http=" + short
+            else:
+                target = origin + "?rama-fp-site=" + token
+            receipt = collect(target + ("#" + mode if mode else ""))
             protocols = sorted(
                 {row["protocolName"] for row in receipt["results"] if row["protocolName"]}
             )

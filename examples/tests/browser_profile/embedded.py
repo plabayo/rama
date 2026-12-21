@@ -622,7 +622,7 @@ def emulate(args, plan, flow, port, root, mode="forced"):
     verdict["user_agent"] = (echoed.get("ua") or {}).get("user_agent")
     verdict["version"] = http.get("version")
     verdict["method"] = http.get("method")
-    identity_ok = (verdict["user_agent"] == plan["user_agent"]
+    identity_ok = (verdict["user_agent"] in plan.get("wire_agents", [plan["user_agent"]])
                    and verdict["version"] == flow["version"]
                    and verdict["method"] == flow["method"])
     # Echo accepts any recorded shape; the flow's own header list must be sent: the
@@ -697,6 +697,13 @@ def main(argv=None):
         RAMA_TLS_KEY=base64.b64encode(key.read_bytes()).decode(),
         RAMA_TLS_CRT=base64.b64encode(certificate.read_bytes()).decode())
     plans = profile_plans(args.rama)
+    name, version = subprocess.check_output([args.rama, "--version"], text=True).strip().split()[:2]
+    for plan in plans:
+        layouts = plan["key"].get("app_templates", [])
+        plan["wire_agents"] = [
+            layout.format(name=name, version=version, package=name, build=version)
+            for layout in layouts
+        ] or [plan["user_agent"]]
     if args.match:
         plans = [plan for plan in plans if args.match in plan["user_agent"]]
     reports = [dict(plan, results={}) for plan in plans]

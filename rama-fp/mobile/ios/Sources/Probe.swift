@@ -80,6 +80,7 @@ private func send(_ scenario: Scenario, base: URL, native: URLSession, af: Sessi
     var target = URLComponents(url: base, resolvingAgainstBaseURL: false)!
     target.fragment = nil
     target.queryItems?.append(URLQueryItem(name: "rama-fp-platform", value: "ios"))
+    target.queryItems?.append(URLQueryItem(name: "rama-fp-app", value: Bundle.main.bundleIdentifier))
     target.path = scenario.path ?? "/report"
     var request = URLRequest(url: target.url!)
     if base.fragment == "h3" { request.assumesHTTP3Capable = true }

@@ -1,9 +1,14 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application") version "8.9.2"
     id("org.jetbrains.kotlin.android") version "2.1.20"
 }
 
 val sdk = providers.gradleProperty("compileApi").get().toInt()
+
+val identities = JsonSlurper().parse(file("../../../rama-cli/src/cmd/serve/fp/identities.json")) as Map<*, *>
+val probe = identities[providers.environmentVariable("RAMA_PROBE").getOrElse("primary")] as Map<*, *>
 
 android {
     namespace = "org.ramaproxy.fp"
@@ -13,8 +18,9 @@ android {
     defaultConfig {
         minSdk = 26
         targetSdk = sdk
-        versionCode = 1
-        versionName = "1.0"
+        applicationId = probe["package"] as String
+        versionCode = (probe["version_code"] as Number).toInt()
+        versionName = probe["version"] as String
     }
 
     compileOptions {

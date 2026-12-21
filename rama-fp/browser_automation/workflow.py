@@ -761,7 +761,10 @@ def run_capture_flow(
         if cookies:
             open_cookie_origin(driver, origin, timeout)
             for name, value in cookies.items():
-                driver.add_cookie({"name": name, "value": value, "path": "/"})
+                cookie = {"name": name, "value": value, "path": "/"}
+                if name == "rama-storage-auth" and parsed.scheme == "https":
+                    cookie["secure"] = True
+                driver.add_cookie(cookie)
 
         try:
             driver.get(urljoin(origin, report_path))

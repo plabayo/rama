@@ -28,12 +28,13 @@ ios_runtimes() {
 # unrelated app state cannot leak across library versions.
 install_ios() (
     cd ios
+    source identity.sh
     ALAMOFIRE_VERSION=$(jq -er .alamofire <<<"$libraries") xcodegen generate
     xcodebuild -project RamaFP.xcodeproj -scheme RamaFP -sdk iphonesimulator \
         -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
         CODE_SIGNING_ALLOWED=NO
     xcrun simctl bootstatus "$UDID" -b
-    xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/RamaFP.app
+    xcrun simctl install "$UDID" "build/Build/Products/Debug-iphonesimulator/$PROBE_NAME.app"
 )
 
 # Resolve once per run or reproduce the exact versions from an artifact.
@@ -75,6 +76,19 @@ run_rows() (
 
         python3 verify.py "$platform" "$output" --rama "$rama" "$@"
 
+        # A second identity runs only on loopback. Compare the same device and
+        # library row before sending the primary build to any hosted origin.
+        (
+            export RAMA_PROBE=calibration
+            if [[ $platform == ios ]]; then
+                install_ios
+            else
+                gradle -p android assembleDebug
+                adb install -r android/build/outputs/apk/debug/RamaFP-debug.apk
+            fi
+            python3 calibration.py "$platform" "$output" "$rama"
+        )
+
         if [[ -n $storage_cookie ]]; then
             # The Android fixture only permits cleartext on loopback.
             if [[ $platform == android ]]; then
@@ -85,7 +99,9 @@ run_rows() (
         fi
 
         if [[ $platform == ios ]]; then
-            xcrun simctl uninstall "$UDID" org.ramaproxy.fp
+            for package in $(jq -r '.[].package' ../../rama-cli/src/cmd/serve/fp/identities.json); do
+                xcrun simctl uninstall "$UDID" "$package"
+            done
         fi
     done
 )

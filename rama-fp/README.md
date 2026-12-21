@@ -36,6 +36,14 @@ With `uv` installed, run
 `BROWSERSTACK_ACCESS_KEY` and `RAMA_FP_STORAGE_COOKIE` in the environment.
 The nightly job uses this same command and uploads that one receipt directory.
 
+All runners use [five-minute storage grants](./plaintext.py) for plain HTTP.
+Each grant signs the expiry and origin host. The grant may be replayed within that window. HTTP listeners
+reject the long-lived storage cookie and HTTPS site tokens. Browser sessions
+install the grant as the storage cookie on HTTP and mark the long-lived
+cookie Secure on HTTPS. Native apps carry the grant in the query to preserve
+their default request headers. Keep the runner and both HTTP collectors
+(`fp` and `fp-h1`) on the same grant format and keep their clocks in sync.
+
 Each cell records requested and resolved browser identity, its origin, successful
 per-flow protocols and session/quit outcomes. Every HTTPS cell also needs the
 same-site and cross-site flows its report page sends to the `ss.ramaproxy.org` and
