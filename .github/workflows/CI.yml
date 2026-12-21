@@ -330,8 +330,8 @@ jobs:
       group: ${{ matrix.os == 'macos-latest' && (matrix.shard == 'libraries' && 'rama-macos-slot-1' || (github.event_name == 'pull_request' && (needs.meta-lints.outputs.macos_pr_lane == '1' && 'rama-macos-slot-10' || 'rama-macos-slot-2') || 'rama-macos-slot-6')) || matrix.os == 'windows-latest' && format('rama-windows-slot-{0}', matrix.shard == 'libraries' && '6' || '7') || format('rama-linux-core-{0}-{1}', github.run_id, strategy.job-index) }}
       cancel-in-progress: false
       queue: max
-    # Target under an hour without making a cold build fail at that boundary.
-    timeout-minutes: 90
+    # Windows libraries can take 90 minutes before the post-job cache save.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 'libraries' && 120 || 90 }}
     needs:
       - precheck-rust
       - precheck-docs
