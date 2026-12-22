@@ -88,11 +88,13 @@ where
     type Output = S::Output;
     type Error = Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
-        match self.inner.serve(input).await {
-            Ok(resp) => Ok(resp),
-            Err(err) => Err((self.f)(err)),
-        }
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        use crate::futures::FutureExt as _;
+        let f = &self.f;
+        self.inner.serve(input).map(move |result| result.map_err(f))
     }
 }
 

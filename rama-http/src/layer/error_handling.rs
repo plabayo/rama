@@ -159,9 +159,10 @@ where
         &self,
         req: Request<Body>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let error_mapper = &self.error_mapper;
         self.inner.serve(req).map(move |result| match result {
             Ok(response) => Ok(response.into_response()),
-            Err(error) => Ok((self.error_mapper)(error).into_response()),
+            Err(error) => Ok(error_mapper(error).into_response()),
         })
     }
 }

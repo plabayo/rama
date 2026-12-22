@@ -83,14 +83,15 @@ where
         &self,
         input: Input,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let layer = &self.layer;
         self.inner
             .connect(input)
-            .map_ok(
-                |EstablishedClientConnection { input, conn }| EstablishedClientConnection {
+            .map_ok(move |EstablishedClientConnection { input, conn }| {
+                EstablishedClientConnection {
                     input,
-                    conn: self.layer.layer(conn),
-                },
-            )
+                    conn: layer.layer(conn),
+                }
+            })
     }
 }
 

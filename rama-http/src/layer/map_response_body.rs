@@ -202,7 +202,7 @@ where
     ReqBody: Send + 'static,
     ResBody: Send + Sync + 'static,
     NewResBody: Send + Sync + 'static,
-    F: Fn(ResBody) -> NewResBody + Clone + Send + Sync + 'static,
+    F: Fn(ResBody) -> NewResBody + Send + Sync + 'static,
 {
     type Output = Response<NewResBody>;
     type Error = S::Error;
@@ -211,9 +211,10 @@ where
         &self,
         req: Request<ReqBody>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let f = &self.f;
         self.inner
             .serve(req)
-            .map_ok(|response| response.map(self.f.clone()))
+            .map_ok(move |response| response.map(f))
     }
 }
 
@@ -243,7 +244,11 @@ mod tests {
             Ok::<_, Infallible>(Response::new(request.into_body()))
         });
         let baseline = size_of_val(&inner.serve(Request::new([0; kib(4)])));
-        let mapping_state = [0_u8; kib(4)];
+        // The mapper is borrowed on every response, even with non-Clone state.
+        struct MappingState {
+            _data: [u8; kib(4)],
+        }
+        let mapping_state = MappingState { _data: [0; kib(4)] };
         let mapped = MapResponseBody::new(inner, move |body| {
             std::hint::black_box(&mapping_state);
             body
