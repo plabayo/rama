@@ -67,8 +67,16 @@ impl<Body: fmt::Debug> fmt::Debug for SendRequest<Body> {
 /// Internal http sender used to send the actual requests.
 #[derive(ExtensionsRef)]
 pub struct HttpClientService<Body> {
-    pub(super) sender: SendRequest<Body>,
+    // Bound Send and Sync proofs for pools storing a sender with a deeply
+    // nested request body. Allocate once per connection, outside the request path.
+    pub(super) sender: Box<dyn std::borrow::Borrow<SendRequest<Body>> + Send + Sync>,
     pub(super) extensions: Extensions,
+}
+
+impl<Body> HttpClientService<Body> {
+    pub(super) fn sender(&self) -> &SendRequest<Body> {
+        self.sender.as_ref().borrow()
+    }
 }
 
 /// Counts the attempts to send one logical request (all hops a middleware
@@ -163,7 +171,7 @@ where
         req.extensions().insert(Egress(self.extensions.clone()));
 
         // Check if this http connection can actually be used for this request version
-        match (&self.sender, req.version()) {
+        match (self.sender(), req.version()) {
             (SendRequest::Http1(_), Version::HTTP_10 | Version::HTTP_11)
             | (SendRequest::Http2(_), Version::HTTP_2) => (),
             #[cfg(feature = "quic")]
@@ -190,7 +198,7 @@ where
 
         ensure_valid_request_for_version(&mut req)?;
 
-        let resp = match &self.sender {
+        let resp = match self.sender() {
             #[cfg(feature = "quic")]
             SendRequest::Http3(sender) => {
                 let mut sender = sender.clone();
@@ -271,7 +279,7 @@ where
         // RFC 9110 §15.5.20: stop coalescing onto a connection that misdirects; never replay.
         #[cfg(feature = "quic")]
         if resp.status() == StatusCode::MISDIRECTED_REQUEST
-            && matches!(&self.sender, SendRequest::Http3(_))
+            && matches!(self.sender(), SendRequest::Http3(_))
             && self.extensions.contains::<TlsServerAuthenticatedAliases>()
         {
             mark_broken(&self.extensions);
@@ -281,7 +289,7 @@ where
         // additional allocation or observing successful body frames.
         let resp = resp.map(|body| body.map_err(classify_http_error));
 
-        match &self.sender {
+        match self.sender() {
             SendRequest::Http1(_) => {
                 // Evict upgraded h1 connections before the response can release its pool lease.
                 if resp.extensions().contains::<OnUpgrade>()
@@ -395,7 +403,7 @@ fn mark_broken(extensions: &Extensions) {
 }
 
 #[cfg(feature = "quic")]
-impl<Body> HttpClientService<Body> {
+impl<Body: Send + 'static> HttpClientService<Body> {
     /// Build an HTTP/3 service on an established QUIC connection and drive its critical streams.
     pub(super) fn http3(
         input: BoxedQuicConnection,
@@ -439,7 +447,7 @@ impl<Body> HttpClientService<Body> {
             mark_broken(&driver_extensions);
         });
         Ok(Self {
-            sender: SendRequest::Http3(sender),
+            sender: Box::new(SendRequest::Http3(sender)),
             extensions,
         })
     }
@@ -574,7 +582,7 @@ mod tests {
                 extensions.insert(route);
             }
             let service = HttpClientService {
-                sender: SendRequest::Http1(Mutex::new(sender)),
+                sender: Box::new(SendRequest::Http1(Mutex::new(sender))),
                 extensions,
             };
             let request = Request::builder()
@@ -629,7 +637,7 @@ mod tests {
         tokio::spawn(async move { drop(connection.await) });
         (
             HttpClientService {
-                sender: SendRequest::Http1(Mutex::new(sender)),
+                sender: Box::new(SendRequest::Http1(Mutex::new(sender))),
                 extensions: Extensions::new(),
             },
             peer,
@@ -743,7 +751,7 @@ mod tests {
                     .unwrap();
             let connection = tokio::spawn(async move { drop(connection.await) });
             let service = HttpClientService {
-                sender: SendRequest::Http2(sender),
+                sender: Box::new(SendRequest::Http2(sender)),
                 extensions: Extensions::new(),
             };
             let body = if remote_reset {
@@ -835,7 +843,7 @@ mod tests {
             .unwrap();
         let connection = tokio::spawn(async move { drop(connection.await) });
         let service = HttpClientService {
-            sender: SendRequest::Http2(sender),
+            sender: Box::new(SendRequest::Http2(sender)),
             extensions: Extensions::new(),
         };
         let request = Request::builder()

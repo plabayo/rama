@@ -769,7 +769,7 @@ where
             response_limits.apply_h3(&mut config);
             let conn =
                 HttpClientService::http3(quic.connection, config, scope).into_opaque_error()?;
-            if verify_peer && let SendRequest::Http3(sender) = &conn.sender {
+            if verify_peer && let SendRequest::Http3(sender) = conn.sender() {
                 sender.peer_settings().await.into_opaque_error()?;
             }
             Ok(EstablishedClientConnection { input, conn })
@@ -879,7 +879,7 @@ where
             // The pool admits by the streams actually open, as for HTTP/3.
             extensions.insert(sender.connection_admission());
             let svc = HttpClientService {
-                sender: SendRequest::Http2(sender),
+                sender: Box::new(SendRequest::Http2(sender)),
                 extensions,
             };
 
@@ -916,7 +916,7 @@ where
             );
 
             let svc = HttpClientService {
-                sender: SendRequest::Http1(Mutex::new(sender)),
+                sender: Box::new(SendRequest::Http1(Mutex::new(sender))),
                 extensions,
             };
 
@@ -984,7 +984,7 @@ where
 
     extensions.insert(sender.connection_admission());
     let svc = HttpClientService {
-        sender: SendRequest::Http2(sender),
+        sender: Box::new(SendRequest::Http2(sender)),
         extensions,
     };
     Ok((svc, peer_handle))
