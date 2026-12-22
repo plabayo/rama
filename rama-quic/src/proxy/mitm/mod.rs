@@ -10,6 +10,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::{Extensions, ExtensionsRef},
+    futures::FutureExt as _,
     graceful::WeakScope,
     io::{Bridge, DatagramIo, MessageIo, QuicIo},
     telemetry::tracing,
@@ -448,8 +449,14 @@ where
                 // A closed endpoint has nothing left to refuse; the service decides the end.
                 std::future::pending::<Result<S::Output, S::Error>>().await
             };
+            // Keep the application relay out of the demux task's state and
+            // Send proof. This allocates once per established association.
+            let relay = self
+                .inner
+                .serve(Bridge::quic(ingress_handle(ingress), egress_handle(egress)))
+                .boxed();
             let result = tokio::select! {
-                result = self.inner.serve(Bridge::quic(ingress_handle(ingress), egress_handle(egress))) => result,
+                result = relay => result,
                 result = refuse_more => result,
             };
             // The endpoints drive both connections until the inner service is done with them.
