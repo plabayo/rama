@@ -72,7 +72,10 @@ platform and device. Add `-j` or `--json` for JSON output.
 `rama ua view profiles.json` browses captured profiles in a terminal. Use `/`
 to filter, arrow keys to select, Page Up/Down to scroll details, and `q` to quit.
 The overview shows observed protocols, counts, freshness and sampling coverage.
-`--summary` prints a compact list; piped output uses that format automatically.
+`--summary` prints a compact list. Piped output uses that format automatically.
+For profiles with app identity templates, the overview and summary show each
+pattern with its placeholders intact. Press `/` and type a literal fragment
+or a placeholder such as `{package}` to find matching profiles.
 
 Without a path, `rama ua view` reads `RAMA_FP_DATABASE_URL`, as does
 `rama ua export --output profiles.json`. Both read public observations from the
