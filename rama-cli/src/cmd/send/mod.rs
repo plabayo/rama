@@ -23,7 +23,7 @@ pub async fn run(cfg: SendCommand) -> Result<(), BoxError> {
     if cfg.req.replay.is_some() {
         return http::run(cfg, following, false).await;
     }
-    if cfg.http_file
+    if cfg.file.http_file
         && std::iter::once(&cfg.req).chain(&following).any(|r| {
             !parse_user_uri(&r.uri).is_ok_and(|u| u.scheme().is_some_and(Protocol::is_http))
         })
@@ -67,6 +67,48 @@ impl FromStr for EmulationProfiles {
             Self::File(value.into())
         })
     }
+}
+
+#[derive(Debug, Args)]
+struct HttpFileArgs {
+    /// Export portable requests without sending. Sensitive headers are omitted.
+    #[arg(long, conflicts_with = "curl", group = "record_or_export")]
+    http_file: bool,
+
+    /// Write each nonempty request body to a separate file beside --output.
+    #[arg(long, requires = "http_file", requires = "output")]
+    http_write_body_files: bool,
+
+    /// Preserve sensitive headers in --har or --http-file output.
+    #[arg(long, requires = "record_or_export")]
+    preserve_sensitive: bool,
+
+    /// Include an HTTP file request by exact @name or title. Repeatable.
+    /// Combined with --select in file order, without duplicates.
+    #[arg(long, requires = "replay", value_name = "NAME")]
+    select_name: Vec<String>,
+
+    /// Include one-based request numbers or ranges, e.g. 2,5-8. Explicit selection includes disabled requests.
+    #[arg(long, requires = "replay")]
+    select: Option<String>,
+
+    /// Select variables from http-client.env.json and http-client.private.env.json
+    /// beside the HTTP file, or from the supplied --http-env-file paths.
+    #[arg(long, requires = "replay", value_name = "NAME")]
+    http_env: Option<String>,
+
+    /// Replace environment file discovery. Repeat for overrides in order.
+    /// Relative paths start at the current working directory.
+    #[arg(long, requires = "http_env", value_name = "PATH")]
+    http_env_file: Vec<PathBuf>,
+
+    /// Override an HTTP file variable, including environment values. Repeatable.
+    #[arg(long, requires = "replay", value_name = "KEY=VALUE")]
+    http_var: Vec<String>,
+
+    /// Allow a trusted HTTP file to read body files beneath its directory.
+    #[arg(long, requires = "replay")]
+    http_read_body_files: bool,
 }
 
 #[derive(Debug, Args)]
@@ -205,44 +247,8 @@ pub struct SendCommand {
     /// do not send request but instead print equivalent curl command
     curl: bool,
 
-    /// Export portable requests without sending. Sensitive headers are omitted.
-    #[arg(long, conflicts_with = "curl", group = "record_or_export")]
-    http_file: bool,
-
-    /// Write each nonempty request body to a separate file beside --output.
-    #[arg(long, requires = "http_file", requires = "output")]
-    http_write_body_files: bool,
-
-    /// Preserve sensitive headers in --har or --http-file output.
-    #[arg(long, requires = "record_or_export")]
-    preserve_sensitive: bool,
-
-    /// Include an HTTP file request by exact @name or title. Repeatable.
-    /// Combined with --select in file order, without duplicates.
-    #[arg(long, requires = "replay", value_name = "NAME")]
-    select_name: Vec<String>,
-
-    /// Include one-based request numbers or ranges, e.g. 2,5-8. Explicit selection includes disabled requests.
-    #[arg(long, requires = "replay")]
-    select: Option<String>,
-
-    /// Select variables from http-client.env.json and http-client.private.env.json
-    /// beside the HTTP file, or from the supplied --http-env-file paths.
-    #[arg(long, requires = "replay", value_name = "NAME")]
-    http_env: Option<String>,
-
-    /// Replace environment file discovery. Repeat for overrides in order.
-    /// Relative paths start at the current working directory.
-    #[arg(long, requires = "http_env", value_name = "PATH")]
-    http_env_file: Vec<PathBuf>,
-
-    /// Override an HTTP file variable, including environment values. Repeatable.
-    #[arg(long, requires = "replay", value_name = "KEY=VALUE")]
-    http_var: Vec<String>,
-
-    /// Allow a trusted HTTP file to read body files beneath its directory.
-    #[arg(long, requires = "replay")]
-    http_read_body_files: bool,
+    #[command(flatten)]
+    file: HttpFileArgs,
 
     #[arg(long, short = 'o')]
     /// Write output to the given file instead of stdout

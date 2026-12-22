@@ -39,16 +39,28 @@ fn default_is_shared_http_and_socks5_on_loopback_8080() {
     assert_eq!(cli.proxy.body_limit, 0);
     assert_eq!(cli.proxy.capture_total_limit, DEFAULT_CAPTURE_TOTAL_LIMIT);
     assert_eq!(cli.proxy.capture_websocket_messages, 10_000);
-    assert!(cli.proxy.icap.is_none());
-    assert!(cli.proxy.icap_reqmod);
-    assert!(cli.proxy.icap_respmod);
-    assert_eq!(cli.proxy.icap_preview, DEFAULT_ICAP_PREVIEW_BYTES);
-    assert!(!cli.proxy.icap_allow_204);
-    assert!(!cli.proxy.icap_allow_206);
-    assert_eq!(cli.proxy.icap_connections, DEFAULT_ICAP_CONNECTIONS);
-    assert_eq!(cli.proxy.icap_timeout.get(), DEFAULT_ICAP_TIMEOUT_SECS);
-    assert_eq!(cli.proxy.icap_idle_timeout, DEFAULT_ICAP_IDLE_TIMEOUT_SECS);
-    assert!(!cli.proxy.icap_insecure);
+    assert!(cli.proxy.adaptation.icap.is_none());
+    assert!(cli.proxy.adaptation.icap_reqmod);
+    assert!(cli.proxy.adaptation.icap_respmod);
+    assert_eq!(
+        cli.proxy.adaptation.icap_preview,
+        DEFAULT_ICAP_PREVIEW_BYTES
+    );
+    assert!(!cli.proxy.adaptation.icap_allow_204);
+    assert!(!cli.proxy.adaptation.icap_allow_206);
+    assert_eq!(
+        cli.proxy.adaptation.icap_connections,
+        DEFAULT_ICAP_CONNECTIONS
+    );
+    assert_eq!(
+        cli.proxy.adaptation.icap_timeout.get(),
+        DEFAULT_ICAP_TIMEOUT_SECS
+    );
+    assert_eq!(
+        cli.proxy.adaptation.icap_idle_timeout,
+        DEFAULT_ICAP_IDLE_TIMEOUT_SECS
+    );
+    assert!(!cli.proxy.adaptation.icap_insecure);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

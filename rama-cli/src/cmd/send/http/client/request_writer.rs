@@ -186,7 +186,7 @@ pub(in crate::cmd::send::http) async fn export_har(
     mut input: HarStream,
 ) -> Result<(), BoxError> {
     let writer = super::writer::try_new(cfg).await?;
-    let mut encoder = Encoder::new(Vec::new()).with_sensitive_headers(cfg.preserve_sensitive);
+    let mut encoder = Encoder::new(Vec::new()).with_sensitive_headers(cfg.file.preserve_sensitive);
     let mut written = 0usize;
     let mut failed = 0usize;
     while let Some((index, har)) = input.next().await? {
@@ -206,7 +206,7 @@ pub(in crate::cmd::send::http) async fn export_har(
         let body = request.body();
         encoder.get_mut().clear();
         let mut external = None;
-        let result = if cfg.http_write_body_files && !body.is_empty() {
+        let result = if cfg.file.http_write_body_files && !body.is_empty() {
             let output = cfg.output.as_deref().context("missing output file")?;
             let (name, file) = writer.sidecar(output)?;
             external = Some(file);
