@@ -16,6 +16,7 @@ use rama_crypto::hmac::HmacSha2;
 use rama_net::ip::{
     IpProtocol,
     dispatch::{Dispatcher, Input},
+    fragment::{DispatchError, Limits as FragmentLimits, Reassembler},
     io::{PacketMetadata, PacketReceiverOwned, PacketSenderOwned, ReceiveBatch},
 };
 use slab::Slab;
@@ -183,7 +184,10 @@ pub struct Counters {
     pub output_errors: u64,
     pub malformed_ip: u64,
     pub unhandled: u64,
+    /// Fragments received while reassembly is disabled.
     pub fragments: u64,
+    /// IP fragments rejected during reassembly, including budget drops.
+    pub rejected_fragments: u64,
     pub unsupported_chains: u64,
     pub unroutable_quotes: u64,
 }
@@ -574,6 +578,7 @@ impl Stack {
             rx,
             tx,
             dispatch: Dispatcher::default(),
+            fragments: None,
             origin: stack.origin,
             batch: b.max_send_batch.min(MAX_SEND_BATCH),
             receive: BufSlot::new(receive),
@@ -766,6 +771,7 @@ pub struct Driver<R: PacketReceiverOwned> {
     rx: R,
     tx: R::Sender,
     dispatch: Dispatcher,
+    fragments: Option<Box<Reassembler>>,
     origin: Instant,
     batch: usize,
     receive: BufSlot<ReceiveBatch>,
@@ -829,6 +835,15 @@ fn poll_deadline(
 }
 
 impl<R: PacketReceiverOwned> Driver<R> {
+    /// Enable local IP reassembly on this dedicated link. Each driver is a
+    /// separate ingress scope. Route all fragments to the same receive queue.
+    /// The driver silently expires sets. Use the IP API for ICMP generation.
+    #[must_use]
+    pub fn with_ip_reassembly(mut self, limits: FragmentLimits) -> Self {
+        self.fragments = Some(Box::new(Reassembler::new(limits)));
+        self
+    }
+
     fn pump(&mut self) -> Option<Duration> {
         let now = self.origin.elapsed();
         let mut batch = std::mem::take(&mut self.batch_storage);
@@ -1096,7 +1111,20 @@ impl<R: PacketReceiverOwned> Driver<R> {
             if SCOPED && drain == Drain::Complete {
                 break;
             }
-            let deadline = self.pump();
+            let mut deadline = self.pump();
+
+            if let Some(cache) = &mut self.fragments {
+                let now = self.origin.elapsed();
+                for _ in 0..MAX_RECEIVE_BATCH {
+                    if cache.expire_one(now).is_none() {
+                        break;
+                    }
+                }
+                if let Some(d) = cache.deadline() {
+                    deadline = Some(deadline.map_or(d, |old| old.min(d)))
+                }
+            }
+
             let ready_to_close = SCOPED && drain.active() && self.update_drain()?;
             let mut work = None;
             let mut closed = false;
@@ -1131,14 +1159,27 @@ impl<R: PacketReceiverOwned> Driver<R> {
                     let mut table = self.stack.table.lock();
                     let now = self.origin.elapsed();
                     for b in &batch.as_mut()[..n] {
-                        let _result = self.dispatch.dispatch(b, |proto, input| {
+                        let route = |proto, input: Input<'_>| {
                             if proto != IpProtocol::TCP {
                                 return None;
                             }
                             table.receive(now, input, self.stack.default.get(), &mut self.wakes);
                             Some(())
-                        });
+                        };
+
+                        if let Some(cache) = &mut self.fragments {
+                            if let Err(DispatchError::Fragment(_)) =
+                                cache.dispatch(0, now, &mut self.dispatch, b, route)
+                            {
+                                let count = &mut table.counters.rejected_fragments;
+                                *count = count.saturating_add(1);
+                            }
+                        } else {
+                            // Drop only this packet. Publish dispatch counters after the batch.
+                            _ = self.dispatch.dispatch(b, route);
+                        }
                     }
+
                     table.counters.malformed_ip = self.dispatch.malformed;
                     table.counters.unhandled = self.dispatch.unhandled;
                     table.counters.fragments = self.dispatch.needs_reassembly;

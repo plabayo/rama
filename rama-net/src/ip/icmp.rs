@@ -33,6 +33,10 @@ pub enum IcmpErrorKind {
     },
     /// TTL / Hop Limit expired in transit.
     HopLimitExceeded,
+    /// A fragmented datagram expired before completion.
+    ReassemblyTimeout,
+    /// IPv6 Parameter Problem code 3 (RFC 7112 §5).
+    IncompleteHeaderChain,
 }
 
 impl IcmpErrorKind {
@@ -49,6 +53,7 @@ impl IcmpErrorKind {
             (3, 4) => Some(Self::PacketTooBig { mtu }),
             (3, 9 | 10 | 13) => Some(Self::AdministrativelyProhibited),
             (11, 0) => Some(Self::HopLimitExceeded),
+            (11, 1) => Some(Self::ReassemblyTimeout),
             _ => None,
         }
     }
@@ -67,6 +72,8 @@ impl IcmpErrorKind {
             (1, 5) => Some(Self::SourcePolicy),
             (2, 0) => Some(Self::PacketTooBig { mtu }),
             (3, 0) => Some(Self::HopLimitExceeded),
+            (3, 1) => Some(Self::ReassemblyTimeout),
+            (4, 3) => Some(Self::IncompleteHeaderChain),
             _ => None,
         }
     }
@@ -231,6 +238,8 @@ pub fn is_icmp_error(packet: IpPacket<'_>) -> bool {
 /// Replies are at most 576 bytes for IPv4 and 1280 for IPv6; they do not reflect
 /// arbitrary peer-sized payloads. `source` is an address selected by the caller's
 /// routing policy, not automatically the invoking packet's destination.
+/// A reassembly timeout can only quote a received offset-zero fragment
+/// with more fragments expected (RFC 792 and RFC 8200 §4.5).
 pub fn encode_icmp_error(
     invoking: IpPacket<'_>,
     source: IpAddr,
@@ -247,6 +256,16 @@ pub fn encode_icmp_error(
     if destination.is_unspecified() || destination.is_multicast() || is_icmp_error(invoking) {
         return Ok(None);
     }
+
+    let first_fragment = invoking.fragment().is_some_and(|f| f.offset == 0 && f.more);
+    if kind == IcmpErrorKind::ReassemblyTimeout && !first_fragment {
+        return Ok(None);
+    }
+
+    if kind == IcmpErrorKind::IncompleteHeaderChain && (source.is_ipv4() || !first_fragment) {
+        return Err(IpPacketError::Field);
+    }
+
     let too_big = matches!(kind, IcmpErrorKind::PacketTooBig { .. });
     match invoking {
         IpPacket::V4(p) => {
@@ -304,6 +323,14 @@ pub fn encode_icmp_error(
             body[6..8].copy_from_slice(&(mtu as u16).to_be_bytes());
         }
         (true, IcmpErrorKind::HopLimitExceeded) => body[0] = 11,
+        (_, IcmpErrorKind::IncompleteHeaderChain) => {
+            body[0] = 4;
+            body[1] = 3;
+        }
+        (_, IcmpErrorKind::ReassemblyTimeout) => {
+            body[0] = if v4 { 11 } else { 3 };
+            body[1] = 1;
+        }
         (false, IcmpErrorKind::NoRoute) => body[0] = 1,
         (false, IcmpErrorKind::HostUnreachable) => {
             body[0] = 1;

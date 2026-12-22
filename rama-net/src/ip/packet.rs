@@ -876,7 +876,7 @@ pub fn set_traffic_class(bytes: &mut [u8], traffic_class: u8) -> Result<(), IpPa
     Ok(())
 }
 
-fn update_ipv4_checksum(header: &mut [u8]) {
+pub(super) fn update_ipv4_checksum(header: &mut [u8]) {
     header[10..12].fill(0);
     let sum = internet_checksum(header);
     header[10..12].copy_from_slice(&sum.to_be_bytes());

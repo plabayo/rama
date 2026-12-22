@@ -222,3 +222,124 @@ fn owned_buffers_round_trip_without_allocating_after_setup() {
     assert_eq!(allocations, 0, "owned packet traffic allocated after setup");
     assert!(incoming.unwrap().iter().all(|packet| packet.len() == 100));
 }
+
+#[test]
+fn ordinary_ip_reassembly_path_stays_borrowed() {
+    use rama_net::ip::{IpProtocol, Ipv4Header, dispatch::Dispatcher, fragment::Reassembler};
+    let mut cache = Reassembler::default();
+    let mut dispatcher = Dispatcher::default();
+    let mut bytes = [0; 28];
+    Ipv4Header::new(
+        [192, 0, 2, 1].into(),
+        [192, 0, 2, 2].into(),
+        IpProtocol::UDP,
+    )
+    .encode(&[], &[0; 8], &mut bytes)
+    .unwrap();
+    let allocations = measured(|| {
+        for _ in 0..1024 {
+            assert_eq!(
+                cache.dispatch(
+                    0,
+                    std::time::Duration::ZERO,
+                    &mut dispatcher,
+                    std::hint::black_box(&bytes),
+                    |_, _| Some(())
+                ),
+                Ok(Some(()))
+            );
+        }
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn steady_fragment_dispatch_reuses_storage_and_push_only_allocates_the_result() {
+    use rama_net::ip::{
+        IpPacket, IpProtocol, Ipv4Header, Ipv6Header,
+        dispatch::Dispatcher,
+        fragment::{Fragmenter, Reassembler},
+    };
+    use std::{hint::black_box, time::Duration};
+
+    for v6 in [false, true] {
+        let mut wire = [0; 8232];
+        let payload = [42; 8192];
+        let n = if v6 {
+            Ipv6Header::new(
+                "2001:db8::1".parse().unwrap(),
+                "2001:db8::2".parse().unwrap(),
+                IpProtocol::UDP,
+            )
+            .encode(&payload, &mut wire)
+            .unwrap()
+        } else {
+            Ipv4Header::new(
+                [192, 0, 2, 1].into(),
+                [192, 0, 2, 2].into(),
+                IpProtocol::UDP,
+            )
+            .encode(&[], &payload, &mut wire)
+            .unwrap()
+        };
+
+        let mut plan = Fragmenter::new(IpPacket::parse(&wire[..n]).unwrap(), 1500, 7).unwrap();
+        let mut packets = Vec::new();
+        while plan.remaining() > 0 {
+            let mut buf = vec![0; plan.next_len()];
+            plan.write_next(&mut buf).unwrap();
+            packets.push(buf);
+        }
+
+        let mut cache = Reassembler::default();
+        let mut dispatcher = Dispatcher::default();
+        let mut dispatch = || {
+            for (i, b) in packets.iter().enumerate().rev() {
+                let result = cache
+                    .dispatch(
+                        0,
+                        Duration::ZERO,
+                        &mut dispatcher,
+                        black_box(b),
+                        |_, input| {
+                            black_box(input);
+                            Some(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(result.is_some(), i == 0);
+            }
+        };
+
+        dispatch();
+        assert_eq!(
+            measured(|| {
+                for _ in 0..100 {
+                    dispatch();
+                }
+            }),
+            0
+        );
+
+        // The first push completion can take the previous dispatch buffer.
+        let mut push = || {
+            for (i, b) in packets.iter().enumerate() {
+                let result = cache
+                    .push(0, Duration::ZERO, IpPacket::parse(black_box(b)).unwrap())
+                    .unwrap();
+                assert_eq!(result.is_some(), i + 1 == packets.len());
+                black_box(result);
+            }
+        };
+
+        push();
+        assert_eq!(
+            measured(|| {
+                for _ in 0..100 {
+                    push();
+                }
+            }),
+            100
+        );
+    }
+}

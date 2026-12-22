@@ -81,7 +81,7 @@ impl Dispatcher {
         self.route(Ok(packet), route)
     }
 
-    fn route<'a, T>(
+    pub(super) fn route<'a, T>(
         &mut self,
         packet: Result<IpPacket<'a>, IpPacketError>,
         route: impl FnOnce(IpProtocol, Input<'a>) -> Option<T>,

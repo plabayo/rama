@@ -22,6 +22,7 @@
 //! ```
 
 pub mod dispatch;
+pub mod fragment;
 pub mod icmp;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]

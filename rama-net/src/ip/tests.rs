@@ -341,14 +341,14 @@ fn encoded_icmp_errors_classify_as_the_kind_they_carry() {
 /// code, in the report's origin.
 #[test]
 fn unmodelled_icmp_messages_keep_their_type_and_code() {
-    // Echo reply, reassembly time exceeded, parameter problem, protocol unreachable.
-    for (icmp_type, code) in [(0, 0), (11, 1), (12, 0), (3, 2)] {
+    // Echo reply, parameter problem, protocol unreachable.
+    for (icmp_type, code) in [(0, 0), (12, 0), (3, 2)] {
         let report = IcmpErrorReport::icmpv4(icmp_type, code, 0);
         assert_eq!(report.kind(), None);
         assert_eq!(report.origin(), IcmpErrorOrigin::Icmpv4 { icmp_type, code });
     }
-    // Echo reply, reassembly time exceeded, parameter problem, beyond scope of source.
-    for (icmp_type, code) in [(129, 0), (3, 1), (4, 0), (1, 2)] {
+    // Echo reply, parameter problem, beyond scope of source.
+    for (icmp_type, code) in [(129, 0), (4, 0), (1, 2)] {
         let report = IcmpErrorReport::icmpv6(icmp_type, code, 0);
         assert_eq!(report.kind(), None);
         assert_eq!(report.origin(), IcmpErrorOrigin::Icmpv6 { icmp_type, code });

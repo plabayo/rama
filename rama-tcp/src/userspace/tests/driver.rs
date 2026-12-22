@@ -789,3 +789,102 @@ async fn admission_limits_are_independent_and_bad_packets_reserve_nothing() {
         task.await.unwrap().unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn reversed_ip_fragments_reach_tcp_once() {
+    use crate::userspace::Stack;
+    use rama_net::ip::{
+        Ipv4Header,
+        fragment::Fragmenter,
+        io::{PacketReceiver, PacketReceiverExt, PacketSenderExt, memory::linked_pair},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (src, dst) in [
+        ("192.0.2.1:0", "192.0.2.2:7000"),
+        ("[2001:db8::1]:0", "[2001:db8::2]:7000"),
+    ] {
+        let pair = || linked_pair(8.try_into().unwrap(), 1500.try_into().unwrap());
+        let (a, mut left) = pair();
+        let (mut right, b) = pair();
+
+        let (client, tx) = Stack::new(a, Policy::default()).unwrap();
+        let (server, rx) = Stack::new(b, Policy::default()).unwrap();
+        let rx = rx.with_ip_reassembly(Default::default());
+        let dst = dst.parse().unwrap();
+        let mut listener = server.listen(dst, None).unwrap();
+
+        let mut to_client = left.create_sender().unwrap();
+        let mut to_server = right.create_sender().unwrap();
+        let mut count = 0u16;
+
+        let forward = async {
+            let mut buf = [0; 1500];
+            loop {
+                let n = left.recv(&mut buf).await.unwrap().len;
+                if n <= 256 {
+                    to_server.send(&buf[..n]).await.unwrap();
+                    continue;
+                }
+
+                // Model a peer originating a fragmentable IPv4 datagram.
+                // The normal TCP sender always sets DF and segments by MSS.
+                count += 1;
+                let mut original = [0; 1500];
+                let packet = match IpPacket::parse(&buf[..n]).unwrap() {
+                    IpPacket::V4(p) => {
+                        let n = Ipv4Header::new(p.source(), p.destination(), IpProtocol::TCP)
+                            .with_identification(count)
+                            .encode(&[], p.payload(), &mut original)
+                            .unwrap();
+                        IpPacket::parse(&original[..n]).unwrap()
+                    }
+                    p @ IpPacket::V6(_) => p,
+                };
+
+                let mut plan = Fragmenter::new(packet, 256, u32::from(count)).unwrap();
+                let mut parts = Vec::new();
+                while plan.remaining() > 0 {
+                    let mut part = vec![0; plan.next_len()];
+                    plan.write_next(&mut part).unwrap();
+                    parts.push(part);
+                }
+
+                for part in parts.iter().rev() {
+                    to_server.send(part).await.unwrap();
+                }
+            }
+        };
+
+        let reverse = async {
+            let mut buf = [0; 1500];
+            loop {
+                let n = right.recv(&mut buf).await.unwrap().len;
+                to_client.send(&buf[..n]).await.unwrap();
+            }
+        };
+
+        let exchange = async {
+            let (mut writer, mut reader) = tokio::try_join!(
+                client.connect(src.parse().unwrap(), dst, None),
+                listener.accept()
+            )
+            .unwrap();
+            let data: Vec<_> = (0..3001).map(|i| (i % 251) as u8).collect();
+            writer.write_all(&data).await.unwrap();
+            let mut result = vec![0; data.len()];
+            reader.read_exact(&mut result).await.unwrap();
+            assert_eq!(result, data);
+        };
+
+        tokio::select! {
+            r=tx.run()=>panic!("sender stopped {r:?}"),
+            r=rx.run()=>panic!("receiver stopped {r:?}"),
+            _=forward=>unreachable!(),
+            _=reverse=>unreachable!(),
+            r=tokio::time::timeout(T::from_secs(5),exchange)=>r.unwrap(),
+        }
+
+        assert!(count > 0);
+    }
+}

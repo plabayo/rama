@@ -7,11 +7,12 @@ use super::{
 };
 use crate::DatagramError;
 use ahash::HashMap;
-use std::{collections::BTreeMap, time::Duration};
 use std::{
-    hash::BuildHasher,
+    collections::BTreeMap,
+    hash::{BuildHasher, Hash},
     io,
     net::{IpAddr, SocketAddr},
+    time::Duration,
 };
 use tokio::time::Instant;
 
@@ -37,7 +38,7 @@ pub(super) struct Ids {
 }
 
 impl Ids {
-    fn take(&mut self, path: Path, now: Instant) -> Option<u32> {
+    pub(super) fn take(&mut self, path: impl Hash, now: Instant) -> Option<u32> {
         let key = self.hash.hash_one(path);
         let seq = self
             .sequences

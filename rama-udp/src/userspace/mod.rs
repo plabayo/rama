@@ -13,7 +13,14 @@
 //! Set [TransportOptions::fragment] only for a peer known to support FRAG.
 //! Ordinary sends retain the single-packet MTU limit.
 //!
-//! The receiver accepts 64 options through 512 bytes, excluding padding.
+//! For IP fragmentation, enable [Stack::with_ip_reassembly] on the receiving
+//! link. Call [Sender::send_ip_fragmented] for an individual message. IPv4
+//! requires [SendOptions::dont_fragment] set to `Some(false)`. The sender
+//! checks the path MTU and link capacity and queues all fragments together.
+//! The wire checksum covers the original UDP datagram. Reassembly happens
+//! before socket lookup, so incomplete packets never occupy a socket queue.
+//!
+//! The RFC 9868 receiver accepts 64 options through 512 bytes, excluding padding.
 //! Each binding lazily retains up to 64 incomplete datagrams of at most
 //! 64 fragments each. An IPv4 address or IPv6 /64 may hold eight sets. Each piece costs its
 //! data length plus 64 bytes against a separate 1 MiB cap limited by
@@ -31,7 +38,10 @@ use ahash::HashMap;
 use parking_lot::Mutex;
 use rama_net::{
     address::SocketAddress,
-    ip::io::{PacketIoError, PacketReceiverOwned, PacketSenderOwned},
+    ip::{
+        fragment::{Limits as FragmentLimits, Reassembler},
+        io::{PacketIoError, PacketReceiverOwned, PacketSenderOwned},
+    },
 };
 use rama_utils::octets::mib;
 use std::{
@@ -146,6 +156,7 @@ pub struct Stack(Arc<Shared>);
 struct Shared {
     policy: Policy,
     mtu: usize,
+    reassembly: bool,
     entropy: fn() -> (u16, u16),
     state: Mutex<State>,
 }
@@ -155,6 +166,7 @@ struct State {
     sockets: HashMap<SocketAddr, Binding>,
     ports: HashMap<(bool, u16), usize>,
     ids: Identification,
+    ipv6_ids: Option<fragment::Ids>,
     fragment_ids: Option<fragment::Ids>,
     counters: Counters,
     generation: u64,
@@ -202,6 +214,25 @@ impl Stack {
         policy: Policy,
         entropy: fn() -> (u16, u16),
     ) -> Result<(Self, Driver<R>), PacketIoError> {
+        Self::build(endpoint, policy, entropy, None)
+    }
+
+    /// Enable IP reassembly before UDP lookup on this dedicated link.
+    /// Expired sets are silently dropped. Use the IP API for ICMP generation.
+    pub fn with_ip_reassembly<R: PacketReceiverOwned>(
+        endpoint: R,
+        policy: Policy,
+        limits: FragmentLimits,
+    ) -> Result<(Self, Driver<R>), PacketIoError> {
+        Self::build(endpoint, policy, rand::random, Some(limits))
+    }
+
+    fn build<R: PacketReceiverOwned>(
+        endpoint: R,
+        policy: Policy,
+        entropy: fn() -> (u16, u16),
+        limits: Option<FragmentLimits>,
+    ) -> Result<(Self, Driver<R>), PacketIoError> {
         let caps = endpoint.capabilities_owned();
         if !(28..=65575).contains(&caps.max_packet_size)
             || caps.max_receive_batch == 0
@@ -226,11 +257,13 @@ impl Stack {
             policy,
             entropy,
             mtu: caps.max_packet_size.min(tx.max_packet_size),
+            reassembly: limits.is_some(),
             state: Mutex::default(),
         }));
         let driver = Driver {
             stack: stack.clone(),
             receiver: endpoint,
+            fragments: limits.map(|l| Box::new(Reassembler::new(l))),
             sender,
         };
         Ok((stack, driver))
@@ -333,7 +366,7 @@ impl Stack {
         DatagramCapabilities {
             max_payload_ipv4: mtu.saturating_sub(28).min(crate::MAX_UDP_PAYLOAD_IPV4),
             max_payload_ipv6: mtu.saturating_sub(48).min(crate::MAX_UDP_PAYLOAD_IPV6),
-            max_receive_payload: Some(if options.udp_options {
+            max_receive_payload: Some(if options.udp_options || self.0.reassembly {
                 65527
             } else {
                 self.0
@@ -369,6 +402,8 @@ fn wildcard(addr: SocketAddr) -> SocketAddr {
 /// Saturating packet counters. Invalid IP envelopes never reach UDP.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
+    /// IP fragments dropped because reassembly was disabled or rejected them.
+    pub rejected_fragments: u64,
     /// Invalid UDP headers, checksums or scope.
     pub malformed: u64,
     /// Packets rejected by an application option requirement.
