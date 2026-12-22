@@ -99,22 +99,28 @@ where
     type Output = EstablishedClientConnection<S::Connection, Request<Body>>;
     type Error = ConnectionError;
 
-    async fn serve(&self, request: Request<Body>) -> Result<Self::Output, Self::Error> {
-        let connect_request = try_from_http_request(&request)?;
-        // Erase the connector stack here so callers do not have to prove Send
-        // recursively through every layer of the connection future.
-        let EstablishedClientConnection {
-            conn,
-            input: connect_request,
-        } = self.inner.connect(connect_request).boxed().await?;
+    fn serve(
+        &self,
+        request: Request<Body>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        // Construct the erased future before the async block so it never
+        // captures &self and requires a Sync proof for the entire stack.
+        let connecting =
+            try_from_http_request(&request).map(|input| self.inner.connect(input).boxed());
+        async move {
+            let EstablishedClientConnection {
+                conn,
+                input: connect_request,
+            } = connecting?.await?;
 
-        let (mut parts, body) = request.into_parts();
-        parts.extensions = connect_request.extensions;
+            let (mut parts, body) = request.into_parts();
+            parts.extensions = connect_request.extensions;
 
-        Ok(EstablishedClientConnection {
-            conn,
-            input: Request::from_parts(parts, body),
-        })
+            Ok(EstablishedClientConnection {
+                conn,
+                input: Request::from_parts(parts, body),
+            })
+        }
     }
 }
 

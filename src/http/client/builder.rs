@@ -1242,13 +1242,16 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         if let Some(version) = self.version
             && !input.extensions().contains::<TargetHttpVersion>()
         {
             input.extensions().insert(TargetHttpVersion(version));
         }
-        self.inner.serve(input).await
+        self.inner.serve(input)
     }
 }
 
