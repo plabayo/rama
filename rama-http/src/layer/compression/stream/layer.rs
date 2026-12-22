@@ -314,6 +314,9 @@ mod tests {
                 Body::from("a".repeat(4096))
             };
             Ok(Response::builder()
+                .header(crate::header::ETAG, "\"v1\"")
+                .header("content-digest", "test")
+                .header("repr-digest", "test")
                 .header(CONTENT_LENGTH, 4096)
                 .body(body)
                 .unwrap())
@@ -332,7 +335,23 @@ mod tests {
             if get.headers().contains_key(CONTENT_ENCODING) {
                 assert_eq!(get.headers()[VARY], "accept-encoding");
             }
-            for name in [CONTENT_ENCODING, VARY, CONTENT_LENGTH] {
+            if get.status() == crate::StatusCode::OK {
+                let tag = if get.headers().contains_key(CONTENT_ENCODING) {
+                    "W/\"v1\""
+                } else {
+                    "\"v1\""
+                };
+                for name in ["content-digest", "repr-digest"] {
+                    for headers in [head.headers(), get.headers()] {
+                        assert_eq!(
+                            headers.contains_key(name),
+                            !get.headers().contains_key(CONTENT_ENCODING)
+                        );
+                    }
+                }
+                assert_eq!(get.headers()[crate::header::ETAG], tag);
+            }
+            for name in [crate::header::ETAG, CONTENT_ENCODING, VARY, CONTENT_LENGTH] {
                 assert_eq!(
                     head.headers().get(&name),
                     get.headers().get(&name),
@@ -383,17 +402,53 @@ mod tests {
     async fn does_not_compress_304_response() {
         let service =
             StreamCompressionLayer::new().into_layer(service_fn(async |_: Request<Body>| {
-                Ok::<_, Infallible>(Response::builder().status(304).body(Body::empty()).unwrap())
+                let mut tag = crate::HeaderValue::from_static("\"v1\"");
+                tag.set_sensitive(true);
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(304)
+                        .header(crate::header::ETAG, tag)
+                        .header(VARY, "Origin, X-Accept-Encoding")
+                        .header(CONTENT_LENGTH, 4096)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
             }));
-        let req = Request::builder()
-            .header(ACCEPT_ENCODING, "gzip")
-            .body(Body::empty())
-            .unwrap();
-        let res = service.serve(req).await.unwrap();
-        assert!(
-            !res.headers().contains_key(CONTENT_ENCODING),
-            "304 response must not carry Content-Encoding"
-        );
+        for (accept, validators, weak) in [
+            (Some("gzip"), &[][..], true),
+            (Some("gzip"), &["\"v1\""], false),
+            (Some("gzip"), &["\"other\""], true),
+            (Some("gzip"), &["*"], true),
+            (Some("gzip"), &["W/\"v1\""], true),
+            (Some("gzip"), &["\"old\", \"v1\""], false),
+            (Some("gzip"), &["W/\"v1\"", "\"v1\""], false),
+            (Some("identity"), &[], false),
+            (None, &[], false),
+        ] {
+            let mut req = Request::builder();
+            if let Some(value) = accept {
+                req = req.header(ACCEPT_ENCODING, value);
+            }
+            for &value in validators {
+                req = req.header(crate::header::IF_NONE_MATCH, value);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let res = service.serve(req).await.unwrap();
+            assert_eq!(
+                res.headers()[crate::header::ETAG],
+                if weak { "W/\"v1\"" } else { "\"v1\"" }
+            );
+            assert!(res.headers()[crate::header::ETAG].is_sensitive());
+            assert_eq!(res.headers().contains_key(CONTENT_LENGTH), !weak);
+            assert_eq!(
+                res.headers().get_all(VARY).iter().collect::<Vec<_>>(),
+                ["Origin, X-Accept-Encoding", "accept-encoding"]
+            );
+            assert!(
+                !res.headers().contains_key(CONTENT_ENCODING),
+                "304 response must not carry Content-Encoding"
+            );
+        }
     }
 
     // RFC 9110 §15.2: 1xx Informational responses have no body.
@@ -482,6 +537,11 @@ mod tests {
                 Ok::<_, Infallible>(
                     Response::builder()
                         .header(CONTENT_ENCODING, "br")
+                        .header(CONTENT_LENGTH, 14)
+                        .header(crate::header::ETAG, "\"v1\"")
+                        .header("x-keep", "yes")
+                        .header("content-type", "text/plain")
+                        .header("cache-control", "public")
                         .body(Body::from("already brotli"))
                         .unwrap(),
                 )
@@ -502,6 +562,26 @@ mod tests {
             assert_eq!(res.status(), status, "{accept:?}");
             if status == StatusCode::OK {
                 assert_eq!(res.headers()[CONTENT_ENCODING], "br");
+                assert_eq!(
+                    res.into_body().collect().await.unwrap().to_bytes(),
+                    "already brotli"
+                );
+            } else {
+                assert_eq!(res.headers()["x-keep"], "yes");
+                assert_eq!(res.headers()[VARY], "accept-encoding");
+                assert!(!res.headers().contains_key("content-type"));
+                assert!(!res.headers().contains_key("cache-control"));
+                for name in [CONTENT_ENCODING, CONTENT_LENGTH, crate::header::ETAG] {
+                    assert!(!res.headers().contains_key(name));
+                }
+                assert!(
+                    res.into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
             }
         }
     }
