@@ -3,7 +3,10 @@ use crate::client::{
     EmptyDnsResolver,
     resolver::{BoundedDnsResolver, DnsAddresssResolverOverwrite, DnsAnswerLimitReached},
 };
-use rama_core::futures::{FutureExt as _, Stream, stream};
+use rama_core::{
+    error::CauseExt as _,
+    futures::{FutureExt as _, Stream, stream},
+};
 use rama_net::{
     address::Ipv6AddrWithOptZone,
     mode::{ConnectIpMode, DnsResolveIpMode},
@@ -494,4 +497,61 @@ async fn loopback_names_and_ip_literals_ignore_hints_and_dns() {
         assert_eq!(values, [ip]);
     }
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Clone)]
+struct NeverResolver;
+
+impl DnsAddressResolver for NeverResolver {
+    type Error = Infallible;
+
+    fn lookup_ipv4(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv4Addr, Infallible>> + Send + '_ {
+        stream::pending()
+    }
+
+    fn lookup_ipv6(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
+        stream::pending()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeout_ends_the_candidate_stream_with_a_dns_timeout_error() {
+    let source =
+        DnsAddressSource::new(NeverResolver, domain()).with_timeout(Duration::from_secs(5));
+    let extensions = Extensions::new();
+
+    let candidates: Vec<_> = source.endpoints(&extensions, 443).collect().await;
+
+    let [Err(error)] = candidates.as_slice() else {
+        panic!("one timeout error, got {} items", candidates.len());
+    };
+    assert_eq!(
+        error
+            .find_cause::<DnsTimeoutError>()
+            .map(DnsTimeoutError::timeout),
+        Some(Duration::from_secs(5))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_lookup_is_reported_as_a_dns_resolve_error() {
+    let source = DnsAddressSource::new(crate::client::DenyAllDnsResolver, domain());
+    let extensions = Extensions::new();
+
+    let candidates: Vec<_> = source.endpoints(&extensions, 443).collect().await;
+
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.as_ref().is_err_and(|error| error
+                .find_cause::<DnsResolveError>()
+                .is_some_and(|error| error.domain() == &domain())))
+    );
+    assert!(!candidates.is_empty());
 }

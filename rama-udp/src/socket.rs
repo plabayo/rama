@@ -2,14 +2,15 @@ use std::net::SocketAddr;
 
 use crate::packet::resolve_destination_zone;
 use rama_core::{
-    error::{BoxError, ErrorContext as _},
+    error::{BoxError, ErrorContext as _, ErrorExt as _},
     extensions::Extensions,
+    futures::StreamExt as _,
     telemetry::tracing,
 };
 
 use rama_net::{
     address::{HostWithPort, SocketAddress},
-    client::ConnectorTarget,
+    client::{ConnectorTarget, ConnectorTargetStream, NoConnectionCandidates},
     mode::ConnectIpMode,
 };
 
@@ -50,7 +51,7 @@ pub async fn bind_udp_socket_with_connect(
     address: impl Into<ConnectorTarget>,
     extensions: Option<&Extensions>,
 ) -> Result<UdpSocket, BoxError> {
-    let address = udp_connect_target(address, extensions)?;
+    let address = udp_connect_target(address.into(), extensions).await?;
     let address = resolve_destination_zone(address.into(), 0)?.into_std();
     let bind_address = if address.is_ipv4() {
         SocketAddress::default_ipv4(0)
@@ -67,29 +68,66 @@ pub async fn bind_udp_socket_with_connect(
     Ok(socket)
 }
 
-/// The canonical IP peer a UDP socket connects to, validated against the IP connect mode.
-pub(crate) fn udp_connect_target(
-    target: impl Into<ConnectorTarget>,
+/// The IP peer a UDP socket connects to: the target itself, or the first candidate a
+/// [`ConnectorTargetStream`] resolved its name to that the IP connect mode allows.
+///
+/// A named target without candidates is refused: nothing here resolves names.
+pub(crate) async fn udp_connect_target(
+    target: ConnectorTarget,
     extensions: Option<&Extensions>,
 ) -> Result<SocketAddr, BoxError> {
-    let target = target.into();
-    let native = match target {
-        ConnectorTarget::Socket(address) => Some(address),
+    let mode = extensions
+        .and_then(|extensions| extensions.get_ref().copied())
+        .unwrap_or(ConnectIpMode::Dual);
+
+    if let ConnectorTarget::Authority(authority) = &target
+        && !authority.is_ip()
+    {
+        let (extensions, candidates) = extensions
+            .and_then(|extensions| {
+                let candidates = extensions.get_ref::<ConnectorTargetStream>()?;
+                candidates
+                    .matches_target(authority)
+                    .then_some((extensions, candidates))
+            })
+            .context("udp connector target host is not an IP address and was not resolved")
+            .context_field("host", authority.host.clone())?;
+
+        let mut candidates = std::pin::pin!(candidates.endpoints(extensions));
+        let mut refused = None;
+        while let Some(candidate) = candidates.next().await {
+            let candidate = match candidate {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    refused.get_or_insert(error);
+                    continue;
+                }
+            };
+            match mode.validate_ip(candidate.ip_addr()) {
+                Ok(ip) if ip.is_ipv4() == candidate.is_ipv4() => return Ok(candidate.into_std()),
+                Ok(ip) => return Ok((ip, candidate.port()).into()),
+                Err(error) => {
+                    refused.get_or_insert(error.into_box_error());
+                }
+            }
+        }
+        return Err(refused
+            .unwrap_or_else(|| NoConnectionCandidates::new(authority.clone()).into_box_error())
+            .context_field("host", authority.host.clone()));
+    }
+
+    let native = match &target {
+        ConnectorTarget::Socket(address) => Some(*address),
         ConnectorTarget::Authority(_) => None,
     };
     let HostWithPort { host, port } = target.into_authority();
     let ip = host
         .try_as_ip()
         .context("udp connector target host is not an IP address")?;
-
-    let mode = extensions
-        .and_then(|ext| ext.get_ref().copied())
-        .unwrap_or(ConnectIpMode::Dual);
     let ip = mode
         .validate_ip(ip)
         .context_field("host", host)
         .context_field("port", port)?;
-
     Ok(native.map_or_else(
         || (ip, port).into(),
         |address| address.with_ip(ip).into_std(),
@@ -207,6 +245,87 @@ mod tests {
         assert_eq!(
             socket.peer_addr().unwrap(),
             SocketAddr::from(([127, 0, 0, 1], port))
+        );
+    }
+
+    struct FixedEndpoint {
+        domain: rama_net::address::Domain,
+        address: SocketAddress,
+    }
+
+    impl rama_net::client::EndpointCandidates for FixedEndpoint {
+        fn domain(&self) -> &rama_net::address::Domain {
+            &self.domain
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            _: u16,
+        ) -> rama_core::futures::stream::BoxStream<'a, Result<SocketAddress, BoxError>> {
+            rama_core::futures::stream::once(std::future::ready(Ok(self.address))).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_zone_of_the_chosen_candidate_reaches_the_connect() {
+        let zoned: SocketAddress = "[fe80::1%3]:443".parse().unwrap();
+        let domain = rama_net::address::Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), zoned.port());
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FixedEndpoint {
+                domain,
+                address: zoned,
+            },
+        ));
+
+        let address = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap();
+
+        assert!(
+            SocketAddress::from_std(address).eq_exact(&zoned),
+            "{address:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_local_target_without_zone_is_left_to_the_connector() {
+        let unzoned: SocketAddress = "[fe80::1]:443".parse().unwrap();
+
+        let address = udp_connect_target(ConnectorTarget::Socket(unzoned), None)
+            .await
+            .unwrap();
+
+        assert!(
+            SocketAddress::from_std(address).eq_exact(&unzoned),
+            "the connector fills the zone from its interface: {address:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_local_candidate_without_zone_is_left_to_the_connector() {
+        let unzoned: SocketAddress = "[fe80::1]:443".parse().unwrap();
+        let domain = rama_net::address::Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), unzoned.port());
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FixedEndpoint {
+                domain,
+                address: unzoned,
+            },
+        ));
+
+        let address = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap();
+
+        assert!(
+            SocketAddress::from_std(address).eq_exact(&unzoned),
+            "the connector fills the zone from its interface: {address:?}"
         );
     }
 }
