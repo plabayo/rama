@@ -133,7 +133,7 @@ async fn connect_udp_relays_across_http_versions() {
                 open_tunnel(WeakScope::detached(), &address, target, ingress.version())
                     .await
                     .unwrap_or_else(|error| panic!("{case}: {error:?}"));
-            assert_carrier(&socket, ingress);
+            assert_carrier(&socket, ingress).await;
             echo(&mut socket, b"across versions").await;
             echo(&mut socket, &large).await;
 

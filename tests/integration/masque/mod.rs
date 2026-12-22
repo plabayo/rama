@@ -633,11 +633,22 @@ async fn echo(socket: &mut ConnectUdpSocket, payload: &[u8]) {
     assert_eq!(received.as_ref(), payload);
 }
 
-/// The tunnel runs on the named carrier: only native HTTP/3 datagrams limit payloads below
-/// what UDP carries.
-fn assert_carrier(socket: &ConnectUdpSocket, carrier: Carrier) {
+/// A CONNECT response can arrive before the control stream finishes exchanging
+/// SETTINGS. Until then even a native-capable session uses capsules.
+async fn assert_carrier(socket: &ConnectUdpSocket, carrier: Carrier) {
     if carrier == Carrier::Http3Datagram {
-        assert!(socket.max_payload() < 1500, "{carrier:?}: native datagrams");
+        timeout(Duration::from_secs(5), async {
+            while socket.max_payload() == MAX_UDP_PAYLOAD {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("HTTP/3 datagrams negotiated within 5s");
+        let max = socket.max_payload();
+        assert!(
+            (1..1500).contains(&max),
+            "{carrier:?}: native payload limit {max}"
+        );
     } else {
         assert_eq!(
             socket.max_payload(),
@@ -686,10 +697,8 @@ async fn tunnels_relay_udp_on_every_carrier_and_template() {
                 for payload in [&b"hello"[..], b"", &[7; 1000]] {
                     echo(&mut socket, payload).await;
                 }
-                if carrier == Carrier::Http3Datagram {
-                    assert!(socket.max_payload() < 1500, "{label}: native datagrams");
-                } else {
-                    assert_eq!(socket.max_payload(), MAX_UDP_PAYLOAD, "{label}: capsules");
+                assert_carrier(&socket, carrier).await;
+                if carrier != Carrier::Http3Datagram {
                     // Capsules carry what native QUIC datagrams cannot.
                     echo(&mut socket, &[9; 4000]).await;
                 }
@@ -728,7 +737,7 @@ async fn tunnels_share_one_connection_except_on_http1() {
                 let MaybeProxied::Proxied { conn: socket } = conn else {
                     panic!("{carrier:?}: a MASQUE route must tunnel");
                 };
-                assert_carrier(&socket, carrier);
+                assert_carrier(&socket, carrier).await;
                 sockets.push(socket);
             }
             // All tunnels send before any receives, so a misrouted payload would show.
@@ -788,7 +797,7 @@ async fn names_resolve_at_the_proxy() {
             .await
             .unwrap();
             echo(&mut socket, b"by name").await;
-            assert_carrier(&socket, carrier);
+            assert_carrier(&socket, carrier).await;
         }
     })
     .await
@@ -854,7 +863,7 @@ async fn the_policy_sees_the_authenticated_user_on_every_carrier() {
                 .await
                 .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
             echo(&mut socket, b"john").await;
-            assert_carrier(&socket, carrier);
+            assert_carrier(&socket, carrier).await;
 
             let anonymous = proxy_address("h3+udp://", proxy);
             let error = open_tunnel(WeakScope::detached(), &anonymous, target, carrier.version())
@@ -890,7 +899,7 @@ async fn a_tunnel_holds_its_place_until_it_ends_on_every_carrier() {
             let mut first = open_tunnel(WeakScope::detached(), &proxy, target, carrier.version())
                 .await
                 .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
-            assert_carrier(&first, carrier);
+            assert_carrier(&first, carrier).await;
             echo(&mut first, b"first").await;
             assert_eq!(limits.live_tunnels(), 1, "{carrier:?}");
 
@@ -943,7 +952,7 @@ async fn a_silent_target_receives_only_the_first_reply_allowance_on_every_carrie
             let socket = open_tunnel(WeakScope::detached(), &proxy, target, carrier.version())
                 .await
                 .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
-            assert_carrier(&socket, carrier);
+            assert_carrier(&socket, carrier).await;
             let before = received.load(Ordering::SeqCst);
             let mut sender = socket.payload_sender();
             for _ in 0..8 {
@@ -1001,7 +1010,7 @@ async fn a_principals_tunnels_share_its_budget_across_connections_on_every_carri
             let second = open_tunnel(WeakScope::detached(), &proxy, target, carrier.version())
                 .await
                 .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
-            assert_carrier(&first, carrier);
+            assert_carrier(&first, carrier).await;
             for socket in [&first, &second] {
                 let mut sender = socket.payload_sender();
                 for _ in 0..5 {
@@ -1072,7 +1081,7 @@ async fn an_unreachable_target_closes_the_tunnel() {
             )
             .await
             .unwrap();
-            assert_carrier(&socket, carrier);
+            assert_carrier(&socket, carrier).await;
             let mut sender = socket.payload_sender();
             let ended = timeout(Duration::from_secs(10), async {
                 loop {

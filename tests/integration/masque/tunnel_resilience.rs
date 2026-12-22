@@ -108,7 +108,7 @@ async fn tunnel(proxy: &ProxyAddress, target: SocketAddress, carrier: Carrier) -
     let socket = open_tunnel(WeakScope::detached(), proxy, target, carrier.version())
         .await
         .unwrap_or_else(|error| panic!("{carrier:?}: {error}"));
-    assert_carrier(&socket, carrier);
+    assert_carrier(&socket, carrier).await;
     socket
 }
 
@@ -609,6 +609,7 @@ async fn measure(
             let MaybeProxied::Proxied { conn: socket } = conn else {
                 panic!("{carrier:?}: a MASQUE route must tunnel");
             };
+            assert_carrier(&socket, carrier).await;
             sockets.push(socket);
         }
         let flooding = sockets.pop().unwrap();
