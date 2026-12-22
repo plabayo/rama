@@ -1133,7 +1133,7 @@ async fn app_identity_precedence_and_seeded_alternatives() {
             .body(())
             .unwrap()
     };
-    let service = AppIdentity::new("Maps", "2").unwrap();
+    let service = AppIdentity::try_new("Maps", "2").unwrap();
     let layer =
         |profile| ProfileEmulateLayer::new(Arc::new(UserAgentDatabase::from_iter([profile])));
     profile.key.app_templates.clear();
@@ -1172,7 +1172,7 @@ async fn app_identity_precedence_and_seeded_alternatives() {
         let custom = request();
         custom
             .extensions()
-            .insert(AppIdentity::new("Weather", "5").unwrap());
+            .insert(AppIdentity::try_new("Weather", "5").unwrap());
         let emitted = emulate_seeded(layer.clone(), custom, [seed; 32])
             .await
             .unwrap();

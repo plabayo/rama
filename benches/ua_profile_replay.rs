@@ -333,7 +333,7 @@ const APP_LAYOUT: &str = "{name}/{version} ({package}; build:{build}; iOS 26.5.0
 #[divan::bench(args=[false,true])]
 fn app_template_header(bencher: Bencher, custom: bool) {
     let t = AppTemplate::try_from(Box::<str>::from(APP_LAYOUT)).unwrap();
-    let identity = custom.then(|| AppIdentity::new("Maps", "2.1").unwrap());
+    let identity = custom.then(|| AppIdentity::try_new("Maps", "2.1").unwrap());
     let _ = t.header(identity.as_ref()).unwrap();
     bencher.bench_local(|| t.header(black_box(identity.as_ref())).unwrap());
 }
