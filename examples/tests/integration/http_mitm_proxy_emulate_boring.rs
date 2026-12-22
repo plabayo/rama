@@ -7,8 +7,11 @@ use rama::{
     extensions::ExtensionsRef,
     graceful::WeakScope,
     http::{
-        BodyExtractExt, HeaderName, Request, fingerprint::Ja4H, header::USER_AGENT,
-        server::HttpServer, service::web::response::Json,
+        BodyExtractExt, HeaderName, Request, Version,
+        fingerprint::{HttpRequestInput, Ja4H},
+        header::{CONNECTION, USER_AGENT},
+        server::HttpServer,
+        service::web::response::Json,
     },
     net::{address::ProxyAddress, client::ProxyRoute},
     service::service_fn,
@@ -24,6 +27,33 @@ use rama::{
 };
 
 use serde_json::{Value, json};
+
+// A proxy terminates the incoming hop. A captured HTTP/1.1 Connection
+// slot (e.g. Dalvik's keep-alive) is request-owned and may be absent on
+// egress. Still require the recorded method, version and remaining header order.
+fn matches_without_connection(database: &UserAgentDatabase, ua: &str, actual: &Ja4H) -> bool {
+    database
+        .iter()
+        .filter(|profile| {
+            profile.ua_str() == Some(ua)
+                || profile
+                    .key
+                    .app_templates
+                    .iter()
+                    .any(|template| template.header(None).is_ok_and(|value| value == ua))
+        })
+        .flat_map(|profile| profile.recorded_request_headers())
+        .any(|mut recorded| {
+            recorded.version == Version::HTTP_11
+                && recorded.headers.remove(CONNECTION).is_some()
+                && Ja4H::compute(HttpRequestInput {
+                    header_map: recorded.headers,
+                    http_method: recorded.method,
+                    version: recorded.version,
+                })
+                .is_ok_and(|expected| expected.matches_client_shape(actual))
+        })
+}
 
 #[tokio::test]
 #[ignore = "spawns example processes"]
@@ -68,9 +98,13 @@ async fn test_http_mitm_proxy_emulate() {
                     let ja4_matches = profile.zip(ja4.as_ref()).is_some_and(|(profile, ja4)| {
                         profile.tls.iter().any(|tls| tls.ja4.as_ref() == Some(ja4))
                     });
-                    let ja4h_matches = profile
-                        .zip(ja4h.as_ref())
-                        .is_some_and(|(profile, ja4h)| profile.matching_http(ja4h).is_some());
+                    let ja4h_matches = profile.zip(ja4h.as_ref()).is_some_and(|(profile, ja4h)| {
+                        profile.matching_http(ja4h).is_some()
+                            || (!req.headers().contains_key(CONNECTION)
+                                && user_agent.as_deref().is_some_and(|ua| {
+                                    matches_without_connection(&database, ua, ja4h)
+                                }))
+                    });
                     Ok(Json(json!({
                         "header_names": header_names,
                         "user_agent": user_agent,
@@ -130,6 +164,14 @@ async fn test_http_mitm_proxy_emulate() {
 
     let firefox = observe("john-ua_firefox").await;
     let chrome = observe("john-ua_chrome-ua_macos").await;
+    let dalvik = observe("john-ua_dalvik").await;
+    assert!(
+        dalvik["user_agent"]
+            .as_str()
+            .unwrap()
+            .starts_with("Dalvik/"),
+        "{dalvik}"
+    );
     observe("john").await;
 
     let user_agent = |observed: &Value| observed["user_agent"].as_str().unwrap().to_owned();
