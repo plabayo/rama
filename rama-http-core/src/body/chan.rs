@@ -312,16 +312,32 @@ mod tests {
         drop(tx);
         assert_eq!(count(), 0);
 
+        // A task can move while waiting for capacity. Only its latest
+        // registration should be notified, even with a full slot.
+        let stale = Arc::new(CountWakes(AtomicUsize::new(0)));
+        let old = Waker::from(stale.clone());
+        let old_cx = Context::from_waker(&old);
+        let (mut tx, rx) = channel(false);
+        tx.try_send_data(Bytes::from_static(b"queued")).unwrap();
+        assert!(tx.poll_ready(&old_cx).is_pending());
+        assert!(tx.poll_ready(&cx).is_pending());
+        drop(rx);
+        assert_eq!(count(), 1);
+        assert!(matches!(tx.poll_ready(&cx), Poll::Ready(Err(_))));
+
         // An open peer is still woken to observe the close.
         let (mut tx, rx) = channel(true);
         assert!(tx.poll_ready(&cx).is_pending());
         drop(rx);
-        assert_eq!(count(), 1);
+        assert_eq!(count(), 2);
         drop(tx);
 
         let (tx, mut rx) = channel(false);
+        assert!(rx.poll_next(&old_cx).is_pending());
         assert!(rx.poll_next(&cx).is_pending());
         drop(tx);
-        assert_eq!(count(), 2);
+        assert_eq!(count(), 3);
+        assert_eq!(stale.0.load(Ordering::Relaxed), 0);
+        assert!(matches!(rx.poll_next(&cx), Poll::Ready(None)));
     }
 }

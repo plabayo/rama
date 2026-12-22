@@ -2351,18 +2351,30 @@ mod tests {
     }
 
     #[test]
-    fn h3_requests_use_extended_connect_without_a_key() {
-        let handshake = WebSocketRequestBuilder::new_h3("wss://example.test/chat")
+    fn handshake_fields_follow_the_http_version() {
+        let uri = "wss://example.test/chat";
+        let upgrade = WebSocketRequestBuilder::new_h1(uri)
             .build_handshake()
             .unwrap();
-        assert_eq!(handshake.request.method(), Method::CONNECT);
-        assert_eq!(handshake.request.version(), Version::HTTP_3);
-        assert!(handshake.key.is_none());
-        assert!(!handshake.request.headers().contains_key(header::UPGRADE));
-        assert_eq!(
-            handshake.request.extensions().get_ref::<Protocol>(),
-            Some(&Protocol::WEBSOCKET)
-        );
+        assert_eq!(upgrade.request.method(), Method::GET);
+        assert!(upgrade.key.is_some());
+        assert!(upgrade.request.headers().contains_key(header::UPGRADE));
+        for (version, builder) in [
+            (Version::HTTP_2, WebSocketRequestBuilder::new_h2(uri)),
+            (Version::HTTP_3, WebSocketRequestBuilder::new_h3(uri)),
+        ] {
+            let handshake = builder.build_handshake().unwrap();
+            assert_eq!(handshake.request.version(), version);
+            assert!(!handshake.request.headers().contains_key(header::CONNECTION));
+            assert_eq!(handshake.request.method(), Method::CONNECT);
+
+            assert!(handshake.key.is_none());
+            assert!(!handshake.request.headers().contains_key(header::UPGRADE));
+            assert_eq!(
+                handshake.request.extensions().get_ref::<Protocol>(),
+                Some(&Protocol::WEBSOCKET)
+            );
+        }
     }
 
     /// Validate an (h2) server handshake response carrying `server_raw` against
