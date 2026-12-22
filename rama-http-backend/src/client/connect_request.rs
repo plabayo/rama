@@ -2,6 +2,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _},
     extensions::ExtensionsRef,
+    futures::FutureExt as _,
 };
 use rama_http::utils::{request_adaptable_upgrade, request_signals_upgrade};
 use rama_http_types::{Request, Version, proto::ext::Protocol as ConnectProtocol};
@@ -100,10 +101,12 @@ where
 
     async fn serve(&self, request: Request<Body>) -> Result<Self::Output, Self::Error> {
         let connect_request = try_from_http_request(&request)?;
+        // Erase the connector stack here so callers do not have to prove Send
+        // recursively through every layer of the connection future.
         let EstablishedClientConnection {
             conn,
             input: connect_request,
-        } = self.inner.connect(connect_request).await?;
+        } = self.inner.connect(connect_request).boxed().await?;
 
         let (mut parts, body) = request.into_parts();
         parts.extensions = connect_request.extensions;
