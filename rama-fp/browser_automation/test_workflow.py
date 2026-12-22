@@ -98,6 +98,17 @@ class CookieOriginTests(unittest.TestCase):
         workflow.open_cookie_origin(driver, "http://fp.example/")
         driver.get.assert_called_once()
 
+    def test_storage_cookie_is_secure_only_on_tls_origins(self):
+        for scheme in ("http", "https"):
+            driver = Mock()
+            origin = f"{scheme}://fp.example/"
+            driver.execute_script.return_value = origin
+            driver.add_cookie.side_effect = RuntimeError("installed")
+            with self.assertRaisesRegex(RuntimeError, "installed"):
+                workflow.run_capture_flow(driver, origin, cookies={"rama-storage-auth": "fixture"})
+            cookie = driver.add_cookie.call_args.args[0]
+            self.assertEqual(cookie.get("secure", False), scheme == "https")
+
     def test_foreign_document_is_rejected(self):
         driver = Mock()
         driver.execute_script.return_value = "https://foreign.example/consent"

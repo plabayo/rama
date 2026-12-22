@@ -28,8 +28,17 @@ pub struct SelectedUserAgentProfile {
 
 impl From<&UserAgentProfile> for SelectedUserAgentProfile {
     fn from(profile: &UserAgentProfile) -> Self {
+        Self::with_header(profile, profile.ua_str().map(Into::into))
+    }
+}
+
+impl SelectedUserAgentProfile {
+    pub(super) fn with_header(
+        profile: &UserAgentProfile,
+        user_agent_header: Option<ArcStr>,
+    ) -> Self {
         Self {
-            user_agent_header: profile.ua_str().map(Into::into),
+            user_agent_header,
             ua_kind: profile.ua_kind,
             ua_version: profile.ua_version,
             platform: profile.platform,

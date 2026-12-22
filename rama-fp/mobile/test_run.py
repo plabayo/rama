@@ -1,6 +1,12 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
+import cloud
 from cloud import h3_outcome
+from plaintext import plaintext_grant
 from run import CLIENTS, SCENARIOS, WS, validate
 from versions import releases
 
@@ -24,6 +30,41 @@ def receipt(platform):
 
 
 class TestMobile(unittest.TestCase):
+    @patch("time.time", return_value=1800000000)
+    def test_runner_matches_collector_grants(self, _time):
+        expected = "AAAAAGtJ0yxR7w8B5vcTq96bEuPrhhGVgLhhxn_NZEcX4DFmD3OAog"
+        self.assertEqual(plaintext_grant("fixture", "http://fp.ramaproxy.org/"), expected)
+        self.assertNotEqual(plaintext_grant("fixture", "http://h1.fp.ramaproxy.org/"), expected)
+        for secret, origin in [("", "http://fp.example"), ("fixture", "https://fp.example"), ("fixture", "http:///")]:
+            with self.assertRaises(ValueError):
+                plaintext_grant(secret, origin)
+
+    @patch.dict(cloud.os.environ, {"RAMA_FP_STORAGE_COOKIE": "fixture"})
+    @patch.object(cloud, "grant", return_value="site-token")
+    @patch.object(cloud, "publish")
+    def test_direct_and_remote_mobile_grants(self, publish, _grant):
+        for platform in CLIENTS:
+            for device in (None, ("phone", "version")):
+                targets = []
+                def collect(target):
+                    targets.append(target)
+                    return receipt(platform)
+                with TemporaryDirectory() as output:
+                    cloud.journey(platform, Path(output), collect, device)
+                self.assertEqual(len(targets), len(cloud.ENTRYPOINTS))
+                for target in targets:
+                    self.assertNotIn("fixture", target)
+                    url = urlsplit(target)
+                    params = parse_qs(url.query)
+                    if url.scheme == "https":
+                        self.assertEqual(params, {"rama-fp-site": ["site-token"]})
+                    else:
+                        self.assertEqual(set(params), {"rama-fp-http"})
+                        self.assertEqual(len(params["rama-fp-http"][0]), 54)
+                        self.assertEqual(url.fragment, "http" if device else "")
+                for call in publish.call_args_list:
+                    self.assertFalse(urlsplit(call.args[1]).query)
+
     def test_latest_stable_patch_per_line(self):
         tags = ["5.9.4", "5.10.1", "5.9.10", "6.0.0-rc.1", "5.10.0", "4.12.0"]
         self.assertEqual(releases(tags), ["5.10.1", "5.9.10", "4.12.0"])
@@ -76,3 +117,30 @@ class TestMobile(unittest.TestCase):
         self.assertEqual(h3_outcome(data), "partial")
         with self.assertRaises(ValueError):
             validate("android", data, "h3")
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_paired_products(self):
+        from calibration import templates, IDENTITIES
+
+        def headers(app):
+            return {
+                "Cronet": "{package}/{version_code} (Android 17; Cronet/143)".format(**app),
+                "UrlSession": "{name}/{build} CFNetwork/1 Darwin/2".format(**app),
+                "Alamofire": "{name}/{version} ({package}; build:{build}; iOS 18) Alamofire/5".format(**app),
+                "OkHttp": "okhttp/5",
+            }
+
+        primary = headers(IDENTITIES["primary"])
+        second = headers(IDENTITIES["calibration"])
+        result = templates(primary, second)
+        self.assertEqual(result["Cronet"], "{name}/{version} (Android 17; Cronet/143)")
+        self.assertNotIn("OkHttp", result)
+        for extra in ("x", IDENTITIES["primary"]["build"], IDENTITIES["calibration"]["name"]):
+            with self.assertRaises(ValueError):
+                templates(primary, dict(second, UrlSession=second["UrlSession"] + extra))
+        with self.assertRaises(ValueError):
+            templates(
+                dict(primary, Cronet="x" + primary["Cronet"]),
+                dict(second, Cronet="x" + second["Cronet"]),
+            )

@@ -47,6 +47,8 @@ use super::{
     worker::{CollectionQueue, CollectionReservation},
 };
 
+mod app;
+
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,7 @@ struct PreparedRequest {
     day: u32,
     request: ProfileCapture,
     platform_hint: Option<PlatformKind>,
+    probe: bool,
     timer: Option<PreparationTimer>,
 }
 
@@ -234,6 +237,7 @@ where
                     let intent = Arc::new(CaptureIntent(Mutex::new(Some(PreparedRequest {
                         reservation,
                         day,
+                        probe: app::is_primary(request.uri()),
                         platform_hint: platform_hint(request.uri(), &captured.profile),
                         request: captured,
                         timer: None,
@@ -345,6 +349,7 @@ pub(super) fn submit(ext: &Extensions, h3: Option<&Http3Info>) {
         day,
         mut request,
         platform_hint,
+        probe,
         timer: _timer,
     } = prepared;
     // Authentication runs after safe preparation. Bind the hint before
@@ -353,6 +358,10 @@ pub(super) fn submit(ext: &Extensions, h3: Option<&Http3Info>) {
     if authorized && let Some(platform) = platform_hint {
         request.profile.platform = Some(platform);
         request.profile.device = Some(platform.device());
+    }
+    if authorized && probe && !app::bind(&mut request.profile) {
+        reservation.reject_capture();
+        return;
     }
     let owner = match request
         .profile

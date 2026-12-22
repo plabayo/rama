@@ -172,12 +172,17 @@ python3 rama-fp/mobile/run.py ios https://fp.example.org ios.json \
 Export with `rama ua export --output profiles.json` on the collector host.
 The nightly jobs use the [same public origins](../browserstack/matrix.py)
 on real phones, Android emulators and iOS simulators. The runner obtains a
-short-lived site grant with `RAMA_FP_STORAGE_COOKIE` for authorized HTTPS
-captures. Each probe supplies `rama-fp-platform` in the query so a library
-such as OkHttp can keep its default headers. An authorized hint only fills
-an unknown, compatible platform. Cleartext requests are public. Keep credentials out of the apps.
-Only set the cookie for `matrix.sh` when you intend to collect public profiles
-after the isolated replay checks.
+short-lived site grant over HTTPS. For HTTP it signs a separate five-minute
+grant for each host immediately before each attempt. Only the
+runner needs `RAMA_FP_STORAGE_COOKIE`. The app sends the grant and
+`rama-fp-platform` in the query so libraries such as OkHttp retain their default
+headers. An authorized hint only fills an unknown, compatible platform.
+Without a valid grant the HTTP observations stay in the public partition.
+
+Only set the cookie for `matrix.sh` when you intend to collect against the
+hosted origins after the isolated replay checks. The isolated fixture exports
+`mobile-http.json` before TLS and verifies plaintext HTTP/1.1 methods for
+every client, including WebSocket upgrades where supported.
 
 The `mobile-browserstack` artifact records each build's libraries, requested
 phone, actual OS and per-request protocols. The H2 origin runs every client
@@ -214,3 +219,23 @@ gh workflow run browser-fingerprinting.yml --ref main -f only=mobile-browserstac
 The test apps use Alamofire (MIT), OkHttp, Okio, Kotlin, JetBrains annotations,
 AndroidX, Guava ListenableFuture and jsr305 (Apache-2.0), Protobuf Java Lite
 (BSD-3-Clause) and [Cronet with bundled notices](https://storage.googleapis.com/chromium-cronet/android/143.0.7445.0/Release/cronet/LICENSE).
+
+### Application products
+
+The [probe manifest](../../rama-cli/src/cmd/serve/fp/identities.json) supplies both builds and the collector.
+The native SDK constructs its own User-Agent. Hosted reports identify the installed package in
+the query. The collector checks authorization and the complete expected product before storing
+a template with the original header. A second local build changes all app fields on the same
+device and library row. The matrix rejects differences in the remaining text and publishes
+the paired layouts in `app-templates.json`. The second build never uploads observations.
+
+All products use `{name}` and `{version}`. An extra bundle identifier or build number uses
+`{package}` or `{build}`. The probe may report a package as its name and a numeric build as its
+version. To reproduce such a product pass those two values directly. OkHttp and Dalvik
+retain their literal values because the probes supply no app fields.
+
+Use `rama::ua::layer::emulate::AppIdentity::new("Maps", "2.1")?` with
+`ProfileEmulateLayer::with_app_identity` or insert it into request extensions to override the
+layer. Optional `with_package` and `with_build` default to the name and version.
+Without an identity the layer uses Rama’s configured HTTP product. Each template is compiled
+once and replay selects among alternatives using the request seed.

@@ -26,7 +26,7 @@ internal fun collect(context: Context, base: URL, proxyPort: Int, quic: Boolean)
     }
     // A fragment selects the strict transport for a cloud journey. It stays off the wire.
     val strict = base.ref
-    val query = base.query?.let { "?$it&rama-fp-platform=android" }.orEmpty()
+    val query = base.query?.let { "?$it&rama-fp-platform=android&rama-fp-app=${context.packageName}" }.orEmpty()
     val results = JSONArray()
     val workers = Executors.newFixedThreadPool(2)
     val callbacks = Executors.newSingleThreadExecutor()

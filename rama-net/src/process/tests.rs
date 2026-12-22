@@ -7,6 +7,43 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A process snapshot can miss a newly bound socket under concurrent socket
+// churn. Require all endpoints in one snapshot, never a union of partial reads.
+// Check exclusions and duplicate entries on every attempt.
+fn assert_owned_endpoints(
+    expected: &[(TransportProtocol, SocketAddr)],
+    excluded: &[ProcessSocket],
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let sockets = listening_sockets(std::process::id())?;
+        assert!(
+            sockets.windows(2).all(|pair| pair[0] < pair[1]),
+            "unordered or duplicate sockets: {sockets:?}"
+        );
+        for socket in excluded {
+            assert!(
+                !sockets.contains(socket),
+                "unexpected {socket:?}: {sockets:?}"
+            );
+        }
+        let missing = expected.iter().find(|&&(protocol, local_addr)| {
+            !sockets.contains(&ProcessSocket {
+                protocol,
+                local_addr,
+            })
+        });
+        let Some(missing) = missing else {
+            return Ok(());
+        };
+        assert!(
+            Instant::now() < deadline,
+            "missing {missing:?}, expected {expected:?}, found {sockets:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn reports_owned_endpoints_and_excludes_tcp_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -15,23 +52,21 @@ fn reports_owned_endpoints_and_excludes_tcp_connections() {
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (_accepted, _) = listener.accept().unwrap();
 
-    let sockets = listening_sockets(std::process::id()).unwrap();
-    let expected = ProcessSocket {
-        protocol: TransportProtocol::Tcp,
-        local_addr: duplicate.local_addr().unwrap(),
-    };
     assert_eq!(
-        sockets.iter().filter(|socket| **socket == expected).count(),
-        1
+        listener.local_addr().unwrap(),
+        duplicate.local_addr().unwrap()
     );
-    assert!(sockets.contains(&ProcessSocket {
-        protocol: TransportProtocol::Udp,
-        local_addr: udp.local_addr().unwrap()
-    }));
-    assert!(!sockets.contains(&ProcessSocket {
-        protocol: TransportProtocol::Tcp,
-        local_addr: client.local_addr().unwrap()
-    }));
+    assert_owned_endpoints(
+        &[
+            (TransportProtocol::Tcp, duplicate.local_addr().unwrap()),
+            (TransportProtocol::Udp, udp.local_addr().unwrap()),
+        ],
+        &[ProcessSocket {
+            protocol: TransportProtocol::Tcp,
+            local_addr: client.local_addr().unwrap(),
+        }],
+    )
+    .unwrap();
     assert_eq!(
         listening_sockets(0).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
@@ -55,21 +90,16 @@ fn reports_wildcard_listeners_and_connected_udp_endpoints() {
         udp4.local_addr().unwrap()
     };
 
-    let sockets = listening_sockets(std::process::id()).unwrap();
-    for (protocol, local_addr) in [
-        (TransportProtocol::Tcp, tcp4.local_addr().unwrap()),
-        (TransportProtocol::Tcp, tcp6.local_addr().unwrap()),
-        (TransportProtocol::Udp, udp4_addr),
-        (TransportProtocol::Udp, udp6.local_addr().unwrap()),
-    ] {
-        assert!(
-            sockets.contains(&ProcessSocket {
-                protocol,
-                local_addr
-            }),
-            "missing {protocol:?} endpoint {local_addr}: {sockets:?}"
-        );
-    }
+    assert_owned_endpoints(
+        &[
+            (TransportProtocol::Tcp, tcp4.local_addr().unwrap()),
+            (TransportProtocol::Tcp, tcp6.local_addr().unwrap()),
+            (TransportProtocol::Udp, udp4_addr),
+            (TransportProtocol::Udp, udp6.local_addr().unwrap()),
+        ],
+        &[],
+    )
+    .unwrap();
 }
 
 pub(super) struct ChildGuard(pub(super) Child);

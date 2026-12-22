@@ -1,0 +1,16 @@
+{
+  "primary": {
+    "name": "RamaProbeQ7VXK9",
+    "package": "org.ramaproxy.fp.k9vqx7",
+    "version": "62793.58437.61982",
+    "version_code": 2098674139,
+    "build": "59483.63729.58216"
+  },
+  "calibration": {
+    "name": "RamaProbeJ4ZNT8",
+    "package": "org.ramaproxy.fp.t8nzj4",
+    "version": "61384.59742.63815",
+    "version_code": 2089751363,
+    "build": "58371.62948.59623"
+  }
+}

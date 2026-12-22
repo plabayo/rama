@@ -173,6 +173,13 @@ pub(super) struct SiteGrant {
     pub(super) origin: Box<str>,
 }
 
+pub(super) fn storage_key(secret: &str) -> HmacSha2 {
+    // HKDF-Extract with a zero salt (RFC 5869 §2.2) turns the secret into a key.
+    let mut key = [0; MAC_BYTES];
+    HmacSha2::new_256(&[0; MAC_BYTES]).sign(secret.as_bytes(), &mut key);
+    HmacSha2::new_256(&key)
+}
+
 impl SiteTokens {
     pub(super) fn new(storage_secret: Option<&str>) -> Result<Self, BoxError> {
         let Some(secret) = storage_secret else {
@@ -181,11 +188,8 @@ impl SiteTokens {
                 authorizes: false,
             });
         };
-        // HKDF-Extract with a zero salt (RFC 5869 §2.2) turns the secret into a key.
-        let mut key = [0; MAC_BYTES];
-        HmacSha2::new_256(&[0; MAC_BYTES]).sign(secret.as_bytes(), &mut key);
         Ok(Self {
-            key: HmacSha2::new_256(&key),
+            key: storage_key(secret),
             authorizes: true,
         })
     }

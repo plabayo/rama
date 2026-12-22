@@ -6,6 +6,7 @@ use super::super::super::{
     StorageAuthLayer,
     collection::CollectionLayer,
     data::{self, DataSource},
+    plaintext,
     state::State,
 };
 use super::super::Storage;
@@ -449,7 +450,13 @@ async fn real_auth_layer_runs_after_safe_capture_and_each_intent_submits_once() 
     );
     let connection = Extensions::new();
     connection.insert(CollectionLease::default());
-    let mut input = request("/report?rama-fp-platform=android");
+    let token = plaintext::test_grant("private-canary", "fp.example");
+    let mut input = request(&format!(
+        "/report?rama-fp-http={token}&rama-fp-platform=android"
+    ));
+    input
+        .headers_mut()
+        .insert("host", HeaderValue::from_static("fp.example"));
     input
         .headers_mut()
         .insert(USER_AGENT, HeaderValue::from_static("okhttp/5.3.2"));
@@ -1278,7 +1285,8 @@ async fn storage_auth_rejects_empty_or_incorrect_cookies() {
         .into_layer(service_fn(|request: Request<()>| async {
             Ok::<_, Infallible>(request)
         }));
-        let mut input = request("/report");
+        let mut input = Request::builder().uri("/report").body(()).unwrap();
+        input.extensions().insert(SecureTransport::default());
         input.headers_mut().insert(
             COOKIE,
             HeaderValue::try_from(format!("rama-storage-auth={supplied}")).unwrap(),

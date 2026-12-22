@@ -15,12 +15,16 @@ targets:
     dependencies:
       - package: Alamofire
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: org.ramaproxy.fp
-      MARKETING_VERSION: 1.0
-      CURRENT_PROJECT_VERSION: 1
+      PRODUCT_NAME: ${PROBE_NAME}
+      PRODUCT_BUNDLE_IDENTIFIER: ${PROBE_PACKAGE}
+      MARKETING_VERSION: "${PROBE_VERSION}"
+      CURRENT_PROJECT_VERSION: "${PROBE_BUILD}"
     info:
       path: Generated/Info.plist
       properties:
+        CFBundleName: "$(PRODUCT_NAME)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

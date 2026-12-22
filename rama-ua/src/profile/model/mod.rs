@@ -4,6 +4,7 @@
 //! describe where an observation applies. [`UserAgentProfile`](crate::profile::model::ua::UserAgentProfile) is the catalogue
 //! entry shared by configuration-based profiles and analyzed captures.
 
+pub mod app;
 pub mod identity;
 
 pub mod time;

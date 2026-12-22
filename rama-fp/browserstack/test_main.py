@@ -246,7 +246,9 @@ class NightlyTests(unittest.TestCase):
     def test_plaintext_cells_send_no_site_flows(self):
         requested = []
 
-        def journey(_driver, _origin, *, sites, **_kwargs):
+        def journey(_driver, _origin, *, sites, cookies, **_kwargs):
+            self.assertNotEqual(cookies["rama-storage-auth"], self.storage_cookie)
+            self.assertEqual(len(cookies["rama-storage-auth"]), 54)
             requested.append(sites)
             return SimpleNamespace(protocols=self.completed.protocols, site_protocols=None)
 

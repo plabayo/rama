@@ -36,3 +36,8 @@ pub const NATIVE_NEWLINE: &str = "\n";
 #[cfg(target_os = "windows")]
 #[cfg_attr(docsrs, doc(cfg(target_os = "windows")))]
 pub const NATIVE_NEWLINE: &str = "\r\n";
+
+/// Parsed text templates and shared brace scanning.
+pub mod template;
+#[doc(inline)]
+pub use template::TextTemplate;

@@ -1,3 +1,7 @@
+use crate::profile::{
+    model::app::AppIdentity,
+    selection::{DrawDomain, ProfileDraw, ProfileDrawContext},
+};
 use std::sync::Arc;
 
 use rama_core::{
@@ -125,6 +129,7 @@ pub struct ProfileEmulateLayer<P = Arc<UserAgentDatabase>> {
 
 #[derive(Debug, Clone, Default)]
 struct EmulateConfig {
+    app_identity: Option<AppIdentity>,
     selector: ProfileSelector,
     seed: Option<ProfileSeed>,
     connection_key: Option<DrawKey>,
@@ -142,6 +147,14 @@ impl<P> ProfileEmulateLayer<P> {
         Self {
             source,
             config: EmulateConfig::default(),
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Set the product for templated native profiles. A request AppIdentity overrides it.
+        pub fn app_identity(mut self, identity: AppIdentity) -> Self {
+            self.config.app_identity = Some(identity);
+            self
         }
     }
 
@@ -414,14 +427,49 @@ impl<S, P: ProfileSource> ProfileEmulateService<S, P> {
             user_agent.platform = ?selected.profile().platform,
             "captured profile selected for emulation"
         );
-        req.extensions()
-            .insert(SelectedUserAgentProfile::from(selected.profile()));
+        let templates = &selected.profile().key.app_templates;
+        let published = if let Some(first) = templates.first() {
+            let template = if templates.len() == 1 {
+                first
+            } else {
+                let mut draw = ProfileDraw::new(
+                    seed,
+                    ProfileDrawContext {
+                        profile: selected.profile_id(),
+                        scope: selected.profile_id(),
+                        analysis_revision:
+                            crate::profile::analysis::profile::PROFILE_CLASSIFIER_REVISION,
+                        domain: DrawDomain::AppTemplate,
+                        key: request_key,
+                        slot: 0,
+                    },
+                );
+                &templates[draw.index(
+                    std::num::NonZeroU64::new(templates.len() as u64)
+                        .unwrap_or(std::num::NonZeroU64::MIN),
+                ) as usize]
+            };
+            let (text, rendered) = template.render(
+                req.extensions()
+                    .get_ref::<AppIdentity>()
+                    .or(config.app_identity.as_ref()),
+            )?;
+            req.extensions().insert(RenderedUserAgent(rendered));
+            SelectedUserAgentProfile::with_header(selected.profile(), Some(text))
+        } else {
+            SelectedUserAgentProfile::from(selected.profile())
+        };
+        req.extensions().insert(published);
         selected
             .emulation_context(seed, connection_key, request_key)
             .publish(req.extensions());
         Ok(())
     }
 }
+
+#[derive(Debug, Clone, Extension)]
+#[extension(tags(ua, http))]
+struct RenderedUserAgent(HeaderValue);
 
 /// Caller header names to emit first, in this order.
 #[derive(Debug, Clone, Extension)]
@@ -648,6 +696,12 @@ fn replay_request<Body>(
         None => selected.replay_request(&original)?,
     };
     if let Some(headers) = &mut replayed.headers {
+        if !selected_profile.profile().key.app_templates.is_empty()
+            && let Some(value) = req.extensions().get_ref::<RenderedUserAgent>()
+            && let Some(header) = headers.get_mut(USER_AGENT)
+        {
+            *header = value.0.clone();
+        }
         preserve::keep_caller_fields(req.extensions(), &original, headers, &mut replayed.report);
     }
     let mut report = connection_extensions

@@ -10,7 +10,11 @@ use crate::{UserAgentKind, profile::selection::database::UserAgentDatabase};
 
 /// Recorded fingerprints per User-Agent of one database, each computed on first use.
 #[derive(Debug)]
-pub struct RecordedFingerprintCache(BTreeMap<Box<str>, OnceLock<Option<RecordedFingerprints>>>);
+pub struct RecordedFingerprintCache {
+    recorded: BTreeMap<Box<str>, OnceLock<Option<RecordedFingerprints>>>,
+    // Only unambiguous default products may name a captured profile.
+    defaults: BTreeMap<Box<str>, Option<Box<str>>>,
+}
 
 /// Fingerprints of every variant recorded for one User-Agent.
 #[derive(Debug)]
@@ -38,20 +42,41 @@ pub struct RecordedTlsFingerprint {
 impl RecordedFingerprintCache {
     #[must_use]
     pub fn new(database: &UserAgentDatabase) -> Self {
-        Self(
-            database
+        let mut defaults = BTreeMap::<Box<str>, Option<Box<str>>>::new();
+        for profile in database.iter() {
+            let Some(raw) = profile.ua_str() else {
+                continue;
+            };
+            for template in &profile.key.app_templates {
+                if let Ok((text, _)) = template.render(None) {
+                    defaults
+                        .entry(text.as_str().into())
+                        .and_modify(|stored| {
+                            if stored.as_deref() != Some(raw) {
+                                *stored = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(raw.into()));
+                }
+            }
+        }
+        Self {
+            recorded: database
                 .iter_ua_str()
                 .map(|ua| (ua.into(), OnceLock::new()))
                 .collect(),
-        )
+            defaults,
+        }
     }
 
     /// Fingerprints recorded for `ua`; `database` must be the one this cache was built from.
     #[must_use]
     pub fn get(&self, database: &UserAgentDatabase, ua: &str) -> Option<&RecordedFingerprints> {
-        self.0
-            .get(ua)?
-            .get_or_init(|| RecordedFingerprints::compute(database, ua))
+        let (key, slot) = self.recorded.get_key_value(ua).or_else(|| {
+            self.recorded
+                .get_key_value(self.defaults.get(ua)?.as_deref()?)
+        })?;
+        slot.get_or_init(|| RecordedFingerprints::compute(database, key))
             .as_ref()
     }
 }

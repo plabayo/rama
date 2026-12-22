@@ -12,7 +12,7 @@ ca=$2
 
 # Start the app without a target so its private mount namespace exists
 # before Cronet initializes. Force-stopping it drops both mounts.
-adb shell am start -W -n "$package/.MainActivity"
+adb shell am start -W -n "$package/org.ramaproxy.fp.MainActivity"
 pid=$(adb shell pidof "$package")
 [[ $pid =~ ^[0-9]+$ ]]
 digest=$(openssl x509 -in "$ca" -subject_hash_old -noout)
