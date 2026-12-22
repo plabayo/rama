@@ -320,3 +320,52 @@ fn many_small_frames(bencher: divan::Bencher, case: SmallFrames) {
             )
         });
 }
+
+// Isolate response negotiation and metadata handling from codec throughput.
+#[divan::bench(args = ["gzip", "identity", "reject", "revalidate", "tagged", "head", "head_tagged", "conditional", "weak", "list"])]
+fn response_headers(bencher: divan::Bencher, case: &'static str) {
+    let service = StreamCompression::new(service_fn(move |_: Request| async move {
+        let mut response = Response::builder();
+        if matches!(case, "revalidate" | "weak") {
+            response = response.status(304);
+        }
+        if matches!(
+            case,
+            "tagged" | "revalidate" | "head_tagged" | "conditional" | "weak"
+        ) {
+            response = response.header(header::ETAG, "\"version\"");
+        }
+        Ok::<_, Infallible>(
+            response
+                .body(Body::from(
+                    "a text response long enough to qualify for compression",
+                ))
+                .expect("response"),
+        )
+    }));
+    let accept = match case {
+        "identity" => "identity",
+        "list" => "gzip, deflate",
+        "reject" => "*;q=0",
+        _ => "gzip",
+    };
+    bencher.bench_local(|| {
+        let request = Request::builder();
+        let request = match case {
+            "conditional" => request.header(header::IF_NONE_MATCH, "\"other\""),
+            "revalidate" => request.header(header::IF_NONE_MATCH, "\"version\""),
+            "weak" => request.header(header::IF_NONE_MATCH, "W/\"version\""),
+            _ => request,
+        };
+        let request = request
+            .method(if case.starts_with("head") {
+                "HEAD"
+            } else {
+                "GET"
+            })
+            .header(header::ACCEPT_ENCODING, accept)
+            .body(Body::empty())
+            .expect("request");
+        block_on(service.serve(request)).expect("response")
+    });
+}
