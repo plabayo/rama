@@ -147,7 +147,13 @@ impl<S> Layer<S> for HttpConnectRequestAdapterLayer {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{
+        convert::Infallible,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use rama_core::{
         ServiceInput,
@@ -200,11 +206,6 @@ mod tests {
 
     #[test]
     fn dropping_an_unpolled_request_skips_connection_setup() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
         let called = Arc::new(AtomicBool::new(false));
         let probe = called.clone();
         let adapter = HttpConnectRequestAdapter::new(service_fn(move |input: ConnectRequest| {

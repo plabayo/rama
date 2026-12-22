@@ -1,4 +1,6 @@
-use rama_core::{error::extra::OpaqueError, graceful::WeakScope, layer::MapInput};
+use rama_core::{
+    error::extra::OpaqueError, futures::FutureExt as _, graceful::WeakScope, layer::MapInput,
+};
 
 use super::{
     HttpConnectRequestAdapter, HttpConnector, HttpPooledConnector, HttpPooledConnectorConfig,
@@ -1307,7 +1309,6 @@ impl<S: Service<Input>, Input> Service<Input> for ForwardConnection<S> {
         &self,
         input: Input,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
-        use rama_core::futures::FutureExt as _;
         self.0.as_ref().borrow().serve(input).boxed()
     }
 }

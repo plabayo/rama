@@ -1,4 +1,4 @@
-use crate::{Layer, Service, extensions::ExtensionsRef};
+use crate::{Layer, Service, extensions::ExtensionsRef, futures::FutureExt as _};
 use core::fmt;
 use rama_utils::macros::define_inner_service_accessors;
 
@@ -68,7 +68,6 @@ where
         &self,
         input: Input,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
-        use crate::futures::FutureExt as _;
         let f = &self.f;
         self.inner.serve(input).map(move |result| result.map(f))
     }
