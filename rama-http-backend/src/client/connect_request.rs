@@ -103,15 +103,15 @@ where
         &self,
         request: Request<Body>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
-        // Construct the erased future before the async block so it never
-        // captures &self and requires a Sync proof for the entire stack.
-        let connecting =
-            try_from_http_request(&request).map(|input| self.inner.connect(input).boxed());
+        // Erase the borrow so Send does not require proving Sync through the
+        // entire connector stack. Defer request conversion and boxing until poll.
+        let inner: &(dyn std::borrow::Borrow<S> + Sync) = &self.inner;
         async move {
+            let input = try_from_http_request(&request)?;
             let EstablishedClientConnection {
                 conn,
                 input: connect_request,
-            } = connecting?.await?;
+            } = inner.borrow().connect(input).boxed().await?;
 
             let (mut parts, body) = request.into_parts();
             parts.extensions = connect_request.extensions;
@@ -196,6 +196,27 @@ mod tests {
                 assert_eq!(request.version(), ingress);
             }
         }
+    }
+
+    #[test]
+    fn dropping_an_unpolled_request_skips_connection_setup() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let called = Arc::new(AtomicBool::new(false));
+        let probe = called.clone();
+        let adapter = HttpConnectRequestAdapter::new(service_fn(move |input: ConnectRequest| {
+            probe.store(true, Ordering::Relaxed);
+            std::future::ready(Ok::<_, Infallible>(EstablishedClientConnection {
+                input,
+                conn: ServiceInput::new(()),
+            }))
+        }));
+        let request = Request::get("https://example.com/").body(()).unwrap();
+        drop(adapter.serve(request));
+        assert!(!called.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
