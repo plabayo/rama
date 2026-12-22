@@ -76,8 +76,8 @@
 //! ```
 //!
 
-use crate::HeaderMap;
 use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
+use crate::{HeaderMap, header};
 
 pub mod predicate;
 pub mod stream;
@@ -96,6 +96,19 @@ pub use self::{
 };
 #[doc(inline)]
 pub use crate::layer::util::compression::CompressionLevel;
+
+fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
+    if headers.is_empty()
+        || !headers.get_all(header::VARY).iter().any(|value| {
+            value.as_bytes().split(|&b| b == b',').any(|token| {
+                let token = token.trim_ascii();
+                token == b"*" || token.eq_ignore_ascii_case(b"accept-encoding")
+            })
+        })
+    {
+        headers.append(header::VARY, header::ACCEPT_ENCODING.into());
+    }
+}
 
 /// Whether a client that sent `Accept-Encoding` refuses the coding `headers` already carry
 /// (RFC 9110 §12.5.3). A coding the layer does not support is not judged.
@@ -138,6 +151,22 @@ mod tests {
     use std::io::Read;
     use std::sync::{Arc, RwLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn vary_matches_complete_tokens_across_field_lines() {
+        for (value, count) in [
+            ("*", 2),
+            ("Accept-Encoding, Cookie", 2),
+            ("X-Accept-Encoding", 3),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(VARY, HeaderValue::from_static("Origin"));
+            headers.append(VARY, HeaderValue::from_static(value));
+            super::ensure_vary_accept_encoding(&mut headers);
+            super::ensure_vary_accept_encoding(&mut headers);
+            assert_eq!(headers.get_all(VARY).iter().count(), count, "{value}");
+        }
+    }
 
     // Compression filter allows every other request to be compressed
     #[derive(Clone)]
@@ -953,6 +982,9 @@ mod tests {
                 };
                 let get = svc.serve(request(Method::GET)).await.unwrap();
                 let head = svc.serve(request(Method::HEAD)).await.unwrap();
+                if get.headers().contains_key(CONTENT_ENCODING) {
+                    assert_eq!(get.headers()[VARY], "accept-encoding");
+                }
                 let case = format!("size {size}, accept {accept:?}");
                 assert_eq!(head.status(), get.status(), "{case}");
                 for name in [CONTENT_ENCODING, VARY, CONTENT_TYPE] {

@@ -329,6 +329,9 @@ mod tests {
             };
             let get = service.serve(request(Method::GET)).await.unwrap();
             let head = service.serve(request(Method::HEAD)).await.unwrap();
+            if get.headers().contains_key(CONTENT_ENCODING) {
+                assert_eq!(get.headers()[VARY], "accept-encoding");
+            }
             for name in [CONTENT_ENCODING, VARY, CONTENT_LENGTH] {
                 assert_eq!(
                     head.headers().get(&name),

@@ -7,7 +7,7 @@ use super::CompressionBody;
 use super::CompressionLevel;
 use super::body::BodyInner;
 use super::predicate::{DefaultPredicate, Predicate, PreferredEncoding, should_compress_as_get};
-use super::refuses_present_coding;
+use super::{ensure_vary_accept_encoding, refuses_present_coding};
 use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
 use crate::layer::remove_header::remove_payload_metadata_headers;
 use crate::layer::util::compression::WrapBody;
@@ -19,7 +19,6 @@ use rama_http_types::HeaderValue;
 use rama_http_types::Method;
 use rama_http_types::StreamingBody;
 use rama_utils::macros::define_inner_service_accessors;
-use rama_utils::str::submatch_ignore_ascii_case;
 
 /// Compress response bodies of the underlying service.
 ///
@@ -353,16 +352,4 @@ fn negotiate_response_encoding(
     }
 
     preferences.preferred()
-}
-
-/// Appends `Vary: accept-encoding` unless an equivalent value is already present.
-fn ensure_vary_accept_encoding(headers: &mut rama_http_types::HeaderMap) {
-    if !headers.get_all(header::VARY).iter().any(|value| {
-        submatch_ignore_ascii_case(
-            value.as_bytes(),
-            header::ACCEPT_ENCODING.as_str().as_bytes(),
-        )
-    }) {
-        headers.append(header::VARY, header::ACCEPT_ENCODING.into());
-    }
 }
