@@ -13,7 +13,6 @@ use crate::{
     http::{Body as ResponseBody, Request, Response, StreamingBody},
     net::client::{
         ConnectRequest, ConnectorService, EstablishedClientConnection, EstablishedProxyRoute,
-        ProxyDialer,
     },
     service::BoxService,
     tcp::client::service::TcpConnector,
@@ -59,7 +58,7 @@ pub mod builder;
 pub use builder::EasyHttpConnectorBuilder;
 
 mod proxy_connector;
-use proxy_connector::DefaultProxyHttpConnector;
+use proxy_connector::DefaultProxyForwardMethod;
 #[doc(inline)]
 pub use proxy_connector::{
     DefaultProxyConnector, MaybeForwardedConnection, MaybeForwardedConnector, NoProxyConnection,
@@ -167,9 +166,9 @@ pub type DefaultHttpWebClient<Body = crate::http::Body> = EasyHttpWebClient<
     (),
 >;
 
-type DefaultForwardConnection<Body> = <proxy::HttpForwardProxyConnector<
-    ProxyDialer<DefaultProxyHttpConnector<TcpConnector, Body>>,
-> as ConnectorService<ConnectRequest>>::Connection;
+type DefaultForwardConnection<Body> = builder::ForwardConnection<
+    <DefaultProxyForwardMethod<TcpConnector, Body> as ConnectorService<ConnectRequest>>::Connection,
+>;
 
 /// A blocking HTTP(S) client using Rama's default pooled web connector stack.
 pub type BlockingHttpWebClient = BlockingHttpClient<DefaultHttpWebClient>;
@@ -529,7 +528,7 @@ mod tests {
         client::{
             ConnectRequest, ConnectionError, ConnectionErrorDomain, ConnectionErrorKind,
             ConnectorService, ConnectorTarget, EstablishedProxyRoute, PlaintextProxyOnly,
-            ProxyRoute, ProxyRouteFailureCache, ProxyRouteFailureCacheConfig,
+            ProxyDialer, ProxyRoute, ProxyRouteFailureCache, ProxyRouteFailureCacheConfig,
             ProxyRouteFailureCacheScope, ProxyRoutes,
         },
         http::TargetHttpVersion,

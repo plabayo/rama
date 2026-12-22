@@ -103,7 +103,7 @@ where
         let EstablishedClientConnection {
             conn,
             input: connect_request,
-        } = Box::pin(self.inner.connect(connect_request)).await?;
+        } = self.inner.connect(connect_request).await?;
 
         let (mut parts, body) = request.into_parts();
         parts.extensions = connect_request.extensions;

@@ -79,6 +79,7 @@ use rama_core::{
     Fork as _, Layer, Service,
     error::{BoxError, BoxErrorExt as _},
     extensions::ExtensionsRef,
+    futures::FutureExt as _,
     telemetry::tracing,
 };
 use rama_http_types::{
@@ -604,8 +605,10 @@ where
         } else {
             deadline
         };
+        // Erase the route and pool future at the attempt boundary. This keeps
+        // nested proxy stacks out of the selector's state and Send proof.
         let Some(attempt_deadline) = attempt_deadline else {
-            return self.inner.connect(input).await;
+            return self.inner.connect(input).boxed().await;
         };
         if Instant::now() >= attempt_deadline {
             let error = BoxError::from_static_str("HTTP service connection budget exhausted");
@@ -616,7 +619,8 @@ where
             });
         }
 
-        let result = tokio::time::timeout_at(attempt_deadline, self.inner.connect(input)).await;
+        let result =
+            tokio::time::timeout_at(attempt_deadline, self.inner.connect(input).boxed()).await;
         // An address race may still be pending after one address rejected TLS.
         // Cancellation must not turn that rejection into an availability failure.
         let rejected = state.as_ref().and_then(|state| state.failure_kind());

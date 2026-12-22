@@ -9,6 +9,7 @@ use super::{ConnectionError, ConnectionErrorKind};
 
 use rama_core::error::BoxError;
 use rama_core::extensions::{Extension, Extensions, ExtensionsRef};
+use rama_core::futures::FutureExt as _;
 use rama_core::telemetry::tracing::trace;
 use rama_core::{Layer, Service};
 use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
@@ -326,9 +327,10 @@ where
                     trace!(
                         "pooled connector: no connection (w/ conn id: {conn_id:?}) found, received permit to create a new one"
                     );
-                    // Boxed so that a deep connector does not grow every future wrapping the pool.
+                    // Erase the dial future on misses to bound both the checkout future's
+                    // size and the depth of Send proofs in downstream service stacks.
                     let EstablishedClientConnection { input, conn } =
-                        match Box::pin(self.inner.connect(input)).await {
+                        match self.inner.connect(input).boxed().await {
                             Ok(established) => established,
                             Err(error) => {
                                 pool.abandon(permit, &error);
