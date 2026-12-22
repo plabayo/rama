@@ -323,6 +323,7 @@ mod tests {
         assert!(tx.poll_ready(&cx).is_pending());
         drop(rx);
         assert_eq!(count(), 1);
+        assert_eq!(stale.0.load(Ordering::Relaxed), 0);
         assert!(matches!(tx.poll_ready(&cx), Poll::Ready(Err(_))));
 
         // An open peer is still woken to observe the close.

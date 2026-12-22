@@ -1540,13 +1540,17 @@ mod test {
         let (resume, paused) = tokio::sync::oneshot::channel::<()>();
         let mut first = Bytes::from(body);
         let rest = first.split_off(160);
+        let pending = rama_core::futures::stream::once(async move {
+            paused.await.unwrap();
+            let chunks = rest
+                .chunks(16)
+                .map(Bytes::copy_from_slice)
+                .collect::<Vec<_>>();
+            rama_core::futures::stream::iter(chunks.into_iter().map(Ok))
+        });
         let mut mp = Multipart::from_stream_with_config(
-            rama_core::futures::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(
-                rama_core::futures::stream::once(async move {
-                    paused.await.unwrap();
-                    Ok(rest)
-                }),
-            ),
+            rama_core::futures::stream::once(async move { Ok::<_, std::io::Error>(first) })
+                .chain(pending.flatten()),
             BOUNDARY,
             None,
         );

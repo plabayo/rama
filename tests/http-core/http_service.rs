@@ -2487,7 +2487,7 @@ async fn check_http3_busy_peer_credit(early_response: bool) {
     };
     // No yield between completing the first response and checking out again:
     // correctness must not depend on an asynchronous capacity mirror.
-    let second = timeout(Duration::from_secs(5), client.serve(request("/second"))).await;
+    let second = timeout(TEST_TIMEOUT, client.serve(request("/second"))).await;
     let response = second.expect("second checkout").expect("second response");
     assert_eq!(response.version(), Version::HTTP_3);
     assert_eq!(
@@ -2503,5 +2503,9 @@ async fn check_http3_busy_peer_credit(early_response: bool) {
     close_client_endpoint(client_endpoint).await;
     endpoint.close(0u32, b"done");
     task.abort();
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        2,
+        "second request uses another connection"
+    );
 }

@@ -3716,7 +3716,6 @@ mod conn {
         }
     }
 
-    // https://github.com/hyperium/hyper/issues/4085
     #[tokio::test]
     async fn http1_final_response_arrives_while_upload_is_pending() {
         let (client_io, mut peer, _) = setup_duplex_test_server();
@@ -3749,6 +3748,7 @@ mod conn {
         task.abort();
     }
 
+    // https://github.com/hyperium/hyper/issues/4085
     #[tokio::test]
     async fn http1_half_closed_peer_with_open_request_body_does_not_spin() {
         let (listener, addr) = setup_tk_test_server().await;

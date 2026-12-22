@@ -2357,6 +2357,12 @@ mod tests {
             .build_handshake()
             .unwrap();
         assert_eq!(upgrade.request.method(), Method::GET);
+        assert_eq!(upgrade.request.version(), Version::HTTP_11);
+        // Even the HTTP/1 upgrade carries the internal hint for version adaptation.
+        assert_eq!(
+            upgrade.request.extensions().get_ref::<Protocol>(),
+            Some(&Protocol::WEBSOCKET)
+        );
         assert!(upgrade.key.is_some());
         assert!(upgrade.request.headers().contains_key(header::UPGRADE));
         for (version, builder) in [
@@ -2367,7 +2373,6 @@ mod tests {
             assert_eq!(handshake.request.version(), version);
             assert!(!handshake.request.headers().contains_key(header::CONNECTION));
             assert_eq!(handshake.request.method(), Method::CONNECT);
-
             assert!(handshake.key.is_none());
             assert!(!handshake.request.headers().contains_key(header::UPGRADE));
             assert_eq!(
