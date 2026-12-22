@@ -1102,6 +1102,54 @@ impl std::str::FromStr for MitmBindAddress {
 }
 
 #[derive(Debug, Args)]
+struct IcapArgs {
+    /// Adapt visible HTTP requests and responses through this ICAP or ICAPS
+    /// service. CONNECT and SOCKS5 streams bypass adaptation unless --mitm
+    /// classifies them as HTTP.
+    #[arg(long)]
+    icap: Option<Uri>,
+
+    /// Enable ICAP request adaptation.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "icap")]
+    icap_reqmod: bool,
+
+    /// Enable ICAP response adaptation.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "icap")]
+    icap_respmod: bool,
+
+    /// Body bytes offered to the ICAP service as a Preview (0 = disabled).
+    #[arg(long, default_value_t = DEFAULT_ICAP_PREVIEW_BYTES, requires = "icap")]
+    icap_preview: u64,
+
+    /// Permit ICAP 204 responses after the Preview phase. This retains the
+    /// original body within Rama's bounded replay limits.
+    #[arg(long, requires = "icap")]
+    icap_allow_204: bool,
+
+    /// Permit the ICAP 206 partial-content extension when advertised by the
+    /// service.
+    #[arg(long, requires = "icap")]
+    icap_allow_206: bool,
+
+    /// Maximum persistent connections to the configured ICAP service.
+    #[arg(long, default_value_t = DEFAULT_ICAP_CONNECTIONS, requires = "icap")]
+    icap_connections: usize,
+
+    /// Maximum ICAP read, write, and pool-wait inactivity in seconds.
+    #[arg(long, default_value_t = NonZeroU64::new(DEFAULT_ICAP_TIMEOUT_SECS).unwrap(), requires = "icap")]
+    icap_timeout: NonZeroU64,
+
+    /// Idle seconds before a pooled ICAP connection is discarded (0 = no
+    /// reuse).
+    #[arg(long, default_value_t = DEFAULT_ICAP_IDLE_TIMEOUT_SECS, requires = "icap")]
+    icap_idle_timeout: u64,
+
+    /// Disable certificate verification for an ICAPS service.
+    #[arg(long, requires = "icap")]
+    icap_insecure: bool,
+}
+
+#[derive(Debug, Args)]
 /// Multi-protocol Rama proxy server.
 pub struct CliCommandProxy {
     /// Shared proxy bind address. Defaults to 127.0.0.1:8080 when no
@@ -1225,50 +1273,8 @@ pub struct CliCommandProxy {
     #[arg(long, default_value_t = 30)]
     connect_timeout: u64,
 
-    /// Adapt visible HTTP requests and responses through this ICAP or ICAPS
-    /// service. CONNECT and SOCKS5 streams bypass adaptation unless --mitm
-    /// classifies them as HTTP.
-    #[arg(long)]
-    icap: Option<Uri>,
-
-    /// Enable ICAP request adaptation.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "icap")]
-    icap_reqmod: bool,
-
-    /// Enable ICAP response adaptation.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "icap")]
-    icap_respmod: bool,
-
-    /// Body bytes offered to the ICAP service as a Preview (0 = disabled).
-    #[arg(long, default_value_t = DEFAULT_ICAP_PREVIEW_BYTES, requires = "icap")]
-    icap_preview: u64,
-
-    /// Permit ICAP 204 responses after the Preview phase. This retains the
-    /// original body within Rama's bounded replay limits.
-    #[arg(long, requires = "icap")]
-    icap_allow_204: bool,
-
-    /// Permit the ICAP 206 partial-content extension when advertised by the
-    /// service.
-    #[arg(long, requires = "icap")]
-    icap_allow_206: bool,
-
-    /// Maximum persistent connections to the configured ICAP service.
-    #[arg(long, default_value_t = DEFAULT_ICAP_CONNECTIONS, requires = "icap")]
-    icap_connections: usize,
-
-    /// Maximum ICAP read, write, and pool-wait inactivity in seconds.
-    #[arg(long, default_value_t = NonZeroU64::new(DEFAULT_ICAP_TIMEOUT_SECS).unwrap(), requires = "icap")]
-    icap_timeout: NonZeroU64,
-
-    /// Idle seconds before a pooled ICAP connection is discarded (0 = no
-    /// reuse).
-    #[arg(long, default_value_t = DEFAULT_ICAP_IDLE_TIMEOUT_SECS, requires = "icap")]
-    icap_idle_timeout: u64,
-
-    /// Disable certificate verification for an ICAPS service.
-    #[arg(long, requires = "icap")]
-    icap_insecure: bool,
+    #[command(flatten)]
+    adaptation: IcapArgs,
 
     /// Rate-limit new connections per second (0 = no limit).
     #[arg(long, default_value_t = 0)]
@@ -1438,20 +1444,20 @@ fn build_icap_adaptation(
     tcp_options: Arc<SocketOptions>,
     connect_timeout: Option<Duration>,
 ) -> Result<Option<ProxyIcapLayer>, BoxError> {
-    let Some(uri) = cfg.icap.as_ref() else {
+    let Some(uri) = cfg.adaptation.icap.as_ref() else {
         return Ok(None);
     };
-    if !cfg.icap_reqmod && !cfg.icap_respmod {
+    if !cfg.adaptation.icap_reqmod && !cfg.adaptation.icap_respmod {
         return Err(BoxError::from_static_str(
             "at least one of ICAP REQMOD and RESPMOD must be enabled",
         ));
     }
-    if cfg.icap_connections == 0 {
+    if cfg.adaptation.icap_connections == 0 {
         return Err(BoxError::from_static_str(
             "ICAP connection limit must be greater than zero",
         ));
     }
-    if cfg.icap_connections > Semaphore::MAX_PERMITS {
+    if cfg.adaptation.icap_connections > Semaphore::MAX_PERMITS {
         return Err(BoxError::from_static_str(
             "ICAP connection limit exceeds the supported semaphore capacity",
         ));
@@ -1459,7 +1465,7 @@ fn build_icap_adaptation(
 
     let uri = uri.as_str();
     let endpoint = ServiceEndpoint::new(uri.as_ref()).context("configure ICAP service endpoint")?;
-    if cfg.icap_allow_206 && !cfg.icap_allow_204 {
+    if cfg.adaptation.icap_allow_206 && !cfg.adaptation.icap_allow_204 {
         return Err(BoxError::from_static_str(
             "--icap-allow-206 requires --icap-allow-204",
         ));
@@ -1470,9 +1476,10 @@ fn build_icap_adaptation(
             "ICAP URI credentials will be sent over a plaintext connection"
         );
     }
-    let icap_timeout = Duration::from_secs(cfg.icap_timeout.get());
-    let idle_timeout = Duration::from_secs(cfg.icap_idle_timeout);
+    let icap_timeout = Duration::from_secs(cfg.adaptation.icap_timeout.get());
+    let idle_timeout = Duration::from_secs(cfg.adaptation.icap_idle_timeout);
     let tls_config = cfg
+        .adaptation
         .icap_insecure
         .then(|| TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable));
     // This is intentionally a dedicated ICAP connector. In particular, it
@@ -1487,18 +1494,19 @@ fn build_icap_adaptation(
     let connector = IcapIoTimeoutConnector::new(connector, icap_timeout);
     let (pooled, pooled_storage) = build_icap_pool(
         connector.clone(),
-        cfg.icap_connections,
+        cfg.adaptation.icap_connections,
         Some(icap_timeout),
         idle_timeout,
     )?;
-    let rotating = ConnectorGeneration::new(cfg.icap_connections, pooled, pooled_storage);
+    let rotating =
+        ConnectorGeneration::new(cfg.adaptation.icap_connections, pooled, pooled_storage);
     let pool = IcapPoolController {
         connector: rotating.clone(),
         inner: connector,
         wait_timeout: Some(icap_timeout),
         idle_timeout,
     };
-    let limit = ConnectionLimiter::new(cfg.icap_connections, Some(icap_timeout));
+    let limit = ConnectionLimiter::new(cfg.adaptation.icap_connections, Some(icap_timeout));
     let connector = ConnectionLimitConnector {
         inner: rotating,
         limit: limit.clone(),
@@ -1514,20 +1522,22 @@ fn build_icap_adaptation(
         limit,
         pool,
         update: Arc::new(Mutex::new(())),
-        request_enabled: cfg.icap_reqmod,
-        response_enabled: cfg.icap_respmod,
+        request_enabled: cfg.adaptation.icap_reqmod,
+        response_enabled: cfg.adaptation.icap_respmod,
     };
     let endpoint = endpoint
-        .maybe_with_preview((cfg.icap_preview > 0).then(|| Preview::new(cfg.icap_preview)))
-        .with_allow_204(cfg.icap_allow_204)
-        .with_allow_206(cfg.icap_allow_206);
+        .maybe_with_preview(
+            (cfg.adaptation.icap_preview > 0).then(|| Preview::new(cfg.adaptation.icap_preview)),
+        )
+        .with_allow_204(cfg.adaptation.icap_allow_204)
+        .with_allow_206(cfg.adaptation.icap_allow_206);
     let mut adaptation = AdaptationLayer::new(client)
         .with_options_service_and_cache_handle(options, options_cache_handle)
         .with_unsupported_method_policy(UnsupportedMethodPolicy::Bypass);
-    if cfg.icap_reqmod {
+    if cfg.adaptation.icap_reqmod {
         adaptation.set_request_service(endpoint.clone());
     }
-    if cfg.icap_respmod {
+    if cfg.adaptation.icap_respmod {
         adaptation.set_response_service(endpoint);
     }
     Ok(Some(ProxyIcapLayer(adaptation)))
@@ -1558,7 +1568,7 @@ async fn run_with_dashboard_token(
     let inherited_mitm_listener =
         inherited_mitm_listener_index(&cfg, &listeners, requested_mitm_address);
     let mitm_enabled = requested_mitm_address.is_some();
-    if cfg.icap.is_some() && !mitm_enabled {
+    if cfg.adaptation.icap.is_some() && !mitm_enabled {
         tracing::warn!(
             "ICAP adaptation covers visible HTTP only; CONNECT and SOCKS5 streams bypass it without --mitm"
         );

@@ -254,9 +254,10 @@ where
         &self,
         input: Input,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let value = &self.value;
         self.inner.serve(input).map(move |res| {
             let res = res?;
-            res.extensions().insert_arc(self.value.clone());
+            res.extensions().insert_arc(value.clone());
             Ok(res)
         })
     }

@@ -1,4 +1,6 @@
-use rama_core::{error::extra::OpaqueError, graceful::WeakScope, layer::MapInput};
+use rama_core::{
+    error::extra::OpaqueError, futures::FutureExt as _, graceful::WeakScope, layer::MapInput,
+};
 
 use super::{
     HttpConnectRequestAdapter, HttpConnector, HttpPooledConnector, HttpPooledConnectorConfig,
@@ -15,10 +17,9 @@ use crate::{
         Body as ResponseBody, Request, Response, StreamingBody,
         client::proxy::HttpTunnelRoute,
         client::proxy_connector::{
-            DefaultProxyConnectMethod, DefaultProxyConnectUdpMethod, DefaultProxyForwardMethod,
-            DefaultProxySocksMethod, MaybeForwardedConnection, MaybeForwardedConnector,
-            NoProxyConnection, ProxyConnector, ProxyConnectorParts, ProxyMethodNotEnabled,
-            ProxyStreamConnector,
+            DefaultProxyConnectMethod, DefaultProxyConnectUdpMethod, DefaultProxySocksMethod,
+            MaybeForwardedConnection, MaybeForwardedConnector, NoProxyConnection, ProxyConnector,
+            ProxyConnectorParts, ProxyMethodNotEnabled, ProxyStreamConnector,
         },
         layer::version_adapter::RequestVersionAdapter,
     },
@@ -722,13 +723,13 @@ impl<T, Q, D, F> EasyHttpConnectorBuilder<T, DnsStage<Q>, D, F> {
         >,
         ProxyStage<true, Q::Proxied>,
         D,
-        ErasedConnector<F2::Connection>,
+        ErasedConnector<ForwardConnection<F2::Connection>>,
     >
     where
         S: ConnectorService<ConnectRequest>,
         C: ConnectorService<ConnectRequest>,
         U: ConnectorService<ConnectRequest>,
-        F2: ConnectorService<ConnectRequest>,
+        F2: ConnectorService<ConnectRequest, Connection: Sync + 'static>,
         Q: ProxiedQuicLeg<ErasedConnector<U::Connection>>,
     {
         let ProxyConnectorParts {
@@ -748,7 +749,10 @@ impl<T, Q, D, F> EasyHttpConnectorBuilder<T, DnsStage<Q>, D, F> {
             dns: self.dns,
             discovery: self.discovery,
             target_version: self.target_version,
-            forward: erase_connector(forward),
+            forward: erase_connector(MapEstablishedConnection::new(
+                forward,
+                rama_core::layer::layer_fn(ForwardConnection::new),
+            )),
             scope: self.scope,
             connector: MaybeProxiedConnector::new(
                 self.connector,
@@ -780,7 +784,7 @@ impl<T, Q, D, F> EasyHttpConnectorBuilder<T, DnsStage<Q>, D, F> {
         >,
         ProxyStage<true, Q::Proxied>,
         D,
-        ErasedMethod<DefaultProxyForwardMethod<TcpConnector, Body>>,
+        ErasedConnector<super::DefaultForwardConnection<Body>>,
     >
     where
         Q: ProxiedQuicLeg<ErasedMethod<DefaultProxyConnectUdpMethod<TcpConnector, Body>>>,
@@ -1240,13 +1244,16 @@ where
     type Output = S::Output;
     type Error = S::Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         if let Some(version) = self.version
             && !input.extensions().contains::<TargetHttpVersion>()
         {
             input.extensions().insert(TargetHttpVersion(version));
         }
-        self.inner.serve(input).await
+        self.inner.serve(input)
     }
 }
 
@@ -1275,6 +1282,36 @@ type ConfiguredConnectionBuilder<T> = EasyHttpConnectorBuilder<DefaultHttpConnec
 
 type ConfiguredConnectionPoolBuilder<T> =
     EasyHttpConnectorBuilder<DefaultHttpConnector<HttpPooledConnector<T>>, PoolStage>;
+
+// A forwarded connection holds a second pool checkout. Hide that pool's
+// storage from the outer pool's Send and Sync proofs. Only forwarding pays
+// for the boxed connection and its request futures.
+#[doc(hidden)]
+pub struct ForwardConnection<S>(Box<dyn std::borrow::Borrow<S> + Send + Sync>);
+
+impl<S: Send + Sync + 'static> ForwardConnection<S> {
+    fn new(inner: S) -> Self {
+        Self(Box::new(inner))
+    }
+}
+
+impl<S: ExtensionsRef> ExtensionsRef for ForwardConnection<S> {
+    fn extensions(&self) -> &crate::extensions::Extensions {
+        self.0.as_ref().borrow().extensions()
+    }
+}
+
+impl<S: Service<Input>, Input> Service<Input> for ForwardConnection<S> {
+    type Output = S::Output;
+    type Error = S::Error;
+
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        self.0.as_ref().borrow().serve(input).boxed()
+    }
+}
 
 type ErasedConnector<C> =
     BoxService<ConnectRequest, EstablishedClientConnection<C, ConnectRequest>, ConnectionError>;

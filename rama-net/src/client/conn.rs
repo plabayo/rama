@@ -1,8 +1,10 @@
-use core::fmt;
-
-use rama_core::{
-    Service, extensions::ExtensionsRef, futures::TryFutureExt as _, service::BoxService,
+use core::{
+    fmt,
+    pin::Pin,
+    task::{Context, Poll},
 };
+
+use rama_core::{Service, extensions::ExtensionsRef, service::BoxService};
 
 use super::ConnectionError;
 
@@ -48,6 +50,27 @@ pub trait ConnectorService<Input>: Send + Sync + 'static {
     + '_;
 }
 
+pin_project_lite::pin_project! {
+    // Every connector layer normalizes errors. Keep this to one future type
+    // per layer so deeply nested clients stay within the default trait depth.
+    struct ConnectFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F, T, E> Future for ConnectFuture<F>
+where
+    F: Future<Output = Result<T, E>>,
+    E: Into<ConnectionError>,
+{
+    type Output = Result<T, ConnectionError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project().inner.poll(cx).map_err(Into::into)
+    }
+}
+
 impl<S, Input, Connection> ConnectorService<Input> for S
 where
     S: Service<
@@ -66,7 +89,9 @@ where
         Output = Result<EstablishedClientConnection<Self::Connection, Input>, ConnectionError>,
     > + Send
     + '_ {
-        self.serve(input).map_err(Into::into)
+        ConnectFuture {
+            inner: self.serve(input),
+        }
     }
 }
 

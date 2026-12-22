@@ -77,7 +77,7 @@ pub(super) async fn run_inner(
         let mut requests = if let Some(path) = &cfg.req.replay {
             if file::is_har(path).await? {
                 let input = file::HarStream::open(cfg, path)?;
-                if cfg.http_file {
+                if cfg.file.http_file {
                     // Avoid synthesizing client headers during format conversion.
                     return client::export_har(cfg, input).await;
                 }

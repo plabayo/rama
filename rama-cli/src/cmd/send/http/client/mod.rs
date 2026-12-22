@@ -159,7 +159,7 @@ where
     });
     let har_layer = har_recorder.clone().map(|recorder| {
         let layer = HARExportLayer::new(recorder, true);
-        if cfg.preserve_sensitive {
+        if cfg.file.preserve_sensitive {
             layer.with_preserve_sensitive()
         } else {
             layer
@@ -219,13 +219,16 @@ where
         ProxyRoutesLayer::new(),
         AddRequiredRequestHeadersLayer::default(),
         HijackLayer::new(
-            cfg.curl || cfg.http_file,
+            cfg.curl || cfg.file.http_file,
             request_writer::RequestWriter {
                 writer,
-                format: if cfg.http_file {
+                format: if cfg.file.http_file {
                     request_writer::Export::HttpFile {
-                        sensitive: cfg.preserve_sensitive,
-                        sidecars: cfg.output.clone().filter(|_| cfg.http_write_body_files),
+                        sensitive: cfg.file.preserve_sensitive,
+                        sidecars: cfg
+                            .output
+                            .clone()
+                            .filter(|_| cfg.file.http_write_body_files),
                     }
                 } else {
                     request_writer::Export::Curl {

@@ -98,16 +98,16 @@ async fn merge_environment(
 async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, String>, BoxError> {
     let mut values = BTreeMap::new();
 
-    if let Some(env) = &cfg.http_env {
+    if let Some(env) = &cfg.file.http_env {
         let mut found = false;
-        if cfg.http_env_file.is_empty() {
+        if cfg.file.http_env_file.is_empty() {
             for name in ["http-client.env.json", "http-client.private.env.json"] {
                 if fs::try_exists(root.join(name)).await? {
                     found |= merge_environment(&local(root, name).await?, env, &mut values).await?;
                 }
             }
         } else {
-            for path in &cfg.http_env_file {
+            for path in &cfg.file.http_env_file {
                 found |= merge_environment(path, env, &mut values).await?;
             }
         }
@@ -117,7 +117,7 @@ async fn variables(cfg: &SendCommand, root: &Path) -> Result<BTreeMap<String, St
         }
     }
 
-    for pair in &cfg.http_var {
+    for pair in &cfg.file.http_var {
         let (key, value) = pair
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
@@ -135,7 +135,7 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
     let source = Bytes::from(read(&path, mib_u64(32)).await?);
     let text = std::str::from_utf8(&source)?;
 
-    let explicit = !cfg.select_name.is_empty() || cfg.select.is_some();
+    let explicit = !cfg.file.select_name.is_empty() || cfg.file.select.is_some();
     let file = if explicit {
         HttpFile::parse_recovering(text, Default::default())?
     } else {
@@ -144,16 +144,16 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
 
     let vars = variables(cfg, root).await?;
     let requests = file.requests();
-    let selection = Selection::parse(cfg.select.as_deref())?;
+    let selection = Selection::parse(cfg.file.select.as_deref())?;
     selection.validate(requests.len())?;
-    let named = named_indices(&file, &cfg.select_name)?;
+    let named = named_indices(&file, &cfg.file.select_name)?;
 
     let mut result = Vec::new();
     let mut budget = mib(64);
 
     for (index, def) in requests.iter().enumerate() {
         if explicit {
-            if !(cfg.select.is_some() && selection.contains(index + 1))
+            if !(cfg.file.select.is_some() && selection.contains(index + 1))
                 && named.binary_search(&index).is_err()
             {
                 continue;
@@ -246,7 +246,7 @@ pub(super) async fn build(cfg: &SendCommand, path: &Path) -> Result<Vec<Request>
                 })
             }
             Payload::External(rel) => {
-                if !cfg.http_read_body_files {
+                if !cfg.file.http_read_body_files {
                     return Err(BoxError::from_static_str(
                         "external payload requires --http-read-body-files",
                     ));
@@ -351,19 +351,19 @@ impl HarStream {
     }
 
     pub(super) fn open(cfg: &SendCommand, path: &Path) -> Result<Self, BoxError> {
-        if !cfg.select_name.is_empty()
-            || cfg.http_env.is_some()
-            || !cfg.http_var.is_empty()
-            || cfg.http_read_body_files
+        if !cfg.file.select_name.is_empty()
+            || cfg.file.http_env.is_some()
+            || !cfg.file.http_var.is_empty()
+            || cfg.file.http_read_body_files
         {
             return Err(BoxError::from_static_str(
                 "--select-name, --http-env, --http-env-file, --http-var and --http-read-body-files apply only to HTTP files",
             ));
         }
 
-        let selection = Selection::parse(cfg.select.as_deref())?;
+        let selection = Selection::parse(cfg.file.select.as_deref())?;
         let path = path.to_owned();
-        let preflight = !cfg.http_file;
+        let preflight = !cfg.file.http_file;
         let (sender, requests) = tokio::sync::mpsc::channel(1);
         let reader = tokio::task::spawn_blocking(move || {
             let metadata = std::fs::metadata(&path)?;

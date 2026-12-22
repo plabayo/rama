@@ -84,6 +84,9 @@ where
         &self,
         req: Request<Body>,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        // Capture just the policy, not a reference to the entire connector stack.
+        let default_http_version = self.default_http_version;
+        let websocket_token_policy = self.websocket_token_policy;
         self.inner.connect(req).map(move |established| {
         let EstablishedClientConnection {
             conn,
@@ -95,14 +98,14 @@ where
             .clone_to_if_absent::<TargetHttpVersion>(conn.extensions())
             .map(|version| version.0);
 
-        match (version, self.default_http_version) {
+        match (version, default_http_version) {
             (Some(version), _) => {
                 tracing::trace!(
                     "setting request version to {:?} based on configured TargetHttpVersion (was: {:?})",
                     version,
                     req.version(),
                 );
-                adapt_request_version_with_policy(&mut req, version, self.websocket_token_policy)
+                adapt_request_version_with_policy(&mut req, version, websocket_token_policy)
                     .map_err(|error| {
                     ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                         .context("request version adapter: adapt negotiated HTTP version")
@@ -114,7 +117,7 @@ where
                     version,
                     req.version(),
                 );
-                adapt_request_version_with_policy(&mut req, version, self.websocket_token_policy)
+                adapt_request_version_with_policy(&mut req, version, websocket_token_policy)
                     .map_err(|error| {
                     ConnectionError::local(error, ConnectionErrorKind::InvalidInput)
                         .context("request version adapter: adapt default HTTP version")

@@ -54,7 +54,7 @@ impl Writer {
 pub(super) async fn try_new(cfg: &SendCommand) -> Result<Writer, BoxError> {
     let mut pending = None;
     let writer = if let Some(path) = cfg.output.as_deref() {
-        let file = if cfg.http_file {
+        let file = if cfg.file.http_file {
             let mut files = Pending::default();
             let file = files.create(path).context("create HTTP file")?;
             pending = Some(Arc::new(parking_lot::Mutex::new(files)));

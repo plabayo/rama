@@ -2,7 +2,7 @@ mod builder;
 use builder::connect_udp_not_enabled;
 pub(crate) use builder::{
     DefaultProxyConnectMethod, DefaultProxyConnectUdpMethod, DefaultProxyForwardMethod,
-    DefaultProxyHttpConnector, DefaultProxySocksMethod,
+    DefaultProxySocksMethod,
 };
 #[doc(inline)]
 pub use builder::{

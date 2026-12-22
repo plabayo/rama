@@ -31,7 +31,7 @@ fn token(value: &str) -> Result<SmolStr, ProfileDataError> {
 
 impl AppIdentity {
     /// Set the product name and version. The package and build default to these values.
-    pub fn new(name: &str, version: &str) -> Result<Self, ProfileDataError> {
+    pub fn try_new(name: &str, version: &str) -> Result<Self, ProfileDataError> {
         Ok(Self {
             name: token(name)?,
             version: token(version)?,
@@ -41,13 +41,13 @@ impl AppIdentity {
     }
 
     /// Set the package or bundle identifier.
-    pub fn with_package(mut self, package: &str) -> Result<Self, ProfileDataError> {
+    pub fn try_with_package(mut self, package: &str) -> Result<Self, ProfileDataError> {
         self.package = Some(token(package)?);
         Ok(self)
     }
 
     /// Set the optional build number. Defaults to the version.
-    pub fn with_build(mut self, build: &str) -> Result<Self, ProfileDataError> {
+    pub fn try_with_build(mut self, build: &str) -> Result<Self, ProfileDataError> {
         self.build = Some(token(build)?);
         Ok(self)
     }
@@ -148,11 +148,11 @@ mod tests {
     use super::*;
     #[test]
     fn layout_is_data() {
-        let id = AppIdentity::new("Maps+", "2.1")
+        let id = AppIdentity::try_new("Maps+", "2.1")
             .unwrap()
-            .with_package("com.example.maps")
+            .try_with_package("com.example.maps")
             .unwrap()
-            .with_build("42")
+            .try_with_build("42")
             .unwrap();
         for (pattern, expected) in [
             (
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn minimal_identity_and_header_share_storage() {
-        let id = AppIdentity::new("Maps", "2.1").unwrap();
+        let id = AppIdentity::try_new("Maps", "2.1").unwrap();
         let t = AppTemplate::try_from(Box::<str>::from(
             "prefix {name}/{version} ({package}; build:{build})",
         ))
@@ -203,8 +203,11 @@ mod tests {
     #[test]
     fn malformed_templates_and_unsafe_identities_are_refused() {
         for value in ["", "app/1", "a\r\nX-Injected: yes", "{name}", "a;b"] {
-            AppIdentity::new(value, "1").unwrap_err();
-            AppIdentity::new("App", value).unwrap_err();
+            AppIdentity::try_new(value, "1").unwrap_err();
+            AppIdentity::try_new("App", value).unwrap_err();
+            let id = AppIdentity::try_new("App", "1").unwrap();
+            id.clone().try_with_package(value).unwrap_err();
+            id.try_with_build(value).unwrap_err();
         }
         for value in [
             "literal",

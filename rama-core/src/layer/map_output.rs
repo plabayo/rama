@@ -1,4 +1,4 @@
-use crate::{Layer, Service, extensions::ExtensionsRef};
+use crate::{Layer, Service, extensions::ExtensionsRef, futures::FutureExt as _};
 use core::fmt;
 use rama_utils::macros::define_inner_service_accessors;
 
@@ -64,11 +64,12 @@ where
     type Output = Output;
     type Error = S::Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
-        match self.inner.serve(input).await {
-            Ok(resp) => Ok((self.f)(resp)),
-            Err(err) => Err(err),
-        }
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let f = &self.f;
+        self.inner.serve(input).map(move |result| result.map(f))
     }
 }
 

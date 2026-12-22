@@ -2,6 +2,7 @@ use rama_core::{
     Layer, Service,
     error::{BoxError, BoxErrorExt as _},
     extensions::ExtensionsRef,
+    futures::FutureExt as _,
 };
 use rama_http::utils::{request_adaptable_upgrade, request_signals_upgrade};
 use rama_http_types::{Request, Version, proto::ext::Protocol as ConnectProtocol};
@@ -98,20 +99,28 @@ where
     type Output = EstablishedClientConnection<S::Connection, Request<Body>>;
     type Error = ConnectionError;
 
-    async fn serve(&self, request: Request<Body>) -> Result<Self::Output, Self::Error> {
-        let connect_request = try_from_http_request(&request)?;
-        let EstablishedClientConnection {
-            conn,
-            input: connect_request,
-        } = Box::pin(self.inner.connect(connect_request)).await?;
+    fn serve(
+        &self,
+        request: Request<Body>,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        // Erase the borrow so Send does not require proving Sync through the
+        // entire connector stack. Defer request conversion and boxing until poll.
+        let inner: &(dyn std::borrow::Borrow<S> + Sync) = &self.inner;
+        async move {
+            let input = try_from_http_request(&request)?;
+            let EstablishedClientConnection {
+                conn,
+                input: connect_request,
+            } = inner.borrow().connect(input).boxed().await?;
 
-        let (mut parts, body) = request.into_parts();
-        parts.extensions = connect_request.extensions;
+            let (mut parts, body) = request.into_parts();
+            parts.extensions = connect_request.extensions;
 
-        Ok(EstablishedClientConnection {
-            conn,
-            input: Request::from_parts(parts, body),
-        })
+            Ok(EstablishedClientConnection {
+                conn,
+                input: Request::from_parts(parts, body),
+            })
+        }
     }
 }
 
@@ -138,7 +147,13 @@ impl<S> Layer<S> for HttpConnectRequestAdapterLayer {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{
+        convert::Infallible,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use rama_core::{
         ServiceInput,
@@ -187,6 +202,22 @@ mod tests {
                 assert_eq!(request.version(), ingress);
             }
         }
+    }
+
+    #[test]
+    fn dropping_an_unpolled_request_skips_connection_setup() {
+        let called = Arc::new(AtomicBool::new(false));
+        let probe = called.clone();
+        let adapter = HttpConnectRequestAdapter::new(service_fn(move |input: ConnectRequest| {
+            probe.store(true, Ordering::Relaxed);
+            std::future::ready(Ok::<_, Infallible>(EstablishedClientConnection {
+                input,
+                conn: ServiceInput::new(()),
+            }))
+        }));
+        let request = Request::get("https://example.com/").body(()).unwrap();
+        drop(adapter.serve(request));
+        assert!(!called.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

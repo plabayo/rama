@@ -3,7 +3,7 @@ use core::fmt;
 use rama_error::{BoxError, ErrorExt, extra::OpaqueError};
 use rama_utils::macros::define_inner_service_accessors;
 
-use crate::{Layer, Service, extensions::ExtensionsRef};
+use crate::{Layer, Service, extensions::ExtensionsRef, futures::FutureExt as _};
 
 /// Maps this service's error value to a different value.
 ///
@@ -88,11 +88,12 @@ where
     type Output = S::Output;
     type Error = Error;
 
-    async fn serve(&self, input: Input) -> Result<Self::Output, Self::Error> {
-        match self.inner.serve(input).await {
-            Ok(resp) => Ok(resp),
-            Err(err) => Err((self.f)(err)),
-        }
+    fn serve(
+        &self,
+        input: Input,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
+        let f = &self.f;
+        self.inner.serve(input).map(move |result| result.map_err(f))
     }
 }
 

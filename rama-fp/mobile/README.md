@@ -234,8 +234,8 @@ All products use `{name}` and `{version}`. An extra bundle identifier or build n
 version. To reproduce such a product pass those two values directly. OkHttp and Dalvik
 retain their literal values because the probes supply no app fields.
 
-Use `rama::ua::layer::emulate::AppIdentity::new("Maps", "2.1")?` with
+Use `rama::ua::layer::emulate::AppIdentity::try_new("Maps", "2.1")?` with
 `ProfileEmulateLayer::with_app_identity` or insert it into request extensions to override the
-layer. Optional `with_package` and `with_build` default to the name and version.
+layer. Optional `try_with_package` and `try_with_build` default to the name and version.
 Without an identity the layer uses Rama’s configured HTTP product. Each template is compiled
 once and replay selects among alternatives using the request seed.

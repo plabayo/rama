@@ -201,9 +201,10 @@ where
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let request_context = matches!(&self.mode, RemoveResponseHeaderMode::HopContextAware)
             .then(|| super::HopByHopHeaderContext::capture(req.headers(), req.version()));
+        let mode = &self.mode;
         self.inner.serve(req).map(move |resp| {
             let mut resp = resp?;
-            match &self.mode {
+            match mode {
                 RemoveResponseHeaderMode::HopContextAware => {
                     if let Some(request_context) = request_context.as_ref() {
                         super::sanitize_hop_by_hop_response(&mut resp, request_context);

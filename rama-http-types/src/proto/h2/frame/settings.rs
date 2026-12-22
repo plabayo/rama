@@ -362,10 +362,6 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
-    /// RFC 9113 §6.5.2: a SETTINGS_INITIAL_WINDOW_SIZE value above
-    /// 2^31-1 MUST be treated as a FLOW_CONTROL_ERROR — distinct from a
-    /// generic PROTOCOL_ERROR. Verify the dedicated error variant fires.
-
     #[test]
     fn encoded_entries_match_emission_when_private_replay_snapshot_is_stale() {
         let original = Settings::from_ordered_entries(
@@ -417,6 +413,9 @@ mod tests {
         }
     }
 
+    /// RFC 9113 §6.5.2: a SETTINGS_INITIAL_WINDOW_SIZE value above
+    /// 2^31-1 MUST be treated as a FLOW_CONTROL_ERROR — distinct from a
+    /// generic PROTOCOL_ERROR. Verify the dedicated error variant fires.
     #[test]
     fn settings_initial_window_size_overflow_is_flow_control_error() {
         let head = Head::new(Kind::Settings, 0, StreamId::zero());

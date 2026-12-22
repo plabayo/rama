@@ -1,3 +1,6 @@
+// Windows beta exceeds the default trait depth when this harness combines
+// pooled HTTP clients with the MASQUE datagram bridge and interception stack.
+#![cfg_attr(windows, recursion_limit = "256")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
