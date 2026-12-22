@@ -880,8 +880,8 @@ async fn reversed_ip_fragments_reach_tcp_once() {
         tokio::select! {
             r=tx.run()=>panic!("sender stopped {r:?}"),
             r=rx.run()=>panic!("receiver stopped {r:?}"),
-            _=forward=>unreachable!(),
-            _=reverse=>unreachable!(),
+            _ = forward => panic!("forward link stopped"),
+            _ = reverse => panic!("reverse link stopped"),
             r=tokio::time::timeout(T::from_secs(5),exchange)=>r.unwrap(),
         }
 

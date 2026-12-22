@@ -218,7 +218,7 @@ mod tests {
     #[cfg(not(loom))]
     use ahash::HashSet;
 
-    fn assert_try_into_err(src: impl TryInto<NonEmptyStr>) {
+    fn assert_try_into_err<S: TryInto<NonEmptyStr>>(src: S) {
         _ = src.try_into().unwrap_err();
     }
 
@@ -239,11 +239,7 @@ mod tests {
     fn test_non_empty_string_construction_failure() {
         assert_try_into_err("");
         assert_try_into_err(String::from(""));
-        #[expect(
-            clippy::needless_borrows_for_generic_args,
-            reason = "exercise &String→TryInto path"
-        )]
-        assert_try_into_err(&String::from(""));
+        assert_try_into_err::<&String>(&String::new());
     }
 
     #[test]
@@ -251,11 +247,7 @@ mod tests {
     fn test_non_empty_string_construction_success() {
         assert_try_into_ok("a");
         assert_try_into_ok(String::from("b"));
-        #[expect(
-            clippy::needless_borrows_for_generic_args,
-            reason = "exercise &String→TryInto path"
-        )]
-        assert_try_into_ok(&String::from("c"));
+        assert_try_into_ok::<&String>(&String::from("c"));
     }
 
     #[test]
