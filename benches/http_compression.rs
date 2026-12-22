@@ -321,7 +321,9 @@ fn many_small_frames(bencher: divan::Bencher, case: SmallFrames) {
         });
 }
 
-// Isolate response negotiation and metadata handling from codec throughput.
+// HEAD isolates metadata handling. Encoded GET also constructs the encoder.
+// Keep tagged, conditional and rejection cases as baselines for changes to
+// validator and error handling. None of these cases polls the response body.
 #[divan::bench(args = ["gzip", "identity", "reject", "revalidate", "tagged", "head", "head_tagged", "conditional", "weak", "list"])]
 fn response_headers(bencher: divan::Bencher, case: &'static str) {
     let service = StreamCompression::new(service_fn(move |_: Request| async move {
