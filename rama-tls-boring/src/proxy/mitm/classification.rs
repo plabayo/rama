@@ -44,7 +44,7 @@ pub(super) fn reason_is_cert_trust_signal(reason: &str) -> bool {
     any_submatch_ignore_ascii_case(reason, LOCAL_TRUST_REASONS)
         || PEER_TRUST_ALERTS
             .iter()
-            .any(|(_, name)| any_submatch_ignore_ascii_case(reason, &[*name]))
+            .any(|(_, name)| any_submatch_ignore_ascii_case(reason, [*name]))
 }
 
 #[cfg(test)]
