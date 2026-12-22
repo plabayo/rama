@@ -1,9 +1,9 @@
 use rama::{
-    error::{BoxError, BoxErrorExt as _, ErrorExt as _},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     json::path::JsonPath,
     net::{Protocol, address::ProxyAddress, user::Basic},
     tls::boring::client::BoringRequestedTrustAnchors,
-    ua::profile::model::runtime_hints::RequestInitiator,
+    ua::profile::model::{app::AppIdentity, runtime_hints::RequestInitiator},
     utils::str::NonEmptyStr,
 };
 
@@ -66,6 +66,60 @@ impl FromStr for EmulationProfiles {
         } else {
             Self::File(value.into())
         })
+    }
+}
+
+#[derive(Debug, Args)]
+struct EmulateAppArgs {
+    /// Product name for native User-Agent templates. Requires --emulate-app-version.
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "emulate",
+        requires = "emulate_app_version"
+    )]
+    emulate_app_name: Option<Box<str>>,
+
+    /// Product version for native User-Agent templates. Requires --emulate-app-name.
+    #[arg(
+        long,
+        value_name = "VERSION",
+        requires = "emulate",
+        requires = "emulate_app_name"
+    )]
+    emulate_app_version: Option<Box<str>>,
+
+    /// Package or bundle identifier. Defaults to the app name.
+    #[arg(long, value_name = "PACKAGE", requires = "emulate_app_name")]
+    emulate_app_package: Option<Box<str>>,
+
+    /// Build number. Defaults to the app version.
+    #[arg(long, value_name = "BUILD", requires = "emulate_app_name")]
+    emulate_app_build: Option<Box<str>>,
+}
+
+impl EmulateAppArgs {
+    fn identity(&self) -> Result<Option<AppIdentity>, BoxError> {
+        let Some(name) = &self.emulate_app_name else {
+            return Ok(None);
+        };
+        let version = self
+            .emulate_app_version
+            .as_deref()
+            .ok_or_else(|| BoxError::from_static_str("missing --emulate-app-version"))?;
+        let mut identity = AppIdentity::try_new(name, version)
+            .context("invalid --emulate-app-name or --emulate-app-version")?;
+        if let Some(package) = &self.emulate_app_package {
+            identity = identity
+                .try_with_package(package)
+                .context("invalid --emulate-app-package")?;
+        }
+        if let Some(build) = &self.emulate_app_build {
+            identity = identity
+                .try_with_build(build)
+                .context("invalid --emulate-app-build")?;
+        }
+        Ok(Some(identity))
     }
 }
 
@@ -274,6 +328,9 @@ pub struct SendCommand {
     /// Pass `--emulate=profiles.json` to use a custom exported profile database.
     /// A random profile is selected when no User-Agent header is defined.
     emulate: Option<EmulationProfiles>,
+
+    #[command(flatten)]
+    app: EmulateAppArgs,
 
     #[arg(
         long,

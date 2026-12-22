@@ -145,6 +145,7 @@ where
     let writer = writer::try_new(cfg).await?;
     let json_selectors: Arc<[JsonPath]> = cfg.select_json.clone().into();
 
+    let app_identity = cfg.app.identity()?;
     let database = match &cfg.emulate {
         Some(profiles) => Some(Arc::new(load_emulation_database(profiles).await?)),
         None => None,
@@ -152,10 +153,11 @@ where
     let captured = database.is_some();
     let inner_client = new_inner_client(cfg, scope, captured).await?;
     let emulation_layer = database.map(|database| {
-        (
-            UserAgentClassifierLayer::new(),
-            captured_emulation_layer(cfg, database),
-        )
+        let mut layer = captured_emulation_layer(cfg, database);
+        if let Some(identity) = app_identity {
+            layer.set_app_identity(identity);
+        }
+        (UserAgentClassifierLayer::new(), layer)
     });
     let har_layer = har_recorder.clone().map(|recorder| {
         let layer = HARExportLayer::new(recorder, true);

@@ -106,6 +106,21 @@ the bare `--emulate` flag uses the profiles embedded in the binary. A request's 
 `User-Agent` header picks a profile of the same browser (any platform if its own
 is missing); without one, any profile can be picked, and an unknown browser fails.
 
+For a native profile with an app identity template, pass the name and version
+together. The package defaults to the name and the build defaults to the version.
+
+```sh
+rama send --emulate=profiles.json --http1.1 \
+  --emulate-app-name Reader --emulate-app-version 2.1 \
+  --emulate-app-package org.example.reader --emulate-app-build 42 \
+  http://localhost:8080/report
+```
+
+These flags fill placeholders after profile selection. They do not select a
+profile. Without an override, templates use Rama's process identity. Profiles
+without templates keep their recorded User-Agent. Each value accepts 1–255
+ASCII letters, digits or characters from `.-_+`.
+
 Select a request flow with `--emulate-initiator navigate|fetch|xhr|form|ws`.
 For example, `--emulate-initiator form --request POST` selects a captured POST
 form flow; it does not synthesize form data or bypass method, protocol, or
