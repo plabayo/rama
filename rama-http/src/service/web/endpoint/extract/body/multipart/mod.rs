@@ -1536,10 +1536,33 @@ mod test {
     #[tokio::test]
     async fn test_multipart_partially_read_field_is_skipped() {
         let body = body_with(&[("a", None, None, &[b'x'; 300]), ("b", None, None, b"v")]);
-        let mut mp = chunked(&body, 16, None);
+        // Cancel a pending read before skipping the rest of the field.
+        let (resume, paused) = tokio::sync::oneshot::channel::<()>();
+        let mut first = Bytes::from(body);
+        let rest = first.split_off(160);
+        let pending = rama_core::futures::stream::once(async move {
+            paused.await.unwrap();
+            let chunks = rest
+                .chunks(16)
+                .map(Bytes::copy_from_slice)
+                .collect::<Vec<_>>();
+            rama_core::futures::stream::iter(chunks.into_iter().map(Ok))
+        });
+        let mut mp = Multipart::from_stream_with_config(
+            rama_core::futures::stream::once(async move { Ok::<_, std::io::Error>(first) })
+                .chain(pending.flatten()),
+            BOUNDARY,
+            None,
+        );
         let mut field = mp.next_field().await.unwrap().unwrap();
         assert!(field.chunk().await.unwrap().is_some());
+        assert!(
+            std::pin::pin!(field.chunk())
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
         drop(field);
+        resume.send(()).unwrap();
         let field = mp.next_field().await.unwrap().unwrap();
         assert_eq!(field.name(), Some("b"));
         assert_eq!(field.text().await.unwrap(), "v");

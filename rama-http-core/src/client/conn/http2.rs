@@ -1149,7 +1149,7 @@ mod tests {
                 if request.method() == Method::POST {
                     held.lock().push(request.into_body());
                 }
-                std::future::ready(Ok::<_, Infallible>(Response::new(Body::empty())))
+                std::future::ready(Ok::<_, Infallible>(Response::new(Body::from("early"))))
             })
         };
         let (sender, _task) = one_stream_connection(1, service).await;
@@ -1160,8 +1160,13 @@ mod tests {
                 .uri("https://example.com/upload")
                 .body(Body::from(vec![0; len]))
                 .unwrap();
-            let response = sender.clone().send_request(upload).await.unwrap();
-            drop(response.into_body().collect().await.unwrap());
+            let bytes = tokio::time::timeout(Duration::from_secs(5), async {
+                let response = sender.clone().send_request(upload).await.unwrap();
+                response.into_body().collect().await.unwrap().to_bytes()
+            })
+            .await
+            .expect("response blocked on the upload");
+            assert_eq!(bytes, "early");
             if buffered {
                 // No reader ever opens the one-byte window: the stream stays open.
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1173,6 +1178,14 @@ mod tests {
         // Releasing the unread upload resets its stream, which frees the slot.
         held.lock().clear();
         admits_again(&sender).await;
+        let follow_up = Request::get("https://example.com/next")
+            .body(Body::empty())
+            .unwrap();
+        let response = sender.clone().send_request(follow_up).await.unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "early"
+        );
     }
 
     /// Requests sent directly, without a pool checkout, count like any other stream.

@@ -1308,22 +1308,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn elapsed_deadline_is_seen_with_an_exhausted_task_budget() {
-        let mut timer = ConnTimer::new(Some(IdleTimeout::DEFAULT), None);
-        assert!(
-            poll_fn(|cx| Poll::Ready(timer.poll(cx, Activity::Idle)))
-                .await
-                .is_pending()
-        );
-        advance(SEC * 10).await;
-        let expired = poll_fn(|cx| {
-            // Spend the whole budget, as a stream of ready frames would.
-            while let Poll::Ready(budget) = poll_proceed(cx) {
-                budget.made_progress();
-            }
-            Poll::Ready(timer.poll(cx, Activity::Idle))
-        })
-        .await;
-        assert_eq!(expired, Poll::Ready(Expired::Idle));
+        for (activity, expected) in [(Activity::Idle, Expired::Idle), (head(100), Expired::Head)] {
+            let mut timer =
+                ConnTimer::new(Some(IdleTimeout::DEFAULT), Some(HeaderReadTimeout::DEFAULT));
+            assert!(
+                poll_fn(|cx| Poll::Ready(timer.poll(cx, activity)))
+                    .await
+                    .is_pending()
+            );
+            advance(SEC * 10).await;
+            let expired = poll_fn(|cx| {
+                // Spend the whole budget, as a stream of ready frames would.
+                while let Poll::Ready(budget) = poll_proceed(cx) {
+                    budget.made_progress();
+                }
+                Poll::Ready(timer.poll(cx, activity))
+            })
+            .await;
+            assert_eq!(expired, Poll::Ready(expected));
+        }
     }
 
     #[tokio::test(start_paused = true)]

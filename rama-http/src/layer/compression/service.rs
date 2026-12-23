@@ -7,19 +7,19 @@ use super::CompressionBody;
 use super::CompressionLevel;
 use super::body::BodyInner;
 use super::predicate::{DefaultPredicate, Predicate, PreferredEncoding, should_compress_as_get};
-use super::refuses_present_coding;
 use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
-use crate::layer::remove_header::remove_payload_metadata_headers;
+use crate::layer::compression::{
+    encoded_headers, ensure_vary_accept_encoding, if_none_match_values, refuses_present_coding,
+    rejected_headers, revalidation_headers,
+};
 use crate::layer::util::compression::WrapBody;
 use crate::{Request, Response, StatusCode, header};
 use rama_core::Service;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::futures::FutureExt as _;
-use rama_http_types::HeaderValue;
 use rama_http_types::Method;
 use rama_http_types::StreamingBody;
 use rama_utils::macros::define_inner_service_accessors;
-use rama_utils::str::submatch_ignore_ascii_case;
 
 /// Compress response bodies of the underlying service.
 ///
@@ -190,17 +190,26 @@ where
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + '_ {
         let preferences = AcceptEncodingPreferences::from_headers(req.headers(), self.accept);
         let req_method = req.method().clone();
+        let validators = if_none_match_values(req.headers());
         self.inner.serve(req).map(move |res| {
             let mut res = res?;
             let mut respected_encoding = None;
 
+            if res.status() == StatusCode::NOT_MODIFIED {
+                revalidation_headers(
+                    res.headers_mut(),
+                    &preferences,
+                    validators.as_deref().unwrap_or_default(),
+                );
+                return Ok(res.map(|body| CompressionBody::new(BodyInner::Empty { _inner: body })));
+            }
             // RFC 9110 §9.3.6 (CONNECT) and the body-prohibiting status codes (1xx Informational,
-            // 204 No Content, 205 Reset Content, 304 Not Modified) mean there is no representation
+            // 204 No Content, 205 Reset Content) mean there is no representation
             // to encode (or to reject for the client). A HEAD response describes the GET one
             // (RFC 9110 §9.3.2), so it is decided alike and only its empty body is left as is.
             let is_head = req_method == Method::HEAD;
             let body_allowed = req_method != Method::CONNECT
-                && !matches!(res.status().as_u16(), 100..=199 | 204 | 205 | 304);
+                && !matches!(res.status().as_u16(), 100..=199 | 204 | 205);
 
             //never compress responses that are ranges
             let predicate_allows =
@@ -249,10 +258,10 @@ where
                 None if self.enforce_not_acceptable && body_allowed => {
                     let (mut parts, body) = res.into_parts();
                     parts.status = StatusCode::NOT_ACCEPTABLE;
-                    ensure_vary_accept_encoding(&mut parts.headers);
+                    rejected_headers(&mut parts.headers);
                     return Ok(Response::from_parts(
                         parts,
-                        CompressionBody::new(BodyInner::identity(body)),
+                        CompressionBody::new(BodyInner::Empty { _inner: body }),
                     ));
                 }
                 None => Encoding::Identity,
@@ -260,16 +269,12 @@ where
 
             let (mut parts, body) = res.into_parts();
 
-            if should_compress {
+            if should_compress && selected_encoding == Encoding::Identity {
                 ensure_vary_accept_encoding(&mut parts.headers);
             }
 
             if is_head && should_compress && selected_encoding != Encoding::Identity {
-                remove_payload_metadata_headers(&mut parts.headers);
-                parts.headers.insert(
-                    header::CONTENT_ENCODING,
-                    HeaderValue::from(selected_encoding),
-                );
+                encoded_headers(&mut parts.headers, selected_encoding);
                 return Ok(Response::from_parts(
                     parts,
                     CompressionBody::new(BodyInner::Empty { _inner: body }),
@@ -320,12 +325,7 @@ where
                 }
             };
 
-            remove_payload_metadata_headers(&mut parts.headers);
-
-            parts.headers.insert(
-                header::CONTENT_ENCODING,
-                HeaderValue::from(selected_encoding),
-            );
+            encoded_headers(&mut parts.headers, selected_encoding);
 
             let res = Response::from_parts(parts, body);
             Ok(res)
@@ -353,16 +353,4 @@ fn negotiate_response_encoding(
     }
 
     preferences.preferred()
-}
-
-/// Appends `Vary: accept-encoding` unless an equivalent value is already present.
-fn ensure_vary_accept_encoding(headers: &mut rama_http_types::HeaderMap) {
-    if !headers.get_all(header::VARY).iter().any(|value| {
-        submatch_ignore_ascii_case(
-            value.as_bytes(),
-            header::ACCEPT_ENCODING.as_str().as_bytes(),
-        )
-    }) {
-        headers.append(header::VARY, header::ACCEPT_ENCODING.into());
-    }
 }

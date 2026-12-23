@@ -3716,6 +3716,38 @@ mod conn {
         }
     }
 
+    #[tokio::test]
+    async fn http1_final_response_arrives_while_upload_is_pending() {
+        let (client_io, mut peer, _) = setup_duplex_test_server();
+        let (mut client, conn) = conn::http1::handshake(ServiceInput::new(client_io))
+            .await
+            .unwrap();
+        let task = tokio::spawn(conn);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(0);
+        let request = Request::post("/upload").body(StreamBody::new(rx)).unwrap();
+        let server = async {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(peer.read_u8().await.unwrap());
+            }
+            peer.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\nConnection: close\r\n\r\nstop").await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_, response) = tokio::join!(server, client.send_request(request));
+            let response = response.unwrap();
+            assert_eq!(response.status().as_u16(), 413);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "stop"
+            );
+        })
+        .await
+        .expect("response blocked on the upload");
+        drop(tx);
+        drop(peer);
+        task.abort();
+    }
+
     // https://github.com/hyperium/hyper/issues/4085
     #[tokio::test]
     async fn http1_half_closed_peer_with_open_request_body_does_not_spin() {

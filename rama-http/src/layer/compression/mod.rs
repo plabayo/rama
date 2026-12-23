@@ -76,8 +76,11 @@
 //! ```
 //!
 
-use crate::HeaderMap;
 use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
+use crate::headers::{ETag, HeaderDecode as _, HeaderMapExt as _, IfMatch};
+use crate::layer::remove_header::remove_payload_metadata_headers;
+use crate::{HeaderMap, HeaderValue, header};
+use rama_utils::collections::smallvec::SmallVec;
 
 pub mod predicate;
 pub mod stream;
@@ -96,6 +99,146 @@ pub use self::{
 };
 #[doc(inline)]
 pub use crate::layer::util::compression::CompressionLevel;
+
+fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
+    if headers.is_empty()
+        || !headers.get_all(header::VARY).iter().any(|value| {
+            value.as_bytes().split(|&b| b == b',').any(|token| {
+                let token = token.trim_ascii();
+                token == b"*" || token.eq_ignore_ascii_case(b"accept-encoding")
+            })
+        })
+    {
+        headers.append(header::VARY, header::ACCEPT_ENCODING.into());
+    }
+}
+
+// RFC 9110 §8.8.3.3: a strong validator cannot identify two different codings.
+// Keep opaque tag bytes intact, including obs-text.
+fn weaken_etag(headers: &mut HeaderMap) {
+    if let Some(tag) = headers.get_mut(header::ETAG)
+        && tag.as_bytes().starts_with(b"\"")
+    {
+        let mut bytes = Vec::with_capacity(tag.as_bytes().len() + 2);
+        bytes.extend_from_slice(b"W/");
+        bytes.extend_from_slice(tag.as_bytes());
+        if let Ok(mut weak) = HeaderValue::from_maybe_shared(bytes) {
+            weak.set_sensitive(tag.is_sensitive());
+            *tag = weak;
+        }
+    }
+}
+
+fn encoded_headers(headers: &mut HeaderMap, encoding: Encoding) {
+    if !headers.is_empty() {
+        remove_payload_metadata_headers(headers);
+        headers.retain_names(|name| {
+            !matches!(name.as_str(), "content-digest" | "repr-digest" | "digest")
+        });
+        weaken_etag(headers);
+    }
+    ensure_vary_accept_encoding(headers);
+    headers.insert(header::CONTENT_ENCODING, HeaderValue::from(encoding));
+}
+
+// Keep the common single field inline. Only inspect the list on a 304.
+#[inline]
+fn if_none_match_values(headers: &HeaderMap) -> Option<SmallVec<[HeaderValue; 1]>> {
+    let mut values = headers.get_all(header::IF_NONE_MATCH).iter();
+    let first = values.next()?;
+    let mut tags = SmallVec::new();
+    tags.push(first.clone());
+    for value in values {
+        tags.push(value.clone());
+    }
+    Some(tags)
+}
+
+fn matches_strong(headers: &HeaderMap, values: &[HeaderValue]) -> bool {
+    let Some(tag) = headers.get(header::ETAG) else {
+        return false;
+    };
+    if !tag.as_bytes().starts_with(b"\"") {
+        return false;
+    }
+    match values {
+        [] => false,
+        [value] if !value.as_bytes().contains(&b',') => {
+            value.as_bytes().trim_ascii() == tag.as_bytes()
+        }
+        // If-None-Match shares If-Match's syntax. Use its strong comparison
+        // for lists, including tags containing commas and repeated fields.
+        _ => IfMatch::decode(&mut values.iter()).is_ok_and(|tags| {
+            !tags.is_any()
+                && headers
+                    .typed_get::<ETag>()
+                    .is_some_and(|tag| tags.precondition_passes(&tag))
+        }),
+    }
+}
+
+// A 304 often lacks the metadata needed to repeat the GET predicate.
+// Without a matching strong validator, fall back to content negotiation.
+fn revalidation_headers(
+    headers: &mut HeaderMap,
+    preferences: &AcceptEncodingPreferences<AcceptEncoding>,
+    validators: &[HeaderValue],
+) {
+    if !headers.contains_key(header::CONTENT_ENCODING)
+        && preferences
+            .preferred()
+            .is_some_and(|coding| coding != Encoding::Identity)
+        && !matches_strong(headers, validators)
+    {
+        // A revalidating client often supplies exactly the weak form we
+        // need. Reuse it only when the opaque bytes match the origin tag.
+        if let [value] = validators
+            && let Some(tag) = headers.get_mut(header::ETAG)
+            && tag.as_bytes().starts_with(b"\"")
+            && value.as_bytes().strip_prefix(b"W/") == Some(tag.as_bytes())
+        {
+            let sensitive = tag.is_sensitive() || value.is_sensitive();
+            *tag = value.clone();
+            tag.set_sensitive(sensitive);
+        } else {
+            weaken_etag(headers);
+        }
+        headers.retain_names(|name| {
+            !matches!(
+                name.as_str(),
+                "content-length" | "content-digest" | "repr-digest" | "digest"
+            )
+        });
+    }
+    ensure_vary_accept_encoding(headers);
+}
+
+fn rejected_headers(headers: &mut HeaderMap) {
+    headers.retain_names(|name| {
+        !matches!(
+            name.as_str(),
+            "content-encoding"
+                | "transfer-encoding"
+                | "accept-ranges"
+                | "content-length"
+                | "content-type"
+                | "content-range"
+                | "content-location"
+                | "content-language"
+                | "content-disposition"
+                | "etag"
+                | "last-modified"
+                | "age"
+                | "expires"
+                | "cache-control"
+                | "trailer"
+                | "content-digest"
+                | "repr-digest"
+                | "digest"
+        )
+    });
+    ensure_vary_accept_encoding(headers);
+}
 
 /// Whether a client that sent `Accept-Encoding` refuses the coding `headers` already carry
 /// (RFC 9110 §12.5.3). A coding the layer does not support is not judged.
@@ -138,6 +281,35 @@ mod tests {
     use std::io::Read;
     use std::sync::{Arc, RwLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn vary_matches_complete_tokens_across_field_lines() {
+        for (value, count) in [
+            ("*", 2),
+            ("Accept-Encoding, Cookie", 2),
+            ("X-Accept-Encoding", 3),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(VARY, HeaderValue::from_static("Origin"));
+            headers.append(VARY, HeaderValue::from_static(value));
+            super::ensure_vary_accept_encoding(&mut headers);
+            super::ensure_vary_accept_encoding(&mut headers);
+            assert_eq!(headers.get_all(VARY).iter().count(), count, "{value}");
+        }
+    }
+
+    #[test]
+    fn weak_validator_preserves_opaque_bytes_and_sensitivity() {
+        let mut headers = HeaderMap::new();
+        let mut tag = HeaderValue::from_bytes(b"\"a,\xff\"").unwrap();
+        tag.set_sensitive(true);
+        headers.insert(crate::header::ETAG, tag);
+        super::weaken_etag(&mut headers);
+        super::weaken_etag(&mut headers);
+        let tag = &headers[crate::header::ETAG];
+        assert_eq!(tag.as_bytes(), b"W/\"a,\xff\"");
+        assert!(tag.is_sensitive());
+    }
 
     // Compression filter allows every other request to be compressed
     #[derive(Clone)]
@@ -515,15 +687,13 @@ mod tests {
         });
         let svc = Compression::new(svc);
 
-        // call the service
-        //
-        // note: the accept-encoding doesn't match the content-encoding above, so that
-        // we're able to see if the compression layer triggered or not
+        // Prefer gzip but accept the existing Brotli representation.
         let req = Request::builder()
-            .header("accept-encoding", "gzip")
+            .header("accept-encoding", "gzip, br;q=0.5")
             .body(Body::empty())
             .unwrap();
         let res = svc.serve(req).await.unwrap();
+        assert_eq!(res.status(), crate::StatusCode::OK);
 
         // check we didn't recompress
         assert_eq!(
@@ -906,6 +1076,9 @@ mod tests {
             Body::from("a".repeat(size))
         };
         Ok(Response::builder()
+            .header(crate::header::ETAG, "\"v1\"")
+            .header("content-digest", "test")
+            .header("repr-digest", "test")
             .header(CONTENT_TYPE, "text/plain")
             .header(CONTENT_LENGTH, size)
             .body(body)
@@ -953,9 +1126,28 @@ mod tests {
                 };
                 let get = svc.serve(request(Method::GET)).await.unwrap();
                 let head = svc.serve(request(Method::HEAD)).await.unwrap();
+                if get.headers().contains_key(CONTENT_ENCODING) {
+                    assert_eq!(get.headers()[VARY], "accept-encoding");
+                }
                 let case = format!("size {size}, accept {accept:?}");
                 assert_eq!(head.status(), get.status(), "{case}");
-                for name in [CONTENT_ENCODING, VARY, CONTENT_TYPE] {
+                if get.status() == crate::StatusCode::OK {
+                    let tag = if get.headers().contains_key(CONTENT_ENCODING) {
+                        "W/\"v1\""
+                    } else {
+                        "\"v1\""
+                    };
+                    for name in ["content-digest", "repr-digest"] {
+                        for headers in [head.headers(), get.headers()] {
+                            assert_eq!(
+                                headers.contains_key(name),
+                                !get.headers().contains_key(CONTENT_ENCODING)
+                            );
+                        }
+                    }
+                    assert_eq!(get.headers()[crate::header::ETAG], tag);
+                }
+                for name in [crate::header::ETAG, CONTENT_ENCODING, VARY, CONTENT_TYPE] {
                     assert_eq!(
                         head.headers().get_all(&name).iter().collect::<Vec<_>>(),
                         get.headers().get_all(&name).iter().collect::<Vec<_>>(),
@@ -1011,18 +1203,54 @@ mod tests {
     #[tokio::test]
     async fn does_not_compress_304_response() {
         let svc = Compression::new(service_fn(async |_| {
-            Ok::<_, Infallible>(Response::builder().status(304).body(Body::empty()).unwrap())
+            let mut tag = crate::HeaderValue::from_static("\"v1\"");
+            tag.set_sensitive(true);
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(304)
+                    .header(crate::header::ETAG, tag)
+                    .header(VARY, "Origin, X-Accept-Encoding")
+                    .header(CONTENT_LENGTH, 4096)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
         }))
         .with_compress_predicate(Always);
-        let req = Request::builder()
-            .header(ACCEPT_ENCODING, "gzip")
-            .body(Body::empty())
-            .unwrap();
-        let res = svc.serve(req).await.unwrap();
-        assert!(
-            !res.headers().contains_key(CONTENT_ENCODING),
-            "304 response must not carry Content-Encoding"
-        );
+        for (accept, validators, weak) in [
+            (Some("gzip"), &[][..], true),
+            (Some("gzip"), &["\"v1\""], false),
+            (Some("gzip"), &["\"other\""], true),
+            (Some("gzip"), &["*"], true),
+            (Some("gzip"), &["W/\"v1\""], true),
+            (Some("gzip"), &["\"old\", \"v1\""], false),
+            (Some("gzip"), &["W/\"v1\"", "\"v1\""], false),
+            (Some("identity"), &[], false),
+            (None, &[], false),
+        ] {
+            let mut req = Request::builder();
+            if let Some(value) = accept {
+                req = req.header(ACCEPT_ENCODING, value);
+            }
+            for &value in validators {
+                req = req.header(crate::header::IF_NONE_MATCH, value);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let res = svc.serve(req).await.unwrap();
+            assert_eq!(
+                res.headers()[crate::header::ETAG],
+                if weak { "W/\"v1\"" } else { "\"v1\"" }
+            );
+            assert!(res.headers()[crate::header::ETAG].is_sensitive());
+            assert_eq!(res.headers().contains_key(CONTENT_LENGTH), !weak);
+            assert_eq!(
+                res.headers().get_all(VARY).iter().collect::<Vec<_>>(),
+                ["Origin, X-Accept-Encoding", "accept-encoding"]
+            );
+            assert!(
+                !res.headers().contains_key(CONTENT_ENCODING),
+                "304 response must not carry Content-Encoding"
+            );
+        }
     }
 
     // RFC 9110 §15.2: 1xx Informational responses have no body.
@@ -1126,6 +1354,11 @@ mod tests {
             Ok::<_, Infallible>(
                 Response::builder()
                     .header(CONTENT_ENCODING, "br")
+                    .header(CONTENT_LENGTH, 14)
+                    .header(crate::header::ETAG, "\"v1\"")
+                    .header("x-keep", "yes")
+                    .header("content-type", "text/plain")
+                    .header("cache-control", "public")
                     .body(Body::from("already brotli"))
                     .unwrap(),
             )
@@ -1144,6 +1377,26 @@ mod tests {
             assert_eq!(res.status(), status, "{accept:?}");
             if status == crate::StatusCode::OK {
                 assert_eq!(res.headers()[CONTENT_ENCODING], "br");
+                assert_eq!(
+                    res.into_body().collect().await.unwrap().to_bytes(),
+                    "already brotli"
+                );
+            } else {
+                assert_eq!(res.headers()["x-keep"], "yes");
+                assert_eq!(res.headers()[VARY], "accept-encoding");
+                assert!(!res.headers().contains_key("content-type"));
+                assert!(!res.headers().contains_key("cache-control"));
+                for name in [CONTENT_ENCODING, CONTENT_LENGTH, crate::header::ETAG] {
+                    assert!(!res.headers().contains_key(name));
+                }
+                assert!(
+                    res.into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
             }
         }
     }

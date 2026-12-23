@@ -5,14 +5,15 @@
 
 use super::CompressionLevel;
 use super::body::StreamCompressionBody;
-use crate::HeaderValue;
 use crate::StreamingBody;
 use crate::headers::encoding::{AcceptEncoding, AcceptEncodingPreferences, Encoding};
 use crate::layer::compression::predicate::{
     DefaultStreamPredicate, Predicate, PreferredEncoding, should_compress_as_get,
 };
-use crate::layer::compression::refuses_present_coding;
-use crate::layer::remove_header::remove_payload_metadata_headers;
+use crate::layer::compression::{
+    encoded_headers, ensure_vary_accept_encoding, if_none_match_values, refuses_present_coding,
+    rejected_headers, revalidation_headers,
+};
 use crate::{Request, Response, StatusCode, header};
 use rama_core::Service;
 use rama_core::extensions::ExtensionsRef;
@@ -21,7 +22,7 @@ use rama_http_headers::HeaderMapExt;
 use rama_http_headers::TransferEncoding;
 use rama_http_types::{Method, header::content_type::extract_essence};
 use rama_utils::macros::define_inner_service_accessors;
-use rama_utils::str::{starts_with_ignore_ascii_case, submatch_ignore_ascii_case};
+use rama_utils::str::starts_with_ignore_ascii_case;
 
 /// Compress response bodies of the underlying service.
 ///
@@ -146,16 +147,25 @@ where
     async fn serve(&self, req: Request<ReqBody>) -> Result<Self::Output, Self::Error> {
         let preferences = AcceptEncodingPreferences::from_headers(req.headers(), self.accept);
         let req_method = req.method().clone();
+        let validators = if_none_match_values(req.headers());
 
         let mut res = self.inner.serve(req).await?;
 
+        if res.status() == StatusCode::NOT_MODIFIED {
+            revalidation_headers(
+                res.headers_mut(),
+                &preferences,
+                validators.as_deref().unwrap_or_default(),
+            );
+            return Ok(res.map(StreamCompressionBody::empty));
+        }
         // RFC 9110 §9.3.6 (CONNECT) and the body-prohibiting status codes (1xx Informational,
-        // 204 No Content, 205 Reset Content, 304 Not Modified) mean there is no representation
+        // 204 No Content, 205 Reset Content) mean there is no representation
         // to encode (or to reject for the client). A HEAD response describes the GET one
         // (RFC 9110 §9.3.2), so it is decided alike and only its empty body is left as is.
         let is_head = req_method == Method::HEAD;
         let body_allowed = req_method != Method::CONNECT
-            && !matches!(res.status().as_u16(), 100..=199 | 204 | 205 | 304);
+            && !matches!(res.status().as_u16(), 100..=199 | 204 | 205);
 
         let should_compress = if body_allowed
             // never recompress responses that are already compressed
@@ -191,10 +201,10 @@ where
             None if self.enforce_not_acceptable && body_allowed => {
                 let (mut parts, body) = res.into_parts();
                 parts.status = StatusCode::NOT_ACCEPTABLE;
-                ensure_vary_accept_encoding(&mut parts.headers);
+                rejected_headers(&mut parts.headers);
                 return Ok(Response::from_parts(
                     parts,
-                    StreamCompressionBody::identity(body),
+                    StreamCompressionBody::empty(body),
                 ));
             }
             None => Encoding::Identity,
@@ -202,57 +212,48 @@ where
 
         let (mut parts, body) = res.into_parts();
 
-        if should_compress {
-            ensure_vary_accept_encoding(&mut parts.headers);
+        if !should_compress || encoding == Encoding::Identity {
+            if should_compress {
+                ensure_vary_accept_encoding(&mut parts.headers);
+            }
+            return Ok(Response::from_parts(
+                parts,
+                StreamCompressionBody::identity(body),
+            ));
         }
-
-        let always_flush = parts
-            .headers
-            .get("x-accel-buffering")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("no"))
-            || is_streaming_content_type(&parts.headers)
-            || is_chunked_encoding(&parts.headers);
-
-        tracing::trace!(
-            "should_compress = {should_compress}; always_flush = {always_flush}; encoding = {encoding}"
-        );
-
-        if is_head && should_compress && encoding != Encoding::Identity {
-            remove_payload_metadata_headers(&mut parts.headers);
-            parts
-                .headers
-                .insert(header::CONTENT_ENCODING, HeaderValue::from(encoding));
+        if is_head {
+            encoded_headers(&mut parts.headers, encoding);
             return Ok(Response::from_parts(
                 parts,
                 StreamCompressionBody::empty(body),
             ));
         }
 
-        let body = match (should_compress, encoding) {
-            // if StreamCompression is _not_ supported or the client doesn't accept it
-            (false, _) | (_, Encoding::Identity) => {
+        let always_flush = is_chunked_encoding(&parts.headers)
+            || parts
+                .headers
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+            || is_streaming_content_type(&parts.headers);
+
+        tracing::trace!(
+            "should_compress = {should_compress}; always_flush = {always_flush}; encoding = {encoding}"
+        );
+
+        encoded_headers(&mut parts.headers, encoding);
+        let body = match encoding {
+            Encoding::Identity => {
                 return Ok(Response::from_parts(
                     parts,
                     StreamCompressionBody::identity(body),
                 ));
             }
-
-            (true, Encoding::Gzip) => StreamCompressionBody::gzip(body, self.quality, always_flush),
-            (true, Encoding::Deflate) => {
-                StreamCompressionBody::deflate(body, self.quality, always_flush)
-            }
-            (true, Encoding::Brotli) => {
-                StreamCompressionBody::brotli(body, self.quality, always_flush)
-            }
-            (true, Encoding::Zstd) => StreamCompressionBody::zstd(body, self.quality, always_flush),
+            Encoding::Gzip => StreamCompressionBody::gzip(body, self.quality, always_flush),
+            Encoding::Deflate => StreamCompressionBody::deflate(body, self.quality, always_flush),
+            Encoding::Brotli => StreamCompressionBody::brotli(body, self.quality, always_flush),
+            Encoding::Zstd => StreamCompressionBody::zstd(body, self.quality, always_flush),
         };
-
-        remove_payload_metadata_headers(&mut parts.headers);
-
-        parts
-            .headers
-            .insert(header::CONTENT_ENCODING, HeaderValue::from(encoding));
 
         let res = Response::from_parts(parts, body);
         Ok(res)
@@ -272,18 +273,6 @@ fn negotiate_response_encoding(
     }
 
     preferences.preferred()
-}
-
-/// Appends `Vary: accept-encoding` unless an equivalent value is already present.
-fn ensure_vary_accept_encoding(headers: &mut header::HeaderMap) {
-    if !headers.get_all(header::VARY).iter().any(|value| {
-        submatch_ignore_ascii_case(
-            value.as_bytes(),
-            header::ACCEPT_ENCODING.as_str().as_bytes(),
-        )
-    }) {
-        headers.append(header::VARY, header::ACCEPT_ENCODING.into());
-    }
 }
 
 fn is_streaming_content_type(headers: &header::HeaderMap) -> bool {
