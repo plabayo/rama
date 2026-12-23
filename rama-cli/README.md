@@ -72,7 +72,10 @@ platform and device. Add `-j` or `--json` for JSON output.
 `rama ua view profiles.json` browses captured profiles in a terminal. Use `/`
 to filter, arrow keys to select, Page Up/Down to scroll details, and `q` to quit.
 The overview shows observed protocols, counts, freshness and sampling coverage.
-`--summary` prints a compact list; piped output uses that format automatically.
+`--summary` prints a compact list. Piped output uses that format automatically.
+For profiles with app identity templates, the overview and summary show each
+pattern with its placeholders intact. Press `/` and type a literal fragment
+or a placeholder such as `{package}` to find matching profiles.
 
 Without a path, `rama ua view` reads `RAMA_FP_DATABASE_URL`, as does
 `rama ua export --output profiles.json`. Both read public observations from the
@@ -102,6 +105,21 @@ Archives exported from either storage partition load, and
 the bare `--emulate` flag uses the profiles embedded in the binary. A request's own
 `User-Agent` header picks a profile of the same browser (any platform if its own
 is missing); without one, any profile can be picked, and an unknown browser fails.
+
+For a native profile with an app identity template, pass the name and version
+together. The package defaults to the name and the build defaults to the version.
+
+```sh
+rama send --emulate=profiles.json --http1.1 \
+  --emulate-app-name Reader --emulate-app-version 2.1 \
+  --emulate-app-package org.example.reader --emulate-app-build 42 \
+  http://localhost:8080/report
+```
+
+These flags fill placeholders after profile selection. They do not select a
+profile. Without an override, templates use Rama's process identity. Profiles
+without templates keep their recorded User-Agent. Each value accepts 1–255
+ASCII letters, digits or characters from `.-_+`.
 
 Select a request flow with `--emulate-initiator navigate|fetch|xhr|form|ws`.
 For example, `--emulate-initiator form --request POST` selects a captured POST

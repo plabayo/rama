@@ -18,6 +18,10 @@ use rama::{
 
 use crate::utils::{error::ErrorWithExitCode, terminal::display_text};
 
+#[cfg(test)]
+#[path = "../tests/fixtures/captured.rs"]
+mod captured_fixture;
+
 pub mod cmd;
 pub mod trace;
 pub mod utils;

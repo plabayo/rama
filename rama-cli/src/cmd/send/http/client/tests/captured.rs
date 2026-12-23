@@ -1,29 +1,18 @@
 use super::*;
 use crate::cmd::send::{http::request::build as build_request, next::following_requests};
 use rama::{
-    http::{HeaderMap, HeaderValue, Method, Version},
+    http::{Method, Version},
     ua::{
         UserAgent,
         profile::{
             capture::{
-                CAPTURE_REVISION,
                 completeness::ProfileCaptureCompleteness,
-                headers::HeaderCapturePolicy,
                 joint::{
                     CaptureLevel, CapturedSlot, CapturedSlotKind, JointCapture, JointCaptureLimits,
                 },
-                observation::ProfileCapture,
                 order::{OrderCaptureLimits, OrderNamespace, OrderedProtocolCapture},
             },
-            evidence::{
-                ProfileEvidence, ProfileScopeEvidence,
-                ingestion::ObservationId,
-                window::{ProfileWindowLimits, RetainedBucketWindow},
-            },
-            format::{
-                archive::{ProfileArchiveEntry, ProfileArchiveLimits, ProfileArchiveWriter},
-                canonical::CanonicalDomain,
-            },
+            format::canonical::CanonicalDomain,
             model::{
                 identity::{ConnectionContext, FlowKey, ProfileKey, Transport},
                 runtime_hints::RequestInitiator,
@@ -92,109 +81,7 @@ fn captured_archive_for_version(
     method: Method,
 ) -> Vec<u8> {
     let profile = ProfileKey::from_user_agent(&UserAgent::new(CUSTOM_PROFILE_USER_AGENT));
-    let mut headers = HeaderMap::new();
-    if version == Version::HTTP_11 {
-        headers.insert("host", HeaderValue::from_static("capture.invalid"));
-    }
-    headers.insert("accept", HeaderValue::from_static("application/pr10-test"));
-    headers.insert(
-        "user-agent",
-        HeaderValue::from_static(CUSTOM_PROFILE_USER_AGENT),
-    );
-    headers.insert("accept-language", HeaderValue::from_static("en-GB"));
-    let policy = HeaderCapturePolicy::default();
-    // A QUIC connection recorded without its TLS offer is named as such.
-    let context = ConnectionContext {
-        transport: (version == Version::HTTP_3).then_some(Transport::Quic),
-        ..ConnectionContext::default()
-    };
-    let request = ProfileCapture {
-        revision: CAPTURE_REVISION,
-        profile: profile.clone(),
-        flow: Some(FlowKey::Http {
-            version,
-            method,
-            initiator,
-            fetch: None,
-            connection: context.clone(),
-        }),
-        connection: context.clone(),
-        joint: JointCapture {
-            completeness: ProfileCaptureCompleteness::Complete,
-            level: CaptureLevel::Request,
-            slots: vec![CapturedSlot {
-                kind: CapturedSlotKind::Headers,
-                value: policy
-                    .capture(
-                        ProfileCaptureCompleteness::Complete,
-                        version,
-                        &headers,
-                        None,
-                    )
-                    .unwrap()
-                    .canonical(&policy)
-                    .unwrap(),
-            }]
-            .into(),
-        },
-    };
-    let connection = ProfileCapture {
-        revision: CAPTURE_REVISION,
-        profile: profile.clone(),
-        flow: None,
-        connection: context,
-        joint: JointCapture {
-            completeness: ProfileCaptureCompleteness::Complete,
-            level: CaptureLevel::Connection,
-            slots,
-        },
-    };
-    let mut scopes = Vec::new();
-    for capture in [connection, request] {
-        let prepared = capture
-            .prepare(false, JointCaptureLimits::default())
-            .unwrap();
-        for input in prepared.buckets {
-            let mut window = RetainedBucketWindow::new(
-                input.value.validated_domain(65536).unwrap(),
-                input.scope.id,
-                [3; 32],
-                ProfileWindowLimits::default(),
-            )
-            .unwrap();
-            window
-                .observe(
-                    100,
-                    100,
-                    ObservationId {
-                        run: [1; 16],
-                        sequence: 1,
-                    },
-                    &input.value,
-                )
-                .unwrap();
-            scopes.push(ProfileScopeEvidence {
-                scope: input.scope,
-                flow: prepared.flow.clone(),
-                structure: input.structure,
-                window: window.snapshot(),
-            });
-        }
-    }
-    scopes.sort_unstable_by_key(|scope| scope.scope.id);
-    ProfileArchiveWriter::new(Vec::new(), false, 100, 14, ProfileArchiveLimits::default())
-        .unwrap()
-        .write_profile(ProfileArchiveEntry {
-            evidence: ProfileEvidence {
-                format_version: 1,
-                profile: profile.canonical(65536).unwrap(),
-                scopes: scopes.into(),
-            },
-            sampler_seed: [3; 32],
-        })
-        .unwrap()
-        .finish()
-        .unwrap()
+    crate::captured_fixture::captured_archive(&profile, slots, version, initiator, method)
 }
 
 #[derive(Debug)]
@@ -364,6 +251,24 @@ async fn captured_http3_connector_lowers_unappliable_preferences() {
             .is_ok_and(|received| received.is_ok()),
         "unappliable QUIC versions are lowered, not refused"
     );
+}
+
+#[test]
+fn app_identity_requires_emulation_and_a_complete_product() {
+    let name = "--emulate-app-name";
+    let version = "--emulate-app-version";
+    let base = ["rama-send-test", "http://example.test"];
+    for args in [
+        &[name, "Reader", version, "1"][..],
+        &["--emulate", name, "Reader"],
+        &["--emulate", version, "1"],
+        &["--emulate", "--emulate-app-build", "7"],
+        &["--emulate", "--emulate-app-package", "org.example"],
+    ] {
+        assert!(!accepted(&[&base[..], args].concat()), "{args:?}");
+    }
+    let cfg = send_cfg(&["--emulate", name, "bad name", version, "1", base[1]]);
+    cfg.app.identity().unwrap_err();
 }
 
 #[test]

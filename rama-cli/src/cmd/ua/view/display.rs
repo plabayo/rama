@@ -310,11 +310,20 @@ impl Row {
             .zip(protocols)
             .filter_map(|(layer, present)| present.then_some(layer.chip()))
             .collect();
-        let search = format!(
+        let mut search = format!(
             "{client} {version} {platform} {device} {} {user_agent}",
             chips.join(" ")
         )
         .to_lowercase();
+        // AppTemplate validates printable ASCII. Keep the original pattern for
+        // display and index its placeholders alongside the recorded header.
+        let mut template_bytes = 0;
+        for template in &profile.key.app_templates {
+            let pattern = template.as_str();
+            template_bytes += pattern.len();
+            search.push(' ');
+            search.push_str(&pattern.to_ascii_lowercase());
+        }
         let retained = profile.captured.as_ref().map_or(0, |captured| {
             let mut shared = RetainedShares::default();
             captured
@@ -325,7 +334,7 @@ impl Row {
                 .sum()
         });
         Ok(Self {
-            retained: retained + search.len() + user_agent.len(),
+            retained: retained + template_bytes + search.len() + user_agent.len(),
             profile,
             client,
             version,
@@ -346,7 +355,7 @@ impl Row {
             .zip(self.protocols)
             .filter_map(|(layer, present)| present.then_some(layer.chip()))
             .collect();
-        format!(
+        let mut summary = format!(
             "{} {} {} {}  [{}]  {} observed",
             self.client,
             self.version,
@@ -358,7 +367,12 @@ impl Row {
                 chips.join(", ")
             },
             self.weight
-        )
+        );
+        for template in &self.profile.key.app_templates {
+            summary.push_str("  app-template=");
+            summary.push_str(template.as_str());
+        }
+        summary
     }
 
     /// Read the filter as emulation reads an auto-detected User-Agent: the browser,

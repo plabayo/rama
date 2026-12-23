@@ -609,6 +609,13 @@ fn profile_view(index: usize, row: &Row) -> ProfileView {
         })
         .collect::<Vec<Vec<_>>>();
     let mut overview = Vec::new();
+    if !row.profile.key.app_templates.is_empty() {
+        overview.push(Line::from(Span::styled("App identity templates", SECTION)));
+        for template in &row.profile.key.app_templates {
+            overview.push(Line::from(format!("  {}", template.as_str())));
+        }
+        overview.push(Line::default());
+    }
     match &row.profile.captured {
         None => overview.push(Line::from(Span::styled("No captured observations.", DIM))),
         Some(captured) => {
@@ -781,7 +788,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         key("PgUp PgDn", "scroll the capture"),
         key(
             "/ Esc",
-            "filter on client, version, platform, UA or H3, QTLS…",
+            "filter by client, version, OS, UA, template or layer",
         ),
         key("q Ctrl-C", "quit"),
         Line::default(),
@@ -852,6 +859,43 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn app_templates_are_visible_and_searchable_without_expansion() {
+        let mut profile_key = ProfileKey::new("native");
+        profile_key.user_agent = Some("Recorded/1".into());
+        let literal = Row::from_profile(UserAgentProfile::new(profile_key.clone())).unwrap();
+        let patterns = ["{name}/{version} NetKit", "{package} (build {build})"];
+        for pattern in patterns {
+            profile_key
+                .app_templates
+                .push(Box::<str>::from(pattern).try_into().unwrap());
+        }
+        let row = Row::from_profile(UserAgentProfile::new(profile_key)).unwrap();
+        assert_eq!(
+            row.summary(),
+            format!(
+                "{}  app-template={}  app-template={}",
+                literal.summary(),
+                patterns[0],
+                patterns[1]
+            )
+        );
+        assert!(!literal.summary().contains("app-template"));
+        let mut app = App::new(vec![literal, row], "test input".to_owned());
+        assert!(!screen(&app, 120, 24).contains("App identity templates"));
+        app.key(key(KeyCode::Char('/')));
+        for ch in "recorded NETKIT {PACKAGE}".chars() {
+            app.key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.visible, [1]);
+        let text = screen(&app, 120, 24);
+        assert!(text.contains("Recorded/1"));
+        assert!(text.contains("App identity templates"));
+        for pattern in patterns {
+            assert!(text.contains(pattern));
+        }
     }
 
     #[test]
