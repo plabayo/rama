@@ -189,15 +189,6 @@ pub struct Config {
     /// Reject, rather than drop, `Content-Length` or `Transfer-Encoding` on a successful response to CONNECT,
     /// which RFC 9110 §9.3.6 forbids as a tunnel follows the response.
     pub strict_connect_framing: bool,
-    /// Keep `Content-Length: 0` on a `1xx` or `204` response, so a relay can pass it on: a
-    /// client accepts the field and a server sends it. RFC 9110 §8.6 forbids it there, but some
-    /// origins send it. Disabled by default: a client rejects such a response and a server
-    /// drops the field.
-    ///
-    /// Any other length is still rejected or dropped, as an HTTP/1.1 recipient acting on it
-    /// would read the next response as this one's body. A successful response to CONNECT is
-    /// not affected.
-    pub keep_zero_content_length: bool,
     /// How outer SP and HTAB of regular field values are handled, received and sent.
     /// Defaults to [`HeaderValueWhitespacePolicy::DEFAULT`].
     pub header_value_whitespace: HeaderValueWhitespacePolicy,
@@ -235,7 +226,6 @@ impl Default for Config {
             extended_connect: false,
             datagrams: Some(DatagramConfig::default()),
             strict_connect_framing: false,
-            keep_zero_content_length: false,
             header_value_whitespace: HeaderValueWhitespacePolicy::DEFAULT,
             #[cfg(feature = "opentelemetry")]
             metrics: None,

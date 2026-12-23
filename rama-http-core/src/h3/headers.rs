@@ -433,7 +433,6 @@ pub(crate) fn response(fields: Vec<FieldPair>) -> Result<Response<()>, Error> {
         false,
         Extensions::new(),
         ReceivedHeaderValueWhitespace::Reject,
-        false,
     )
 }
 
@@ -444,9 +443,8 @@ pub(crate) fn response_for_method(
     connect: bool,
     extensions: Extensions,
     header_value_whitespace: ReceivedHeaderValueWhitespace,
-    keep_zero_content_length: bool,
 ) -> Result<Response<()>, Error> {
-    let fields = parse(fields, false, header_value_whitespace)?;
+    let mut fields = parse(fields, false, header_value_whitespace)?;
     if fields.headers.contains_key(header::TE) {
         return Err(malformed("TE forbidden in response"));
     }
@@ -471,12 +469,15 @@ pub(crate) fn response_for_method(
     // RFC 9110 §9.3.6: a successful CONNECT (any 2xx) ignores Content-Length for framing.
     // The field stays visible so protocols forbidding it can reject the message (RFC 9297 §3.2).
     let tunnel = connect && status.is_success();
-    if !tunnel
-        && let Some(length) = content_length(&fields.headers)?
-        && (status.is_informational() || status == StatusCode::NO_CONTENT)
-        && !(keep_zero_content_length && length == 0)
-    {
-        return Err(malformed("content-length forbidden on this response"));
+    if !tunnel && let Some(length) = content_length(&fields.headers)? {
+        let no_content = status == StatusCode::NO_CONTENT;
+        if status.is_informational() || (no_content && length != 0) {
+            return Err(malformed("content-length forbidden on this response"));
+        }
+        if no_content {
+            // Tolerate Content-Length: 0 from real origins, but do not expose it.
+            fields.headers.remove(header::CONTENT_LENGTH);
+        }
     }
     let (mut parts, ()) = Response::new(()).into_parts();
     parts.status = status;
@@ -846,10 +847,10 @@ pub(crate) fn encode_response<B>(
         Outgoing::Response,
         nominations.as_ref(),
     ))?;
-    let length = content_length(response.headers())?;
+    content_length(response.headers())?;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
         || ((response.status().is_informational() || response.status() == StatusCode::NO_CONTENT)
-            && length.is_some_and(|length| length != 0 || !shared.config.keep_zero_content_length))
+            && response.headers().contains_key(header::CONTENT_LENGTH))
     {
         return Err(malformed("invalid response status or content-length"));
     }
@@ -1749,7 +1750,6 @@ mod tests {
             true,
             Extensions::new(),
             ReceivedHeaderValueWhitespace::Reject,
-            false,
         )
         .unwrap();
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "invalid");
@@ -1769,7 +1769,6 @@ mod tests {
                     true,
                     Extensions::new(),
                     ReceivedHeaderValueWhitespace::Reject,
-                    false,
                 )
                 .unwrap_or_else(|error| panic!("CONNECT {status} CL={length}: {error:?}"));
                 assert_eq!(response.headers()[header::CONTENT_LENGTH], length);
@@ -1777,13 +1776,16 @@ mod tests {
         }
         // Without a tunnel the ordinary framing rules stay.
         for (status, connect) in [("204", false), ("103", true), ("403", true)] {
-            let length = if status == "403" { "invalid" } else { "0" };
+            let length = match status {
+                "403" => "invalid",
+                "204" => "5",
+                _ => "0",
+            };
             response_for_method(
                 fields(&[(":status", status), ("content-length", length)]),
                 connect,
                 Extensions::new(),
                 ReceivedHeaderValueWhitespace::Reject,
-                false,
             )
             .unwrap_err();
         }
@@ -1792,35 +1794,26 @@ mod tests {
             true,
             Extensions::new(),
             ReceivedHeaderValueWhitespace::Reject,
-            false,
         )
         .unwrap();
         assert_eq!(refused.headers()[header::CONTENT_LENGTH], "5");
     }
 
     #[test]
-    fn only_a_zero_content_length_is_kept_on_a_response_without_content() {
-        for (status, length, keep, accepted) in [
-            ("204", "0", true, true),
-            ("103", "0", true, true),
-            ("204", "5", true, false),
-            ("103", "5", true, false),
-            ("204", "invalid", true, false),
-            ("204", "0", false, false),
-            ("103", "0", false, false),
-            ("204", "5", false, false),
-        ] {
-            let result = response_for_method(
-                fields(&[(":status", status), ("content-length", length)]),
-                false,
-                Extensions::new(),
-                ReceivedHeaderValueWhitespace::Reject,
-                keep,
-            );
-            assert_eq!(result.is_ok(), accepted, "{status} CL={length} keep={keep}");
-            if let Ok(response) = result {
-                assert_eq!(response.headers()[header::CONTENT_LENGTH], length);
-            }
+    fn no_content_strips_a_zero_content_length() {
+        for lengths in [&["0"][..], &["0", "0"], &["0, 0"]] {
+            let mut head = vec![(":status", "204"), ("x-kept", "yes")];
+            head.extend(lengths.iter().map(|length| ("content-length", *length)));
+            let response = response(fields(&head)).unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+            assert_eq!(response.headers()["x-kept"], "yes");
+        }
+        for lengths in [&["13"][..], &["invalid"], &["0", "13"]] {
+            let mut head = vec![(":status", "204")];
+            head.extend(lengths.iter().map(|length| ("content-length", *length)));
+            let error = response(fields(&head)).unwrap_err();
+            assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{lengths:?}");
         }
     }
 
@@ -3923,7 +3916,7 @@ mod tests {
             vec![("x", "v"), (":status", "200")],
             vec![(":status", "200"), (":status", "200")],
             vec![(":status", "101")],
-            vec![(":status", "204"), ("content-length", "0")],
+            vec![(":status", "204"), ("content-length", "1")],
             vec![(":status", "200"), ("connection", "close")],
             vec![
                 (":status", "200"),
