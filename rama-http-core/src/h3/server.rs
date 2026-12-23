@@ -28,7 +28,7 @@ use rama_http::{
     io::upgrade::{self, Pending},
 };
 use rama_http_types::{
-    Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode,
     body::StreamingBody,
     header::{self, trailer::ForbiddenTrailers},
     proto::{
@@ -57,7 +57,8 @@ use super::{
 };
 use crate::{
     headers::{
-        ResponseLength, correct_content_length, is_tunnel_response, set_content_length_if_missing,
+        ResponseLength, content_length_parse_all, correct_content_length, is_tunnel_response,
+        set_content_length_if_missing,
     },
     server::conn::timeout::{Activity, ConnTimer, HeadBudget},
 };
@@ -841,6 +842,11 @@ impl<C: transport::Connection> SendResponse<C> {
         self.shared.override_priority(self.id, priority);
     }
 
+    /// Whether a `1xx` or `204` with these headers is sent with its `Content-Length`.
+    fn keeps_content_length(&self, headers: &HeaderMap) -> bool {
+        self.shared.config.keep_zero_content_length && content_length_parse_all(headers) == Some(0)
+    }
+
     /// Send a non-101 informational response before the final response.
     pub async fn send_informational(&mut self, mut response: Response<()>) -> Result<(), Error> {
         if !response.status().is_informational()
@@ -851,12 +857,11 @@ impl<C: transport::Connection> SendResponse<C> {
                 "expected informational response",
             ));
         }
-        if response
-            .headers_mut()
-            .remove(header::CONTENT_LENGTH)
-            .is_some()
+        if response.headers().contains_key(header::CONTENT_LENGTH)
+            && !self.keeps_content_length(response.headers())
         {
             debug!("content-length dropped: forbidden for an informational response");
+            response.headers_mut().remove(header::CONTENT_LENGTH);
         }
         headers::wait_for_header_admission(&self.shared, response.extensions()).await?;
         self.flush(false).await?;
@@ -891,6 +896,8 @@ impl<C: transport::Connection> SendResponse<C> {
         let response_length = ResponseLength::of(Some(&self.method), response.status());
         if response_length == ResponseLength::Forbidden
             && response.headers().contains_key(header::CONTENT_LENGTH)
+            && (is_tunnel_response(Some(&self.method), response.status())
+                || !self.keeps_content_length(response.headers()))
         {
             debug!("content-length dropped: forbidden for this response");
             response.headers_mut().remove(header::CONTENT_LENGTH);

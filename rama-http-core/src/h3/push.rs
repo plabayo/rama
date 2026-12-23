@@ -428,6 +428,7 @@ impl Push {
                 false,
                 Extensions::new(),
                 self.reader.shared.config.header_value_whitespace.receive,
+                self.reader.shared.config.keep_zero_content_length,
             )
             .map_err(|error| self.reader.reject(error.remote()))?;
             response.extensions().insert(self.priority_handle());

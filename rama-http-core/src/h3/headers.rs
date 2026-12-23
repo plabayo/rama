@@ -433,6 +433,7 @@ pub(crate) fn response(fields: Vec<FieldPair>) -> Result<Response<()>, Error> {
         false,
         Extensions::new(),
         ReceivedHeaderValueWhitespace::Reject,
+        false,
     )
 }
 
@@ -443,6 +444,7 @@ pub(crate) fn response_for_method(
     connect: bool,
     extensions: Extensions,
     header_value_whitespace: ReceivedHeaderValueWhitespace,
+    keep_zero_content_length: bool,
 ) -> Result<Response<()>, Error> {
     let fields = parse(fields, false, header_value_whitespace)?;
     if fields.headers.contains_key(header::TE) {
@@ -469,12 +471,10 @@ pub(crate) fn response_for_method(
     // RFC 9110 §9.3.6: a successful CONNECT (any 2xx) ignores Content-Length for framing.
     // The field stays visible so protocols forbidding it can reject the message (RFC 9297 §3.2).
     let tunnel = connect && status.is_success();
-    if !tunnel {
-        content_length(&fields.headers)?;
-    }
     if !tunnel
+        && let Some(length) = content_length(&fields.headers)?
         && (status.is_informational() || status == StatusCode::NO_CONTENT)
-        && fields.headers.contains_key(header::CONTENT_LENGTH)
+        && !(keep_zero_content_length && length == 0)
     {
         return Err(malformed("content-length forbidden on this response"));
     }
@@ -846,10 +846,10 @@ pub(crate) fn encode_response<B>(
         Outgoing::Response,
         nominations.as_ref(),
     ))?;
-    content_length(response.headers())?;
+    let length = content_length(response.headers())?;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
         || ((response.status().is_informational() || response.status() == StatusCode::NO_CONTENT)
-            && response.headers().contains_key(header::CONTENT_LENGTH))
+            && length.is_some_and(|length| length != 0 || !shared.config.keep_zero_content_length))
     {
         return Err(malformed("invalid response status or content-length"));
     }
@@ -1749,6 +1749,7 @@ mod tests {
             true,
             Extensions::new(),
             ReceivedHeaderValueWhitespace::Reject,
+            false,
         )
         .unwrap();
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "invalid");
@@ -1768,6 +1769,7 @@ mod tests {
                     true,
                     Extensions::new(),
                     ReceivedHeaderValueWhitespace::Reject,
+                    false,
                 )
                 .unwrap_or_else(|error| panic!("CONNECT {status} CL={length}: {error:?}"));
                 assert_eq!(response.headers()[header::CONTENT_LENGTH], length);
@@ -1781,6 +1783,7 @@ mod tests {
                 connect,
                 Extensions::new(),
                 ReceivedHeaderValueWhitespace::Reject,
+                false,
             )
             .unwrap_err();
         }
@@ -1789,9 +1792,36 @@ mod tests {
             true,
             Extensions::new(),
             ReceivedHeaderValueWhitespace::Reject,
+            false,
         )
         .unwrap();
         assert_eq!(refused.headers()[header::CONTENT_LENGTH], "5");
+    }
+
+    #[test]
+    fn only_a_zero_content_length_is_kept_on_a_response_without_content() {
+        for (status, length, keep, accepted) in [
+            ("204", "0", true, true),
+            ("103", "0", true, true),
+            ("204", "5", true, false),
+            ("103", "5", true, false),
+            ("204", "invalid", true, false),
+            ("204", "0", false, false),
+            ("103", "0", false, false),
+            ("204", "5", false, false),
+        ] {
+            let result = response_for_method(
+                fields(&[(":status", status), ("content-length", length)]),
+                false,
+                Extensions::new(),
+                ReceivedHeaderValueWhitespace::Reject,
+                keep,
+            );
+            assert_eq!(result.is_ok(), accepted, "{status} CL={length} keep={keep}");
+            if let Ok(response) = result {
+                assert_eq!(response.headers()[header::CONTENT_LENGTH], length);
+            }
+        }
     }
 
     #[test]

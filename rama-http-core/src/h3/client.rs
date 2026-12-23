@@ -730,6 +730,7 @@ where
                     method == Method::CONNECT,
                     request_extensions.fork(),
                     self.shared.config.header_value_whitespace.receive,
+                    self.shared.config.keep_zero_content_length,
                 )
                 .map_err(|error| reader.reject(error.remote()))?;
                 response
@@ -846,6 +847,7 @@ where
                 method == Method::CONNECT,
                 request_extensions.fork(),
                 self.shared.config.header_value_whitespace.receive,
+                self.shared.config.keep_zero_content_length,
             )
             .map_err(|error| reader.reject(error.remote()))?;
             response
