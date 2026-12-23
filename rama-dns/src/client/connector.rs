@@ -61,7 +61,7 @@ impl<R> DnsConnectorLayer<R> {
     }
 
     generate_set_and_with! {
-        /// See [`DnsConnector::timeout`].
+        /// See [`DnsConnector::with_timeout`].
         pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
             self.timeout = timeout;
             self

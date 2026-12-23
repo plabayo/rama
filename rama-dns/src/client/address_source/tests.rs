@@ -16,6 +16,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
 };
 use tokio::time::Instant;
 
@@ -555,6 +556,59 @@ async fn a_failed_lookup_is_reported_as_a_dns_resolve_error() {
                 .is_some_and(|error| error.domain() == &domain())))
     );
     assert!(!candidates.is_empty());
+}
+
+struct AnswerAfter(Duration);
+
+impl DnsAddressResolver for AnswerAfter {
+    type Error = Infallible;
+
+    fn lookup_ipv4(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv4Addr, Infallible>> + Send + '_ {
+        stream::once(async move {
+            tokio::time::sleep(self.0).await;
+            Ok(Ipv4Addr::new(192, 0, 2, 1))
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
+        stream::empty()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_lands_with_the_deadline_does_not_pass() {
+    let timeout = Duration::from_secs(5);
+    let source =
+        DnsAddressSource::new(AnswerAfter(Duration::from_secs(10)), domain()).with_timeout(timeout);
+    let extensions = Extensions::new();
+    extensions.insert(DnsResolveIpMode::SingleIpV4);
+    let mut candidates = source.stream(&extensions);
+
+    // The lookup is pending inside the deadline.
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(candidates.poll_next_unpin(cx)))
+            .await
+            .is_pending()
+    );
+
+    // Both the deadline and the answer are in the past by the next poll.
+    tokio::time::advance(Duration::from_secs(20)).await;
+
+    let error = candidates.next().await.unwrap().unwrap_err();
+    assert_eq!(
+        error
+            .find_cause::<DnsTimeoutError>()
+            .map(DnsTimeoutError::timeout),
+        Some(timeout),
+        "{error}",
+    );
+    assert!(candidates.next().await.is_none());
 }
 
 struct SlowSecondAnswer;

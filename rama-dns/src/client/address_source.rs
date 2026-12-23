@@ -123,16 +123,11 @@ pub(super) fn within<'a, T: Send + 'a>(
         let deadline = deadline_after(timeout);
         let mut stream = std::pin::pin!(stream);
         loop {
-            // A ready candidate wins the race inside `timeout_at`, so the deadline is read
-            // before the next one is asked for.
-            let item = if Instant::now() >= deadline {
-                None
-            } else {
-                match tokio::time::timeout_at(deadline, stream.next()).await {
-                    Ok(Some(item)) => Some(item),
-                    Ok(None) => return,
-                    Err(_elapsed) => None,
-                }
+            // A ready answer wins the race inside `timeout_at`, so the deadline is checked after one arrives.
+            let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(item)) if Instant::now() < deadline => Some(item),
+                Ok(Some(_)) | Err(_) => None,
+                Ok(None) => return,
             };
             let Some(item) = item else {
                 yielder
