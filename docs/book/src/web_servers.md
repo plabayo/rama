@@ -124,8 +124,8 @@ Covering CQRS properly is out of scope of this doc as well as the knowledge of t
 You can however start your journey in that rabbit hole by reading these resources:
 
 - [Ubiquitous language](https://martinfowler.com/bliki/UbiquitousLanguage.html)
-- [The Blue Book](https://www.amazon.com/Domain-Driven-Design-Tackling-Complexity-Software-ebook/dp/B00794TAUG) e original text on DDD by Eric Evans
-- [The Red Book](https://www.amazon.com/Implementing-Domain-Driven-Design-Vaughn-Vernon-ebook/dp/B00BCLEBN8) - a book refined from years of experience with DDD
+- [The Blue Book](https://www.informit.com/store/domain-driven-design-tackling-complexity-in-the-heart-9780321125217) - Eric Evans’ original book on domain-driven design
+- [The Red Book](https://www.informit.com/store/implementing-domain-driven-design-9780321834577) - Vaughn Vernon’s guide to implementing domain-driven design
 
 ## Examples
 

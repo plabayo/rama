@@ -190,22 +190,34 @@ def check_echo(device, output, *, secrets):
     """
     receipt = {"cell": "echo", "origin": ECHO_ORIGIN, "protocols": None}
     try:
-        for attempt in (1, 2):
+        # Like the journey cells, give a slow device a third fresh session.
+        # Echo runs last, so pause in lieu of running other cells in between.
+        timeouts = (30, 30, 60)
+        for attempt, timeout in enumerate(timeouts, 1):
             receipt["attempts"] = attempt
+            stage = "session"
             try:
                 with device_session(*device) as driver:
-                    driver.set_page_load_timeout(30)
-                    driver.set_script_timeout(30)
+                    driver.set_page_load_timeout(timeout)
+                    driver.set_script_timeout(timeout)
+                    stage = "navigate"
                     driver.get(ECHO_ORIGIN)
                     # A same-origin fetch reuses the navigation's connection and reads raw JSON.
+                    stage = "fetch"
                     report = driver.execute_async_script(FETCH_JSON, ECHO_ORIGIN)
+                    stage = "teardown"
                 break
             except (InvalidSessionIdException, TimeoutException) as error:
-                if attempt == 2:
+                if attempt == len(timeouts):
                     raise
-                receipt["first_failure_reason"] = failure_reason(
+                prefix = "first" if attempt == 1 else "second"
+                receipt[f"{prefix}_failure_stage"] = stage
+                receipt[f"{prefix}_failure_reason"] = failure_reason(
                     error, secrets=secrets, driver_message=True
                 )
+                if attempt == 2:
+                    time.sleep(10)
+        stage = "report"
         if not isinstance(report, dict):
             raise ValueError("echo returned no JSON report")
         receipt["http_version"] = (report.get("http") or {}).get("version")
@@ -214,9 +226,11 @@ def check_echo(device, output, *, secrets):
         receipt["status"] = "failed" if receipt["ja4"]["matched"] is False else "passed"
     except Exception as error:
         receipt["status"] = "failed"
+        receipt["failure_stage"] = stage
         receipt["failure_reason"] = failure_reason(error, secrets=secrets, driver_message=True)
     write_receipt(output / "echo.json", receipt, secrets=secrets)
-    print(receipt["status"].upper(), "echo", json.dumps(receipt.get("ja4")), flush=True)
+    detail = receipt.get("failure_stage") or json.dumps(receipt.get("ja4"))
+    print(receipt["status"].upper(), "echo", detail, flush=True)
     return receipt["status"] == "passed"
 
 
