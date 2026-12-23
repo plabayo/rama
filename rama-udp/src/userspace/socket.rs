@@ -507,7 +507,8 @@ impl Sender {
             return Poll::Ready(Err(invalid()));
         }
         if let Some(obs) = reply
-            && (obs.binding != self.binding
+            && (obs.source == super::ObservationSource::Capture
+                || obs.binding != self.binding
                 || obs.path != path
                 || !summary.is_some_and(|p| p.generation == obs.generation))
         {
@@ -567,6 +568,12 @@ impl Sender {
 
         let split = outgoing.ip_fragment && packet_len > mtu;
         let (packets, wire_len) = if split {
+            if local.is_ipv4()
+                && self.stack.0.rewrites_zero_ipv4_id
+                && options.identification.or(defaults.identification) == Some(0)
+            {
+                return Poll::Ready(Err(invalid()));
+            }
             // UDP emits fixed base headers. Compute admission before reserving
             // an ID, allocating or copying data on a pending send.
             let prefix = if local.is_ipv4() { 20 } else { 48 };

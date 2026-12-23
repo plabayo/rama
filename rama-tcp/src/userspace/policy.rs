@@ -469,7 +469,7 @@ pub struct Ipv4Evidence {
     pub dont_fragment: bool,
 }
 
-/// Validated handshake packet on the userspace IP link. Role is always
+/// Handshake evidence. See SavedSyn for kernel checksum status. Role is always
 /// the local endpoint's role. Extension bytes are a bounded prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

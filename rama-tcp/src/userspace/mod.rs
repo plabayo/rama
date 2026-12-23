@@ -20,8 +20,11 @@
 //! Transmit still uses MSS and path MTU and keeps IPv4 DF set.
 //!
 //! See the `userspace_tcp` example for two layouts and a lossy memory link.
-//! This implementation is experimental. Live kernel interoperability is unverified.
+//! This implementation is experimental. Linux raw sockets share delivery
+//! with kernel TCP. Disable reset_unknown on shared links. Even then the
+//! kernel can reset a userspace flow. See [rama_net::ip::io::raw].
 
+pub mod capture;
 mod driver;
 mod policy;
 pub mod proto;

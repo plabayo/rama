@@ -53,6 +53,7 @@ use std::{
     time::Duration,
 };
 
+pub mod capture;
 mod driver;
 mod fragment;
 mod identification;
@@ -157,6 +158,7 @@ struct Shared {
     policy: Policy,
     mtu: usize,
     reassembly: bool,
+    rewrites_zero_ipv4_id: bool,
     entropy: fn() -> (u16, u16),
     state: Mutex<State>,
 }
@@ -258,6 +260,7 @@ impl Stack {
             entropy,
             mtu: caps.max_packet_size.min(tx.max_packet_size),
             reassembly: limits.is_some(),
+            rewrites_zero_ipv4_id: tx.rewrites_zero_ipv4_id,
             state: Mutex::default(),
         }));
         let driver = Driver {

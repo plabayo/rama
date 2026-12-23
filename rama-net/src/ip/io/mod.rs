@@ -23,6 +23,7 @@ use std::{
 };
 
 pub mod memory;
+pub mod raw;
 
 mod owned;
 #[doc(inline)]
@@ -175,6 +176,10 @@ pub struct PacketCapabilities {
     pub max_receive_batch: usize,
     /// Maximum packets accepted by one send call.
     pub max_send_batch: usize,
+    /// The sender can replace zero IPv4 IDs. Fragment producers must
+    /// assign a single nonzero ID before submitting any part. Wrappers
+    /// must forward this flag from the underlying sender.
+    pub rewrites_zero_ipv4_id: bool,
 }
 
 impl PacketCapabilities {
@@ -189,6 +194,7 @@ impl PacketCapabilities {
             max_packet_size,
             max_receive_batch,
             max_send_batch,
+            rewrites_zero_ipv4_id: false,
         }
     }
 }

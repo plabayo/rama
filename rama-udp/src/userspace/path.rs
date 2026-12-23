@@ -57,6 +57,8 @@ pub enum ObservationSource {
     PacketLink,
     /// Supplied by a caller routing a shared IP stream.
     Dispatcher,
+    /// Detached packet without a live binding.
+    Capture,
 }
 
 /// Snapshot from the received IP packet. Kernel-only ancillary fields
