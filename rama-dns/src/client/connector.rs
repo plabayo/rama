@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use super::{
     DnsAddressSource, GlobalDnsResolver,
+    address_source::BoundedCandidates,
     resolver::{DnsAddressResolver, DnsAddresssResolverOverwrite},
 };
 
@@ -170,10 +171,16 @@ where
         // rebuilds it using the normal overwrite-first resolver path, without
         // discovery hints; the configured resolver remains its fallback.
         if !extensions.contains::<DnsAddresssResolverOverwrite>()
-            && extensions
-                .get_ref::<ConnectorTargetStream>()
-                .is_some_and(|candidates| candidates.matches_target(&target))
+            && let Some(candidates) = extensions
+                .get_arc::<ConnectorTargetStream>()
+                .filter(|candidates| candidates.matches_target(&target))
         {
+            if let Some(timeout) = self.timeout {
+                extensions.insert(ConnectorTargetStream::new_endpoints(
+                    target,
+                    BoundedCandidates::new(candidates, timeout),
+                ));
+            }
             return self.inner.connect(input).await;
         }
 
@@ -200,6 +207,7 @@ mod tests {
     use super::*;
     use crate::client::EmptyDnsResolver;
     use parking_lot::Mutex;
+    use rama_core::error::CauseExt as _;
     use rama_core::extensions::{Extensions, ExtensionsRef};
     use rama_core::futures::{StreamExt as _, stream::BoxStream};
     use rama_net::client::ConnectorTarget;
@@ -208,9 +216,14 @@ mod tests {
         address::{Host, HostWithOptPort, HostWithPort},
         client::{ConnectionErrorDomain, ConnectionErrorKind},
     };
-    use rama_net::{address::Domain, client::AddressCandidates};
-    use std::net::IpAddr;
+    use rama_net::{
+        address::{Domain, SocketAddress},
+        client::{AddressCandidates, EndpointCandidates},
+    };
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
+
+    use crate::client::DnsTimeoutError;
 
     #[derive(Debug, ExtensionsRef)]
     struct FakeInput {
@@ -348,6 +361,62 @@ mod tests {
             rama_core::futures::stream::iter([Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))])
                 .boxed()
         }
+    }
+
+    struct SlowCandidates(Domain);
+
+    impl EndpointCandidates for SlowCandidates {
+        fn domain(&self) -> &Domain {
+            &self.0
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            port: u16,
+        ) -> BoxStream<'a, Result<SocketAddress, BoxError>> {
+            rama_core::futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(SocketAddress::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            })
+            .boxed()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_preinstalled_source_is_held_to_the_connector_timeout() {
+        let target = HostWithPort::example_domain_https();
+        let input = FakeInput::new(target.clone());
+        input
+            .extensions()
+            .insert(ConnectorTargetStream::new_endpoints(
+                target.clone(),
+                SlowCandidates(Domain::example()),
+            ));
+        let connector =
+            DnsConnector::with_resolver(RecordingInner::default(), EmptyDnsResolver::new())
+                .with_timeout(Duration::from_secs(5));
+
+        let result = connector.serve(input).await.unwrap();
+
+        let installed = result
+            .input
+            .extensions()
+            .get_arc::<ConnectorTargetStream>()
+            .unwrap();
+        let candidates: Vec<_> = installed
+            .endpoints(result.input.extensions())
+            .collect()
+            .await;
+        let [Err(error)] = candidates.as_slice() else {
+            panic!("one timeout error, got {candidates:?}");
+        };
+        assert_eq!(
+            error
+                .find_cause::<DnsTimeoutError>()
+                .map(DnsTimeoutError::timeout),
+            Some(Duration::from_secs(5)),
+        );
     }
 
     #[tokio::test]

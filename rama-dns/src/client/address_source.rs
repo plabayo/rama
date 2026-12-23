@@ -10,10 +10,11 @@ use rama_core::{
 };
 use rama_net::{
     address::{Domain, Host, SocketAddress},
-    client::{AddressCandidates, EndpointCandidates},
+    client::{AddressCandidates, ConnectorTargetStream, EndpointCandidates},
 };
 use rama_utils::macros::generate_set_and_with;
 use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
+use tokio::time::Instant;
 
 /// A lookup of a connection target's domain failed.
 ///
@@ -111,7 +112,7 @@ impl<R> DnsAddressSource<R> {
 }
 
 /// End `stream` with a [`DnsTimeoutError`] once `timeout` has passed since its first poll.
-fn within<'a, T: Send + 'a>(
+pub(super) fn within<'a, T: Send + 'a>(
     stream: impl Stream<Item = Result<T, BoxError>> + Send + 'a,
     timeout: Option<Duration>,
 ) -> BoxStream<'a, Result<T, BoxError>> {
@@ -122,19 +123,56 @@ fn within<'a, T: Send + 'a>(
         let deadline = deadline_after(timeout);
         let mut stream = std::pin::pin!(stream);
         loop {
-            match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(Some(item)) => yielder.yield_item(item).await,
-                Ok(None) => return,
-                Err(_elapsed) => {
-                    yielder
-                        .yield_item(Err(DnsTimeoutError::new(timeout).into_box_error()))
-                        .await;
-                    return;
+            // A ready candidate wins the race inside `timeout_at`, so the deadline is read
+            // before the next one is asked for.
+            let item = if Instant::now() >= deadline {
+                None
+            } else {
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(item)) => Some(item),
+                    Ok(None) => return,
+                    Err(_elapsed) => None,
                 }
-            }
+            };
+            let Some(item) = item else {
+                yielder
+                    .yield_item(Err(DnsTimeoutError::new(timeout).into_box_error()))
+                    .await;
+                return;
+            };
+            yielder.yield_item(item).await;
         }
     })
     .boxed()
+}
+
+/// Holds the candidates of another source to a deadline of its own.
+pub(super) struct BoundedCandidates {
+    candidates: Arc<ConnectorTargetStream>,
+    timeout: Duration,
+}
+
+impl BoundedCandidates {
+    pub(super) const fn new(candidates: Arc<ConnectorTargetStream>, timeout: Duration) -> Self {
+        Self {
+            candidates,
+            timeout,
+        }
+    }
+}
+
+impl EndpointCandidates for BoundedCandidates {
+    fn domain(&self) -> &Domain {
+        self.candidates.domain()
+    }
+
+    fn endpoints<'a>(
+        &'a self,
+        extensions: &'a Extensions,
+        _: u16,
+    ) -> BoxStream<'a, Result<SocketAddress, BoxError>> {
+        within(self.candidates.endpoints(extensions), Some(self.timeout))
+    }
 }
 
 impl<R: DnsAddressResolver> AddressCandidates for DnsAddressSource<R> {

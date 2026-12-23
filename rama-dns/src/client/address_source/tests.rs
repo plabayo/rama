@@ -17,6 +17,7 @@ use std::{
     num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use tokio::time::Instant;
 
 #[derive(Clone, Default)]
 struct Resolver {
@@ -554,4 +555,105 @@ async fn a_failed_lookup_is_reported_as_a_dns_resolve_error() {
                 .is_some_and(|error| error.domain() == &domain())))
     );
     assert!(!candidates.is_empty());
+}
+
+struct SlowSecondAnswer;
+
+impl DnsAddressResolver for SlowSecondAnswer {
+    type Error = Infallible;
+
+    fn lookup_ipv4(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv4Addr, Infallible>> + Send + '_ {
+        stream::once(async { Ok(Ipv4Addr::new(192, 0, 2, 1)) }).chain(stream::once(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(Ipv4Addr::new(192, 0, 2, 2))
+        }))
+    }
+
+    fn lookup_ipv6(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
+        stream::empty()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_after_the_deadline_ends_the_stream() {
+    let timeout = Duration::from_secs(5);
+    let source = DnsAddressSource::new(SlowSecondAnswer, domain()).with_timeout(timeout);
+    let extensions = Extensions::new();
+    extensions.insert(DnsResolveIpMode::SingleIpV4);
+    let started = Instant::now();
+    let mut candidates = source.stream(&extensions);
+
+    assert_eq!(
+        candidates.next().await.unwrap().unwrap(),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    );
+
+    let error = candidates.next().await.unwrap().unwrap_err();
+    assert_eq!(
+        error
+            .find_cause::<DnsTimeoutError>()
+            .map(DnsTimeoutError::timeout),
+        Some(timeout),
+        "{error}",
+    );
+    assert!(candidates.next().await.is_none());
+    assert_eq!(
+        started.elapsed(),
+        timeout,
+        "the stream ends at the deadline, not when the late answer arrives",
+    );
+}
+
+struct TwoAddresses;
+
+impl DnsAddressResolver for TwoAddresses {
+    type Error = Infallible;
+
+    fn lookup_ipv4(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv4Addr, Infallible>> + Send + '_ {
+        stream::iter([
+            Ok(Ipv4Addr::new(192, 0, 2, 1)),
+            Ok(Ipv4Addr::new(192, 0, 2, 2)),
+        ])
+    }
+
+    fn lookup_ipv6(
+        &self,
+        _: Domain,
+    ) -> impl Stream<Item = Result<Ipv6AddrWithOptZone, Infallible>> + Send + '_ {
+        stream::empty()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_candidate_ready_after_the_deadline_does_not_pass() {
+    let source = DnsAddressSource::new(TwoAddresses, domain()).with_timeout(Duration::from_secs(5));
+    let extensions = Extensions::new();
+    extensions.insert(DnsResolveIpMode::SingleIpV4);
+    let mut candidates = source.stream(&extensions);
+
+    assert_eq!(
+        candidates.next().await.unwrap().unwrap(),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    );
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    let error = candidates.next().await.unwrap().unwrap_err();
+    assert_eq!(
+        error
+            .find_cause::<DnsTimeoutError>()
+            .map(DnsTimeoutError::timeout),
+        Some(Duration::from_secs(5)),
+        "a candidate the consumer reads after the deadline is a timeout: {error}",
+    );
+    assert!(candidates.next().await.is_none());
 }

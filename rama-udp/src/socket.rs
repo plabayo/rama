@@ -10,7 +10,7 @@ use rama_core::{
 
 use rama_net::{
     address::{HostWithPort, SocketAddress},
-    client::{ConnectorTarget, ConnectorTargetStream, NoConnectionCandidates},
+    client::{ConnectorTarget, ConnectorTargetStream, NoConnectionCandidates, UnresolvedTarget},
     mode::ConnectIpMode,
 };
 
@@ -90,6 +90,7 @@ pub(crate) async fn udp_connect_target(
                     .matches_target(authority)
                     .then_some((extensions, candidates))
             })
+            .ok_or_else(|| UnresolvedTarget::new(authority.clone()).into_box_error())
             .context("udp connector target host is not an IP address and was not resolved")
             .context_field("host", authority.host.clone())?;
 
@@ -330,6 +331,102 @@ mod tests {
         assert!(
             SocketAddress::from_std(address).eq_exact(&unzoned),
             "the connector fills the zone from its interface: {address:?}"
+        );
+    }
+
+    struct FixedEndpoints {
+        domain: Domain,
+        addresses: Vec<SocketAddress>,
+    }
+
+    impl EndpointCandidates for FixedEndpoints {
+        fn domain(&self) -> &Domain {
+            &self.domain
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            _: u16,
+        ) -> stream::BoxStream<'a, Result<SocketAddress, BoxError>> {
+            stream::iter(self.addresses.clone().into_iter().map(Ok)).boxed()
+        }
+    }
+
+    fn resolved(addresses: &[&str]) -> (HostWithPort, Extensions) {
+        let domain = Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), 443);
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FixedEndpoints {
+                domain,
+                addresses: addresses
+                    .iter()
+                    .map(|address| address.parse().unwrap())
+                    .collect(),
+            },
+        ));
+        (target, extensions)
+    }
+
+    #[tokio::test]
+    async fn the_connect_ip_mode_skips_a_candidate_of_another_family() {
+        let (target, extensions) = resolved(&["[2001:db8::1]:443", "192.0.2.7:443"]);
+        extensions.insert(ConnectIpMode::Ipv4);
+
+        let address = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap();
+
+        assert_eq!(address, SocketAddr::from(([192, 0, 2, 7], 443)));
+    }
+
+    #[tokio::test]
+    async fn a_target_that_resolved_to_nothing_has_no_candidates() {
+        let (target, extensions) = resolved(&[]);
+
+        let error = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap_err();
+
+        assert!(error.has_cause::<NoConnectionCandidates>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn candidates_of_another_target_leave_a_name_unresolved() {
+        let (_, extensions) = resolved(&["192.0.2.7:443"]);
+        let other = HostWithPort::new(Domain::from_static("other.example").into(), 443);
+
+        let error =
+            udp_connect_target(ConnectorTarget::Authority(other.clone()), Some(&extensions))
+                .await
+                .unwrap_err();
+
+        assert!(!error.has_cause::<NoConnectionCandidates>(), "{error:#}");
+        assert_eq!(
+            error
+                .find_cause::<UnresolvedTarget>()
+                .map(UnresolvedTarget::target),
+            Some(&other),
+            "{error:#}",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_without_candidates_is_unresolved() {
+        let target = HostWithPort::new(Domain::from_static("example.com").into(), 443);
+
+        let error = udp_connect_target(ConnectorTarget::Authority(target.clone()), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .find_cause::<UnresolvedTarget>()
+                .map(UnresolvedTarget::target),
+            Some(&target),
+            "{error:#}",
         );
     }
 
