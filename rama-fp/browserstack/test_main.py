@@ -275,25 +275,41 @@ class NightlyTests(unittest.TestCase):
                 if not expected:
                     self.assertEqual(receipts["000-0"]["site_protocols"], site_protocols)
 
-    def test_echo_timeout_uses_one_fresh_session(self):
-        for repeated_timeout in (False, True):
-            with self.subTest(repeated_timeout=repeated_timeout):
-                first, second = Mock(), Mock()
-                first.get.side_effect = TimeoutException()
-                if repeated_timeout:
-                    second.get.side_effect = TimeoutException()
-                else:
-                    second.execute_async_script.return_value = {"tls": {"ja4": {"hash": "seen"}}}
+    @patch.object(main.time, "sleep")
+    def test_echo_retries_only_transient_failures_in_fresh_sessions(self, sleep):
+        for failures in (1, 2, 3):
+            with self.subTest(failures=failures):
+                sleep.reset_mock()
+                drivers = [Mock() for _ in range(3)]
+                for driver in drivers:
+                    driver.execute_async_script.return_value = {"tls": {"ja4": {"hash": "seen"}}}
+                drivers[0].get.side_effect = TimeoutException()
+                if failures >= 2:
+                    drivers[1].execute_async_script.side_effect = main.InvalidSessionIdException()
+                if failures == 3:
+                    drivers[2].get.side_effect = TimeoutException()
                 with tempfile.TemporaryDirectory() as directory, patch.object(
-                    main, "device_session", side_effect=[nullcontext(first), nullcontext(second)]
+                    main, "device_session", side_effect=[nullcontext(d) for d in drivers]
                 ) as sessions:
                     output = Path(directory)
                     passed = main.check_echo(("ios-simulator", "26.2"), output, secrets=())
                     receipt = json.loads((output / "echo.json").read_text())
-                self.assertEqual(passed, not repeated_timeout)
-                self.assertEqual(sessions.call_count, 2)
-                self.assertEqual(receipt["attempts"], 2)
+                self.assertEqual(passed, failures < 3)
+                self.assertEqual(sessions.call_count, min(failures + 1, 3))
+                self.assertEqual(receipt["attempts"], sessions.call_count)
+                self.assertEqual(receipt["first_failure_stage"], "navigate")
                 self.assertEqual(receipt["first_failure_reason"], "TimeoutException")
+                if failures == 1:
+                    sleep.assert_not_called()
+                else:
+                    sleep.assert_called_once_with(10)
+                    drivers[2].set_page_load_timeout.assert_called_once_with(60)
+                    drivers[2].set_script_timeout.assert_called_once_with(60)
+                    self.assertEqual(receipt["second_failure_stage"], "fetch")
+                    self.assertRegex(receipt["second_failure_reason"], "^InvalidSessionIdException")
+                if failures == 3:
+                    self.assertEqual(receipt["failure_stage"], "navigate")
+                    self.assertEqual(receipt["failure_reason"], "TimeoutException")
 
     def test_fingerprint_mismatch_fails_but_matching_or_absent_profiles_do_not(self):
         for profile, expected in (
@@ -306,6 +322,7 @@ class NightlyTests(unittest.TestCase):
                     lambda *_args, **_kwargs: self.completed, profile=profile
                 )
                 self.assertEqual(code, expected)
+                self.assertEqual(receipts["echo"]["attempts"], 1)
                 self.assertEqual(receipts["echo"]["status"], "failed" if expected else "passed")
 
     def test_failure_receipts_and_logs_redact_credentials(self):

@@ -149,7 +149,10 @@ BrowserStack's. Each device run also asks `https://echo.ramaproxy.org` whether t
 browser's TLS fingerprint (JA4) matches the embedded profile for its User-Agent,
 recorded in `echo.json`: a mismatch fails the job, a User-Agent without a profile is
 only recorded. JA4H is recorded too, without failing the job, because its
-Accept-Language part follows the device locale.
+Accept-Language part follows the device locale. A timeout or lost session gets
+one immediate retry in a fresh session. If both attempts hit either error, the
+collector waits ten seconds and tries once more with 60-second navigation and
+script timeouts. The receipt records the stage and reason for each failed attempt.
 
 The iOS runner waits for `bootstatus`, then probes Safari through the same
 WebDriver session owner used by the collector: open `about:blank`, execute
