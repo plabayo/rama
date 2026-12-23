@@ -131,7 +131,7 @@ mod linux {
     }
 
     /// Save once at accept time, before handing the stream to other tasks.
-    /// Use fresh per-connection extensions. Readers use get_arc::<SavedSyn>().
+    /// Use fresh per-connection extensions. Readers use `get_arc::<SavedSyn>()`.
     pub fn record_saved_syn(
         stream: &impl AsFd,
         extensions: &mut rama_core::extensions::Extensions,
