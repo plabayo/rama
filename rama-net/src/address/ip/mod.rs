@@ -2,6 +2,12 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+#[cfg(feature = "std")]
+mod network_set;
+
+#[cfg(feature = "std")]
+pub use network_set::{IpNetPolicy, IpNetSet};
+
 mod canonical;
 pub use canonical::IntoCanonicalIpAddr;
 

@@ -49,6 +49,8 @@ masque-connect-udp SECONDS="0": (_run "masque_connect_udp" SECONDS "-max_len=700
 
 masque-tunnel-state SECONDS="0": (_run "masque_tunnel_state" SECONDS "-max_len=258 -timeout=10")
 
+ip-network-set SECONDS="0": (_run "ip_network_set" SECONDS "-max_len=4096 -timeout=10")
+
 ip-packet SECONDS="0": (_run "ip_packet" SECONDS "-max_len=65575 -timeout=10")
 ip-fragments SECONDS="0": (_run "ip_fragments" SECONDS "-max_len=65575 -timeout=10")
 

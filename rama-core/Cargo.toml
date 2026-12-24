@@ -35,6 +35,8 @@ std = [
     "rama-utils/std",
     "tracing/std",
     "dep:ahash",
+    "dep:arc-swap",
+    "dep:notify",
     "dep:memchr",
     "memchr/std",
     "dep:parking_lot",
@@ -62,6 +64,7 @@ test-utils = ["std"]
 
 [dependencies]
 ahash = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
 asynk-strim = { workspace = true }
 bytes = { workspace = true }
 dial9 = { workspace = true, optional = true }
@@ -69,6 +72,7 @@ dial9-trace-format = { workspace = true, optional = true }
 futures = { workspace = true, default-features = false, features = ["alloc", "async-await"] }
 memchr = { workspace = true, optional = true }
 metrique-writer-core = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true, features = ["metrics", "logs"] }

@@ -107,6 +107,19 @@ impl Rate {
         Self::new(units, Duration::from_secs(1))
     }
 
+    /// A per-second rate, or `None` when zero disables the limit.
+    ///
+    /// ```
+    /// use rama_utils::rate::Rate;
+    ///
+    /// assert_eq!(Rate::try_per_sec(0), None);
+    /// assert_eq!(Rate::try_per_sec(10), Some(Rate::per_sec(10)));
+    /// ```
+    #[must_use]
+    pub const fn try_per_sec(units: u64) -> Option<Self> {
+        Self::try_new(units, Duration::from_secs(1))
+    }
+
     /// The number of units per [`Rate::per`] period.
     #[must_use]
     pub const fn units(&self) -> u64 {

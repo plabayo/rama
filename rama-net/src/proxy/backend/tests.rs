@@ -284,23 +284,6 @@ async fn service_probes_apply_thresholds_to_errors_and_negative_results() {
 
 #[tokio::test]
 async fn custom_picker_sees_only_eligible_members_and_cannot_bypass_drain() {
-    struct LeastBusy;
-
-    impl<T> BackendPicker<T> for LeastBusy {
-        fn pick<'a>(
-            &self,
-            _: TransportProtocol,
-            candidates: impl Iterator<Item = (&'a Backend<T>, usize)>,
-        ) -> Option<BackendId>
-        where
-            T: 'a,
-        {
-            candidates
-                .min_by_key(|(_, active)| *active)
-                .map(|(backend, _)| backend.id)
-        }
-    }
-
     struct Stale(BackendId);
 
     impl<T> BackendPicker<T> for Stale {
@@ -329,23 +312,22 @@ async fn custom_picker_sees_only_eligible_members_and_cannot_bypass_drain() {
     let tcp = TransportProtocol::Tcp;
     pool.reconcile(1, vec![a.clone(), b.clone()]);
     pool.probe(a.id, tcp, |_| async { true }).await;
-    let first = pool
-        .select_with(tcp, &Arc::new(Box::new(LeastBusy)))
-        .unwrap();
+    let picker = Arc::new(Box::new(LeastConnectionsPicker::new()));
+    let first = pool.select_with(tcp, &picker).unwrap();
     assert_eq!(first.id, a.id);
+    let custom = BalancePolicy::custom(Stale(a.id));
+    assert_eq!(custom.select(&pool, tcp, None, [0; 16]).unwrap().id, a.id);
     assert!(pool.select_with(tcp, &Stale(b.id)).is_none());
     pool.probe(b.id, tcp, |_| async { true }).await;
-    assert_eq!(pool.select_with(tcp, &LeastBusy).unwrap().id, b.id);
+    assert_eq!(pool.select_with(tcp, &picker).unwrap().id, b.id);
     assert_eq!(pool.select(tcp).unwrap().id, a.id);
     pool.drain(a.id).unwrap();
     drop(first);
+    assert!(custom.select(&pool, tcp, None, [0; 16]).is_none());
     assert!(pool.select_with(tcp, &Stale(a.id)).is_none());
-    assert!(
-        pool.select_with(TransportProtocol::Udp, &LeastBusy)
-            .is_none()
-    );
-    assert_eq!(pool.select_with(tcp, &LeastBusy).unwrap().id, b.id);
-    assert_eq!(pool.counters(), (3, 2));
+    assert!(pool.select_with(TransportProtocol::Udp, &picker).is_none());
+    assert_eq!(pool.select_with(tcp, &picker).unwrap().id, b.id);
+    assert_eq!(pool.counters(), (4, 2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -398,4 +380,285 @@ async fn readiness_follows_service_keys_and_drain_covers_all_services() {
     drop(b);
     let elapsed = pool.drain(id).unwrap().wait(Duration::ZERO).await.unwrap();
     assert!(elapsed >= Duration::from_secs(1));
+}
+
+#[test]
+fn least_connections_rotates_equal_minima_and_wraps_after_removal() {
+    let members = [member(1), member(2), member(3)];
+    let picker = LeastConnectionsPicker::new();
+    let pick = |counts: &[usize]| {
+        picker.pick(
+            TransportProtocol::Tcp,
+            members.iter().zip(counts.iter().copied()),
+        )
+    };
+    assert_eq!(pick(&[]), None);
+    assert_eq!(pick(&[1, 4, 1]), Some(members[0].id));
+    assert_eq!(pick(&[1, 4, 1]), Some(members[2].id));
+    assert_eq!(pick(&[0, 0]), Some(members[0].id));
+    assert_eq!(pick(&[2, 1, 2]), Some(members[1].id));
+    assert_eq!(pick(&[0, 2, 1]), Some(members[0].id));
+}
+
+#[tokio::test]
+async fn client_ip_affinity_survives_reordering_and_respects_admission() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let pool = BackendPool::new(
+        NonZeroUsize::MIN,
+        ProbePolicy {
+            timeout: Duration::from_secs(1),
+            successes: NonZeroUsize::MIN,
+            failures: NonZeroUsize::MIN,
+        },
+    );
+    let [a, b, c] = [member(1), member(2), member(3)];
+    let tcp = TransportProtocol::Tcp;
+    let pick = |ip| {
+        pool.select_with(tcp, &ClientIpHashPicker::new(ip))
+            .map(|flow| flow.id)
+    };
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    pool.reconcile(1, vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(pick(ip), None);
+    for id in [a.id, b.id, c.id] {
+        pool.probe(id, tcp, |_| async { true }).await;
+    }
+    // Pin placement across architectures and process generations.
+    let placements = (1..=8)
+        .map(|i| {
+            let client = Ipv4Addr::new(192, 0, 2, i);
+            let keyed = ClientIpHashPicker::with_key(client.into(), [42; 16]);
+            pool.select_with(tcp, &keyed).unwrap().id.backend
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(placements, [1, 3, 1, 3, 2, 1, 1, 3]);
+    let chosen = pick(ip).unwrap();
+    let clients: Vec<_> = (1..=64)
+        .map(|i| {
+            let v4 = Ipv4Addr::new(192, 0, 2, i);
+            let id = pick(v4.into()).unwrap();
+            assert_eq!(pick(v4.to_ipv6_mapped().into()), Some(id));
+            (v4, id)
+        })
+        .collect();
+    for target in [a.id, b.id, c.id] {
+        assert!(clients.iter().any(|&(_, id)| id == target));
+    }
+    assert!(pool.reconcile(2, vec![c, b, a]));
+    assert_eq!(pick(ip), Some(chosen));
+    pool.probe(chosen, tcp, |_| async { false }).await;
+    let fallback = pick(ip).unwrap();
+    assert_ne!(fallback, chosen);
+    pool.probe(chosen, tcp, |_| async { true }).await;
+    assert_eq!(pick(ip), Some(chosen));
+    pool.drain(chosen).unwrap();
+    assert_eq!(pick(ip), Some(fallback));
+    for (client, id) in clients {
+        let current = pick(client.into()).unwrap();
+        assert_ne!(current, chosen);
+        if id != chosen {
+            assert_eq!(current, id);
+        }
+    }
+}
+
+#[test]
+fn client_ip_affinity_tracks_logical_backends_across_generations() {
+    let a = member(1);
+    let b = member(2);
+    let picker = ClientIpHashPicker::new(std::net::Ipv4Addr::LOCALHOST.into());
+    let pick = |members: [&Backend<u16>; 2]| {
+        picker
+            .pick(TransportProtocol::Tcp, members.into_iter().map(|m| (m, 0)))
+            .unwrap()
+    };
+    let original = pick([&a, &b]);
+    let other = if original == a.id { &b } else { &a };
+    let mut replacement = member(original.backend);
+    replacement.id.incarnation += 1;
+    assert_eq!(pick([other, &replacement]), replacement.id);
+    assert_eq!(
+        pick([&replacement, &member(original.backend)]),
+        replacement.id
+    );
+}
+
+#[tokio::test]
+async fn passive_failure_supersedes_an_unfinished_probe() {
+    let tcp = TransportProtocol::Tcp;
+
+    for probe_result in [true, false] {
+        let pool = BackendPool::new(
+            NonZeroUsize::MIN,
+            ProbePolicy {
+                timeout: Duration::from_secs(3),
+                successes: NonZeroUsize::MIN,
+                failures: NonZeroUsize::new(3).unwrap(),
+            },
+        );
+        let backend = member(1);
+        let id = backend.id;
+        assert!(pool.reconcile(1, vec![backend]));
+        assert_eq!(pool.probe(id, tcp, |_| async { true }).await, Some(true));
+
+        let flow = pool.select(tcp).unwrap();
+        let result = pool
+            .probe(id, tcp, |_| async {
+                assert!(pool.report_failure(&flow, tcp));
+                assert!(pool.select(tcp).is_none());
+                probe_result
+            })
+            .await;
+
+        assert_eq!(result, None);
+        assert!(pool.select(tcp).is_none());
+        assert_eq!(pool.probe(id, tcp, |_| async { true }).await, Some(true));
+        assert!(!pool.report_failure(&flow, tcp));
+    }
+}
+
+#[tokio::test]
+async fn probe_started_before_assignment_cannot_mask_a_later_refusal() {
+    let tcp = TransportProtocol::Tcp;
+    let pool = BackendPool::new(
+        NonZeroUsize::MIN,
+        ProbePolicy {
+            timeout: Duration::from_secs(3),
+            successes: NonZeroUsize::MIN,
+            failures: NonZeroUsize::MIN,
+        },
+    );
+    let backend = member(1);
+    let id = backend.id;
+    assert!(pool.reconcile(1, vec![backend]));
+    pool.probe(id, tcp, |_| async { true }).await;
+
+    let mut during = None;
+    pool.probe(id, tcp, |_| async {
+        during = pool.select(tcp);
+        true
+    })
+    .await;
+
+    assert!(pool.report_failure(&during.unwrap(), tcp));
+    assert!(pool.select(tcp).is_none());
+    pool.probe(id, tcp, |_| async { true }).await;
+    let old = pool.select(tcp).unwrap();
+
+    let mut udp_only = member(1);
+    udp_only.capabilities = vec![TransportProtocol::Udp];
+    assert!(pool.reconcile(2, vec![udp_only]));
+    assert!(pool.reconcile(3, vec![member(1)]));
+    assert!(!pool.report_failure(&old, tcp));
+
+    pool.probe(id, tcp, |_| async { true }).await;
+
+    assert!(!pool.report_failure(&old, tcp));
+    assert!(pool.select(tcp).is_some());
+}
+
+#[tokio::test]
+async fn passive_failure_respects_probe_generation_and_capability() {
+    use TransportProtocol::{Tcp, Udp};
+
+    let pool = BackendPool::new(
+        NonZeroUsize::MIN,
+        ProbePolicy {
+            timeout: Duration::from_secs(1),
+            successes: NonZeroUsize::MIN,
+            failures: NonZeroUsize::MIN,
+        },
+    );
+    let backend = member(1);
+    let id = backend.id;
+    assert!(pool.reconcile(1, vec![backend]));
+    for key in [Tcp, Udp] {
+        assert_eq!(pool.probe(id, key, |_| async { true }).await, Some(true));
+    }
+    let old = pool.select(Tcp).unwrap();
+    pool.probe(id, Tcp, |_| async { true }).await;
+    assert!(!pool.report_failure(&old, Tcp));
+    let current = pool.select(Tcp).unwrap();
+    assert!(!pool.report_failure(&current, Udp));
+    assert!(pool.report_failure(&current, Tcp));
+    assert!(pool.select(Tcp).is_none());
+    assert!(pool.select(Udp).is_some());
+    pool.probe(id, Tcp, |_| async { true }).await;
+    assert!(pool.select(Tcp).is_some());
+}
+
+#[tokio::test]
+async fn metrics_follow_the_lease_and_backend_incarnation() {
+    let pool = BackendPool::new(
+        NonZeroUsize::MIN,
+        ProbePolicy {
+            timeout: Duration::from_secs(1),
+            successes: NonZeroUsize::MIN,
+            failures: NonZeroUsize::MIN,
+        },
+    );
+    let mut origin = member(7);
+    let tcp = TransportProtocol::Tcp;
+    assert!(pool.reconcile(1, vec![origin.clone()]));
+    assert!(!pool.metrics(tcp)[0].ready);
+    assert_eq!(
+        pool.probe(origin.id, tcp, |_| async { true }).await,
+        Some(true)
+    );
+    let first = pool.select(tcp).unwrap();
+    let second = pool.select(tcp).unwrap();
+    first.record_failure();
+    drop(first);
+    let snapshot = pool.metrics(tcp);
+    let stats = &snapshot[0];
+    assert!(stats.ready);
+    assert_eq!((stats.active, stats.assignments, stats.failures), (1, 2, 1));
+    assert!(!pool.metrics(TransportProtocol::Udp)[0].ready);
+    assert!(pool.report_failure(&second, tcp));
+    assert!(!pool.metrics(tcp)[0].ready);
+    origin.id.incarnation += 1;
+    assert!(pool.reconcile(2, vec![origin.clone()]));
+    second.record_failure();
+    drop(second);
+    let stats = pool
+        .metrics(tcp)
+        .into_iter()
+        .find(|m| m.id == origin.id)
+        .unwrap();
+    assert_eq!((stats.active, stats.assignments, stats.failures), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn fixed_pool_only_admits_the_probed_capability() {
+    use crate::address::SocketAddress;
+    use TransportProtocol::{Tcp, Udp};
+    use rama_core::graceful::Scope;
+
+    let scope = Scope::new();
+    let target = SocketAddress::local_ipv4(5353);
+    let pool = BackendPool::fixed(
+        Udp,
+        [target],
+        None,
+        ProbePolicy::default(),
+        scope.clone_weak(),
+        move |addr| async move { addr == target },
+    )
+    .await
+    .unwrap();
+
+    assert!(pool.select(Tcp).is_none());
+    assert!(pool.select(Udp).is_some());
+    let duplicate = BackendPool::fixed(
+        Udp,
+        [target, target].into_iter().filter(|_| true),
+        None,
+        ProbePolicy::default(),
+        scope.clone_weak(),
+        |_| async { true },
+    )
+    .await
+    .unwrap_err();
+    assert!(duplicate.to_string().contains("duplicate backend"));
 }

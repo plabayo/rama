@@ -32,6 +32,7 @@ targets = [
 inspect = ["std", "dep:rama-inspect", "dep:jiff"]
 default = ["std"]
 std = [
+    "dep:siphasher",
     "dep:arc-swap",
     "rama-macros/std",
     "rama-utils/std",
@@ -108,6 +109,7 @@ rama-macros = { workspace = true }
 rama-utils = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_html_form = { workspace = true, optional = true }
+siphasher = { workspace = true, optional = true }
 socket2 = { workspace = true, features = ["all"], optional = true }
 tokio = { workspace = true, features = ["macros", "fs", "io-std", "io-util", "net", "process", "rt", "sync", "time"], optional = true }
 typeid = { workspace = true, optional = true }

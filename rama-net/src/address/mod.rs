@@ -69,7 +69,7 @@ pub(crate) mod parse_utils;
 #[doc(inline)]
 pub use proxy::{
     ProxyAddress, ProxyPathProtocolTemplate, ProxyPathTemplate, ProxyPathTemplateError,
-    ProxyProtocol,
+    ProxyProtocol, ProxyProtocolKind,
 };
 
 mod domain_address;
@@ -83,3 +83,13 @@ mod domain_trie;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[doc(inline)]
 pub use domain_trie::{DomainMatch, DomainTrie, MatchKind};
+
+#[cfg(feature = "std")]
+mod set_file;
+
+#[cfg(feature = "std")]
+mod domain_set;
+
+#[cfg(feature = "std")]
+#[doc(inline)]
+pub use domain_set::DomainSet;

@@ -53,6 +53,18 @@ impl AkamaiH2 {
             .get_ref::<PseudoHeaderOrder>()
             .ok_or(AkamaiH2ComputeError::MissingPseudoHeaders)?;
 
+        Self::compute_from_capture(early_frames, pseudo_header_order)
+    }
+
+    /// Use the captured connection frames and this stream's pseudo-header order.
+    pub fn compute_from_capture(
+        early_frames: &EarlyFrameCapture,
+        pseudo_header_order: &PseudoHeaderOrder,
+    ) -> Result<Self, AkamaiH2ComputeError> {
+        if !early_frames.is_complete() {
+            return Err(AkamaiH2ComputeError::IncompleteCapture);
+        }
+
         let mut settings = Vec::new();
         let mut window_update = None;
         let mut priority_frames = Vec::new();

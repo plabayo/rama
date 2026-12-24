@@ -177,6 +177,7 @@ mime_guess = { version = "2", default-features = false }
 moka = "0.12"
 ndk-context = "0.1"
 nom = "8.0.0"
+notify = "8.2"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "internal-logs"] }
 opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
@@ -267,6 +268,7 @@ serde_test = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 simdutf8 = "0.1.5"
+siphasher = "1.0"
 slab = "0.4"
 smallvec = { version = "1.16", default-features = false }
 smol_str = { version = "0.3", default-features = false }
@@ -588,7 +590,7 @@ multipart = ["http", "rama-http?/multipart"]
 html = ["http", "rama-http?/html"]
 rss = ["http", "rama-http?/rss"]
 proxy = ["std", "dep:rama-proxy"]
-haproxy = ["std", "dep:rama-haproxy"]
+haproxy = ["rama-tcp?/haproxy", "std", "dep:rama-haproxy"]
 fastcgi = ["dep:rama-fastcgi", "rama-fastcgi?/transport", "tcp"]
 socks5 = ["std", "dep:pin-project-lite", "dep:rama-socks5", "udp", "tcp"]
 ua = [
@@ -941,6 +943,11 @@ harness = false
 [[bench]]
 name = "dns_resolver"
 required-features = ["dns"]
+harness = false
+
+[[bench]]
+name = "ip_network_set"
+required-features = ["net"]
 harness = false
 
 [[bench]]

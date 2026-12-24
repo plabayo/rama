@@ -46,6 +46,10 @@ use crate::{
     server::{IncomingRequest as RawIncomingRequest, OutgoingBody, OutgoingResponse},
 };
 
+mod echo;
+
+pub use echo::EchoService;
+
 mod headers;
 pub mod layer;
 mod server;
