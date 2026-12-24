@@ -5,10 +5,43 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import cloud
+import verify
 from cloud import h3_outcome
 from plaintext import plaintext_grant
 from run import CLIENTS, SCENARIOS, WS, validate
 from versions import releases
+
+
+class ProxyCaptureTests(unittest.TestCase):
+    def test_only_ios_get_timeouts_allow_another_capture(self):
+        ok = {"client": "Alamofire", "scenario": "get", "status": 200}
+        timeout = {
+            "client": "UrlSession",
+            "scenario": "get",
+            "status": 0,
+            "error": "NSURLErrorDomain -1001",
+        }
+        with self.assertRaises(verify.IOSProxyTimeout):
+            verify.check_proxy_gets("ios", [timeout, ok])
+        verify.check_proxy_gets("ios", [dict(timeout, status=200, error=""), ok])
+        for rows in [
+            [timeout],
+            [timeout, timeout],
+            [timeout, dict(timeout, client="Alamofire")],
+            [timeout, dict(ok, status=500)],
+            [dict(timeout, error="NSURLErrorDomain -1200"), ok],
+            [dict(timeout, scenario="post"), ok],
+        ]:
+            with self.assertRaises(ValueError) as raised:
+                verify.check_proxy_gets("ios", rows)
+            self.assertNotIsInstance(raised.exception, verify.IOSProxyTimeout)
+
+    @patch("verify.capture_proxy_once", side_effect=verify.IOSProxyTimeout)
+    def test_second_timeout_fails(self, capture):
+        with self.assertRaises(verify.IOSProxyTimeout):
+            verify.capture_proxy(None, None, None)
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(capture.call_args.kwargs, {"suffix": "-retry"})
 
 
 def receipt(platform):
