@@ -34,6 +34,7 @@ use rama_http_types::{
         },
     },
 };
+use rama_net::{address::AuthorityRef, uri::util::percent_encoding::percent_decode};
 use rama_utils::octets;
 use std::{
     cell::RefCell,
@@ -779,7 +780,52 @@ pub fn request_head(input: &[u8]) -> usize {
         let again = decode_request_head(decoded, extended_connect, Default::default())
             .expect("re-encoded head");
         assert_eq!(again.method(), request.method());
-        assert_eq!(again.uri(), request.uri());
+        // A graceful non-HTTP target can contain raw UTF-8. Compare its
+        // userinfo independently of the writer, keeping all other components exact.
+        let mut expected = request.uri().clone();
+        if let Some(raw) = expected.userinfo() {
+            assert!(expected.scheme().is_some_and(|s| !s.is_http_based()));
+            let wire = again.uri().userinfo().expect("retained userinfo");
+            // Isolate userinfo from any UTF-8 reg-name in the actual authority.
+            let strict = |value: &str| {
+                AuthorityRef::parse_strict(format!("{value}@localhost").as_bytes()).is_ok()
+            };
+            assert!(strict(wire.as_str()));
+            if !strict(raw.as_str()) {
+                let (user, password) = raw.split_user_password();
+                let (sent_user, sent_password) = wire.split_user_password();
+                // Keep password bytes out of diagnostics.
+                assert!(
+                    percent_decode(user).eq(percent_decode(sent_user)),
+                    "decoded username changed"
+                );
+                assert_eq!(
+                    password.is_some(),
+                    sent_password.is_some(),
+                    "password presence changed"
+                );
+                if let (Some(a), Some(b)) = (password, sent_password) {
+                    assert!(
+                        percent_decode(a).eq(percent_decode(b)),
+                        "decoded password changed"
+                    );
+                }
+                expected.set_user_info(wire.into_owned());
+            }
+            // Forwarding the normalized authority again must preserve its bytes.
+            let mut first = Vec::new();
+            let mut second = Vec::new();
+            request
+                .uri()
+                .write_h2_authority(&mut first)
+                .expect("initial authority");
+            again
+                .uri()
+                .write_h2_authority(&mut second)
+                .expect("forwarded authority");
+            assert!(first == second, "authority changed on a second encoding");
+        }
+        assert_eq!(again.uri(), &expected);
         let sent = sent.of(request.headers().clone());
         assert_eq!(again.headers(), &sent);
         if sent
@@ -847,6 +893,43 @@ mod tests {
                     (method, "GET"),
                     (scheme, "ftp"),
                     (authority, "user@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
+            // Non-HTTP targets retain userinfo, escaped for the wire.
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "ftp"),
+                    (authority, "jöhn%20doe@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "custom"),
+                    (path, ""),
+                    (host, "jöhn:p ä:ss@example.com"),
+                ],
+                2,
+            ),
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "ftp"),
+                    (authority, "j%C3%B6hn%2f%2F@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "https"),
+                    (authority, "jöhn:p ä:ss@example.com"),
                     (path, "/"),
                 ],
                 2,
