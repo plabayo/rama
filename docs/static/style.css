@@ -1087,6 +1087,19 @@ main {
     margin-block: 1rem;
 }
 
+.roto-copy {
+    font-size: clamp(1.0625rem, 1.6vw, 1.1875rem);
+}
+
+.roto-copy .section-title {
+    font-size: clamp(2.125rem, 4.25vw, 3.125rem);
+}
+
+.roto-copy .section-lead {
+    font-size: clamp(1.1875rem, 2vw, 1.5rem);
+    line-height: 1.45;
+}
+
 .roto-intro .cta-row {
     margin-top: 1.5rem;
 }

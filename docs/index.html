@@ -23,7 +23,7 @@
     <meta property="og:site_name" content="ramaproxy.org" />
     <meta property="og:image" content="https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg" />
 
-    <link rel="stylesheet" href="static/style.css?v=20261223" />
+    <link rel="stylesheet" href="static/style.css?v=20261224" />
     <script src="static/site.js?v=20261109" defer></script>
 </head>
 
@@ -318,29 +318,41 @@
         </section>
 
         <section class="container section roto-intro" aria-labelledby="roto">
-            <div>
-                <h2 id="roto" class="section-title"><a href="#roto">Route web traffic with <span>Roto</span></a></h2>
+            <div class="roto-copy">
+                <h2 id="roto" class="section-title"><a href="#roto">Script Rama with <span>Roto</span></a></h2>
                 <p class="section-lead">
-                    Run a reverse proxy with one command. This gateway sends orders to the healthy
-                    backend with the fewest active requests and answers health checks locally.
+                    Write a few firewall rules or compose an entire proxy. With
+                    <a href="https://codeberg.org/NLnetLabs/roto" target="_blank" rel="noopener">Roto</a>,
+                    a statically typed scripting language from NLnet Labs, you decide how much
+                    of your Rama application to script.
                 </p>
                 <p>
-                    Write your routes in <a href="https://codeberg.org/NLnetLabs/roto" target="_blank" rel="noopener">Roto by NLnet Labs</a>.
-                    Rama checks the script at startup and builds the services in Rust.
+                    Run a script with the Rama CLI to combine services and middleware.
+                    You can ship the same binary to several environments and give each
+                    its own rules for which traffic to accept and where to send it.
                 </p>
                 <p>
-                    <strong>Bring your own Rust code.</strong> Expose your services, middleware and
-                    helper functions to Roto. Combine them with Rama's built-ins, or give scripts
-                    just the API your application needs.
-                    See the <a href="https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.rs" target="_blank" rel="noopener">Rust bindings</a>
-                    and the <a href="https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.roto" target="_blank" rel="noopener">Roto script</a> that uses them.
+                    <strong>Embed Roto in Rust and define your own API.</strong>
+                    Pick the Rama bindings you need, add your own services and helper
+                    functions, or build the entire API yourself.
                 </p>
+                <p>
+                    For example, keep your authentication middleware in Rust and let
+                    a script decide which services require it. Change that policy
+                    without rebuilding your application.
+                </p>
+                <p><a href="https://plabayo.tech/blog/rama-roto">Read Scripting Rama with Roto</a></p>
                 <div class="cta-row">
                     <a class="btn btn-primary" href="/docs/roto/">Roto reference <span class="arrow" aria-hidden="true">→</span></a>
                     <a class="btn btn-secondary" href="/docs/roto/#examples">Browse examples</a>
                 </div>
             </div>
             <div class="roto-demo">
+                <h3>Example · Reverse proxy</h3>
+                <p>
+                    <code>gateway.roto</code> answers <code>/health</code> locally and sends
+                    <code>/orders</code> requests to the healthy backend with the fewest active requests.
+                </p>
                 <div class="code-window">
                     <div class="code-file">gateway.roto</div>
 <pre><code id="roto-gateway"><span class="roto-keyword">fn</span> main() {

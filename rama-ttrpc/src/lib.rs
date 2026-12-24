@@ -32,9 +32,9 @@
 //! [`prost`]: https://crates.io/crates/prost
 
 #![doc(
-    html_favicon_url = "https://raw.githubusercontent.com/plabayo/rama/main/docs/img/old_logo.png"
+    html_favicon_url = "https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_logo.svg"
 )]
-#![doc(html_logo_url = "https://raw.githubusercontent.com/plabayo/rama/main/docs/img/old_logo.png")]
+#![doc(html_logo_url = "https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_logo.svg")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod client;
