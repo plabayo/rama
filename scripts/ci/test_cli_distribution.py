@@ -61,3 +61,61 @@ esac
 
     def test_open_winget_pr(self):
         self.assertIn("Already submitted Plabayo.Rama 0.5.0 PR-1", self.cli("submit-winget"))
+
+    def install(self, *args):
+        installer = SCRIPTS.parents[2] / "rama-cli/scripts/install.sh"
+        return subprocess.run(
+            ["bash", "-s", "--", *args], input=installer.read_text(),
+            cwd=self.root, env=self.env, capture_output=True, text=True,
+        )
+
+    def test_source_install(self):
+        self.stub("cargo", 'echo "$CARGO_TARGET_DIR"; echo "$@"')
+        self.stub("rustc", "exit 0")
+        self.stub("cmake", "exit 0")
+        self.stub("curl", "exit 99")
+        edge = self.install("--edge")
+        self.assertEqual(edge.returncode, 0, edge.stderr)
+        self.assertIn(str(self.root / ".cache/rama-cli/target"), edge.stdout)
+        command = "install --locked --git https://github.com/plabayo/rama"
+        self.assertIn(f"{command} --branch main rama-cli", edge.stdout)
+
+        self.env["CARGO_TARGET_DIR"] = str(self.root / "custom target")
+        self.stub("curl", """echo '[
+            {"tag_name":"rama-0.6.0-rc.1","prerelease":true},
+            {"tag_name":"rama-0.5.0","prerelease":false}
+        ]'""")
+        for flags, tag in [
+            ([], "rama-0.5.0"),
+            (["--pre"], "rama-0.6.0-rc.1"),
+            (["--version", "0.4.0"], "rama-0.4.0"),
+            (["--version", "rama-0.4.0"], "rama-0.4.0"),
+        ]:
+            with self.subTest(flags=flags):
+                result = self.install("--from-source", *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(self.env["CARGO_TARGET_DIR"], result.stdout)
+                self.assertIn(f"{command} --tag {tag} rama-cli", result.stdout)
+
+        self.stub("cargo", "exit 42")
+        self.assertEqual(self.install("--edge").returncode, 42)
+
+    def test_edge_rejects_release_options(self):
+        for flags in (["--pre"], ["--version", "0.5.0"]):
+            result = self.install("--edge", *flags)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot be combined", result.stderr)
+
+    def test_default_install_downloads_stable_binary(self):
+        self.stub("curl", """
+case "$*" in
+    *releases/download/*) echo "$@"; exit 22 ;;
+    *) echo '[{"tag_name":"rama-0.5.0","prerelease":false}]' ;;
+esac
+""")
+        self.stub("uname", 'case "$1" in -m) echo x86_64 ;; -s) echo Linux ;; esac')
+        self.stub("cargo", "exit 99")
+        self.stub("sudo", "exit 99")
+        result = self.install()
+        self.assertEqual(result.returncode, 22, result.stderr)
+        self.assertIn("releases/download/rama-0.5.0/rama.x86_64-unknown-linux-musl.tar.xz", result.stdout)

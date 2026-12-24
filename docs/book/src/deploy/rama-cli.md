@@ -205,13 +205,13 @@ endpoint on that leg.
 
 ## Install
 
-The commands below target Rama CLI `0.5.0`, which includes `rama inspect`
-and `rama ua`.
+For a prebuilt CLI, choose a [binary installation](#pre-built-binaries).
+To try changes on `main` before the next release, [build from source](#build-from-source).
 
 ### Cargo
 
 ```sh
-cargo install rama-cli@0.5.0
+cargo install --locked rama-cli@0.5.0
 ```
 
 This will install `rama-cli` from source and make it available
@@ -269,7 +269,7 @@ use the archive installation below.
 To install the release archive directly, use `curl`
 
 ```
-curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash
 ```
 
 or `wget`:
@@ -282,9 +282,73 @@ By default the script installs the latest stable release. It also supports
 opting in to pre-releases or pinning a specific version:
 
 ```
-curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --pre
-curl https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --version 0.5.0
+curl -fsSL https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --pre
+curl -fsSL https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh | bash -s -- --version 0.5.0
 ```
+
+### Build from source
+
+Use `--edge` to try the latest commit on `main`. Use `--from-source` to
+compile the same release the installer would otherwise download. Both use
+`cargo install --locked` and can take several minutes on the first build.
+
+#### macOS and Linux
+
+Install [Rust and Cargo](https://rustup.rs/) (Rust 1.97 or newer for
+`main`). Rama builds BoringSSL locally, so you also need a C/C++ toolchain,
+CMake and libclang.
+
+- On macOS, install the Xcode Command Line Tools with `xcode-select --install`,
+  then run `brew install cmake jq` if you use Homebrew.
+- On Debian or Ubuntu, run
+  `sudo apt install build-essential cmake clang libclang-dev curl jq`.
+
+Choose one of these commands. Only automatic release selection needs `jq`.
+
+```sh
+installer=https://raw.githubusercontent.com/plabayo/rama/main/rama-cli/scripts/install.sh
+
+# Latest main branch
+curl -fsSL "$installer" | bash -s -- --edge
+
+# Latest stable release
+curl -fsSL "$installer" | bash -s -- --from-source
+
+# Latest release including prereleases
+curl -fsSL "$installer" | bash -s -- --from-source --pre
+
+# Specific release
+curl -fsSL "$installer" | bash -s -- --from-source --version 0.5.0
+```
+
+Rerun the same command to update. The script reuses build files in
+`$XDG_CACHE_HOME/rama-cli/target` (default `~/.cache/rama-cli/target`)
+unless you set `CARGO_TARGET_DIR`. You can remove the cache to reclaim space.
+
+Cargo installs into `~/.cargo/bin` by default without `sudo`. If you already
+installed a binary in `/usr/local/bin`, check `command -v rama` or run
+`~/.cargo/bin/rama --version` directly.
+
+#### Windows source builds
+
+1. Install [Visual Studio Build Tools](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
+   with **Desktop development with C++**, including the Windows SDK.
+2. Install [Rust](https://rustup.rs/) with the default MSVC toolchain.
+3. Install [CMake](https://cmake.org/download/), [LLVM with libclang](https://rust-lang.github.io/rust-bindgen/requirements.html#windows)
+   and, for x64, [NASM](https://www.nasm.us/). Add CMake and NASM to
+   `PATH` and open a new PowerShell window.
+
+Set `LIBCLANG_PATH` to the directory containing `libclang.dll` and build
+directly with Cargo. No Bash installer is needed.
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+cargo install --locked --git https://github.com/plabayo/rama --branch main rama-cli
+& "$HOME\.cargo\bin\rama.exe" --version
+```
+
+For a release, replace `--branch main` with a tag such as `--tag rama-0.5.0`.
+Use `Get-Command rama -All` to check which copy PowerShell finds first.
 
 ## Docker
 
