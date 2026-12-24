@@ -54,7 +54,7 @@ use rama::{
         Protocol,
         address::{Domain, ProxyAddress, ProxyProtocol, SocketAddress},
         client::{ConnectorService as _, ConnectorTarget, ProxyRoute},
-        socket::SocketOptions,
+        socket::{SocketOptions, bind_shared_port},
         stream::layer::TcpStreamOptionsLayer,
         tls::{AlpnPolicy, ApplicationProtocol},
         uri::{Uri, UriMatchReplaceOrigin},
@@ -77,12 +77,10 @@ use rama::{
             ServerAuthData, TlsServerConfig,
         },
     },
-    udp::{DatagramError, UdpSocketConfig, UdpSocketFactory},
-    utils::rng::{HasherRng, Rng as _},
+    udp::{UdpSocketConfig, UdpSocketFactory},
 };
 use std::{
     convert::Infallible,
-    io::ErrorKind,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -279,8 +277,6 @@ fn mitm(
     ))
 }
 
-// TCP and UDP have their own reserved ranges (Windows), so neither allocator's pick is known
-// to suit the other: port 0 tries random dynamic ports (49152+) until one is free for both.
 async fn bind_tcp_and_quic(
     scope: WeakScope,
     address: SocketAddress,
@@ -289,40 +285,17 @@ async fn bind_tcp_and_quic(
     let factory = UdpSocketFactory::new(
         UdpSocketConfig::default().with_min_buffer_size(rama::quic::DEFAULT_SOCKET_BUFFER_SIZE),
     );
-    let mut rng = HasherRng::new();
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let candidate = if address.port() == 0 {
-            address.with_port(rng.next_range(49152..65536) as u16)
-        } else {
-            address
-        };
-        let retryable = |error: &std::io::Error| {
-            address.port() == 0
-                && attempt < 64
-                && matches!(
-                    error.kind(),
-                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-                )
-        };
-        let tcp = match TcpListener::bind_address(candidate, scope.clone()).await {
-            Ok(tcp) => tcp,
-            Err(error) if error.find_cause::<std::io::Error>().is_some_and(retryable) => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let udp = match factory.bind(candidate).await {
-            Ok(udp) => udp,
-            Err(DatagramError::Io(error)) if retryable(&error) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let quic = Endpoint::build(scope)
-            .with_server_config(config)
-            .with_packet_socket(udp)?;
-        return Ok((tcp, quic));
-    }
+    let (tcp, udp) = bind_shared_port(address, async |candidate| {
+        let tcp = TcpListener::bind_address(candidate, scope.clone()).await?;
+        let udp = factory.bind(candidate).await?;
+        Ok((tcp, udp))
+    })
+    .await?;
+
+    let quic = Endpoint::build(scope)
+        .with_server_config(config)
+        .with_packet_socket(udp)?;
+    Ok((tcp, quic))
 }
 
 struct Fixture {

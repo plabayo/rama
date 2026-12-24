@@ -39,6 +39,9 @@
 //! }
 //! ```
 
+#[cfg(unix)]
+pub mod handoff;
+
 mod listener;
 #[doc(inline)]
 pub use listener::{TcpListener, TcpListenerBuilder, TcpListenerStream};

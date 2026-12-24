@@ -30,7 +30,8 @@ int rama_net_pid_socket(int pid, int fd, struct rama_net_socket_info *out) {
     int size = proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info));
     if (size <= 0) {
         int error = errno;
-        if (error == EBADF || error == ENOENT) {
+        // The listed socket may have been closed and its fd reused by a file.
+        if (error == EBADF || error == ENOENT || error == ENOTSOCK) {
             return 0;
         }
 

@@ -46,7 +46,7 @@ Here are some examples that demonstrate working with transport layer services:
   an example showing how to create a TCP listener with multiple layers of middleware,
   including byte-rate throttling (see [Limits](./limits.md));
 - [/examples/src/tcp_listener_fd_passing.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_listener_fd_passing.rs):
-  demonstrates real FD passing via SCM_RIGHTS for zero-downtime restarts (Unix-only);
+  passes a bound listener to a worker over a Unix socket using `SCM_RIGHTS`.
 - [/examples/src/tcp_listener_hello.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_listener_hello.rs):
   a minimal example demonstrating a TCP listener that responds with a hello message;
 - [/examples/src/tcp_nd_json.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_nd_json.rs):

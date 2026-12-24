@@ -232,6 +232,10 @@ where
         Poll::Pending
     }
 
+    pub(crate) fn awaiting_first_request(&self) -> bool {
+        self.conn.awaiting_first_request()
+    }
+
     pub(crate) fn disable_keep_alive(&mut self) {
         // A graceful shutdown must not wait for lingering clients.
         self.linger = Linger::Done;

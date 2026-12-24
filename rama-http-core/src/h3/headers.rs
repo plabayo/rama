@@ -1897,6 +1897,7 @@ mod tests {
         for (uri, authority, never_index) in [
             ("https://user@example.com/", "example.com", false),
             ("ftp://user:pw@example.com/f", "user:pw@example.com", true),
+            ("ftp://a@b%40c@example.com/f", "a%40b%40c@example.com", true),
             (
                 "ftp://jöhn:p ass@example.com/f",
                 "j%C3%B6hn:p%20ass@example.com",

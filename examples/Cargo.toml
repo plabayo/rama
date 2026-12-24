@@ -350,6 +350,11 @@ path = "src/tls_sni_router.rs"
 required-features = ["http-full", "boring"]
 
 [[bin]]
+name = "tcp_graceful_handoff"
+path = "src/tcp_graceful_handoff.rs"
+required-features = ["tcp"]
+
+[[bin]]
 name = "tcp_listener_fd_passing"
 path = "src/tcp_listener_fd_passing.rs"
 required-features = ["http-full"]

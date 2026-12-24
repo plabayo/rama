@@ -178,7 +178,7 @@ mod native_dns;
 mod proxy_connectivity_check;
 #[cfg(all(feature = "http-full", target_family = "unix"))]
 mod tcp_listener_fd_passing;
-#[cfg(feature = "tcp")]
+#[cfg(all(feature = "tcp", feature = "http-full"))]
 mod tcp_listener_hello;
 #[cfg(feature = "tcp")]
 mod tcp_listener_layers;
@@ -299,3 +299,6 @@ mod masque_proxy_chain;
     )
 ))]
 mod ws_over_h3;
+
+#[cfg(all(unix, feature = "tcp"))]
+mod tcp_graceful_handoff;

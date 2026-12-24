@@ -225,6 +225,12 @@ where
         )
     }
 
+    pub(crate) fn awaiting_first_request(&self) -> bool {
+        !self.state.is_idle()
+            && matches!(self.state.reading, Reading::Init)
+            && matches!(self.state.writing, Writing::Init)
+    }
+
     pub(crate) fn has_initial_read_write_state(&self) -> bool {
         matches!(self.state.reading, Reading::Init)
             && matches!(self.state.writing, Writing::Init)

@@ -9,7 +9,7 @@
 use std::{error::Error, fmt, io::ErrorKind, net::IpAddr, num::NonZeroUsize, time::Duration};
 
 mod routed;
-pub use routed::{DatagramRouter, RoutedDatagrams};
+pub use routed::{DatagramRouter, RateLimitedDatagramRouter, RoutedDatagrams};
 
 mod connected;
 mod drain;
