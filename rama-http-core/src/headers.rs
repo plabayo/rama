@@ -20,6 +20,8 @@ pub(super) type ConnectionHeaderNames = SmallVec<[HeaderName; 4]>;
 pub(crate) enum ResponseLength {
     /// 1xx, 204 and a 2xx to CONNECT: never sent, so a field the response sets is dropped.
     Forbidden,
+    /// 205: frame an empty message, regardless of the supplied body (§15.3.6).
+    Zero,
     /// 304: only a field the response sets, as it describes the selected representation.
     ExplicitOnly,
     /// HEAD: a field the response sets or a known non-zero length, never an invented `0`.
@@ -35,6 +37,8 @@ impl ResponseLength {
             || is_tunnel_response(method, status)
         {
             Self::Forbidden
+        } else if status == StatusCode::RESET_CONTENT {
+            Self::Zero
         } else if status == StatusCode::NOT_MODIFIED {
             Self::ExplicitOnly
         } else if method == Some(&Method::HEAD) {
@@ -44,14 +48,35 @@ impl ResponseLength {
         }
     }
 
+    /// Only ordinary responses carry HTTP content. CONNECT tunnels are handled separately.
+    pub(crate) fn carries_content(self) -> bool {
+        self == Self::Known
+    }
+
     /// The length to add when the response sets none, from the body's exact length.
     pub(crate) fn implied(self, body_len: Option<u64>) -> Option<u64> {
         match self {
-            Self::Forbidden | Self::ExplicitOnly => None,
+            Self::Forbidden | Self::Zero | Self::ExplicitOnly => None,
             Self::NonZero => body_len.filter(|len| *len != 0),
             Self::Known => body_len,
         }
     }
+}
+
+/// Discard transfer framing and correct an explicit length in place. HTTP/1
+/// writes its own delimiter if absent, multiplexed streams can end on HEADERS.
+pub(crate) fn frame_reset_content(headers: &mut HeaderMap, body_len: Option<u64>) {
+    if body_len.is_some_and(|len| len != 0) {
+        warn!("body of a 205 response dropped");
+    }
+    rama_http::layer::remove_header::remove_transfer_framing_headers(headers);
+    correct_content_length(headers, 0);
+}
+
+/// Expected HTTP content for a final, non-tunnel response (RFC 9110 §6.4.1).
+/// A 205 uses ordinary receive framing even though §15.3.6 forbids generating content.
+pub(crate) fn response_has_content(is_head: bool, status: StatusCode) -> bool {
+    !is_head && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
 }
 
 /// Whether a response is a 2xx to CONNECT, after which the connection is a tunnel.
@@ -497,6 +522,9 @@ mod tests {
             (get, 103, Forbidden),
             (get, 200, Known),
             (get, 204, Forbidden),
+            (get, 205, ResponseLength::Zero),
+            (head, 205, ResponseLength::Zero),
+            (connect, 205, Forbidden),
             (get, 206, Known),
             (get, 304, ExplicitOnly),
             (get, 404, Known),
@@ -544,7 +572,8 @@ mod tests {
                 || status == StatusCode::NO_CONTENT
                 || status == StatusCode::NOT_MODIFIED
                 || (method == Some(Method::CONNECT) && status.is_success());
-            faithful && no_invented_zero && (!unframeable || implied.is_none())
+            let reset_empty = status != StatusCode::RESET_CONTENT || implied.is_none();
+            reset_empty && faithful && no_invented_zero && (!unframeable || implied.is_none())
         }
         quickcheck::QuickCheck::new()
             .tests(10_000)

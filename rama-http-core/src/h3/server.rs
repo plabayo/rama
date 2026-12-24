@@ -57,7 +57,8 @@ use super::{
 };
 use crate::{
     headers::{
-        ResponseLength, correct_content_length, is_tunnel_response, set_content_length_if_missing,
+        ResponseLength, correct_content_length, frame_reset_content, is_tunnel_response,
+        set_content_length_if_missing,
     },
     server::conn::timeout::{Activity, ConnTimer, HeadBudget},
 };
@@ -951,7 +952,9 @@ impl<C: transport::Connection> SendResponse<C> {
             .then_some(exact)
             .flatten();
         // A body that is sent frames itself: a declared length it does not have is rewritten.
-        if self.method != Method::HEAD
+        if response_length == ResponseLength::Zero {
+            frame_reset_content(response.headers_mut(), exact);
+        } else if self.method != Method::HEAD
             && let Some(len) = exact
             && response_length.implied(Some(len)).is_some()
         {
@@ -960,13 +963,10 @@ impl<C: transport::Connection> SendResponse<C> {
         if let Some(len) = response_length.implied(body_len) {
             set_content_length_if_missing(response.headers_mut(), len);
         }
-        let bodyless = self.method == Method::HEAD
-            || response.status() == StatusCode::NOT_MODIFIED
-            || response.status() == StatusCode::NO_CONTENT;
         self.flush(false).await?;
         let bytes = headers::encode_response(&self.shared, self.id, &response)?;
         self.writer.queue(FrameType::HEADERS, bytes)?;
-        if bodyless {
+        if !response_length.carries_content() {
             self.flush(true).await?;
             let since = tokio::time::Instant::now();
             tokio::select! {

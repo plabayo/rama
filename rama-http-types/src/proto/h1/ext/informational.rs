@@ -1,4 +1,4 @@
-//! Register callbacks for 1xx HTTP/1 responses on the client.
+//! Register callbacks for interim HTTP/1, HTTP/2 and HTTP/3 responses on the client.
 
 use rama_core::extensions::Extension;
 use std::sync::Arc;

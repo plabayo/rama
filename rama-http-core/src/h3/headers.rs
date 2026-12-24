@@ -492,6 +492,18 @@ pub(crate) fn response_for_method(
     Ok(response)
 }
 
+/// Expected DATA octets on a final, non-tunnel response, including server push.
+pub(super) fn response_body_length(
+    method: &Method,
+    response: &Response<()>,
+) -> Result<Option<u64>, Error> {
+    if crate::headers::response_has_content(method == Method::HEAD, response.status()) {
+        content_length(response.headers())
+    } else {
+        Ok(Some(0))
+    }
+}
+
 pub(crate) fn trailers(
     fields: Vec<FieldPair>,
     header_value_whitespace: ReceivedHeaderValueWhitespace,

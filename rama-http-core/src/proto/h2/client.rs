@@ -33,6 +33,7 @@ use rama_http_types::{
     proto::{
         HeaderValueWhitespacePolicy, SentHeaderValueWhitespace,
         ext::Protocol,
+        h1::ext::informational::OnInformational,
         h2::frame::{SettingOrder, Settings},
     },
 };
@@ -523,6 +524,7 @@ where
 {
     is_connect: bool,
     is_head: bool,
+    informational: Option<OnInformational>,
     // Extended CONNECT (RFC 8441): a `:protocol` tunnel.
     extended: bool,
     eos: bool,
@@ -748,6 +750,7 @@ where
             when: ResponseFutMap {
                 fut: f.fut,
                 is_head: f.is_head,
+                informational: f.informational,
                 ping: Some(ping),
                 send_stream: Some(send_stream),
                 extended: f.extended,
@@ -782,6 +785,7 @@ pin_project! {
     {
         #[pin]
         fut: ResponseFuture,
+        informational: Option<OnInformational>,
         is_head: bool,
         #[pin]
         ping: Option<Recorder>,
@@ -818,7 +822,19 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
 
-        let result = ready!(this.fut.poll(cx));
+        // Drain interim heads before polling the final response, which otherwise skips them.
+        let result = loop {
+            if let Some(callback) = this.informational.as_ref()
+                && let Some(head) = ready!(this.fut.poll_informational(cx))
+            {
+                match head {
+                    Ok(head) => callback.call(head),
+                    Err(error) => break Err(error),
+                }
+                continue;
+            }
+            break ready!(this.fut.poll(cx));
+        };
 
         let Some((ping, send_stream)) = this.ping.take().zip(this.send_stream.take()) else {
             return Poll::Ready(Err((
@@ -842,11 +858,6 @@ where
                     res.extensions().insert_arc(peer.clone());
                 }
 
-                let content_length = if *this.is_head {
-                    Some(0)
-                } else {
-                    headers::content_length_parse_all(res.headers())
-                };
                 if let (Some(send_stream), status) = (send_stream, res.status())
                     && status.is_success()
                 {
@@ -872,6 +883,12 @@ where
 
                     Poll::Ready(Ok(res))
                 } else {
+                    let content_length =
+                        if headers::response_has_content(*this.is_head, res.status()) {
+                            headers::content_length_parse_all(res.headers())
+                        } else {
+                            Some(0)
+                        };
                     let res = res.map(|stream| {
                         let ping = ping.for_stream(&stream);
                         IncomingBody::h2(stream, content_length.into(), ping)
@@ -948,6 +965,7 @@ where
                     let content_length = headers::content_length_parse_all(req.headers());
 
                     let allowed_trailers = req.extensions().get_arc::<ForbiddenTrailers>();
+                    let informational = req.extensions().get_ref::<OnInformational>().cloned();
                     let is_head = req.method() == Method::HEAD;
                     let is_connect = req.method() == Method::CONNECT;
                     let extended = is_connect && req.extensions().contains::<Protocol>();
@@ -983,6 +1001,7 @@ where
                     };
 
                     let f = FutCtx {
+                        informational,
                         is_head,
                         is_connect,
                         extended,

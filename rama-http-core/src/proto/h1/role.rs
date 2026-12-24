@@ -378,12 +378,26 @@ impl Http1Transaction for Server {
             msg.head.subject, msg.body, msg.req_method
         );
 
-        let close_delimited = Self::use_close_delimited_response(
-            msg.head.extensions,
-            &msg.head.headers,
-            msg.req_method.as_ref(),
-            msg.head.subject,
-        );
+        // A 205 still needs a delimiter on persistent connections. Use a fixed zero
+        // even for a streaming service body, without polling it or advertising trailers.
+        let close_delimited =
+            if headers::ResponseLength::of(msg.req_method.as_ref(), msg.head.subject)
+                == headers::ResponseLength::Zero
+            {
+                let len = match msg.body.take() {
+                    Some(BodyLength::Known(len)) => Some(len),
+                    _ => None,
+                };
+                headers::frame_reset_content(&mut msg.head.headers, len);
+                false
+            } else {
+                Self::use_close_delimited_response(
+                    msg.head.extensions,
+                    &msg.head.headers,
+                    msg.req_method.as_ref(),
+                    msg.head.subject,
+                )
+            };
         // RFC 9931 §8: bytes after a refused CONNECT may be tunnel data a client sent early;
         // reading them as requests would let it smuggle one. Close instead.
         let refused_connect =
@@ -710,7 +724,8 @@ impl Server {
                             let frames_body = match response_length {
                                 headers::ResponseLength::Known => true,
                                 headers::ResponseLength::NonZero => known_len != 0,
-                                headers::ResponseLength::ExplicitOnly
+                                headers::ResponseLength::Zero
+                                | headers::ResponseLength::ExplicitOnly
                                 | headers::ResponseLength::Forbidden => false,
                             };
                             if !is_name_written {
@@ -893,7 +908,10 @@ impl Server {
                     }
                 }
                 None | Some(BodyLength::Known(0)) => {
-                    if response_length.implied(Some(0)).is_some() {
+                    if response_length.implied(Some(0)).is_some()
+                        || (response_length == headers::ResponseLength::Zero
+                            && msg.req_method != &Some(Method::HEAD))
+                    {
                         header_name_writer
                             .write_full_header_line(dst, (header::CONTENT_LENGTH, ": 0\r\n"))
                     }
@@ -4401,6 +4419,20 @@ mod tests {
     )]
     const BODIES: [Option<Option<u64>>; 4] = [None, Some(Some(0)), Some(Some(5)), Some(None)];
 
+    #[test]
+    fn reset_content_always_frames_zero() {
+        for version in [Version::HTTP_10, Version::HTTP_11] {
+            for fields in FRAMING_FIELDS {
+                for body in BODIES {
+                    let (lines, encoder) =
+                        encode_framing(Method::GET, 205, version, fields, body, false).unwrap();
+                    assert_eq!(lines, ["content-length: 0"]);
+                    assert!(encoder.is_eof());
+                }
+            }
+        }
+    }
+
     fn has_framing(lines: &[String]) -> bool {
         lines.iter().any(|line| {
             line.starts_with("content-length:") || line.starts_with("transfer-encoding:")
@@ -4560,7 +4592,7 @@ mod tests {
 
     #[test]
     fn connect_2xx_drops_framing_fields_and_opens_the_tunnel() {
-        for status in [200, 204, 299] {
+        for status in [200, 204, 205, 299] {
             for fields in FRAMING_FIELDS {
                 for body in BODIES {
                     let case = format!("{status} {fields:?} {body:?}");

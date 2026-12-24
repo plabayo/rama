@@ -436,14 +436,7 @@ impl Push {
                 tokio::task::yield_now().await;
                 continue;
             }
-            let length = if self.request.method() == Method::HEAD
-                || response.status() == rama_http_types::StatusCode::NO_CONTENT
-                || response.status() == rama_http_types::StatusCode::NOT_MODIFIED
-            {
-                Some(0)
-            } else {
-                headers::content_length(response.headers())?
-            };
+            let length = headers::response_body_length(self.request.method(), &response)?;
             self.reader.phase = Phase::Body;
             let incoming = body::Body::new(self.reader, length, self.permit).with_push(self.lease);
             return Ok(response.map(|()| crate::body::Incoming::h3(incoming)));

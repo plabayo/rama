@@ -19,7 +19,7 @@ use rama_core::{
 };
 use rama_http::io::upgrade as http_upgrade;
 use rama_http_types::{
-    Method, Request, Response, StatusCode,
+    Method, Request, Response,
     body::StreamingBody,
     header::{self, trailer::ForbiddenTrailers},
     proto::{
@@ -770,7 +770,7 @@ where
                     Err(error) if error.is_peer_stop() => writer.reset(error.code()),
                     Err(error) => return Err(error),
                 }
-                let length = headers::content_length(response.headers())?;
+                let length = headers::response_body_length(&Method::CONNECT, &response)?;
                 reader.phase = Phase::Body;
                 return Ok(response
                     .map(|()| crate::body::Incoming::h3(body::Body::new(reader, length, permit))));
@@ -862,14 +862,7 @@ where
                 tokio::task::yield_now().await;
                 continue;
             }
-            let length = if method == Method::HEAD
-                || response.status() == StatusCode::NOT_MODIFIED
-                || response.status() == StatusCode::NO_CONTENT
-            {
-                Some(0)
-            } else {
-                headers::content_length(response.headers())?
-            };
+            let length = headers::response_body_length(&method, &response)?;
             reader.phase = Phase::Body;
             // The upload may legitimately outlive receipt of response headers. Its lifetime
             // is transferred to the response body together with the admission permit.
