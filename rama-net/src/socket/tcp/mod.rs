@@ -20,6 +20,12 @@ mod apple;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(target_os = "linux")]
+mod saved_syn;
+
+#[cfg(target_os = "linux")]
+pub use saved_syn::{SavedSynHeaders, set_tcp_save_syn, take_tcp_saved_syn};
+
 #[cfg(test)]
 mod tests;
 

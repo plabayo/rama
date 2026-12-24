@@ -365,16 +365,7 @@ impl Stack {
                     }
                 }
                 let len = reassembled.as_ref().map_or(data.payload.len(), Vec::len);
-                let (ip_options, next_header) = match packet {
-                    rama_net::ip::IpPacket::V4(ip) => (Some(ip.options()), None),
-                    rama_net::ip::IpPacket::V6(ip) => {
-                        let n = ip.payload().len() - ip.upper_layer_payload()?.len();
-                        (
-                            (n <= 512).then(|| &ip.payload()[..n]),
-                            Some(ip.next_header()),
-                        )
-                    }
-                };
+                let (ip_options, next_header) = Observation::ip_fields(packet)?;
                 let charge = len + ip_options.map_or(0, <[u8]>::len) + options.len();
                 if charge > policy.receive_bytes - binding.bytes {
                     *reason = Rejection::Bytes;

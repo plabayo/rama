@@ -290,7 +290,8 @@ pub struct Policy {
     pub timestamp_offset: Option<u32>,
     /// Initial path MTU in IP bytes. Must fit the endpoint.
     pub mtu: u16,
-    /// Stack default for packets without a matching flow or listener.
+    /// Send resets for packets without a matching flow or listener.
+    /// Disable this when another handler owns unmatched flows.
     pub reset_unknown: bool,
     /// Retransmission limit for passive handshakes.
     pub syn_ack_retries: u8,
@@ -469,7 +470,7 @@ pub struct Ipv4Evidence {
     pub dont_fragment: bool,
 }
 
-/// Validated handshake packet on the userspace IP link. Role is always
+/// Handshake evidence. See [super::capture::SavedSyn] for checksum status. Role is always
 /// the local endpoint's role. Extension bytes are a bounded prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

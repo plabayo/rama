@@ -780,35 +780,52 @@ pub fn request_head(input: &[u8]) -> usize {
         let again = decode_request_head(decoded, extended_connect, Default::default())
             .expect("re-encoded head");
         assert_eq!(again.method(), request.method());
-        // The lenient parser accepts raw userinfo outside the HTTP family.
-        // On the wire only that component is escaped (RFC 3986 section 3.2.1).
-        // Keep the host, port, path and query comparisons exact.
-        if let Some(original) = request.uri().userinfo() {
-            let mut wire = Vec::new();
+        // A graceful non-HTTP target can contain raw UTF-8. Compare its
+        // userinfo independently of the writer, keeping all other components exact.
+        let mut expected = request.uri().clone();
+        if let Some(raw) = expected.userinfo() {
+            assert!(expected.scheme().is_some_and(|s| !s.is_http_based()));
+            let wire = again.uri().userinfo().expect("retained userinfo");
+            // Isolate userinfo from any UTF-8 reg-name in the actual authority.
+            let strict = |value: &str| {
+                AuthorityRef::parse_strict(format!("{value}@localhost").as_bytes()).is_ok()
+            };
+            assert!(strict(wire.as_str()));
+            if !strict(raw.as_str()) {
+                let (user, password) = raw.split_user_password();
+                let (sent_user, sent_password) = wire.split_user_password();
+                // Keep password bytes out of diagnostics.
+                assert!(
+                    percent_decode(user).eq(percent_decode(sent_user)),
+                    "decoded username changed"
+                );
+                assert_eq!(
+                    password.is_some(),
+                    sent_password.is_some(),
+                    "password presence changed"
+                );
+                if let (Some(a), Some(b)) = (password, sent_password) {
+                    assert!(
+                        percent_decode(a).eq(percent_decode(b)),
+                        "decoded password changed"
+                    );
+                }
+                expected.set_user_info(wire.into_owned());
+            }
+            // Forwarding the normalized authority again must preserve its bytes.
+            let mut first = Vec::new();
+            let mut second = Vec::new();
             request
                 .uri()
-                .write_h2_authority(&mut wire)
-                .expect("an accepted authority has a wire representation");
-            let userinfo = AuthorityRef::parse(&wire)
-                .expect("encoded authority")
-                .userinfo()
-                .expect("non-HTTP userinfo is retained");
-            let mut expected = request.uri().clone();
-            expected.set_user_info(userinfo.into_owned());
-            assert_eq!(again.uri(), &expected);
-
-            // Validate the content independently of the writer, including
-            // escapes for arbitrary octets. Further hops must be stable.
-            assert!(percent_decode(original.as_bytes()).eq(percent_decode(userinfo.as_bytes())));
-            let mut next = Vec::new();
+                .write_h2_authority(&mut first)
+                .expect("initial authority");
             again
                 .uri()
-                .write_h2_authority(&mut next)
+                .write_h2_authority(&mut second)
                 .expect("forwarded authority");
-            assert_eq!(next, wire);
-        } else {
-            assert_eq!(again.uri(), request.uri());
+            assert!(first == second, "authority changed on a second encoding");
         }
+        assert_eq!(again.uri(), &expected);
         let sent = sent.of(request.headers().clone());
         assert_eq!(again.headers(), &sent);
         if sent
@@ -876,6 +893,43 @@ mod tests {
                     (method, "GET"),
                     (scheme, "ftp"),
                     (authority, "user@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
+            // Non-HTTP targets retain userinfo, escaped for the wire.
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "ftp"),
+                    (authority, "jöhn%20doe@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "custom"),
+                    (path, ""),
+                    (host, "jöhn:p ä:ss@example.com"),
+                ],
+                2,
+            ),
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "ftp"),
+                    (authority, "j%C3%B6hn%2f%2F@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "https"),
+                    (authority, "jöhn:p ä:ss@example.com"),
                     (path, "/"),
                 ],
                 2,

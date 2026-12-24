@@ -66,11 +66,41 @@ def proxy_diagnostics(snapshot, seen, target, replays):
     return {"replay_started": replays, "connections": connections, "requests": requests}
 
 
+class IOSProxyTimeout(ValueError):
+    """The simulator returned only successful GETs and native request timeouts."""
+
+
+def check_proxy_gets(platform, rows):
+    expected = set(CLIENTS[platform]) - {"Cronet"}
+    if len(rows) == len(expected) and {r["client"] for r in rows} == expected:
+        failed = [r for r in rows if r["status"] != 200]
+        if not failed:
+            return
+        if platform == "ios" and len(failed) < len(rows) and all(
+            r.get("scenario") == "get"
+            and r["status"] == 0
+            and r.get("error") == "NSURLErrorDomain -1001"
+            for r in failed
+        ):
+            raise IOSProxyTimeout(f"native proxy GET timed out {rows}")
+    raise ValueError(f"native proxy GET failed {rows}")
+
+
 def capture_proxy(args, root, ca):
+    # A timed-out request may still reach the inspector. Start a fresh process
+    # so a late connection cannot enter the next comparison.
+    try:
+        capture_proxy_once(args, root, ca)
+    except IOSProxyTimeout as error:
+        print(f"{error}. Retrying once with a fresh inspector.", file=sys.stderr)
+        capture_proxy_once(args, root, ca, suffix="-retry")
+
+
+def capture_proxy_once(args, root, ca, suffix=""):
     """Collect fresh native HTTP and HTTPS GETs per proxy-capable SDK, outside the direct database."""
     port = local_port()
-    log = root / "inspector.log"
-    inspector_ca = root / "inspector.pem"
+    log = root / f"inspector{suffix}.log"
+    inspector_ca = root / f"inspector{suffix}.pem"
     cmd = [
         args.rama,
         "serve",
@@ -146,8 +176,7 @@ def capture_proxy(args, root, ca):
                 )
                 replays = {}
                 rows = local(args.platform, target, proxy_port=port)["results"]
-                if {r["client"] for r in rows if r["status"] == 200} != expected:
-                    raise ValueError(f"native proxy GET failed {rows}")
+                check_proxy_gets(args.platform, rows)
                 export(reference)
 
                 profiles = [p["analysis"] for p in json.loads(reference.read_text())["profiles"]]

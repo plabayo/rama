@@ -153,6 +153,18 @@ impl<'a> Segment<'a> {
     }
 
     pub(super) fn parse_with(pseudo: &PseudoHeader, bytes: &'a [u8]) -> Result<Self, Error> {
+        let segment = Self::parse_headers(bytes)?;
+        let mut checksum = pseudo.checksum(bytes.len())?;
+        checksum.update(bytes);
+        if checksum.finish() != 0 {
+            return Err(Error::Checksum);
+        }
+
+        Ok(segment)
+    }
+
+    // Only the saved-SYN metadata path may retain unverified headers.
+    pub(super) fn parse_headers(bytes: &'a [u8]) -> Result<Self, Error> {
         let (fixed, body) = bytes.split_first_chunk().ok_or(Error::Short)?;
         let (header, header_len) = Header::read(fixed);
         let option_len = header_len.checked_sub(FIXED_LEN).ok_or(Error::Offset)?;
@@ -160,12 +172,6 @@ impl<'a> Segment<'a> {
 
         for option in Options(options) {
             option?;
-        }
-
-        let mut checksum = pseudo.checksum(bytes.len())?;
-        checksum.update(bytes);
-        if checksum.finish() != 0 {
-            return Err(Error::Checksum);
         }
 
         Ok(Self {

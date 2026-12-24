@@ -64,7 +64,10 @@ impl Sequence {
             self.previous = std::mem::take(&mut self.current);
             self.start = now;
         }
-        let id = requested.unwrap_or(self.next);
+        // A zero ID can be rewritten independently for each fragment by
+        // IP_HDRINCL. Skip zero for automatic allocation, charging the
+        // gap below exactly like a caller-selected forward jump.
+        let id = requested.unwrap_or(self.next.max(1));
         let advance = if self.previous + self.current == 0 {
             1
         } else {
@@ -77,5 +80,23 @@ impl Sequence {
         self.next = id.wrapping_add(1);
         self.last = now;
         Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_ids_skip_zero_without_reuse() {
+        let now = Instant::now();
+        let mut seq = Sequence::new(now);
+        for id in 1..=u16::MAX {
+            assert_eq!(seq.reserve(None, now), Some(id));
+        }
+        assert_eq!(seq.reserve(None, now), None);
+        assert_eq!(seq.reserve(None, now + LIFETIME), Some(1));
+        // Explicit zero is legal on a portable link.
+        assert_eq!(Sequence::new(now).reserve(Some(0), now), Some(0));
     }
 }

@@ -1165,118 +1165,6 @@ fn proxy_address(proxy_kind: ProxyKind, proxy_addr: std::net::SocketAddr) -> Opt
     Some(proxy_address)
 }
 
-#[cfg(test)]
-mod udp_callback_tests {
-    use super::*;
-    use std::assert_matches;
-
-    #[test]
-    fn demand_callback_preserves_probe_id() {
-        let (sender, mut events) = mpsc::unbounded_channel();
-        let context = UdpCallbackContext { sender };
-
-        // SAFETY: `context` is a live local for the call.
-        unsafe {
-            on_udp_client_read_demand(ptr::from_ref(&context).cast_mut().cast(), 0xfeed_beef);
-        }
-
-        assert_matches!(
-            events.try_recv().expect("demand callback event"),
-            UdpCallbackEvent::ClientReadDemand {
-                probe_id: 0xfeed_beef,
-                ..
-            },
-        );
-    }
-
-    #[test]
-    fn datagram_callback_copies_payload_and_scoped_ipv6_peer() {
-        let (sender, mut events) = mpsc::unbounded_channel();
-        let context = UdpCallbackContext { sender };
-        let mut payload = b"borrowed payload".to_vec();
-        let mut host = b"fe80::1234".to_vec();
-
-        // SAFETY: `context` is a live local; `payload` and `host` are live and
-        // exactly the passed lengths for the call.
-        unsafe {
-            on_udp_server_datagram(
-                ptr::from_ref(&context).cast_mut().cast(),
-                bindings::RamaBytesView {
-                    ptr: payload.as_ptr(),
-                    len: payload.len(),
-                },
-                bindings::RamaUdpPeerView {
-                    present: true,
-                    host_utf8: host.as_ptr().cast(),
-                    host_utf8_len: host.len(),
-                    port: 5353,
-                    scope_id: 17,
-                },
-            );
-        }
-
-        // Both views are borrowed only for the callback. Destroy their source
-        // bytes before inspecting the channel event to catch retained pointers.
-        payload.fill(0);
-        host.fill(0);
-
-        let event = events.try_recv().expect("datagram callback event");
-        let expected_peer = OwnedUdpPeer {
-            host_utf8: b"fe80::1234".to_vec(),
-            port: 5353,
-            scope_id: 17,
-        };
-        assert_eq!(
-            event,
-            UdpCallbackEvent::ServerDatagram(UdpDatagram {
-                payload: b"borrowed payload".to_vec(),
-                peer: Some(expected_peer.clone()),
-            })
-        );
-        assert_eq!(
-            expected_peer.socket_addr(),
-            SocketAddr::V6(SocketAddrV6::new(
-                "fe80::1234".parse().expect("IPv6 address"),
-                5353,
-                0,
-                17,
-            ))
-        );
-    }
-
-    #[test]
-    fn datagram_callback_preserves_absent_peer_and_zero_length_payload() {
-        let (sender, mut events) = mpsc::unbounded_channel();
-        let context = UdpCallbackContext { sender };
-
-        // SAFETY: `context` is a live local; both views are empty.
-        unsafe {
-            on_udp_server_datagram(
-                ptr::from_ref(&context).cast_mut().cast(),
-                bindings::RamaBytesView {
-                    ptr: ptr::null(),
-                    len: 0,
-                },
-                bindings::RamaUdpPeerView {
-                    present: false,
-                    host_utf8: ptr::null(),
-                    host_utf8_len: 0,
-                    port: 0,
-                    scope_id: 0,
-                },
-            );
-        }
-
-        assert_eq!(
-            events.try_recv().expect("datagram callback event"),
-            UdpCallbackEvent::ServerDatagram(UdpDatagram {
-                payload: Vec::new(),
-                peer: None,
-            })
-        );
-    }
-}
-
 /// A [`UdpFfiSession`] as a client's datagram socket; see [`UdpFfiSession::into_datagram_socket`].
 pub(crate) struct FfiDatagramSocket {
     to_send: mpsc::UnboundedSender<Vec<u8>>,
@@ -1386,5 +1274,117 @@ impl DatagramSender for FfiDatagramSender {
 
     fn capabilities(&self) -> DatagramCapabilities {
         DatagramCapabilities::portable()
+    }
+}
+
+#[cfg(test)]
+mod udp_callback_tests {
+    use super::*;
+    use std::assert_matches;
+
+    #[test]
+    fn demand_callback_preserves_probe_id() {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let context = UdpCallbackContext { sender };
+
+        // SAFETY: `context` is a live local for the call.
+        unsafe {
+            on_udp_client_read_demand(ptr::from_ref(&context).cast_mut().cast(), 0xfeed_beef);
+        }
+
+        assert_matches!(
+            events.try_recv().expect("demand callback event"),
+            UdpCallbackEvent::ClientReadDemand {
+                probe_id: 0xfeed_beef,
+                ..
+            },
+        );
+    }
+
+    #[test]
+    fn datagram_callback_copies_payload_and_scoped_ipv6_peer() {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let context = UdpCallbackContext { sender };
+        let mut payload = b"borrowed payload".to_vec();
+        let mut host = b"fe80::1234".to_vec();
+
+        // SAFETY: `context` is a live local; `payload` and `host` are live and
+        // exactly the passed lengths for the call.
+        unsafe {
+            on_udp_server_datagram(
+                ptr::from_ref(&context).cast_mut().cast(),
+                bindings::RamaBytesView {
+                    ptr: payload.as_ptr(),
+                    len: payload.len(),
+                },
+                bindings::RamaUdpPeerView {
+                    present: true,
+                    host_utf8: host.as_ptr().cast(),
+                    host_utf8_len: host.len(),
+                    port: 5353,
+                    scope_id: 17,
+                },
+            );
+        }
+
+        // Both views are borrowed only for the callback. Destroy their source
+        // bytes before inspecting the channel event to catch retained pointers.
+        payload.fill(0);
+        host.fill(0);
+
+        let event = events.try_recv().expect("datagram callback event");
+        let expected_peer = OwnedUdpPeer {
+            host_utf8: b"fe80::1234".to_vec(),
+            port: 5353,
+            scope_id: 17,
+        };
+        assert_eq!(
+            event,
+            UdpCallbackEvent::ServerDatagram(UdpDatagram {
+                payload: b"borrowed payload".to_vec(),
+                peer: Some(expected_peer.clone()),
+            })
+        );
+        assert_eq!(
+            expected_peer.socket_addr(),
+            SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1234".parse().expect("IPv6 address"),
+                5353,
+                0,
+                17,
+            ))
+        );
+    }
+
+    #[test]
+    fn datagram_callback_preserves_absent_peer_and_zero_length_payload() {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let context = UdpCallbackContext { sender };
+
+        // SAFETY: `context` is a live local; both views are empty.
+        unsafe {
+            on_udp_server_datagram(
+                ptr::from_ref(&context).cast_mut().cast(),
+                bindings::RamaBytesView {
+                    ptr: ptr::null(),
+                    len: 0,
+                },
+                bindings::RamaUdpPeerView {
+                    present: false,
+                    host_utf8: ptr::null(),
+                    host_utf8_len: 0,
+                    port: 0,
+                    scope_id: 0,
+                },
+            );
+        }
+
+        assert_eq!(
+            events.try_recv().expect("datagram callback event"),
+            UdpCallbackEvent::ServerDatagram(UdpDatagram {
+                payload: Vec::new(),
+                peer: None,
+            })
+        );
     }
 }

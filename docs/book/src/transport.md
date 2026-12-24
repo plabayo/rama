@@ -122,6 +122,40 @@ e.g. to discover which devices exist prior to binding, or for diagnostics (`rama
 - interfaces: <https://ramaproxy.org/docs/rama/net/socket/fn.interfaces.html>
 - local addresses: <https://ramaproxy.org/docs/rama/net/socket/fn.local_addresses.html>
 
+## When you need IP packets
+
+For a TCP proxy or UDP relay on a host, use `rama::tcp::server::TcpListener`
+or `rama::udp::UdpSocket`. Often the socket already provides the evidence
+you need. For example, on Linux a proxy can save the client's SYN on its
+listener and inspect the TCP options on the accepted connection with
+`rama::tcp::userspace::capture`. A UDP relay can use
+`rama::udp::userspace::capture::Capture::ancillary` for the local address
+and interface when the receive operation supplies them.
+
+For a packet view across ports, use
+`rama::net::ip::io::raw::RawIpv4Socket` on Linux with `CAP_NET_RAW`.
+Bind it to a device, local IPv4 address and protocol. Receive with
+`PacketReceiverExt::recv` and filter on both ends of the flow.
+The `raw_tcp` and `raw_udp` examples echo a message on loopback while
+a separate observer reports TCP SYN options or UDP traffic class and TTL.
+
+Linux supplies the IPv4 header after fragment reassembly. IPv6 raw sockets
+deliver upper-layer data and separate metadata, so they cannot provide
+the original IP packet required by `PacketReceiver`.
+
+**Raw sockets do not reserve flows.** Linux can still send TCP resets
+or ICMP errors and deliver datagrams to kernel sockets.
+
+To run Rama's userspace TCP or UDP stack, give it a packet path where
+the host stack cannot respond to the same flows. With a tunnel, this
+depends on routing. Try both ends on an in-memory link without privileges
+from the repository root.
+
+```sh
+cargo run -p rama-tcp --example userspace_tcp
+cargo run -p rama-udp --example userspace_udp
+```
+
 ## Examples
 
 These examples show how to set up Rama's transport services

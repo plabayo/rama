@@ -4,6 +4,10 @@
 //! in-memory pair: consumers such as a userspace stack or a packet bridge are
 //! written once against [`PacketReceiver`] and [`PacketSender`].
 //!
+//! Choose an endpoint according to who should process the traffic. Use
+//! [memory::linked_pair] for userspace stack tests. Linux [raw] sockets
+//! let diagnostics see local IPv4 packets while the kernel handles them too.
+//!
 //! Each buffer holds exactly one complete IPv4 or IPv6 packet, without link
 //! layer or address-family framing. Receives go straight into caller memory;
 //! every receive buffer must hold [`PacketCapabilities::max_packet_size`]
@@ -23,6 +27,7 @@ use std::{
 };
 
 pub mod memory;
+pub mod raw;
 
 mod owned;
 #[doc(inline)]
@@ -175,6 +180,10 @@ pub struct PacketCapabilities {
     pub max_receive_batch: usize,
     /// Maximum packets accepted by one send call.
     pub max_send_batch: usize,
+    /// The sender can replace zero IPv4 IDs. Fragment producers must
+    /// assign a single nonzero ID before submitting any part. Wrappers
+    /// must forward this flag from the underlying sender.
+    pub rewrites_zero_ipv4_id: bool,
 }
 
 impl PacketCapabilities {
@@ -189,6 +198,7 @@ impl PacketCapabilities {
             max_packet_size,
             max_receive_batch,
             max_send_batch,
+            rewrites_zero_ipv4_id: false,
         }
     }
 }

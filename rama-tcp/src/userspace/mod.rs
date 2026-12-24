@@ -1,5 +1,12 @@
 //! Userspace TCP over complete IP packets.
 //!
+//! Route TCP flows exclusively to this stack, for example through a
+//! dedicated tunnel. The `userspace_tcp` example connects both ends
+//! through a private memory link without device privileges.
+//!
+//! For host services use [crate::server::TcpListener]. See [capture]
+//! to inspect SYN options on kernel connections.
+//!
 //! Create a [Stack] on an owned packet endpoint and spawn [Driver::run].
 //! For a small, latency-sensitive exchange, [Driver::run_until] can run the
 //! application and its drivers in one task. Use [Driver::run_group] for
@@ -11,17 +18,15 @@
 //! override, selected before the first packet. A [Stream] carries
 //! [Handshake] evidence in its extensions.
 //!
-//! The driver assumes dedicated local IP delivery. A forwarding proxy can
-//! instead call [rama_net::ip::dispatch::Dispatcher::dispatch_packet] on
+//! A forwarding proxy can instead call
+//! [rama_net::ip::dispatch::Dispatcher::dispatch_packet] on
 //! packets selected for local delivery and feed [proto::Connection].
 //! That layer owns no device, random generator or runtime timer.
 //!
 //! [Driver::with_ip_reassembly] accepts fragmented traffic from peers.
 //! Transmit still uses MSS and path MTU and keeps IPv4 DF set.
-//!
-//! See the `userspace_tcp` example for two layouts and a lossy memory link.
-//! This implementation is experimental. Live kernel interoperability is unverified.
 
+pub mod capture;
 mod driver;
 mod policy;
 pub mod proto;

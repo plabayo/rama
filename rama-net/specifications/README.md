@@ -93,6 +93,10 @@ here; see the cross-references at the bottom.
 
 ### IP
 
+* [RFC 3542](./ip/rfc3542.txt) ([RFC Editor](https://www.rfc-editor.org/rfc/rfc3542.txt))
+  obsoletes RFC 2292. Sections 3–4 and 6 cover raw IPv6 framing, ancillary
+  reception and MTU. RFC 5095 deprecates routing header type 0.
+
 Packet parsing and construction in [`src/ip/`](../src/ip/):
 
 * [rfc791.txt](./ip/rfc791.txt) — IPv4 headers, options and fragmentation.

@@ -1,6 +1,7 @@
 use super::{Policy, wire};
 use ahash::HashMap;
 use lru_slab::LruSlab;
+use rama_net::ip::{IpPacket, IpProtocol};
 use std::net::SocketAddr;
 use tokio::time::Instant;
 
@@ -57,6 +58,8 @@ pub enum ObservationSource {
     PacketLink,
     /// Supplied by a caller routing a shared IP stream.
     Dispatcher,
+    /// Detached packet without a live binding.
+    Capture,
 }
 
 /// Snapshot from the received IP packet. Kernel-only ancillary fields
@@ -68,7 +71,7 @@ pub struct Observation {
     /// slice means absent. None means the chain exceeded 512 bytes.
     pub ip_options: Option<Box<[u8]>>,
     /// First IPv6 Next Header value. Unavailable on IPv4.
-    pub next_header: Option<rama_net::ip::IpProtocol>,
+    pub next_header: Option<IpProtocol>,
     pub path: Path,
     pub header: wire::Header,
     /// IP length of the arriving packet. For UDP reassembly the IP
@@ -80,6 +83,21 @@ pub struct Observation {
     pub options: Surplus,
     pub(super) generation: u64,
     pub(super) binding: u64,
+}
+
+impl Observation {
+    pub(super) fn ip_fields(packet: IpPacket<'_>) -> Option<(Option<&[u8]>, Option<IpProtocol>)> {
+        Some(match packet {
+            IpPacket::V4(ip) => (Some(ip.options()), None),
+            IpPacket::V6(ip) => {
+                let n = ip.payload().len() - ip.upper_layer_payload()?.len();
+                (
+                    (n <= 512).then(|| &ip.payload()[..n]),
+                    Some(ip.next_header()),
+                )
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

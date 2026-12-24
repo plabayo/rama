@@ -12,12 +12,15 @@ use rama_net::{
         IpPacket, IpProtocol, Ipv4Header,
         dispatch::Dispatcher,
         internet_checksum,
-        io::{PacketReceiver, PacketSenderExt, memory::linked_pair},
+        io::{
+            PacketCapabilities, PacketMetadata, PacketReceiver, PacketSender, PacketSenderExt,
+            memory::linked_pair,
+        },
     },
     stream::Socket as _,
 };
 use std::{
-    io::IoSliceMut,
+    io::{IoSlice, IoSliceMut},
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Wake},
 };
@@ -1038,5 +1041,79 @@ async fn fragment_rejection_is_packet_local() {
         );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn zero_fragment_id_depends_on_sender_capability() {
+    // Exercise admission through the owned adapter before polling the driver.
+    // Only the transmit side advertises ID rewriting.
+    #[derive(Debug, Clone, Copy)]
+    struct Link(bool);
+
+    impl PacketReceiver for Link {
+        type Sender = Self;
+
+        fn create_sender(&self) -> Result<Self, PacketIoError> {
+            Ok(*self)
+        }
+
+        fn capabilities(&self) -> PacketCapabilities {
+            PacketCapabilities::new(1500, 1, 1)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &mut [IoSliceMut<'_>],
+            _: &mut [PacketMetadata],
+        ) -> Poll<Result<usize, PacketIoError>> {
+            Poll::Pending
+        }
+    }
+
+    impl PacketSender for Link {
+        fn capabilities(&self) -> PacketCapabilities {
+            let mut caps = PacketReceiver::capabilities(self);
+            caps.rewrites_zero_ipv4_id = self.0;
+            caps
+        }
+
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &[IoSlice<'_>],
+        ) -> Poll<Result<usize, PacketIoError>> {
+            Poll::Pending
+        }
+
+        fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<Result<(), PacketIoError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for rewrites in [false, true] {
+        let (stack, _driver) = Stack::new(Link(rewrites), Policy::default()).unwrap();
+        let socket = stack.bind(addr(1)).unwrap();
+        let mut tx = socket.create_sender();
+        let result = tx
+            .send_ip_fragmented(
+                &SendDatagram::new(addr(2), &[0; 2000]),
+                SendOptions {
+                    dont_fragment: Some(false),
+                    identification: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if rewrites {
+            assert!(
+                matches!(result,Err(DatagramError::Io(e)) if e.kind()==std::io::ErrorKind::InvalidInput)
+            );
+            assert!(stack.0.state.lock().outgoing.is_empty());
+        } else {
+            assert_eq!(result.unwrap().packets, 2);
+        }
+        tx.send(SendDatagram::new(addr(2), b"next")).await.unwrap();
     }
 }

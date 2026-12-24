@@ -138,6 +138,19 @@ pub(super) struct Base<'a> {
 impl<'a> Base<'a> {
     #[inline]
     pub(super) fn parse(packet: IpPacket<'a>, mode: Checksum) -> Result<Self, Error> {
+        let (frame, bytes) = Self::framing(packet)?;
+        if frame.checksum == 0 {
+            if packet.source().is_ipv6() || mode == Checksum::Required {
+                return Err(Error::Checksum);
+            }
+        } else if checksum(packet.source(), packet.destination(), bytes)? != 0 {
+            return Err(Error::Checksum);
+        }
+        Ok(frame)
+    }
+
+    #[inline]
+    fn framing(packet: IpPacket<'a>) -> Result<(Self, &'a [u8]), Error> {
         if packet.protocol() != Some(IpProtocol::UDP)
             || packet.fragment().is_some_and(|f| f.is_fragmented())
         {
@@ -155,13 +168,6 @@ impl<'a> Base<'a> {
         let payload = bytes.get(HEADER..length).ok_or(Error::Length)?;
         let src = packet.source();
         let dst = packet.destination();
-        if supplied == 0 {
-            if src.is_ipv6() || mode == Checksum::Required {
-                return Err(Error::Checksum);
-            }
-        } else if checksum(src, dst, &bytes[..length])? != 0 {
-            return Err(Error::Checksum);
-        }
         let ip = match packet {
             IpPacket::V4(v) => IpFields::V4 {
                 dont_fragment: v.dont_fragment(),
@@ -171,22 +177,31 @@ impl<'a> Base<'a> {
                 flow_label: v.flow_label(),
             },
         };
-        Ok(Self {
-            header: Header {
-                source: SocketAddr::new(src, source),
-                destination: SocketAddr::new(dst, destination),
-                hop_limit: packet.hop_limit(),
-                traffic_class: packet.traffic_class(),
-                ip,
+        Ok((
+            Self {
+                header: Header {
+                    source: SocketAddr::new(src, source),
+                    destination: SocketAddr::new(dst, destination),
+                    hop_limit: packet.hop_limit(),
+                    traffic_class: packet.traffic_class(),
+                    ip,
+                },
+                checksum: supplied,
+                payload,
+                surplus: &bytes[length..],
             },
-            checksum: supplied,
-            payload,
-            surplus: &bytes[length..],
-        })
+            &bytes[..length],
+        ))
     }
 }
 
 impl Header {
+    /// Inspect UDP framing on a capture where checksum offload may be pending.
+    /// This skips checksum verification. Use [Datagram::parse] for delivery.
+    pub fn inspect(packet: IpPacket<'_>) -> Result<Self, Error> {
+        Base::framing(packet).map(|(frame, _)| frame.header)
+    }
+
     /// Encode one complete IP packet. An empty options slice emits plain
     /// UDP. Supply ordered mandatory TLVs ending in EOL. The socket API validates peer state.
     #[inline]

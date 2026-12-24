@@ -2,6 +2,13 @@
 //! the application and pass a bound [Socket] to any [crate::DatagramSocket]
 //! consumer. The packet source decides which IP destinations are local.
 //!
+//! [Stack::bind] reserves a port inside this stack only. Route datagrams
+//! exclusively to it, for example through a dedicated tunnel. The
+//! `userspace_udp` example runs an echo exchange over a memory link.
+//!
+//! Use [crate::UdpSocket] for a host service and [capture::Capture::ancillary]
+//! for receive metadata.
+//!
 //! One stack represents a single link. Explicit binds win over wildcards,
 //! including when an explicit bind rejects a foreign peer. Port zero requests
 //! an ephemeral port. No implicit fragmentation, retries or congestion control.
@@ -53,6 +60,7 @@ use std::{
     time::Duration,
 };
 
+pub mod capture;
 mod driver;
 mod fragment;
 mod identification;
@@ -157,6 +165,7 @@ struct Shared {
     policy: Policy,
     mtu: usize,
     reassembly: bool,
+    rewrites_zero_ipv4_id: bool,
     entropy: fn() -> (u16, u16),
     state: Mutex<State>,
 }
@@ -258,6 +267,7 @@ impl Stack {
             entropy,
             mtu: caps.max_packet_size.min(tx.max_packet_size),
             reassembly: limits.is_some(),
+            rewrites_zero_ipv4_id: tx.rewrites_zero_ipv4_id,
             state: Mutex::default(),
         }));
         let driver = Driver {
