@@ -1,4 +1,4 @@
-use super::Config;
+use crate::address::SocketAddress;
 use crate::ip::{
     IpProtocol, Ipv4Packet,
     io::{
@@ -6,11 +6,15 @@ use crate::ip::{
         check_receive_slots,
     },
 };
-use socket2::{Domain, Protocol, Socket, Type};
+use crate::socket::{
+    DeviceName, SocketOptions,
+    core::Socket,
+    opts::{Domain, Protocol, Type},
+};
 use std::{
     future::Future,
     io::{self, IoSlice, IoSliceMut, Read},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -27,35 +31,70 @@ const CAPS: PacketCapabilities = PacketCapabilities {
 
 #[derive(Debug)]
 struct Shared {
-    local: IpAddr,
+    local: Ipv4Addr,
     protocol: IpProtocol,
     closed: watch::Sender<bool>,
 }
 
-/// Observe incoming IPv4 packets or send test packets on an isolated link.
-///
-/// Linux also delivers incoming packets to its TCP or UDP stack. It may
-/// reset a connection or send ICMP port unreachable even if Rama received
-/// the packet. See the [raw socket guide](crate::ip::io::raw).
-///
-/// Duplicate send registrations share close state.
-#[derive(Debug)]
-pub struct Endpoint {
-    socket: AsyncFd<Socket>,
-    shared: Arc<Shared>,
-    stats: ReceiveStats,
+pub(super) fn selection(options: &SocketOptions) -> io::Result<(Ipv4Addr, IpProtocol)> {
+    if options.r#type != Type::Raw || options.header_included != Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "complete IPv4 packets require SOCK_RAW and IP_HDRINCL",
+        ));
+    }
+    let protocol = match options.protocol {
+        Some(Protocol::TCP) => IpProtocol::TCP,
+        Some(Protocol::UDP) => IpProtocol::UDP,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "expected TCP or UDP",
+            ));
+        }
+    };
+    let address = options.address.ok_or(io::ErrorKind::InvalidInput)?;
+    let IpAddr::V4(local) = address.ip_addr() else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "IPv6 raw sockets omit the IP header",
+        ));
+    };
+    if options.device.is_none()
+        || address.port() != 0
+        || local.is_unspecified()
+        || local.is_multicast()
+        || local.is_broadcast()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a device and a local unicast IPv4 address with port zero",
+        ));
+    }
+    Ok((local, protocol))
 }
 
-/// Independently wakeable send handle for an IPv4 raw endpoint.
-pub struct Sender {
+/// A protocol-specific socket for observing IPv4 traffic across ports.
+///
+/// Kernel TCP and UDP still receive their own copies. See the
+/// [raw socket guide](crate::ip::io::raw) for packet boundaries.
+#[derive(Debug)]
+pub struct RawIpv4Socket {
+    socket: AsyncFd<Socket>,
+    shared: Arc<Shared>,
+    stats: RawIpv4Stats,
+}
+
+/// Independently wakeable send handle for a [RawIpv4Socket].
+pub struct RawIpv4Sender {
     socket: AsyncFd<Socket>,
     shared: Arc<Shared>,
     closing: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-impl std::fmt::Debug for Sender {
+impl std::fmt::Debug for RawIpv4Sender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sender")
+        f.debug_struct("RawIpv4Sender")
             .field("socket", &self.socket)
             .finish_non_exhaustive()
     }
@@ -63,9 +102,9 @@ impl std::fmt::Debug for Sender {
 
 /// Shared receive counters. Holding this handle keeps no descriptor open.
 #[derive(Clone, Debug, Default)]
-pub struct ReceiveStats(Arc<AtomicUsize>);
+pub struct RawIpv4Stats(Arc<AtomicUsize>);
 
-impl ReceiveStats {
+impl RawIpv4Stats {
     /// Datagram count rejected for framing, protocol or destination mismatch.
     /// Wraps at the machine word size.
     pub fn rejected(&self) -> usize {
@@ -73,56 +112,64 @@ impl ReceiveStats {
     }
 }
 
-impl Endpoint {
-    /// Keep a handle before moving the endpoint into a transport driver.
-    pub fn receive_stats(&self) -> ReceiveStats {
+impl RawIpv4Socket {
+    /// Read rejection counts independently of the receiving task.
+    pub fn receive_stats(&self) -> RawIpv4Stats {
         self.stats.clone()
     }
 
-    /// Open a protocol socket covering all ports on the selected address.
-    /// Requires `CAP_NET_RAW` and a Tokio runtime with I/O enabled.
-    pub fn open(config: Config<'_>) -> io::Result<Self> {
-        Self::open_with(config, |protocol| {
-            Socket::new(Domain::IPV4, Type::RAW, Some(protocol))
+    /// Observe incoming TCP or UDP packets with the default socket options.
+    /// See [Self::open] for privileges and interface binding semantics.
+    pub fn bind(device: DeviceName, local: Ipv4Addr, protocol: Protocol) -> io::Result<Self> {
+        Self::open(&SocketOptions {
+            r#type: Type::Raw,
+            address: Some(SocketAddress::new(local.into(), 0)),
+            device: Some(device),
+            protocol: Some(protocol),
+            header_included: Some(true),
+            ..Default::default()
         })
     }
 
-    fn open_with(
-        config: Config<'_>,
-        create: impl FnOnce(Protocol) -> io::Result<Socket>,
-    ) -> io::Result<Self> {
-        config.check()?;
-        let socket = create(Protocol::from(i32::from(config.protocol.value())))?;
-        socket.bind_device(Some(config.interface.as_bytes()))?;
-        socket.set_header_included_v4(true)?;
-        socket.bind(&SocketAddr::new(config.local, 0).into())?;
-        socket.set_nonblocking(true)?;
-        Self::register(config, socket)
+    /// Bind to one device and a local unicast IPv4 address with port zero.
+    /// Set `Type::Raw`, TCP or UDP, and `header_included: Some(true)`.
+    /// The socket supports sending complete packets, so even passive callers
+    /// must select this header mode. It has no effect on receive.
+    /// Packets queued during binding can originate on another interface.
+    /// Requires `CAP_NET_RAW` and a Tokio runtime with I/O enabled.
+    pub fn open(options: &SocketOptions) -> io::Result<Self> {
+        Self::open_with(options, || options.try_build_socket(Domain::IPv4))
     }
 
-    fn register(config: Config<'_>, socket: Socket) -> io::Result<Self> {
+    fn open_with(
+        options: &SocketOptions,
+        create: impl FnOnce() -> io::Result<Socket>,
+    ) -> io::Result<Self> {
+        let (local, protocol) = selection(options)?;
+        let socket = create()?;
+        socket.set_nonblocking(true)?;
         Ok(Self {
-            stats: ReceiveStats::default(),
+            stats: RawIpv4Stats::default(),
             socket: register_fd(socket)?,
             shared: Arc::new(Shared {
-                local: config.local,
-                protocol: config.protocol,
+                local,
+                protocol,
                 closed: watch::channel(false).0,
             }),
         })
     }
 }
 
-impl PacketReceiver for Endpoint {
-    type Sender = Sender;
+impl PacketReceiver for RawIpv4Socket {
+    type Sender = RawIpv4Sender;
 
     fn capabilities(&self) -> PacketCapabilities {
         CAPS
     }
 
-    fn create_sender(&self) -> Result<Sender, PacketIoError> {
+    fn create_sender(&self) -> Result<RawIpv4Sender, PacketIoError> {
         let mut rx = self.shared.closed.subscribe();
-        Ok(Sender {
+        Ok(RawIpv4Sender {
             socket: register_fd(self.socket.get_ref().try_clone()?)?,
             shared: self.shared.clone(),
             closing: Box::pin(async move {
@@ -146,7 +193,7 @@ impl PacketReceiver for Endpoint {
                 if !Ipv4Packet::parse(&buffers[0][..n]).is_ok_and(|packet| {
                     packet.as_bytes().len() == n
                         && packet.protocol() == self.shared.protocol
-                        && IpAddr::V4(packet.destination()) == self.shared.local
+                        && packet.destination() == self.shared.local
                 }) {
                     self.stats.0.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -160,7 +207,7 @@ impl PacketReceiver for Endpoint {
     }
 }
 
-impl PacketSender for Sender {
+impl PacketSender for RawIpv4Sender {
     fn capabilities(&self) -> PacketCapabilities {
         CAPS
     }
@@ -190,7 +237,7 @@ impl PacketSender for Sender {
         let ip = Ipv4Packet::parse(bytes).map_err(|_err| PacketIoError::MalformedPacket)?;
         if ip.as_bytes().len() != bytes.len()
             || ip.protocol() != self.shared.protocol
-            || IpAddr::V4(ip.source()) != self.shared.local
+            || ip.source() != self.shared.local
         {
             return Poll::Ready(Err(PacketIoError::MalformedPacket));
         }
@@ -235,19 +282,90 @@ fn register_fd(socket: Socket) -> io::Result<AsyncFd<Socket>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ip::io::{PacketReceiverExt, PacketSenderExt, raw::Header};
-    use std::{net::UdpSocket, time::Duration};
-
-    const CONFIG: Config<'static> = Config {
-        local: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        interface: "lo",
-        protocol: IpProtocol::UDP,
-        header: Header::Caller,
+    use crate::ip::{
+        Ipv4Header,
+        io::{PacketReceiverExt, PacketSenderExt, raw::check},
     };
+    use std::{future::poll_fn, net::UdpSocket, time::Duration};
+
+    fn options() -> SocketOptions {
+        SocketOptions {
+            r#type: Type::Raw,
+            address: Some(SocketAddress::local_ipv4(0)),
+            device: Some(DeviceName::new("lo")),
+            protocol: Some(Protocol::UDP),
+            header_included: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn required_options() {
+        let mut valid = options();
+        check(&valid).unwrap();
+        valid.protocol = Some(Protocol::TCP);
+        check(&valid).unwrap();
+
+        for invalid in [
+            SocketOptions {
+                r#type: Type::Datagram,
+                ..options()
+            },
+            SocketOptions {
+                header_included: None,
+                ..options()
+            },
+            SocketOptions {
+                header_included: Some(false),
+                ..options()
+            },
+            SocketOptions {
+                protocol: None,
+                ..options()
+            },
+            SocketOptions {
+                protocol: Some(Protocol::ICMPV4),
+                ..options()
+            },
+            SocketOptions {
+                address: Some(SocketAddress::local_ipv6(0)),
+                ..options()
+            },
+        ] {
+            assert_eq!(
+                check(&invalid).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+
+        for invalid in [
+            SocketOptions {
+                address: None,
+                ..options()
+            },
+            SocketOptions {
+                device: None,
+                ..options()
+            },
+            SocketOptions {
+                address: Some(SocketAddress::local_ipv4(80)),
+                ..options()
+            },
+            SocketOptions {
+                address: Some(SocketAddress::default_ipv4(0)),
+                ..options()
+            },
+        ] {
+            assert_eq!(
+                check(&invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn permission_denial() {
-        let e = Endpoint::open_with(CONFIG, |_| {
+        let e = RawIpv4Socket::open_with(&options(), || {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         })
         .unwrap_err();
@@ -258,8 +376,8 @@ mod tests {
     async fn cancellation_truncation_close_and_cleanup() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = sock.local_addr().unwrap();
-        sock.set_nonblocking(true).unwrap();
-        let mut endpoint = Endpoint::register(CONFIG, sock.into()).unwrap();
+
+        let mut endpoint = RawIpv4Socket::open_with(&options(), || Ok(sock.into())).unwrap();
         let stats = endpoint.receive_stats();
         let mut first = endpoint.create_sender().unwrap();
         let mut second = endpoint.create_sender().unwrap();
@@ -273,13 +391,9 @@ mod tests {
             .unwrap_err();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut bytes = [0; 28];
-        crate::ip::Ipv4Header::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            std::net::Ipv4Addr::LOCALHOST,
-            IpProtocol::UDP,
-        )
-        .encode(&[], &[0; 8], &mut bytes)
-        .unwrap();
+        Ipv4Header::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, IpProtocol::UDP)
+            .encode(&[], &[0; 8], &mut bytes)
+            .unwrap();
         peer.send_to(&bytes, addr).unwrap();
         for _ in 0..33 {
             peer.send_to(&bytes[..22], addr).unwrap();
@@ -294,11 +408,7 @@ mod tests {
         assert_eq!(endpoint.recv(&mut buf).await.unwrap().len, 28);
         assert_eq!(stats.rejected(), 33);
         let mut fragment = [0; 28];
-        let mut header = crate::ip::Ipv4Header::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            std::net::Ipv4Addr::LOCALHOST,
-            IpProtocol::UDP,
-        );
+        let mut header = Ipv4Header::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, IpProtocol::UDP);
         header.dont_fragment = false;
         header
             .try_with_fragment(0, true)
@@ -306,15 +416,13 @@ mod tests {
             .encode(&[], &[0; 8], &mut fragment)
             .unwrap();
         assert!(
-            matches!(first.send(&fragment).await,Err(PacketIoError::Io(e)) if e.kind()==io::ErrorKind::InvalidInput)
+            matches!(first.send(&fragment).await, Err(PacketIoError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
         );
         assert!(matches!(
             first.send(&bytes[..22]).await,
             Err(PacketIoError::MalformedPacket)
         ));
-        std::future::poll_fn(|cx| first.poll_close(cx))
-            .await
-            .unwrap();
+        poll_fn(|cx| first.poll_close(cx)).await.unwrap();
         assert!(matches!(
             second.send(&bytes).await,
             Err(PacketIoError::Closed)

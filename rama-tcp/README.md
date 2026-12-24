@@ -45,9 +45,9 @@ The [userspace TCP example](examples/userspace_tcp.rs) exchanges bytes over
 an in-memory IP link with packet loss. It needs no device privileges. See the
 [RFC and test index](specifications/README.md).
 
-The Linux [raw TCP example](examples/raw_tcp.rs) shows how a kernel reset
-can race a userspace handshake. For a service, use `server::TcpListener`.
-To inspect SYN options on accepted connections, see `userspace::capture`.
+The Linux [raw TCP example](examples/raw_tcp.rs) shows the client's MSS
+and receive window while a kernel TCP service echoes a message. For
+per-connection SYN options on a listener, see `userspace::capture`.
 
 Crate used by the end-user `rama` crate.
 

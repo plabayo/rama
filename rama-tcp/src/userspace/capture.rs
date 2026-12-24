@@ -1,11 +1,11 @@
 //! Inspect a peer's SYN while kernel TCP handles the connection.
 //!
-//! On Linux, call `enable_save_syn` on the listener before the handshake
-//! and `record_saved_syn` on the accepted stream. This associates the SYN
+//! On Linux, enable `rama_net::socket::tcp::set_tcp_save_syn` before the
+//! handshake and call `record_saved_syn` on the accepted stream. This associates the SYN
 //! with the connection without observing every port through a raw socket.
 //! Use [syn] when you already have the complete IP packet.
 //!
-//! If the saved headers omit Fast Open data, [saved_syn] returns
+//! If the saved headers omit Fast Open data, [inspect_syn] returns
 //! [CaptureError::Truncated]. On loopback or virtual links, checksum offload
 //! can leave a complete SYN with a partial checksum. In that case
 //! [SavedSyn::checksum_verified] is false.
@@ -19,8 +19,16 @@ use rama_net::ip::{
     dispatch::{Dispatcher, DropReason, Input},
 };
 
+use rama_core::extensions::Extension;
 #[cfg(target_os = "linux")]
-use std::io;
+use rama_core::extensions::Extensions;
+#[cfg(target_os = "linux")]
+use rama_net::socket::{
+    AsSocketRef,
+    tcp::{SavedSynHeaders, take_tcp_saved_syn},
+};
+#[cfg(target_os = "linux")]
+use std::{io, sync::Arc};
 
 /// Why no complete SYN evidence could be produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +50,7 @@ pub fn syn(bytes: &[u8], role: Role) -> Result<Observation, CaptureError> {
     decode(bytes, role, false).map(|s| s.observation)
 }
 
-/// Kernel-saved headers may still have a partial checksum on virtual links.
+/// Captured SYN headers may still have a partial checksum on virtual links.
 /// Never use these as verified transport input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedSyn {
@@ -52,14 +60,20 @@ pub struct SavedSyn {
     pub checksum_verified: bool,
 }
 
-impl rama_core::extensions::Extension for SavedSyn {}
+impl Extension for SavedSyn {}
 
-/// Decode TCP_SAVE_SYN mode 1 bytes, including the network header.
-pub fn saved_syn(bytes: &[u8]) -> Result<SavedSyn, CaptureError> {
+/// Inspect a passive SYN captured via a raw socket or `TCP_SAVE_SYN` mode 1.
+/// IPv4 and IPv6 input must include the IP header. A checksum mismatch is
+/// reported in [SavedSyn::checksum_verified]. Use [syn] to reject mismatches.
+pub fn inspect_syn(bytes: &[u8]) -> Result<SavedSyn, CaptureError> {
     decode(bytes, Role::Passive, true)
 }
 
-fn decode(bytes: &[u8], role: Role, saved: bool) -> Result<SavedSyn, CaptureError> {
+fn decode(
+    bytes: &[u8],
+    role: Role,
+    allow_partial_checksum: bool,
+) -> Result<SavedSyn, CaptureError> {
     Dispatcher::default()
         .dispatch(bytes, |protocol, input| {
             let Input::Packet { packet, payload } = input else {
@@ -82,7 +96,7 @@ fn decode(bytes: &[u8], role: Role, saved: bool) -> Result<SavedSyn, CaptureErro
             let (s, checksum_verified) =
                 match Segment::parse(packet.source(), packet.destination(), payload) {
                     Ok(segment) => (segment, true),
-                    Err(super::wire::Error::Checksum) if saved => (
+                    Err(super::wire::Error::Checksum) if allow_partial_checksum => (
                         Segment::parse_headers(payload).map_err(|_err| CaptureError::Invalid)?,
                         false,
                     ),
@@ -105,194 +119,65 @@ fn decode(bytes: &[u8], role: Role, saved: bool) -> Result<SavedSyn, CaptureErro
         })
 }
 
-/// Build support only. Runtime support is established by enabling the option.
-pub const fn supports_saved_syn() -> bool {
-    cfg!(target_os = "linux")
+#[cfg(target_os = "linux")]
+/// Save once at accept time, before handing the stream to other tasks.
+/// Use fresh per-connection extensions. Readers use `get_arc::<SavedSyn>()`.
+pub fn record_saved_syn(
+    stream: &impl AsSocketRef,
+    extensions: &mut Extensions,
+) -> io::Result<Result<Arc<SavedSyn>, CaptureError>> {
+    if let Some(saved) = extensions.self_get_arc::<SavedSyn>() {
+        return Ok(Ok(saved));
+    }
+    Ok(take_saved_syn(stream)?.map(|syn| extensions.insert_arc(syn)))
 }
 
+/// Read once from the accepted socket and share the observation.
 #[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
-    use std::{
-        os::fd::{AsFd, AsRawFd},
-        sync::Arc,
-    };
-
-    /// Set on the listener before starting the client. A value of one
-    /// requests IP and TCP headers without a link-layer prefix.
-    pub fn enable_save_syn(listener: &impl AsFd) -> io::Result<()> {
-        let enabled: libc::c_int = 1;
-        // SAFETY: the live listener owns the descriptor. The option takes
-        // exactly one initialized int, borrowed only for this call.
-        if unsafe {
-            libc::setsockopt(
-                listener.as_fd().as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_SAVE_SYN,
-                std::ptr::from_ref(&enabled).cast(),
-                size_of_val(&enabled) as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    /// Save once at accept time, before handing the stream to other tasks.
-    /// Use fresh per-connection extensions. Readers use `get_arc::<SavedSyn>()`.
-    pub fn record_saved_syn(
-        stream: &impl AsFd,
-        extensions: &mut rama_core::extensions::Extensions,
-    ) -> io::Result<Result<Arc<SavedSyn>, CaptureError>> {
-        if let Some(saved) = extensions.self_get_arc::<SavedSyn>() {
-            return Ok(Ok(saved));
-        }
-        Ok(take_saved_syn(stream)?.map(|syn| extensions.insert_arc(syn)))
-    }
-
-    /// Destructive kernel read. Share the returned Arc among consumers.
-    pub fn take_saved_syn(stream: &impl AsFd) -> io::Result<Result<Arc<SavedSyn>, CaptureError>> {
-        let mut mode: libc::c_int = 0;
-        let mut size = size_of_val(&mode) as libc::socklen_t;
-        // SAFETY: Linux writes at most size bytes into this live int.
-        if unsafe {
-            libc::getsockopt(
-                stream.as_fd().as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_SAVE_SYN,
-                std::ptr::from_mut(&mut mode).cast(),
-                &raw mut size,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        match mode {
-            0 => return Ok(Err(CaptureError::Disabled)),
-            1 => (),
-            _ => return Ok(Err(CaptureError::Unsupported)),
-        }
-        read_saved(|bytes, len| read_headers(stream, bytes, len))
-    }
-
-    pub(super) fn read_headers(
-        stream: &impl AsFd,
-        bytes: &mut [u8],
-        len: &mut libc::socklen_t,
-    ) -> io::Result<()> {
-        *len = bytes.len() as libc::socklen_t;
-
-        // SAFETY: len starts at the slice capacity. Both pointers are
-        // writable for the syscall and the borrowed descriptor stays live.
-        if unsafe {
-            libc::getsockopt(
-                stream.as_fd().as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_SAVED_SYN,
-                bytes.as_mut_ptr().cast(),
-                len,
-            )
-        } < 0
-        {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(super) fn read_saved(
-        mut read: impl FnMut(&mut [u8], &mut libc::socklen_t) -> io::Result<()>,
-    ) -> io::Result<Result<Arc<SavedSyn>, CaptureError>> {
-        let mut small = [0u8; 256];
-        let mut len = small.len() as libc::socklen_t;
-        let mut large;
-        let mut buf = &mut small[..];
-        let mut result = read(buf, &mut len);
-        // Linux reports the required capacity without consuming the SYN.
-        // Retry at most once, bounded by the largest ordinary IPv6 packet.
-        if result
-            .as_ref()
-            .is_err_and(|e| e.raw_os_error() == Some(libc::EINVAL))
-            && len as usize > buf.len()
-            && len <= 65575
-        {
-            large = vec![0u8; len as usize];
-            buf = &mut large;
-            result = read(buf, &mut len);
-        }
-        if let Err(error) = result {
-            return match error.raw_os_error() {
-                Some(libc::ENOENT) => Ok(Err(CaptureError::Unavailable)),
-                Some(libc::ENOPROTOOPT) => Ok(Err(CaptureError::Unsupported)),
-                _ => Err(error),
-            };
-        }
-        if len == 0 {
-            return Ok(Err(CaptureError::Unavailable));
-        }
-        Ok(buf
-            .get(..len as usize)
-            .ok_or(CaptureError::Truncated)
-            .and_then(saved_syn)
-            .map(Arc::new))
-    }
+pub fn take_saved_syn(
+    stream: &impl AsSocketRef,
+) -> io::Result<Result<Arc<SavedSyn>, CaptureError>> {
+    Ok(match take_tcp_saved_syn(stream)? {
+        SavedSynHeaders::Disabled => Err(CaptureError::Disabled),
+        SavedSynHeaders::Unavailable => Err(CaptureError::Unavailable),
+        SavedSynHeaders::Unsupported => Err(CaptureError::Unsupported),
+        SavedSynHeaders::Headers(bytes) => inspect_syn(&bytes).map(Arc::new),
+    })
 }
-
-#[cfg(target_os = "linux")]
-pub use linux::{enable_save_syn, record_saved_syn, take_saved_syn};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    use rama_net::socket::tcp::set_tcp_save_syn;
+    #[cfg(target_os = "linux")]
     use std::net::{TcpListener, TcpStream};
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn retries_only_a_reported_buffer_shortage() {
-        let mut calls = 0;
-        let saved = linux::read_saved(|buf, len| {
-            calls += 1;
-            if calls == 1 {
-                *len = 300;
-                return Err(io::Error::from_raw_os_error(libc::EINVAL));
-            }
-            assert_eq!(buf.len(), 300);
-            let syn = include_bytes!("../../tests/data/syn4.bin");
-            buf[..syn.len()].copy_from_slice(syn);
-            *len = syn.len() as libc::socklen_t;
-            Ok(())
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert!(saved.checksum_verified);
-        let err =
-            linux::read_saved(|_, _| Err(io::Error::from_raw_os_error(libc::EINVAL))).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
-    }
-
-    // syn4.bin and syn6.bin are live Linux 7.0.14-linuxkit arm64
+    // Linux 7.0.14-linuxkit arm64, live IPv4 and IPv6
     // captures of synthetic traffic on an isolated veth pair. AF_PACKET
     // at peer egress matched local ingress with TX checksum, TSO, GSO
     // and GRO off. Only IP bytes and documentation addresses were kept.
+    const SYN4: [u8; 60] = [
+        0x45, 0x00, 0x00, 0x3c, 0x0e, 0x4e, 0x40, 0x00, 0x40, 0x06, 0xa8, 0x6a, 0xc0, 0x00, 0x02,
+        0x02, 0xc0, 0x00, 0x02, 0x01, 0xca, 0x3b, 0x1b, 0x62, 0x46, 0x26, 0xae, 0xaf, 0x00, 0x00,
+        0x00, 0x00, 0xa0, 0x02, 0xfa, 0xf0, 0x3d, 0x7c, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4, 0x04,
+        0x02, 0x08, 0x0a, 0x73, 0x53, 0x3d, 0xc5, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x03, 0x0a,
+    ];
+
+    const SYN6: [u8; 80] = [
+        0x60, 0x02, 0x84, 0x61, 0x00, 0x28, 0x06, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xc2, 0x5b, 0x1b, 0x62, 0xb0,
+        0xdc, 0xb9, 0x59, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x02, 0xfd, 0x20, 0xbf, 0x85, 0x00, 0x00,
+        0x02, 0x04, 0x05, 0xa0, 0x04, 0x02, 0x08, 0x0a, 0x95, 0xc7, 0x52, 0x3a, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x03, 0x03, 0x0a,
+    ];
+
     #[test]
     fn saved_headers_and_offload() {
-        for (packet, port, mss) in [
-            (
-                &include_bytes!("../../tests/data/syn4.bin")[..],
-                51771,
-                1460,
-            ),
-            (
-                &include_bytes!("../../tests/data/syn6.bin")[..],
-                49755,
-                1440,
-            ),
-        ] {
-            let saved = saved_syn(packet).unwrap();
+        for (packet, port, mss) in [(&SYN4[..], 51771, 1460), (&SYN6[..], 49755, 1440)] {
+            let saved = inspect_syn(packet).unwrap();
             assert!(saved.checksum_verified);
             let obs = saved.observation;
             assert_eq!(obs, syn(packet, Role::Passive).unwrap());
@@ -309,7 +194,7 @@ mod tests {
             assert_eq!(obs.options.bytes(), &packet[packet.len() - 20..]);
             assert_eq!(obs.options.offer().mss, Some(mss));
             for n in 0..packet.len() {
-                assert_eq!(saved_syn(&packet[..n]), Err(CaptureError::Truncated));
+                assert_eq!(inspect_syn(&packet[..n]), Err(CaptureError::Truncated));
             }
             // Synthetic saved headers with four omitted Fast Open data bytes.
             let mut prefix = packet.to_vec();
@@ -319,10 +204,10 @@ mod tests {
             } else {
                 prefix[5] += 4;
             }
-            assert_eq!(saved_syn(&prefix), Err(CaptureError::Truncated));
+            assert_eq!(inspect_syn(&prefix), Err(CaptureError::Truncated));
             let mut offload = packet.to_vec();
             offload[packet.len() - 24] ^= 1;
-            assert!(!saved_syn(&offload).unwrap().checksum_verified);
+            assert!(!inspect_syn(&offload).unwrap().checksum_verified);
             assert_eq!(syn(&offload, Role::Passive), Err(CaptureError::Invalid));
         }
     }
@@ -339,24 +224,15 @@ mod tests {
             take_saved_syn(&connect()).unwrap(),
             Err(CaptureError::Disabled)
         );
-        enable_save_syn(&listener).unwrap();
+        set_tcp_save_syn(&listener, true).unwrap();
         let stream = connect();
-        // An undersized read reports the required length without consuming
-        // the SYN. Compare against the actual packet, not a fixed option set.
-        let mut tiny = [0u8; 4];
-        let mut required = 0;
-        let err = linux::read_headers(&stream, &mut tiny, &mut required).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
-        assert!(required as usize > tiny.len());
-
-        let mut ext = rama_core::extensions::Extensions::new();
+        let mut ext = Extensions::new();
         let snapshot = record_saved_syn(&stream, &mut ext).unwrap().unwrap();
-        assert_eq!(required as usize, snapshot.observation.packet_len);
         let other = record_saved_syn(&stream, &mut ext).unwrap().unwrap();
         assert_eq!(
             take_saved_syn(&stream).unwrap(),
             Err(CaptureError::Unavailable)
         );
-        assert!(std::sync::Arc::ptr_eq(&snapshot, &other));
+        assert!(Arc::ptr_eq(&snapshot, &other));
     }
 }

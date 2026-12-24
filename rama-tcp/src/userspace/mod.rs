@@ -1,15 +1,11 @@
 //! Userspace TCP over complete IP packets.
 //!
-//! This experimental stack needs exclusive delivery of its TCP flows.
-//! With a [raw socket](rama_net::ip::io::raw), Linux also passes incoming
-//! packets to kernel TCP. It can reset a connection before [Listener::accept]
-//! returns or just as [Stack::connect] reports success. In shared-link
-//! experiments, set [Policy::reset_unknown] to `false` so Rama does not
-//! reset unrelated kernel connections. Kernel resets remain possible.
+//! Route TCP flows exclusively to this stack, for example through a
+//! dedicated tunnel. The `userspace_tcp` example connects both ends
+//! through a private memory link without device privileges.
 //!
-//! Use [crate::server::TcpListener] for a host service. For SYN options
-//! on a kernel connection, see [capture]. The `userspace_tcp` example
-//! runs both ends on a private memory link without device privileges.
+//! For host services use [crate::server::TcpListener]. See [capture]
+//! to inspect SYN options on kernel connections.
 //!
 //! Create a [Stack] on an owned packet endpoint and spawn [Driver::run].
 //! For a small, latency-sensitive exchange, [Driver::run_until] can run the

@@ -132,21 +132,19 @@ listener and inspect the TCP options on the accepted connection with
 `rama::udp::userspace::capture::Capture::ancillary` for the local address
 and interface when the receive operation supplies them.
 
-Use `rama::net::ip::io::raw` on Linux when you need the IPv4 header itself.
-The `tcp` and `udp` features each enable the required `net` and `std`
-features. Opening a raw socket also requires `CAP_NET_RAW`.
-For passive observation, use `PacketReceiverExt::recv` directly on the
-endpoint and leave the connection to the kernel.
-For example, compare the traffic class of a received datagram with the
-metadata seen by a relay, or compare a test packet with a peer capture to
-check how Linux filled in its IP ID. The socket receives local traffic for
-one IP protocol across ports. Linux has already reassembled fragments.
+For a packet view across ports, use
+`rama::net::ip::io::raw::RawIpv4Socket` on Linux with `CAP_NET_RAW`.
+Bind it to a device, local IPv4 address and protocol. Receive with
+`PacketReceiverExt::recv` and filter on both ends of the flow.
+The `raw_tcp` and `raw_udp` examples echo a message on loopback while
+a separate observer reports TCP SYN options or UDP traffic class and TTL.
 
-**Linux still processes the same traffic.** In Rama's `raw_tcp` experiment,
-Linux sent a reset even when the userspace client reported a successful
-open. In `raw_udp`, the echo arrived but Linux also sent ICMP port
-unreachable. Binding a kernel UDP socket can deliver the datagram to both
-receivers. Neither experiment gives Rama exclusive use of a port.
+Linux supplies the IPv4 header after fragment reassembly. IPv6 raw sockets
+deliver upper-layer data and separate metadata, so they cannot provide
+the original IP packet required by `PacketReceiver`.
+
+**Raw sockets do not reserve flows.** Linux can still send TCP resets
+or ICMP errors and deliver datagrams to kernel sockets.
 
 To run Rama's userspace TCP or UDP stack, give it a packet path where
 the host stack cannot respond to the same flows. With a tunnel, this

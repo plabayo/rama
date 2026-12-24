@@ -6,7 +6,7 @@ use super::{
     Observation, ObservationSource, Path, Surplus,
     wire::{self, Options},
 };
-use crate::DatagramMetadata;
+use crate::{DatagramError, DatagramFeature, DatagramMetadata};
 use rama_net::ip::{
     IpPacket, IpProtocol,
     dispatch::{Dispatcher, Input},
@@ -28,7 +28,7 @@ pub enum Capture {
 #[derive(Debug)]
 pub enum CaptureError {
     /// The socket rejected the requested ancillary feature.
-    Disabled(crate::DatagramFeature),
+    Disabled(DatagramFeature),
     /// The local or peer IP address was unavailable.
     Unavailable,
     /// The datagram was not copied in full.
@@ -38,17 +38,15 @@ pub enum CaptureError {
     /// Length or segmentation metadata is inconsistent.
     Invalid,
     /// The receive failed independently of metadata collection.
-    Receive(crate::DatagramError),
+    Receive(DatagramError),
 }
 
 impl Capture {
     /// Convert one DatagramSocketExt::recv result without inventing fields.
     /// For an individual batch entry pass Ok(metadata).
-    pub fn ancillary(
-        entry: Result<DatagramMetadata, crate::DatagramError>,
-    ) -> Result<Self, CaptureError> {
+    pub fn ancillary(entry: Result<DatagramMetadata, DatagramError>) -> Result<Self, CaptureError> {
         let metadata = entry.map_err(|error| match error {
-            crate::DatagramError::Unsupported(feature) => CaptureError::Disabled(feature),
+            DatagramError::Unsupported(feature) => CaptureError::Disabled(feature),
             other => CaptureError::Receive(other),
         })?;
         if metadata.truncated || metadata.original_len > metadata.len {
@@ -91,20 +89,11 @@ impl Capture {
             Options::Discarded(reason) => Surplus::Discarded(reason),
             Options::Fragment(_) => return Err(wire::Error::Options),
         };
-        let (ip_options, next_header) = match packet {
-            IpPacket::V4(ip) => (Some(ip.options().into()), None),
-            IpPacket::V6(ip) => {
-                let n = ip.payload().len()
-                    - ip.upper_layer_payload().ok_or(wire::Error::Protocol)?.len();
-                (
-                    (n <= 512).then(|| ip.payload()[..n].into()),
-                    Some(ip.next_header()),
-                )
-            }
-        };
+        let (ip_options, next_header) =
+            Observation::ip_fields(packet).ok_or(wire::Error::Protocol)?;
         Ok(Self::Packet(Observation {
             source: ObservationSource::Capture,
-            ip_options,
+            ip_options: ip_options.map(Into::into),
             next_header,
             path: Path {
                 local: d.header.destination,
@@ -125,6 +114,25 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rama_net::{address::SocketAddress, ip::io::memory::linked_pair};
+    use std::io;
+
+    // Linux 7.0.14-linuxkit arm64, live IPv4 and IPv6
+    // captures of synthetic traffic on an isolated veth pair. AF_PACKET
+    // at peer egress matched local ingress with TX checksum, TSO, GSO
+    // and GRO off. Only IP bytes and documentation addresses were kept.
+    const UDP4: [u8; 32] = [
+        0x45, 0x00, 0x00, 0x20, 0xb8, 0x65, 0x40, 0x00, 0x40, 0x11, 0xfe, 0x63, 0xc0, 0x00, 0x02,
+        0x02, 0xc0, 0x00, 0x02, 0x01, 0x1b, 0x58, 0x1b, 0x59, 0x00, 0x0c, 0x77, 0x4e, 0x65, 0x63,
+        0x68, 0x6f,
+    ];
+
+    const UDP6: [u8; 52] = [
+        0x60, 0x04, 0x57, 0xfc, 0x00, 0x0c, 0x11, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x1b, 0x58, 0x1b, 0x59, 0x00,
+        0x0c, 0x9f, 0xdd, 0x65, 0x63, 0x68, 0x6f,
+    ];
 
     #[tokio::test]
     async fn detached_capture_cannot_authorize_reply() {
@@ -132,12 +140,9 @@ mod tests {
             DatagramSocket,
             userspace::{Policy, Stack},
         };
-        let (endpoint, _peer) =
-            rama_net::ip::io::memory::linked_pair(2.try_into().unwrap(), 1500.try_into().unwrap());
+        let (endpoint, _peer) = linked_pair(2.try_into().unwrap(), 1500.try_into().unwrap());
         let (stack, _driver) = Stack::new(endpoint, Policy::default()).unwrap();
-        let Capture::Packet(obs) =
-            Capture::packet(include_bytes!("../../tests/data/udp4.bin"), None).unwrap()
-        else {
+        let Capture::Packet(obs) = Capture::packet(&UDP4, None).unwrap() else {
             panic!()
         };
         let socket = stack.bind(obs.path.local).unwrap();
@@ -147,20 +152,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(error,crate::DatagramError::Io(e) if e.kind()==std::io::ErrorKind::AddrNotAvailable)
+            matches!(error, DatagramError::Io(e) if e.kind() == io::ErrorKind::AddrNotAvailable)
         );
     }
 
-    // udp4.bin and udp6.bin are live Linux 7.0.14-linuxkit arm64
-    // captures of synthetic traffic on an isolated veth pair. AF_PACKET
-    // at peer egress matched local ingress with TX checksum, TSO, GSO
-    // and GRO off. Only IP bytes and documentation addresses were kept.
+    #[test]
+    fn inspect_offloaded_headers_without_accepting_bad_checksums() {
+        for packet in [&UDP4[..], &UDP6[..]] {
+            let expected = wire::Header::inspect(IpPacket::parse(packet).unwrap()).unwrap();
+            let mut offloaded = packet.to_vec();
+            *offloaded.last_mut().unwrap() ^= 1;
+            let ip = IpPacket::parse(&offloaded).unwrap();
+            assert_eq!(wire::Header::inspect(ip).unwrap(), expected);
+            assert_eq!(
+                Capture::packet(&offloaded, None).unwrap_err(),
+                wire::Error::Checksum
+            );
+        }
+    }
+
     #[test]
     fn wire_and_ancillary_have_the_same_path() {
-        for packet in [
-            &include_bytes!("../../tests/data/udp4.bin")[..],
-            &include_bytes!("../../tests/data/udp6.bin")[..],
-        ] {
+        for packet in [&UDP4[..], &UDP6[..]] {
             let Capture::Packet(obs) = Capture::packet(packet, Some(3)).unwrap() else {
                 panic!()
             };
@@ -206,7 +219,7 @@ mod tests {
                 }
             );
             let mut unknown = m;
-            unknown.local = std::net::SocketAddr::from(([0, 0, 0, 0], 7001)).into();
+            unknown.local = SocketAddress::default_ipv4(7001);
             assert!(matches!(
                 Capture::ancillary(Ok(unknown)),
                 Err(CaptureError::Unavailable)
@@ -220,16 +233,14 @@ mod tests {
                 Capture::packet(&packet[..n], None).unwrap_err();
             }
         }
-        let feature = crate::DatagramFeature::ReceiveLocalIp;
+        let feature = DatagramFeature::ReceiveLocalIp;
         assert!(matches!(
-            Capture::ancillary(Err(crate::DatagramError::Unsupported(feature))),
-            Err(CaptureError::Disabled(
-                crate::DatagramFeature::ReceiveLocalIp
-            ))
+            Capture::ancillary(Err(DatagramError::Unsupported(feature))),
+            Err(CaptureError::Disabled(DatagramFeature::ReceiveLocalIp))
         ));
         assert!(matches!(
-            Capture::ancillary(Err(crate::DatagramError::Closed)),
-            Err(CaptureError::Receive(crate::DatagramError::Closed))
+            Capture::ancillary(Err(DatagramError::Closed)),
+            Err(CaptureError::Receive(DatagramError::Closed))
         ));
     }
 }

@@ -1037,6 +1037,12 @@ pub struct SocketOptions {
     /// internal protocol processing and factors such as delayed ack timeouts occurring and data transfer.
     pub tcp_quick_ack: Option<bool>,
 
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(docsrs, doc(cfg(target_os = "linux")))]
+    /// Save the incoming SYN headers on each accepted TCP connection.
+    /// Read them once with [super::tcp::take_tcp_saved_syn].
+    pub tcp_save_syn: Option<bool>,
+
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     #[cfg_attr(
         docsrs,
@@ -1562,6 +1568,10 @@ impl SocketOptions {
             }
             if let Some(cork) = self.tcp_cork {
                 socket.set_tcp_cork(cork)?;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(enabled) = self.tcp_save_syn {
+                super::tcp::set_tcp_save_syn(&socket, enabled)?;
             }
             if let Some(quickack) = self.tcp_quick_ack {
                 socket.set_tcp_quickack(quickack)?;

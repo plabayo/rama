@@ -291,8 +291,7 @@ pub struct Policy {
     /// Initial path MTU in IP bytes. Must fit the endpoint.
     pub mtu: u16,
     /// Send resets for packets without a matching flow or listener.
-    /// Disable this when testing on a shared raw socket so Rama leaves
-    /// unrelated kernel connections alone. It cannot suppress kernel resets.
+    /// Disable this when another handler owns unmatched flows.
     pub reset_unknown: bool,
     /// Retransmission limit for passive handshakes.
     pub syn_ack_retries: u8,
@@ -471,7 +470,7 @@ pub struct Ipv4Evidence {
     pub dont_fragment: bool,
 }
 
-/// Handshake evidence. See SavedSyn for kernel checksum status. Role is always
+/// Handshake evidence. See [super::capture::SavedSyn] for checksum status. Role is always
 /// the local endpoint's role. Extension bytes are a bounded prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

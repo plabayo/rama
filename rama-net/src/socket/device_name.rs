@@ -192,6 +192,15 @@ const DEVICE_FIRST_CHARS: [u8; 256] = [
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_invalid_device_names() {
+        for name in ["", "lo\0", "a".repeat(DEVICE_MAX_LEN + 1).as_str()] {
+            name.parse::<DeviceName>().unwrap_err();
+        }
+        let name = "a".repeat(DEVICE_MAX_LEN);
+        assert_eq!(name.parse::<DeviceName>().unwrap().as_str(), name);
+    }
+
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     #[test]
     fn test_parse_valid_device_name() {

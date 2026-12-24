@@ -6,7 +6,7 @@
 //!
 //! Choose an endpoint according to who should process the traffic. Use
 //! [memory::linked_pair] for userspace stack tests. Linux [raw] sockets
-//! let diagnostics see local packets while the kernel handles them too.
+//! let diagnostics see local IPv4 packets while the kernel handles them too.
 //!
 //! Each buffer holds exactly one complete IPv4 or IPv6 packet, without link
 //! layer or address-family framing. Receives go straight into caller memory;
