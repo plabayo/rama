@@ -106,7 +106,7 @@ jobs:
         use-cache: false
     - name: Install cargo-zigbuild
       if: contains(matrix.target.name, 'unknown-linux-musl')
-      run: cargo install --version 0.23.0 --locked cargo-zigbuild
+      run: cargo install --version 0.25.1 --locked cargo-zigbuild
     - name: Install cross
       if: contains(matrix.target.name, 'unknown-linux-musl') == false
       run: |

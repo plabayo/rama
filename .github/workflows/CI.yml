@@ -1233,7 +1233,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
       # Part of the cache key: cached CMake builds point at this version's toolchain files.
-      CARGO_ZIGBUILD_VERSION: 0.24.0
+      CARGO_ZIGBUILD_VERSION: 0.25.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

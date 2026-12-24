@@ -4,6 +4,7 @@ name: CI (daily platforms)
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: stable
+  CARGO_ZIGBUILD_VERSION: 0.25.1
   RUST_TOOLCHAIN_MSRV: 1.97.0
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_TEST_DEBUG: 0
@@ -642,14 +643,14 @@ jobs:
           version: 0.15.2
       - uses: ./.github/actions/install-tools
         with:
-          tool: cargo-zigbuild@0.23.3
+          tool: cargo-zigbuild@${{ env.CARGO_ZIGBUILD_VERSION }}
       - uses: ./.github/actions/install-tools
         with:
           tool: just
       - uses: ./.github/actions/rust-cache
         with:
           key: linux-gnu-cross-macos-stable-both
-          env-vars: RUST_TOOLCHAIN
+          env-vars: RUST_TOOLCHAIN CARGO_ZIGBUILD_VERSION
       # Checks below keep going after a failed check, but never after a failed setup.
       - name: Setup complete
         id: setup
@@ -696,11 +697,11 @@ jobs:
           version: 0.15.2
       - uses: ./.github/actions/install-tools
         with:
-          tool: just,cargo-zigbuild@0.23.3
+          tool: just,cargo-zigbuild@${{ env.CARGO_ZIGBUILD_VERSION }}
       - uses: ./.github/actions/rust-cache
         with:
           key: linux-gnu-cross-windows-latest-stable-x86_64-pc-windows-gnu-x86_64-unknown-linux-gnu.2.17
-          env-vars: RUST_TOOLCHAIN
+          env-vars: RUST_TOOLCHAIN CARGO_ZIGBUILD_VERSION
           # The wrapper expands cargo's argument file past the Windows command-line limit.
           sccache: "false"
       # The just recipes are also the documented local developer entry points.
