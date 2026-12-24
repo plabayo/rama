@@ -45,13 +45,18 @@ use crate::proto::common::{
 #[derive(Debug)]
 /// Acme client that will used for all acme operations
 pub struct AcmeClient {
-    https_client: BoxService<Request, Response, OpaqueError>,
+    pub(crate) https_client: BoxService<Request, Response, OpaqueError>,
     directory: server::Directory,
     nonce: Mutex<Option<String>>,
     default_retry_duration: Duration,
 }
 
 impl AcmeClient {
+    /// The issuer's advertised endpoints and account requirements.
+    pub fn directory(&self) -> &server::Directory {
+        &self.directory
+    }
+
     /// Create a new acme [`AcmeClient`] for the given directory url and using the provided https client
     ///
     /// # Errors
@@ -63,12 +68,13 @@ impl AcmeClient {
     {
         let https_client = MapErr::into_opaque_error(https_client).boxed();
 
-        let directory = https_client
-            .get(directory_url)
-            .send()
-            .await?
-            .try_into_json::<server::Directory>()
-            .await?;
+        let response = https_client.get(directory_url).send().await?;
+        if response.status() != 200 {
+            return Err(BoxError::from_static_str("ACME directory request failed")
+                .context_field("status", response.status()));
+        }
+
+        let directory = response.try_into_json::<server::Directory>().await?;
 
         Ok(Self {
             https_client,
@@ -315,8 +321,12 @@ impl<'a> Account<'a> {
     /// Place a new [`Order`] using this [`Account`]
     pub async fn try_new_order(
         &self,
-        new_order: NewOrderPayload,
+        mut new_order: NewOrderPayload,
     ) -> Result<Order<'_>, ClientError> {
+        if new_order.replaces.is_some() && self.client.directory.renewal_info.is_none() {
+            new_order.replaces = None;
+        }
+
         let do_request = async || {
             let response = self
                 .post(&self.client.directory.new_order, Some(&new_order))
@@ -328,6 +338,14 @@ impl<'a> Account<'a> {
                 .context("get location header");
 
             let order = parse_response::<server::Order>(response).await?;
+            if order.replaces.is_none() && new_order.replaces.is_some() {
+                rama_core::telemetry::tracing::warn!("ACME order omitted replacement identifier");
+            } else if order.replaces != new_order.replaces {
+                return Err(BoxError::from_static_str(
+                    "issuer returned an unexpected replacement identifier",
+                )
+                .into());
+            }
             // Do this after parsing response, in case we have a failure it will also parse that
             // into a proper Problem error
             let location = location?;
@@ -877,7 +895,7 @@ async fn bytes_into_error(response_parts: Parts, bytes: Bytes) -> ClientError {
     }
 }
 
-fn get_retry_after_duration(response: &Response) -> Option<Duration> {
+pub(crate) fn get_retry_after_duration(response: &Response) -> Option<Duration> {
     response
         .headers()
         .typed_get::<RetryAfter>()
@@ -966,11 +984,27 @@ mod tests {
         oid_registry::Oid,
         prelude::FromDer as _,
     };
+    use rama_http::Body;
     use rama_net::address::Domain;
     use server::{ChallengeStatus, ChallengeType};
 
     use super::*;
     use crate::proto::common::Identifier;
+
+    #[tokio::test]
+    async fn directory_errors_report_status_before_decoding() {
+        let client = rama_core::service::service_fn(async |_: Request| {
+            Ok::<_, std::convert::Infallible>(
+                Response::builder().status(503).body(Body::empty()).unwrap(),
+            )
+        });
+
+        let Err(error) = AcmeClient::try_new("https://ca.test/directory", client).await else {
+            panic!("accepted an unavailable directory");
+        };
+
+        assert!(format!("{error:?}").contains("503"));
+    }
 
     fn challenge(r#type: server::ChallengeType) -> server::Challenge {
         server::Challenge {

@@ -137,6 +137,20 @@ impl TlsServerTrustAnchors {
         })
     }
 
+    /// Read all certificates from a PEM bundle, rejecting an empty bundle
+    /// or malformed certificate before configuring a connector.
+    pub fn from_pem_file(path: impl AsRef<std::path::Path>) -> Result<Self, BoxError> {
+        use rama_crypto::pki_types::pem::PemObject as _;
+
+        let mut certificates = Vec::new();
+        for certificate in CertificateDer::pem_file_iter(path)? {
+            let certificate = certificate?;
+            rama_crypto::cert::validate_certificate_der(&certificate)?;
+            certificates.push(certificate);
+        }
+        Self::try_new(certificates)
+    }
+
     /// Return the configured trust-anchor certificates.
     pub fn certificates(&self) -> &[CertificateDer<'static>] {
         &self.certificates
@@ -318,5 +332,35 @@ impl From<NativeTrustPolicy> for TlsServerTrust {
 impl From<PlatformTrustPolicy> for TlsServerTrust {
     fn from(policy: PlatformTrustPolicy) -> Self {
         Self::new(ServerTrustSource::Platform(policy))
+    }
+}
+
+#[cfg(test)]
+mod pem_tests {
+    use super::*;
+
+    #[test]
+    fn pem_file_requires_a_complete_nonempty_bundle() -> Result<(), BoxError> {
+        let temp = rama_utils::fs::tempdir()?;
+        let path = temp.path().join("roots.pem");
+        let body = include_str!("../../../test_assets/example_com_crt.b64").trim();
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n");
+        std::fs::write(&path, pem.repeat(2))?;
+        let anchors = TlsServerTrustAnchors::from_pem_file(&path)?;
+        assert_eq!(anchors.certificates().len(), 2);
+
+        for bad in [
+            "",
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+        ] {
+            std::fs::write(&path, bad)?;
+            TlsServerTrustAnchors::from_pem_file(&path).unwrap_err();
+        }
+        std::fs::write(
+            &path,
+            format!("{pem}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"),
+        )?;
+        TlsServerTrustAnchors::from_pem_file(&path).unwrap_err();
+        Ok(())
     }
 }

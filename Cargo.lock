@@ -4713,6 +4713,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+ "serde",
  "tokio",
 ]
 
@@ -5702,16 +5703,23 @@ dependencies = [
 name = "rama-tls-acme"
 version = "0.6.0"
 dependencies = [
+ "arc-swap",
  "base64 0.23.1",
+ "jiff 1.1.1",
  "parking_lot 0.13.0",
+ "quick-xml",
  "rama-core",
  "rama-crypto",
+ "rama-dns",
  "rama-http",
  "rama-net",
  "rama-utils",
+ "rand 0.10.5",
  "serde",
  "serde_json",
+ "time",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
