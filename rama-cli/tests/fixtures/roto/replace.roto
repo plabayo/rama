@@ -1,0 +1,16 @@
+filtermap handle_request(req: Request) {
+    if req.uri().has_path_prefix("/deny") {
+        reject http.response(403)
+    }
+    accept req
+}
+
+fn handle_response(res: Response) -> Response {
+    http.response(503)
+}
+
+fn main() {
+    let site = http.files("public")
+        .layers([http.middleware()]);
+    http.listen("127.0.0.1:8080").serve(site);
+}

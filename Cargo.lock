@@ -5005,6 +5005,7 @@ name = "rama"
 version = "0.6.0"
 dependencies = [
  "ahash",
+ "arc-swap",
  "base64 0.23.1",
  "bytes",
  "cc",
@@ -5036,6 +5037,7 @@ dependencies = [
  "rama-proxy",
  "rama-quic",
  "rama-quic-proto",
+ "rama-roto",
  "rama-socks5",
  "rama-tcp",
  "rama-tls",

@@ -1,0 +1,8 @@
+fn main() {
+    let api = tcp.pool(["127.0.0.1:9443"]);
+    let web = tcp.pool(["127.0.0.1:9444"]);
+
+    tcp.listen("127.0.0.1:8080")
+        .route_by_tls_server_name("api.example", api)
+        .serve(web);
+}

@@ -570,7 +570,6 @@ mod observation_tests {
     use rama::{
         Service as _,
         bytes::BytesMut,
-        cli::service::echo::EchoServiceBuilder,
         extensions::{ExtensionsRef as _, Ingress},
         graceful::WeakScope,
         http::{
@@ -586,6 +585,7 @@ mod observation_tests {
         net::address::SocketAddress,
         quic::{ClientConfig, Endpoint, ServerConfig, TransportConfig, tls::TlsOptions},
         rt::spawn,
+        serve::service::echo::EchoServiceBuilder,
         tls::{
             client::TlsClientConfig,
             server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},

@@ -194,7 +194,7 @@ fn machine_readiness_uses_the_same_capability_as_the_human_link() {
         "selected",
     ])
     .unwrap();
-    assert!(cli.proxy.inspect_json);
+    assert!(cli.proxy.inspect_json());
     let ready = inspector_ready("[::1]:8123".parse().unwrap(), "example-token");
     assert_eq!(ready["event"], "rama.inspector.ready");
     assert_eq!(ready["api_url"], "http://[::1]:8123/api");

@@ -1063,6 +1063,46 @@ main {
 .tok-com { color: #6c786d; }
 .tok-prompt { color: var(--rama-green); user-select: none; }
 
+.roto-intro {
+    display: grid;
+    gap: 2rem;
+    align-items: center;
+}
+
+.roto-intro > * {
+    min-width: 0;
+}
+
+.roto-intro .section-title span,
+.roto-keyword {
+    color: var(--rama-green-bright);
+}
+
+.roto-string {
+    color: #efbd93;
+}
+
+.roto-intro p {
+    color: var(--text-muted);
+    margin-block: 1rem;
+}
+
+.roto-intro .cta-row {
+    margin-top: 1.5rem;
+}
+
+.roto-demo pre {
+    white-space: pre;
+    font-size: clamp(0.73rem, 2.95vw, 0.82rem);
+}
+
+@media (min-width: 900px) {
+    .roto-intro {
+        grid-template-columns: 1fr 1fr;
+        gap: clamp(2rem, 5vw, 4rem);
+    }
+}
+
 .example-tiles {
     display: grid;
     gap: 0.5rem;

@@ -1,25 +1,10 @@
-use super::utils::{self, ClientService};
+use super::utils;
 use rama::{
-    Layer, Service,
-    crypto::pki_types::{CertificateDer, pem::PemObject},
-    error::BoxError,
-    extensions::ExtensionsRef,
-    graceful::WeakScope,
-    http::{
-        Response, StreamingBody,
-        client::EasyHttpWebClient,
-        layer::{
-            decompression::DecompressionLayer, follow_redirect::FollowRedirectLayer,
-            required_header::AddRequiredRequestHeadersLayer, trace::TraceLayer,
-        },
-    },
-    layer::{MapResultLayer, layer_fn},
-    net::address::Domain,
-    tls::client::{NegotiatedTlsParameters, ServerVerifyMode, TlsClientConfig},
+    crypto::pki_types::{CertificateDer, pem::PemObject as _},
+    extensions::ExtensionsRef as _,
+    tls::client::NegotiatedTlsParameters,
 };
 use tokio_test::assert_err;
-
-use std::str::FromStr;
 
 #[tokio::test]
 #[ignore = "spawns example processes"]
@@ -47,9 +32,8 @@ async fn test_tls_rustls_dynamic_config() {
     );
     let url = format!("https://{}", runner.tcp_listener_addr().await);
 
-    for (chain, host) in tests.into_iter() {
-        let client = http_client(&host);
-        runner.set_client(client);
+    for (chain, host) in tests {
+        runner.set_tls_server_name(host);
 
         let response = runner.get(&url).send().await.unwrap();
 
@@ -58,68 +42,20 @@ async fn test_tls_rustls_dynamic_config() {
             .get_ref::<NegotiatedTlsParameters>()
             .unwrap()
             .peer_certificate_chain
-            .clone()
+            .as_ref()
             .unwrap();
 
-        assert_eq!(chain, certificates);
+        assert_eq!(&chain, certificates);
     }
 
     // Connections for unknown or empty sni values should fail
 
-    let client = http_client(&Some("unknown.value"));
-    runner.set_client(client);
+    runner.set_tls_server_name(Some("unknown.value"));
     let result = runner.get(&url).send().await;
     assert_err!(result);
 
-    let client = http_client(&None);
-    runner.set_client(client);
+    runner.set_tls_server_name(None);
 
     let result = runner.get(&url).send().await;
     assert_err!(result);
-}
-
-fn http_client(host: &Option<&str>) -> ClientService
-where
-{
-    let host = host.map(|host| Domain::from_str(host).unwrap());
-    let mut tls_config = TlsClientConfig::default_http()
-        .with_server_verify(ServerVerifyMode::Disable)
-        .with_store_server_cert_chain(true);
-
-    if let Some(host) = host {
-        tls_config.set_server_name(host);
-    }
-    let inner_client = EasyHttpWebClient::connector_builder(WeakScope::detached())
-        .with_default_transport_connector()
-        .with_default_dns_connector()
-        .with_default_proxy_support()
-        .with_tls_support_using_boringssl(tls_config)
-        .with_default_http_connector()
-        .without_connection_pool()
-        .build_client();
-
-    (
-        MapResultLayer::new(map_internal_client_error),
-        TraceLayer::new_for_http(),
-        #[cfg(feature = "compression")]
-        DecompressionLayer::new(),
-        FollowRedirectLayer::default(),
-        layer_fn(|inner| inner),
-        AddRequiredRequestHeadersLayer::default(),
-    )
-        .into_layer(inner_client)
-        .boxed()
-}
-
-fn map_internal_client_error<E, Body>(
-    result: Result<Response<Body>, E>,
-) -> Result<Response, rama::error::BoxError>
-where
-    E: Into<rama::error::BoxError>,
-    Body: StreamingBody<Data = rama::bytes::Bytes, Error: Into<BoxError>> + Send + Sync + 'static,
-{
-    match result {
-        Ok(response) => Ok(response.map(rama::http::Body::new)),
-        Err(err) => Err(err.into()),
-    }
 }

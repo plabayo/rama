@@ -3,9 +3,10 @@
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use clap::Args;
+use rama::http::server::{HttpVersions, TcpHttpVersion};
+use rama::utils::rate::Rate;
 use rama::{
     Service,
-    cli::connection_scope,
     combinators::Either,
     error::{BoxError, ErrorContext},
     graceful::WeakScope,
@@ -30,6 +31,7 @@ use rama::{
         stream::layer::{ThrottleLayer, ThrottleMode},
         tls::ApplicationProtocol,
     },
+    serve::connection_scope,
     telemetry::tracing,
     tls::{boring::server::TlsAcceptorLayer, server::TlsServerConfig},
     utils::{backoff::ExponentialBackoff, octets::mib},
@@ -37,9 +39,7 @@ use rama::{
 
 use crate::utils::{
     connection::ConnectionGraceArgs,
-    http::{HttpVersions, TcpHttpVersion},
     http3::{Http3Args, Http3Endpoints, HttpListeners},
-    rate::opt_per_sec,
     tls::try_new_server_config,
 };
 
@@ -67,7 +67,7 @@ pub struct CliCommandHttpTest {
     #[command(flatten)]
     http3: Http3Args,
 
-    #[arg(short = 't', long, default_value_t = 60.)]
+    #[arg(value_name = "SECONDS", short = 't', long, default_value_t = 60.)]
     /// the age in seconds at which each connection starts draining, give or take a tenth
     ///
     /// It is dropped `--timeout-grace` later. (<= 0.0 = no limit)
@@ -94,15 +94,36 @@ pub struct CliCommandHttpTest {
     secure: bool,
 }
 
+use rama::serve::ConnectionLimits;
+use rama::serve::service::roto::startup::HttpTest;
+
+impl From<CliCommandHttpTest> for HttpTest {
+    fn from(args: CliCommandHttpTest) -> Self {
+        Self::default()
+            .with_limits(
+                ConnectionLimits::default()
+                    .with_concurrent(args.concurrent)
+                    .with_timeout(Duration::try_from_secs_f64(args.timeout).unwrap_or_default())
+                    .with_connection_grace(args.connection_grace.grace())
+                    .with_rate(args.rate)
+                    .with_throttle(args.throttle),
+            )
+            .with_bind(args.bind)
+            .with_http_version(args.http_version)
+            .with_http3(args.http3.into())
+            .with_secure(args.secure)
+    }
+}
+
 /// run the rama http test service
 pub async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
-    cfg: CliCommandHttpTest,
+    cfg: HttpTest,
 ) -> Result<(), BoxError> {
-    let tcp_version = cfg.http_version.tcp();
+    let tcp_version = cfg.http_version().tcp();
     let maybe_tls_server_config = cfg
-        .secure
+        .secure()
         .then(|| {
             try_new_server_config(
                 Some(match tcp_version {
@@ -125,10 +146,10 @@ pub async fn run(
         .transpose()?;
     let listeners = HttpListeners::bind(
         scope.clone(),
-        cfg.bind,
-        cfg.http_version,
+        cfg.bind(),
+        cfg.http_version(),
         maybe_tls_server_config.as_ref(),
-        &cfg.http3,
+        &cfg.http3(),
     )
     .await
     .context("bind http test service")?;
@@ -139,13 +160,13 @@ pub async fn run(
     // none of them open WebSockets — so the strict-self baseline (with
     // the rama-banner image host whitelisted) covers every shape.
     let (csp_layer, nosniff_layer, referrer_layer, frame_layer) =
-        rama::cli::service::http_security::defence_in_depth_layer(
-            rama::cli::service::http_security::rama_html_csp(),
+        rama::serve::service::http_security::defence_in_depth_layer(
+            rama::serve::service::http_security::rama_html_csp(),
         );
 
     let middlewares = (
         TraceLayer::new_for_http(),
-        opt_per_sec(Some(cfg.rate)).map(|rate| {
+        Rate::try_per_sec(cfg.limits().rate()).map(|rate| {
             LimitLayer::new(RatePolicy::abort(rate)).with_error_into_response_fn(
                 |err: RateLimitReached| Ok::<_, Infallible>(err.into_response()),
             )
@@ -215,7 +236,7 @@ pub async fn run(
 fn serve_http<Response>(
     scope: &WeakScope,
     http3_endpoints: &Http3Endpoints,
-    cfg: &CliCommandHttpTest,
+    cfg: &HttpTest,
     listeners: HttpListeners,
     maybe_tls_server_config: Option<TlsServerConfig>,
     http_service: impl Service<Request, Output = Response, Error = Infallible> + Clone,
@@ -225,12 +246,12 @@ where
 {
     let connection_timeout = connection_scope(
         scope,
-        Duration::try_from_secs_f64(cfg.timeout).unwrap_or_default(),
-        cfg.connection_grace.grace(),
+        cfg.limits().max_age(),
+        cfg.limits().connection_grace(),
     );
-    let connection_limit = LimitLayer::new(if cfg.concurrent > 0 {
+    let connection_limit = LimitLayer::new(if cfg.limits().concurrent() > 0 {
         Either::A(ConcurrentPolicy::max_with_backoff(
-            cfg.concurrent,
+            cfg.limits().concurrent(),
             ExponentialBackoff::default(),
         ))
     } else {
@@ -241,7 +262,7 @@ where
     // multi-megabyte bodies without third-party infrastructure.
     let body_limit = BodyLimitLayer::symmetric(mib(32));
     // One layer for both: QUIC paces all streams of a connection against one budget.
-    let throttle = opt_per_sec(Some(cfg.throttle))
+    let throttle = Rate::try_per_sec(cfg.limits().throttle())
         .map(|rate| ThrottleLayer::symmetric(ThrottleMode::per_conn(rate)));
 
     if let Some(endpoint) = listeners.http3 {
@@ -256,7 +277,7 @@ where
         http3_endpoints.serve(scope, "HTTP Test", endpoint, Arc::new(http3_service))?;
     }
 
-    let Some((tcp_listener, tcp_version)) = listeners.tcp.zip(cfg.http_version.tcp()) else {
+    let Some((tcp_listener, tcp_version)) = listeners.tcp.zip(cfg.http_version().tcp()) else {
         return Ok(());
     };
     let bind_address = tcp_listener
@@ -272,8 +293,8 @@ where
         maybe_tls_server_config.map(|cfg| TlsAcceptorLayer::new(cfg).with_store_client_hello(true)),
     );
 
-    let bind = cfg.bind;
-    scope.try_hold()?.into_spawn_task({
+    let bind = cfg.bind();
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, {
         let scope = scope.clone();
         async move {
             match tcp_version {
@@ -318,7 +339,7 @@ where
                 }
             }
         }
-    });
+    })?;
 
     Ok(())
 }

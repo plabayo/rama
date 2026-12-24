@@ -1,0 +1,7 @@
+fn main() {
+    serve.echo().bind("127.0.0.1:8080")
+        .mode("tcp")
+        .concurrent(32)
+        .timeout(time.minutes(1))
+        .start();
+}

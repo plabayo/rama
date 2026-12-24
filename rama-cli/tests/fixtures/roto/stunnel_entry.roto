@@ -1,0 +1,7 @@
+fn main() {
+    serve.stunnel_entry()
+        .bind("127.0.0.1:8080")
+        .connect("127.0.0.1:8443")
+        .insecure()
+        .start();
+}

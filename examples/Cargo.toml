@@ -350,6 +350,16 @@ path = "src/tls_sni_router.rs"
 required-features = ["http-full", "boring"]
 
 [[bin]]
+name = "roto_custom"
+path = "src/roto_custom.rs"
+required-features = ["roto"]
+
+[[bin]]
+name = "roto_http"
+path = "src/roto_http.rs"
+required-features = ["roto"]
+
+[[bin]]
 name = "tcp_graceful_handoff"
 path = "src/tcp_graceful_handoff.rs"
 required-features = ["tcp"]
@@ -605,7 +615,8 @@ required-features = ["http-full", "quic", "quic-tls", "haproxy", "udp"]
 dial9 = ["rama/dial9", "dep:dial9"]
 pac = ["rama/pac", "http-full"]
 default = []
-cli = ["rama/cli"]
+serve = ["rama/serve"]
+roto = ["rama/roto", "rama/http"]
 tcp = ["rama/tcp"]
 udp = ["rama/udp"]
 quic = ["rama/quic", "tls"]

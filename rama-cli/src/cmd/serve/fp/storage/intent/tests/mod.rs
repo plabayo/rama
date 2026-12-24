@@ -15,10 +15,8 @@ use super::super::{
     worker::{self, CollectionReceiver, CollectionSink, QueueConfig},
 };
 use super::*;
-use crate::utils::{
-    http::HttpVersions,
-    http3::{Http3Args, HttpListeners, OBSERVATION_LIMITS},
-};
+use crate::utils::http3::{HttpListeners, OBSERVATION_LIMITS};
+use rama::http::server::HttpVersions;
 use rama::{
     extensions::Ingress,
     graceful::WeakScope,
@@ -1040,12 +1038,7 @@ async fn h3_wire_reports() -> (CollectionQueue, CollectionReceiver) {
         SocketAddress::local_ipv4(0),
         "h3".parse::<HttpVersions>().unwrap(),
         Some(&tls),
-        &Http3Args {
-            h3_bind: None,
-            h3_mtu_upper_bound: None,
-            h3_bootstrap_bind: None,
-            h3_no_session_resumption: false,
-        },
+        &Default::default(),
     )
     .await
     .unwrap();

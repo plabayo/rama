@@ -6,7 +6,7 @@ use clap::{Args, value_parser};
 use parking_lot::Mutex;
 use rama::{
     Service,
-    error::{BoxError, BoxErrorExt as _, ErrorContext as _},
+    error::{BoxError, ErrorContext as _},
     futures::future::join_all,
     graceful::WeakScope,
     http::{
@@ -30,7 +30,7 @@ use rama::{
     net::socket::opts::SocketOptions, quic::DEFAULT_SOCKET_BUFFER_SIZE, udp::UdpSocketConfig,
 };
 
-use super::http::HttpVersions;
+use rama::http::server::HttpVersions;
 
 mod bootstrap;
 pub(crate) use self::bootstrap::Http3BootstrapCleanupLayer;
@@ -64,21 +64,23 @@ pub struct Http3Args {
     pub h3_no_session_resumption: bool,
 }
 
-impl Http3Args {
-    /// Whether any HTTP/3 option was given explicitly.
-    pub fn requested(&self) -> bool {
-        self.h3_bind.is_some()
-            || self.h3_mtu_upper_bound.is_some()
-            || self.h3_bootstrap_bind.is_some()
-            || self.h3_no_session_resumption
-    }
+use rama::serve::service::roto::startup::Http3Options;
 
-    fn server_sessions(&self) -> ServerSessionPolicy {
-        if self.h3_no_session_resumption {
-            ServerSessionPolicy::Fresh
-        } else {
-            ServerSessionPolicy::Resume
-        }
+impl From<Http3Args> for Http3Options {
+    fn from(args: Http3Args) -> Self {
+        Self::default()
+            .maybe_with_h3_bind(args.h3_bind)
+            .maybe_with_h3_mtu_upper_bound(args.h3_mtu_upper_bound)
+            .maybe_with_h3_bootstrap_bind(args.h3_bootstrap_bind)
+            .with_h3_no_session_resumption(args.h3_no_session_resumption)
+    }
+}
+
+fn server_sessions(options: &Http3Options) -> ServerSessionPolicy {
+    if options.h3_no_session_resumption() {
+        ServerSessionPolicy::Fresh
+    } else {
+        ServerSessionPolicy::Resume
     }
 }
 
@@ -106,7 +108,7 @@ impl HttpListeners {
         bind: SocketAddress,
         versions: HttpVersions,
         tls: Option<&TlsServerConfig>,
-        http3: &Http3Args,
+        http3: &Http3Options,
     ) -> Result<Self, BoxError> {
         Self::bind_with_capture(scope, bind, versions, tls, http3, false).await
     }
@@ -117,7 +119,7 @@ impl HttpListeners {
         bind: SocketAddress,
         versions: HttpVersions,
         tls: Option<&TlsServerConfig>,
-        http3: &Http3Args,
+        http3: &Http3Options,
     ) -> Result<Self, BoxError> {
         Self::bind_with_capture(scope, bind, versions, tls, http3, true).await
     }
@@ -127,25 +129,14 @@ impl HttpListeners {
         bind: SocketAddress,
         versions: HttpVersions,
         tls: Option<&TlsServerConfig>,
-        http3: &Http3Args,
+        http3: &Http3Options,
         capture: bool,
     ) -> Result<Self, BoxError> {
-        let serve_http3 = versions.http3(tls.is_some())?;
-        if http3.requested() && !serve_http3 {
-            return Err(BoxError::from_static_str(
-                "--h3-bind, --h3-mtu-upper-bound, --h3-bootstrap-bind and --h3-no-session-resumption require HTTP/3: enable TLS and serve h3 (see --http-version)",
-            ));
-        }
-        if http3.h3_bootstrap_bind.is_some() && versions.tcp().is_some() {
-            return Err(BoxError::from_static_str(
-                "--h3-bootstrap-bind is for HTTP/3-only serving (--http-version h3)",
-            ));
-        }
+        let serve_http3 = http3.validate(versions, tls.is_some())?;
         let bootstrap_scope = scope.clone();
         let tcp = match versions.tcp() {
             Some(_) => Some(
-                TcpListener::build(scope)
-                    .bind_address(bind)
+                crate::cmd::serve::startup::bind(bind, scope)
                     .await
                     .context("bind TCP listener")?,
             ),
@@ -162,7 +153,7 @@ impl HttpListeners {
         )
         .await?;
         if let (Some(addr), Some(tls), Some(alt_svc)) =
-            (http3.h3_bootstrap_bind, tls, listeners.alt_svc()?)
+            (http3.h3_bootstrap_bind(), tls, listeners.alt_svc()?)
         {
             bootstrap::serve(bootstrap_scope, addr, tls.clone(), alt_svc).await?;
         }
@@ -175,19 +166,19 @@ impl HttpListeners {
         bind: SocketAddress,
         versions: HttpVersions,
         http3_tls: Option<&TlsServerConfig>,
-        http3: &Http3Args,
+        http3: &Http3Options,
         capture: bool,
     ) -> Result<Self, BoxError> {
         let http3 = match http3_tls {
             Some(tls) => {
                 // Port 0 gives HTTP/3 its own port, which `Alt-Svc` advertises.
-                let addr = http3.h3_bind.unwrap_or(bind);
+                let addr = http3.h3_bind().unwrap_or(bind);
                 match bind_http3_with_capture(
                     addr,
                     tls,
-                    http3.h3_mtu_upper_bound,
+                    http3.h3_mtu_upper_bound(),
                     None,
-                    http3.server_sessions(),
+                    server_sessions(http3),
                     capture,
                 )
                 .await
@@ -197,7 +188,7 @@ impl HttpListeners {
                     Err(error)
                         if tcp.is_some()
                             && !versions.http3_explicit()
-                            && http3.h3_bind.is_none() =>
+                            && http3.h3_bind().is_none() =>
                     {
                         tracing::error!(
                             %error,
@@ -338,9 +329,12 @@ impl Http3Endpoints {
             Err(error) => tracing::warn!(%error, "{name} HTTP/3 service ready: unknown address"),
         }
         self.0.lock().push(endpoint.clone());
-        scope
-            .try_hold()?
-            .into_spawn_task_to_completion(endpoint.serve(scope.clone(), service));
+        crate::cmd::serve::startup::datagram()?;
+        let hold = scope.try_hold()?;
+        let task = endpoint.serve(scope.clone(), service);
+        crate::cmd::serve::startup::defer(move || {
+            hold.into_spawn_task_to_completion(task);
+        })?;
         Ok(())
     }
 
@@ -412,12 +406,7 @@ mod tests {
             localhost(),
             HttpVersions::AUTO,
             Some(&tls()),
-            &Http3Args {
-                h3_bind: None,
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: false,
-            },
+            &Http3Options::default(),
         )
         .await
         .unwrap();
@@ -435,12 +424,7 @@ mod tests {
         for capture in [false, true] {
             let versions = "h1,h2,h3".parse().unwrap();
             let tls = tls();
-            let http3 = Http3Args {
-                h3_bind: None,
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: false,
-            };
+            let http3 = Http3Options::default();
             let listeners = if capture {
                 HttpListeners::bind_observed(
                     WeakScope::detached(),
@@ -509,12 +493,7 @@ mod tests {
                 localhost(),
                 versions,
                 tls.as_ref(),
-                &Http3Args {
-                    h3_bind: None,
-                    h3_mtu_upper_bound: None,
-                    h3_bootstrap_bind: None,
-                    h3_no_session_resumption: false,
-                },
+                &Http3Options::default(),
             )
             .await
             .unwrap();
@@ -531,26 +510,16 @@ mod tests {
             localhost(),
             "h1,h2".parse().unwrap(),
             Some(&tls()),
-            &Http3Args {
-                h3_bind: Some(localhost()),
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: false,
-            },
+            &Http3Options::default().with_h3_bind(localhost()),
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("--h3-bind"), "{error}");
+        assert!(error.to_string().contains("HTTP/3 options"), "{error}");
     }
 
     #[tokio::test]
     async fn h3_bootstrap_is_only_for_http3_only_serving() {
-        let args = Http3Args {
-            h3_bind: None,
-            h3_mtu_upper_bound: None,
-            h3_bootstrap_bind: Some(localhost()),
-            h3_no_session_resumption: false,
-        };
+        let args = Http3Options::default().with_h3_bootstrap_bind(localhost());
         let error = HttpListeners::bind(
             WeakScope::detached(),
             localhost(),
@@ -560,7 +529,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("--h3-bootstrap-bind"), "{error}");
+        assert!(error.to_string().contains("HTTP/3 bootstrap"), "{error}");
         let listeners = HttpListeners::bind(
             WeakScope::detached(),
             localhost(),
@@ -576,12 +545,8 @@ mod tests {
     #[tokio::test]
     async fn no_session_resumption_makes_every_http3_handshake_full() {
         for (no_session_resumption, resumes) in [(false, true), (true, false)] {
-            let http3 = Http3Args {
-                h3_bind: None,
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: no_session_resumption,
-            };
+            let http3 =
+                Http3Options::default().with_h3_no_session_resumption(no_session_resumption);
             let listeners = HttpListeners::bind(
                 WeakScope::detached(),
                 localhost(),
@@ -660,12 +625,7 @@ mod tests {
             addr,
             HttpVersions::AUTO,
             Some(&tls()),
-            &Http3Args {
-                h3_bind: None,
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: false,
-            },
+            &Http3Options::default(),
             false,
         )
         .await
@@ -690,12 +650,7 @@ mod tests {
                 addr,
                 versions,
                 Some(&tls()),
-                &Http3Args {
-                    h3_bind,
-                    h3_mtu_upper_bound: None,
-                    h3_bootstrap_bind: None,
-                    h3_no_session_resumption: false,
-                },
+                &Http3Options::default().maybe_with_h3_bind(h3_bind),
                 false,
             )
             .await;
@@ -713,12 +668,7 @@ mod tests {
             localhost(),
             "h3".parse().unwrap(),
             Some(&tls()),
-            &Http3Args {
-                h3_bind: None,
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: false,
-            },
+            &Http3Options::default(),
         )
         .await
         .unwrap();

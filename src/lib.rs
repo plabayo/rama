@@ -173,9 +173,9 @@ pub use ::rama_ttrpc as ttrpc;
 #[doc(inline)]
 pub use ::rama_ua as ua;
 
-#[cfg(all(feature = "std", feature = "cli"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "cli"))))]
-pub mod cli;
+#[cfg(all(feature = "std", feature = "serve"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "serve"))))]
+pub mod serve;
 
 pub mod utils {
     //! utilities for rama
@@ -192,3 +192,7 @@ pub mod utils {
 #[cfg_attr(docsrs, doc(cfg(feature = "inspect")))]
 #[doc(inline)]
 pub use ::rama_inspect as inspect;
+
+#[cfg(feature = "roto")]
+#[cfg_attr(docsrs, doc(cfg(feature = "roto")))]
+pub mod roto;

@@ -89,7 +89,7 @@ almost never need to understand all of it — the crate name tells you which
   `boring` or `rustls` feature of `rama` (neither is on by default; `rama-cli` uses
   `boring`), plus `rama-tls-acme`.
 - **Protocols & proxies** — `rama-dns`, `rama-socks5`, `rama-haproxy`,
-  `rama-fastcgi`, `rama-icap`, `rama-ws`, `rama-masque`, `rama-grpc`, `rama-proxy`,
+  `rama-roto`, `rama-fastcgi`, `rama-icap`, `rama-ws`, `rama-masque`, `rama-grpc`, `rama-proxy`,
   `rama-ua`.
 - **Tooling & glue** — `rama-cli` (the `rama` binary), `rama-macros`,
   `rama-error`, `rama-utils`, `rama-crypto`, `rama-tower`.

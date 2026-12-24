@@ -1,0 +1,4 @@
+fn main() {
+    serve.proxy().bind("127.0.0.1:8080")
+        .protocol(["http", "socks5"]).start();
+}

@@ -25,7 +25,6 @@ use rama::{
     },
     layer::{ConsumeErrLayer, layer_fn},
     net::{address::SocketAddress, tls::ApplicationProtocol, uri::Uri},
-    tcp::server::TcpListener,
     telemetry::tracing,
     tls::{boring::server::TlsAcceptorLayer, server::TlsServerConfig},
 };
@@ -363,8 +362,7 @@ pub(crate) async fn serve(
     tls: TlsServerConfig,
     alt_svc: AltSvc,
 ) -> Result<(), BoxError> {
-    let listener = TcpListener::build(scope.clone())
-        .bind_address(addr)
+    let listener = crate::cmd::serve::startup::bind(addr, scope.clone())
         .await
         .context("bind HTTP/3 bootstrap TCP listener")?;
     let bound = listener
@@ -382,7 +380,7 @@ pub(crate) async fn serve(
         TlsAcceptorLayer::new(tls.with_alpn([ApplicationProtocol::HTTP_11].into_iter().collect())),
     )
         .into_layer(HttpServer::new_http1(scope.clone()).service(Http3Bootstrap::new(alt_svc)));
-    scope.try_hold()?.into_spawn_task(listener.serve(service));
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, listener.serve(service))?;
     Ok(())
 }
 

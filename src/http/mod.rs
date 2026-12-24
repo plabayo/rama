@@ -13,6 +13,9 @@ pub use ::rama_http::{
     opentelemetry, proto, protocols, request, response, service, sse, utils,
 };
 
+#[cfg(feature = "roto")]
+pub use ::rama_http::roto;
+
 /// HTTP proxy types, request utilities, and MITM support.
 pub mod proxy {
     #[doc(inline)]

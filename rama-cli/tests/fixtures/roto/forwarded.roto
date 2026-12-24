@@ -1,0 +1,9 @@
+fn main() {
+    let edge = http.forwarded()
+        .x_forwarded_for()
+        .x_forwarded_proto()
+        .trusted_proxies([127.0.0.1/32]);
+    let staff = net.networks([192.0.2.0/24]);
+    let admin = http.status(204).layers([edge, http.allow_clients(staff)]);
+    http.listen("127.0.0.1:8080").serve(admin);
+}

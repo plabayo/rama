@@ -41,6 +41,11 @@ You can find these integration tests at [./tests/integration](./tests/integratio
 - [`http_multipart.rs`](./src/http_multipart.rs) - `multipart/form-data` upload handling
 - [`http_advanced_router.rs`](./src/http_advanced_router.rs) - Advanced http router composition examples
 
+### Roto middleware and endpoints
+
+- [`roto_http.rs`](./src/roto_http.rs) - Protect internal routes with scripted HTTP middleware and serve a Roto endpoint
+- [`roto_custom.rs`](./src/roto_custom.rs) and [`roto_custom.roto`](./src/roto_custom.roto) - Combine a Rust health service, middleware and a helper with a scripted endpoint
+
 ### Advanced HTTP Features
 - [`http_health_check.rs`](./src/http_health_check.rs) - Connection state management
 - [`http_rate_limit.rs`](./src/http_rate_limit.rs) - Rate limiting implementation

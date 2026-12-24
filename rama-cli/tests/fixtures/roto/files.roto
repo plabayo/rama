@@ -1,0 +1,7 @@
+fn main() {
+    let assets = http.files("public")
+        .layers([http.compression()]);
+
+    http.listen("127.0.0.1:8080")
+        .serve(assets);
+}

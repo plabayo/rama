@@ -1,0 +1,20 @@
+fn publish(owner: String) -> DnsProvider {
+    if owner == "_acme-challenge.example.org" {
+        dns.cloudflare("0123456789abcdef0123456789abcdef", secret.file("test-api-key.txt"))
+    } else {
+        dns.namecheap("example.net", "operator", secret.file("test-api-key.txt"), "192.0.2.1")
+    }
+}
+
+fn main() {
+    let issuer = acme.issuer("https://ca.example/directory", "state");
+
+    let cert = issuer.dns01(
+        ["*.example.org", "example.net"],
+        dns.provider("publish")
+    );
+
+    http.listen("127.0.0.1:8443")
+        .tls_managed(cert)
+        .serve(http.status(200));
+}

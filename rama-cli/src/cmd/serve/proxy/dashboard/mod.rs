@@ -496,13 +496,13 @@ pub(super) fn service(state: DashboardState) -> DashboardService {
     // Match AudioPress' Datastar CSP: the same-origin runtime evaluates
     // declarative `data-*` expressions via `Function()`, so it requires
     // `unsafe-eval`; inline and third-party scripts remain forbidden.
-    let csp = rama::cli::service::http_security::rama_html_csp()
+    let csp = rama::serve::service::http_security::rama_html_csp()
         .with_script_src(SourceList::self_origin().with_unsafe_eval())
         .with_connect_src(SourceList::self_origin());
     let service = rama::http::layer::body_limit::BodyLimitLayer::new(MAX_DASHBOARD_REQUEST_BODY)
         .into_layer(Arc::new(router));
     let service =
-        rama::cli::service::http_security::defence_in_depth_layer(csp).into_layer(service);
+        rama::serve::service::http_security::defence_in_depth_layer(csp).into_layer(service);
     DashboardService {
         inner: BoxService::new(service),
     }

@@ -242,6 +242,16 @@ doc:
     cargo doc --all-features --no-deps --workspace --exclude rama-cli --exclude rama-net-apple-xpc
     just doc-crate rama-cli
 
+# Run after `just doc-crate rama` or against an assembled site.
+doc-roto root="target/doc":
+    cargo test --locked -p rama-cli --test roto published_examples
+    mkdir -p "{{root}}/roto"
+    cargo run --locked --quiet -p rama-cli --bin rama -- roto docs --html | python3 scripts/ci/check_roto_links.py "{{root}}" -
+    cargo run --locked --quiet -p rama-cli --bin rama -- roto docs --html --rustdoc "{{root}}" > "{{root}}/roto/index.html"
+    cargo run --locked --quiet -p rama-cli --bin rama -- roto docs --json --rustdoc "{{root}}" > "{{root}}/roto/api.json"
+    cargo run --locked --quiet -p rama-cli --bin rama -- roto docs --snippets > "{{root}}/roto/rama-roto.code-snippets"
+    python3 scripts/ci/check_roto_links.py "{{root}}"
+
 doc-crate CRATE:
     cargo doc --all-features --no-deps -p {{CRATE}}
 

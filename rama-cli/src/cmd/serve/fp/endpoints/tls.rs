@@ -1,9 +1,9 @@
 use itertools::Itertools as _;
 use rama::{
-    cli::service::tls::NegotiatedTlsInfo,
     error::BoxError,
     extensions::Extensions,
     http::protocols::html::*,
+    tls::server::NegotiatedTlsInfo,
     tls::{
         client::{ClientHello, ClientHelloExtension},
         server::ServerClientHellos,

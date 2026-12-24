@@ -249,10 +249,20 @@ mod socks5_and_http_proxy;
 
 #[cfg(all(feature = "rustls", feature = "aws-lc", feature = "http-full"))]
 mod tls_rustls_cert_pinning;
-#[cfg(all(feature = "boring", feature = "http-full"))]
+#[cfg(all(
+    feature = "boring",
+    feature = "rustls",
+    feature = "aws-lc",
+    feature = "http-full"
+))]
 mod tls_rustls_dynamic_certs;
 
-#[cfg(all(feature = "boring", feature = "http-full"))]
+#[cfg(all(
+    feature = "boring",
+    feature = "rustls",
+    feature = "aws-lc",
+    feature = "http-full"
+))]
 mod tls_rustls_dynamic_config;
 
 #[cfg(all(feature = "boring", feature = "haproxy", feature = "http-full"))]
@@ -299,6 +309,12 @@ mod masque_proxy_chain;
     )
 ))]
 mod ws_over_h3;
+
+#[cfg(feature = "roto")]
+mod roto_custom;
+
+#[cfg(feature = "roto")]
+mod roto_http;
 
 #[cfg(all(unix, feature = "tcp"))]
 mod tcp_graceful_handoff;

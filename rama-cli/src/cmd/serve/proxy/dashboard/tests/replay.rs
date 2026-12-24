@@ -1,4 +1,3 @@
-use clap::Parser as _;
 use rama::{
     graceful::Scope,
     http::{

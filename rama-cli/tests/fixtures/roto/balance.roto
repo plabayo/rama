@@ -1,0 +1,7 @@
+fn main() {
+    let pool = tcp.pool(["127.0.0.1:9001", "127.0.0.1:9002"])
+        .health_check()
+        .health_check_interval(time.seconds(10));
+
+    tcp.listen("127.0.0.1:8080").serve(pool);
+}

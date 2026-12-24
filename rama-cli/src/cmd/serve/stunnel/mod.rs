@@ -26,18 +26,10 @@
 //! 4. rama :8003
 
 use rama::{
-    Layer,
     error::{BoxError, ErrorContext as _},
     graceful::WeakScope,
-    net::{address::SocketAddress, client::ConnectorTarget, proxy::IoForwardService},
-    tcp::{client::service::TcpConnector, proxy::IoToProxyBridgeIoLayer, server::TcpListener},
+    net::{address::SocketAddress, client::ConnectorTarget},
     telemetry::tracing,
-    tls::boring::{
-        client::{BoringClientConfigExt as _, TlsConnectorLayer},
-        core::x509::{X509, store::X509StoreBuilder},
-        server::TlsAcceptorLayer,
-    },
-    tls::client::{ServerVerifyMode, TlsClientConfig},
 };
 
 use clap::{Args, Subcommand};
@@ -86,6 +78,19 @@ pub struct ExitNodeArgs {
     pub key: Option<PathBuf>,
 }
 
+use rama::serve::{
+    service::roto::startup::Listener,
+    service::stunnel::{StunnelEntryBuilder, StunnelExitBuilder},
+};
+
+impl From<ExitNodeArgs> for Listener<StunnelExitBuilder> {
+    fn from(args: ExitNodeArgs) -> Self {
+        Self::new(args.bind, StunnelExitBuilder::new(args.forward))
+            .with_secure(true)
+            .with_identity_files(args.cert, args.key)
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct EntryNodeArgs {
     #[arg(long, default_value_t = SocketAddress::local_ipv4(8003))]
@@ -118,32 +123,35 @@ pub struct EntryNodeArgs {
     pub insecure: bool,
 }
 
-pub async fn run(scope: WeakScope, cfg: StunnelCommand) -> Result<(), BoxError> {
-    match cfg.commands {
-        StunnelSubcommand::Exit(cfg) => run_exit_node(scope, cfg).await,
-        StunnelSubcommand::Entry(cfg) => run_entry_node(scope, cfg).await,
+impl From<EntryNodeArgs> for Listener<StunnelEntryBuilder> {
+    fn from(args: EntryNodeArgs) -> Self {
+        Self::new(
+            args.bind,
+            StunnelEntryBuilder::new(args.connect)
+                .maybe_with_ca_cert(args.cacert)
+                .with_insecure(args.insecure),
+        )
     }
 }
 
-async fn run_exit_node(scope: WeakScope, cfg: ExitNodeArgs) -> Result<(), BoxError> {
-    let server_config = try_new_server_config_with_auth_files(
-        cfg.cert.as_deref(),
-        cfg.key.as_deref(),
-        None,
-        scope.clone(),
-    )?;
+pub(super) async fn run_exit_node(
+    scope: WeakScope,
+    cfg: Listener<StunnelExitBuilder>,
+) -> Result<(), BoxError> {
+    let server_config =
+        try_new_server_config_with_auth_files(cfg.cert(), cfg.key(), None, scope.clone())?;
 
-    let tcp_listener = TcpListener::bind_address(cfg.bind, scope.clone())
+    let tcp_listener = crate::cmd::serve::startup::bind(cfg.address(), scope.clone())
         .await
         .context("bind stunnel exit node")?;
 
     let bind_address = tcp_listener
         .local_addr()
         .context("get local addr of tcp listener")?;
-    let forward_addr = cfg.forward;
+    let tcp_service = cfg.service().build(scope.clone(), server_config);
+    let forward_addr = cfg.service().forward();
 
-    scope.try_hold()?.into_spawn_task({
-        let scope = scope.clone();
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, {
         async move {
             tracing::info!("Stunnel exit node is running...");
             tracing::info!(
@@ -152,32 +160,29 @@ async fn run_exit_node(scope: WeakScope, cfg: ExitNodeArgs) -> Result<(), BoxErr
                 forward_addr
             );
 
-            let tcp_service = TlsAcceptorLayer::new(server_config).into_layer(
-                IoToProxyBridgeIoLayer::new(forward_addr)
-                    .with_connector(rama::dns::client::DnsConnector::new(TcpConnector::new()))
-                    .into_layer(IoForwardService::new(scope)),
-            );
             tcp_listener.serve(tcp_service).await;
         }
-    });
+    })?;
 
     Ok(())
 }
 
-async fn run_entry_node(scope: WeakScope, cfg: EntryNodeArgs) -> Result<(), BoxError> {
-    let tls_connector_data = build_tls_connector(&cfg)?;
+pub(super) async fn run_entry_node(
+    scope: WeakScope,
+    cfg: Listener<StunnelEntryBuilder>,
+) -> Result<(), BoxError> {
+    let tcp_service = cfg.service().build(scope.clone())?;
 
-    let tcp_listener = TcpListener::bind_address(cfg.bind, scope.clone())
+    let tcp_listener = crate::cmd::serve::startup::bind(cfg.address(), scope.clone())
         .await
         .context("bind stunnel entry node")?;
 
     let bind_address = tcp_listener
         .local_addr()
         .context("get local addr of tcp listener")?;
-    let connect_authority = cfg.connect;
+    let connect_authority = cfg.service().target().clone();
 
-    scope.try_hold()?.into_spawn_task({
-        let scope = scope.clone();
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, {
         async move {
             tracing::info!("Stunnel entry node is running...");
             tracing::info!(
@@ -186,64 +191,9 @@ async fn run_entry_node(scope: WeakScope, cfg: EntryNodeArgs) -> Result<(), BoxE
                 connect_authority
             );
 
-            let bridge = match connect_authority {
-                ConnectorTarget::Authority(authority) => IoToProxyBridgeIoLayer::new(authority),
-                ConnectorTarget::Socket(address) => {
-                    IoToProxyBridgeIoLayer::new_socket_address(address)
-                }
-            };
-            let tcp_service = bridge
-                .with_connector(
-                    TlsConnectorLayer::secure()
-                        .with_base_config(tls_connector_data)
-                        .into_layer(rama::dns::client::DnsConnector::new(TcpConnector::new())),
-                )
-                .into_layer(IoForwardService::new(scope));
-
             tcp_listener.serve(tcp_service).await;
         }
-    });
-
-    Ok(())
-}
-
-fn build_tls_connector(cfg: &EntryNodeArgs) -> Result<TlsClientConfig, BoxError> {
-    let mut tls_config = TlsClientConfig::new();
-
-    if cfg.insecure {
-        tls_config.set_server_verify(ServerVerifyMode::Disable);
-        tracing::warn!("TLS certificate verification disabled (--insecure flag)");
-        tracing::warn!("This is insecure and should only be used for testing!");
-    } else if let Some(cacert_path) = &cfg.cacert {
-        load_ca_certificate(&mut tls_config, cacert_path)?;
-    } else {
-        tracing::info!("Using system trust store for certificate verification");
-    }
-
-    Ok(tls_config)
-}
-
-fn load_ca_certificate(
-    tls_config: &mut TlsClientConfig,
-    cacert_path: &PathBuf,
-) -> Result<(), BoxError> {
-    tracing::info!(
-        cacert.path = ?cacert_path,
-        "Loading CA certificate for server verification"
-    );
-
-    let ca_pem = std::fs::read_to_string(cacert_path).context("read CA certificate file")?;
-
-    let ca_cert = X509::from_pem(ca_pem.as_bytes()).context("parse CA certificate")?;
-
-    let mut store_builder = X509StoreBuilder::new().context("create certificate store")?;
-
-    store_builder
-        .add_cert(ca_cert)
-        .context("add CA certificate to store")?;
-
-    tls_config.set_server_verify_cert_store(store_builder.build().into());
-    tracing::info!("CA certificate loaded and added to trust store");
+    })?;
 
     Ok(())
 }

@@ -1,12 +1,12 @@
 //! The connection drain flag every serve command shares.
 
 use clap::Args;
-use rama::cli::DEFAULT_CONNECTION_GRACE;
+use rama::serve::DEFAULT_CONNECTION_GRACE;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Args)]
 pub struct ConnectionGraceArgs {
-    #[arg(long, default_value_t = DEFAULT_CONNECTION_GRACE.as_secs_f64())]
+    #[arg(value_name = "SECONDS", long, default_value_t = DEFAULT_CONNECTION_GRACE.as_secs_f64())]
     /// at most how many seconds a draining connection may still run before it is dropped
     ///
     /// A connection drains once it reaches `--timeout`, or when the server shuts down; on

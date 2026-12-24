@@ -1,21 +1,19 @@
 //! Serve service that serves a file, directory or placeholder page.
 
 use rama::{
-    cli::{ForwardKind, service::fs::FsServiceBuilder},
     error::{BoxError, ErrorContext},
     graceful::WeakScope,
     http::service::fs::{DirectoryServeMode, ServeDirSymlinkPolicy},
     net::{address::SocketAddress, tls::ApplicationProtocol},
-    tcp::server::TcpListener,
+    serve::ForwardKind,
     telemetry::tracing,
 };
+use std::time::Duration;
 
 use clap::Args;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
-use crate::utils::{
-    connection::ConnectionGraceArgs, rate::opt_per_sec, tls::try_new_server_config,
-};
+use crate::utils::{connection::ConnectionGraceArgs, tls::try_new_server_config};
 
 #[derive(Debug, Args)]
 /// rama serve service (serves a file, directory or placeholder page)
@@ -36,7 +34,7 @@ pub struct CliCommandFs {
     /// (0 = no limit)
     concurrent: usize,
 
-    #[arg(short = 't', long, default_value_t = 8)]
+    #[arg(value_name = "SECONDS", short = 't', long, default_value_t = 8)]
     /// the age in seconds at which each connection starts draining, give or take a tenth
     ///
     /// It is dropped `--timeout-grace` later. (0 = no limit)
@@ -105,10 +103,33 @@ pub struct CliCommandFs {
     symlink_policy: ServeDirSymlinkPolicy,
 }
 
+use rama::serve::ConnectionLimits;
+use rama::serve::service::fs::FsServiceBuilder;
+use rama::serve::service::roto::startup::Listener;
+
+impl From<CliCommandFs> for Listener<FsServiceBuilder<()>> {
+    fn from(args: CliCommandFs) -> Self {
+        let limits = ConnectionLimits::default()
+            .with_concurrent(args.concurrent)
+            .with_timeout(Duration::from_secs(args.timeout))
+            .with_connection_grace(args.connection_grace.grace())
+            .with_rate(args.rate)
+            .with_throttle(args.throttle);
+        let service = limits
+            .file_server()
+            .maybe_with_content_path(args.path)
+            .maybe_with_forward(args.forward)
+            .with_directory_serve_mode(args.dir_serve)
+            .with_html_as_default_extension(args.html_as_default_extension)
+            .with_symlink_policy(args.symlink_policy);
+        Self::new(args.bind, service).with_secure(args.secure)
+    }
+}
+
 /// run the rama serve service
-pub async fn run(scope: WeakScope, cfg: CliCommandFs) -> Result<(), BoxError> {
+pub async fn run(scope: WeakScope, cfg: Listener<FsServiceBuilder<()>>) -> Result<(), BoxError> {
     let maybe_tls_server_config = cfg
-        .secure
+        .is_secure()
         .then(|| {
             try_new_server_config(
                 Some(vec![
@@ -120,24 +141,14 @@ pub async fn run(scope: WeakScope, cfg: CliCommandFs) -> Result<(), BoxError> {
         })
         .transpose()?;
 
-    let tcp_service = FsServiceBuilder::new()
-        .with_concurrent(cfg.concurrent)
-        .maybe_with_rate_limit(opt_per_sec(Some(cfg.rate)))
-        .maybe_with_throttle(opt_per_sec(Some(cfg.throttle)))
-        .with_timeout(Duration::from_secs(cfg.timeout))
-        .with_timeout_grace(cfg.connection_grace.grace())
-        .maybe_with_forward(cfg.forward)
+    let (address, builder) = cfg.into_parts();
+    let tcp_service = builder
         .maybe_with_tls_server_config(maybe_tls_server_config)
-        .maybe_with_content_path(cfg.path)
-        .with_directory_serve_mode(cfg.dir_serve)
-        .with_html_as_default_extension(cfg.html_as_default_extension)
-        .with_symlink_policy(cfg.symlink_policy)
         .build(scope.clone())
         .context("build serve service")?;
 
-    tracing::info!("starting serve service on: bind interface = {}", cfg.bind);
-    let tcp_listener = TcpListener::build(scope.clone())
-        .bind_address(cfg.bind)
+    tracing::info!("starting serve service on: bind interface = {}", address);
+    let tcp_listener = crate::cmd::serve::startup::bind(address, scope.clone())
         .await
         .context("bind serve service")?;
 
@@ -145,14 +156,14 @@ pub async fn run(scope: WeakScope, cfg: CliCommandFs) -> Result<(), BoxError> {
         .local_addr()
         .context("get local addr of tcp listener")?;
 
-    scope.try_hold()?.into_spawn_task(async move {
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, async move {
         tracing::info!(
             network.local.address = %bind_address.ip(),
             network.local.port = %bind_address.port(),
-            "ready to serve: bind interface = {}", cfg.bind,
+            "ready to serve: bind interface = {}", address,
         );
         tcp_listener.serve(Arc::new(tcp_service)).await;
-    });
+    })?;
 
     Ok(())
 }

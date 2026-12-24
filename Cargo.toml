@@ -443,6 +443,16 @@ fallible_impl_from = "warn"
 broken_intra_doc_links = "deny"
 
 [features]
+roto = [
+    "dep:rama-roto",
+    "dep:parking_lot",
+    "std",
+    "rama-tcp?/roto",
+    "rama-net?/roto",
+    "rama-http?/roto",
+    "rama-fastcgi?/roto",
+    "rama-tls-acme?/roto",
+]
 default = ["std"]
 std = [
     "dep:ahash",
@@ -496,14 +506,19 @@ aws-lc = ["rama-crypto?/aws-lc", "rama-tls-rustls?/aws-lc", "rama-quic?/aws-lc"]
 ring = ["rama-crypto?/ring", "rama-tls-rustls?/ring", "rama-quic?/ring"]
 rustls = ["native-certs", "dep:rama-tls-rustls", "rama-quic?/rustls"]
 boring = ["native-certs", "dep:rama-tls-boring", "rama-quic?/boring"]
-cli = [
+serve = [
     "std",
     "dep:base64",
     "dep:bytes",
+    "dep:parking_lot",
     "dep:serde",
     "dep:serde_json",
     "dep:tokio",
-    "http",
+    "http-backend",
+    "tcp",
+    "dns",
+    "ws",
+    "haproxy",
     "ua",
     "html",
 ]
@@ -547,13 +562,14 @@ js-disk-cache = ["js", "rama-js/disk-cache", "rama-pac?/js-disk-cache"]
 js-cranelift = ["js", "rama-js/cranelift", "rama-pac?/js-cranelift"]
 js-interpreter = ["js", "rama-js/interpreter", "rama-pac?/js-interpreter"]
 pac = ["js", "dns", "http", "dep:rama-pac", "rama-pac/http"]
-acme = ["crypto", "dep:rama-tls-acme", "aws-lc"]
+acme = ["dep:arc-swap", "crypto", "dep:rama-tls-acme", "aws-lc"]
 grpc = ["http", "dep:rama-grpc"]
 grpc-full = ["grpc", "http-full"]
 icap = ["dep:rama-icap"]
 ttrpc = ["dep:rama-ttrpc"]
 http = [
     "std",
+    "net",
     "dep:rama-http",
     "rama-icap?/http",
     "rama-tls?/http",
@@ -653,8 +669,10 @@ dial9 = [
 
 [dependencies]
 ahash = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true, default-features = true }
 bytes = { workspace = true, features = ["std"], optional = true }
+parking_lot = { workspace = true, optional = true }
 pin-project-lite = { workspace = true, optional = true }
 rama-core = { workspace = true }
 rama-crypto = { workspace = true, optional = true, features = ["pki"] }
@@ -681,6 +699,7 @@ rama-pac = { workspace = true, optional = true }
 rama-proxy = { workspace = true, optional = true }
 rama-quic = { workspace = true, optional = true }
 rama-quic-proto = { workspace = true, optional = true }
+rama-roto = { workspace = true, optional = true }
 rama-socks5 = { workspace = true, optional = true }
 rama-tcp = { workspace = true, optional = true }
 rama-tls = { workspace = true, optional = true }
@@ -717,6 +736,7 @@ futures-channel = { workspace = true }
 h2-support = { path = "rama-http-core/tests/h2-support" }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
+rama-net = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -1074,4 +1094,9 @@ harness = false
 [[bench]]
 name = "ws_read"
 required-features = ["ws"]
+harness = false
+
+[[bench]]
+name = "roto_stacks"
+required-features = ["http-backend", "net", "roto", "tcp"]
 harness = false
