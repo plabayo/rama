@@ -1,5 +1,16 @@
 //! Userspace TCP over complete IP packets.
 //!
+//! This experimental stack needs exclusive delivery of its TCP flows.
+//! With a [raw socket](rama_net::ip::io::raw), Linux also passes incoming
+//! packets to kernel TCP. It can reset a connection before [Listener::accept]
+//! returns or just as [Stack::connect] reports success. In shared-link
+//! experiments, set [Policy::reset_unknown] to `false` so Rama does not
+//! reset unrelated kernel connections. Kernel resets remain possible.
+//!
+//! Use [crate::server::TcpListener] for a host service. For SYN options
+//! on a kernel connection, see [capture]. The `userspace_tcp` example
+//! runs both ends on a private memory link without device privileges.
+//!
 //! Create a [Stack] on an owned packet endpoint and spawn [Driver::run].
 //! For a small, latency-sensitive exchange, [Driver::run_until] can run the
 //! application and its drivers in one task. Use [Driver::run_group] for
@@ -11,18 +22,13 @@
 //! override, selected before the first packet. A [Stream] carries
 //! [Handshake] evidence in its extensions.
 //!
-//! The driver assumes dedicated local IP delivery. A forwarding proxy can
-//! instead call [rama_net::ip::dispatch::Dispatcher::dispatch_packet] on
+//! A forwarding proxy can instead call
+//! [rama_net::ip::dispatch::Dispatcher::dispatch_packet] on
 //! packets selected for local delivery and feed [proto::Connection].
 //! That layer owns no device, random generator or runtime timer.
 //!
 //! [Driver::with_ip_reassembly] accepts fragmented traffic from peers.
 //! Transmit still uses MSS and path MTU and keeps IPv4 DF set.
-//!
-//! See the `userspace_tcp` example for two layouts and a lossy memory link.
-//! This implementation is experimental. Linux raw sockets share delivery
-//! with kernel TCP. Disable reset_unknown on shared links. Even then the
-//! kernel can reset a userspace flow. See [rama_net::ip::io::raw].
 
 pub mod capture;
 mod driver;

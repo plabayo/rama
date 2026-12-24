@@ -2,6 +2,15 @@
 //! the application and pass a bound [Socket] to any [crate::DatagramSocket]
 //! consumer. The packet source decides which IP destinations are local.
 //!
+//! [Stack::bind] reserves a port inside this stack only. On a [Linux raw
+//! socket](rama_net::ip::io::raw), a kernel socket bound to that port can
+//! receive the same datagram. Without a matching kernel socket, Linux may
+//! send ICMP port unreachable even when Rama replies.
+//!
+//! Use [crate::UdpSocket] for a host service and [capture::Capture::ancillary]
+//! for receive metadata. Give a userspace stack a dedicated packet path.
+//! The `userspace_udp` example runs an echo exchange over a memory link.
+//!
 //! One stack represents a single link. Explicit binds win over wildcards,
 //! including when an explicit bind rejects a foreign peer. Port zero requests
 //! an ephemeral port. No implicit fragmentation, retries or congestion control.

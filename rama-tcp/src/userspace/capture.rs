@@ -1,5 +1,14 @@
-//! Inbound SYN evidence. Saved headers containing only a prefix (e.g.
-//! Fast Open with data) cannot establish a full packet checksum.
+//! Inspect a peer's SYN while kernel TCP handles the connection.
+//!
+//! On Linux, call `enable_save_syn` on the listener before the handshake
+//! and `record_saved_syn` on the accepted stream. This associates the SYN
+//! with the connection without observing every port through a raw socket.
+//! Use [syn] when you already have the complete IP packet.
+//!
+//! If the saved headers omit Fast Open data, [saved_syn] returns
+//! [CaptureError::Truncated]. On loopback or virtual links, checksum offload
+//! can leave a complete SYN with a partial checksum. In that case
+//! [SavedSyn::checksum_verified] is false.
 
 use super::{
     Observation, Role,

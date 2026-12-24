@@ -1,5 +1,30 @@
-//! Protocol-specific raw IP sockets. Only [Config::check] runs portably.
-//! Opening a socket requires Linux, CAP_NET_RAW and Tokio I/O.
+//! Linux IPv4 packet diagnostics for TCP and UDP.
+//!
+//! **A raw socket shares incoming packets with the kernel.** Binding an
+//! interface, local IP and protocol selects which packets Rama sees.
+//! It reserves no ports. Linux still processes the same traffic, including
+//! packets for other applications on that address.
+//!
+//! # When to use a raw socket
+//!
+//! - Diagnose a handshake by inspecting the options and flags of an incoming
+//!   SYN. For passive observation, call [super::PacketReceiverExt::recv]
+//!   directly on the endpoint. Leave the connection to kernel TCP and
+//!   avoid creating a sender or attaching a userspace stack.
+//! - Compare a UDP datagram's IP headers with metadata from a kernel socket.
+//!   The raw copy includes the IPv4 header after kernel reassembly.
+//! - On an isolated test link, send a packet built by Rama and compare it
+//!   with a capture at the peer to see which fields Linux filled in.
+//!
+//! For a proxy or service, use a kernel TCP listener or UDP socket. To run
+//! a userspace stack, arrange for its flows to reach it exclusively. Use
+//! [an in-memory pair](super::memory::linked_pair) in tests. On a live
+//! tunnel, check that its routing keeps those flows out of host TCP and UDP.
+//!
+//! # What Linux delivers
+//!
+//! Opening an endpoint requires Linux, `CAP_NET_RAW` and Tokio I/O.
+//! [Config::check] can run on any supported platform.
 //!
 //! | Mode | Result on Linux 7.0.14-linuxkit arm64 |
 //! | --- | --- |
@@ -17,11 +42,13 @@
 //! See [RFC 9293 §3.5.2](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.5.2).
 //!
 //! Without a kernel UDP binding, the kernel sent ICMP port unreachable
-//! even when the raw UDP exchange succeeded. Use a memory link when
-//! exclusive delivery is required. For link capture see
+//! even when the raw UDP exchange succeeded. To see individual fragments
+//! or outbound packets, capture at the link layer with
 //! [packet(7)](https://man7.org/linux/man-pages/man7/packet.7.html).
 //!
-//! IPPROTO_RAW is transmit-only. IP_HDRINCL requires complete IPv4 packets
+//! # Header ownership
+//!
+//! `IPPROTO_RAW` is transmit-only. `IP_HDRINCL` requires complete IPv4 packets
 //! with transport checksums. Linux supplies length and header checksum
 //! and can fill a zero source or ID. This endpoint requires the bound
 //! source and a shared nonzero ID for fragments. It receives no separate
@@ -33,7 +60,8 @@
 use crate::ip::IpProtocol;
 use std::{io, net::IpAddr};
 
-/// Explicit socket selection. The local address selects the address family.
+/// Select incoming packets by local IP, interface and protocol.
+/// The kernel retains its own TCP and UDP processing for every port.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
     /// Concrete local address. Wildcard binds are rejected.

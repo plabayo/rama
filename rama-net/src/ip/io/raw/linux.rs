@@ -32,7 +32,13 @@ struct Shared {
     closed: watch::Sender<bool>,
 }
 
-/// One receive registration. Duplicate send registrations share close state.
+/// Observe incoming IPv4 packets or send test packets on an isolated link.
+///
+/// Linux also delivers incoming packets to its TCP or UDP stack. It may
+/// reset a connection or send ICMP port unreachable even if Rama received
+/// the packet. See the [raw socket guide](crate::ip::io::raw).
+///
+/// Duplicate send registrations share close state.
 #[derive(Debug)]
 pub struct Endpoint {
     socket: AsyncFd<Socket>,
@@ -73,7 +79,8 @@ impl Endpoint {
         self.stats.clone()
     }
 
-    /// Requires CAP_NET_RAW and a Tokio runtime with I/O enabled.
+    /// Open a protocol socket covering all ports on the selected address.
+    /// Requires `CAP_NET_RAW` and a Tokio runtime with I/O enabled.
     pub fn open(config: Config<'_>) -> io::Result<Self> {
         Self::open_with(config, |protocol| {
             Socket::new(Domain::IPV4, Type::RAW, Some(protocol))

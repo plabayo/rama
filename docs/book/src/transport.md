@@ -122,6 +122,42 @@ e.g. to discover which devices exist prior to binding, or for diagnostics (`rama
 - interfaces: <https://ramaproxy.org/docs/rama/net/socket/fn.interfaces.html>
 - local addresses: <https://ramaproxy.org/docs/rama/net/socket/fn.local_addresses.html>
 
+## When you need IP packets
+
+For a TCP proxy or UDP relay on a host, use `rama::tcp::server::TcpListener`
+or `rama::udp::UdpSocket`. Often the socket already provides the evidence
+you need. For example, on Linux a proxy can save the client's SYN on its
+listener and inspect the TCP options on the accepted connection with
+`rama::tcp::userspace::capture`. A UDP relay can use
+`rama::udp::userspace::capture::Capture::ancillary` for the local address
+and interface when the receive operation supplies them.
+
+Use `rama::net::ip::io::raw` on Linux when you need the IPv4 header itself.
+The `tcp` and `udp` features each enable the required `net` and `std`
+features. Opening a raw socket also requires `CAP_NET_RAW`.
+For passive observation, use `PacketReceiverExt::recv` directly on the
+endpoint and leave the connection to the kernel.
+For example, compare the traffic class of a received datagram with the
+metadata seen by a relay, or compare a test packet with a peer capture to
+check how Linux filled in its IP ID. The socket receives local traffic for
+one IP protocol across ports. Linux has already reassembled fragments.
+
+**Linux still processes the same traffic.** In Rama's `raw_tcp` experiment,
+Linux sent a reset even when the userspace client reported a successful
+open. In `raw_udp`, the echo arrived but Linux also sent ICMP port
+unreachable. Binding a kernel UDP socket can deliver the datagram to both
+receivers. Neither experiment gives Rama exclusive use of a port.
+
+To run Rama's userspace TCP or UDP stack, give it a packet path where
+the host stack cannot respond to the same flows. With a tunnel, this
+depends on routing. Try both ends on an in-memory link without privileges
+from the repository root.
+
+```sh
+cargo run -p rama-tcp --example userspace_tcp
+cargo run -p rama-udp --example userspace_udp
+```
+
 ## Examples
 
 These examples show how to set up Rama's transport services

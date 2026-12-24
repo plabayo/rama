@@ -1,4 +1,6 @@
-//! Preserve the distinction between complete ingress and ancillary data.
+//! Use [Capture::ancillary] for the path and metadata of a datagram received
+//! on a kernel socket. Use [Capture::packet] to inspect a complete IP packet,
+//! for example to compare the IP length and UDP checksum with a peer capture.
 
 use super::{
     Observation, ObservationSource, Path, Surplus,

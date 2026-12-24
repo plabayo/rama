@@ -45,6 +45,11 @@ Notification (ECN), batching and segmentation.
 The Tokio socket API is available directly. Packet-oriented code uses the
 runtime-neutral datagram traits.
 
+Use a kernel `UdpSocket` for a relay. The [userspace echo](examples/userspace_udp.rs)
+runs on a private memory link. The [Linux raw UDP example](examples/raw_udp.rs)
+shows why this matters. Linux can send ICMP port unreachable even when the
+echo reaches Rama, or deliver a copy to a matching kernel socket.
+
 See [`specifications/`](specifications/) for the relevant RFCs.
 
 Crate used by the end-user `rama` crate.

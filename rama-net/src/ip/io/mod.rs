@@ -4,6 +4,10 @@
 //! in-memory pair: consumers such as a userspace stack or a packet bridge are
 //! written once against [`PacketReceiver`] and [`PacketSender`].
 //!
+//! Choose an endpoint according to who should process the traffic. Use
+//! [memory::linked_pair] for userspace stack tests. Linux [raw] sockets
+//! let diagnostics see local packets while the kernel handles them too.
+//!
 //! Each buffer holds exactly one complete IPv4 or IPv6 packet, without link
 //! layer or address-family framing. Receives go straight into caller memory;
 //! every receive buffer must hold [`PacketCapabilities::max_packet_size`]

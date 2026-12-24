@@ -1,3 +1,8 @@
+//! Compare a raw UDP echo with the kernel's response on the same link.
+//!
+//! Use `userspace_udp` for an isolated echo exchange or `rama_udp::UdpSocket`
+//! for a host service.
+//!
 //! Linux only. Build with `cargo build -p rama-udp --example raw_udp`.
 //! Run `target/debug/examples/raw_udp` with CAP_NET_RAW on an isolated
 //! link. Use lab0 at 192.0.2.1/30 and a controlled peer at 192.0.2.2:7000.
@@ -44,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let msg = socket.recv(&mut buf).await?;
         assert_eq!(msg.peer, peer);
         assert_eq!(&buf[..msg.len], b"echo");
-        println!("received echo");
+        println!("received echo (check the peer capture for ICMP port unreachable)");
         Ok::<_, rama_udp::DatagramError>(())
     };
 
