@@ -19,7 +19,9 @@ use rama_http::{
 };
 use rama_http_backend::server::HttpServer;
 use rama_http_core::h3::{DatagramConfig, DatagramLimits, client, connection::Config};
-use rama_masque::connect_udp::{ConnectUdpSocket, ConnectUdpSocketConfig, session_config};
+use rama_masque::connect_udp::{
+    ConnectUdpSocket, ConnectUdpSocketConfig, mitm::ConnectUdpServiceEnd, session_config,
+};
 use rama_net::address::SocketAddress;
 use rama_quic::{ClientConfig, Endpoint, ServerConfig, TransportConfig, tls::TlsOptions};
 use rama_tls::{
@@ -174,6 +176,11 @@ async fn failed_reply(native: bool, filed_first: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
+    check_h3_relay(ConnectUdpServiceEnd::CloseTunnel).await;
+    check_h3_relay(ConnectUdpServiceEnd::KeepSideband).await;
+}
+
+async fn check_h3_relay(service_end: ConnectUdpServiceEnd) {
     use rama_core::{Service as _, io::BridgeIo, matcher::match_fn};
     use rama_http::{
         StatusCode, Version,
@@ -245,7 +252,8 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
                     };
                     match tunnel.peek_socket_mut().recv_payload().await?.as_ref() {
                         b"up" => tunnel.forward(),
-                        b"inspect" => {
+                        payload => {
+                            assert_eq!(payload, b"inspect");
                             let mut sockets = tunnel.into_datagrams();
                             sockets.egress.payload_sender().send_payload(b"UP").await?;
                             // Every remaining message belongs to a private context.
@@ -254,13 +262,14 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
                                 Err(DatagramError::Closed)
                             ));
                         }
-                        other => panic!("unexpected first UDP payload: {other:?}"),
                     }
                     Ok::<_, rama_core::error::BoxError>(())
                 }
             });
             let selected = ConnectUdpRelayRequestMatcher::new(
-                ConnectUdpMitmRelay::routed(peek).with_scope(scope.clone()),
+                ConnectUdpMitmRelay::routed(peek)
+                    .with_service_end(service_end)
+                    .with_scope(scope.clone()),
             )
             .with_matcher(match_fn(|request: &Request| {
                 request.uri().path_or_root().as_ref() != "/fallback"
@@ -449,7 +458,28 @@ async fn h3_mitm_selects_connect_udp_relay_before_datagram_fallback() {
 
                     browser_session.close().await.unwrap();
                     assert_eq!(origin_session.recv().await.unwrap(), None);
-                    origin_session.close().await.unwrap();
+
+                    // Only /inspect ends its UDP service on request FIN. With
+                    // CloseTunnel the relay then finishes the response itself
+                    // and stops reading from the origin. Racing that stop with
+                    // an origin FIN is not a reliable way to test half-close.
+                    if path != "/inspect" || service_end == ConnectUdpServiceEnd::KeepSideband {
+                        let last = Bytes::from_static(b"after request FIN");
+                        origin_session
+                            .send_capsule(private_control, last.clone())
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            browser_session.recv().await.unwrap(),
+                            Some(SessionEvent::Capsule {
+                                ty: private_control,
+                                value: last,
+                            }),
+                            "{path} {service_end:?} ingress={ingress_native} egress={egress_native} independent={independent_settings}"
+                        );
+                        origin_session.close().await.unwrap();
+                    }
+
                     assert_eq!(browser_session.recv().await.unwrap(), None);
                 } else {
                     handle_upgrade(&response)

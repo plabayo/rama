@@ -27,17 +27,20 @@ use capture::{
     CaptureHttpLayer, CaptureStore, CaptureWebSocketLayer, ConnectionId, MarkProtocolLayer,
     ObserveConnectionLayer,
 };
-use clap::{Args, ValueEnum};
+use clap::{
+    Args,
+    builder::{PossibleValuesParser, TypedValueParser as _},
+};
 use dashboard::DashboardState;
 use dashboard_auth::DashboardAuthService;
 use har::HarController;
 use portal::PortalService;
+use rama::utils::rate::Rate;
 use rama::{
     Layer, Service,
-    cli::connection_scope,
     combinators::Either,
     crypto::pki_types::{CertificateDer, PrivatePkcs8KeyDer},
-    error::{BoxError, BoxErrorExt as _, ErrorContext, error_chain},
+    error::{BoxError, BoxErrorExt as _, ErrorContext},
     extensions::ExtensionsRef,
     graceful::WeakScope,
     http::{
@@ -113,7 +116,7 @@ use rama::{
         },
         http::server::HttpPeekRouter,
         proxy::IoForwardService,
-        socket::{SocketOptions, opts::TcpKeepAlive},
+        socket::{SocketOptions, bind_shared_port, opts::TcpKeepAlive},
         stream::{
             SocketInfo,
             layer::{TcpStreamOptionsLayer, ThrottleLayer, ThrottleMode},
@@ -135,6 +138,7 @@ use rama::{
         proxy::{PeekQuicClientHelloService, QuicMitmRelay, QuicRelay},
         tls::BoringTlsProvider,
     },
+    serve::connection_scope,
     service::{BoxService, service_fn},
     tcp::{client::service::TcpConnector, proxy::IoToProxyBridgeIoLayer, server::TcpListener},
     telemetry::tracing,
@@ -159,7 +163,6 @@ use rama::{
     utils::{
         fs::OpenOptions,
         octets::{kib_u64, mib_u64},
-        rng::{HasherRng, Rng as _},
     },
 };
 use tokio::{
@@ -171,7 +174,6 @@ use upstream::UpstreamProxyConfig;
 use crate::utils::{
     connection::ConnectionGraceArgs,
     http3::{Http3Endpoints, OBSERVATION_LIMITS, bind_http3_with_transport},
-    rate::opt_per_sec,
 };
 
 const DEFAULT_CAPTURE_BODY_LIMIT: u64 = mib_u64(8);
@@ -1067,39 +1069,10 @@ macro_rules! build_quic_mitm_relay {
     }};
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
-enum ProxyProtocol {
-    /// Plain HTTP forward proxy, including CONNECT tunnels.
-    Http,
-    /// HTTP forward proxy carried over TLS.
-    Https,
-    /// SOCKS5 and SOCKS5H CONNECT proxy.
-    Socks5,
-    /// MASQUE proxy: HTTPS with CONNECT-UDP next to CONNECT, over TLS on TCP and HTTP/3 on
-    /// the same UDP port.
-    Masque,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MitmBindAddress {
-    Inherit,
-    Explicit(SocketAddress),
-}
-
-impl std::str::FromStr for MitmBindAddress {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "inherit" {
-            Ok(Self::Inherit)
-        } else {
-            value
-                .parse()
-                .map(Self::Explicit)
-                .map_err(|error| format!("invalid MITM inspector bind address: {error}"))
-        }
-    }
-}
+use rama::{
+    net::address::ProxyProtocolKind,
+    serve::service::roto::startup::{IcapRequires204, MasqueTunnel, MitmBindAddress},
+};
 
 #[derive(Debug, Args)]
 struct IcapArgs {
@@ -1136,12 +1109,12 @@ struct IcapArgs {
     icap_connections: usize,
 
     /// Maximum ICAP read, write, and pool-wait inactivity in seconds.
-    #[arg(long, default_value_t = NonZeroU64::new(DEFAULT_ICAP_TIMEOUT_SECS).unwrap(), requires = "icap")]
+    #[arg(value_name = "SECONDS", long, default_value_t = NonZeroU64::new(DEFAULT_ICAP_TIMEOUT_SECS).unwrap(), requires = "icap")]
     icap_timeout: NonZeroU64,
 
     /// Idle seconds before a pooled ICAP connection is discarded (0 = no
     /// reuse).
-    #[arg(long, default_value_t = DEFAULT_ICAP_IDLE_TIMEOUT_SECS, requires = "icap")]
+    #[arg(value_name = "SECONDS", long, default_value_t = DEFAULT_ICAP_IDLE_TIMEOUT_SECS, requires = "icap")]
     icap_idle_timeout: u64,
 
     /// Disable certificate verification for an ICAPS service.
@@ -1159,8 +1132,8 @@ pub struct CliCommandProxy {
 
     /// Protocols served on --bind; comma-separated values share one peeking
     /// listener. HTTP and SOCKS5 are both enabled by default.
-    #[arg(long, value_enum, value_delimiter = ',', default_value = "http,socks5")]
-    protocol: Vec<ProxyProtocol>,
+    #[arg(long, value_parser = PossibleValuesParser::new(ProxyProtocolKind::ALL.iter().map(ProxyProtocolKind::as_str)).try_map(|s| s.parse::<ProxyProtocolKind>()), value_delimiter = ',', default_value = "http,socks5")]
+    protocol: Vec<ProxyProtocolKind>,
 
     /// Additional HTTP proxy bind. Repeat to use multiple listeners.
     #[arg(long)]
@@ -1189,11 +1162,11 @@ pub struct CliCommandProxy {
     /// targets.
     #[arg(
         long,
-        value_enum,
+        value_parser = PossibleValuesParser::new(["connect", "connect-udp"]).try_map(|s| s.parse::<MasqueTunnel>()),
         value_delimiter = ',',
         default_value = "connect,connect-udp"
     )]
-    masque_tunnels: Vec<masque::MasqueTunnel>,
+    masque_tunnels: Vec<MasqueTunnel>,
 
     /// Let MASQUE CONNECT-UDP reach private, loopback and link-local targets, refused by
     /// default.
@@ -1262,7 +1235,7 @@ pub struct CliCommandProxy {
     /// tenth; it is dropped `--timeout-grace` later (0 = no limit). Disabled by default so
     /// long-lived WebSocket and inspector streams remain persistent. On a port serving
     /// several protocols it is also what bounds a client that never speaks.
-    #[arg(long, short = 't', default_value_t = 0)]
+    #[arg(value_name = "SECONDS", long, short = 't', default_value_t = 0)]
     timeout: u64,
 
     #[command(flatten)]
@@ -1270,7 +1243,7 @@ pub struct CliCommandProxy {
 
     /// Timeout in seconds for establishing an egress connection (0 = no
     /// timeout).
-    #[arg(long, default_value_t = 30)]
+    #[arg(value_name = "SECONDS", long, default_value_t = 30)]
     connect_timeout: u64,
 
     #[command(flatten)]
@@ -1362,11 +1335,11 @@ pub struct CliCommandProxy {
     tcp_keepalive: bool,
 
     /// Idle seconds before the first TCP keepalive probe.
-    #[arg(long, default_value_t = DEFAULT_TCP_KEEPALIVE_IDLE_SECS)]
+    #[arg(value_name = "SECONDS", long, default_value_t = DEFAULT_TCP_KEEPALIVE_IDLE_SECS)]
     tcp_keepalive_idle: u64,
 
     /// Seconds between TCP keepalive probes where supported.
-    #[arg(long, default_value_t = DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS)]
+    #[arg(value_name = "SECONDS", long, default_value_t = DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS)]
     tcp_keepalive_interval: u64,
 
     /// Failed TCP keepalive probes before disconnect where supported.
@@ -1380,6 +1353,69 @@ pub struct CliCommandProxy {
     /// TCP send buffer bytes for ingress and egress (0 = OS autotuning).
     #[arg(long, default_value_t = 0)]
     tcp_send_buffer: usize,
+}
+
+use rama::serve::service::roto::startup::Proxy;
+
+impl From<CliCommandProxy> for Proxy {
+    fn from(args: CliCommandProxy) -> Self {
+        Self::default()
+            .maybe_with_bind(args.bind)
+            .with_protocol(args.protocol)
+            .with_http_bind(args.http_bind)
+            .with_https_bind(args.https_bind)
+            .with_socks5_bind(args.socks5_bind)
+            .with_masque_bind(args.masque_bind)
+            .maybe_with_masque_template(args.masque_template)
+            .with_masque_tunnels(args.masque_tunnels)
+            .with_masque_allow_private(args.masque_allow_private)
+            .with_masque_initial_mtu(args.masque_initial_mtu)
+            .maybe_with_mitm(args.mitm)
+            .maybe_with_mitm_ca_cert(args.mitm_ca_cert)
+            .with_capture_body_limit(args.capture_body_limit)
+            .with_capture_total_limit(args.capture_total_limit)
+            .with_capture_connections(args.capture_connections)
+            .with_capture_exchanges(args.capture_exchanges)
+            .with_capture_websocket_messages(args.capture_websocket_messages)
+            .with_body_limit(args.body_limit)
+            .with_concurrent(args.concurrent)
+            .with_inspect_export_concurrency(args.inspect_export_concurrency)
+            .with_timeout(Duration::from_secs(args.timeout))
+            .with_connection_grace(args.connection_grace.grace())
+            .with_connect_timeout(Duration::from_secs(args.connect_timeout))
+            .maybe_with_icap(args.adaptation.icap)
+            .with_icap_reqmod(args.adaptation.icap_reqmod)
+            .with_icap_respmod(args.adaptation.icap_respmod)
+            .with_icap_preview(args.adaptation.icap_preview)
+            .with_icap_allow_204(args.adaptation.icap_allow_204)
+            .with_icap_allow_206(args.adaptation.icap_allow_206)
+            .with_icap_connections(args.adaptation.icap_connections)
+            .with_icap_timeout(Duration::from_secs(args.adaptation.icap_timeout.get()))
+            .with_icap_idle_timeout(Duration::from_secs(args.adaptation.icap_idle_timeout))
+            .with_icap_insecure(args.adaptation.icap_insecure)
+            .with_rate(args.rate)
+            .with_throttle(args.throttle)
+            .with_lazy_connect(args.lazy_connect)
+            .maybe_with_proxy_auth(args.proxy_auth)
+            .maybe_with_upstream_proxy(args.upstream_proxy)
+            .with_upstream_proxy_insecure(args.upstream_proxy_insecure)
+            .with_no_upstream_proxy_forward_auth(args.no_upstream_proxy_forward_auth)
+            .with_upstream_proxy_tunnel(args.upstream_proxy_tunnel)
+            .with_system_proxy(args.system_proxy)
+            .with_pac_backend(args.pac_backend.into())
+            .with_proxy_bypass(args.proxy_bypass)
+            .with_mitm_allow(args.mitm_allow)
+            .with_mitm_deny(args.mitm_deny)
+            .with_mitm_scope(args.mitm_scope)
+            .with_inspect_json(args.inspect_json)
+            .with_intercept(args.intercept)
+            .with_tcp_keepalive(args.tcp_keepalive)
+            .with_tcp_keepalive_idle(Duration::from_secs(args.tcp_keepalive_idle))
+            .with_tcp_keepalive_interval(Duration::from_secs(args.tcp_keepalive_interval))
+            .with_tcp_keepalive_probes(args.tcp_keepalive_probes)
+            .with_tcp_recv_buffer(args.tcp_recv_buffer)
+            .with_tcp_send_buffer(args.tcp_send_buffer)
+    }
 }
 
 fn mitm_ca_config() -> SelfSignedCaConfig {
@@ -1439,48 +1475,35 @@ fn build_icap_pool(
     Ok((connector, pool))
 }
 
+pub(super) fn validation_error(error: BoxError) -> BoxError {
+    if error.is::<IcapRequires204>() {
+        BoxError::from_static_str("--icap-allow-206 requires --icap-allow-204")
+    } else {
+        error
+    }
+}
+
 fn build_icap_adaptation(
-    cfg: &CliCommandProxy,
+    cfg: &Proxy,
     tcp_options: Arc<SocketOptions>,
     connect_timeout: Option<Duration>,
 ) -> Result<Option<ProxyIcapLayer>, BoxError> {
-    let Some(uri) = cfg.adaptation.icap.as_ref() else {
+    let Some(uri) = cfg.icap() else {
         return Ok(None);
     };
-    if !cfg.adaptation.icap_reqmod && !cfg.adaptation.icap_respmod {
-        return Err(BoxError::from_static_str(
-            "at least one of ICAP REQMOD and RESPMOD must be enabled",
-        ));
-    }
-    if cfg.adaptation.icap_connections == 0 {
-        return Err(BoxError::from_static_str(
-            "ICAP connection limit must be greater than zero",
-        ));
-    }
-    if cfg.adaptation.icap_connections > Semaphore::MAX_PERMITS {
-        return Err(BoxError::from_static_str(
-            "ICAP connection limit exceeds the supported semaphore capacity",
-        ));
-    }
-
+    cfg.validate_icap().map_err(validation_error)?;
     let uri = uri.as_str();
     let endpoint = ServiceEndpoint::new(uri.as_ref()).context("configure ICAP service endpoint")?;
-    if cfg.adaptation.icap_allow_206 && !cfg.adaptation.icap_allow_204 {
-        return Err(BoxError::from_static_str(
-            "--icap-allow-206 requires --icap-allow-204",
-        ));
-    }
     if endpoint.service_protocol() == &Protocol::ICAP && endpoint.uri().userinfo().is_some() {
         tracing::warn!(
             service = ?endpoint.uri(),
             "ICAP URI credentials will be sent over a plaintext connection"
         );
     }
-    let icap_timeout = Duration::from_secs(cfg.adaptation.icap_timeout.get());
-    let idle_timeout = Duration::from_secs(cfg.adaptation.icap_idle_timeout);
+    let icap_timeout = cfg.icap_timeout();
+    let idle_timeout = cfg.icap_idle_timeout();
     let tls_config = cfg
-        .adaptation
-        .icap_insecure
+        .icap_insecure()
         .then(|| TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable));
     // This is intentionally a dedicated ICAP connector. In particular, it
     // does not inherit the HTTP egress client's default ALPN configuration.
@@ -1494,19 +1517,18 @@ fn build_icap_adaptation(
     let connector = IcapIoTimeoutConnector::new(connector, icap_timeout);
     let (pooled, pooled_storage) = build_icap_pool(
         connector.clone(),
-        cfg.adaptation.icap_connections,
+        cfg.icap_connections(),
         Some(icap_timeout),
         idle_timeout,
     )?;
-    let rotating =
-        ConnectorGeneration::new(cfg.adaptation.icap_connections, pooled, pooled_storage);
+    let rotating = ConnectorGeneration::new(cfg.icap_connections(), pooled, pooled_storage);
     let pool = IcapPoolController {
         connector: rotating.clone(),
         inner: connector,
         wait_timeout: Some(icap_timeout),
         idle_timeout,
     };
-    let limit = ConnectionLimiter::new(cfg.adaptation.icap_connections, Some(icap_timeout));
+    let limit = ConnectionLimiter::new(cfg.icap_connections(), Some(icap_timeout));
     let connector = ConnectionLimitConnector {
         inner: rotating,
         limit: limit.clone(),
@@ -1522,22 +1544,20 @@ fn build_icap_adaptation(
         limit,
         pool,
         update: Arc::new(Mutex::new(())),
-        request_enabled: cfg.adaptation.icap_reqmod,
-        response_enabled: cfg.adaptation.icap_respmod,
+        request_enabled: cfg.icap_reqmod(),
+        response_enabled: cfg.icap_respmod(),
     };
     let endpoint = endpoint
-        .maybe_with_preview(
-            (cfg.adaptation.icap_preview > 0).then(|| Preview::new(cfg.adaptation.icap_preview)),
-        )
-        .with_allow_204(cfg.adaptation.icap_allow_204)
-        .with_allow_206(cfg.adaptation.icap_allow_206);
+        .maybe_with_preview((cfg.icap_preview() > 0).then(|| Preview::new(cfg.icap_preview())))
+        .with_allow_204(cfg.icap_allow_204())
+        .with_allow_206(cfg.icap_allow_206());
     let mut adaptation = AdaptationLayer::new(client)
         .with_options_service_and_cache_handle(options, options_cache_handle)
         .with_unsupported_method_policy(UnsupportedMethodPolicy::Bypass);
-    if cfg.adaptation.icap_reqmod {
+    if cfg.icap_reqmod() {
         adaptation.set_request_service(endpoint.clone());
     }
-    if cfg.adaptation.icap_respmod {
+    if cfg.icap_respmod() {
         adaptation.set_response_service(endpoint);
     }
     Ok(Some(ProxyIcapLayer(adaptation)))
@@ -1547,7 +1567,7 @@ fn build_icap_adaptation(
 pub async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
-    cfg: CliCommandProxy,
+    cfg: Proxy,
 ) -> Result<(), BoxError> {
     run_with_dashboard_token(scope, http3_endpoints, cfg, None)
         .await
@@ -1557,7 +1577,7 @@ pub async fn run(
 async fn run_with_dashboard_token(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
-    cfg: CliCommandProxy,
+    cfg: Proxy,
     dashboard_token_override: Option<Arc<str>>,
 ) -> Result<(Vec<std::net::SocketAddr>, Option<std::net::SocketAddr>), BoxError> {
     #[cfg(test)]
@@ -1568,26 +1588,25 @@ async fn run_with_dashboard_token(
     let inherited_mitm_listener =
         inherited_mitm_listener_index(&cfg, &listeners, requested_mitm_address);
     let mitm_enabled = requested_mitm_address.is_some();
-    if cfg.adaptation.icap.is_some() && !mitm_enabled {
+    if cfg.icap().is_some() && !mitm_enabled {
         tracing::warn!(
             "ICAP adaptation covers visible HTTP only; CONNECT and SOCKS5 streams bypass it without --mitm"
         );
     }
     let tcp_options = tcp_socket_options(&cfg);
-    let connect_timeout =
-        (cfg.connect_timeout > 0).then(|| Duration::from_secs(cfg.connect_timeout));
+    let connect_timeout = (!cfg.connect_timeout().is_zero()).then_some(cfg.connect_timeout());
     let icap = build_icap_adaptation(&cfg, tcp_options.clone(), connect_timeout)?;
     let upstream = UpstreamProxyConfig::new(
-        cfg.upstream_proxy.clone(),
-        cfg.system_proxy,
-        &cfg.proxy_bypass,
+        cfg.upstream_proxy().cloned(),
+        cfg.system_proxy(),
+        cfg.proxy_bypass(),
     )?
-    .with_js_backend(cfg.pac_backend.into())
-    .with_forward_proxy_auth(!cfg.no_upstream_proxy_forward_auth)
-    .with_tunnel_plaintext_http(cfg.upstream_proxy_tunnel)
-    .with_insecure_tls(cfg.upstream_proxy_insecure);
-    let mitm_policy = MitmPolicy::try_new(&cfg.mitm_allow, &cfg.mitm_deny)?;
-    mitm_policy.update_scope(cfg.mitm_scope, &[], &[])?;
+    .with_js_backend(cfg.pac_backend())
+    .with_forward_proxy_auth(!cfg.no_upstream_proxy_forward_auth())
+    .with_tunnel_plaintext_http(cfg.upstream_proxy_tunnel())
+    .with_insecure_tls(cfg.upstream_proxy_insecure());
+    let mitm_policy = MitmPolicy::try_new(cfg.mitm_allow(), cfg.mitm_deny())?;
+    mitm_policy.update_scope(cfg.mitm_scope(), &[], &[])?;
     let inspection = InspectionState::default();
 
     let ua_db = mitm_enabled
@@ -1598,15 +1617,15 @@ async fn run_with_dashboard_token(
         .as_ref()
         .map(|ua_db| {
             Ok::<_, BoxError>(CaptureStore::with_storage(
-                capture::storage(cfg.capture_total_limit)?,
+                capture::storage(cfg.capture_total_limit())?,
                 capture::CaptureConfig {
-                    max_connections: cfg.capture_connections,
-                    max_exchanges: cfg.capture_exchanges,
-                    body_limit: cfg.capture_body_limit,
+                    max_connections: cfg.capture_connections(),
+                    max_exchanges: cfg.capture_exchanges(),
+                    body_limit: cfg.capture_body_limit(),
                     total_limit: 0, // The filesystem service bounds encrypted bytes.
                     observer: Arc::new(capture::ProxyCaptureObserver::new(
                         ua_db.clone(),
-                        cfg.capture_websocket_messages,
+                        cfg.capture_websocket_messages(),
                     )),
                     ..capture::CaptureConfig::default()
                 },
@@ -1618,7 +1637,7 @@ async fn run_with_dashboard_token(
         capture.control().configure(
             0,
             control::Config {
-                enabled: cfg.intercept,
+                enabled: cfg.intercept(),
                 ..Default::default()
             },
         )?;
@@ -1650,7 +1669,7 @@ async fn run_with_dashboard_token(
         .map(|(certificate, private_key)| mitm_portal_tls_config(certificate, private_key))
         .transpose()?;
     let portal = mitm_enabled.then(|| portal::service(ca_pem.clone()));
-    if let Some(path) = &cfg.mitm_ca_cert {
+    if let Some(path) = cfg.mitm_ca_cert() {
         write_new_file(path, &ca_pem)
             .await
             .context("write MITM CA certificate")?;
@@ -1677,7 +1696,7 @@ async fn run_with_dashboard_token(
                     &upstream,
                     mitm_policy.clone(),
                 )?
-                .with_export_limit(cfg.inspect_export_concurrency)?,
+                .with_export_limit(cfg.inspect_export_concurrency())?,
             ),
             token.clone(),
         )),
@@ -1688,7 +1707,8 @@ async fn run_with_dashboard_token(
         .iter()
         .map(|(_, protocols)| protocols)
         .any(|protocols| {
-            protocols.contains(&ProxyProtocol::Https) || protocols.contains(&ProxyProtocol::Masque)
+            protocols.contains(&ProxyProtocolKind::Https)
+                || protocols.contains(&ProxyProtocolKind::Masque)
         });
     let https_config = needs_https
         .then(|| {
@@ -1702,7 +1722,7 @@ async fn run_with_dashboard_token(
     let mut bound = Vec::with_capacity(listeners.len());
     for (address, protocols) in listeners {
         let masque_tls = protocols
-            .contains(&ProxyProtocol::Masque)
+            .contains(&ProxyProtocolKind::Masque)
             .then(|| {
                 https_config
                     .as_ref()
@@ -1710,7 +1730,7 @@ async fn run_with_dashboard_token(
             })
             .transpose()?;
         let (listener, local_address, masque_endpoint) =
-            bind_proxy_listener(&scope, address, masque_tls, cfg.masque_initial_mtu).await?;
+            bind_proxy_listener(&scope, address, masque_tls, cfg.masque_initial_mtu()).await?;
         bound.push((listener, local_address, protocols, masque_endpoint));
     }
     upstream.set_listener_addresses(bound.iter().map(|(_, address, _, _)| *address));
@@ -1734,8 +1754,7 @@ async fn run_with_dashboard_token(
         .iter()
         .any(|(_, address, _, _)| SocketAddress::from(*address).overlaps(&ui_address))
     {
-        let listener = TcpListener::build(scope.clone())
-            .bind_address(ui_address)
+        let listener = crate::cmd::serve::startup::bind(ui_address, scope.clone())
             .await
             .context("bind MITM inspector web UI")?;
         let local_address = listener
@@ -1747,38 +1766,36 @@ async fn run_with_dashboard_token(
             "MITM inspector ready: http://{local_address}/?token={auth_token}"
         );
         inspector_address = Some(local_address);
-        print_inspector_ready(local_address, &auth_token, cfg.inspect_json);
+        print_inspector_ready(local_address, &auth_token, cfg.inspect_json());
         let dashboard = standalone_dashboard_service(dashboard, local_address.into());
         let ui_scope = scope.clone();
         let ui_tcp_options = tcp_options.clone();
-        scope.try_hold()?.into_spawn_task(async move {
+        crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, async move {
             listener
                 .serve(
                     TcpStreamOptionsLayer::new(ui_tcp_options)
                         .into_layer(HttpServer::auto(ui_scope).service(dashboard)),
                 )
                 .await;
-        });
+        })?;
     }
 
     for (listener, local_address, protocols, masque_endpoint) in bound {
-        let http_enabled = protocols.contains(&ProxyProtocol::Http);
-        let https_enabled = protocols.contains(&ProxyProtocol::Https);
-        let socks5_enabled = protocols.contains(&ProxyProtocol::Socks5);
-        let masque_enabled = protocols.contains(&ProxyProtocol::Masque);
+        let http_enabled = protocols.contains(&ProxyProtocolKind::Http);
+        let https_enabled = protocols.contains(&ProxyProtocolKind::Https);
+        let socks5_enabled = protocols.contains(&ProxyProtocolKind::Socks5);
+        let masque_enabled = protocols.contains(&ProxyProtocolKind::Masque);
         // MASQUE is HTTPS with CONNECT-UDP next to CONNECT.
         let tls_enabled = https_enabled || masque_enabled;
         let connect_enabled = https_enabled
-            || (masque_enabled && cfg.masque_tunnels.contains(&masque::MasqueTunnel::Connect));
+            || (masque_enabled && cfg.masque_tunnels().contains(&MasqueTunnel::Connect));
         let connect_udp = (masque_enabled
-            && cfg
-                .masque_tunnels
-                .contains(&masque::MasqueTunnel::ConnectUdp))
+            && cfg.masque_tunnels().contains(&MasqueTunnel::ConnectUdp))
         .then(|| {
             masque::connect_udp_service(
                 scope.clone(),
-                cfg.masque_template.as_ref(),
-                cfg.masque_allow_private,
+                cfg.masque_template(),
+                cfg.masque_allow_private(),
                 &upstream,
             )
         })
@@ -1862,7 +1879,7 @@ async fn run_with_dashboard_token(
         };
         let make_upgrade = || {
             let connector = make_egress_connector();
-            let generic = if cfg.lazy_connect {
+            let generic = if cfg.lazy_connect() {
                 Either::A(UpgradeLayer::new_with_services(
                     scope.clone(),
                     HttpProxyConnectMatcher::new(),
@@ -1899,7 +1916,7 @@ async fn run_with_dashboard_token(
 
         let plain_http_service = TraceLayer::new_for_http().into_layer(with_proxy_auth(
             http_enabled.then(make_upgrade).into_layer(plain_handler),
-            cfg.proxy_auth.clone(),
+            cfg.proxy_auth().cloned(),
             dashboard_here.then_some(mitm_address).flatten(),
         ));
         let plain_http_service = classify_http_connection(
@@ -1916,7 +1933,7 @@ async fn run_with_dashboard_token(
         // CONNECT-UDP first: on HTTP/2 and HTTP/3 it is a CONNECT too.
         // A MASQUE listener answers CONNECT-UDP itself, whether it serves it or not.
         let refused_connect_udp = (masque_enabled && connect_udp.is_none())
-            .then(|| ConnectUdpRequestMatcher::try_new(cfg.masque_template.as_ref()))
+            .then(|| ConnectUdpRequestMatcher::try_new(cfg.masque_template()))
             .transpose()?;
         let tls_routes = (
             connect_udp.map(|(matcher, service)| HijackLayer::new(matcher, service)),
@@ -1927,7 +1944,7 @@ async fn run_with_dashboard_token(
         );
         let tls_http_service = TraceLayer::new_for_http().into_layer(with_proxy_auth(
             tls_routes.into_layer(tls_handler),
-            cfg.proxy_auth.clone(),
+            cfg.proxy_auth().cloned(),
             None,
         ));
         let tls_http_service = Arc::new(classify_http_connection(
@@ -1985,7 +2002,7 @@ async fn run_with_dashboard_token(
         let socks_connector = make_egress_connector();
         let socks5 = Socks5Acceptor::new(scope.clone())
             .with_connector(Socks5Connector::new(socks_connector, socks_bridge));
-        let socks5 = match &cfg.proxy_auth {
+        let socks5 = match cfg.proxy_auth() {
             Some(credential) => {
                 Either::A(socks5.with_authorizer(credential.clone().into_authorizer()))
             }
@@ -1998,19 +2015,15 @@ async fn run_with_dashboard_token(
         let socks5 = MarkProtocolLayer::new(capture.clone(), Protocol::SOCKS5).into_layer(socks5);
         let tcp_layers = (
             TcpStreamOptionsLayer::new(tcp_options.clone()),
-            BodyLimitLayer::request_only(cfg.body_limit),
-            opt_per_sec(Some(cfg.rate)).map(|rate| LimitLayer::new(RatePolicy::abort(rate))),
-            LimitLayer::new(if cfg.concurrent > 0 {
-                Either::A(ConcurrentPolicy::max(cfg.concurrent))
+            BodyLimitLayer::request_only(cfg.body_limit()),
+            Rate::try_per_sec(cfg.rate()).map(|rate| LimitLayer::new(RatePolicy::abort(rate))),
+            LimitLayer::new(if cfg.concurrent() > 0 {
+                Either::A(ConcurrentPolicy::max(cfg.concurrent()))
             } else {
                 Either::B(UnlimitedPolicy::new())
             }),
-            connection_scope(
-                &scope,
-                Duration::from_secs(cfg.timeout),
-                cfg.connection_grace.grace(),
-            ),
-            opt_per_sec(Some(cfg.throttle))
+            connection_scope(&scope, cfg.timeout(), cfg.connection_grace()),
+            Rate::try_per_sec(cfg.throttle())
                 .map(|rate| ThrottleLayer::symmetric(ThrottleMode::per_conn(rate))),
             capture.clone().map(|capture| {
                 ObserveConnectionLayer::new(capture, Protocol::from_static("classifying"))
@@ -2019,7 +2032,7 @@ async fn run_with_dashboard_token(
 
         let labels = protocols
             .iter()
-            .map(|protocol| format!("{protocol:?}").to_ascii_lowercase())
+            .map(|protocol| protocol.as_str())
             .collect::<Vec<_>>()
             .join(",");
         tracing::info!(
@@ -2030,10 +2043,10 @@ async fn run_with_dashboard_token(
         );
         if dashboard_here && let Some(auth_token) = dashboard_auth_token.as_ref() {
             tracing::info!("MITM inspector ready: http://{local_address}/?token={auth_token}");
-            print_inspector_ready(local_address, auth_token, cfg.inspect_json);
+            print_inspector_ready(local_address, auth_token, cfg.inspect_json());
         }
 
-        scope.try_hold()?.into_spawn_task(async move {
+        crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, async move {
             match (plain_http_route, tls_enabled, socks5_enabled) {
                 (true, false, false) => listener.serve(tcp_layers.into_layer(http)).await,
                 (false, true, false) => listener.serve(tcp_layers.into_layer(https)).await,
@@ -2059,7 +2072,7 @@ async fn run_with_dashboard_token(
                     tracing::error!("proxy listener started without a configured protocol");
                 }
             }
-        });
+        })?;
     }
 
     Ok((bound_addresses, inspector_address))
@@ -2073,9 +2086,8 @@ async fn bind_proxy_listener(
     masque_tls: Option<&TlsServerConfig>,
     masque_initial_mtu: u16,
 ) -> Result<(TcpListener, std::net::SocketAddr, Option<Endpoint>), BoxError> {
-    let bind = async |address: SocketAddress| {
-        let listener = TcpListener::build(scope.clone())
-            .bind_address(address)
+    let bind = |address: SocketAddress| async move {
+        let listener = crate::cmd::serve::startup::bind(address, scope.clone())
             .await
             .with_context(|| format!("bind proxy listener {address}"))?;
         let endpoint = match masque_tls {
@@ -2093,92 +2105,31 @@ async fn bind_proxy_listener(
         Ok::<_, BoxError>((listener, endpoint))
     };
 
-    let (listener, endpoint) = if address.port() != 0 || masque_tls.is_none() {
-        bind(address).await?
+    let (listener, endpoint) = if masque_tls.is_some() {
+        bind_shared_port(address, bind).await?
     } else {
-        // TCP and UDP have their own reserved ranges (Windows), so neither allocator's
-        // pick is known to suit the other: random dynamic ports (49152+) spread past both.
-        let mut rng = HasherRng::new();
-        let mut attempt = 1;
-        loop {
-            let port = rng.next_range(49152..65536) as u16;
-            match bind(address.with_port(port)).await {
-                Ok(bound) => break bound,
-                Err(error) if attempt < EPHEMERAL_MASQUE_BIND_ATTEMPTS && bind_conflict(&error) => {
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        bind(address).await?
     };
+
     let local_address = listener
         .local_addr()
         .context("get proxy listener local address")?;
     Ok((listener, local_address, endpoint))
 }
 
-const EPHEMERAL_MASQUE_BIND_ATTEMPTS: usize = 64;
-
-/// Whether binding failed on a port another socket holds or the platform reserves.
-fn bind_conflict(error: &BoxError) -> bool {
-    error_chain(error.as_ref()).any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
-            error.kind() == std::io::ErrorKind::AddrInUse
-                // Winsock reports excluded and exclusively held ports as WSAEACCES.
-                || (cfg!(target_os = "windows") && error.raw_os_error() == Some(10013))
-        })
-    })
-}
-
-fn resolve_listeners(cfg: &CliCommandProxy) -> Vec<(SocketAddress, BTreeSet<ProxyProtocol>)> {
-    fn extend(
-        listeners: &mut Vec<(SocketAddress, BTreeSet<ProxyProtocol>)>,
-        address: SocketAddress,
-        protocols: impl IntoIterator<Item = ProxyProtocol>,
-    ) {
-        if let Some((_, current)) = listeners
-            .iter_mut()
-            .find(|(current, _)| *current == address)
-        {
-            current.extend(protocols);
-        } else {
-            listeners.push((address, protocols.into_iter().collect()));
-        }
-    }
-
-    let mut listeners = Vec::new();
-    let has_specific = !(cfg.http_bind.is_empty()
-        && cfg.https_bind.is_empty()
-        && cfg.socks5_bind.is_empty()
-        && cfg.masque_bind.is_empty());
-    if cfg.bind.is_some() || !has_specific {
-        let address = cfg.bind.unwrap_or_else(default_bind);
-        extend(&mut listeners, address, cfg.protocol.iter().copied());
-    }
-    for address in &cfg.http_bind {
-        extend(&mut listeners, *address, [ProxyProtocol::Http]);
-    }
-    for address in &cfg.https_bind {
-        extend(&mut listeners, *address, [ProxyProtocol::Https]);
-    }
-    for address in &cfg.socks5_bind {
-        extend(&mut listeners, *address, [ProxyProtocol::Socks5]);
-    }
-    for address in &cfg.masque_bind {
-        extend(&mut listeners, *address, [ProxyProtocol::Masque]);
-    }
-    listeners
+fn resolve_listeners(cfg: &Proxy) -> Vec<(SocketAddress, BTreeSet<ProxyProtocolKind>)> {
+    cfg.resolve_listeners()
 }
 
 fn resolve_mitm_address(
-    cfg: &CliCommandProxy,
-    listeners: &[(SocketAddress, BTreeSet<ProxyProtocol>)],
+    cfg: &Proxy,
+    listeners: &[(SocketAddress, BTreeSet<ProxyProtocolKind>)],
 ) -> Option<SocketAddress> {
-    match cfg.mitm {
+    match cfg.mitm() {
         None => None,
         Some(MitmBindAddress::Explicit(address)) => Some(address),
         Some(MitmBindAddress::Inherit) => Some(
-            cfg.bind
+            cfg.bind()
                 .or_else(|| (listeners.len() == 1).then_some(listeners[0].0))
                 .unwrap_or_else(default_bind),
         ),
@@ -2186,11 +2137,11 @@ fn resolve_mitm_address(
 }
 
 fn inherited_mitm_listener_index(
-    cfg: &CliCommandProxy,
-    listeners: &[(SocketAddress, BTreeSet<ProxyProtocol>)],
+    cfg: &Proxy,
+    listeners: &[(SocketAddress, BTreeSet<ProxyProtocolKind>)],
     requested_mitm_address: Option<SocketAddress>,
 ) -> Option<usize> {
-    if !matches!(cfg.mitm, Some(MitmBindAddress::Inherit)) {
+    if !matches!(cfg.mitm(), Some(MitmBindAddress::Inherit)) {
         return None;
     }
     let requested_mitm_address = requested_mitm_address?;
@@ -2553,9 +2504,9 @@ fn upstream_proxies(
         .with_isolate_forward_proxy_auth_error(true))
 }
 
-fn tcp_socket_options(cfg: &CliCommandProxy) -> Arc<SocketOptions> {
+fn tcp_socket_options(cfg: &Proxy) -> Arc<SocketOptions> {
     let mut keep_alive = TcpKeepAlive {
-        time: Some(Duration::from_secs(cfg.tcp_keepalive_idle)),
+        time: Some(cfg.tcp_keepalive_idle()),
         ..Default::default()
     };
     #[cfg(not(any(
@@ -2568,7 +2519,7 @@ fn tcp_socket_options(cfg: &CliCommandProxy) -> Arc<SocketOptions> {
         target_os = "haiku",
     )))]
     {
-        keep_alive.interval = Some(Duration::from_secs(cfg.tcp_keepalive_interval));
+        keep_alive.interval = Some(cfg.tcp_keepalive_interval());
     }
 
     #[cfg(not(any(
@@ -2582,14 +2533,14 @@ fn tcp_socket_options(cfg: &CliCommandProxy) -> Arc<SocketOptions> {
         target_os = "haiku",
     )))]
     {
-        keep_alive.retries = Some(cfg.tcp_keepalive_probes);
+        keep_alive.retries = Some(cfg.tcp_keepalive_probes());
     }
 
     Arc::new(SocketOptions {
-        keep_alive: Some(cfg.tcp_keepalive),
-        tcp_keep_alive: cfg.tcp_keepalive.then_some(keep_alive),
-        recv_buffer_size: (cfg.tcp_recv_buffer > 0).then_some(cfg.tcp_recv_buffer),
-        send_buffer_size: (cfg.tcp_send_buffer > 0).then_some(cfg.tcp_send_buffer),
+        keep_alive: Some(cfg.tcp_keepalive()),
+        tcp_keep_alive: cfg.tcp_keepalive().then_some(keep_alive),
+        recv_buffer_size: (cfg.tcp_recv_buffer() > 0).then_some(cfg.tcp_recv_buffer()),
+        send_buffer_size: (cfg.tcp_send_buffer() > 0).then_some(cfg.tcp_send_buffer()),
         ..SocketOptions::default_tcp()
     })
 }

@@ -156,6 +156,67 @@ impl core::fmt::Debug for ConnectorTargetStream {
     }
 }
 
+/// A target's candidates ran out before one could be dialed.
+///
+/// A lookup that produced nothing ends here, so a consumer tells it from a dial that failed.
+#[derive(Debug, Clone)]
+pub struct NoConnectionCandidates {
+    target: HostWithPort,
+}
+
+impl NoConnectionCandidates {
+    /// The target that resolved to nothing usable.
+    #[must_use]
+    pub const fn new(target: HostWithPort) -> Self {
+        Self { target }
+    }
+
+    /// The target that resolved to nothing usable.
+    #[must_use]
+    pub const fn target(&self) -> &HostWithPort {
+        &self.target
+    }
+}
+
+impl core::fmt::Display for NoConnectionCandidates {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "no connection candidates for {}", self.target)
+    }
+}
+
+impl core::error::Error for NoConnectionCandidates {}
+
+/// A named target was never resolved, so there is nothing to dial.
+///
+/// Either no resolver sits in front of the connector, or the candidates it got are for
+/// another target. A lookup that ran but found nothing is [`NoConnectionCandidates`].
+#[derive(Debug, Clone)]
+pub struct UnresolvedTarget {
+    target: HostWithPort,
+}
+
+impl UnresolvedTarget {
+    /// The target that was never resolved.
+    #[must_use]
+    pub const fn new(target: HostWithPort) -> Self {
+        Self { target }
+    }
+
+    /// The target that was never resolved.
+    #[must_use]
+    pub const fn target(&self) -> &HostWithPort {
+        &self.target
+    }
+}
+
+impl core::fmt::Display for UnresolvedTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "named target was not resolved: {}", self.target)
+    }
+}
+
+impl core::error::Error for UnresolvedTarget {}
+
 /// Race connection attempts over a stream of candidate [`SocketAddr`]esses.
 ///
 /// Pulls candidates from `candidates` in order (e.g. happy-eyeballs order from a

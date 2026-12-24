@@ -1,0 +1,123 @@
+fn routes() -> HttpService {
+    http.router()
+        .get("/health", http.status(204))
+}
+
+filtermap handle_request(req: Request) {
+    if req.uri().has_path_prefix("/internal") {
+        reject http.response(403)
+    }
+
+    accept req.header("x-gateway", "rama")
+}
+
+fn handle_response(res: Response) -> Response {
+    res.header("x-origin", "edge")
+}
+
+fn filtered() -> HttpService {
+    routes().layers([http.middleware()])
+}
+
+fn forward(target: String) -> TcpPool {
+    tcp.pool([target])
+}
+
+fn rotating(targets: List[String]) -> TcpPool {
+    tcp.pool(targets)
+}
+
+fn least(targets: List[String]) -> TcpPool {
+    tcp.pool(targets).balance_policy(net.least_connections())
+}
+
+fn affinity(targets: List[String]) -> TcpPool {
+    tcp.pool(targets).balance_policy(net.client_ip_hash())
+}
+
+filtermap pass(req: Request) {
+    // Keep the rejection type identical to the real hook.
+    if false {
+        reject http.response(403)
+    }
+
+    accept req
+}
+
+filtermap inspect_path(req: Request) {
+    if req.uri().has_path_prefix("/internal") {
+        reject http.response(403)
+    }
+
+    accept req
+}
+
+filtermap edit_request(req: Request) {
+    // Keep the rejection type identical to the real hook.
+    if false {
+        reject http.response(403)
+    }
+
+    accept req.header("x-gateway", "rama")
+}
+
+fn unchanged(res: Response) -> Response {
+    res
+}
+
+const EDGE: String = "edge";
+
+const ORIGIN: String = "x-origin";
+
+const RAMA: String = "rama";
+
+const GATEWAY: String = "x-gateway";
+
+const INTERNAL: String = "/internal";
+
+filtermap prepared_request(req: Request) {
+    if req.uri().has_path_prefix(INTERNAL) {
+        reject http.response(403)
+    }
+
+    accept req.header(GATEWAY, RAMA)
+}
+
+fn prepared_response(res: Response) -> Response {
+    res.header(ORIGIN, EDGE)
+}
+
+const REQUEST_HEADER: Header = http.header(GATEWAY, RAMA);
+
+const RESPONSE_HEADER: Header = http.header(ORIGIN, EDGE);
+
+filtermap typed_request(req: Request) {
+    if req.uri().has_path_prefix(INTERNAL) {
+        reject http.response(403)
+    }
+
+    accept req.set_header(REQUEST_HEADER)
+}
+
+fn typed_response(res: Response) -> Response {
+    res.set_header(RESPONSE_HEADER)
+}
+
+fn fingerprint(req: Request) -> Response {
+    match req.ja4h() {
+        Some(value) => http.text(value),
+        None => http.response(400),
+    }
+}
+
+fn limited() -> HttpService {
+    let quota = net.rate(1000000000, time.seconds(1));
+
+    routes().layers([http.rate_limit_per_client(quota)])
+}
+
+fn shaped() -> HttpService {
+    let budget = net.bandwidth(1000000000, time.seconds(1));
+
+    bench.echo().layers([http.upload(budget)])
+}

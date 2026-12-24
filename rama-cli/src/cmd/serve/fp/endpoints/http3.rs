@@ -2,10 +2,6 @@ use std::{slice, str};
 
 use itertools::Itertools as _;
 use rama::{
-    cli::service::wire_names::{
-        h3_error_name, h3_frame_type_name, h3_setting_name, h3_stream_type_name, quic_frame_name,
-        quic_version_name, transport_parameter_name,
-    },
     http::{
         proto::h3::observation::{
             FieldRepresentation, ObservationCompleteness, ObservedControlFrame,
@@ -24,6 +20,10 @@ use rama::{
         coding::Codec as _,
         profile::PaddingPlacement,
         transport_parameters::TransportParameterId,
+    },
+    serve::service::wire_names::{
+        h3_error_name, h3_frame_type_name, h3_setting_name, h3_stream_type_name, quic_frame_name,
+        quic_version_name, transport_parameter_name,
     },
     utils::fmt::hex as hex_bytes,
 };

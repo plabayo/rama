@@ -1,0 +1,18 @@
+fn main() {
+    let backends = [
+        "127.0.0.1:9001",
+        "127.0.0.1:9002"
+    ];
+
+    let orders = tcp.pool(backends)
+        .balance_policy(net.least_connections())
+        .http()
+        .health_check("/ready")
+        .reverse_proxy();
+
+    let app = http.router()
+        .get("/health", http.status(204))
+        .path_prefix("/orders", orders);
+
+    http.listen("127.0.0.1:8080").serve(app);
+}

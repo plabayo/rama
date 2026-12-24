@@ -1,10 +1,17 @@
 //! Response framing fields on HTTP/3 follow the rule HTTP/1.1 and HTTP/2 share.
 
-use rama_core::{bytes::Bytes, futures::stream, graceful::WeakScope, rt::spawn};
+use rama_core::{
+    bytes::{Bytes, BytesMut},
+    futures::stream,
+    graceful::WeakScope,
+    rt::spawn,
+};
 use rama_http::io::upgrade::handle_upgrade;
 use rama_http_types::{
     Body, Method, Request, Response, StatusCode,
     body::{Frame, SizeHint, StreamingBody, util::BodyExt},
+    header,
+    proto::h3::{Code, FrameHeader, FrameType},
 };
 use rama_net::uri::Uri;
 use std::{
@@ -14,7 +21,12 @@ use std::{
 };
 
 use super::{LIMIT, Pair};
-use crate::h3::{client, connection::Config, server};
+use crate::h3::{
+    client,
+    connection::Config,
+    qpack::{Encoder, EncoderConfig, ErrorScope},
+    server,
+};
 
 #[derive(Debug, Clone, Copy)]
 enum Payload {
@@ -351,6 +363,76 @@ async fn http3_request_content_length_follows_a_known_body() {
         pair.client.close(0u32, b"test complete");
         _ = client_driver.await.unwrap();
         _ = server_driver.await.unwrap();
+        pair.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Origins send `Content-Length: 0` on a `204`, which RFC 9110 §8.6 forbids. The frames are
+/// written by hand, as a server drops the field.
+#[tokio::test]
+async fn no_content_strips_zero_and_rejects_positive_lengths_and_data() {
+    tokio::time::timeout(LIMIT, async {
+        let pair = Pair::in_memory(None, None).await;
+        let (mut client, client_driver) = client::handshake::<Body, _>(
+            pair.client.clone(),
+            Config::default(),
+            WeakScope::detached(),
+        )
+        .unwrap();
+        let (_server, server_driver) =
+            server::handshake(pair.server.clone(), Config::default()).unwrap();
+        spawn(client_driver.run());
+        spawn(server_driver.run());
+        for (length, data) in [
+            (Some("0"), ""),
+            (Some("0"), "content"),
+            (None, "content"),
+            (Some("13"), ""),
+            (Some("7"), "content"),
+        ] {
+            let request = Request::builder()
+                .uri(Uri::from_static("https://localhost/"))
+                .body(Body::empty())
+                .unwrap();
+            let serve = async {
+                let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
+                recv.read_chunk(usize::MAX, true).await.unwrap().unwrap();
+                let mut fields = vec![(":status", "204")];
+                fields.extend(length.map(|length| ("content-length", length)));
+                let head = Encoder::before_peer_settings(EncoderConfig::default())
+                    .encode(u64::from(send.id()), fields)
+                    .unwrap();
+                let mut frames = BytesMut::new();
+                FrameHeader::new(FrameType::HEADERS, head.len() as u64)
+                    .encode(&mut frames)
+                    .unwrap();
+                frames.extend_from_slice(&head);
+                if !data.is_empty() {
+                    FrameHeader::new(FrameType::DATA, data.len() as u64)
+                        .encode(&mut frames)
+                        .unwrap();
+                    frames.extend_from_slice(data.as_bytes());
+                }
+                send.write_chunk(frames.freeze()).await.unwrap();
+                // Fails once the client stopped a stream it refused.
+                _ = send.finish();
+                (send, recv)
+            };
+            let (result, _streams) = tokio::join!(client.send_request(request), serve);
+            if length.is_some_and(|length| length != "0") {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{length:?} {data:?}");
+                assert_eq!(error.scope(), ErrorScope::Stream, "{length:?} {data:?}");
+                continue;
+            }
+            let response = result.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+            let body = response.into_body().collect().await;
+            assert_eq!(body.is_ok(), data.is_empty(), "{length:?} {data:?}");
+        }
         pair.close().await;
     })
     .await

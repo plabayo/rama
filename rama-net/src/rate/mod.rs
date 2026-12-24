@@ -6,6 +6,9 @@
 //! [`ClientIpRateKey`] — gets its own lazily-created bucket, stored in a
 //! bounded, idle-evicting cache.
 
+mod traffic;
+pub use traffic::{Bandwidth, Quota, Traffic, TrafficService};
+
 mod key;
 #[doc(inline)]
 pub use key::{ClientIpRateKey, InputToRateKey, RateKey};

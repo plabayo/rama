@@ -61,6 +61,8 @@ enum CliCommands {
     Resolve(cmd::resolve::ResolveCommand),
     Send(cmd::send::SendCommand),
     Serve(cmd::serve::ServeCommand),
+    /// Inspect or check local Rama scripts
+    Roto(cmd::serve::roto::Command),
     Probe(cmd::probe::ProbeCommand),
 }
 
@@ -174,6 +176,7 @@ async fn run(cmds: CliCommands) -> Result<(), BoxError> {
         CliCommands::Pac(cfg) => Box::pin(cmd::pac::run(cfg)).await,
         CliCommands::Resolve(cfg) => Box::pin(cmd::resolve::run(cfg)).await,
         CliCommands::Send(cfg) => Box::pin(cmd::send::run(cfg)).await,
+        CliCommands::Roto(cfg) => cmd::serve::roto::run(cfg).await,
         CliCommands::Serve(cfg) => Box::pin(cmd::serve::run(cfg)).await,
         CliCommands::Probe(cfg) => Box::pin(cmd::probe::run(cfg)).await,
     }

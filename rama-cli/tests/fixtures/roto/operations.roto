@@ -1,0 +1,13 @@
+fn main() {
+    let who = serve.ip_endpoint()
+        .layers([http.rate_limit(net.rate(1, time.seconds(1)))]);
+
+    let app = http.router()
+        .get("/ip", who)
+        .get("/release", http.file("public/test.txt"))
+        .post("/refresh", http.status(202))
+        .not_found(http.status(410))
+        .layers([http.allow_domains(net.domains(["localhost"]))]);
+
+    http.listen("127.0.0.1:8080").serve(app);
+}

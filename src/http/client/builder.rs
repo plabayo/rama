@@ -109,15 +109,16 @@ pub struct EasyHttpConnectorBuilder<C = (), S = (), D = (), F = ProxyMethodNotEn
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "quic"), derive(Copy, Default))]
 pub(super) struct HttpsDiscovery {
     #[cfg(feature = "quic")]
     pub(super) layer: HttpsServiceLayer<BoxDnsResolver>,
 }
 
+#[cfg(feature = "quic")]
 impl Default for HttpsDiscovery {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "quic")]
             layer: HttpsServiceLayer::new()
                 .with_resolver(BoxDnsResolver::new(GlobalDnsResolver::new())),
         }
@@ -546,18 +547,21 @@ impl<T, Q, F> EasyHttpConnectorBuilder<T, TransportStage<Q>, (), F> {
         self,
         resolver: R,
     ) -> EasyHttpConnectorBuilder<DnsConnector<T, R>, DnsStage<Q>, DnsConnectorLayer<R>, F> {
-        let builder = self.with_dns_address_resolver(resolver.clone());
+        #[cfg(not(feature = "quic"))]
+        {
+            self.with_dns_address_resolver(resolver)
+        }
+
         #[cfg(feature = "quic")]
-        let builder = {
-            let mut builder = builder;
+        {
+            let mut builder = self.with_dns_address_resolver(resolver.clone());
             builder.discovery.layer = builder
                 .discovery
                 .layer
                 .with_resolver(BoxDnsResolver::new(resolver))
                 .with_enabled(true);
             builder
-        };
-        builder
+        }
     }
 
     /// Add a custom address resolver to both the stream and built-in QUIC transports.

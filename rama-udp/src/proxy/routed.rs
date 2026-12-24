@@ -9,7 +9,10 @@ use crate::{
     DatagramSocketExt as _, SendDatagram, is_datagram_too_large,
 };
 use rama_core::{Service, extensions::ExtensionsRef, graceful::WeakScope, io::Bridge};
-use rama_net::address::SocketAddress;
+use rama_net::{
+    address::SocketAddress,
+    gate::{DatagramGates, GateDirection},
+};
 
 /// Route a shared socket pair, one logical packet at a time.
 ///
@@ -64,6 +67,52 @@ pub trait DatagramRouter: Send {
         listener: SocketAddress,
         payload: &'a [u8],
     ) -> Option<SendDatagram<'a>>;
+}
+
+/// Apply a client-facing admission budget to a datagram router. Drop excess
+/// packets immediately. Shared budgets provide an aggregate cap, without
+/// per-peer fairness. Charge only routed packets, excluding private framing.
+pub struct RateLimitedDatagramRouter<R, G> {
+    pub router: R,
+    pub gates: G,
+}
+
+impl<R: DatagramRouter, G: DatagramGates> DatagramRouter for RateLimitedDatagramRouter<R, G> {
+    fn max_ingress_payload(&self, meta: &DatagramMetadata) -> usize {
+        self.router.max_ingress_payload(meta)
+    }
+
+    fn max_egress_payload(&self, meta: &DatagramMetadata) -> usize {
+        self.router.max_egress_payload(meta)
+    }
+
+    fn accepts_reply(&self, peer: SocketAddress) -> bool {
+        self.router.accepts_reply(peer)
+    }
+
+    fn to_egress<'a>(
+        &'a mut self,
+        client: SocketAddress,
+        listener: SocketAddress,
+        payload: &'a [u8],
+    ) -> Option<SendDatagram<'a>> {
+        let packet = self.router.to_egress(client, listener, payload)?;
+        self.gates
+            .admit(GateDirection::Read, payload.len())
+            .then_some(packet)
+    }
+
+    fn to_ingress<'a>(
+        &'a mut self,
+        peer: SocketAddress,
+        listener: SocketAddress,
+        payload: &'a [u8],
+    ) -> Option<SendDatagram<'a>> {
+        let reply = self.router.to_ingress(peer, listener, payload)?;
+        self.gates
+            .admit(GateDirection::Write, reply.payload().len())
+            .then_some(reply)
+    }
 }
 
 /// A [Bridge::datagrams] socket pair with an exclusive routing policy.

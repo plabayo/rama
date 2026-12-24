@@ -78,6 +78,7 @@ members = [
     "rama-proxy",
     "rama-quic",
     "rama-quic-proto",
+    "rama-roto",
     "rama-socks5",
     "rama-tcp",
     "rama-tls",
@@ -156,6 +157,7 @@ http-range-header = "1.1.0"
 httparse = "1.10"
 idna = "1"
 indexmap = "2"
+inetnum = "0.1.1"
 ipnet = { version = "2.12", default-features = false }
 iri-string = "0.7"
 itertools = { version = "0.16", default-features = false }
@@ -177,6 +179,7 @@ mime_guess = { version = "2", default-features = false }
 moka = "0.12"
 ndk-context = "0.1"
 nom = "8.0.0"
+notify = "8.2"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "internal-logs"] }
 opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
@@ -230,6 +233,7 @@ rama-pac = { version = "0.6.0", path = "./rama-pac", default-features = false }
 rama-proxy = { version = "0.6.0", path = "./rama-proxy", default-features = false }
 rama-quic = { version = "0.6.0", path = "./rama-quic", default-features = false }
 rama-quic-proto = { version = "0.6.0", path = "./rama-quic-proto", default-features = false }
+rama-roto = { version = "0.6.0", path = "./rama-roto", default-features = false }
 rama-socks5 = { version = "0.6.0", path = "./rama-socks5", default-features = false }
 rama-tcp = { version = "0.6.0", path = "./rama-tcp", default-features = false }
 rama-tls = { version = "0.6.0", path = "./rama-tls", default-features = false }
@@ -252,6 +256,7 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-p
 regex = { version = "1.13", default-features = false }
 regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "meta", "perf", "std"] }
 ring = "0.17"
+roto = { version = "=0.14.0", default-features = false }
 rustc-hash = "2"
 rustls = { version = "0.23.49", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "^1"
@@ -267,6 +272,7 @@ serde_test = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 simdutf8 = "0.1.5"
+siphasher = "1.0"
 slab = "0.4"
 smallvec = { version = "1.16", default-features = false }
 smol_str = { version = "0.3", default-features = false }
@@ -437,6 +443,16 @@ fallible_impl_from = "warn"
 broken_intra_doc_links = "deny"
 
 [features]
+roto = [
+    "dep:rama-roto",
+    "dep:parking_lot",
+    "std",
+    "rama-tcp?/roto",
+    "rama-net?/roto",
+    "rama-http?/roto",
+    "rama-fastcgi?/roto",
+    "rama-tls-acme?/roto",
+]
 default = ["std"]
 std = [
     "dep:ahash",
@@ -490,14 +506,19 @@ aws-lc = ["rama-crypto?/aws-lc", "rama-tls-rustls?/aws-lc", "rama-quic?/aws-lc"]
 ring = ["rama-crypto?/ring", "rama-tls-rustls?/ring", "rama-quic?/ring"]
 rustls = ["native-certs", "dep:rama-tls-rustls", "rama-quic?/rustls"]
 boring = ["native-certs", "dep:rama-tls-boring", "rama-quic?/boring"]
-cli = [
+serve = [
     "std",
     "dep:base64",
     "dep:bytes",
+    "dep:parking_lot",
     "dep:serde",
     "dep:serde_json",
     "dep:tokio",
-    "http",
+    "http-backend",
+    "tcp",
+    "dns",
+    "ws",
+    "haproxy",
     "ua",
     "html",
 ]
@@ -541,13 +562,14 @@ js-disk-cache = ["js", "rama-js/disk-cache", "rama-pac?/js-disk-cache"]
 js-cranelift = ["js", "rama-js/cranelift", "rama-pac?/js-cranelift"]
 js-interpreter = ["js", "rama-js/interpreter", "rama-pac?/js-interpreter"]
 pac = ["js", "dns", "http", "dep:rama-pac", "rama-pac/http"]
-acme = ["crypto", "dep:rama-tls-acme", "aws-lc"]
+acme = ["dep:arc-swap", "crypto", "dep:rama-tls-acme", "aws-lc"]
 grpc = ["http", "dep:rama-grpc"]
 grpc-full = ["grpc", "http-full"]
 icap = ["dep:rama-icap"]
 ttrpc = ["dep:rama-ttrpc"]
 http = [
     "std",
+    "net",
     "dep:rama-http",
     "rama-icap?/http",
     "rama-tls?/http",
@@ -588,7 +610,7 @@ multipart = ["http", "rama-http?/multipart"]
 html = ["http", "rama-http?/html"]
 rss = ["http", "rama-http?/rss"]
 proxy = ["std", "dep:rama-proxy"]
-haproxy = ["std", "dep:rama-haproxy"]
+haproxy = ["rama-tcp?/haproxy", "std", "dep:rama-haproxy"]
 fastcgi = ["dep:rama-fastcgi", "rama-fastcgi?/transport", "tcp"]
 socks5 = ["std", "dep:pin-project-lite", "dep:rama-socks5", "udp", "tcp"]
 ua = [
@@ -647,8 +669,10 @@ dial9 = [
 
 [dependencies]
 ahash = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true, default-features = true }
 bytes = { workspace = true, features = ["std"], optional = true }
+parking_lot = { workspace = true, optional = true }
 pin-project-lite = { workspace = true, optional = true }
 rama-core = { workspace = true }
 rama-crypto = { workspace = true, optional = true, features = ["pki"] }
@@ -675,6 +699,7 @@ rama-pac = { workspace = true, optional = true }
 rama-proxy = { workspace = true, optional = true }
 rama-quic = { workspace = true, optional = true }
 rama-quic-proto = { workspace = true, optional = true }
+rama-roto = { workspace = true, optional = true }
 rama-socks5 = { workspace = true, optional = true }
 rama-tcp = { workspace = true, optional = true }
 rama-tls = { workspace = true, optional = true }
@@ -711,6 +736,7 @@ futures-channel = { workspace = true }
 h2-support = { path = "rama-http-core/tests/h2-support" }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
+rama-net = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -944,6 +970,11 @@ required-features = ["dns"]
 harness = false
 
 [[bench]]
+name = "ip_network_set"
+required-features = ["net"]
+harness = false
+
+[[bench]]
 name = "ip_geo_lookup"
 required-features = ["net", "mmap"]
 harness = false
@@ -1063,4 +1094,9 @@ harness = false
 [[bench]]
 name = "ws_read"
 required-features = ["ws"]
+harness = false
+
+[[bench]]
+name = "roto_stacks"
+required-features = ["http-backend", "net", "roto", "tcp"]
 harness = false

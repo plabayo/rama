@@ -1,0 +1,7 @@
+fn main() {
+    let app = http.router()
+        .get("/health", http.status(204))
+        .path_prefix("/app", http.status(202));
+
+    http.listen("127.0.0.1:8080").serve(app);
+}

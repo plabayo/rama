@@ -1,12 +1,12 @@
 //! Server-rendered navigation and form reports share the same connection view.
 
 use rama::{
-    cli::service::wire_names::quic_version_name,
     combinators::Either,
     error::BoxError,
     http::{Version, headers::SecFetchMode, protocols::html::*, request::Parts},
     net::{client_ip::client_ip, stream::SocketInfo},
     quic::QuicHandshakeParameters,
+    serve::service::wire_names::quic_version_name,
     tls::{ProtocolVersion, client::NegotiatedTlsParameters},
 };
 
@@ -93,7 +93,7 @@ pub(super) async fn sections(
             )],
         }])),
     };
-    let geo_comment = rama::cli::service::geo::geo_attribution_html_comment(
+    let geo_comment = rama::serve::service::geo::geo_attribution_html_comment(
         &state
             .geo_db
             .as_ref()

@@ -1,0 +1,23 @@
+fn main() {
+    let issuer = acme.issuer("https://ca.example/directory", "state")
+        .contact("mailto:operations@example.org")
+        .accept_terms();
+
+    let web = issuer.http01(["example.org", "www.example.org"]);
+
+    http.listen("127.0.0.1:8080").serve(web.challenges());
+
+    http.listen("127.0.0.1:8443")
+        .tls_managed(web)
+        .serve(http.status(200));
+
+    http.listen("[::1]:8443")
+        .tls_managed(web)
+        .serve(http.status(200));
+
+    let api = issuer.tls_alpn01(["api.example.org"]);
+
+    http.listen("127.0.0.1:9443")
+        .tls_managed(api)
+        .serve(http.status(204));
+}

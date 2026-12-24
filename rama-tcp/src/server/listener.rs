@@ -356,6 +356,9 @@ impl TcpListener {
 
         loop {
             tokio::select! {
+                // Leave queued connections for a ready successor.
+                biased;
+
                 _ = cancelled_fut.as_mut() => {
                     tracing::trace!("signal received: initiate graceful shutdown");
                     break;

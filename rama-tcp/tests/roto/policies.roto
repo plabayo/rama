@@ -1,0 +1,12 @@
+fn main() {
+    let targets = ["127.0.0.1:8081", "127.0.0.1:8082"];
+
+    let api = tcp.pool(targets)
+        .balance_policy(net.least_connections());
+
+    let web = tcp.pool(targets)
+        .balance_policy(net.client_ip_hash());
+
+    tcp.listen("127.0.0.1:9001").serve(api);
+    tcp.listen("127.0.0.1:9002").serve(web);
+}

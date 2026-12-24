@@ -59,9 +59,9 @@ pub(super) fn service(ca_pem: Vec<u8>) -> PortalService {
         .with_get("/assets/style.css", Css(STYLE_CSS))
         .with_get("/assets/rama-logo.svg", logo);
     let router = rama::http::layer::error_handling::ErrorHandler::new(router);
-    let csp = rama::cli::service::http_security::rama_html_csp();
-    let inner =
-        rama::cli::service::http_security::defence_in_depth_layer(csp).into_layer(Arc::new(router));
+    let csp = rama::serve::service::http_security::rama_html_csp();
+    let inner = rama::serve::service::http_security::defence_in_depth_layer(csp)
+        .into_layer(Arc::new(router));
     PortalService {
         inner: BoxService::new(inner),
     }

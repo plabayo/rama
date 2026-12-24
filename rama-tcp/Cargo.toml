@@ -26,6 +26,8 @@ targets = [
 ]
 
 [features]
+roto = ["dep:rama-roto", "rama-net/roto"]
+haproxy = ["dep:rama-haproxy"]
 default = []
 # Optional [dial9] runtime telemetry support.
 #
@@ -40,7 +42,9 @@ parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 rama-core = { workspace = true, features = ["std"] }
 rama-crypto = { workspace = true, features = ["hmac"] }
+rama-haproxy = { workspace = true, optional = true }
 rama-net = { workspace = true, features = ["std"] }
+rama-roto = { workspace = true, optional = true }
 rama-utils = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 slab = { workspace = true }
@@ -58,3 +62,7 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "roto"
+path = "tests/roto/mod.rs"

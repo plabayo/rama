@@ -71,7 +71,7 @@ mod private {
 
     use rama_core::Service;
     use rama_core::extensions::ExtensionsRef;
-    use rama_core::graceful::Scope;
+    use rama_core::graceful::{Cause, Scope};
     use rama_core::io::Io;
     use rama_core::telemetry::tracing;
     use rama_http::service::web::response::IntoResponse;
@@ -79,7 +79,7 @@ mod private {
     use rama_http_types::Request;
 
     use std::convert::Infallible;
-    use std::pin::pin;
+    use std::{pin::pin, task::Poll};
     use tokio::{select, sync::oneshot};
 
     pub trait Sealed {
@@ -97,10 +97,29 @@ mod private {
 
     /// Serves until the graceful phase, drains, and drops the connection at the hard phase.
     macro_rules! serve_scoped {
-        ($conn:ident, $scope:ident, $map:ident) => {{
+        ($conn:ident, $scope:ident, $map:ident, $waiting:expr) => {{
             select! {
                 () = $scope.cancelled() => {
                     tracing::trace!("graceful phase: draining the connection");
+                    // An accepted socket belongs to the old worker even if it is
+                    // still detecting the protocol. Keep the original header
+                    // timeout and scope deadline. Idle keep-alives skip this wait.
+                    if matches!($scope.cause(), Some(Cause::Handoff)) && $waiting {
+                        let first = std::future::poll_fn(|cx| {
+                            match $conn.as_mut().poll(cx) {
+                                Poll::Ready(result) => Poll::Ready(Some(result)),
+                                Poll::Pending if !$waiting => Poll::Ready(None),
+                                Poll::Pending => Poll::Pending,
+                            }
+                        });
+                        select! {
+                            biased;
+                            () = $scope.aborted() => return Ok(()),
+                            result = first => if let Some(result) = result {
+                                return $map(result);
+                            },
+                        }
+                    }
                     $conn.as_mut().graceful_shutdown();
                 }
                 result = $conn.as_mut() => {
@@ -154,7 +173,12 @@ mod private {
                         .with_upgrades()
                         .with_upgrade_guard(guard)
                 );
-                serve_scoped!(conn, scope, map_http_core_result)
+                serve_scoped!(
+                    conn,
+                    scope,
+                    map_http_core_result,
+                    conn.awaiting_first_request()
+                )
             })
             .await;
             upgrade_closed(released, &scope).await;
@@ -178,7 +202,9 @@ mod private {
             let service = RamaHttpService::new(service);
             let stream = Box::pin(io);
             let mut conn = pin!(self.serve_connection(stream, service));
-            serve_scoped!(conn, scope, map_http_core_result)
+            // HTTP/2 announces the last admitted stream through GOAWAY.
+            // There is no single initial HTTP/1 head to wait for here.
+            serve_scoped!(conn, scope, map_http_core_result, false)
         }
     }
 
@@ -205,7 +231,12 @@ mod private {
                     self.serve_connection_with_upgrades(stream, service)
                         .with_upgrade_guard(guard)
                 );
-                serve_scoped!(conn, scope, map_boxed_http_core_result)
+                serve_scoped!(
+                    conn,
+                    scope,
+                    map_boxed_http_core_result,
+                    conn.awaiting_first_request()
+                )
             })
             .await;
             upgrade_closed(released, &scope).await;

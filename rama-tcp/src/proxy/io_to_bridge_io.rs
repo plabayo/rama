@@ -104,6 +104,15 @@ pub struct IoToProxyBridgeIoLayer<C = TcpConnector> {
     address_provider: AddressProvider,
 }
 
+impl From<ConnectorTarget> for IoToProxyBridgeIoLayer {
+    fn from(target: ConnectorTarget) -> Self {
+        match target {
+            ConnectorTarget::Authority(authority) => Self::new(authority),
+            ConnectorTarget::Socket(address) => Self::new_socket_address(address),
+        }
+    }
+}
+
 impl IoToProxyBridgeIoLayer {
     #[inline(always)]
     /// Creates a new [`IoToProxyBridgeIoLayer`],

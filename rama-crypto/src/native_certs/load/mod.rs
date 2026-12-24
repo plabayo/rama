@@ -8,7 +8,7 @@ use super::{
 };
 use crate::pki_types::pem::{self, PemObject as _};
 use rama_core::{
-    error::{BoxError, BoxErrorExt as _, ErrorContext as _},
+    error::{BoxError, ErrorContext as _},
     telemetry::tracing::debug,
 };
 use std::{
@@ -212,14 +212,7 @@ fn checked_load(
 }
 
 fn validate_anchor(cert: &CertificateDer<'static>) -> Result<(), BoxError> {
-    let (rest, _) =
-        x509_parser::parse_x509_certificate(cert).context("parse native trust certificate")?;
-    if !rest.is_empty() {
-        return Err(BoxError::from_static_str(
-            "unexpected trailing bytes in native trust certificate",
-        ));
-    }
-    Ok(())
+    crate::cert::validate_certificate_der(cert).context("parse native trust certificate")
 }
 
 #[cfg(all(test, unix))]

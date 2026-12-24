@@ -48,6 +48,35 @@ impl<S> ThrottledIo<S> {
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// Replace only the read budget, preserving the opposite direction.
+        pub fn read_budget(mut self, budget: Option<ThrottleBudget>) -> Self {
+            self.read = budget;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Replace only the write budget, preserving the opposite direction.
+        pub fn write_budget(mut self, budget: Option<ThrottleBudget>) -> Self {
+            self.write = budget;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Install independent direction budgets with their own grant quanta.
+        pub fn budgets(
+            mut self,
+            read: Option<ThrottleBudget>,
+            write: Option<ThrottleBudget>,
+        ) -> Self {
+            self.read = read;
+            self.write = write;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Throttle the read (ingress) direction with the given
         /// [`ThrottleMode`], or disable it with `None`.
         ///

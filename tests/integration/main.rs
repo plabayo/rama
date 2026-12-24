@@ -58,6 +58,9 @@ mod acme_ip_identifier;
 #[cfg(all(feature = "dns", feature = "tcp"))]
 mod localhost;
 
+#[cfg(all(feature = "dns", feature = "udp"))]
+mod udp_connector;
+
 #[cfg(all(feature = "boring", feature = "tcp"))]
 mod posted_recv_tls;
 

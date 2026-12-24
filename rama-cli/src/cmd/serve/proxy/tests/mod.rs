@@ -60,9 +60,34 @@ use super::*;
 const TEST_ICAP_SERVICE_TAG: ServiceTag = ServiceTag::from_static("rama-proxy-test");
 
 #[derive(Debug, Parser)]
-pub(super) struct TestCli {
+struct ParsedCommand {
     #[command(flatten)]
     pub(super) proxy: CliCommandProxy,
+}
+
+#[derive(Debug)]
+pub(super) struct TestCli {
+    pub(super) proxy: Proxy,
+}
+
+impl TestCli {
+    fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        ParsedCommand::try_parse_from(args).map(|cli| Self {
+            proxy: cli.proxy.into(),
+        })
+    }
+
+    pub(super) fn parse_from<I, T>(args: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        Self::try_parse_from(args).unwrap()
+    }
 }
 
 impl ProxyClientConfig {
@@ -102,7 +127,7 @@ pub(super) fn loopback_bind_address() -> std::net::SocketAddr {
 
 pub(super) async fn start_proxy(
     scope: &Scope,
-    cfg: CliCommandProxy,
+    cfg: Proxy,
 ) -> (std::net::SocketAddr, Option<std::net::SocketAddr>) {
     let (addresses, inspector) =
         run_with_dashboard_token(scope.clone_weak(), Http3Endpoints::default(), cfg, None)

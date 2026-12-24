@@ -1,26 +1,26 @@
 //! rama ip service
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, sync::Arc};
 
 use clap::Args;
+use rama::http::server::{HttpVersions, TcpHttpVersion};
 use rama::{
     Service,
-    cli::{ForwardKind, service::ip::IpServiceBuilder},
-    error::{BoxError, BoxErrorExt as _, ErrorContext},
+    error::{BoxError, ErrorContext},
     graceful::WeakScope,
     net::{
         address::{SocketAddress, ip::geo::IpGeoDb},
         tls::ApplicationProtocol,
     },
+    serve::ForwardKind,
     tcp::{TcpStream, server::TcpListener},
     telemetry::tracing,
 };
+use std::time::Duration;
 
 use crate::utils::{
     connection::ConnectionGraceArgs,
-    http::{HttpVersions, TcpHttpVersion},
     http3::{Http3Args, Http3Endpoints, HttpListeners},
-    rate::opt_per_sec,
     tls::try_new_server_config,
 };
 
@@ -37,7 +37,7 @@ pub struct CliCommandIp {
     /// (0 = no limit)
     concurrent: usize,
 
-    #[arg(long, short = 't', default_value = "300")]
+    #[arg(value_name = "SECONDS", long, short = 't', default_value = "300")]
     /// the age in seconds at which each connection starts draining, give or take a tenth;
     /// it is dropped `--timeout-grace` later (0 = no limit)
     timeout: u64,
@@ -92,22 +92,51 @@ pub struct CliCommandIp {
     http3: Http3Args,
 }
 
+use rama::serve::ConnectionLimits;
+use rama::serve::service::ip::{IpServiceBuilder, mode};
+use rama::serve::service::roto::startup::{ClientIp, HttpBind, Listener};
+
+impl TryFrom<CliCommandIp> for Listener<ClientIp> {
+    type Error = BoxError;
+
+    fn try_from(args: CliCommandIp) -> Result<Self, BoxError> {
+        let limits = ConnectionLimits::default()
+            .with_concurrent(args.concurrent)
+            .with_timeout(Duration::from_secs(args.timeout))
+            .with_connection_grace(args.connection_grace.grace())
+            .with_rate(args.rate)
+            .with_throttle(args.throttle);
+        ClientIp::listener(
+            args.bind,
+            limits,
+            HttpBind::new(args.http_version, args.http3.into()),
+            args.transport,
+            args.secure,
+            args.forward,
+        )
+    }
+}
+
 /// run the rama ip service
 pub async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
-    cfg: CliCommandIp,
+    cfg: Listener<ClientIp>,
 ) -> Result<(), BoxError> {
     // opt-in IP geolocation, configured via the RAMA_IP_GEO_DB env var
     let geo_db = crate::utils::geo::load_geo_db_from_env();
 
-    if cfg.transport {
-        return run_transport(scope, cfg, geo_db).await;
-    }
+    let secure = cfg.is_secure();
+    let (address, service) = cfg.into_parts();
+    let (bind, builder) = match service {
+        ClientIp::Tcp { builder } => {
+            return run_transport(scope, address, secure, builder, geo_db).await;
+        }
+        ClientIp::Http { bind, builder } => (bind, builder),
+    };
 
-    let tcp_version = cfg.http_version.tcp();
-    let maybe_tls_server_config = cfg
-        .secure
+    let tcp_version = bind.versions().tcp();
+    let maybe_tls_server_config = secure
         .then(|| {
             try_new_server_config(
                 Some(match tcp_version {
@@ -122,24 +151,18 @@ pub async fn run(
         })
         .transpose()?;
 
-    tracing::info!("starting ip service: bind interface = {}", cfg.bind);
+    tracing::info!("starting ip service: bind interface = {}", address);
     let listeners = HttpListeners::bind(
         scope.clone(),
-        cfg.bind,
-        cfg.http_version,
+        address,
+        bind.versions(),
         maybe_tls_server_config.as_ref(),
-        &cfg.http3,
+        &bind.http3(),
     )
     .await
     .context("bind ip service")?;
 
-    let (tcp_service, http3_service) = IpServiceBuilder::http()
-        .with_concurrent(cfg.concurrent)
-        .maybe_with_rate_limit(opt_per_sec(Some(cfg.rate)))
-        .maybe_with_throttle(opt_per_sec(Some(cfg.throttle)))
-        .with_timeout(Duration::from_secs(cfg.timeout))
-        .with_timeout_grace(cfg.connection_grace.grace())
-        .maybe_with_forward(cfg.forward)
+    let (tcp_service, http3_service) = builder
         .maybe_with_geo_db(geo_db)
         .maybe_with_tls_server_config(maybe_tls_server_config)
         .maybe_with_http_version(tcp_version.and_then(Into::into))
@@ -151,7 +174,7 @@ pub async fn run(
         http3_endpoints.serve(&scope, "ip", endpoint, Arc::new(http3_service))?;
     }
     if let Some(tcp_listener) = listeners.tcp {
-        serve_tcp(&scope, cfg.bind, tcp_listener, tcp_service)?;
+        serve_tcp(&scope, address, tcp_listener, tcp_service)?;
     }
 
     Ok(())
@@ -159,37 +182,26 @@ pub async fn run(
 
 async fn run_transport(
     scope: WeakScope,
-    cfg: CliCommandIp,
+    address: SocketAddress,
+    secure: bool,
+    builder: IpServiceBuilder<mode::Transport>,
     geo_db: Option<Arc<IpGeoDb>>,
 ) -> Result<(), BoxError> {
-    if cfg.http_version != HttpVersions::AUTO || cfg.http3.requested() {
-        return Err(BoxError::from_static_str(
-            "http version selection is only possible in http mode",
-        ));
-    }
-    let maybe_tls_server_config = cfg
-        .secure
+    let maybe_tls_server_config = secure
         .then(|| try_new_server_config(None, scope.clone()))
         .transpose()?;
 
-    let tcp_service = IpServiceBuilder::tcp()
-        .with_concurrent(cfg.concurrent)
-        .maybe_with_rate_limit(opt_per_sec(Some(cfg.rate)))
-        .maybe_with_throttle(opt_per_sec(Some(cfg.throttle)))
-        .with_timeout(Duration::from_secs(cfg.timeout))
-        .with_timeout_grace(cfg.connection_grace.grace())
-        .maybe_with_forward(cfg.forward)
+    let tcp_service = builder
         .maybe_with_geo_db(geo_db)
         .maybe_with_tls_server_config(maybe_tls_server_config)
         .build(scope.clone())
         .context("build ip TCP service")?;
 
-    tracing::info!("starting ip service: bind interface = {}", cfg.bind);
-    let tcp_listener = TcpListener::build(scope.clone())
-        .bind_address(cfg.bind)
+    tracing::info!("starting ip service: bind interface = {}", address);
+    let tcp_listener = crate::cmd::serve::startup::bind(address, scope.clone())
         .await
         .context("bind ip service")?;
-    serve_tcp(&scope, cfg.bind, tcp_listener, tcp_service)
+    serve_tcp(&scope, address, tcp_listener, tcp_service)
 }
 
 fn serve_tcp(
@@ -202,7 +214,7 @@ fn serve_tcp(
         .local_addr()
         .context("get local addr of tcp listener")?;
 
-    scope.try_hold()?.into_spawn_task(async move {
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, async move {
         tracing::info!(
             network.local.address = %bind_address.ip(),
             network.local.port = %bind_address.port(),
@@ -210,7 +222,7 @@ fn serve_tcp(
         );
 
         tcp_listener.serve(Arc::new(tcp_service)).await;
-    });
+    })?;
 
     Ok(())
 }

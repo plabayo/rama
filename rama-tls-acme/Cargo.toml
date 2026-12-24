@@ -20,19 +20,31 @@ rustdoc-args = ["--cfg", "docsrs"]
 # native C deps can't cross-compile in the docs.rs builder; linux-only docs
 targets = ["x86_64-unknown-linux-gnu"]
 
+[features]
+roto = ["dep:rama-roto", "dep:rama-tls", "rama-http/roto"]
+
 [dependencies]
+arc-swap = { workspace = true }
 base64 = { workspace = true, default-features = true }
+jiff = { workspace = true }
 parking_lot = { workspace = true }
+quick-xml = { workspace = true, features = ["serialize"] }
 rama-core = { workspace = true, features = ["std"] }
 rama-crypto = { workspace = true, features = ["aws-lc"] }
+rama-dns = { workspace = true }
 rama-http = { workspace = true }
 rama-net = { workspace = true, features = ["std"] }
+rama-roto = { workspace = true, optional = true }
+rama-tls = { workspace = true, optional = true }
 rama-utils = { workspace = true, features = ["std"] }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["time", "macros"] }
+tokio = { workspace = true, features = ["time", "macros", "rt", "sync"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
+time = { workspace = true }
 
 [lints]
 workspace = true

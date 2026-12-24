@@ -30,17 +30,33 @@ pub fn ensure_certificate_public_key_matches(
     certificate: &CertificateDer<'_>,
     public_key: &SubjectPublicKeyInfoDer<'_>,
 ) -> Result<(), BoxError> {
-    let (remaining, certificate) = X509Certificate::from_der(certificate)
+    let certificate = parse_certificate_der(certificate)
         .context("parse certificate for public key comparison")?;
-    if !remaining.is_empty() {
-        return Err(BoxError::from_static_str("trailing data after certificate"));
-    }
     if certificate.public_key().raw != public_key.as_ref() {
         return Err(BoxError::from_static_str(
             "certificate and private key do not match",
         ));
     }
     Ok(())
+}
+
+fn parse_certificate_der(der: &[u8]) -> Result<X509Certificate<'_>, BoxError> {
+    let (remaining, certificate) = X509Certificate::from_der(der).context("parse certificate")?;
+    if !remaining.is_empty() {
+        return Err(BoxError::from_static_str("trailing data after certificate"));
+    }
+    Ok(certificate)
+}
+
+/// Check the encoding of a single X.509 certificate, including trailing bytes.
+/// This does not establish trust, verify the signature or check the validity dates.
+pub fn validate_certificate_der(der: &[u8]) -> Result<(), BoxError> {
+    parse_certificate_der(der).map(drop)
+}
+
+/// Return the X.509 expiry as Unix seconds after parsing one complete DER certificate.
+pub fn certificate_expiry(der: &[u8]) -> Result<i64, BoxError> {
+    Ok(parse_certificate_der(der)?.validity().not_after.timestamp())
 }
 
 /// Check an authenticated restored X.509 credential's validity, or accept a complete raw public key.

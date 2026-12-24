@@ -964,6 +964,16 @@ mod tests {
                 ],
                 1,
             ),
+            // A raw @ before the delimiter is escaped on the first hop.
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "custom"),
+                    (authority, "a@b%40c@example.com"),
+                    (path, "/"),
+                ],
+                2,
+            ),
             // Accepted, dropping userinfo: the HTTP family, ws/wss included, never carries it.
             (
                 &[

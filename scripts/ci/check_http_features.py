@@ -10,8 +10,8 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-# `rama::cli::service` over TCP and HTTP. Without `quic` it has no HTTP/3 service.
-CLI_SERVICES = "cli,http-backend,ws,tcp,dns,net,haproxy"
+# `rama::serve::service` over TCP and HTTP. Without `quic` it has no HTTP/3 service.
+SERVE_SERVICES = "serve"
 TLS_FREE = "http-backend,tcp,dns,test-utils"
 
 
@@ -76,10 +76,10 @@ def main():
     # Both sides of the `quic` feature must build and keep their behavior.
     for quic in ("", ",quic"):
         cargo("check", "-p", "rama", "--lib", "--features", f"masque,http-backend{quic}")
-        cargo("check", "-p", "rama", "--features", f"{CLI_SERVICES}{quic}")
+        cargo("check", "-p", "rama", "--features", f"{SERVE_SERVICES}{quic}")
         cargo(
             "test", "-p", "rama", "--lib",
-            "--features", f"{CLI_SERVICES},test-utils{quic}", "cli::service",
+            "--features", f"{SERVE_SERVICES},test-utils{quic}", "serve::service",
         )
         cargo("check", "-p", "rama", "--lib", "--tests", "--features", f"{TLS_FREE}{quic}")
         cargo("check", "-p", "rama", "--tests", "--features", f"{TLS_FREE},boring{quic}")
@@ -116,7 +116,7 @@ def main():
     # Classification and embedded datasets are separate, explicit selections.
     check("rama", "http-full,boring,ua", ua=True)
     check("rama", "http-full,boring,ua-embed-profiles", ua=True, embedded=True)
-    check("rama", "cli", ua=True)
+    check("rama", "serve", ua=True)
 
 
 if __name__ == "__main__":

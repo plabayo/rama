@@ -63,3 +63,6 @@ pub mod __macro_dep {
 
 #[cfg(feature = "inspect")]
 pub mod inspect;
+
+#[cfg(feature = "roto")]
+pub mod roto;

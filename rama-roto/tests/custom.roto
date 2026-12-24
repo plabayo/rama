@@ -1,0 +1,4 @@
+fn total() -> Counter {
+    let last = app.seventh(1, 2, 3, 4, 5, 6, 7);
+    app.counter(last).add([app.counter(15), app.counter(20)])
+}

@@ -18,8 +18,8 @@ use rama::{
     },
     layer::{AddInputExtensionLayer, MapInputLayer},
     net::{
-        address::SocketAddress, mode::DnsResolveIpMode, tls::ApplicationProtocol, uri::Uri,
-        user::credentials::basic,
+        address::SocketAddress, mode::DnsResolveIpMode, socket::bind_shared_port,
+        tls::ApplicationProtocol, uri::Uri, user::credentials::basic,
     },
     proxy::masque::connect_udp::{ConnectUdpService, DestinationScopePolicy, OUTER_INITIAL_MTU},
     quic::{
@@ -772,9 +772,13 @@ async fn default_h3_discovery_falls_back_through_the_configured_proxy() -> TestR
     let fixture = Fixture::new().await?;
     let origin = Server::start(fixture.auth.clone(), Version::HTTP_2).await?;
     // Observe both transports: even a failed direct dial must be caught.
-    let alternative =
-        TokioTcpListener::bind(SocketAddr::from(SocketAddress::local_ipv4(0))).await?;
-    let alternative_udp = UdpSocket::bind(alternative.local_addr()?).await?;
+    let (alternative, alternative_udp) =
+        bind_shared_port(SocketAddress::local_ipv4(0), async |address| {
+            let tcp = TokioTcpListener::bind(address.into_std()).await?;
+            let udp = UdpSocket::bind(address.into_std()).await?;
+            Ok((tcp, udp))
+        })
+        .await?;
     origin.reply(Reply::redirect(Some(alternative.local_addr()?)));
 
     let proxy = TokioTcpListener::bind(SocketAddr::from(SocketAddress::local_ipv4(0))).await?;

@@ -39,6 +39,9 @@ pub mod cert;
 #[cfg_attr(docsrs, doc(cfg(feature = "aws-lc")))]
 pub mod jose;
 
+#[cfg(any(feature = "aws-lc", feature = "ring", feature = "boring"))]
+pub mod record;
+
 #[cfg(feature = "hmac")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hmac")))]
 pub mod hmac;

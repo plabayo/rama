@@ -50,6 +50,7 @@ and [`rt::blocking`] provide a blocking boundary around an async stack.
 | [`ua`] | User-Agent parsing, profiles, and emulation |
 | [`inspect`] | Protocol-independent inspection, interception and capture storage |
 | [`json`] | Streaming JSON tokenizer, JSONPath selection and rewriting |
+| [`roto`] | Typed service and middleware scripting ([Roto reference](https://ramaproxy.org/docs/roto/)) |
 | [`js`] | Embedded JavaScript runtime and Proxy Auto-Configuration (PAC) support via [`js::pac`] |
 | [`telemetry`] | Tracing spans, OpenTelemetry metrics, and dial9 recordings of runtime and protocol activity |
 | [`utils`] | Utilities, including Tower compatibility |

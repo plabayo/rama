@@ -162,8 +162,11 @@ These examples show how to set up Rama's transport services
 and connect them to the rest of the stack.
 
 - TCP:
-  - [/examples/src/tcp_listener_fd_passing.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_listener_fd_passing.rs):
-    FD passing via SCM_RIGHTS for zero-downtime restarts (Unix-only)
+  - [/examples/src/tcp_graceful_handoff.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_graceful_handoff.rs)
+    shows how a Unix server keeps accepting after a failed replacement and drains
+    existing connections once the next worker is ready.
+  - [/examples/src/tcp_listener_fd_passing.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_listener_fd_passing.rs)
+    passes a bound listener to a worker over a Unix socket using `SCM_RIGHTS`.
   - [/examples/src/tcp_listener_hello.rs](https://github.com/plabayo/rama/blob/main/examples/src/tcp_listener_hello.rs):
     minimal tcp listener example
 - QUIC:

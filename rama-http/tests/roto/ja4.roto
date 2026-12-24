@@ -1,0 +1,23 @@
+fn fingerprint(req: Request) -> Response {
+    match req.ja4() {
+        Some(value) => http.text(value),
+        None => http.response(204),
+    }
+}
+
+filtermap passthrough(req: Request) {
+    if req.method() == "TRACE" {
+        reject http.response(405)
+    }
+    accept req
+}
+
+fn server(res: Response) -> Response {
+    match res.ja3s() {
+        Some(legacy) => match res.ja4s() {
+            Some(modern) => res.header("x-ja3s", legacy).header("x-ja4s", modern),
+            None => http.response(501),
+        },
+        None => res,
+    }
+}

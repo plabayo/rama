@@ -233,6 +233,7 @@ Rama crates in this repository:
 - [`rama-http-types`](https://crates.io/crates/rama-http-types): http types and utilities
 - [`rama-http-headers`](https://crates.io/crates/rama-http-headers): typed http headers
 - [`rama-json`](https://crates.io/crates/rama-json): streaming JSON tokenizer, JSONPath selection, and rewriting utilities
+- [`rama-roto`](https://crates.io/crates/rama-roto): typed roto scripting for services and middleware
 - [`rama-js`](https://crates.io/crates/rama-js): embedded javascript execution
 - [`rama-pac`](https://crates.io/crates/rama-pac): proxy auto-configuration (PAC) support
 - [`rama-grpc`](https://crates.io/crates/rama-grpc): gRPC support for rama

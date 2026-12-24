@@ -20,6 +20,11 @@ allow = [
     "NCSA",
 ]
 
+# Filesystem events for WatchedFile. Review the license again on upgrade.
+[[licenses.exceptions]]
+crate = "notify@8.2.0"
+allow = ["CC0-1.0"]
+
 [bans]
 multiple-versions = "warn"
 highlight = "all"

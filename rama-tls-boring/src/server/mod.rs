@@ -10,6 +10,8 @@
 //!   Spawns a mini handmade http server, as well as a TLS termination proxy, forwarding the
 //!   plain text stream to the first.
 
+pub mod pem;
+
 mod acceptor_data;
 pub(crate) use acceptor_data::select_alpn_by_server_preference;
 #[doc(inline)]

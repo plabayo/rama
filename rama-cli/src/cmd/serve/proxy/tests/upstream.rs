@@ -9,9 +9,9 @@ fn upstream_forward_proxy_options_are_explicit() {
         "--no-upstream-proxy-forward-auth",
         "--upstream-proxy-tunnel",
     ]);
-    assert!(cli.proxy.no_upstream_proxy_forward_auth);
-    assert!(cli.proxy.upstream_proxy_tunnel);
-    assert!(cli.proxy.upstream_proxy.is_some());
+    assert!(cli.proxy.no_upstream_proxy_forward_auth());
+    assert!(cli.proxy.upstream_proxy_tunnel());
+    assert!(cli.proxy.upstream_proxy().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

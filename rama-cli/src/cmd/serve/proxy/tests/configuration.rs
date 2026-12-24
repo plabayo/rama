@@ -1,6 +1,6 @@
 use rama::{
     http::Method,
-    net::{Protocol, address::Domain},
+    net::{Protocol, address::Domain, address::ProxyProtocolKind},
 };
 
 use super::*;
@@ -10,11 +10,11 @@ fn inspector_export_concurrency_is_opt_in() {
     assert_eq!(
         TestCli::parse_from(["test"])
             .proxy
-            .inspect_export_concurrency,
+            .inspect_export_concurrency(),
         0
     );
     let cli = TestCli::parse_from(["test", "--inspect-export-concurrency", "3"]);
-    assert_eq!(cli.proxy.inspect_export_concurrency, 3);
+    assert_eq!(cli.proxy.inspect_export_concurrency(), 3);
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn protocols_can_share_or_split_ports() {
     assert_eq!(protocols("127.0.0.1:9000".parse().unwrap()).len(), 3);
     assert_eq!(
         protocols("127.0.0.1:9001".parse().unwrap()),
-        &BTreeSet::from([ProxyProtocol::Socks5])
+        &BTreeSet::from([ProxyProtocolKind::Socks5])
     );
 
     let specific_only = TestCli::parse_from([
@@ -67,7 +67,7 @@ fn protocols_can_share_or_split_ports() {
     assert_eq!(listeners.len(), 1);
     assert_eq!(
         listeners[0].1,
-        BTreeSet::from([ProxyProtocol::Http, ProxyProtocol::Https])
+        BTreeSet::from([ProxyProtocolKind::Http, ProxyProtocolKind::Https])
     );
     assert_ne!(listeners[0].0, default_bind());
 }
@@ -102,8 +102,8 @@ fn listener_grouping_keeps_distinct_zones() {
     ]);
     let listeners = resolve_listeners(&cli.proxy);
     for (address, protocol) in [
-        ("[fe80::1%3]:8080", ProxyProtocol::Http),
-        ("[fe80::1%4]:8080", ProxyProtocol::Socks5),
+        ("[fe80::1%3]:8080", ProxyProtocolKind::Http),
+        ("[fe80::1%4]:8080", ProxyProtocolKind::Socks5),
     ] {
         let address: SocketAddress = address.parse().unwrap();
         let (_, protocols) = listeners
@@ -309,7 +309,7 @@ async fn mitm_portal_remains_available_while_recording_is_paused() {
 #[test]
 fn mitm_flag_accepts_default_or_explicit_ui_address() {
     let default = TestCli::parse_from(["test", "--mitm"]);
-    assert_eq!(default.proxy.mitm, Some(MitmBindAddress::Inherit));
+    assert_eq!(default.proxy.mitm(), Some(MitmBindAddress::Inherit));
     assert_eq!(
         resolve_mitm_address(&default.proxy, &resolve_listeners(&default.proxy)),
         Some(default_bind())
@@ -341,7 +341,7 @@ fn mitm_flag_accepts_default_or_explicit_ui_address() {
     );
     let explicit = TestCli::parse_from(["test", "--mitm=0.0.0.0:9090"]);
     assert_eq!(
-        explicit.proxy.mitm,
+        explicit.proxy.mitm(),
         Some(MitmBindAddress::Explicit("0.0.0.0:9090".parse().unwrap()))
     );
     assert_eq!(
@@ -367,7 +367,7 @@ fn inherited_mitm_uses_the_effective_proxy_address_when_binding_port_zero() {
 #[test]
 fn lazy_connect_remains_available_as_an_opt_in() {
     let cli = TestCli::parse_from(["test", "--lazy-connect"]);
-    assert!(cli.proxy.lazy_connect);
+    assert!(cli.proxy.lazy_connect());
 }
 
 #[test]
@@ -380,8 +380,8 @@ fn mitm_allow_and_deny_are_explicit_cli_arguments() {
         "--mitm-deny",
         "accounts.example.test",
     ]);
-    assert_eq!(cli.proxy.mitm_allow.len(), 2);
-    assert_eq!(cli.proxy.mitm_deny, ["accounts.example.test"]);
+    assert_eq!(cli.proxy.mitm_allow().len(), 2);
+    assert_eq!(cli.proxy.mitm_deny(), ["accounts.example.test"]);
     TestCli::try_parse_from(["test", "--mitm", "--mitm-bypass", "example.test"]).unwrap_err();
     TestCli::try_parse_from(["test", "--mitm-allow", "example.test"]).unwrap_err();
     TestCli::try_parse_from(["test", "--mitm-deny", "example.test"]).unwrap_err();
