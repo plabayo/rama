@@ -78,6 +78,7 @@ members = [
     "rama-proxy",
     "rama-quic",
     "rama-quic-proto",
+    "rama-roto",
     "rama-socks5",
     "rama-tcp",
     "rama-tls",
@@ -156,6 +157,7 @@ http-range-header = "1.1.0"
 httparse = "1.10"
 idna = "1"
 indexmap = "2"
+inetnum = "0.1.1"
 ipnet = { version = "2.12", default-features = false }
 iri-string = "0.7"
 itertools = { version = "0.16", default-features = false }
@@ -231,6 +233,7 @@ rama-pac = { version = "0.6.0", path = "./rama-pac", default-features = false }
 rama-proxy = { version = "0.6.0", path = "./rama-proxy", default-features = false }
 rama-quic = { version = "0.6.0", path = "./rama-quic", default-features = false }
 rama-quic-proto = { version = "0.6.0", path = "./rama-quic-proto", default-features = false }
+rama-roto = { version = "0.6.0", path = "./rama-roto", default-features = false }
 rama-socks5 = { version = "0.6.0", path = "./rama-socks5", default-features = false }
 rama-tcp = { version = "0.6.0", path = "./rama-tcp", default-features = false }
 rama-tls = { version = "0.6.0", path = "./rama-tls", default-features = false }
@@ -253,6 +256,7 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-p
 regex = { version = "1.13", default-features = false }
 regex-automata = { version = "0.4.19", default-features = false, features = ["hybrid", "meta", "perf", "std"] }
 ring = "0.17"
+roto = { version = "=0.14.0", default-features = false }
 rustc-hash = "2"
 rustls = { version = "0.23.49", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "^1"

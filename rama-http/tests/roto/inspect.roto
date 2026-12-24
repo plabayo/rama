@@ -1,0 +1,65 @@
+const EDGE: Header = http.header("x-origin", "edge");
+
+const APP: Header = http.header("x-origin", "app");
+
+fn inspect(req: Request) -> Response {
+    let path = req.uri().path();
+    let count = path.segment_count();
+    let encoded = path.as_encoded_str();
+
+    if path.contains_segments("b/c") {
+        return http.response(400)
+    }
+
+    match path.segment(1) {
+        Some(part) => http.text(f"{count} {encoded} {part}"),
+        None => http.text(encoded),
+    }
+}
+
+fn host(req: Request) -> Response {
+    match req.host() {
+        Some(h) => {
+            if h.is_ip() {
+                match h.try_as_ip() {
+                    Some(ip) => http.text(f"{ip}"),
+                    None => http.response(500),
+                }
+            } else if h.is_subdomain_of("example.org") {
+                http.text(h.to_str())
+            } else {
+                http.response(403)
+            }
+        },
+        None => http.response(400),
+    }
+}
+
+fn target(req: Request) -> Response {
+    if req.uri().host() != req.uri().host() {
+        return http.response(500)
+    }
+
+    match req.uri().host() {
+        Some(h) => http.text(h.to_str()),
+        None => http.response(400),
+    }
+}
+
+fn branch(req: Request) -> Response {
+    let original = req.set_header(EDGE);
+    let next = original.set_header(APP);
+
+    if original.get_header("x-origin") != Some("edge") {
+        return http.response(500)
+    }
+
+    match next.get_header("x-origin") {
+        Some(value) => http.text(value).set_header(APP).set_header(EDGE),
+        None => http.response(500),
+    }
+}
+
+fn invalid(req: Request) -> Response {
+    http.response(204).set_header(http.header("not a name", "bad"))
+}

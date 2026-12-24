@@ -350,6 +350,84 @@ async fn wildcard_dns_releases_on_failure_success_and_shutdown() -> Result<(), B
     Ok(())
 }
 
+#[cfg(feature = "roto")]
+#[tokio::test]
+async fn scripted_dns_dispatch_issues_and_cleans_up() -> Result<(), BoxError> {
+    use crate::{
+        dns::{TxtChallenge, TxtLease},
+        roto::{DnsProvider, Managed},
+    };
+    use rama_core::service::service_fn;
+    use rama_roto::{Library, Object};
+
+    let dir = TempDir::new().await?;
+    let mut lib = Library::default();
+    lib.register_time()?;
+    lib.register_octets()?;
+    rama_net::roto::register_snapshot(&mut lib, dir.path().to_owned())?;
+    let captured = Arc::new(Mutex::new(None));
+    let output = captured.clone();
+    rama_http::roto::register(&mut lib, dir.path().to_owned(), move |listener, _| {
+        *output.lock() = listener.extensions.get_arc::<Managed>();
+    })?;
+    crate::roto::register(&mut lib, dir.path().to_owned())?;
+    let released = Arc::new(AtomicUsize::new(0));
+    let count = released.clone();
+    lib.module("app", "Local DNS", |m| {
+        m.function("provider()", "Serve a test zone.", move || {
+            let count = count.clone();
+            Object::new(DnsProvider::new(service_fn(move |txt: TxtChallenge| {
+                let count = count.clone();
+                async move {
+                    assert_eq!(txt.name.as_str(), "_acme-challenge.example.org");
+                    Ok::<_, BoxError>(
+                        TxtLease::owned(async move {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        })
+                        .with_propagation(async { Ok(()) }),
+                    )
+                }
+            })))
+        })
+    })?;
+    let mut program = lib.compile_str(
+        "wildcard.roto",
+        r#"
+fn choose(owner: String) -> DnsProvider {
+    if owner == "_acme-challenge.example.org" {
+        app.provider()
+    } else {
+        dns.provider("unexpected")
+    }
+}
+
+fn main() {
+    let issuer = acme.issuer("https://ca.test/directory", "state");
+
+    let cert = issuer.dns01(["*.example.org"], dns.provider("choose"));
+
+    http.listen("127.0.0.1:8443")
+        .tls_managed(cert)
+        .serve(http.status(204));
+}
+"#,
+    )?;
+    program.run()?;
+    let managed = captured.lock().take().unwrap();
+    managed.resolve(&mut program)?;
+    drop(program);
+    let id = &managed.identity;
+    let ca = Ca::new(id.clone());
+    let issuer = Issuer::new(DIRECTORY, dir.path().join("store"))
+        .with_terms_accepted(true)
+        .try_with_external_account("kid", &B64.encode(b"binding"))?;
+    issuer.step(id, ca).await?;
+    assert!(id.current().is_some());
+    assert_eq!(released.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn ari_validates_advice_and_bounds_retry_after() -> Result<(), BoxError> {
     use rama_core::service::service_fn;

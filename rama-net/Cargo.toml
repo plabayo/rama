@@ -29,6 +29,7 @@ targets = [
 ]
 
 [features]
+roto = ["std", "dep:rama-roto"]
 inspect = ["std", "dep:rama-inspect", "dep:jiff"]
 default = ["std"]
 std = [
@@ -106,6 +107,7 @@ radix_trie = { workspace = true, optional = true }
 rama-core = { workspace = true }
 rama-inspect = { workspace = true, optional = true }
 rama-macros = { workspace = true }
+rama-roto = { workspace = true, optional = true }
 rama-utils = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_html_form = { workspace = true, optional = true }

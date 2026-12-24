@@ -43,6 +43,9 @@ pub mod dns;
 
 pub mod proto;
 
+#[cfg(feature = "roto")]
+pub mod roto;
+
 mod client;
 
 #[doc(inline)]

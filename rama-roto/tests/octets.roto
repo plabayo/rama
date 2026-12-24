@@ -1,0 +1,11 @@
+fn kib(count: u64) -> u64 {
+    octets.kib(count)
+}
+
+fn mib(count: u64) -> u64 {
+    octets.mib(count)
+}
+
+fn gib(count: u64) -> u64 {
+    octets.gib(count)
+}

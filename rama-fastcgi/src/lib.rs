@@ -85,3 +85,6 @@ pub mod http;
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 #[doc(inline)]
 pub use http::{FastCgiHttpClient, FastCgiHttpClientConnector, FastCgiHttpEnv, FastCgiHttpService};
+
+#[cfg(feature = "roto")]
+pub mod roto;
