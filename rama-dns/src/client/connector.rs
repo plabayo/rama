@@ -11,10 +11,12 @@ use rama_net::{
     },
     mode::{ConnectIpMode, DnsResolveIpMode},
 };
-use rama_utils::macros::define_inner_service_accessors;
+use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
+use std::time::Duration;
 
 use super::{
     DnsAddressSource, GlobalDnsResolver,
+    address_source::BoundedCandidates,
     resolver::{DnsAddressResolver, DnsAddresssResolverOverwrite},
 };
 
@@ -28,6 +30,7 @@ use super::{
 /// transport connector, which then dials/races the candidate addresses.
 pub struct DnsConnectorLayer<R = GlobalDnsResolver> {
     resolver: R,
+    timeout: Option<Duration>,
 }
 
 impl DnsConnectorLayer {
@@ -36,6 +39,7 @@ impl DnsConnectorLayer {
     pub fn new() -> Self {
         Self {
             resolver: GlobalDnsResolver::new(),
+            timeout: None,
         }
     }
 }
@@ -50,7 +54,18 @@ impl<R> DnsConnectorLayer<R> {
     /// Create a new [`DnsConnectorLayer`] using the given DNS resolver.
     #[must_use]
     pub const fn with_resolver(resolver: R) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            timeout: None,
+        }
+    }
+
+    generate_set_and_with! {
+        /// See [`DnsConnector::with_timeout`].
+        pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+            self.timeout = timeout;
+            self
+        }
     }
 }
 
@@ -61,11 +76,11 @@ where
     type Service = DnsConnector<S, R>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        DnsConnector::with_resolver(inner, self.resolver.clone())
+        DnsConnector::with_resolver(inner, self.resolver.clone()).maybe_with_timeout(self.timeout)
     }
 
     fn into_layer(self, inner: S) -> Self::Service {
-        DnsConnector::with_resolver(inner, self.resolver)
+        DnsConnector::with_resolver(inner, self.resolver).maybe_with_timeout(self.timeout)
     }
 }
 
@@ -75,6 +90,7 @@ where
 pub struct DnsConnector<S, R = GlobalDnsResolver> {
     inner: S,
     resolver: R,
+    timeout: Option<Duration>,
 }
 
 impl<S> DnsConnector<S> {
@@ -84,6 +100,7 @@ impl<S> DnsConnector<S> {
         Self {
             inner,
             resolver: GlobalDnsResolver::new(),
+            timeout: None,
         }
     }
 }
@@ -92,7 +109,24 @@ impl<S, R> DnsConnector<S, R> {
     /// Create a new [`DnsConnector`] using the given DNS resolver.
     #[must_use]
     pub const fn with_resolver(inner: S, resolver: R) -> Self {
-        Self { inner, resolver }
+        Self {
+            inner,
+            resolver,
+            timeout: None,
+        }
+    }
+
+    generate_set_and_with! {
+        /// Give the transport this long to get its candidates once it starts resolving,
+        /// instead of leaving that to the resolver's own bounds alone.
+        ///
+        /// The deadline covers the whole lookup of one target, so a transport racing
+        /// candidates keeps the ones that arrived in time. Past it the candidate stream
+        /// ends with a [`DnsTimeoutError`](crate::client::DnsTimeoutError).
+        pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+            self.timeout = timeout;
+            self
+        }
     }
 
     define_inner_service_accessors!();
@@ -137,10 +171,16 @@ where
         // rebuilds it using the normal overwrite-first resolver path, without
         // discovery hints; the configured resolver remains its fallback.
         if !extensions.contains::<DnsAddresssResolverOverwrite>()
-            && extensions
-                .get_ref::<ConnectorTargetStream>()
-                .is_some_and(|candidates| candidates.matches_target(&target))
+            && let Some(candidates) = extensions
+                .get_arc::<ConnectorTargetStream>()
+                .filter(|candidates| candidates.matches_target(&target))
         {
+            if let Some(timeout) = self.timeout {
+                extensions.insert(ConnectorTargetStream::new_endpoints(
+                    target,
+                    BoundedCandidates::new(candidates, timeout),
+                ));
+            }
             return self.inner.connect(input).await;
         }
 
@@ -154,7 +194,8 @@ where
             .extensions()
             .insert(ConnectorTargetStream::new_endpoints(
                 target,
-                DnsAddressSource::new(self.resolver.clone(), domain),
+                DnsAddressSource::new(self.resolver.clone(), domain)
+                    .maybe_with_timeout(self.timeout),
             ));
 
         self.inner.connect(input).await
@@ -166,6 +207,7 @@ mod tests {
     use super::*;
     use crate::client::EmptyDnsResolver;
     use parking_lot::Mutex;
+    use rama_core::error::CauseExt as _;
     use rama_core::extensions::{Extensions, ExtensionsRef};
     use rama_core::futures::{StreamExt as _, stream::BoxStream};
     use rama_net::client::ConnectorTarget;
@@ -174,9 +216,14 @@ mod tests {
         address::{Host, HostWithOptPort, HostWithPort},
         client::{ConnectionErrorDomain, ConnectionErrorKind},
     };
-    use rama_net::{address::Domain, client::AddressCandidates};
-    use std::net::IpAddr;
+    use rama_net::{
+        address::{Domain, SocketAddress},
+        client::{AddressCandidates, EndpointCandidates},
+    };
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
+
+    use crate::client::DnsTimeoutError;
 
     #[derive(Debug, ExtensionsRef)]
     struct FakeInput {
@@ -314,6 +361,62 @@ mod tests {
             rama_core::futures::stream::iter([Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))])
                 .boxed()
         }
+    }
+
+    struct SlowCandidates(Domain);
+
+    impl EndpointCandidates for SlowCandidates {
+        fn domain(&self) -> &Domain {
+            &self.0
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            port: u16,
+        ) -> BoxStream<'a, Result<SocketAddress, BoxError>> {
+            rama_core::futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(SocketAddress::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            })
+            .boxed()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_preinstalled_source_is_held_to_the_connector_timeout() {
+        let target = HostWithPort::example_domain_https();
+        let input = FakeInput::new(target.clone());
+        input
+            .extensions()
+            .insert(ConnectorTargetStream::new_endpoints(
+                target.clone(),
+                SlowCandidates(Domain::example()),
+            ));
+        let connector =
+            DnsConnector::with_resolver(RecordingInner::default(), EmptyDnsResolver::new())
+                .with_timeout(Duration::from_secs(5));
+
+        let result = connector.serve(input).await.unwrap();
+
+        let installed = result
+            .input
+            .extensions()
+            .get_arc::<ConnectorTargetStream>()
+            .unwrap();
+        let candidates: Vec<_> = installed
+            .endpoints(result.input.extensions())
+            .collect()
+            .await;
+        let [Err(error)] = candidates.as_slice() else {
+            panic!("one timeout error, got {candidates:?}");
+        };
+        assert_eq!(
+            error
+                .find_cause::<DnsTimeoutError>()
+                .map(DnsTimeoutError::timeout),
+            Some(Duration::from_secs(5)),
+        );
     }
 
     #[tokio::test]

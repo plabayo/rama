@@ -2,14 +2,15 @@ use std::net::SocketAddr;
 
 use crate::packet::resolve_destination_zone;
 use rama_core::{
-    error::{BoxError, ErrorContext as _},
+    error::{BoxError, ErrorContext as _, ErrorExt as _, ErrorList},
     extensions::Extensions,
+    futures::StreamExt as _,
     telemetry::tracing,
 };
 
 use rama_net::{
     address::{HostWithPort, SocketAddress},
-    client::ConnectorTarget,
+    client::{ConnectorTarget, ConnectorTargetStream, NoConnectionCandidates, UnresolvedTarget},
     mode::ConnectIpMode,
 };
 
@@ -50,7 +51,7 @@ pub async fn bind_udp_socket_with_connect(
     address: impl Into<ConnectorTarget>,
     extensions: Option<&Extensions>,
 ) -> Result<UdpSocket, BoxError> {
-    let address = udp_connect_target(address, extensions)?;
+    let address = udp_connect_target(address.into(), extensions).await?;
     let address = resolve_destination_zone(address.into(), 0)?.into_std();
     let bind_address = if address.is_ipv4() {
         SocketAddress::default_ipv4(0)
@@ -67,29 +68,66 @@ pub async fn bind_udp_socket_with_connect(
     Ok(socket)
 }
 
-/// The canonical IP peer a UDP socket connects to, validated against the IP connect mode.
-pub(crate) fn udp_connect_target(
-    target: impl Into<ConnectorTarget>,
+/// The IP peer a UDP socket connects to: the target itself, or the first candidate a
+/// [`ConnectorTargetStream`] resolved its name to that the IP connect mode allows.
+///
+/// A named target without candidates is refused: nothing here resolves names.
+pub(crate) async fn udp_connect_target(
+    target: ConnectorTarget,
     extensions: Option<&Extensions>,
 ) -> Result<SocketAddr, BoxError> {
-    let target = target.into();
-    let native = match target {
-        ConnectorTarget::Socket(address) => Some(address),
+    let mode = extensions
+        .and_then(|extensions| extensions.get_ref().copied())
+        .unwrap_or(ConnectIpMode::Dual);
+
+    if let ConnectorTarget::Authority(authority) = &target
+        && !authority.is_ip()
+    {
+        let (extensions, candidates) = extensions
+            .and_then(|extensions| {
+                let candidates = extensions.get_ref::<ConnectorTargetStream>()?;
+                candidates
+                    .matches_target(authority)
+                    .then_some((extensions, candidates))
+            })
+            .ok_or_else(|| UnresolvedTarget::new(authority.clone()).into_box_error())
+            .context("udp connector target host is not an IP address and was not resolved")
+            .context_field("host", authority.host.clone())?;
+
+        let mut candidates = std::pin::pin!(candidates.endpoints(extensions));
+        let mut refused = ErrorList::new();
+        while let Some(candidate) = candidates.next().await {
+            let candidate = match candidate {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    refused.push(error);
+                    continue;
+                }
+            };
+            match mode.validate_ip(candidate.ip_addr()) {
+                Ok(ip) if ip.is_ipv4() == candidate.is_ipv4() => return Ok(candidate.into_std()),
+                Ok(ip) => return Ok((ip, candidate.port()).into()),
+                Err(error) => refused.push(error),
+            }
+        }
+        return Err(refused
+            .into_error()
+            .unwrap_or_else(|| NoConnectionCandidates::new(authority.clone()).into_box_error())
+            .context_field("host", authority.host.clone()));
+    }
+
+    let native = match &target {
+        ConnectorTarget::Socket(address) => Some(*address),
         ConnectorTarget::Authority(_) => None,
     };
     let HostWithPort { host, port } = target.into_authority();
     let ip = host
         .try_as_ip()
         .context("udp connector target host is not an IP address")?;
-
-    let mode = extensions
-        .and_then(|ext| ext.get_ref().copied())
-        .unwrap_or(ConnectIpMode::Dual);
     let ip = mode
         .validate_ip(ip)
         .context_field("host", host)
         .context_field("port", port)?;
-
     Ok(native.map_or_else(
         || (ip, port).into(),
         |address| address.with_ip(ip).into_std(),
@@ -171,6 +209,11 @@ fn bind_socket_internal(socket: rama_net::socket::core::Socket) -> Result<UdpSoc
 
 #[cfg(test)]
 mod tests {
+    use std::{error::Error, fmt, future::ready, net::IpAddr};
+
+    use rama_core::{error::CauseExt as _, futures::stream};
+    use rama_net::{address::Domain, client::EndpointCandidates};
+
     use super::*;
 
     #[tokio::test]
@@ -182,7 +225,7 @@ mod tests {
         // socket form, e.g. WFP redirect targets on Windows): an IPv4
         // socket must be bound and connected to the embedded IPv4
         // address, instead of attempting it as IPv6.
-        let target: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let target: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
         let socket = bind_udp_socket_with_connect((target, port), None)
             .await
             .unwrap();
@@ -199,7 +242,7 @@ mod tests {
         let anchor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = anchor.local_addr().unwrap().port();
 
-        let target: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let target: IpAddr = "127.0.0.1".parse().unwrap();
         let socket = bind_udp_socket_with_connect((target, port), None)
             .await
             .unwrap();
@@ -208,5 +251,244 @@ mod tests {
             socket.peer_addr().unwrap(),
             SocketAddr::from(([127, 0, 0, 1], port))
         );
+    }
+
+    struct FixedEndpoint {
+        domain: Domain,
+        address: SocketAddress,
+    }
+
+    impl EndpointCandidates for FixedEndpoint {
+        fn domain(&self) -> &Domain {
+            &self.domain
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            _: u16,
+        ) -> stream::BoxStream<'a, Result<SocketAddress, BoxError>> {
+            stream::once(ready(Ok(self.address))).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_zone_of_the_chosen_candidate_reaches_the_connect() {
+        let zoned: SocketAddress = "[fe80::1%3]:443".parse().unwrap();
+        let domain = Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), zoned.port());
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FixedEndpoint {
+                domain,
+                address: zoned,
+            },
+        ));
+
+        let address = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap();
+
+        assert!(
+            SocketAddress::from_std(address).eq_exact(&zoned),
+            "{address:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_local_target_without_zone_is_left_to_the_connector() {
+        let unzoned: SocketAddress = "[fe80::1]:443".parse().unwrap();
+
+        let address = udp_connect_target(ConnectorTarget::Socket(unzoned), None)
+            .await
+            .unwrap();
+
+        assert!(
+            SocketAddress::from_std(address).eq_exact(&unzoned),
+            "the connector fills the zone from its interface: {address:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_local_candidate_without_zone_is_left_to_the_connector() {
+        let unzoned: SocketAddress = "[fe80::1]:443".parse().unwrap();
+        let domain = Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), unzoned.port());
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FixedEndpoint {
+                domain,
+                address: unzoned,
+            },
+        ));
+
+        let address = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap();
+
+        assert!(
+            SocketAddress::from_std(address).eq_exact(&unzoned),
+            "the connector fills the zone from its interface: {address:?}"
+        );
+    }
+
+    struct FixedEndpoints {
+        domain: Domain,
+        addresses: Vec<SocketAddress>,
+    }
+
+    impl EndpointCandidates for FixedEndpoints {
+        fn domain(&self) -> &Domain {
+            &self.domain
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            _: u16,
+        ) -> stream::BoxStream<'a, Result<SocketAddress, BoxError>> {
+            stream::iter(self.addresses.clone().into_iter().map(Ok)).boxed()
+        }
+    }
+
+    fn resolved(addresses: &[&str]) -> (HostWithPort, Extensions) {
+        let domain = Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), 443);
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FixedEndpoints {
+                domain,
+                addresses: addresses
+                    .iter()
+                    .map(|address| address.parse().unwrap())
+                    .collect(),
+            },
+        ));
+        (target, extensions)
+    }
+
+    #[tokio::test]
+    async fn the_connect_ip_mode_skips_a_candidate_of_another_family() {
+        let (target, extensions) = resolved(&["[2001:db8::1]:443", "192.0.2.7:443"]);
+        extensions.insert(ConnectIpMode::Ipv4);
+
+        let address = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap();
+
+        assert_eq!(address, SocketAddr::from(([192, 0, 2, 7], 443)));
+    }
+
+    #[tokio::test]
+    async fn a_target_that_resolved_to_nothing_has_no_candidates() {
+        let (target, extensions) = resolved(&[]);
+
+        let error = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap_err();
+
+        assert!(error.has_cause::<NoConnectionCandidates>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn candidates_of_another_target_leave_a_name_unresolved() {
+        let (_, extensions) = resolved(&["192.0.2.7:443"]);
+        let other = HostWithPort::new(Domain::from_static("other.example").into(), 443);
+
+        let error =
+            udp_connect_target(ConnectorTarget::Authority(other.clone()), Some(&extensions))
+                .await
+                .unwrap_err();
+
+        assert!(!error.has_cause::<NoConnectionCandidates>(), "{error:#}");
+        assert_eq!(
+            error
+                .find_cause::<UnresolvedTarget>()
+                .map(UnresolvedTarget::target),
+            Some(&other),
+            "{error:#}",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_without_candidates_is_unresolved() {
+        let target = HostWithPort::new(Domain::from_static("example.com").into(), 443);
+
+        let error = udp_connect_target(ConnectorTarget::Authority(target.clone()), None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .find_cause::<UnresolvedTarget>()
+                .map(UnresolvedTarget::target),
+            Some(&target),
+            "{error:#}",
+        );
+    }
+
+    #[derive(Debug)]
+    struct FirstFailure;
+
+    impl fmt::Display for FirstFailure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("first failure")
+        }
+    }
+
+    impl Error for FirstFailure {}
+
+    #[derive(Debug)]
+    struct SecondFailure;
+
+    impl fmt::Display for SecondFailure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("second failure")
+        }
+    }
+
+    impl Error for SecondFailure {}
+
+    struct FailingEndpoints {
+        domain: Domain,
+    }
+
+    impl EndpointCandidates for FailingEndpoints {
+        fn domain(&self) -> &Domain {
+            &self.domain
+        }
+
+        fn endpoints<'a>(
+            &'a self,
+            _: &'a Extensions,
+            _: u16,
+        ) -> stream::BoxStream<'a, Result<SocketAddress, BoxError>> {
+            stream::iter([
+                Err(FirstFailure.into_box_error()),
+                Err(SecondFailure.into_box_error()),
+            ])
+            .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn every_failed_candidate_stays_in_the_error() {
+        let domain = Domain::from_static("example.com");
+        let target = HostWithPort::new(domain.clone().into(), 443);
+        let extensions = Extensions::new();
+        extensions.insert(ConnectorTargetStream::new_endpoints(
+            target.clone(),
+            FailingEndpoints { domain },
+        ));
+
+        let error = udp_connect_target(ConnectorTarget::Authority(target), Some(&extensions))
+            .await
+            .unwrap_err();
+
+        assert!(error.has_cause::<FirstFailure>(), "{error:#}");
+        assert!(error.has_cause::<SecondFailure>(), "{error:#}");
     }
 }

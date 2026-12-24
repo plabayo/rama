@@ -410,3 +410,47 @@ async fn windows_packet_factory_and_connector_apply_interface_index() {
     .await
     .unwrap();
 }
+
+struct FixedCandidates {
+    domain: rama_net::address::Domain,
+    ip: std::net::IpAddr,
+}
+
+impl rama_net::client::AddressCandidates for FixedCandidates {
+    fn domain(&self) -> &rama_net::address::Domain {
+        &self.domain
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _: &'a rama_core::extensions::Extensions,
+    ) -> rama_core::futures::stream::BoxStream<'a, Result<std::net::IpAddr, BoxError>> {
+        use rama_core::futures::StreamExt as _;
+        rama_core::futures::stream::iter([Ok(self.ip)]).boxed()
+    }
+}
+
+#[tokio::test]
+async fn the_udp_connector_dials_the_first_resolved_candidate_of_a_name() {
+    let origin = UdpPacketSocket::bind(SocketAddress::local_ipv4(0))
+        .await
+        .unwrap();
+    let target = origin.local_addr().unwrap();
+    let domain = rama_net::address::Domain::from_static("example.com");
+    let authority = HostWithPort::new(domain.clone().into(), target.port());
+    let request = ConnectRequest::new(authority.clone());
+    request
+        .extensions
+        .insert(rama_net::client::ConnectorTargetStream::new(
+            authority,
+            FixedCandidates {
+                domain,
+                ip: target.ip_addr(),
+            },
+        ));
+
+    let EstablishedClientConnection { conn, .. } =
+        UdpConnector::new().serve(request).await.unwrap();
+
+    assert_eq!(conn.peer_addr().unwrap(), target);
+}

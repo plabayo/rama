@@ -21,9 +21,11 @@ pub use recovery::{DatagramForwardRecovery, DatagramReplacementConnector};
 use super::DatagramBridge;
 use crate::{DatagramSocket, UdpPacketSocket, UdpSocketConfig, socket::udp_connect_target};
 
-/// Connects a [`UdpPacketSocket`] to the request's IP target, configured by its
-/// [`UdpSocketConfig`]: its [`ConnectorTarget`] when set, else its authority. Resolving a
-/// name is the caller's: a domain target is refused.
+/// Connects a [`UdpPacketSocket`] to the request's target, configured by its
+/// [`UdpSocketConfig`]: its [`ConnectorTarget`] when set, else its authority.
+///
+/// A named target needs a resolving connector in front: it is refused without the
+/// candidates such a connector stamps on the request.
 #[derive(Debug, Clone, Default)]
 pub struct UdpConnector {
     config: UdpSocketConfig,
@@ -53,7 +55,7 @@ impl Service<ConnectRequest> for UdpConnector {
         let target = request
             .connector_target()
             .unwrap_or_else(|| ConnectorTarget::Authority(request.authority.clone()));
-        let peer = udp_connect_target(target, Some(&request.extensions))?;
+        let peer = udp_connect_target(target, Some(&request.extensions)).await?;
         let conn = self
             .config
             .connect(peer)

@@ -27,7 +27,7 @@ pub use https::{
 };
 
 mod address_source;
-pub use address_source::DnsAddressSource;
+pub use address_source::{DnsAddressSource, DnsResolveError};
 
 mod connector;
 #[doc(inline)]
