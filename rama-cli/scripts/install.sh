@@ -1,30 +1,37 @@
 #!/bin/bash
 
-# Install the rama binary from a GitHub release.
-#
-# Usage:
-#   install.sh                    latest stable release (default)
-#   install.sh --pre              latest release, pre-releases included
-#   install.sh --version 0.3.0    a specific version (bare version or full tag)
-#
-# When piping (curl ... | bash), pass flags as: bash -s -- --pre
+# When piping (curl ... | bash), pass flags as: bash -s -- --edge
+set -eo pipefail
 
 usage() {
-    echo "Usage: install.sh [--pre] [--version <version>]"
-    echo "  --pre                latest release, pre-releases included"
-    echo "  --version <version>  specific version, e.g. 0.3.0 or rama-0.3.0"
+    cat <<'EOF'
+Usage: install.sh [--from-source] [--pre] [--version <version>]
+       install.sh --edge
+
+By default, install the latest stable binary in /usr/local/bin.
+  --pre                include prereleases when selecting the latest release
+  --version <version>  select a release, e.g. 0.5.0 or rama-0.5.0
+  --from-source        build the selected release with Cargo
+  --edge               build the main branch with Cargo
+
+Source builds install in Cargo's bin directory (usually ~/.cargo/bin).
+EOF
 }
 
+edge=false
+from_source=false
 include_prereleases=false
 requested_version=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --edge) edge=true ;;
+        --from-source) from_source=true ;;
         --pre|--prerelease) include_prereleases=true ;;
         --version|-v)
             shift
             requested_version="${1:-}"
-            if [ -z "$requested_version" ]; then
+            if [[ -z "$requested_version" || "$requested_version" == -* ]]; then
                 echo "--version requires an argument"
                 usage
                 exit 1
@@ -36,7 +43,31 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# Resolve the release tag
+if [[ "$edge" == true && ( "$include_prereleases" == true || -n "$requested_version" ) ]]; then
+    echo "--edge builds main and cannot be combined with --pre or --version" >&2
+    exit 1
+fi
+
+install_from_source() {
+    for tool in cargo rustc cmake; do
+        if ! command -v "$tool" >/dev/null; then
+            echo "Missing $tool. Source builds require Rust, Cargo, CMake, C/C++ tools and libclang." >&2
+            echo "See https://ramaproxy.org/book/deploy/rama-cli.html#build-from-source" >&2
+            exit 1
+        fi
+    done
+
+    echo "Building rama from $2. The first build can take a while."
+    # Cargo otherwise discards intermediate files after every Git install.
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rama-cli/target}"
+    exec cargo install --locked --git https://github.com/plabayo/rama "$@" rama-cli
+}
+
+# Edge builds do not need the GitHub releases API or jq.
+if [ "$edge" = true ]; then
+    install_from_source --branch main
+fi
+
 if [ -n "$requested_version" ]; then
     case "$requested_version" in
         rama-*) tag="$requested_version" ;;
@@ -46,15 +77,18 @@ if [ -n "$requested_version" ]; then
         echo "No release found for version: $requested_version (tag: $tag)"
         exit 1
     fi
-elif [ "$include_prereleases" = true ]; then
-    tag=$(jq -r 'first | .tag_name' <<< $(curl --silent https://api.github.com/repos/plabayo/rama/releases))
 else
-    tag=$(jq -r 'map(select(.prerelease|not)) | first | .tag_name' <<< $(curl --silent https://api.github.com/repos/plabayo/rama/releases))
+    tag=$(curl -fsSL https://api.github.com/repos/plabayo/rama/releases |
+        jq -r --argjson pre "$include_prereleases" 'first(.[] | select($pre or (.prerelease | not))) | .tag_name')
 fi
 
 if [ -z "$tag" ] || [ "$tag" = "null" ]; then
-    echo "Could not resolve a release tag."
+    echo "Could not resolve a release tag." >&2
     exit 1
+fi
+
+if [ "$from_source" = true ]; then
+    install_from_source --tag "$tag"
 fi
 
 echo "Installing rama release: $tag"
@@ -90,8 +124,8 @@ if [ -z "$download_url" ]; then
 fi
 
 # Download the binary package and its SHA256 checksum
-curl -L -o $FILENAME $download_url
-curl -L -o $SHA256_FILENAME $sha256_url
+curl -fL -o "$FILENAME" "$download_url"
+curl -fL -o "$SHA256_FILENAME" "$sha256_url"
 
 echo "Download complete: $FILENAME"
 

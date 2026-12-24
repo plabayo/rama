@@ -41,6 +41,13 @@ The reasons behind the creation of rama can be read in [the "Why Rama" chapter](
 
 `rama-cli` is the official rama binary, which can be used to proxy requests, make requests and inspect your traffic. It serves mostly as an example to showcase some of what you can do with rama, but of course if you wish you can also use it for your actual production use cases, just know we give no guarantees of any kind.
 
+### Install
+
+See the [installation guide](https://ramaproxy.org/book/deploy/rama-cli.html#install)
+for prebuilt binaries. To build from source on macOS or Linux, use
+`install.sh --edge` for `main` or `install.sh --from-source` for the latest
+stable release. The [source build guide](https://ramaproxy.org/book/deploy/rama-cli.html#build-from-source)
+covers prerequisites, pinned releases and Windows PowerShell commands.
 
 ### HTTP request files
 
