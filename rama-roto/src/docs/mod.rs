@@ -383,9 +383,10 @@ impl Reference {
                 if html {
                     write!(out, "{}<p>{}</p>", article(&sig, &types), inline(doc))?;
                     if let Some(symbol) = symbol {
+                        // Keep the entire path in one flex item so only the badge gets a gap.
                         write!(
                             out,
-                            r#"<a class="rust" target="_blank" rel="noopener noreferrer" href="{}"><b>Rust</b> {}</a>"#,
+                            r#"<a class="rust" target="_blank" rel="noopener noreferrer" href="{}"><b>Rust</b> <span>{}</span></a>"#,
                             escape(&rustdoc(symbol)),
                             escape(rust_item(symbol).1).replace("::", "::<wbr>")
                         )?;

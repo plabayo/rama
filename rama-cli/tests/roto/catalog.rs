@@ -35,6 +35,7 @@ fn default_cli_includes_roto_reference() {
             assert!(text.contains("<svg"));
             assert!(text.contains("https://ramaproxy.org/docs/rama/net/address/ip/struct.IpNetPolicy.html#method.except"));
             assert!(!text.contains("<!--logo-->"));
+            assert!(text.contains("<b>Rust</b> <span>rama::<wbr>serve::<wbr>service::<wbr>reverse_proxy::<wbr>Upstream::<wbr>build</span></a>"));
             assert!(text.contains("TcpPool.balance_policy"));
             assert!(text.contains("Echo.timeout</a>("));
             assert!(text.contains(r##"href="#http.compression""##));
