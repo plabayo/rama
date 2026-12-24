@@ -623,6 +623,14 @@ where
         self
     }
 
+    /// True before the first request head is dispatched. An idle keep-alive
+    /// connection has already dispatched a request.
+    pub fn awaiting_first_request(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|conn| conn.conn.awaiting_first_request())
+    }
+
     /// Start a graceful shutdown process for this connection.
     ///
     /// This `Connection` should continue to be polled until shutdown

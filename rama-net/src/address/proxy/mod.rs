@@ -1,4 +1,5 @@
 use core::{fmt::Display, str::FromStr};
+use rama_utils::macros::enums::enum_builder;
 
 use rama_core::{
     error::{BoxError, ErrorContext},
@@ -79,6 +80,52 @@ pub enum ProxyProtocol {
     },
     /// A scheme rama does not interpret.
     Custom(SmolStr),
+}
+
+enum_builder! {
+    /// The kind of proxy protocol, independent of the options in [ProxyProtocol].
+    #[derive(Copy, PartialOrd, Ord)]
+    @String
+    #[strict]
+    pub enum ProxyProtocolKind {
+        Http => "http",
+        Https => "https",
+        Socks5 => "socks5",
+        Masque => "masque",
+    }
+}
+
+impl ProxyProtocolKind {
+    /// All listener protocol families in display order.
+    pub const ALL: [Self; 4] = [Self::Http, Self::Https, Self::Socks5, Self::Masque];
+}
+
+impl ProxyProtocol {
+    /// Known listener family, independent of client connection options.
+    /// A MASQUE path template selects the tunnel-capable HTTP family.
+    pub const fn kind(&self) -> Option<ProxyProtocolKind> {
+        match self {
+            Self::Http {
+                path_template: Some(_),
+                ..
+            } => Some(ProxyProtocolKind::Masque),
+            Self::Http { secure: true, .. } => Some(ProxyProtocolKind::Https),
+            Self::Http { secure: false, .. } => Some(ProxyProtocolKind::Http),
+            Self::Socks5 { .. } => Some(ProxyProtocolKind::Socks5),
+            Self::Custom(_) => None,
+        }
+    }
+}
+
+impl From<ProxyProtocolKind> for Protocol {
+    fn from(kind: ProxyProtocolKind) -> Self {
+        match kind {
+            ProxyProtocolKind::Http => Self::HTTP,
+            ProxyProtocolKind::Https => Self::HTTPS,
+            ProxyProtocolKind::Socks5 => Self::SOCKS5,
+            ProxyProtocolKind::Masque => Self::from_static("masque"),
+        }
+    }
 }
 
 impl ProxyProtocol {
@@ -729,11 +776,26 @@ mod tests {
     }
 
     #[test]
+    fn known_proxy_families() {
+        for (scheme, kind) in [
+            (ProxyProtocol::HTTP, ProxyProtocolKind::Http),
+            (ProxyProtocol::H2, ProxyProtocolKind::Https),
+            (ProxyProtocol::SOCKS5H, ProxyProtocolKind::Socks5),
+        ] {
+            assert_eq!(scheme.kind(), Some(kind));
+            assert_eq!(kind.as_str().parse::<ProxyProtocolKind>().unwrap(), kind);
+        }
+        "other".parse::<ProxyProtocolKind>().unwrap_err();
+        assert_eq!(Protocol::from(ProxyProtocolKind::Https), Protocol::HTTPS);
+    }
+
+    #[test]
     fn https_proxy_with_a_template_is_masque() {
         let addr: ProxyAddress =
             "https://user:pass@proxy.example:8443/masque?h={target_host}&p={target_port}"
                 .parse()
                 .unwrap();
+        assert_eq!(addr.protocol.kind(), Some(ProxyProtocolKind::Masque));
         assert_eq!(addr.protocol.http_version(), None);
         assert_eq!(
             addr.protocol

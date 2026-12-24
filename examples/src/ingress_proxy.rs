@@ -65,7 +65,7 @@ use rama::tls::rustls::server::TlsAcceptorLayer;
 
 use rama::{
     Layer as _, Service,
-    error::{BoxError, BoxErrorExt as _},
+    error::{BoxError, BoxErrorExt as _, ErrorContext as _},
     graceful::{Scope, WeakScope},
     http::{
         Request, StatusCode,
@@ -85,6 +85,7 @@ use rama::{
             IoForwardService,
             backend::{Assignment, Backend, BackendId, BackendPool, ProbePolicy},
         },
+        socket::bind_shared_port,
         stream::Socket as _,
         transport::TransportProtocol,
     },
@@ -108,7 +109,9 @@ use rama::{
 };
 
 use std::{convert::Infallible, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
+
 pub(crate) const LOCAL: SocketAddr = SocketAddress::local_ipv4(0).into_std();
+
 const LIMIT: Duration = Duration::from_secs(15);
 
 #[derive(Parser)]
@@ -128,18 +131,34 @@ pub(crate) fn transport() -> Result<Arc<TransportConfig>, BoxError> {
     Ok(Arc::new(t))
 }
 
+/// Reserve one port for both HTTPS and QUIC. The kernel chooses an
+/// ephemeral TCP port without checking the UDP port of the same number.
+pub(crate) async fn bind_secure(
+    scope: &Scope,
+    addr: SocketAddress,
+) -> Result<(TcpListener, UdpSocket), BoxError> {
+    bind_shared_port(addr, async |candidate| {
+        let tls = TcpListener::bind_address(candidate, scope.clone_weak()).await?;
+        let ingress = UdpSocket::bind(candidate.into_std())
+            .await
+            .context("bind QUIC to HTTPS address")
+            .context_field("address", candidate)?;
+
+        Ok((tls, ingress))
+    })
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     tracing::subscriber::fmt().init();
     let scope = Scope::new().with_default_signal().with_grace(LIMIT);
     let listeners = Listeners::parse();
 
-    // Bind TCP and UDP to the same secure port, even when the OS picks it.
     let clear = TcpListener::bind_address(listeners.http, scope.clone_weak()).await?;
-    let tls = TcpListener::bind_address(listeners.https, scope.clone_weak()).await?;
+    let (tls, ingress) = bind_secure(&scope, listeners.https).await?;
     let public = tls.local_addr()?;
     let plain = clear.local_addr()?;
-    let ingress = UdpSocket::bind(public).await?;
     let egress = UdpSocket::bind(LOCAL).await?;
     let edge = egress.local_addr()?;
 

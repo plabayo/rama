@@ -34,6 +34,7 @@ use rama_http_types::{
         },
     },
 };
+use rama_net::{address::AuthorityRef, uri::util::percent_encoding::percent_decode};
 use rama_utils::octets;
 use std::{
     cell::RefCell,
@@ -779,7 +780,35 @@ pub fn request_head(input: &[u8]) -> usize {
         let again = decode_request_head(decoded, extended_connect, Default::default())
             .expect("re-encoded head");
         assert_eq!(again.method(), request.method());
-        assert_eq!(again.uri(), request.uri());
+        // The lenient parser accepts raw userinfo outside the HTTP family.
+        // On the wire only that component is escaped (RFC 3986 section 3.2.1).
+        // Keep the host, port, path and query comparisons exact.
+        if let Some(original) = request.uri().userinfo() {
+            let mut wire = Vec::new();
+            request
+                .uri()
+                .write_h2_authority(&mut wire)
+                .expect("an accepted authority has a wire representation");
+            let userinfo = AuthorityRef::parse(&wire)
+                .expect("encoded authority")
+                .userinfo()
+                .expect("non-HTTP userinfo is retained");
+            let mut expected = request.uri().clone();
+            expected.set_user_info(userinfo.into_owned());
+            assert_eq!(again.uri(), &expected);
+
+            // Validate the content independently of the writer, including
+            // escapes for arbitrary octets. Further hops must be stable.
+            assert!(percent_decode(original.as_bytes()).eq(percent_decode(userinfo.as_bytes())));
+            let mut next = Vec::new();
+            again
+                .uri()
+                .write_h2_authority(&mut next)
+                .expect("forwarded authority");
+            assert_eq!(next, wire);
+        } else {
+            assert_eq!(again.uri(), request.uri());
+        }
         let sent = sent.of(request.headers().clone());
         assert_eq!(again.headers(), &sent);
         if sent
@@ -880,6 +909,16 @@ mod tests {
                     (protocol, "x"),
                 ],
                 1,
+            ),
+            // A raw @ before the delimiter is escaped on the first hop.
+            (
+                &[
+                    (method, "GET"),
+                    (scheme, "custom"),
+                    (authority, "a@b%40c@example.com"),
+                    (path, "/"),
+                ],
+                2,
             ),
             // Accepted, dropping userinfo: the HTTP family, ws/wss included, never carries it.
             (

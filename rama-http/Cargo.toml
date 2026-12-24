@@ -21,6 +21,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
+roto = ["dep:rama-roto", "rama-net/roto"]
 default = []
 dns = ["dep:rama-dns", "tls"]
 inspect = ["dep:rama-inspect", "dep:arc-swap", "rama-net/inspect"]
@@ -75,6 +76,7 @@ rama-http-types = { workspace = true }
 rama-inspect = { workspace = true, optional = true }
 rama-json = { workspace = true }
 rama-net = { workspace = true, features = ["std"] }
+rama-roto = { workspace = true, optional = true }
 rama-tls = { workspace = true, optional = true }
 rama-utils = { workspace = true, features = ["std"] }
 rand = { workspace = true }
@@ -100,6 +102,10 @@ tokio-test = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
 zstd = { workspace = true }
+
+[[test]]
+name = "roto"
+path = "tests/roto/mod.rs"
 
 [[bench]]
 name = "html"

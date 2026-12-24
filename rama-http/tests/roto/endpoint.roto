@@ -1,0 +1,26 @@
+fn endpoint(req: Request) -> Response {
+    match req.get_header("x-gateway") {
+        Some(name) => http.text(f"Hello from {name}!"),
+        None => http.response(401),
+    }
+}
+
+fn edit_and_read(req: Request) -> Response {
+    let modified = req.header("X-Name", "Ada")
+        .remove_header("x-name")
+        .header("X-Name", "Grace");
+
+    match modified.get_header("x-NAME") {
+        Some(name) => http.text(name),
+        None => http.response(404),
+    }
+}
+
+fn remove_and_read(req: Request) -> Response {
+    let removed = req.remove_header("x-name");
+
+    match removed.get_header("X-Name") {
+        Some(name) => http.text(name),
+        None => http.response(404),
+    }
+}

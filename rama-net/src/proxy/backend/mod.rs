@@ -77,6 +77,16 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod fixed;
+mod picker;
+#[doc(inline)]
+pub use picker::{ClientIpHashPicker, LeastConnectionsPicker};
+
+mod policy;
+
+#[doc(inline)]
+pub use policy::BalancePolicy;
+
 /// Stable application identity plus a generation unique to that backend.
 /// Never reuse a pair, even when reusing the same address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,21 +114,8 @@ pub struct Backend<T, K = TransportProtocol> {
 /// inventory under its lock. Keep selection synchronous and do not call the
 /// pool from a picker. Return `None` to decline the flow.
 ///
-/// ```
-/// use rama_net::{proxy::backend::{Backend, BackendId, BackendPicker}, transport::TransportProtocol};
-///
-/// struct LeastBusy;
-///
-/// impl<T> BackendPicker<T> for LeastBusy {
-///     fn pick<'a>(
-///         &self,
-///         _: TransportProtocol,
-///         candidates: impl Iterator<Item = (&'a Backend<T>, usize)>,
-///     ) -> Option<BackendId> where T: 'a {
-///         candidates.min_by_key(|(_, active)| *active).map(|(backend, _)| backend.id)
-///     }
-/// }
-/// ```
+/// Use [LeastConnectionsPicker] to spread active flows or [ClientIpHashPicker]
+/// to keep new connections from the same client on one backend.
 ///
 /// Counts represent leases. For a multiplexed transport, one lease can
 /// represent many connections or requests.
@@ -163,11 +160,24 @@ pub struct ProbePolicy {
     pub failures: NonZeroUsize,
 }
 
+impl Default for ProbePolicy {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(3),
+            successes: NonZeroUsize::MIN,
+            failures: NonZeroUsize::MIN,
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct Health {
     ready: bool,
     streak: usize,
+    // Starting a probe supersedes other probes, but only applying a
+    // result makes earlier assignments stale.
     sequence: u64,
+    applied: u64,
 }
 
 #[derive(Debug)]
@@ -176,12 +186,33 @@ enum Lifecycle {
     Draining { since: Instant },
 }
 
+/// Per-incarnation counts across capabilities, with eligibility for the queried capability.
+#[derive(Clone, Debug)]
+pub struct BackendMetrics<T> {
+    pub id: BackendId,
+    pub target: T,
+    pub ready: bool,
+    pub active: usize,
+    pub assignments: usize,
+    pub failures: usize,
+}
+
+#[derive(Default, Debug)]
+struct Counts {
+    active: AtomicUsize,
+    failures: AtomicUsize,
+    assignments: AtomicUsize,
+}
+
 #[derive(Debug)]
 struct Member<T, K> {
     backend: Backend<T, K>,
     health: Vec<Health>,
+    // Keep sequence numbers unique even if a capability is removed and
+    // later reintroduced on the same backend incarnation.
+    last_event: u64,
     scope: WeakScope,
-    active: Arc<AtomicUsize>,
+    counts: Arc<Counts>,
     lifecycle: Lifecycle,
 }
 
@@ -198,15 +229,18 @@ impl<T: Clone, K: Eq> Member<T, K> {
             && !self.scope.is_cancelled()
     }
 
-    fn assign(&self) -> Option<Assignment<T>> {
+    fn assign(&self, key: &K) -> Option<Assignment<T>> {
+        let index = self.index(key)?;
         let scope = self.scope.try_hold().ok()?;
         let target = self.backend.target.clone();
-        self.active.fetch_add(1, Ordering::Relaxed);
+        self.counts.active.fetch_add(1, Ordering::Relaxed);
+        self.counts.assignments.fetch_add(1, Ordering::Relaxed);
         Some(Assignment {
             id: self.backend.id,
             target,
             scope,
-            active: self.active.clone(),
+            counts: self.counts.clone(),
+            health: (index, self.health[index].sequence),
         })
     }
 }
@@ -310,6 +344,7 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
                     m
                 } else {
                     Member {
+                        last_event: 0,
                         health: backend
                             .capabilities
                             .iter()
@@ -317,7 +352,7 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
                             .collect(),
                         backend,
                         scope: Scope::new().into_weak_scope(),
-                        active: Arc::default(),
+                        counts: Arc::default(),
                         lifecycle: Lifecycle::Active,
                     }
                 };
@@ -374,7 +409,8 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
                 return None;
             }
             let i = m.index(&key)?;
-            m.health[i].sequence += 1;
+            m.last_event += 1;
+            m.health[i].sequence = m.last_event;
             (
                 revision,
                 i,
@@ -397,6 +433,8 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
         if !matches!(m.lifecycle, Lifecycle::Active) || h.sequence != sequence {
             return None;
         }
+
+        h.applied = sequence;
         if h.ready == ok {
             h.streak = 0;
         } else {
@@ -416,6 +454,38 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
             }
         }
         Some(h.ready)
+    }
+
+    /// Immediately withdraw a failed assignment until the next successful
+    /// readiness check. Ignore late reports from a removed incarnation or
+    /// a check that started after this assignment and already completed.
+    /// A check that was already running when we assigned the flow may
+    /// reflect an older observation even when its result arrived later.
+    pub fn report_failure(&self, flow: &Assignment<T>, key: K) -> bool {
+        let mut state = self.state.lock();
+        let Some(member) = state.members.get_mut(&flow.id) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&member.counts, &flow.counts) || !member.eligible(&key) {
+            return false;
+        }
+        let Some(index) = member.index(&key) else {
+            return false;
+        };
+        let health = &mut member.health[index];
+        let (assigned_index, observed) = flow.health;
+        if assigned_index != index || health.applied > observed {
+            return false;
+        }
+
+        // An older probe can still report success after this connection failed.
+        member.last_event += 1;
+        health.sequence = member.last_event;
+        health.applied = member.last_event;
+        health.ready = false;
+        health.streak = 0;
+        state.transitions += 1;
+        true
     }
 
     /// Round robin within the eligible set. None means reject this flow.
@@ -450,7 +520,7 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
                 }
                 if m.eligible(&key)
                     && matcher.matches(None, &m.backend)
-                    && let Some(flow) = m.assign()
+                    && let Some(flow) = m.assign(&key)
                 {
                     return Some(flow);
                 }
@@ -469,12 +539,12 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
             .members
             .values()
             .filter(|m| m.eligible(&key))
-            .map(|m| (&m.backend, m.active.load(Ordering::Relaxed)));
+            .map(|m| (&m.backend, m.counts.active.load(Ordering::Relaxed)));
         let flow = picker
             .pick(key, candidates)
             .and_then(|id| s.members.get(&id))
             .filter(|m| m.eligible(&key))
-            .and_then(Member::assign);
+            .and_then(|member| member.assign(&key));
         if flow.is_none() {
             s.misses += 1;
         }
@@ -506,11 +576,39 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
         (s.misses, s.transitions)
     }
 
+    /// Count eligible backends without taking a lease or moving a picker.
+    pub fn healthy_count(&self, key: K) -> usize {
+        self.state
+            .lock()
+            .members
+            .values()
+            .filter(|m| m.eligible(&key))
+            .count()
+    }
+
+    /// Take a point-in-time inventory for reporting. No callbacks run under the lock.
+    pub fn metrics(&self, key: K) -> Vec<BackendMetrics<T>> {
+        let state = self.state.lock();
+        state
+            .members
+            .values()
+            .filter(|m| m.index(&key).is_some())
+            .map(|m| BackendMetrics {
+                id: m.backend.id,
+                target: m.backend.target.clone(),
+                ready: m.eligible(&key),
+                active: m.counts.active.load(Ordering::Relaxed),
+                assignments: m.counts.assignments.load(Ordering::Relaxed),
+                failures: m.counts.failures.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+
     /// Current leases for this incarnation, including leases being drained.
     pub fn active(&self, id: BackendId) -> Option<usize> {
         let s = self.state.lock();
         let m = s.members.get(&id)?;
-        Some(m.active.load(Ordering::Relaxed))
+        Some(m.counts.active.load(Ordering::Relaxed))
     }
 }
 
@@ -518,13 +616,19 @@ impl<T: Clone + Eq, K: Copy + Eq> BackendPool<T, K> {
 #[derive(Debug)]
 #[must_use]
 pub struct Assignment<T> {
+    health: (usize, u64),
     pub id: BackendId,
     pub target: T,
     scope: Scope,
-    active: Arc<AtomicUsize>,
+    counts: Arc<Counts>,
 }
 
 impl<T> Assignment<T> {
+    /// Count a failed exchange without changing backend health. Call once per failure.
+    pub fn record_failure(&self) {
+        self.counts.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Pass this to services that should stop on forced shutdown.
     #[inline(always)]
     pub fn scope(&self) -> WeakScope {
@@ -544,7 +648,7 @@ impl<T> Assignment<T> {
 
 impl<T> Drop for Assignment<T> {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
+        self.counts.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

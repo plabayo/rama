@@ -8,7 +8,6 @@ use std::{sync::LazyLock, time::SystemTime};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use itertools::Itertools as _;
 use rama::{
-    cli::service::tls::NegotiatedTlsInfo,
     crypto::digest::sha256_slices,
     error::BoxError,
     extensions::ExtensionsRef,
@@ -34,6 +33,7 @@ use rama::{
     },
     quic::QuicHandshakeParameters,
     telemetry::tracing,
+    tls::server::NegotiatedTlsInfo,
     tls::server::ServerClientHellos,
     ua::profile::model::{http::Http2Settings, js::JsProfileWebApis, ua::UserAgentSourceInfo},
 };
@@ -1118,7 +1118,7 @@ impl From<RequestInfo> for Table {
 /// the `x-geo-attribution` header.
 fn geo_report(info: &IpGeoInfo) -> impl IntoHtml + use<> {
     let rows = |loc: &rama::net::address::ip::geo::GeoLocation| {
-        rama::cli::service::geo::geo_location_rows(loc)
+        rama::serve::service::geo::geo_location_rows(loc)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
             .collect::<Vec<_>>()

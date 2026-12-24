@@ -1,0 +1,11 @@
+fn main() {
+    serve.echo()
+        .bind("127.0.0.1:8080")
+        .mode("tcp")
+        .start();
+
+    serve.echo()
+        .bind("[::1]:8080")
+        .mode("tcp")
+        .start();
+}

@@ -15,6 +15,8 @@ pub const LOCATION_HEADER: &str = "location";
 ///
 /// [rfc8555 section 7.1.1]: https://datatracker.ietf.org/doc/html/rfc8555/#section-7.1.1
 pub struct Directory {
+    /// Base URL for RFC 9773 renewal information.
+    pub renewal_info: Option<String>,
     /// URL for requesting a new nonce
     pub new_nonce: String,
     /// URL for creating a new account
@@ -60,8 +62,8 @@ pub struct Account {
     pub contact: Option<Vec<String>>,
     /// Did account already agree to terms of service
     pub terms_of_service_agreed: Option<bool>,
-    /// TODO
-    pub external_account_binding: Option<()>,
+    /// External account binding echoed by the directory.
+    pub external_account_binding: Option<serde_json::Value>,
     /// Url to fetch list of orders created by this account
     pub orders: Option<String>,
 }
@@ -98,6 +100,8 @@ pub struct OrdersList {
 ///
 /// [rfc8555 section 7.1.3]: https://datatracker.ietf.org/doc/html/rfc8555/#section-7.1.3
 pub struct Order {
+    /// Certificate identifier echoed by an ARI-enabled issuer.
+    pub replaces: Option<String>,
     /// Current status of this order
     pub status: OrderStatus,
     /// When this order will expire when status is pending or valid
@@ -249,6 +253,9 @@ impl std::fmt::Display for RawProblemResponse {
 ///
 /// [rfc8555 section 6.7]: https://datatracker.ietf.org/doc/html/rfc8555#section-6.7
 pub enum Problem {
+    /// The previous certificate was already replaced (RFC 9773).
+    #[serde(rename = "urn:ietf:params:acme:error:alreadyReplaced")]
+    AlreadyReplaced(String),
     /// The request specified an account that does not exist
     #[serde(rename = "urn:ietf:params:acme:error:accountDoesNotExist")]
     AccountDoesNotExist(String),
@@ -329,6 +336,7 @@ pub enum Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self {
+            Self::AlreadyReplaced(detail) => write!(f, "certificate already replaced: {detail}"),
             Self::AccountDoesNotExist(detail) => write!(f, "account does not exist: {detail}"),
             Self::AlreadyRevoked(detail) => write!(f, "already revoked: {detail}"),
             Self::BadCSR(detail) => write!(f, "bad csr: {detail}"),

@@ -41,6 +41,11 @@ You can find these integration tests at [./tests/integration](./tests/integratio
 - [`http_multipart.rs`](./src/http_multipart.rs) - `multipart/form-data` upload handling
 - [`http_advanced_router.rs`](./src/http_advanced_router.rs) - Advanced http router composition examples
 
+### Roto middleware and endpoints
+
+- [`roto_http.rs`](./src/roto_http.rs) - Protect internal routes with scripted HTTP middleware and serve a Roto endpoint
+- [`roto_custom.rs`](./src/roto_custom.rs) and [`roto_custom.roto`](./src/roto_custom.roto) - Combine a Rust health service, middleware and a helper with a scripted endpoint
+
 ### Advanced HTTP Features
 - [`http_health_check.rs`](./src/http_health_check.rs) - Connection state management
 - [`http_rate_limit.rs`](./src/http_rate_limit.rs) - Rate limiting implementation
@@ -245,7 +250,8 @@ Other locations that demonstrate how to make and run a Transparent Proxy:
 - [`quic_client_server.rs`](./src/quic_client_server.rs) - Authenticated QUIC client and server on one shared graceful runtime, exchanging a bidirectional request and a unidirectional upload
 - [`quic_h3_mitm_proxy.rs`](./src/quic_h3_mitm_proxy.rs) - Conditional QUIC interception: peeks each association's ClientHello, terminates HTTP/3 for chosen server names and forwards the rest untouched (executable end-to-end coverage in the integration suite)
 - [`quic_terminating_relay.rs`](./src/quic_terminating_relay.rs) - Terminating QUIC relay: presents its own identity downstream and authenticates the origin upstream, relaying client-initiated bidirectional streams
-- [`tcp_listener_fd_passing.rs`](./src/tcp_listener_fd_passing.rs) - FD passing via SCM_RIGHTS for zero-downtime restarts (Unix-only)
+- [`tcp_graceful_handoff.rs`](./src/tcp_graceful_handoff.rs) - Replace a live TCP server with readiness checks, rollback and connection draining (Unix only)
+- [`tcp_listener_fd_passing.rs`](./src/tcp_listener_fd_passing.rs) - Pass a bound listener to a worker using SCM_RIGHTS (Unix only)
 - [`tcp_listener_hello.rs`](./src/tcp_listener_hello.rs) - Basic TCP listener example
 - [`tcp_listener_layers.rs`](./src/tcp_listener_layers.rs) - TCP listener with layers
 - [`tcp_nd_json.rs`](./src/tcp_nd_json.rs) - TCP listener serving a ndjson (Newline Delimited JSON) stream of data

@@ -1,0 +1,32 @@
+// Prepare fixed headers and the path prefix once, outside the request hooks.
+const PRIVATE: String = "/private";
+
+const GATEWAY: Header = http.header("x-gateway", "rama");
+
+const POWERED_BY: Header = http.header("x-powered-by", "rama");
+
+fn endpoint(req: Request) -> Response {
+    match req.uri().first_query_value("name") {
+        Some(name) => http.text(f"Hello {name}!"),
+        None => http.text("Hello!"),
+    }
+}
+
+filtermap handle_request(req: Request) {
+    if req.uri().has_path_prefix(PRIVATE) {
+        reject http.response(403)
+    }
+
+    accept req.remove_header("x-debug").set_header(GATEWAY)
+}
+
+fn handle_response(res: Response) -> Response {
+    res.set_header(POWERED_BY)
+}
+
+fn main() {
+    let app = http.endpoint()
+        .layers([http.middleware()]);
+
+    http.listen("127.0.0.1:8080").serve(app);
+}

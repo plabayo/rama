@@ -1,0 +1,9 @@
+fn inspect(req: Request) -> Response {
+    match req.header("x-after", "ignored").ja4h() {
+        Some(value) => match req.akamai_h2() {
+            None => http.text(value),
+            Some(h2) => http.text(h2),
+        },
+        None => http.response(400),
+    }
+}

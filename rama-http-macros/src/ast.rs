@@ -53,7 +53,7 @@ impl ToString for AttrName {
 }
 
 pub(crate) enum AttrValue {
-    Expr(Expr),
+    Expr(Box<Expr>),
     Bool(bool),
 }
 
@@ -70,7 +70,7 @@ impl Parse for AttrValue {
 impl From<AttrValue> for Expr {
     fn from(value: AttrValue) -> Self {
         match value {
-            AttrValue::Expr(expr) => expr,
+            AttrValue::Expr(expr) => *expr,
             AttrValue::Bool(b) => Self::Lit(syn::ExprLit {
                 attrs: Vec::new(),
                 lit: Lit::Bool(syn::LitBool::new(b, proc_macro2::Span::call_site())),

@@ -1,0 +1,9 @@
+fn proxy(target: String) -> HttpService {
+    tcp.pool([target])
+        .http()
+        .preserve_host()
+        .max_in_flight(128)
+        .header_timeout(time.seconds(10))
+        .idle_timeout(time.seconds(5))
+        .reverse_proxy()
+}

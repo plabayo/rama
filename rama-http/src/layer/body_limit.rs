@@ -67,6 +67,48 @@ impl BodyLimitLayer {
     pub const fn new(size: usize) -> Self {
         Self { size }
     }
+
+    /// Return 413 before dispatch when the body already has a known lower
+    /// bound above the configured limit. Unknown lengths are still limited
+    /// as the inner service consumes them. A zero limit disables both checks.
+    #[must_use]
+    pub const fn reject_oversized(self) -> RejectOversizedLayer {
+        RejectOversizedLayer(self)
+    }
+}
+
+/// Request limit with early rejection of known oversized bodies.
+#[derive(Clone, Debug)]
+pub struct RejectOversizedLayer(BodyLimitLayer);
+
+impl<S> Layer<S> for RejectOversizedLayer {
+    type Service = RejectOversized<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RejectOversized(self.0.layer(inner))
+    }
+}
+
+/// A service created by [BodyLimitLayer::reject_oversized].
+#[derive(Clone, Debug)]
+pub struct RejectOversized<S>(BodyLimitService<S>);
+
+impl<S> Service<Request> for RejectOversized<S>
+where
+    S: Service<Request, Output = crate::Response>,
+{
+    type Output = crate::Response;
+
+    type Error = S::Error;
+
+    async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
+        use crate::service::web::response::IntoResponse as _;
+
+        if self.0.size != 0 && req.body().size_hint().lower() > self.0.size as u64 {
+            return Ok(crate::StatusCode::PAYLOAD_TOO_LARGE.into_response());
+        }
+        self.0.serve(req).await
+    }
 }
 
 impl<S> Layer<S> for BodyLimitLayer {
@@ -166,6 +208,23 @@ mod tests {
         assert_eq!(additional_request_limit(8, Some(5)), None);
         assert_eq!(additional_request_limit(8, Some(8)), None);
         assert_eq!(additional_request_limit(5, Some(8)), Some(5));
+    }
+
+    #[tokio::test]
+    async fn early_rejection_accepts_the_exact_limit() {
+        use super::BodyLimitLayer;
+        use crate::{Body, Request, StatusCode, service::web::response::IntoResponse as _};
+        use rama_core::{Layer as _, Service as _, service::service_fn};
+
+        let svc = BodyLimitLayer::new(4)
+            .reject_oversized()
+            .into_layer(service_fn(async |_: Request| {
+                Ok::<_, std::convert::Infallible>(StatusCode::NO_CONTENT.into_response())
+            }));
+        for (text, expected) in [("1234", 204), ("12345", 413)] {
+            let response = svc.serve(Request::new(Body::from(text))).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 
     #[test]

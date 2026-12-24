@@ -100,3 +100,6 @@ pub mod __private {
 #[cfg(feature = "inspect")]
 #[cfg_attr(docsrs, doc(cfg(feature = "inspect")))]
 pub mod inspect;
+
+#[cfg(feature = "roto")]
+pub mod roto;

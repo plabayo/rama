@@ -3,6 +3,7 @@ use std::{
     future::Future,
     io::IoSliceMut,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, Ordering},
     task::{Wake, Waker},
     time::Duration,

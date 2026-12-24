@@ -9,9 +9,10 @@ use std::{
 
 use clap::Args;
 use itertools::Itertools;
+use rama::http::server::{HttpVersions, TcpHttpVersion};
+use rama::utils::rate::Rate;
 use rama::{
     Service,
-    cli::{ForwardKind, connection_scope},
     combinators::{Either, Either7},
     error::{BoxError, ErrorContext},
     extensions::{Extension, ExtensionsRef},
@@ -49,6 +50,7 @@ use rama::{
         tls::ApplicationProtocol,
     },
     proxy::haproxy::server::HaProxyLayer,
+    serve::{ForwardKind, connection_scope},
     service::service_fn,
     telemetry::tracing,
     tls::{
@@ -81,11 +83,9 @@ use state::State;
 
 use crate::utils::{
     connection::ConnectionGraceArgs,
-    http::{HttpVersions, TcpHttpVersion},
     http3::{
         Http3Args, Http3BootstrapCleanupLayer, Http3Endpoints, HttpListeners, OBSERVATION_LIMITS,
     },
-    rate::opt_per_sec,
     tls::try_new_server_config,
 };
 
@@ -130,7 +130,7 @@ pub struct CliCommandFingerprint {
     /// (0 = no limit)
     concurrent: usize,
 
-    #[arg(short = 't', long, default_value_t = 60.)]
+    #[arg(value_name = "SECONDS", short = 't', long, default_value_t = 60.)]
     /// the age in seconds at which each connection starts draining, give or take a tenth
     ///
     /// It is dropped `--timeout-grace` later. (<= 0.0 = no limit)
@@ -197,13 +197,37 @@ pub struct CliCommandFingerprint {
     cross_site_domain: Option<Domain>,
 }
 
+use rama::serve::ConnectionLimits;
+use rama::serve::service::roto::startup::Fingerprint;
+
+impl From<CliCommandFingerprint> for Fingerprint {
+    fn from(args: CliCommandFingerprint) -> Self {
+        Self::default()
+            .with_limits(
+                ConnectionLimits::default()
+                    .with_concurrent(args.concurrent)
+                    .with_timeout(Duration::try_from_secs_f64(args.timeout).unwrap_or_default())
+                    .with_connection_grace(args.connection_grace.grace())
+                    .with_rate(args.rate)
+                    .with_throttle(args.throttle),
+            )
+            .with_bind(args.bind)
+            .maybe_with_forward(args.forward)
+            .with_http_version(args.http_version)
+            .with_http3(args.http3.into())
+            .with_secure(args.secure)
+            .maybe_with_same_site_domain(args.same_site_domain)
+            .maybe_with_cross_site_domain(args.cross_site_domain)
+    }
+}
+
 /// run the rama FP service
 pub async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
-    cfg: CliCommandFingerprint,
+    cfg: Fingerprint,
 ) -> Result<(), BoxError> {
-    let (tcp_forwarded_layer, http_forwarded_layer) = match &cfg.forward {
+    let (tcp_forwarded_layer, http_forwarded_layer) = match cfg.forward() {
         None => (None, None),
         Some(ForwardKind::Forwarded) => {
             (None, Some(Either7::A(GetForwardedHeaderLayer::forwarded())))
@@ -236,10 +260,10 @@ pub async fn run(
     };
 
     let mut maybe_tls_server_config = cfg
-        .secure
+        .secure()
         .then(|| {
             try_new_server_config(
-                Some(match cfg.http_version.tcp() {
+                Some(match cfg.http_version().tcp() {
                     Some(TcpHttpVersion::H1) => vec![ApplicationProtocol::HTTP_11],
                     Some(TcpHttpVersion::H2) => vec![ApplicationProtocol::HTTP_2],
                     Some(TcpHttpVersion::Auto) | None => {
@@ -256,10 +280,10 @@ pub async fn run(
     };
     let listeners = HttpListeners::bind_observed(
         scope.clone(),
-        cfg.bind,
-        cfg.http_version,
+        cfg.bind(),
+        cfg.http_version(),
         maybe_tls_server_config.as_ref(),
-        &cfg.http3,
+        &cfg.http3(),
     )
     .await
     .context("bind fp service")?;
@@ -272,8 +296,8 @@ pub async fn run(
         .context("create state")?;
     state.probe_http3 = listeners.http3.is_some() && listeners.tcp.is_some();
     state.sites = Sites::try_new(
-        cfg.same_site_domain.clone(),
-        cfg.cross_site_domain.clone(),
+        cfg.same_site_domain().cloned(),
+        cfg.cross_site_domain().cloned(),
         storage_auth.as_deref(),
     )
     .context("configure site probes")?;
@@ -323,14 +347,14 @@ pub async fn run(
     //   * permitting the same-origin WebSocket on `/api/ws` (the bare
     //     `'self'` keyword is scheme-aware in CSP3 and covers `ws:` /
     //     `wss:` to the same origin, so no scheme wildcard is needed).
-    let fp_csp = rama::cli::service::http_security::rama_html_csp()
+    let fp_csp = rama::serve::service::http_security::rama_html_csp()
         .with_connect_src(rama::http::headers::SourceList::self_origin());
     let fp_csp = match &state.sites {
         Some(sites) => sites.extend_csp(fp_csp),
         None => fp_csp,
     };
     let (csp_layer, nosniff_layer, _referrer_layer, frame_layer) =
-        rama::cli::service::http_security::defence_in_depth_layer(fp_csp);
+        rama::serve::service::http_security::defence_in_depth_layer(fp_csp);
     // The browser default: captures then hold the Referer field where browsers send it.
     let referrer_layer = SetResponseHeaderLayer::if_not_present_typed(
         ReferrerPolicy::STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
@@ -343,13 +367,13 @@ pub async fn run(
             .as_ref()
             .map(|db| db.attributions().collect())
             .unwrap_or_default();
-        (!notices.is_empty()).then(|| rama::cli::service::geo::geo_attribution_layer(notices))
+        (!notices.is_empty()).then(|| rama::serve::service::geo::geo_attribution_layer(notices))
     };
 
     let middlewares = (
         TraceLayer::new_for_http(),
         CompressionLayer::new(),
-        opt_per_sec(Some(cfg.rate)).map(|rate| {
+        Rate::try_per_sec(cfg.limits().rate()).map(|rate| {
             LimitLayer::new(RatePolicy::abort(rate)).with_error_into_response_fn(
                 |err: RateLimitReached| Ok::<_, Infallible>(err.into_response()),
             )
@@ -458,7 +482,7 @@ pub async fn run(
 fn serve_http<Response>(
     scope: &WeakScope,
     http3_endpoints: &Http3Endpoints,
-    cfg: &CliCommandFingerprint,
+    cfg: &Fingerprint,
     listeners: HttpListeners,
     maybe_tls_server_config: Option<TlsServerConfig>,
     http_service: impl Service<Request, Output = Response, Error = Infallible> + Clone,
@@ -474,12 +498,12 @@ where
     let (maybe_ha_proxy_layer, collection_layer, outer_hello_layer) = connection_layers;
     let connection_timeout = connection_scope(
         scope,
-        Duration::try_from_secs_f64(cfg.timeout).unwrap_or_default(),
-        cfg.connection_grace.grace(),
+        cfg.limits().max_age(),
+        cfg.limits().connection_grace(),
     );
-    let connection_limit = LimitLayer::new(if cfg.concurrent > 0 {
+    let connection_limit = LimitLayer::new(if cfg.limits().concurrent() > 0 {
         Either::A(ConcurrentPolicy::max_with_backoff(
-            cfg.concurrent,
+            cfg.limits().concurrent(),
             ExponentialBackoff::default(),
         ))
     } else {
@@ -488,7 +512,7 @@ where
     // Limit the body size to 1MB for both request and response
     let body_limit = BodyLimitLayer::symmetric(REQUEST_BODY_LIMIT);
     // One layer for both: QUIC paces all streams of a connection against one budget.
-    let throttle = opt_per_sec(Some(cfg.throttle))
+    let throttle = Rate::try_per_sec(cfg.limits().throttle())
         .map(|rate| ThrottleLayer::symmetric(ThrottleMode::per_conn(rate)));
 
     if let Some(endpoint) = listeners.http3 {
@@ -506,14 +530,14 @@ where
         )
             .into_layer(
                 http3.service(
-                    Http3BootstrapCleanupLayer::new(cfg.http3.h3_bootstrap_bind)
+                    Http3BootstrapCleanupLayer::new(cfg.http3().h3_bootstrap_bind())
                         .into_layer(http_service.clone()),
                 ),
             );
         http3_endpoints.serve(scope, "FP", endpoint, Arc::new(http3_service))?;
     }
 
-    let Some((tcp_listener, tcp_version)) = listeners.tcp.zip(cfg.http_version.tcp()) else {
+    let Some((tcp_listener, tcp_version)) = listeners.tcp.zip(cfg.http_version().tcp()) else {
         return Ok(());
     };
     let bind_address = tcp_listener
@@ -536,8 +560,8 @@ where
         maybe_tls_server_config.map(|cfg| TlsAcceptorLayer::new(cfg).with_store_client_hello(true)),
     );
 
-    let bind = cfg.bind;
-    scope.try_hold()?.into_spawn_task({
+    let bind = cfg.bind();
+    crate::cmd::serve::startup::defer_spawn(scope.try_hold()?, {
         let scope = scope.clone();
         async move {
             match tcp_version {
@@ -592,7 +616,7 @@ where
                 }
             }
         }
-    });
+    })?;
 
     Ok(())
 }
@@ -749,26 +773,11 @@ mod tests {
         net::TcpStream,
     };
 
-    fn plaintext_h1_config() -> CliCommandFingerprint {
-        CliCommandFingerprint {
-            bind: SocketAddress::local_ipv4(0),
-            concurrent: 0,
-            timeout: 2.,
-            connection_grace: ConnectionGraceArgs::default(),
-            rate: 0,
-            throttle: 0,
-            forward: None,
-            http_version: "h1".parse().unwrap(),
-            http3: Http3Args {
-                h3_bind: None,
-                h3_mtu_upper_bound: None,
-                h3_bootstrap_bind: None,
-                h3_no_session_resumption: false,
-            },
-            secure: false,
-            same_site_domain: None,
-            cross_site_domain: None,
-        }
+    fn plaintext_h1_config() -> Fingerprint {
+        Fingerprint::default()
+            .with_limits(ConnectionLimits::default().with_timeout(Duration::from_secs(2)))
+            .with_bind(SocketAddress::local_ipv4(0))
+            .with_http_version("h1".parse().unwrap())
     }
 
     #[tokio::test]
@@ -778,10 +787,10 @@ mod tests {
             let cfg = plaintext_h1_config();
             let listeners = HttpListeners::bind(
                 scope.clone_weak(),
-                cfg.bind,
-                cfg.http_version,
+                cfg.bind(),
+                cfg.http_version(),
                 None,
-                &cfg.http3,
+                &cfg.http3(),
             )
             .await
             .unwrap();
@@ -833,10 +842,15 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let scope = WeakScope::detached();
             let cfg = plaintext_h1_config();
-            let listeners =
-                HttpListeners::bind(scope.clone(), cfg.bind, cfg.http_version, None, &cfg.http3)
-                    .await
-                    .unwrap();
+            let listeners = HttpListeners::bind(
+                scope.clone(),
+                cfg.bind(),
+                cfg.http_version(),
+                None,
+                &cfg.http3(),
+            )
+            .await
+            .unwrap();
             let address = listeners.tcp.as_ref().unwrap().local_addr().unwrap();
             serve_http(
                 &scope,

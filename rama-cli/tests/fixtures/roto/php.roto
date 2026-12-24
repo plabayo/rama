@@ -1,0 +1,11 @@
+fn main() {
+    let php = fastcgi.php_fpm("127.0.0.1:9000", "/srv/www/index.php")
+        .layers([http.timeout(time.seconds(10)), http.body_limit(octets.mib(1))]);
+
+    let app = http.router()
+        .get("/health", http.status(204))
+        .path_prefix("/app", php);
+
+    http.listen("127.0.0.1:8080").serve(php);
+    http.listen("127.0.0.1:8081").serve(app);
+}

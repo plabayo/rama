@@ -1,0 +1,11 @@
+fn main() {
+    let blocked = net.networks_from_file("blocked.cidr").watch();
+
+    let staff = net.networks([127.0.0.0/8, 2001:db8::/32])
+        .except(blocked);
+
+    let service = http.status(204)
+        .layers([http.trace(), http.allow_clients(staff)]);
+
+    http.listen("127.0.0.1:8080").serve(service);
+}

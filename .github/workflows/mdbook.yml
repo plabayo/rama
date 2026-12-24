@@ -231,6 +231,11 @@ jobs:
       - uses: ./.github/actions/install-tools
         with:
           tool: just
+      - name: Generate the Roto reference and verify the native Rust links
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+        run: just doc-roto docs/www/docs
       # The README's LoC badge reads this file from the published site.
       - name: Generate LoC badge
         run: just scripts/ci/loc-badge docs/www/static/badges/loc.json

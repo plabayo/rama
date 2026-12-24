@@ -1,0 +1,24 @@
+fn main() {
+    let edge = http.forwarded()
+        .x_forwarded_for()
+        .trusted_proxies([127.0.0.1/32]);
+
+    let client = net.rate(60, time.minutes(1)).burst(2);
+    let egress = net.bandwidth(octets.mib(1), time.seconds(1)).shared();
+
+    let download = http.file("public/test.txt")
+        .layers([
+            http.rate_limit_per_client(client),
+            http.download(egress)
+        ]);
+
+    let app = http.router()
+        .get("/download", download)
+        .get("/health", http.status(204))
+        .layers([edge, http.concurrency_limit(128)]);
+
+    http.listen("127.0.0.1:8080")
+        .max_connections(512)
+        .connection_rate(net.rate(100, time.seconds(1)))
+        .serve(app);
+}

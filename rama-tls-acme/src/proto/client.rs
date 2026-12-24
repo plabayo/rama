@@ -13,25 +13,35 @@ use std::fmt::Debug;
 /// [rfc8555 section 7.3]: https://datatracker.ietf.org/doc/html/rfc8555/#section-7.3
 pub struct CreateAccountOptions {
     /// Contact URLs for the account (e.g., "mailto:")
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub contact: Option<Vec<String>>,
     /// Indicates agreement with the terms of service
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub terms_of_service_agreed: Option<bool>,
     /// If true, only return an existing account; do not create a new one
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub only_return_existing: Option<bool>,
-    /// Placeholder for external account binding (not yet supported)
-    pub external_account_binding: Option<()>,
+    /// Nested JWS linking the account key to the issuer account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_account_binding: Option<serde_json::Value>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 /// List of [`Identifier`] for which we want to issue certificate(s), defined in [rfc8555 section 7.4]
 ///
 /// [rfc8555 section 7.4]: https://datatracker.ietf.org/doc/html/rfc8555/#section-7.4
 pub struct NewOrderPayload {
+    /// RFC 9773 identifier of the certificate being renewed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     /// Identifiers for which we want to issue certificate(s)
     pub identifiers: Vec<Identifier>,
     /// Requested value of not_before field in certificate
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub not_before: Option<String>,
     /// Requested value of not_after field in certificate
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub not_after: Option<String>,
 }
 

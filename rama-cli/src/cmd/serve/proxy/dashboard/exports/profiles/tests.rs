@@ -1,10 +1,8 @@
 use crate::{
     cmd::serve::proxy::capture::{CaptureHttpLayer, ConnectionId, test_store},
-    utils::{
-        http::HttpVersions,
-        http3::{Http3Args, HttpListeners, OBSERVATION_LIMITS},
-    },
+    utils::http3::{HttpListeners, OBSERVATION_LIMITS},
 };
+use rama::http::server::HttpVersions;
 use rama::{
     Layer, Service,
     graceful::WeakScope,
@@ -133,12 +131,7 @@ async fn real_h3_inspector_export_preserves_connection_and_request_evidence() {
         SocketAddress::local_ipv4(0),
         "h3".parse::<HttpVersions>().unwrap(),
         Some(&tls),
-        &Http3Args {
-            h3_bind: None,
-            h3_mtu_upper_bound: None,
-            h3_bootstrap_bind: None,
-            h3_no_session_resumption: false,
-        },
+        &Default::default(),
     )
     .await
     .unwrap();

@@ -47,6 +47,15 @@ impl Ja4H {
     pub fn compute(req: impl HttpRequestProvider) -> Result<Self, Ja4HComputeError> {
         let (header_map, http_method, version) = req.http_request_input();
 
+        Self::compute_from_parts(header_map, http_method, version)
+    }
+
+    /// Compute from borrowed request metadata without cloning the header map.
+    pub fn compute_from_parts(
+        header_map: &crate::HeaderMap,
+        http_method: &Method,
+        version: Version,
+    ) -> Result<Self, Ja4HComputeError> {
         let req_method = HttpRequestMethod::from(http_method.clone());
         let version: HttpVersion = version.try_into()?;
 

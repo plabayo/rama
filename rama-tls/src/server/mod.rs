@@ -21,6 +21,11 @@ mod hello;
 #[doc(inline)]
 pub use hello::{ServerHello, parse_encrypted_extensions};
 
+mod negotiated;
+mod pem;
+#[doc(inline)]
+pub use negotiated::NegotiatedTlsInfo;
+
 mod peek;
 #[doc(inline)]
 pub use peek::{NoTlsRejectError, TlsEgressPredicate, TlsPeekRouter, TlsPrefixedIo};

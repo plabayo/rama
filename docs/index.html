@@ -23,7 +23,7 @@
     <meta property="og:site_name" content="ramaproxy.org" />
     <meta property="og:image" content="https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg" />
 
-    <link rel="stylesheet" href="static/style.css?v=20261207" />
+    <link rel="stylesheet" href="static/style.css?v=20261223" />
     <script src="static/site.js?v=20261109" defer></script>
 </head>
 
@@ -41,6 +41,7 @@
             <ul class="nav-links">
                 <li class="nav-optional"><a href="https://ramaproxy.org/book/">Book</a></li>
                 <li class="nav-optional"><a href="https://ramaproxy.org/docs/rama/index.html">Docs</a></li>
+                <li class="nav-optional"><a href="#roto">Roto</a></li>
                 <li class="nav-optional"><a href="https://github.com/plabayo/rama/tree/main/examples#rama-examples">Examples</a></li>
                 <li class="nav-optional"><a href="https://plabayo.tech/blog?tag=Rama">Blog</a></li>
                 <li>
@@ -313,6 +314,60 @@
                 <a href="https://ramaproxy.org/book/deploy/rama-cli.html">Alternative Installation Methods</a>
                 <a href="https://docs.rs/rama/latest/rama/">Rust Documentation</a>
                 <a href="https://github.com/plabayo/rama">Source Code</a>
+            </div>
+        </section>
+
+        <section class="container section roto-intro" aria-labelledby="roto">
+            <div>
+                <h2 id="roto" class="section-title"><a href="#roto">Route web traffic with <span>Roto</span></a></h2>
+                <p class="section-lead">
+                    Run a reverse proxy with one command. This gateway sends orders to the healthy
+                    backend with the fewest active requests and answers health checks locally.
+                </p>
+                <p>
+                    Write your routes in <a href="https://codeberg.org/NLnetLabs/roto" target="_blank" rel="noopener">Roto by NLnet Labs</a>.
+                    Rama checks the script at startup and builds the services in Rust.
+                </p>
+                <p>
+                    <strong>Bring your own Rust code.</strong> Expose your services, middleware and
+                    helper functions to Roto. Combine them with Rama's built-ins, or give scripts
+                    just the API your application needs.
+                    See the <a href="https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.rs" target="_blank" rel="noopener">Rust bindings</a>
+                    and the <a href="https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.roto" target="_blank" rel="noopener">Roto script</a> that uses them.
+                </p>
+                <div class="cta-row">
+                    <a class="btn btn-primary" href="/docs/roto/">Roto reference <span class="arrow" aria-hidden="true">→</span></a>
+                    <a class="btn btn-secondary" href="/docs/roto/#examples">Browse examples</a>
+                </div>
+            </div>
+            <div class="roto-demo">
+                <div class="code-window">
+                    <div class="code-file">gateway.roto</div>
+<pre><code id="roto-gateway"><span class="roto-keyword">fn</span> main() {
+    <span class="roto-keyword">let</span> backends = [
+        <span class="roto-string">"127.0.0.1:9001"</span>,
+        <span class="roto-string">"127.0.0.1:9002"</span>
+    ];
+
+    <span class="roto-keyword">let</span> orders = tcp.pool(backends)
+        .balance_policy(net.least_connections())
+        .http()
+        .health_check(<span class="roto-string">"/ready"</span>)
+        .reverse_proxy();
+
+    <span class="roto-keyword">let</span> app = http.router()
+        .get(<span class="roto-string">"/health"</span>, http.status(204))
+        .path_prefix(<span class="roto-string">"/orders"</span>, orders);
+
+    http.listen(<span class="roto-string">"127.0.0.1:8080"</span>).serve(app);
+}
+</code></pre>
+                </div>
+                <p>Save as <code>gateway.roto</code>. Both backends should return 200 on <code>/ready</code>.</p>
+                <button class="copy-button" type="button" data-copy="rama serve -f gateway.roto">
+                    <span class="cmd">rama serve -f gateway.roto</span>
+                    <span class="copy-state" aria-hidden="true"></span>
+                </button>
             </div>
         </section>
 

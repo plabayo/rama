@@ -1,0 +1,14 @@
+fn main() {
+    let web = tcp.pool(["10.0.1.11:8080", "10.0.1.12:8080"])
+        .health_check()
+        .balance_policy(net.least_connections())
+        .proxy_protocol_v2();
+
+    let tls = tcp.pool(["10.0.1.11:8443", "10.0.1.12:8443"])
+        .health_check()
+        .balance_policy(net.client_ip_hash())
+        .proxy_protocol_v2();
+
+    tcp.listen("0.0.0.0:80").serve(web);
+    tcp.listen("0.0.0.0:443").serve(tls);
+}

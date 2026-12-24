@@ -94,7 +94,6 @@ fn drain(child: &mut Child) -> Arc<Mutex<Vec<String>>> {
 use rama::{
     Layer, Service,
     error::BoxError,
-    http::client::ProxyConnector,
     http::service::client::{HttpClientExt, IntoUrl, RequestBuilder},
     http::ws::handshake::client::{HttpClientWebSocketExt, WebSocketRequestBuilder, WithService},
     http::{
@@ -118,6 +117,7 @@ use rama::http::layer::decompression::DecompressionLayer;
 #[cfg(all(feature = "http-full", feature = "boring"))]
 use rama::{
     crypto::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
+    net::address::Domain,
     tls::{
         client::{ServerVerifyMode, TlsClientConfig},
         server::{ServerAuthData, TlsServerConfig},
@@ -131,7 +131,7 @@ use rama::{
         feature = "boring"
     )
 ))]
-use rama::graceful::WeakScope;
+use rama::{graceful::WeakScope, http::client::ProxyConnector};
 
 #[cfg(all(feature = "http-full", feature = "rustls", not(feature = "boring")))]
 use rama::tls::client::TlsClientConfig;
@@ -620,9 +620,36 @@ impl ExampleRunner {
         }
     }
 
-    #[cfg(feature = "http-full")]
-    pub(super) fn set_client(&mut self, client: ClientService) {
-        self.client = client;
+    /// Use a fresh handshake for each certificate selection, even for the same URL.
+    #[cfg(all(feature = "http-full", feature = "boring"))]
+    pub(super) fn set_tls_server_name(&mut self, host: Option<&str>) {
+        let mut tls = TlsClientConfig::default_http()
+            .with_server_verify(ServerVerifyMode::Disable)
+            .with_store_server_cert_chain(true);
+
+        if let Some(host) = host {
+            tls.set_server_name(host.parse::<Domain>().unwrap());
+        }
+
+        let client = EasyHttpWebClient::connector_builder(WeakScope::detached())
+            .with_default_transport_connector()
+            .with_default_dns_connector()
+            .with_default_proxy_support::<Body>()
+            .with_tls_support_using_boringssl(tls)
+            .with_default_http_connector()
+            .without_connection_pool()
+            .build_client();
+
+        self.client = (
+            MapResultLayer::new(map_internal_client_error),
+            TraceLayer::new_for_http(),
+            #[cfg(feature = "compression")]
+            DecompressionLayer::new(),
+            FollowRedirectLayer::default(),
+            AddRequiredRequestHeadersLayer::default(),
+        )
+            .into_layer(client)
+            .boxed();
     }
 
     #[cfg(feature = "http-full")]

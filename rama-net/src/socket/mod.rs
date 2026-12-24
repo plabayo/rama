@@ -1,5 +1,9 @@
 pub use socket2 as core;
 
+mod shared_port;
+#[doc(inline)]
+pub use shared_port::bind_shared_port;
+
 mod as_socket_ref;
 #[doc(inline)]
 pub use as_socket_ref::AsSocketRef;
@@ -37,6 +41,10 @@ pub use tcp::TcpInfo;
 #[cfg(target_os = "linux")]
 #[cfg_attr(docsrs, doc(cfg(target_os = "linux")))]
 pub mod linux;
+
+#[cfg(unix)]
+#[cfg_attr(docsrs, doc(cfg(unix)))]
+pub mod unix;
 
 #[cfg(target_os = "windows")]
 #[cfg_attr(docsrs, doc(cfg(target_os = "windows")))]

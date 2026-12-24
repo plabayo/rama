@@ -1,0 +1,3 @@
+fn calculate(value: u32) -> u32 {
+    arithmetic.double(value)
+}

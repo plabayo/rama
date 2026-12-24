@@ -181,6 +181,18 @@ mod tests {
     };
 
     #[test]
+    fn skip_descriptors_that_no_longer_refer_to_sockets() {
+        use std::{fs::File, os::fd::AsRawFd};
+
+        let file = File::open("/dev/null").unwrap();
+        assert!(
+            inspect_socket(std::process::id(), file.as_raw_fd())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_process_without_descriptors_returns_an_empty_snapshot() {
         let mut child = ChildGuard(
             Command::new(std::env::current_exe().unwrap())

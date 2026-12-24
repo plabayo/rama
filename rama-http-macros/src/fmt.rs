@@ -185,7 +185,7 @@ impl<'s> Serializer<'s> {
             if !slice.is_empty() {
                 parts.push(Part::Str(slice));
             }
-            parts.push(Part::Expr(val));
+            parts.push(Part::Expr(Box::new(val)));
             cursor = i;
         }
 
@@ -200,7 +200,7 @@ impl<'s> Serializer<'s> {
 
 pub(crate) enum Part<'s> {
     Str(&'s str),
-    Expr(Expr),
+    Expr(Box<Expr>),
 }
 
 fn wrap_branch(root: &TokenStream, either: &Ident, count: u8, tokens: impl ToTokens) -> Block {

@@ -1,0 +1,13 @@
+fn endpoint(req: Request) -> Response {
+    match req.uri().first_query_value("name") {
+        Some(name) => http.text(app.welcome(name)),
+        None => http.text(app.welcome("visitor")),
+    }
+}
+
+fn application() -> HttpService {
+    http.router()
+        .get("/", http.endpoint())
+        .get("/health", app.health())
+        .layers([app.identify()])
+}

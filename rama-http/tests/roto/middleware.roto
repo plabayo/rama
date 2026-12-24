@@ -1,0 +1,62 @@
+filtermap handle_request(req: Request) {
+    if req.uri().has_path_prefix("/internal") {
+        reject http.response(403)
+    }
+    accept req.header("x-gateway", "rama")
+}
+
+fn handle_response(res: Response) -> Response {
+    res.header("x-origin", "edge")
+}
+
+fn replace_response(res: Response) -> Response {
+    http.response(503)
+}
+
+fn invalid_header(res: Response) -> Response {
+    res.header("invalid name", "bad")
+}
+
+filtermap passthrough(req: Request) {
+    accept req
+}
+
+fn unchanged(res: Response) -> Response {
+    res
+}
+
+filtermap edit_request(req: Request) {
+    if req.method() == "TRACE" {
+        reject
+    }
+    accept req.remove_header("x-remove").header("X-Changed", "new")
+}
+
+fn edit_response(res: Response) -> Response {
+    res.remove_header("x-remove").header("X-Changed", "new")
+}
+
+filtermap invalid_remove(req: Request) {
+    accept req.remove_header("invalid header")
+}
+
+fn invalid_append(res: Response) -> Response {
+    res.append_header("bad header", "ignored")
+}
+
+filtermap append_and_read(req: Request) {
+    let repeated = req.append_header("x-name", "second");
+    if repeated.get_header("x-name") != Some("first") {
+        reject http.response(400)
+    }
+
+    let fresh = repeated.remove_header("X-Name")
+        .append_header("x-name", "third")
+        .append_header("X-Name", "fourth");
+
+    if fresh.get_header("X-Name") != Some("third") {
+        reject http.response(400)
+    }
+
+    accept fresh
+}

@@ -235,6 +235,35 @@ async fn abort_drops_a_connection_with_a_stuck_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn handoff_stops_waiting_for_the_first_request_at_the_hard_deadline() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut client, io) = tokio::io::duplex(kib(64));
+    let scope = Scope::new();
+    let (_release, release) = watch::channel(false);
+    let server_io = MockSocket::new(io);
+    attach_scope(server_io.extensions(), &scope);
+    let (server, arrived) = serve(server_io, WeakScope::detached(), None, release);
+
+    // Stay in HTTP version detection through the soft phase.
+    client.write_all(b"P").await.unwrap();
+    tokio::task::yield_now().await;
+    scope.cancel(Cause::Handoff);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(!server.is_finished());
+
+    scope.abort(Cause::Owner);
+    timeout(Duration::from_millis(100), server)
+        .await
+        .expect("hard shutdown must interrupt version detection")
+        .unwrap()
+        .unwrap();
+    assert!(arrived.borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn scope_layer_drains_at_max_age_and_aborts_after_grace() {
     let (client_io, server_io) = tokio::io::duplex(kib(64));
     let (_release_tx, release) = watch::channel(false);

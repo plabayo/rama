@@ -36,7 +36,7 @@ use rama::{
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{TcpStream, UdpSocket},
+    net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket},
     sync::mpsc,
     time::timeout,
 };
@@ -84,6 +84,25 @@ async fn example_balances_new_connections_until_interrupted() {
 }
 
 #[tokio::test]
+async fn secure_listeners_share_a_port_and_respect_fixed_addresses() {
+    let scope = Scope::new();
+    let (tcp, udp) = example::bind_secure(&scope, LOCAL.into()).await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    assert_eq!(tcp.local_addr().unwrap(), addr);
+
+    // Keep UDP occupied. An explicit address must never move to another port.
+    drop(tcp);
+    let Err(error) = example::bind_secure(&scope, addr.into()).await else {
+        panic!("bound an occupied QUIC port");
+    };
+
+    assert!(
+        format!("{error:?}").contains("bind QUIC to HTTPS address"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn rolling_deployment() {
     utils::init_tracing();
     timeout(Duration::from_secs(60), drive_rollout(2))
@@ -106,9 +125,8 @@ async fn sustained_rollout() {
 
 async fn drive_rollout(rounds: usize) -> Result<(), BoxError> {
     let scope = Scope::new();
-    let tls = TcpListener::bind_address(LOCAL, scope.clone_weak()).await?;
+    let (tls, ingress) = example::bind_secure(&scope, LOCAL.into()).await?;
     let public = tls.local_addr()?;
-    let ingress = UdpSocket::bind(public).await?;
     let egress = UdpSocket::bind(LOCAL).await?;
     let edge = egress.local_addr()?;
     let auth = ServerAuthData::new_generated(GeneratedServerAuthConfig::default())?;
@@ -393,12 +411,9 @@ fn serve_h3(root: &Scope, listener: Endpoint, id: u8) -> Scope {
 
 #[tokio::test]
 async fn socket_addresses_half_close_and_forced_shutdown() {
-    for bind in [
-        LOCAL,
-        rama::net::address::SocketAddress::local_ipv6(0).into_std(),
-    ] {
+    for bind in [LOCAL, SocketAddress::local_ipv6(0).into_std()] {
         timeout(Duration::from_secs(5), async {
-            let backend = tokio::net::TcpListener::bind(LOCAL).await.unwrap();
+            let backend = TokioTcpListener::bind(LOCAL).await.unwrap();
             let addr = backend.local_addr().unwrap();
             let id = BackendId {
                 backend: 1,
@@ -456,6 +471,7 @@ async fn socket_addresses_half_close_and_forced_shutdown() {
             drain.wait(Duration::from_secs(1)).await.unwrap();
             assert_eq!(pool.active(id), Some(0));
             drop(backend);
+
             let replacement = BackendId {
                 backend: 1,
                 incarnation: 2,
@@ -464,7 +480,9 @@ async fn socket_addresses_half_close_and_forced_shutdown() {
                 2,
                 vec![Backend {
                     id: replacement,
-                    target: single_listener(addr),
+                    // No listener can own port zero. A concurrent test could
+                    // claim the released backend port before this failed dial.
+                    target: single_listener(LOCAL),
                     capabilities: vec![TransportProtocol::Tcp],
                 }],
             );

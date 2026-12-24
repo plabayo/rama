@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rama · Roto API reference</title>
+<style>
+/* Mirror the website tokens here so CLI exports remain self-contained. */
+:root{--rama-green:#00c800;--rama-green-bright:#3be064;--bg:#000;--bg-raised:#0b0d0b;--bg-card:#101310;--border:#1f261f;--border-strong:#2e382e;--text:#f2f5f2;--text-muted:#b3bdb4;--text-dim:#869187;--font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;--font-mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+html{scroll-padding-top:80px;color-scheme:dark}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 var(--font-sans)}
+main,.bar{max-width:1180px;margin:auto;padding:0 clamp(1rem,4vw,2rem)}
+main{display:grid;grid-template-columns:230px minmax(0,1fr);gap:clamp(32px,6vw,88px)}
+header{position:sticky;top:0;z-index:2;background:rgba(0,0,0,.92);backdrop-filter:blur(16px);border-bottom:1px solid var(--border)}
+.bar,.brand{display:flex;align-items:center}
+.bar{height:60px;gap:26px;font-size:.9rem;font-weight:500}
+.brand{margin-right:auto;gap:.6rem;font-weight:700;font-size:1.15rem;color:var(--text)}
+.brand svg{width:30px;height:auto}
+.brand sup{font-size:.55em}
+.brand span[lang]{font-size:.85rem;color:var(--text-dim)}
+a{color:var(--text-muted);text-decoration:none}
+a:hover,a:focus-visible,h1 span,section:target h2{color:var(--rama-green-bright)}
+nav{position:sticky;top:61px;max-height:calc(100vh - 61px);overflow:auto;padding:42px 22px 40px 0;border-right:1px solid var(--border)}
+nav a{display:block;padding:3px 8px;border-radius:6px;overflow-wrap:anywhere}
+nav a:hover,nav a:focus-visible{background:var(--bg-card)}
+input{width:100%;font:inherit;font-size:.94rem;border:1px solid var(--border-strong);border-radius:9px;padding:9px 13px;color:inherit;background:var(--bg-raised)}
+:focus-visible{outline:2px solid var(--rama-green);outline-offset:2px}
+h3{margin:26px 8px 8px;color:var(--text-dim);letter-spacing:.11em;text-transform:uppercase;font-size:.74rem;font-weight:650}
+h1{font-size:clamp(2rem,4.6vw,3.55rem);line-height:1.1;letter-spacing:-.05em;margin:40px 0 16px}
+h2{font-size:1.75rem;letter-spacing:-.04em;margin:32px 0 8px}
+article{padding:18px 0;border-top:1px solid var(--border)}
+p{color:var(--text-muted);margin:7px 0;max-width:68ch;white-space:pre-line;overflow-wrap:anywhere}
+code,nav a{font:.94rem/1.55 var(--font-mono)}
+article>code span{white-space:nowrap}
+code{color:var(--rama-green-bright);overflow-wrap:anywhere}
+footer{padding:28px 0;margin-top:28px;border-top:1px solid var(--border);color:var(--text-dim);font-size:.875rem}
+.rust{display:inline-flex;align-items:baseline;gap:9px;max-width:100%;margin:2px 0;font:13px/1.6 var(--font-mono);color:#e5b995;overflow-wrap:anywhere}
+.rust b{flex:none;font:600 11px var(--font-sans);padding:2px 6px;border:1px solid #79513a;border-radius:5px;background:#281a12;color:#ffbe8e}
+.rust:hover,.rust:focus-visible{color:#ffe1c1;text-decoration:underline}
+[hidden]{display:none!important}
+h2 a{color:inherit}
+.call,.argument,.result,.lead a{color:var(--rama-green-bright);text-underline-offset:4px}
+.call{font-weight:600}
+.argument,.result{color:#d0e7d3;text-decoration:underline;text-decoration-color:#58705b}
+.call:hover,.lead a:hover,.result:hover,.argument:hover,h2 a:hover{text-decoration:underline}
+.lead a{font-weight:600}
+.embed{margin:18px 0;max-width:68ch}
+.embed summary{width:fit-content;font-weight:600}
+.embed[open] summary{margin-bottom:12px}
+nav .topics>a:first-child,nav .examples{font:600 .94rem var(--font-sans);padding:10px 8px}
+nav a[aria-current]{background:var(--bg-card);color:var(--rama-green-bright)}
+nav summary{display:none}
+nav input{margin-bottom:16px}
+#view{min-width:0;outline:none}
+.crumbs,.links,.categories{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.crumbs{font-size:.92rem;margin:42px 0 16px;color:var(--text-dim)}
+.crumbs a{color:var(--rama-green-bright)}
+.crumbs+h1{font-size:clamp(1.7rem,4vw,2.4rem);margin:0 0 18px;overflow-wrap:anywhere}
+#view h2{font-size:1.35rem}
+#view h2 a{color:var(--rama-green-bright)}
+#view .primary{padding:18px 22px;background:var(--bg-raised);border:1px solid var(--border-strong);border-radius:14px}
+#view .primary .call{pointer-events:none}
+#view .description{border-top:none;padding:0}
+.description code{display:none}
+.links,.categories{margin:14px 0 6px}
+.links a,button,summary{padding:6px 10px;background:var(--bg-card);border:1px solid var(--border-strong);border-radius:7px;cursor:pointer;color:var(--text-muted);font:500 .87rem var(--font-sans)}
+.links a{font:.83rem var(--font-mono);overflow-wrap:anywhere}
+.links a:hover,button:hover,summary:hover,button[aria-pressed=true]{color:var(--rama-green-bright);border-color:#386943}
+#examples{margin-top:32px}
+.example{padding:24px 0}
+.example small{color:var(--rama-green-bright);font-size:.8rem;font-weight:600}
+.example h3{margin:3px 0 8px;text-transform:none;font-size:1.25rem;letter-spacing:-.03em}
+.example h3 a{color:var(--text)}
+.example h3 a:hover{color:var(--rama-green-bright)}
+.snippet{margin:20px 0 8px;border:1px solid var(--border-strong);border-radius:12px;background:var(--bg-raised)}
+.toolbar{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;color:var(--text-muted);font:13px var(--font-mono);border-bottom:1px solid var(--border)}
+pre{margin:0;padding:17px;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+pre code{color:var(--text);font-size:.88rem}
+#index:not(.searching)>section{display:none}
+body:not(.enhanced) #index>section:is(:target,:has(:target)){display:block}
+body:not(.enhanced) #index:has(:target) #intro{display:none}
+#overview dl{margin:12px 0}
+#overview dl>div{display:grid;grid-template-columns:clamp(150px,27%,220px) minmax(0,1fr);gap:16px;border-top:1px solid var(--border);padding:11px 0}
+#overview dt a{font:600 .94rem var(--font-mono);color:var(--rama-green-bright);overflow-wrap:anywhere}
+#overview dt a:hover{text-decoration:underline}
+#overview dd{margin:0;color:var(--text-muted);font-size:.96rem;overflow-wrap:anywhere}
+.brand strong{color:var(--rama-green-bright);letter-spacing:-.03em}
+.example-link{color:var(--rama-green-bright);font-weight:600}
+p code,dd code{font-size:.9em;color:#d4ecd9;background:var(--bg-card);border:1px solid var(--border);padding:1px 4px;border-radius:4px}
+footer a{text-decoration:underline;text-underline-offset:3px}
+.example-heading{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 0 16px}
+.example-heading h1{flex:1 1 420px;font-size:clamp(1.7rem,4vw,2.4rem);margin:0;overflow-wrap:anywhere}
+.download{display:inline-flex;gap:8px;align-items:center;color:var(--rama-green-bright);border:1px solid #386943;padding:8px 13px;border-radius:8px;font-size:.94rem}
+.download:hover{background:#102015}
+.kw{color:#c3a5ff}
+.lit{color:#f3be8c}
+.num{color:#9bcfff}
+.fn{color:var(--rama-green-bright)}
+.comment{color:#97a698}
+.toolbar{gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+.toolbar .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.toolbar .download{font:500 .87rem var(--font-sans);padding:6px 10px}
+pre code{tab-size:4}
+
+#view .example:only-of-type{border:0;padding-top:0}
+#view .example:only-of-type h3{display:none}
+.open-example{display:inline-block;margin-top:8px;font-size:.92rem;color:var(--rama-green-bright)}
+.open-example:hover{text-decoration:underline}
+@media(max-width:740px){
+ main{display:block}
+ nav{background:var(--bg);max-height:none;overflow:visible;padding:12px 0;display:flex;gap:10px;border:0;border-bottom:1px solid var(--border);z-index:1}
+ nav summary{display:flex;align-items:center;gap:10px;height:44px;padding:0 14px}
+ nav summary::after{content:"";width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg)}
+ nav details[open] summary::after{transform:translateY(2px) rotate(225deg)}
+ nav .topics{position:absolute;top:calc(100% - 4px);left:0;right:0;overflow-y:auto;max-height:calc(100dvh - 146px);padding:12px;background:var(--bg-raised);border:1px solid var(--border-strong);border-radius:12px;box-shadow:0 18px 36px #000b}
+ nav a{padding:9px 10px}
+ nav input{margin:0;min-width:0;height:44px;font-size:1rem}
+ nav h3{margin-top:16px}
+ html{scroll-padding-top:145px}
+ h1,.crumbs{margin-top:24px}
+ .bar{gap:16px}
+ .bar .github{display:none}
+ #view .primary{padding:14px}
+}
+@media(max-width:590px){
+ .brand{gap:5px;font-size:1rem}
+ .brand svg{width:24px}
+ .bar{gap:12px;font-size:.85rem}
+ .bar .website{display:none}
+ #overview dl>div{display:block;padding:13px 0}
+ #overview dd{margin-top:3px}
+}
+@media(max-width:435px){.bar{gap:10px;font-size:.8rem}}
+@media(max-width:385px){.brand span[lang]{display:none}}
+@media(max-width:360px){.brand svg{display:none}.bar{gap:8px}}
+
+</style></head>
+<body data-topic="<!--topic-->">
+<header><div class="bar">
+<a class="brand" href="#" aria-label="Rama Roto reference home"><!--logo--><span>rama<sup>®</sup></span><span lang="ja">ラマ</span><strong>roto</strong></a>
+<!--example-link-->
+<a target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/book/">Book</a>
+<a target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/docs/rama/">Rust docs</a>
+<a class="github" target="_blank" rel="noopener noreferrer" href="https://github.com/plabayo/rama">GitHub</a>
+<a class="website" target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/">Rama ↗</a>
+</div></header>
+<main><nav aria-label="API topics">
+<input type="search" aria-label="Search reference" placeholder="Search reference…">
+<details open><summary>Browse</summary>
+<div class="topics"><a href="#">Overview</a><!--navigation--></div>
+</details></nav>
+<div>
+<div id="view" tabindex="-1" hidden></div>
+<div id="index">
+<div id="intro"><h1>Roto <span>API reference</span></h1>
+<p class="lead">Rama embeds <a target="_blank" rel="noopener noreferrer" href="https://codeberg.org/NLnetLabs/roto">Roto</a>, a typed scripting language from NLnet Labs, so you can compose services and write policies without rebuilding your Rust application.</p>
+<!--usage-->
+<div id="overview"><!--overview--></div>
+</div>
+<p role="status" hidden>No matching bindings.</p>
+<!--entries-->
+</div>
+<footer>Generated from registered Rust bindings for Rama Roto.<br>
+<a target="_blank" rel="noopener noreferrer" href="https://github.com/plabayo/rama/blob/main/LICENSE-MIT">MIT</a> or
+<a target="_blank" rel="noopener noreferrer" href="https://github.com/plabayo/rama/blob/main/LICENSE-APACHE">Apache 2.0</a> ·
+<a target="_blank" rel="noopener noreferrer" href="https://plabayo.tech/">plabayo.tech</a> · <a target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/">Rama website</a></footer></div></main>
+<script><!--script--></script></body></html>

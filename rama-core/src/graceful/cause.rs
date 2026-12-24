@@ -16,6 +16,8 @@ pub enum Cause {
     Deadline,
     /// The grace period after the graceful phase elapsed.
     GraceElapsed,
+    /// A successor has committed to serving the listening sockets.
+    Handoff,
     /// Cancelled by the code that owns the scope.
     Owner,
     /// Cancelled by code, with a static reason.
@@ -37,6 +39,7 @@ impl fmt::Display for Cause {
             Self::Signal => f.write_str("signal"),
             Self::Deadline => f.write_str("deadline reached"),
             Self::GraceElapsed => f.write_str("grace period elapsed"),
+            Self::Handoff => f.write_str("successor ready"),
             Self::Owner => f.write_str("cancelled by owner"),
             Self::Reason(reason) => f.write_str(reason),
             Self::Error(error) => write!(f, "error: {error}"),

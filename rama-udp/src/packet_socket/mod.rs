@@ -1,12 +1,18 @@
 //! Tokio-backed implementation of the protocol-neutral datagram traits.
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+))]
+use std::num::NonZeroUsize;
 use std::{
     any::Any,
     future::Future,
     io::{self, IoSliceMut},
     mem,
     net::{SocketAddr, SocketAddrV6},
-    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},

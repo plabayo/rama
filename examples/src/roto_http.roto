@@ -1,0 +1,17 @@
+filtermap handle_request(req: Request) {
+    if req.uri().has_path_prefix("/internal") {
+        reject http.response(403)
+    }
+    accept req.header("x-gateway", "rama")
+}
+
+fn endpoint(req: Request) -> Response {
+    match req.get_header("x-gateway") {
+        Some(name) => http.text(f"Hello from {name}!"),
+        None => http.response(401),
+    }
+}
+
+fn handle_response(res: Response) -> Response {
+    res.header("x-origin", "edge")
+}

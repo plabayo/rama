@@ -155,3 +155,7 @@ impl AsyncWrite for NoPeekEgress {
         match *self {}
     }
 }
+
+mod watched;
+
+pub use watched::WatchedFile;

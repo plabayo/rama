@@ -540,6 +540,16 @@ where
         self
     }
 
+    /// A newly accepted transport can still be waiting for version detection
+    /// or its first HTTP/1 request. HTTP/2 drains using its own GOAWAY exchange.
+    pub fn awaiting_first_request(&self) -> bool {
+        match &self.state {
+            UpgradeableConnState::ReadVersion { .. } => true,
+            UpgradeableConnState::H1 { conn } => conn.awaiting_first_request(),
+            UpgradeableConnState::H2 { .. } => false,
+        }
+    }
+
     /// Start a graceful shutdown process for this connection.
     ///
     /// This `UpgradeableConnection` should continue to be polled until shutdown can finish.

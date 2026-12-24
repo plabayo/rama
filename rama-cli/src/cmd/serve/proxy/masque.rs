@@ -3,7 +3,6 @@
 //!
 //! [RFC 9298]: https://datatracker.ietf.org/doc/html/rfc9298
 
-use clap::ValueEnum;
 use rama::net::client::MaybeProxied;
 use rama::{
     Service,
@@ -30,15 +29,6 @@ use super::{
     capture::{CaptureStore, ConnectionId},
     upstream::UpstreamProxyConfig,
 };
-
-/// A tunnel method MASQUE ingress serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
-pub(super) enum MasqueTunnel {
-    /// TCP targets, through ordinary CONNECT.
-    Connect,
-    /// UDP targets, through CONNECT-UDP (RFC 9298).
-    ConnectUdp,
-}
 
 /// Parse `--masque-template`, so an invalid template is refused at startup.
 pub(super) fn parse_template(value: &str) -> Result<ProxyPathTemplate, BoxError> {

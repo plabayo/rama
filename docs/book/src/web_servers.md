@@ -138,6 +138,21 @@ Rama provides a rich set of examples demonstrating its web service capabilities.
 - [/examples/src/http_service_hello.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_service_hello.rs): Demonstrates transport layer control
 - [/examples/src/http_abort.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_abort.rs): A small example how one can control a lower network layer from within the http (application) layer.
 
+### Roto middleware and endpoints
+
+Use [Roto](https://ramaproxy.org/docs/roto/) to change request policies without
+rebuilding your Rust application. When you [embed Roto](https://ramaproxy.org/docs/rama/roto/),
+you choose which Rust services, layers and helpers scripts can use. Start with
+your own API or extend the bindings enabled by your Cargo features. Only load
+trusted scripts.
+
+- [roto_http.rs](https://github.com/plabayo/rama/blob/main/examples/src/roto_http.rs)
+  runs a scripted endpoint with middleware that restricts access to internal routes.
+- [roto_custom.rs](https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.rs)
+  registers a health service, a response header layer and a greeting helper.
+  [roto_custom.roto](https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.roto)
+  routes requests to both Rust and scripted endpoints and applies the layer to both.
+
 ### Newline Delimited JSON (ndjson)
 
 - [/examples/src/http_nd_json.rs](https://github.com/plabayo/rama/blob/main/examples/src/http_nd_json.rs) - example demonstrating how one can expose a json stream endpoint (see test of this example to see how client side works)
