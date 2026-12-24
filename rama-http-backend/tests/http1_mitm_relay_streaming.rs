@@ -614,6 +614,9 @@ async fn bodyless_responses_do_not_wait_for_upstream_eof() {
         ("HEAD", "200 OK", "Transfer-Encoding: chunked\r\n", None),
         ("GET", "204 No Content", "", None),
         ("GET", "204 No Content", "Content-Length: 0\r\n", None),
+        ("GET", "204 No Content", "Content-Length: invalid\r\n", None),
+        ("GET", "204 No Content", "Content-Length: 3\r\n", None),
+        ("GET", "205 Reset Content", "Content-Length: 0\r\n", Some(0)),
         ("GET", "304 Not Modified", "", None),
         (
             "GET",
@@ -640,7 +643,7 @@ async fn bodyless_responses_do_not_wait_for_upstream_eof() {
             // HEAD representation metadata is forwarded. For 304, the codec
             // currently omits this optional field; if emitted, it must describe
             // the selected representation rather than this empty message body.
-            if method == "HEAD" || lower.contains("content-length:") {
+            if method == "HEAD" || status.starts_with("205") || lower.contains("content-length:") {
                 assert!(
                     lower.contains(&format!("content-length: {length}\r\n")),
                     "{head:?}"
@@ -651,6 +654,49 @@ async fn bodyless_responses_do_not_wait_for_upstream_eof() {
         }
         assert_no_output(&mut relay.client).await;
         // No body framing is needed to accept the next request on this pair.
+        relay.request("1.1", "POST", b"next").await;
+        let head = relay.response_head("1.1", "Content-Length: 0\r\n").await;
+        assert_framing(&head, "1.1", false, Some(0));
+        relay.finish(false).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_content_keeps_explicit_length_spelling_and_position() {
+    let mut relay = Relay::new();
+    relay.request("1.1", "GET", b"").await;
+    let fields = "X-First: 1\r\nCoNtEnT-LeNgTh: 0\r\nX-Last: 2\r\n";
+    write(
+        relay.upstream.get_mut(),
+        format!("HTTP/1.1 205 Reset Content\r\n{fields}\r\n").as_bytes(),
+    )
+    .await;
+    let head = read_head(&mut relay.client).await;
+    assert!(head.contains(fields), "{head}");
+    relay.finish(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_content_consumes_origin_framing_without_forwarding_payload() {
+    for framed in [
+        "Content-Length: 3\r\n\r\nabc",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+    ] {
+        let mut relay = Relay::new();
+        relay.request("1.1", "GET", b"").await;
+        write(
+            relay.upstream.get_mut(),
+            format!("HTTP/1.1 205 Reset Content\r\nContent-Type: application/json\r\n{framed}")
+                .as_bytes(),
+        )
+        .await;
+        let head = read_head(&mut relay.client).await.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 205 "));
+        assert!(head.contains("content-type: application/json"));
+        assert!(head.contains("content-length: 0\r\n"));
+        assert!(!head.contains("transfer-encoding:"));
+        assert_no_output(&mut relay.client).await;
         relay.request("1.1", "POST", b"next").await;
         let head = relay.response_head("1.1", "Content-Length: 0\r\n").await;
         assert_framing(&head, "1.1", false, Some(0));

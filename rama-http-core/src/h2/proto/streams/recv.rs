@@ -1,3 +1,4 @@
+use super::stream::ContentLength;
 use super::*;
 use crate::h2::codec::UserError;
 use crate::h2::proto;
@@ -8,7 +9,7 @@ use rama_http_types::proto::h2::frame::{
     DEFAULT_INITIAL_WINDOW_SIZE, PushPromiseHeaderError, Reason,
 };
 use rama_http_types::{
-    HeaderMap, Request, Response,
+    HeaderMap, Method, Request, Response, StatusCode,
     header::{self, trailer::drop_never_trailers},
 };
 use rama_net::conn::ConnectionHealthWatcher;
@@ -213,8 +214,6 @@ impl Recv {
             }
         }
 
-        use super::stream::ContentLength;
-
         if frame.is_malformed() {
             // RFC 9113 §8.1.1: a malformed message is a stream error; a server answers it first.
             tracing::debug!(
@@ -231,77 +230,58 @@ impl Recv {
             };
         }
 
-        // RFC 9110 §§8.6, 15.3.5: a 204 has no content, even without a length
-        // field. A successful CONNECT instead carries tunnel data (§9.3.6).
-        let no_content = frame.pseudo().status == Some(rama_http_types::StatusCode::NO_CONTENT)
-            && !matches!(stream.content_length, ContentLength::Connect);
-        if no_content {
-            stream.content_length = ContentLength::Remaining(0);
-        }
-
-        let ignore_content_length = match stream.content_length {
-            ContentLength::Head => {
-                // Not counted, as a HEAD response has no content, but its lines
-                // must still agree.
-                if frame.fields().contains_key(header::CONTENT_LENGTH)
-                    && crate::headers::content_length_parse_all(frame.fields()).is_none()
-                {
-                    proto_err!(stream: "conflicting content-length headers; stream={:?}", stream.id);
-                    return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
-                }
-                true
-            }
-            ContentLength::Connect => match frame.pseudo().status {
-                Some(status) if status.is_success() => {
-                    // A successful CONNECT switches this stream to tunnel
-                    // data. RFC 9110 requires response framing headers to be
-                    // ignored, regardless of their value.
-                    stream.content_length = ContentLength::Omitted;
-                    true
-                }
-                Some(status) if status.is_informational() => true,
-                Some(_) => {
-                    // A rejected CONNECT is an ordinary HTTP response and its
-                    // body retains normal Content-Length validation.
-                    stream.content_length = ContentLength::Omitted;
-                    false
-                }
-                None => true,
-            },
-            ContentLength::Omitted | ContentLength::Remaining(_) => false,
-        };
-
-        if !ignore_content_length && frame.fields().contains_key(header::CONTENT_LENGTH) {
-            // Every line counts and must agree (RFC 9110 §8.6), as on HTTP/1 and HTTP/3.
-            let Some(content_length) = crate::headers::content_length_parse_all(frame.fields())
-            else {
-                proto_err!(stream: "could not parse content-length; stream={:?}", stream.id);
+        let status = frame.pseudo().status;
+        let has_length = frame.fields().contains_key(header::CONTENT_LENGTH);
+        let tunnel = matches!(stream.content_length, ContentLength::Connect)
+            && status.is_some_and(|s| s.is_success());
+        let interim = status.is_some_and(|s| s.is_informational());
+        let strip_length = interim || (status == Some(StatusCode::NO_CONTENT) && !tunnel);
+        // Preserve CONNECT's existing tolerance for an interim field. Discard it
+        // without interpretation, even if the final response rejects the tunnel.
+        let ignore_length =
+            tunnel || (interim && matches!(stream.content_length, ContentLength::Connect));
+        let length = if has_length && !ignore_length {
+            let Some(length) = crate::headers::content_length_parse_all(frame.fields()) else {
+                proto_err!(stream: "invalid content-length; stream={:?}", stream.id);
                 return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
             };
-
-            if no_content && content_length != 0 {
-                proto_err!(stream: "nonzero content-length on 204; stream={:?}", stream.id);
+            // Tolerate a numeric zero from real peers, never forward it (RFC 9110 §8.6).
+            if strip_length && length != 0 {
+                proto_err!(stream: "nonzero content-length on interim or 204; stream={:?}", stream.id);
                 return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
             }
+            Some(length)
+        } else {
+            None
+        };
 
-            // CONNECT requests have no HTTP content: subsequent DATA is
-            // tunnel traffic (RFC 9110 section 9.3.6 / RFC 9113 section 8.5).
-            // Validate the field syntax, but do not count tunnel bytes
-            // against it, including when a client sends Content-Length: 0.
-            let is_connect = frame.pseudo().method == Some(rama_http_types::Method::CONNECT);
-            if !is_connect {
-                stream.content_length = ContentLength::Remaining(content_length);
+        if interim {
+            // Keep the HEAD or CONNECT marker intact until the final response.
+            if frame.is_end_stream() || status == Some(StatusCode::SWITCHING_PROTOCOLS) {
+                proto_err!(stream: "invalid informational response; stream={:?}", stream.id);
+                return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
             }
-            // END_STREAM on headers frame with non-zero content-length is malformed.
-            // https://datatracker.ietf.org/doc/html/rfc9113#section-8.1.1
-            if !is_connect
-                && frame.is_end_stream()
-                && content_length > 0
-                && frame.pseudo().status != Some(rama_http_types::StatusCode::NOT_MODIFIED)
+        } else if tunnel {
+            stream.content_length = ContentLength::Omitted;
+        } else {
+            // HEAD and 304 lengths describe the representation, not this stream's DATA.
+            // A CONNECT request validates field syntax but its DATA is tunnel traffic.
+            let is_head = matches!(stream.content_length, ContentLength::Head);
+            stream.content_length = if status
+                .is_some_and(|s| !crate::headers::response_has_content(is_head, s))
             {
-                proto_err!(stream: "recv_headers with END_STREAM: content-length is not zero; stream={:?};", stream.id);
-                return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
-            }
+                ContentLength::Remaining(0)
+            } else if frame.pseudo().method == Some(Method::CONNECT) {
+                ContentLength::Omitted
+            } else if let Some(length) = length {
+                if frame.is_end_stream() && length != 0 {
+                    proto_err!(stream: "nonzero content-length with END_STREAM; stream={:?}", stream.id);
+                    return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                }
+                ContentLength::Remaining(length)
+            } else {
+                ContentLength::Omitted
+            };
         }
 
         if frame.is_over_size() {
@@ -340,8 +320,7 @@ impl Recv {
         let stream_id = frame.stream_id();
         let header_size = frame.calculate_header_list_size();
         let (pseudo, mut fields) = frame.into_parts();
-        if no_content {
-            // Tolerate Content-Length: 0 from real origins, but do not expose it.
+        if strip_length && has_length {
             fields.remove(header::CONTENT_LENGTH);
         }
 
@@ -1130,6 +1109,9 @@ impl Recv {
             return Err(Error::library_reset(promised_id, Reason::PROTOCOL_ERROR));
         }
 
+        if req.method() == Method::HEAD {
+            stream.content_length = ContentLength::Head;
+        }
         stream.pending_recv.push_back(
             &mut self.buffer,
             Event::Headers(peer::PollMessage::Server(req)),

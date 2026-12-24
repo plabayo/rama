@@ -5,7 +5,7 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used, reason = "test fixtures")]
 
-use rama_core::{ServiceInput, bytes::Bytes, graceful::WeakScope};
+use rama_core::{ServiceInput, bytes::Bytes, extensions::ExtensionsRef, graceful::WeakScope};
 use rama_http::{Body, Request};
 use rama_http_core::{
     body::Incoming,
@@ -83,6 +83,15 @@ async fn head_response_preserves_content_length_and_reports_an_empty_body() {
     let (client, mut origin, _driver) = connect().await;
     let response = send(&client, "HEAD", "");
     let (_, mut reply) = next_stream(&mut origin).await;
+    reply
+        .send_informational(
+            Response::builder()
+                .status(103)
+                .header("content-length", "0")
+                .body(())
+                .unwrap(),
+        )
+        .unwrap();
     reply
         .send_response(
             Response::builder()
@@ -179,6 +188,285 @@ async fn no_content_rejects_data_even_without_content_length() {
         .unwrap_err();
     assert_protocol_error(&error);
     origin.abort();
+}
+
+#[tokio::test]
+async fn interim_length_never_frames_the_final_response() {
+    use rama_http::body::util::BodyExt as _;
+    use rama_http_types::proto::h1::ext::informational::OnInformational;
+
+    timeout(Duration::from_secs(5), async {
+        let (mut client, mut origin, _driver) = connect().await;
+        for (interim, final_length) in [
+            (Some("3"), None),
+            (Some("invalid"), None),
+            (Some("0"), None),
+            (None, None),
+            (Some("0, 0"), Some("3")),
+        ] {
+            let req = Request::builder()
+                .uri("https://example.test/")
+                .body(Body::empty())
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            req.extensions()
+                .insert(OnInformational::new_fn(move |head| {
+                    assert!(!head.headers().contains_key("content-length"));
+                    tx.send(head.status()).unwrap();
+                }));
+            let serve = async {
+                let (_, mut reply) = next_stream(&mut origin).await;
+                let mut hints = Response::builder().status(103);
+                if let Some(value) = interim {
+                    hints = hints.header("content-length", value);
+                }
+                reply.send_informational(hints.body(()).unwrap()).unwrap();
+                reply
+                    .send_informational(Response::builder().status(102).body(()).unwrap())
+                    .unwrap();
+                let mut head = Response::builder();
+                if let Some(value) = final_length {
+                    head = head.header("content-length", value);
+                }
+                let mut stream = reply.send_response(head.body(()).unwrap(), false).unwrap();
+                stream.send_data(Bytes::from_static(b"abc"), true).unwrap();
+                std::future::poll_fn(|cx| origin.poll_closed(cx))
+                    .await
+                    .unwrap();
+            };
+            let receive = async {
+                let result = client.send_request(req).await;
+                if matches!(interim, Some("3" | "invalid")) {
+                    assert_protocol_error(&result.unwrap_err());
+                    rx.try_recv().unwrap_err();
+                } else {
+                    let response = result.unwrap();
+                    assert_eq!(rx.try_recv().unwrap(), 103);
+                    assert_eq!(rx.try_recv().unwrap(), 102);
+                    assert_eq!(response.status(), 200);
+                    assert_eq!(
+                        response.into_body().collect().await.unwrap().to_bytes(),
+                        "abc"
+                    );
+                }
+            };
+            tokio::select! { () = serve => panic!("origin closed"), () = receive => {} }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn final_length_and_data_are_checked_independently_per_stream() {
+    use rama_http::body::util::BodyExt as _;
+    use rama_http_types::StreamingBody as _;
+
+    timeout(Duration::from_secs(5), async {
+        let (client, mut origin, _driver) = connect().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let driver = tokio::spawn(async move {
+            while let Some(stream) = origin.accept().await {
+                tx.send(stream.unwrap().1).unwrap();
+            }
+        });
+        for (status, lengths, valid) in [
+            (204, &["0", "0"][..], true),
+            (204, &["00, 0"], true),
+            (204, &["0", "3"], false),
+            (204, &["0, 3"], false),
+            (204, &["invalid"], false),
+            (304, &["3", "4"], false),
+            (304, &["3"], true),
+            (204, &[], true),
+        ] {
+            let response = send(&client, "GET", "");
+            let mut reply = rx.recv().await.unwrap();
+            let mut head = Response::builder().status(status);
+            for &length in lengths {
+                head = head.header("content-length", length);
+            }
+            reply.send_response(head.body(()).unwrap(), true).unwrap();
+            let result = response.await.unwrap();
+            if valid {
+                let response = result.unwrap();
+                assert_eq!(
+                    response.headers().contains_key("content-length"),
+                    status == 304
+                );
+                assert_eq!(response.body().size_hint().exact(), Some(0));
+                assert!(
+                    response
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
+            } else {
+                assert_protocol_error(&result.unwrap_err());
+            }
+        }
+
+        for (status, length, data, valid) in [
+            (304, None, "abc", false),
+            (304, Some("3"), "abc", false),
+            (304, Some("3"), "", true),
+            (204, Some("0"), "abc", false),
+            (205, Some("3"), "abc", true),
+            (205, Some("0"), "", true),
+            (205, Some("3"), "ab", false),
+            (200, Some("3"), "ab", false),
+            (200, Some("3"), "abcd", false),
+            (200, Some("3"), "abc", true),
+        ] {
+            let response = send(&client, "GET", "");
+            let mut reply = rx.recv().await.unwrap();
+            let mut head = Response::builder().status(status);
+            if let Some(length) = length {
+                head = head.header("content-length", length);
+            }
+            let mut stream = reply.send_response(head.body(()).unwrap(), false).unwrap();
+            let response = response.await.unwrap().unwrap();
+            if status == 304 {
+                assert_eq!(response.body().size_hint().exact(), Some(0));
+                if let Some(length) = length {
+                    assert_eq!(response.headers()["content-length"], length);
+                }
+            }
+            stream
+                .send_data(Bytes::from_static(data.as_bytes()), true)
+                .unwrap();
+            let body = response.into_body().collect().await;
+            if valid {
+                assert_eq!(body.unwrap().to_bytes(), data);
+            } else {
+                assert_protocol_error(&body.unwrap_err());
+            }
+        }
+        driver.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pushed_head_and_not_modified_preserve_representation_lengths() {
+    timeout(Duration::from_secs(5), async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, origin) = tokio::join!(
+            rama_http_core::h2::client::Builder::new()
+                .with_enable_push(true)
+                .handshake::<_, Bytes>(ServiceInput::new(client_io)),
+            h2_server::handshake(ServiceInput::new(server_io))
+        );
+        let (mut client, driver) = client.unwrap();
+        let driver = tokio::spawn(driver);
+        let mut origin = origin.unwrap();
+        let request = |method, uri: &'static str| {
+            Request::builder().method(method).uri(uri).body(()).unwrap()
+        };
+        let (mut response, _) = client
+            .send_request(request("GET", "https://example.test/"), true)
+            .unwrap();
+        let mut pushes = response.push_promises();
+        let (_, mut reply) = next_stream(&mut origin).await;
+        for (method, path, status) in [
+            ("HEAD", "https://example.test/head", 200),
+            ("GET", "https://example.test/cached", 304),
+        ] {
+            let mut push = reply.push_request(request(method, path)).unwrap();
+            push.send_response(
+                Response::builder()
+                    .status(status)
+                    .header("content-length", "5")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        reply.send_response(Response::new(()), true).unwrap();
+        let server = tokio::spawn(async move { while origin.accept().await.is_some() {} });
+        for status in [200, 304] {
+            let (_, pushed) = pushes.push_promise().await.unwrap().unwrap().into_parts();
+            let response = pushed.await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["content-length"], "5");
+            assert!(response.into_body().data().await.is_none());
+        }
+        response.await.unwrap();
+        server.abort();
+        driver.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interim_keeps_connect_tunnels_and_failed_response_framing_distinct() {
+    use rama_http::body::util::BodyExt as _;
+    use rama_http::io::upgrade::handle_upgrade;
+
+    timeout(Duration::from_secs(5), async {
+        for status in [204, 205, 304, 403] {
+            let (mut client, mut origin, _driver) = connect().await;
+            let response = tokio::spawn(async move {
+                client
+                    .send_request(
+                        Request::builder()
+                            .method("CONNECT")
+                            .uri("https://example.test:443")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            let (_, mut reply) = next_stream(&mut origin).await;
+            reply
+                .send_informational(
+                    Response::builder()
+                        .status(103)
+                        .header("content-length", "0")
+                        .body(())
+                        .unwrap(),
+                )
+                .unwrap();
+            let length = if status < 300 { "0" } else { "3" };
+            let mut stream = reply
+                .send_response(
+                    Response::builder()
+                        .status(status)
+                        .header("content-length", length)
+                        .body(())
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+            let server = tokio::spawn(async move { while origin.accept().await.is_some() {} });
+            let response = response.await.unwrap();
+            let data = if status == 304 { "" } else { "abc" };
+            stream
+                .send_data(Bytes::from_static(data.as_bytes()), true)
+                .unwrap();
+            if status < 300 {
+                let mut tunnel = handle_upgrade(response).await.unwrap();
+                let mut buf = [0; 3];
+                tunnel.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"abc");
+            } else {
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    data
+                );
+            }
+            server.abort();
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn assert_refused(
@@ -303,12 +591,57 @@ fn empty_frame(kind: u8) -> [u8; 9] {
     [0, 0, 0, kind, 0, 0, 0, 0, 0]
 }
 
+async fn read_request_headers(origin: &mut DuplexStream) -> [u8; 4] {
+    const HEADERS: u8 = 0x1;
+    loop {
+        let mut head = [0; 9];
+        origin.read_exact(&mut head).await.unwrap();
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+        let mut payload = vec![0; usize::try_from(len).unwrap()];
+        origin.read_exact(&mut payload).await.unwrap();
+        if head[3] == HEADERS {
+            return head[5..].try_into().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_interim_heads_only_reset_their_stream() {
+    timeout(Duration::from_secs(5), async {
+        let (client_io, mut origin) = tokio::io::duplex(64 * 1024);
+        let (client, conn) = http2::handshake(WeakScope::detached(), ServiceInput::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        origin.read_exact(&mut [0; 24]).await.unwrap();
+        origin.write_all(&empty_frame(4)).await.unwrap();
+        // Raw HEADERS with a literal :status. The responder refuses to generate
+        // a 101 or to end the stream on a 103. Follow both with a valid 200.
+        for (status, flags) in [(b"101", 4), (b"103", 5), (b"200", 5)] {
+            let response = send(&client, "GET", "");
+            let id = read_request_headers(&mut origin).await;
+            let mut frame = vec![0, 0, 5, 1, flags];
+            frame.extend_from_slice(&id);
+            frame.extend_from_slice(&[0x08, 3]);
+            frame.extend_from_slice(status);
+            origin.write_all(&frame).await.unwrap();
+            let result = response.await.unwrap();
+            if status == b"200" {
+                assert_eq!(result.unwrap().status(), 200);
+            } else {
+                assert_protocol_error(&result.unwrap_err());
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// The origin has the POST, then sends a frame the client must reject: the
 /// client's own `GOAWAY` says nothing about what the origin processed.
 #[tokio::test]
 async fn locally_detected_connection_error_is_never_refused() {
     const DATA: u8 = 0x0;
-    const HEADERS: u8 = 0x1;
     const SETTINGS: u8 = 0x4;
 
     let (client_io, mut origin) = tokio::io::duplex(64 * 1024);
@@ -321,16 +654,7 @@ async fn locally_detected_connection_error_is_never_refused() {
     let mut preface = [0; 24];
     origin.read_exact(&mut preface).await.unwrap();
     origin.write_all(&empty_frame(SETTINGS)).await.unwrap();
-    loop {
-        let mut head = [0; 9];
-        origin.read_exact(&mut head).await.unwrap();
-        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
-        let mut payload = vec![0; usize::try_from(len).unwrap()];
-        origin.read_exact(&mut payload).await.unwrap();
-        if head[3] == HEADERS {
-            break;
-        }
-    }
+    read_request_headers(&mut origin).await;
     // DATA on stream 0 is a connection error (RFC 9113 section 6.1)
     origin.write_all(&empty_frame(DATA)).await.unwrap();
 

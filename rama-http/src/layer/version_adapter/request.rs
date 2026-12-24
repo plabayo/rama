@@ -1,5 +1,7 @@
 use crate::{
-    layer::remove_header::{coalesce_cookie_headers, remove_illegal_h2_request_headers},
+    layer::remove_header::{
+        coalesce_cookie_headers, remove_illegal_h2_request_headers, remove_transfer_framing_headers,
+    },
     utils::{is_adaptable_upgrade, is_plain_connect, request_connect_protocol},
 };
 use rama_core::{
@@ -15,7 +17,7 @@ use rama_http_headers::{
 use rama_http_types::{
     HeaderMap, Method, Request, Version,
     conn::TargetHttpVersion,
-    header::{CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, TRANSFER_ENCODING},
+    header::{CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION},
     proto::ext::Protocol,
 };
 use rama_net::{
@@ -383,7 +385,7 @@ fn translate_request_downgrade<Body>(request: &mut Request<Body>) -> Result<(), 
 
 fn remove_body_framing(headers: &mut HeaderMap) {
     headers.remove(CONTENT_LENGTH);
-    headers.remove(TRANSFER_ENCODING);
+    remove_transfer_framing_headers(headers);
 }
 
 /// Ensure an HTTP/1.x request carries a `Host` header.
@@ -438,7 +440,9 @@ pub fn ensure_h2_or_h3_uri_authority<Body>(request: &mut Request<Body>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rama_http_types::header::{CONNECTION, COOKIE, HOST, TE, TRANSFER_ENCODING, UPGRADE};
+    use rama_http_types::header::{
+        CONNECTION, COOKIE, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    };
 
     /// HTTP/2 and HTTP/3 peers compare `TE: trailers` exactly.
     #[test]
@@ -625,6 +629,7 @@ mod tests {
                 .version(from)
                 .method(Method::CONNECT)
                 .uri("https://example.com/chat")
+                .header(TRAILER, "x-checksum")
                 .header(CONTENT_LENGTH, "5")
                 .header(TRANSFER_ENCODING, "chunked")
                 .header(SEC_WEBSOCKET_VERSION, "13")
@@ -635,6 +640,7 @@ mod tests {
             assert_eq!(req.method(), Method::GET, "{from:?}");
             assert!(!req.headers().contains_key(CONTENT_LENGTH), "{from:?}");
             assert!(!req.headers().contains_key(TRANSFER_ENCODING), "{from:?}");
+            assert!(!req.headers().contains_key(TRAILER), "{from:?}");
         }
         for to in [Version::HTTP_2, Version::HTTP_3] {
             let mut req = Request::builder()

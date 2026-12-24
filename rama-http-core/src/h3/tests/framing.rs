@@ -87,6 +87,15 @@ const CASES: &[Case] = &[
         Some("1234"),
     ),
     ("GET", 304, &[], Payload::Empty, None),
+    ("GET", 205, &[], Payload::Known(b"discard"), None),
+    (
+        "GET",
+        205,
+        &[("content-length", "7")],
+        Payload::Streamed(b"discard"),
+        Some("0"),
+    ),
+    ("CONNECT", 205, &[], Payload::Empty, None),
     ("GET", 204, &[], Payload::Known(b"discard"), None),
     (
         "GET",
@@ -115,6 +124,13 @@ const CASES: &[Case] = &[
         &[("content-length", "5")],
         Payload::Known(b"bytes"),
         None,
+    ),
+    (
+        "CONNECT",
+        304,
+        &[("content-length", "7")],
+        Payload::Known(b"discard"),
+        Some("7"),
     ),
     ("CONNECT", 407, &[], Payload::Known(b"denied"), Some("6")),
 ];
@@ -193,7 +209,7 @@ async fn http3_response_framing_follows_the_shared_rule() {
             assert_eq!(length.as_deref(), case.4, "{case:?}");
             if case.0 != "CONNECT" || !(200..300).contains(&case.1) {
                 let bytes = response.into_body().collect().await.unwrap().to_bytes();
-                if case.0 == "HEAD" || matches!(case.1, 204 | 304) {
+                if case.0 == "HEAD" || matches!(case.1, 204 | 205 | 304) {
                     assert!(bytes.is_empty(), "{case:?}: bodyless response sent DATA");
                 }
             }
@@ -372,7 +388,7 @@ async fn http3_request_content_length_follows_a_known_body() {
 /// Origins send `Content-Length: 0` on a `204`, which RFC 9110 §8.6 forbids. The frames are
 /// written by hand, as a server drops the field.
 #[tokio::test]
-async fn no_content_strips_zero_and_rejects_positive_lengths_and_data() {
+async fn raw_response_lengths_and_data_are_independent() {
     tokio::time::timeout(LIMIT, async {
         let pair = Pair::in_memory(None, None).await;
         let (mut client, client_driver) = client::handshake::<Body, _>(
@@ -385,12 +401,22 @@ async fn no_content_strips_zero_and_rejects_positive_lengths_and_data() {
             server::handshake(pair.server.clone(), Config::default()).unwrap();
         spawn(client_driver.run());
         spawn(server_driver.run());
-        for (length, data) in [
-            (Some("0"), ""),
-            (Some("0"), "content"),
-            (None, "content"),
-            (Some("13"), ""),
-            (Some("7"), "content"),
+        for (status, length, data, head_ok, body_ok) in [
+            ("204", Some("0"), "", true, true),
+            ("204", Some("0"), "content", true, false),
+            ("204", None, "content", true, false),
+            ("204", Some("13"), "", false, false),
+            ("204", Some("7"), "content", false, false),
+            ("103", Some("0"), "", false, false),
+            ("101", None, "", false, false),
+            ("304", Some("3"), "", true, true),
+            ("304", Some("3"), "abc", true, false),
+            ("304", None, "abc", true, false),
+            ("205", Some("0"), "", true, true),
+            ("205", Some("3"), "abc", true, true),
+            ("205", Some("3"), "ab", true, false),
+            ("200", Some("3"), "abcd", true, false),
+            ("200", Some("3"), "abc", true, true),
         ] {
             let request = Request::builder()
                 .uri(Uri::from_static("https://localhost/"))
@@ -399,7 +425,7 @@ async fn no_content_strips_zero_and_rejects_positive_lengths_and_data() {
             let serve = async {
                 let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
                 recv.read_chunk(usize::MAX, true).await.unwrap().unwrap();
-                let mut fields = vec![(":status", "204")];
+                let mut fields = vec![(":status", status)];
                 fields.extend(length.map(|length| ("content-length", length)));
                 let head = Encoder::before_peer_settings(EncoderConfig::default())
                     .encode(u64::from(send.id()), fields)
@@ -421,17 +447,25 @@ async fn no_content_strips_zero_and_rejects_positive_lengths_and_data() {
                 (send, recv)
             };
             let (result, _streams) = tokio::join!(client.send_request(request), serve);
-            if length.is_some_and(|length| length != "0") {
+            if !head_ok {
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), Code::H3_MESSAGE_ERROR, "{length:?} {data:?}");
                 assert_eq!(error.scope(), ErrorScope::Stream, "{length:?} {data:?}");
                 continue;
             }
             let response = result.unwrap();
-            assert_eq!(response.status(), StatusCode::NO_CONTENT);
-            assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+            assert_eq!(response.status().as_str(), status);
+            let visible = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .map(|v| v.to_str().unwrap());
+            assert_eq!(visible, length.filter(|_| status != "204"));
             let body = response.into_body().collect().await;
-            assert_eq!(body.is_ok(), data.is_empty(), "{length:?} {data:?}");
+            if body_ok {
+                assert_eq!(body.unwrap().to_bytes(), data);
+            } else {
+                assert!(body.is_err(), "{status} {length:?} {data:?}");
+            }
         }
         pair.close().await;
     })

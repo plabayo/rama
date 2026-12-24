@@ -52,6 +52,14 @@ pub use self::{
     response::{RemoveResponseHeader, RemoveResponseHeaderLayer},
 };
 
+/// Remove the transfer coding and trailer announcement when discarding a
+/// body or switching to fixed-length framing. Leaves `Content-Length` for the
+/// caller to set or remove, and keeps representation metadata and peer `TE`.
+pub fn remove_transfer_framing_headers(headers: &mut HeaderMap) {
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.remove(header::TRAILER);
+}
+
 fn remove_headers_by_prefix(headers: &mut HeaderMap, prefix: &str) {
     let keys: Vec<_> = headers
         .keys()

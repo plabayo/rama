@@ -72,6 +72,33 @@ async fn h1_respond(origin: &mut DuplexStream, interim: usize, coalesced: bool) 
 }
 
 #[tokio::test(start_paused = true)]
+async fn h1_interim_length_is_visible_only_on_the_interim_head() {
+    use rama_core::extensions::ExtensionsRef;
+    use rama_http_types::{
+        body::util::BodyExt as _, proto::h1::ext::informational::OnInformational,
+    };
+
+    timeout(LIMIT, async {
+        let (client_io, mut origin) = tokio::io::duplex(4096);
+        let mut client = h1_client(client_io).await;
+        let req = request();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        req.extensions().insert(OnInformational::new_fn(move |head| {
+            assert_eq!(head.headers()["content-length"], "0");
+            tx.send(head.status()).unwrap();
+        }));
+        let response = client.send_request(req);
+        h1_read_request(&mut origin).await;
+        origin.write_all(b"HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc").await.unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 103);
+        assert_eq!(response.headers()["content-length"], "3");
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "abc");
+        client.ready().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn h1_informational_responses_up_to_the_limit_precede_a_final_response() {
     timeout(LIMIT, async {
         for coalesced in [true, false] {

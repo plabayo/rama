@@ -349,7 +349,10 @@ async fn matrix(ingress: Version, egress: Version) {
                     }
                 }
                 let method = req.method().clone();
-                let no_content = req.headers().contains_key("x-no-content");
+                let status = req
+                    .headers()
+                    .get("x-status")
+                    .map(|v| StatusCode::from_bytes(v.as_bytes()).expect("test status"));
                 let observe = req.headers().contains_key("x-observe-upload");
                 let mut body = req.into_body();
                 if observe {
@@ -390,9 +393,15 @@ async fn matrix(ingress: Version, egress: Version) {
                         .headers_mut()
                         .insert("content-length", HeaderValue::from_static("17"));
                 }
-                if no_content {
-                    *response.status_mut() = StatusCode::NO_CONTENT;
-                    *response.body_mut() = Body::empty();
+                if let Some(status) = status {
+                    *response.status_mut() = status;
+                    *response.body_mut() = Body::from("discard");
+                    response
+                        .headers_mut()
+                        .insert("content-length", HeaderValue::from_static("7"));
+                    response
+                        .headers_mut()
+                        .insert("content-type", HeaderValue::from_static("application/json"));
                 }
                 response
                     .headers_mut()
@@ -543,26 +552,34 @@ async fn matrix(ingress: Version, egress: Version) {
         "done"
     );
     assert_eq!(rest.to_bytes().as_ref(), b"second");
-    for method in [Method::HEAD, Method::GET] {
+    for (method, status, length) in [
+        (Method::HEAD, StatusCode::OK, Some("17")),
+        (Method::GET, StatusCode::NO_CONTENT, None),
+        (Method::GET, StatusCode::RESET_CONTENT, Some("0")),
+        (Method::GET, StatusCode::NOT_MODIFIED, Some("7")),
+    ] {
         let mut req = handshake_request(ingress);
         *req.method_mut() = method.clone();
         req.headers_mut()
             .insert("x-compat", HeaderValue::from_static("preserved"));
         if method == Method::GET {
-            req.headers_mut()
-                .insert("x-no-content", HeaderValue::from_static("1"));
+            req.headers_mut().insert(
+                "x-status",
+                HeaderValue::from_str(status.as_str()).expect("status"),
+            );
         }
         let response = proxy.client.serve(req).await.expect("bodyless response");
-        if method == Method::HEAD {
-            assert_eq!(response.headers()["content-length"], "17");
+        assert_eq!(response.status(), status);
+        if method == Method::GET {
+            assert_eq!(response.headers()["content-type"], "application/json");
         }
         assert_eq!(
-            response.status(),
-            if method == Method::HEAD {
-                StatusCode::OK
-            } else {
-                StatusCode::NO_CONTENT
-            }
+            response
+                .headers()
+                .get("content-length")
+                .map(|v| v.to_str().expect("length")),
+            length,
+            "{ingress:?} -> {egress:?} {status}"
         );
         assert!(
             response

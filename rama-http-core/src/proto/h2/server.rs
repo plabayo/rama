@@ -24,7 +24,7 @@ use rama_http::{
     opentelemetry::version_as_protocol_version,
 };
 use rama_http_types::{
-    Method, Request, Response, StatusCode,
+    Method, Request, Response,
     header::{self, trailer::ForbiddenTrailers},
     proto::h2::frame::Settings,
     proto::{
@@ -781,17 +781,12 @@ where
                         return Poll::Ready(Ok(()));
                     }
 
-                    // RFC 9110 §9.3.2: the server MUST NOT send a message body
-                    // for HEAD responses. Forward Content-Length so the client
-                    // knows what a GET would return, but close the stream with
-                    // END_STREAM immediately (no DATA frames).
-                    if *me.is_head
-                        || matches!(
-                            res.status(),
-                            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-                        )
-                    {
-                        if let Some(len) = response_length.implied(body.size_hint().exact()) {
+                    if !response_length.carries_content() {
+                        let exact = body.size_hint().exact();
+                        if response_length == headers::ResponseLength::Zero {
+                            headers::frame_reset_content(res.headers_mut(), exact);
+                        }
+                        if let Some(len) = response_length.implied(exact) {
                             headers::set_content_length_if_missing(res.headers_mut(), len);
                         }
                         reply!(me, res, true);

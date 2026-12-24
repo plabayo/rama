@@ -626,8 +626,7 @@ async fn pushed_to(budget: Option<RateBudget>) -> (Pair, Client, Pushes, Arc<Not
     (pair, client, pushes, release)
 }
 
-/// The origin pushes a response head without a status; the error the client ends it with.
-async fn malformed_push(pair: &Pair, client: &Client, pushes: &mut Pushes) -> Error {
+async fn push_head(pair: &Pair, client: &Client, fields: &[(&str, &str)]) -> rama_quic::SendStream {
     const ID: u32 = 0;
     let promised = Encoder::before_peer_settings(EncoderConfig::default())
         .encode(0, VALID_HEAD)
@@ -641,9 +640,65 @@ async fn malformed_push(pair: &Pair, client: &Client, pushes: &mut Pushes) -> Er
     let mut stream = BytesMut::new();
     VarInt::from_u32(StreamType::PUSH.value() as u32).encode(&mut stream);
     VarInt::from_u32(ID).encode(&mut stream);
-    stream.extend_from_slice(&head(&[("content-type", "text/plain")]));
+    stream.extend_from_slice(&head(fields));
     let mut send = pair.server.open_uni().await.unwrap();
     send.write_chunk(stream.freeze()).await.unwrap();
+    send
+}
+
+#[tokio::test(start_paused = true)]
+async fn pushed_responses_apply_the_same_content_length_rules() {
+    use rama_http_types::body::util::BodyExt as _;
+    timeout(LIMIT, async {
+        for (status, length, visible, with_data) in [
+            ("204", "0", None, false),
+            ("204", "0", None, true),
+            ("304", "3", Some("3"), false),
+            ("304", "3", Some("3"), true),
+            ("205", "0", Some("0"), false),
+        ] {
+            let (pair, mut client, mut pushes, _release) = pushed_to(None).await;
+            let mut send = push_head(
+                &pair,
+                &client,
+                &[(":status", status), ("content-length", length)],
+            )
+            .await;
+            if with_data {
+                let mut data = BytesMut::new();
+                FrameHeader::new(FrameType::DATA, 3)
+                    .encode(&mut data)
+                    .unwrap();
+                data.extend_from_slice(b"abc");
+                send.write_chunk(data.freeze()).await.unwrap();
+            }
+            send.finish().unwrap();
+            let response = pushes.next().await.unwrap().response().await.unwrap();
+            assert_eq!(response.status().as_str(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-length")
+                    .map(|v| v.to_str().unwrap()),
+                visible
+            );
+            let body = response.into_body().collect().await;
+            if with_data {
+                body.unwrap_err();
+            } else {
+                assert!(body.unwrap().to_bytes().is_empty());
+            }
+            get(&mut client, "/").await.unwrap();
+            pair.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The origin pushes a response head without a status; the error the client ends it with.
+async fn malformed_push(pair: &Pair, client: &Client, pushes: &mut Pushes) -> Error {
+    let send = push_head(pair, client, &[("content-type", "text/plain")]).await;
     let error = pushes.next().await.unwrap().response().await.err().unwrap();
     if error.scope() == ErrorScope::Stream {
         assert_eq!(
