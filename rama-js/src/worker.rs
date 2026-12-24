@@ -270,7 +270,7 @@ impl JsWorkerBuilder {
         let capacity = self
             .queue_capacity
             .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-        let (jobs, mut inbox) = tokio::sync::mpsc::channel::<Job>(capacity);
+        let (jobs, inbox) = tokio::sync::mpsc::channel::<Job>(capacity);
         // A zero-capacity queue can only accept work when the worker
         // is ready to receive it. The single channel slot carries that job.
         let handoff = (self.queue_capacity == 0).then(|| Arc::new(tokio::sync::Semaphore::new(0)));
@@ -306,6 +306,9 @@ impl JsWorkerBuilder {
                         return;
                     }
                 };
+                // Locals drop in reverse order. Disconnect queued callers before
+                // tearing down a poisoned runtime so they can retry immediately.
+                let mut inbox = inbox;
                 let mut ctrl = ctrl;
                 let wake = Waker::from(Arc::new(WorkerWake(std::thread::current())));
                 loop {
@@ -527,7 +530,50 @@ fn abandoned() -> JsError {
 mod tests {
     use super::*;
 
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::{atomic::AtomicUsize, mpsc};
+    use tokio::{sync::oneshot, time::timeout};
+
+    #[tokio::test]
+    async fn poisoned_worker_closes_queue_before_runtime_teardown() {
+        struct Teardown {
+            started: Option<oneshot::Sender<()>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                let _sent = self.started.take().unwrap().send(());
+                let _released = self.release.lock().recv_timeout(Duration::from_secs(10));
+            }
+        }
+
+        let (started, wait) = oneshot::channel();
+        let (release, rx) = mpsc::channel();
+        let teardown = Teardown {
+            started: Some(started),
+            release: Mutex::new(rx),
+        };
+        let worker = JsWorker::spawn(
+            JsRuntime::builder()
+                .without_loop_iteration_limit()
+                .with_execution_time_limit(Duration::from_millis(50))
+                .with_fn("keep_alive", move || {
+                    let _guard = &teardown;
+                    true
+                }),
+        )
+        .unwrap();
+
+        let error = worker.eval("while (true) {}").await.unwrap_err();
+        assert_eq!(error.kind(), JsErrorKind::LimitExceeded);
+        timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let closed = worker.inner.jobs.is_closed();
+        release.send(()).unwrap();
+        assert!(closed);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_a_queued_run_future_cancels_its_job() {
@@ -542,8 +588,8 @@ mod tests {
             .with_queue_capacity(1)
             .spawn(crate::JsRuntime::builder())
             .unwrap();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
 
         let blocking_worker = worker.clone();
         let blocking = tokio::spawn(async move {
