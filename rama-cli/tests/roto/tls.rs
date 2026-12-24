@@ -335,6 +335,9 @@ fn main() {{
     match client.read(&mut [0]) {
         Ok(0) => {}
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        // Windows can abort the local connection when the TLS handshake fails.
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {}
         other => panic!("unexpected result with an unrelated root: {other:?}"),
     }
 }
