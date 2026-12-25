@@ -37,7 +37,7 @@ use rama::{
         client::TlsClientConfig,
         server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, octets},
+    utils::{collections::smallvec::SmallVec, octets},
 };
 use sha2::{Digest, Sha256};
 
@@ -150,7 +150,7 @@ pub fn rama_server_config(auth: &ServerAuthData) -> ServerConfig {
 
 pub fn rama_server_config_with_alpn(auth: &ServerAuthData, alpn: &[u8]) -> ServerConfig {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(alpn)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(alpn)]))
         .with_server_auth(auth.clone())
         .verify_backend();
     interop_common::backend::server_tls_provider()
@@ -164,7 +164,7 @@ pub fn rama_client_config(anchor: CertificateDer<'static>) -> ClientConfig {
 
 pub fn rama_client_config_with_alpn(anchor: CertificateDer<'static>, alpn: &[u8]) -> ClientConfig {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(alpn)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(alpn)]))
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted")
         .verify_backend();

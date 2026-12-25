@@ -53,6 +53,7 @@ use rama_core::io::Io;
 use rama_core::io::rewind::Rewind;
 use rama_core::telemetry::tracing::trace;
 use rama_net::extensions::StreamTransformed;
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::generate_set_and_with;
 
 /// An upgraded HTTP connection.
@@ -137,7 +138,7 @@ impl Clone for OnUpgrade {
 
 type UpgradeReceiver = oneshot::Receiver<Result<Upgraded, BoxError>>;
 type UpgradeSender = oneshot::Sender<Result<Upgraded, BoxError>>;
-type ResponseDeliveries = rama_utils::collections::smallvec::SmallVec<[ResponseDelivery; 1]>;
+type ResponseDeliveries = SmallVec<ResponseDelivery, 1>;
 
 struct UpgradeSlot {
     receiver: Option<UpgradeReceiver>,

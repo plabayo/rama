@@ -35,7 +35,7 @@ use rama_tls::{
     client::{http_alpn_override, negotiated_http_version},
 };
 #[cfg(feature = "http")]
-use rama_utils::collections::smallvec::smallvec;
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::{define_inner_service_accessors, generate_set_and_with};
 
 use super::{
@@ -685,7 +685,7 @@ fn resolve_http_alpn(
         "override TLS ALPN to match TargetHttpVersion",
     );
 
-    ext.insert(TlsAlpn(smallvec![target_alpn]));
+    ext.insert(TlsAlpn(SmallVec::from([target_alpn])));
     Ok(())
 }
 

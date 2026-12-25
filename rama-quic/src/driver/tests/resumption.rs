@@ -22,7 +22,7 @@ use rama_tls_rustls::{
     dep::rustls::server::{ServerSessionMemoryCache, StoresServerSessions},
     server::RustlsServerConfigExt,
 };
-use rama_utils::{collections::smallvec::smallvec, octets};
+use rama_utils::{collections::smallvec::SmallVec, octets};
 use tokio::time::timeout;
 
 use crate::{
@@ -99,7 +99,7 @@ async fn endpoint_remembering(store: Arc<AskedStore>) -> Endpoint {
         .expect("an identity is generated");
     let anchor = identity.cert_chain.last().expect("a chain").clone();
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .with_server_auth(identity)
         .with_modify_rustls_config(move |mut native| {
             native.session_storage = store.clone();
@@ -115,7 +115,7 @@ async fn endpoint_remembering(store: Arc<AskedStore>) -> Endpoint {
     .await
     .expect("the endpoint binds");
     let client_tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted");
     endpoint.set_default_client_config(

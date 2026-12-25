@@ -1083,7 +1083,7 @@ impl PendingAcks {
 pub(super) struct PacketNumberFilter {
     /// Next outgoing packet number to skip
     next_skipped_packet_number: u64,
-    skipped_packet_numbers: SmallVec<[u64; 8]>,
+    skipped_packet_numbers: SmallVec<u64, 8>,
     /// Next packet number to skip is randomly selected from 2^n..2^n+1
     exponent: u32,
 }

@@ -30,7 +30,6 @@ targets = [
 default = []
 http = ["std", "dep:rama-http-types", "dep:tokio-util"]
 std = [
-    "dep:itoa",
     "memchr/std",
     "dep:rama-http-types",
     "dep:parking_lot",
@@ -42,7 +41,6 @@ std = [
 ]
 
 [dependencies]
-itoa = { workspace = true, optional = true }
 memchr = { workspace = true }
 parking_lot = { workspace = true, optional = true }
 rama-core = { workspace = true, optional = true }

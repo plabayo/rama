@@ -71,7 +71,7 @@ impl UriMatcher {
     pub(crate) fn matches_uri(&self, uri: &Uri) -> bool {
         match uri.authority() {
             Some(authority) => {
-                let mut buffer = SmallVec::<[u8; 128]>::new();
+                let mut buffer = SmallVec::<u8, 128>::new();
                 _ = write!(
                     &mut buffer,
                     "{}://{authority}{}",

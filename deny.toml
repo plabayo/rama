@@ -11,6 +11,7 @@ allow = [
     "MPL-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "Unicode-3.0",
     "OpenSSL",
@@ -22,7 +23,7 @@ allow = [
 
 # Filesystem events for WatchedFile. Review the license again on upgrade.
 [[licenses.exceptions]]
-crate = "notify@8.2.0"
+crate = "notify@9.0.1"
 allow = ["CC0-1.0"]
 
 [bans]

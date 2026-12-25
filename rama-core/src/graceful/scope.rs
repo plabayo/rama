@@ -838,7 +838,7 @@ impl Composite {
         // Read outside the facts lock: publishing a phase may run signal destructors. The parts
         // inherit every phase above them, so nothing is fixed before one of them reached it.
         let mut reached = false;
-        let mut walked: SmallVec<[bool; 8]> = SmallVec::with_capacity(self.nodes.len());
+        let mut walked: SmallVec<bool, 8> = SmallVec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let (phase, up) = node.phase_walked();
             reached |= phase.reached(hard);
@@ -856,7 +856,7 @@ impl Composite {
     /// by part, whether observing it published every phase above it.
     #[cold]
     #[inline(never)]
-    fn fix_reached(&self, hard: bool, walked: SmallVec<[bool; 8]>) {
+    fn fix_reached(&self, hard: bool, walked: SmallVec<bool, 8>) {
         let read = |node: &Arc<Node>| {
             if hard {
                 node.published_both_at()
@@ -865,7 +865,7 @@ impl Composite {
             }
         };
         if self.parents.is_empty() {
-            let parts: SmallVec<[_; 4]> = self.nodes.iter().map(read).collect();
+            let parts: SmallVec<_, 4> = self.nodes.iter().map(read).collect();
             let _fact = self.fix_from(false, parts.iter().map(|part| part.0), None);
             if hard {
                 let _fact = self.fix_from(true, parts.iter().map(|part| part.1), None);
@@ -882,7 +882,7 @@ impl Composite {
         }
         let lineage = self.unfixed_lineage(hard);
         // Read children first into one buffer, taken back parents first.
-        let mut published: SmallVec<[(Option<Instant>, Option<Instant>); 8]> =
+        let mut published: SmallVec<(Option<Instant>, Option<Instant>), 8> =
             SmallVec::with_capacity(lineage.iter().map(|c| c.nodes.len()).sum());
         for composite in lineage.iter().rev() {
             published.extend(composite.nodes.iter().map(read));
@@ -892,7 +892,7 @@ impl Composite {
         let mut previous: Option<(&Self, Fact, Fact)> = None;
         for composite in lineage {
             let start = published.len() - composite.nodes.len();
-            let parts: SmallVec<[_; 4]> = published.drain(start..).collect();
+            let parts: SmallVec<_, 4> = published.drain(start..).collect();
             let graceful = composite.fix_from(
                 false,
                 parts.iter().map(|part| part.0),
@@ -914,12 +914,12 @@ impl Composite {
 
     /// This composite and every unfixed one it was made from, each after its parents; a walk
     /// on the heap, as composites may be made from each other to any depth.
-    fn unfixed_lineage(&self, hard: bool) -> SmallVec<[&Self; 8]> {
+    fn unfixed_lineage(&self, hard: bool) -> SmallVec<&Self, 8> {
         let mut order = SmallVec::new();
         // Only a composite with several parents lets the walk meet another twice, and then
         // only above it, so the composites met before the first such one are not recorded.
         let mut seen = None::<BTreeSet<usize>>;
-        let mut stack: SmallVec<[(&Self, bool); 8]> = SmallVec::new();
+        let mut stack: SmallVec<(&Self, bool), 8> = SmallVec::new();
         stack.push((self, false));
         while let Some((composite, expanded)) = stack.pop() {
             if expanded {
@@ -1161,7 +1161,7 @@ struct Waits {
 /// The waits on the other parts of a composite.
 struct Rest {
     // Keep the common two- and three-parent composites in the rest allocation.
-    waits: SmallVec<[Wait; 2]>,
+    waits: SmallVec<Wait, 2>,
     composite: std::sync::Arc<Composite>,
     /// The phase waited for (`true` for the hard one), fixed as the composite's fact once
     /// reached; a drain (`None`) waits for every node.

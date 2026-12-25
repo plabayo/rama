@@ -35,7 +35,7 @@ use rama::{
         client::TlsClientConfig,
         server::{ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, fmt, fs::TempDir, hex, octets},
+    utils::{collections::smallvec::SmallVec, fmt, fs::TempDir, hex, octets},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -238,7 +238,7 @@ impl Identity {
 
 pub fn rama_server_config(identity: &Identity) -> ServerConfig {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![shared_alpn()])
+        .with_alpn(SmallVec::from([shared_alpn()]))
         .with_server_auth(identity.auth.clone())
         .verify_backend();
     interop_common::backend::server_tls_provider()
@@ -251,7 +251,7 @@ pub fn rama_server_config(identity: &Identity) -> ServerConfig {
 pub fn rama_client_config_with_early_data(identity: &Identity) -> ClientConfig {
     let anchor = identity.auth.cert_chain.last().expect("a chain").clone();
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![shared_alpn()])
+        .with_alpn(SmallVec::from([shared_alpn()]))
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted")
         .verify_backend();
@@ -266,7 +266,7 @@ pub fn rama_client_config_with_early_data(identity: &Identity) -> ClientConfig {
 pub fn rama_client_config(identity: &Identity) -> ClientConfig {
     let anchor = identity.auth.cert_chain.last().expect("a chain").clone();
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![shared_alpn()])
+        .with_alpn(SmallVec::from([shared_alpn()]))
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted")
         .verify_backend();

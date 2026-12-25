@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::generate_set_and_with;
 
 use crate::console::Console;
@@ -132,8 +133,7 @@ impl JsRuntime {
         V: Into<JsValue>,
     {
         // Keep the common case of one or two arguments on the stack.
-        let args: rama_utils::collections::smallvec::SmallVec<[JsValue; 2]> =
-            args.into_iter().map(Into::into).collect();
+        let args: SmallVec<JsValue, 2> = args.into_iter().map(Into::into).collect();
         self.engine.call(name.as_ref(), &args)
     }
 

@@ -31,7 +31,7 @@ use rama_tls::{
     },
 };
 #[cfg(feature = "http")]
-use rama_utils::collections::smallvec::smallvec;
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::generate_set_and_with;
 
 use super::{BoringRequestedTrustAnchors, TlsClientSessionDomain, ech::EchGrease};
@@ -980,7 +980,7 @@ pub(crate) fn set_alpn_with_coupled_alps(
     extensions: &Extensions,
     protocol: ApplicationProtocol,
 ) -> AlpsCoupling {
-    set_alpn_list_with_coupled_alps(extensions, TlsAlpn(smallvec![protocol]))
+    set_alpn_list_with_coupled_alps(extensions, TlsAlpn(SmallVec::from([protocol])))
 }
 
 /// ClientHello extension prefix order; unlisted extensions follow.

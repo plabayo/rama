@@ -92,7 +92,7 @@ impl TlsClientConfig {
 
     generate_set_and_with! {
         /// Set the ALPN protocols to offer.
-        pub fn alpn(mut self, protocols: SmallVec<[ApplicationProtocol; 2]>) -> Self {
+        pub fn alpn(mut self, protocols: SmallVec<ApplicationProtocol, 2>) -> Self {
             self.0.insert(TlsAlpn(protocols));
             self
         }
@@ -771,7 +771,7 @@ mod tests {
 
     use rama_core::extensions::Extensions;
     use rama_net::address::{Domain, Host};
-    use rama_utils::collections::smallvec::smallvec;
+    use rama_utils::collections::smallvec::SmallVec;
 
     use super::*;
 
@@ -968,10 +968,10 @@ mod tests {
 
         assert_eq!(
             ext.get_ref::<TlsAlpn>().map(|a| a.0.clone()),
-            Some(smallvec![
+            Some(SmallVec::from([
                 ApplicationProtocol::HTTP_2,
                 ApplicationProtocol::HTTP_11
-            ]),
+            ])),
         );
         assert_eq!(
             ext.get_ref::<TlsStoreServerCertChain>().map(|g| g.0),
@@ -1005,10 +1005,10 @@ mod tests {
 
         assert_eq!(
             bag.get_ref::<TlsAlpn>().map(|a| a.0.clone()),
-            Some(smallvec![
+            Some(SmallVec::from([
                 ApplicationProtocol::HTTP_2,
                 ApplicationProtocol::HTTP_11
-            ]),
+            ])),
         );
         assert_eq!(
             bag.get_ref::<TlsServerVerify>().map(|v| v.0),

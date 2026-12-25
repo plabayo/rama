@@ -97,7 +97,7 @@ impl ChangeListener for Notify {
 /// listeners, and a source without listeners pays a fence and an atomic load.
 pub struct ChangeSignal {
     listening: AtomicBool,
-    listeners: Mutex<SmallVec<[Weak<dyn ChangeListener>; 2]>>,
+    listeners: Mutex<SmallVec<Weak<dyn ChangeListener>, 2>>,
 }
 
 impl Default for ChangeSignal {
@@ -142,7 +142,7 @@ impl ChangeSignal {
         if !self.listening.load(Ordering::Relaxed) {
             return;
         }
-        let mut live: SmallVec<[Arc<dyn ChangeListener>; 4]> = SmallVec::new();
+        let mut live: SmallVec<Arc<dyn ChangeListener>, 4> = SmallVec::new();
         {
             let mut listeners = self.listeners.lock();
             listeners.retain(|listener| match listener.upgrade() {
@@ -274,7 +274,7 @@ impl WaitQueue {
             if at < queue.woken {
                 queue.woken -= 1;
             }
-            let gave_way: SmallVec<[WeakWaiter; 2]> = queue
+            let gave_way: SmallVec<WeakWaiter, 2> = queue
                 .gave_way
                 .extract_if(.., |gave| gave.to == order)
                 .map(|gave| gave.giver)

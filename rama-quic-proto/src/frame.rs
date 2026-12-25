@@ -681,7 +681,7 @@ impl StreamMeta {
 
 /// A vector of [`StreamMeta`] with optimization for the single element case
 /// STREAM frame metadata of one packet; one frame per packet is the common case
-pub type StreamMetaVec = SmallVec<[StreamMeta; 1]>;
+pub type StreamMetaVec = SmallVec<StreamMeta, 1>;
 
 #[derive(Debug, Clone)]
 pub struct Crypto {

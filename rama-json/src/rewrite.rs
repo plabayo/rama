@@ -33,6 +33,7 @@
 //! # }
 //! ```
 
+use core::fmt::NumBuffer;
 use std::borrow::Cow;
 
 use serde::Serialize;
@@ -365,8 +366,8 @@ macro_rules! impl_integer_writable {
         $(
             impl JsonWritable for $ty {
                 fn write_json(self, output: &mut Vec<u8>) -> HandlerResult {
-                    let mut buf = itoa::Buffer::new();
-                    output.extend_from_slice(buf.format(self).as_bytes());
+                    let mut buf = NumBuffer::new();
+                    output.extend_from_slice(self.format_into(&mut buf).as_bytes());
                     Ok(())
                 }
             }

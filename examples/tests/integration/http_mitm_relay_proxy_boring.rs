@@ -38,7 +38,7 @@ use rama::{
     },
     utils::{
         backoff::ExponentialBackoff,
-        collections::smallvec::smallvec,
+        collections::smallvec::SmallVec,
         octets::{kib, kib_u64},
         rng::HasherRng,
     },
@@ -277,7 +277,7 @@ async fn test_http_mitm_relay_proxy() {
         let mut request = runner
             .get("https://127.0.0.1:13017/large-headers")
             .version(Version::HTTP_2)
-            .extension(TlsAlpn(smallvec![ApplicationProtocol::HTTP_2]))
+            .extension(TlsAlpn(SmallVec::from([ApplicationProtocol::HTTP_2])))
             .extension(ProxyRoute::Proxy(proxy_address.clone()))
             .extension(H2ClientContextParams {
                 initial_settings: Some(omitted_header_cap.clone()),
@@ -311,7 +311,7 @@ async fn test_http_mitm_relay_proxy() {
             .extension(ProxyRoute::Proxy(proxy_address.clone()));
 
         let builder = if let Some(app_protocol) = desired_app_protocol {
-            builder.extension(TlsAlpn(smallvec![app_protocol]))
+            builder.extension(TlsAlpn(SmallVec::from([app_protocol])))
         } else {
             builder
         };

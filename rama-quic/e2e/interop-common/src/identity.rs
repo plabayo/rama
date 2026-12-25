@@ -22,7 +22,7 @@ use rama::{
         client::TlsClientConfig,
         server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, fs::TempDir},
+    utils::{collections::smallvec::SmallVec, fs::TempDir},
 };
 
 use crate::scenario::{ANOTHER_NAME, SERVER_NAME};
@@ -120,7 +120,7 @@ fn interop_transport() -> Arc<TransportConfig> {
 #[must_use]
 pub fn rama_server_config(identity: &Identity) -> ServerConfig {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![alpn()])
+        .with_alpn(SmallVec::from([alpn()]))
         .with_server_auth(identity.clone())
         .verify_backend();
     let mut config = crate::backend::server_tls_provider()
@@ -133,7 +133,7 @@ pub fn rama_server_config(identity: &Identity) -> ServerConfig {
 #[must_use]
 pub fn rama_client_config(anchor: CertificateDer<'static>) -> ClientConfig {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![alpn()])
+        .with_alpn(SmallVec::from([alpn()]))
         .with_store_server_cert_chain(true)
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted")

@@ -12,7 +12,7 @@ pub enum SavedSynHeaders {
     /// The kernel or capture mode cannot supply an IP packet prefix.
     Unsupported,
     /// IP and TCP headers, potentially missing Fast Open payload.
-    Headers(SmallVec<[u8; 128]>),
+    Headers(SmallVec<u8, 128>),
 }
 
 /// Set on the listener before starting the client. Enabling this
@@ -90,7 +90,7 @@ fn read_saved(
     mut read: impl FnMut(&mut [u8], &mut libc::socklen_t) -> io::Result<()>,
 ) -> io::Result<SavedSynHeaders> {
     // Ordinary IP and TCP headers fit inline, including all IPv4 and TCP options.
-    let mut headers = SmallVec::from_buf([0u8; 128]);
+    let mut headers = SmallVec::<_, 128>::inline([0u8; 128]);
     let mut len = headers.len() as libc::socklen_t;
     let mut result = read(&mut headers, &mut len);
     // Linux reports the required capacity without consuming the SYN.

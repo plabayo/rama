@@ -1112,7 +1112,7 @@ where
             // Mounts answer by longest prefix. One that hands the request back gives
             // the next shorter prefix its turn.
             let mut max_segments = usize::MAX;
-            let mut tried: SmallVec<[&SubService<O, E>; 4]> = SmallVec::new();
+            let mut tried: SmallVec<&SubService<O, E>, 4> = SmallVec::new();
             'mounts: loop {
                 let matched = mounts
                     .match_prefix_within(req.uri().path_ref_or_root(), max_segments)

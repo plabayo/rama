@@ -11,7 +11,7 @@ use rama_tls::{
     client::TlsClientConfig,
     server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
 };
-use rama_utils::collections::smallvec::smallvec;
+use rama_utils::collections::smallvec::SmallVec;
 use tokio::time::timeout;
 
 use crate::{
@@ -37,7 +37,7 @@ async fn a_close_is_counted_where_it_is_written() {
             .expect("an identity is generated");
         let anchor = identity.cert_chain.last().expect("a chain").clone();
         let tls = TlsServerConfig::new()
-            .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+            .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
             .with_server_auth(identity);
         let mut endpoint = Endpoint::bind_server(
             rama_core::graceful::WeakScope::detached(),
@@ -48,7 +48,7 @@ async fn a_close_is_counted_where_it_is_written() {
         .await
         .expect("the endpoint binds");
         let client_tls = TlsClientConfig::new()
-            .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+            .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
             .try_with_server_trust_anchors([anchor])
             .expect("the trust anchor is accepted");
         endpoint.set_default_client_config(

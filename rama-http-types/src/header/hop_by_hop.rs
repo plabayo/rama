@@ -137,7 +137,7 @@ fn comma_separated_tokens(value: &HeaderValue) -> impl Iterator<Item = &[u8]> {
 }
 
 struct ConnectionHeaderNames {
-    values: SmallVecIntoIter<[HeaderValue; 2]>,
+    values: SmallVecIntoIter<HeaderValue, 2>,
     current: Option<HeaderValue>,
     offset: usize,
 }
@@ -179,7 +179,7 @@ pub fn connection_header_names(headers: &HeaderMap) -> impl Iterator<Item = Head
         .get_all(header::CONNECTION)
         .iter()
         .cloned()
-        .collect::<SmallVec<[HeaderValue; 2]>>()
+        .collect::<SmallVec<HeaderValue, 2>>()
         .into_iter();
     ConnectionHeaderNames {
         values,
@@ -364,8 +364,8 @@ impl UpgradeProtocol {
 
 #[derive(Clone, Debug)]
 struct Http1UpgradeIntent {
-    fields: SmallVec<[(HeaderName, HeaderValue); 2]>,
-    protocols: SmallVec<[UpgradeProtocol; 2]>,
+    fields: SmallVec<(HeaderName, HeaderValue), 2>,
+    protocols: SmallVec<UpgradeProtocol, 2>,
 }
 
 /// Connection-specific metadata captured while sanitizing an HTTP message.

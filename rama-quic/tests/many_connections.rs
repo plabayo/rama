@@ -26,7 +26,7 @@ use rama_tls::{
     client::TlsClientConfig,
     server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
 };
-use rama_utils::{collections::smallvec::smallvec, octets};
+use rama_utils::{collections::smallvec::SmallVec, octets};
 use sha2::{Digest as _, Sha256};
 use tokio::runtime::Builder;
 
@@ -141,7 +141,7 @@ fn alpn() -> ApplicationProtocol {
 /// Client configuration trusting the listener's identity, and nothing else.
 fn connector_config(anchor: CertificateDer<'static>) -> ClientConfig {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![alpn()])
+        .with_alpn(SmallVec::from([alpn()]))
         .try_with_server_trust_anchors([anchor])
         .unwrap();
     let mut config = ClientConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
@@ -152,7 +152,7 @@ fn connector_config(anchor: CertificateDer<'static>) -> ClientConfig {
 /// Listener configuration presenting the generated identity.
 fn listener_config(auth: &ServerAuthData) -> ServerConfig {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![alpn()])
+        .with_alpn(SmallVec::from([alpn()]))
         .with_server_auth(auth.clone());
     let mut config = ServerConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
     config.set_transport_config(Arc::new(transport()));

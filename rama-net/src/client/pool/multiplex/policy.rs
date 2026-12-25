@@ -92,7 +92,7 @@ pub(super) struct IdleLimits<ID> {
     trimmer: AtomicBool,
     /// The runtimes with a task on its way to trim: asks of listeners schedule
     /// no other there. One queued on a parked runtime keeps none elsewhere.
-    scheduled: Mutex<SmallVec<[tokio::runtime::Id; 2]>>,
+    scheduled: Mutex<SmallVec<tokio::runtime::Id, 2>>,
     /// Where a trim asked for outside a runtime runs: the runtime of the pool's
     /// newest connection.
     pub(super) runtime: Mutex<Option<tokio::runtime::Handle>>,

@@ -1,7 +1,7 @@
 //! Application-Layer Protocol Negotiation identifiers.
 
 use rama_core::extensions::Extension;
-use rama_utils::collections::smallvec::{SmallVec, smallvec};
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::enums::enum_builder;
 
 use crate::Protocol;
@@ -133,7 +133,7 @@ impl AlpnPolicy {
 /// ALPN protocols to offer during a TLS handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Extension)]
 #[extension(tags(tls), scope(connection))]
-pub struct TlsAlpn(pub SmallVec<[ApplicationProtocol; 2]>);
+pub struct TlsAlpn(pub SmallVec<ApplicationProtocol, 2>);
 
 impl TlsAlpn {
     /// Offer no ALPN protocols.
@@ -145,22 +145,22 @@ impl TlsAlpn {
     /// Offer HTTP/2 and HTTP/1.1, in that preference order.
     #[must_use]
     pub fn http_auto() -> Self {
-        Self(smallvec![
+        Self(SmallVec::from([
             ApplicationProtocol::HTTP_2,
             ApplicationProtocol::HTTP_11,
-        ])
+        ]))
     }
 
     /// Offer HTTP/1.1 only.
     #[must_use]
     pub fn http_1() -> Self {
-        Self(smallvec![ApplicationProtocol::HTTP_11])
+        Self(SmallVec::from([ApplicationProtocol::HTTP_11]))
     }
 
     /// Offer HTTP/2 only.
     #[must_use]
     pub fn http_2() -> Self {
-        Self(smallvec![ApplicationProtocol::HTTP_2])
+        Self(SmallVec::from([ApplicationProtocol::HTTP_2]))
     }
 }
 

@@ -151,7 +151,7 @@ impl<K> TextTemplate<K> {
         &self,
         mut value: impl FnMut(&K) -> &'a str,
     ) -> Result<super::arcstr::ArcStr, core::str::Utf8Error> {
-        let fields: SmallVec<[&str; 8]> = self.keys().map(&mut value).collect();
+        let fields: SmallVec<&str, 8> = self.keys().map(&mut value).collect();
         let size = self.literal_len + fields.iter().map(|s| s.len()).sum::<usize>();
         super::arcstr::ArcStr::init_with(size, |buf| {
             let mut at = 0;

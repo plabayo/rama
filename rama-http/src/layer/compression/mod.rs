@@ -143,7 +143,7 @@ fn encoded_headers(headers: &mut HeaderMap, encoding: Encoding) {
 
 // Keep the common single field inline. Only inspect the list on a 304.
 #[inline]
-fn if_none_match_values(headers: &HeaderMap) -> Option<SmallVec<[HeaderValue; 1]>> {
+fn if_none_match_values(headers: &HeaderMap) -> Option<SmallVec<HeaderValue, 1>> {
     let mut values = headers.get_all(header::IF_NONE_MATCH).iter();
     let first = values.next()?;
     let mut tags = SmallVec::new();

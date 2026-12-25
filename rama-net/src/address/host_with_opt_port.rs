@@ -508,6 +508,22 @@ impl fmt::Display for HostWithOptPort {
 /// Dotted-quad rendering written at once: a request target or `Host` value is rendered per
 /// request, and the formatter's per-octet integer path costs several times more.
 fn write_ipv4(f: &mut fmt::Formatter<'_>, ip: Ipv4Addr) -> fmt::Result {
+    // A 1 KiB table avoids four decimal conversions per authority.
+    const OCTETS: [([u8; 3], u8); 256] = {
+        let mut table = [([0; 3], 0); 256];
+        let mut i = 0;
+        while i < 256 {
+            let n = i as u8;
+            let [hundreds, tens, ones] = [b'0' + n / 100, b'0' + n / 10 % 10, b'0' + n % 10];
+            table[i] = match n {
+                0..=9 => ([ones, 0, 0], 1),
+                10..=99 => ([tens, ones, 0], 2),
+                _ => ([hundreds, tens, ones], 3),
+            };
+            i += 1;
+        }
+        table
+    };
     let mut buf = [0u8; 15];
     let mut len = 0;
     for (i, octet) in ip.octets().into_iter().enumerate() {
@@ -515,10 +531,11 @@ fn write_ipv4(f: &mut fmt::Formatter<'_>, ip: Ipv4Addr) -> fmt::Result {
             buf[len] = b'.';
             len += 1;
         }
-        let mut itoa = itoa::Buffer::new();
-        let digits = itoa.format(octet).as_bytes();
-        buf[len..len + digits.len()].copy_from_slice(digits);
-        len += digits.len();
+        // The last octet starts at byte 12 at most. The next dot overwrites
+        // padding, and only the significant digits reach the formatter.
+        let (digits, width) = &OCTETS[usize::from(octet)];
+        buf[len..len + 3].copy_from_slice(digits);
+        len += usize::from(*width);
     }
     f.write_str(core::str::from_utf8(&buf[..len]).map_err(|_err| fmt::Error)?)
 }
@@ -685,6 +702,10 @@ mod tests {
             }
             .to_string()
         };
+        for octet in 0..=u8::MAX {
+            let ip = [octet; 4];
+            assert_eq!(render(ip, OptPort::Unset), Ipv4Addr::from(ip).to_string());
+        }
         assert_eq!(render([0, 9, 10, 255], OptPort::Unset), "0.9.10.255");
         assert_eq!(
             render([10, 200, 3, 45], OptPort::Set(65535)),

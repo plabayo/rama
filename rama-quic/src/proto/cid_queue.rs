@@ -1,6 +1,6 @@
 use crate::proto::Peer;
 use rama_quic_proto::{ConnectionId, ResetToken, TransportError, frame::NewConnectionId};
-use rama_utils::collections::smallvec::{SmallVec, smallvec};
+use rama_utils::collections::smallvec::SmallVec;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -285,7 +285,7 @@ pub(crate) struct RetiredAside {
     /// The one set aside for a candidate path.
     pub(crate) reserved: Option<u64>,
     /// The ones bound to a path of their own.
-    pub(crate) bound: SmallVec<[u64; 8]>,
+    pub(crate) bound: SmallVec<u64, 8>,
     /// Numbers the retirement covers that this connection never received. The peer holds them
     /// until RETIRE_CONNECTION_ID names them (RFC 9000 §5.1.2).
     pub(crate) skipped: Skipped,
@@ -358,9 +358,9 @@ pub(crate) struct CidQueue {
     reserved: Option<RemCid>,
     /// Identifiers bound to a path of their own, so that an answer on a path this connection does
     /// not otherwise send on carries an identifier that is not sent anywhere else (RFC 9000 §9.5).
-    bound: SmallVec<[Option<RemCid>; 8]>,
+    bound: SmallVec<Option<RemCid>, 8>,
     /// Bounded by the limit: the active identifier takes one of the peer's slots.
-    unused: SmallVec<[Option<RemCid>; 8]>,
+    unused: SmallVec<Option<RemCid>, 8>,
     /// Every sequence number below this one is either present here or retired.
     floor: u64,
 }
@@ -384,8 +384,14 @@ impl CidQueue {
             },
             held: None,
             reserved: None,
-            bound: smallvec![None; (limit as usize).min(Self::INLINE_LIMIT)],
-            unused: smallvec![None; (limit as usize).min(Self::INLINE_LIMIT)],
+            bound: SmallVec::inline_with_length(
+                [None; Self::INLINE_LIMIT],
+                (limit as usize).min(Self::INLINE_LIMIT),
+            ),
+            unused: SmallVec::inline_with_length(
+                [None; Self::INLINE_LIMIT],
+                (limit as usize).min(Self::INLINE_LIMIT),
+            ),
             floor: 0,
         })
     }
@@ -1009,7 +1015,7 @@ pub(crate) struct Inserted {
     /// Unused identifiers the frame's `retire_prior_to` retired, for the caller to retire with the
     /// peer (RFC 9000 §5.1.2). A range cannot name them, since a promoted reservation leaves unused
     /// identifiers below the active one and only some of those are retired.
-    pub(crate) dropped: SmallVec<[u64; 8]>,
+    pub(crate) dropped: SmallVec<u64, 8>,
     /// Set when the frame retired the active identifier: the sequence numbers that retires, and
     /// the reset token of the identifier that took its place.
     pub(crate) switched: Option<(Retired, ResetToken)>,

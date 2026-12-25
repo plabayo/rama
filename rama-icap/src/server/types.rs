@@ -1,5 +1,5 @@
 use core::{
-    fmt,
+    fmt::{self, NumBuffer},
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
@@ -944,12 +944,12 @@ impl<'a> OptionsResponse<'a> {
         {
             return Err(BuildError::from(EncodeError::InvalidInput));
         }
-        let mut methods = SmallVec::<[u8; 64]>::new();
+        let mut methods = SmallVec::<u8, 64>::new();
         for method in self.methods {
             if !methods.is_empty() {
-                methods.extend_from_slice(b", ");
+                methods.extend_from_slice_copy(b", ");
             }
-            methods.extend_from_slice(method.as_str().as_bytes());
+            methods.extend_from_slice_copy(method.as_str().as_bytes());
         }
         let allow_extensions = sorted_token_list(self.allow_extensions)?;
         let transfer_preview = sorted_token_list(self.transfer_preview)?;
@@ -995,7 +995,7 @@ impl<'a> OptionsResponse<'a> {
         if sorted_token_lists_overlap(&transfer_ignore, &transfer_complete) {
             return Err(BuildError::from(EncodeError::InvalidInput));
         }
-        let mut allow = SmallVec::<[u8; 64]>::new();
+        let mut allow = SmallVec::<u8, 64>::new();
         for feature in [
             self.allow_204.then_some(b"204".as_slice()),
             self.allow_206.then_some(b"206".as_slice()),
@@ -1006,13 +1006,13 @@ impl<'a> OptionsResponse<'a> {
         .chain(allow_extensions.iter().copied())
         {
             if !allow.is_empty() {
-                allow.extend_from_slice(b", ");
+                allow.extend_from_slice_copy(b", ");
             }
-            allow.extend_from_slice(feature);
+            allow.extend_from_slice_copy(feature);
         }
-        let mut preview_buffer = itoa::Buffer::new();
-        let mut ttl_buffer = itoa::Buffer::new();
-        let mut max_connections_buffer = itoa::Buffer::new();
+        let mut preview_buffer = NumBuffer::new();
+        let mut ttl_buffer = NumBuffer::new();
+        let mut max_connections_buffer = NumBuffer::new();
         let date = match self.date {
             Some(date) => {
                 let secs = date
@@ -1026,7 +1026,7 @@ impl<'a> OptionsResponse<'a> {
             None => None,
         };
         let service_tag = self.service_tag.to_wire();
-        let mut fields = SmallVec::<[Header<'_>; 16]>::new();
+        let mut fields = SmallVec::<Header<'_>, 16>::new();
         fields.push(Header::new(header::METHODS, methods.as_slice())?);
         if let Some(service) = self.service {
             fields.push(Header::new(header::SERVICE, service)?);
@@ -1038,7 +1038,7 @@ impl<'a> OptionsResponse<'a> {
         if let Some(preview) = self.preview {
             fields.push(Header::new(
                 header::PREVIEW,
-                preview_buffer.format(preview.as_u64()).as_bytes(),
+                preview.as_u64().format_into(&mut preview_buffer).as_bytes(),
             )?);
         }
         if !allow.is_empty() {
@@ -1056,13 +1056,15 @@ impl<'a> OptionsResponse<'a> {
         if let Some(ttl) = self.options_ttl {
             fields.push(Header::new(
                 header::OPTIONS_TTL,
-                ttl_buffer.format(ttl).as_bytes(),
+                ttl.format_into(&mut ttl_buffer).as_bytes(),
             )?);
         }
         if let Some(max_connections) = self.max_connections {
             fields.push(Header::new(
                 header::MAX_CONNECTIONS,
-                max_connections_buffer.format(max_connections).as_bytes(),
+                max_connections
+                    .format_into(&mut max_connections_buffer)
+                    .as_bytes(),
             )?);
         }
         if let Some(date) = date.as_ref() {
@@ -1090,8 +1092,8 @@ impl<'a> OptionsResponse<'a> {
     }
 }
 
-fn sorted_token_list(value: Option<&[u8]>) -> Result<SmallVec<[&[u8]; 8]>, BuildError> {
-    let mut tokens = SmallVec::<[&[u8]; 8]>::new();
+fn sorted_token_list(value: Option<&[u8]>) -> Result<SmallVec<&[u8], 8>, BuildError> {
+    let mut tokens = SmallVec::<&[u8], 8>::new();
     if let Some(value) = value {
         for token in comma_separated_items(value) {
             if token.is_empty() || !is_http_token(token) {

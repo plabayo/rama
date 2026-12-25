@@ -88,7 +88,7 @@ use rama::{
             TlsServerConfig,
         },
     },
-    utils::collections::smallvec::smallvec,
+    utils::collections::smallvec::SmallVec,
 };
 
 use rand::prelude::*;
@@ -427,7 +427,7 @@ fn get_inner_client(
         Tls::Rustls => {
             let tls_config = TlsClientConfig::new()
                 .with_keylog(rama::tls::KeyLogIntent::Environment)
-                .with_alpn(smallvec![proto])
+                .with_alpn(SmallVec::from([proto]))
                 .with_server_verify(ServerVerifyMode::Disable)
                 .with_store_server_cert_chain(true);
             b.with_tls_support_using_rustls(tls_config)
@@ -438,7 +438,7 @@ fn get_inner_client(
         Tls::Boring => {
             let tls_config = TlsClientConfig::new()
                 .with_keylog(rama::tls::KeyLogIntent::Environment)
-                .with_alpn(smallvec![proto])
+                .with_alpn(SmallVec::from([proto]))
                 .with_server_verify(ServerVerifyMode::Disable)
                 .with_store_server_cert_chain(true);
             b.with_tls_support_using_boringssl(tls_config)
@@ -672,7 +672,7 @@ fn load_alpn(version: HttpVersion) -> ApplicationProtocol {
 
 fn load_tls_client_config(alpn: ApplicationProtocol) -> TlsClientConfig {
     TlsClientConfig::new()
-        .with_alpn(smallvec![alpn])
+        .with_alpn(SmallVec::from([alpn]))
         .with_server_verify(ServerVerifyMode::Disable)
 }
 

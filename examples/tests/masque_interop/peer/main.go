@@ -93,7 +93,7 @@ func runProxy(args []string) {
 			return
 		}
 		fmt.Printf("tunnel egress=%s target=%s\n", socket.LocalAddr(), remote)
-		_ = proxy.ProxyConnectedSocket(w, req, socket)
+		_ = proxy.ProxyConnectedSocket(r.Context(), w, req, socket)
 	})
 	server := http3.Server{
 		Handler:         mux,

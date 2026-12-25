@@ -49,7 +49,6 @@ rama-net = { workspace = true, features = ["std"] }
 rama-utils = { workspace = true, features = ["std"] }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-sync_wrapper = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net"] }
 zstd = { workspace = true, optional = true }
 

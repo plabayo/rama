@@ -113,7 +113,7 @@ const PSEUDO_HEADERS_STACK_SIZE: usize = 5;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Extension)]
 #[extension(tags(http), scope(connection))]
 pub struct PseudoHeaderOrder {
-    headers: SmallVec<[PseudoHeader; PSEUDO_HEADERS_STACK_SIZE]>,
+    headers: SmallVec<PseudoHeader, PSEUDO_HEADERS_STACK_SIZE>,
     mask: u8,
 }
 
@@ -194,7 +194,7 @@ impl<'a> FromIterator<&'a PseudoHeader> for PseudoHeaderOrder {
 #[derive(Debug)]
 /// Iterator over a copy of [`PseudoHeaderOrder`].
 pub struct PseudoHeaderOrderIter {
-    headers: SmallVec<[PseudoHeader; PSEUDO_HEADERS_STACK_SIZE]>,
+    headers: SmallVec<PseudoHeader, PSEUDO_HEADERS_STACK_SIZE>,
 }
 
 impl Iterator for PseudoHeaderOrderIter {

@@ -5,7 +5,7 @@ use super::*;
 /// Connections of the request's lanes copied out of storage, in creation order,
 /// each with the lane generation it was selected under, so selection and
 /// waiter registration run without holding the storage lock.
-pub(super) type Snapshot<C, ID> = SmallVec<[(Arc<StoredConnection<C, ID>>, u64); 4]>;
+pub(super) type Snapshot<C, ID> = SmallVec<(Arc<StoredConnection<C, ID>>, u64), 4>;
 
 /// The lanes a request can be served from: the lane of its key in each class
 /// of its id, then the unrestricted lane.
@@ -13,7 +13,7 @@ pub(super) struct RequestLanes {
     /// The classes the keys were derived with, `None` if the id had none.
     pub(super) classes: Option<Arc<[ReuseClass]>>,
     /// The key derived with each of `classes`, in order.
-    pub(super) keys: SmallVec<[Option<ReuseKey>; 1]>,
+    pub(super) keys: SmallVec<Option<ReuseKey>, 1>,
 }
 
 impl RequestLanes {
@@ -37,7 +37,7 @@ impl RequestLanes {
 }
 
 /// A request's lanes in one bucket, see [`IdBucket::request_lanes_mut`].
-pub(super) type RequestLanesMut<'a, C, ID> = SmallVec<[&'a mut Lane<C, ID>; 2]>;
+pub(super) type RequestLanesMut<'a, C, ID> = SmallVec<&'a mut Lane<C, ID>, 2>;
 
 /// The connections of one id filed under one [`LaneKey`]: each of them can
 /// serve every request of the lane, so selection needs no compatibility check.
@@ -189,9 +189,9 @@ impl<C, ID> Lane<C, ID> {
         skip: &[u64],
         rr_after: Option<u64>,
     ) -> Option<Pick> {
-        let mut full: SmallVec<[u64; 2]> = SmallVec::new();
+        let mut full: SmallVec<u64, 2> = SmallVec::new();
         let usable =
-            |seq: u64, conn: &Arc<StoredConnection<C, ID>>, full: &mut SmallVec<[u64; 2]>| {
+            |seq: u64, conn: &Arc<StoredConnection<C, ID>>, full: &mut SmallVec<u64, 2>| {
                 if skip.contains(&seq) {
                     return false;
                 }
@@ -247,7 +247,7 @@ impl<C, ID> Lane<C, ID> {
             }
         };
         if !full.is_empty() {
-            let unlisted: SmallVec<[_; 2]> = full
+            let unlisted: SmallVec<_, 2> = full
                 .into_iter()
                 .filter_map(|seq| self.unlist(seq))
                 .collect();

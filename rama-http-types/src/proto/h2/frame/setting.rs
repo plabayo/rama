@@ -190,7 +190,7 @@ const SETTING_ORDER_STACK_SIZE: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingOrder {
-    ids: SmallVec<[SettingId; SETTING_ORDER_STACK_SIZE]>,
+    ids: SmallVec<SettingId, SETTING_ORDER_STACK_SIZE>,
     mask: u16,
 }
 
@@ -260,7 +260,7 @@ impl SettingOrder {
 
 impl IntoIterator for SettingOrder {
     type Item = SettingId;
-    type IntoIter = smallvec::IntoIter<[SettingId; SETTING_ORDER_STACK_SIZE]>;
+    type IntoIter = smallvec::IntoIter<SettingId, SETTING_ORDER_STACK_SIZE>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.ids.into_iter()

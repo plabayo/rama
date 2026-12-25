@@ -10,10 +10,10 @@ use rama_utils::str::smol_str::SmolStr;
 use rama_utils::time::deadline_after;
 use std::{
     pin::Pin,
+    sync::SyncView,
     task::{Context, Poll, ready},
     time::Duration,
 };
-use sync_wrapper::SyncWrapper;
 
 use super::{Event, EventDataWrite};
 
@@ -21,7 +21,7 @@ pin_project! {
     /// An SSE body stream that can be used for SSE events by the server.
     pub struct SseResponseBody<S> {
         #[pin]
-        event_stream: SyncWrapper<S>,
+        event_stream: SyncView<S>,
     }
 }
 
@@ -36,7 +36,7 @@ impl<S> SseResponseBody<S> {
         E: Into<BoxError>,
     {
         Self {
-            event_stream: SyncWrapper::new(stream),
+            event_stream: SyncView::new(stream),
         }
     }
 }
@@ -56,7 +56,7 @@ where
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.project();
 
-        match ready!(this.event_stream.get_pin_mut().poll_next(cx)) {
+        match ready!(this.event_stream.as_pin_mut().poll_next(cx)) {
             Some(Ok(event)) => Poll::Ready(Some(Ok(Frame::data(event.serialize()?)))),
             Some(Err(error)) => Poll::Ready(Some(Err(error.into()))),
             None => Poll::Ready(None),

@@ -31,7 +31,7 @@ pub struct ProfileKey {
     pub user_agent: Option<Box<str>>,
     /// Verified alternatives recorded at capture. An empty list preserves the literal header.
     #[serde(default)]
-    pub app_templates: SmallVec<[AppTemplate; 1]>,
+    pub app_templates: SmallVec<AppTemplate, 1>,
 }
 
 impl ProfileKey {

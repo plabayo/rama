@@ -63,7 +63,7 @@ impl ConnectionGates {
             bidirectional: id.dir() == Dir::Bi,
             initiator,
         };
-        let stack: SmallVec<[Box<dyn StreamGate>; 1]> = self
+        let stack: SmallVec<Box<dyn StreamGate>, 1> = self
             .0
             .iter()
             .filter_map(|gates| gates.open(stream))
@@ -81,7 +81,7 @@ impl fmt::Debug for ConnectionGates {
 }
 
 /// The gates one stream direction moves its bytes through; every one of them applies.
-pub(crate) struct GateStack(SmallVec<[Box<dyn StreamGate>; 1]>);
+pub(crate) struct GateStack(SmallVec<Box<dyn StreamGate>, 1>);
 
 impl GateStack {
     /// Up to `want` bytes all gates admit.

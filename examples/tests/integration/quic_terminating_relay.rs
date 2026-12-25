@@ -35,7 +35,7 @@ use rama::{
         client::TlsClientConfig,
         server::{ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, fs::TempDir, fs::tempdir, octets},
+    utils::{collections::smallvec::SmallVec, fs::TempDir, fs::tempdir, octets},
 };
 
 /// The protocol the example speaks.
@@ -112,7 +112,7 @@ fn serving(identity: &Identity, window: Option<u32>, bidi: Option<u32>) -> Serve
         ocsp: None,
     };
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .with_server_auth(auth);
     let mut config =
         ServerConfig::try_from_rama_tls(&tls, TlsOptions::default()).expect("a server config");
@@ -122,7 +122,7 @@ fn serving(identity: &Identity, window: Option<u32>, bidi: Option<u32>) -> Serve
 
 fn connecting(anchor: CertificateDer<'static>) -> ClientConfig {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .try_with_server_trust_anchors([anchor])
         .expect("the anchor is accepted");
     let mut config =

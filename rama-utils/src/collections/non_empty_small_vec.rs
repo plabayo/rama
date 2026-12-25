@@ -16,28 +16,28 @@ use core::{cmp::Ordering, num::NonZeroUsize};
 #[doc(hidden)]
 macro_rules! __non_empty_smallvec {
     ($h:expr, $( $x:expr ),* $(,)?) => {{
-        let tail = $crate::collections::smallvec::smallvec![$($x),*];
+        let tail = $crate::collections::smallvec::SmallVec::from([$($x),*]);
         $crate::collections::NonEmptySmallVec { head: $h, tail }
     }};
     ($h:expr, $( $x:expr ),* ; _) => {{
-        let tail = $crate::collections::smallvec::smallvec![$($x),*];
+        let tail = $crate::collections::smallvec::SmallVec::from([$($x),*]);
         const N: usize = $crate::macros::count!($($x)*);
         $crate::collections::NonEmptySmallVec::<N, _> { head: $h, tail }
     }};
     ($h:expr, $( $x:expr ),* ; $N:literal) => {{
-        let tail = $crate::collections::smallvec::smallvec![$($x),*];
+        let tail = $crate::collections::smallvec::SmallVec::from([$($x),*]);
         $crate::collections::NonEmptySmallVec::<$N, _> { head: $h, tail }
     }};
     ($h:expr) => {
         $crate::collections::NonEmptySmallVec {
             head: $h,
-            tail: $crate::collections::smallvec::smallvec![],
+            tail: $crate::collections::smallvec::SmallVec::from([]),
         }
     };
     ($h:expr; _) => {
         $crate::collections::NonEmptySmallVec {
             head: $h,
-            tail: $crate::collections::smallvec::SmallVec::<[_; 0]>::new(),
+            tail: $crate::collections::smallvec::SmallVec::<_, 0>::new(),
         }
     };
 }
@@ -53,7 +53,7 @@ macro_rules! __non_empty_smallvec {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NonEmptySmallVec<const N: usize, T> {
     pub head: T,
-    pub tail: SmallVec<[T; N]>,
+    pub tail: SmallVec<T, N>,
 }
 
 impl<const N: usize, T: Serialize> Serialize for NonEmptySmallVec<N, T> {
@@ -74,7 +74,7 @@ impl<'de, const N: usize, T: Deserialize<'de>> Deserialize<'de> for NonEmptySmal
     where
         D: serde::Deserializer<'de>,
     {
-        <SmallVec<[T; N]>>::deserialize(deserializer)?
+        <SmallVec<T, N>>::deserialize(deserializer)?
             .try_into()
             .map_err(D::Error::custom)
     }
@@ -122,7 +122,7 @@ impl<T> core::iter::FusedIterator for NonEmptySmallVecIter<'_, T> {}
 
 impl<const N: usize, T> NonEmptySmallVec<N, T> {
     /// Alias for [`NonEmptySmallVec::singleton`].
-    pub fn new(e: T) -> Self {
+    pub const fn new(e: T) -> Self {
         Self::singleton(e)
     }
 
@@ -151,7 +151,7 @@ impl<const N: usize, T> NonEmptySmallVec<N, T> {
     }
 
     /// Create a new non-empty list with an initial element.
-    pub fn singleton(head: T) -> Self {
+    pub const fn singleton(head: T) -> Self {
         Self {
             head,
             tail: SmallVec::new(),
@@ -300,7 +300,7 @@ impl<const N: usize, T> NonEmptySmallVec<N, T> {
     /// This version will consume the `Vec` you pass in. If you would rather pass the data as a
     /// slice then use `NonEmptySmallVec::from_slice`.
     #[must_use]
-    pub fn from_smallvec(mut vec: SmallVec<[T; N]>) -> Option<Self> {
+    pub fn from_smallvec(mut vec: SmallVec<T, N>) -> Option<Self> {
         if vec.is_empty() {
             None
         } else {
@@ -328,7 +328,7 @@ impl<const N: usize, T> NonEmptySmallVec<N, T> {
     }
 
     /// Append a `Vec` to the tail of the `NonEmptySmallVec`.
-    pub fn append(&mut self, other: &mut SmallVec<[T; N]>) {
+    pub fn append(&mut self, other: &mut SmallVec<T, N>) {
         self.tail.append(other)
     }
 
@@ -568,7 +568,7 @@ impl<const N: usize, T: Default> Default for NonEmptySmallVec<N, T> {
     }
 }
 
-impl<const N: usize, T> From<NonEmptySmallVec<N, T>> for SmallVec<[T; N]> {
+impl<const N: usize, T> From<NonEmptySmallVec<N, T>> for SmallVec<T, N> {
     /// Turns a non-empty list into a Vec.
     fn from(non_empty_smallvec: NonEmptySmallVec<N, T>) -> Self {
         let NonEmptySmallVec { head, mut tail } = non_empty_smallvec;
@@ -577,24 +577,24 @@ impl<const N: usize, T> From<NonEmptySmallVec<N, T>> for SmallVec<[T; N]> {
     }
 }
 
-impl<const N: usize, T> From<NonEmptySmallVec<N, T>> for (T, SmallVec<[T; N]>) {
+impl<const N: usize, T> From<NonEmptySmallVec<N, T>> for (T, SmallVec<T, N>) {
     /// Turns a non-empty list into a SmallVec.
-    fn from(non_empty_smallvec: NonEmptySmallVec<N, T>) -> (T, SmallVec<[T; N]>) {
+    fn from(non_empty_smallvec: NonEmptySmallVec<N, T>) -> (T, SmallVec<T, N>) {
         (non_empty_smallvec.head, non_empty_smallvec.tail)
     }
 }
 
-impl<const N: usize, T> From<(T, SmallVec<[T; N]>)> for NonEmptySmallVec<N, T> {
+impl<const N: usize, T> From<(T, SmallVec<T, N>)> for NonEmptySmallVec<N, T> {
     /// Turns a pair of an element and a Vec into
     /// a NonEmptySmallVec.
-    fn from((head, tail): (T, SmallVec<[T; N]>)) -> Self {
+    fn from((head, tail): (T, SmallVec<T, N>)) -> Self {
         Self { head, tail }
     }
 }
 
 impl<const N: usize, T> IntoIterator for NonEmptySmallVec<N, T> {
     type Item = T;
-    type IntoIter = iter::Chain<iter::Once<T>, smallvec::IntoIter<[Self::Item; N]>>;
+    type IntoIter = iter::Chain<iter::Once<T>, smallvec::IntoIter<Self::Item, N>>;
 
     fn into_iter(self) -> Self::IntoIter {
         iter::once(self.head).chain(self.tail)
@@ -638,10 +638,10 @@ impl<const N: usize, A> Extend<A> for NonEmptySmallVec<N, A> {
     }
 }
 
-impl<const N: usize, T> TryFrom<SmallVec<[T; N]>> for NonEmptySmallVec<N, T> {
+impl<const N: usize, T> TryFrom<SmallVec<T, N>> for NonEmptySmallVec<N, T> {
     type Error = NonEmptySmallVecEmptyError;
 
-    fn try_from(vec: SmallVec<[T; N]>) -> Result<Self, Self::Error> {
+    fn try_from(vec: SmallVec<T, N>) -> Result<Self, Self::Error> {
         Self::from_smallvec(vec).ok_or(NonEmptySmallVecEmptyError)
     }
 }
@@ -655,14 +655,15 @@ crate::macros::error::static_str_error! {
 mod tests {
     use super::*;
     use crate::collections::non_empty_smallvec;
-    use smallvec::smallvec;
+    use smallvec::SmallVec;
 
     #[test]
     fn test_from_conversion() {
-        let result: NonEmptySmallVec<4, _> = NonEmptySmallVec::from((1, smallvec![2, 3, 4, 5]));
+        let result: NonEmptySmallVec<4, _> =
+            NonEmptySmallVec::from((1, SmallVec::from([2, 3, 4, 5])));
         let expected: NonEmptySmallVec<4, _> = NonEmptySmallVec {
             head: 1,
-            tail: smallvec![2, 3, 4, 5],
+            tail: SmallVec::from([2, 3, 4, 5]),
         };
         assert_eq!(result, expected);
     }
@@ -670,7 +671,7 @@ mod tests {
     #[test]
     fn test_into_iter() {
         let non_empty_smallvec: NonEmptySmallVec<3, _> =
-            NonEmptySmallVec::from((0, smallvec![1, 2, 3]));
+            NonEmptySmallVec::from((0, SmallVec::from([1, 2, 3])));
         for (i, n) in non_empty_smallvec.into_iter().enumerate() {
             assert_eq!(i as i32, n);
         }
@@ -679,7 +680,7 @@ mod tests {
     #[test]
     fn test_iter_syntax() {
         let non_empty_smallvec: NonEmptySmallVec<3, _> =
-            NonEmptySmallVec::from((0, smallvec![1, 2, 3]));
+            NonEmptySmallVec::from((0, SmallVec::from([1, 2, 3])));
         for n in &non_empty_smallvec {
             _ = *n; // Prove that we're dealing with references.
         }
@@ -689,7 +690,7 @@ mod tests {
     #[test]
     fn test_iter_both_directions() {
         let mut non_empty_smallvec: NonEmptySmallVec<3, _> =
-            NonEmptySmallVec::from((0, smallvec![1, 2, 3]));
+            NonEmptySmallVec::from((0, SmallVec::from([1, 2, 3])));
         assert_eq!(
             non_empty_smallvec.iter().cloned().collect::<Vec<_>>(),
             [0, 1, 2, 3]
@@ -707,7 +708,7 @@ mod tests {
     #[test]
     fn test_iter_both_directions_at_once() {
         let non_empty_smallvec: NonEmptySmallVec<3, _> =
-            NonEmptySmallVec::from((0, smallvec![1, 2, 3]));
+            NonEmptySmallVec::from((0, SmallVec::from([1, 2, 3])));
         let mut i = non_empty_smallvec.iter();
         assert_eq!(i.next(), Some(&0));
         assert_eq!(i.next_back(), Some(&3));
@@ -723,7 +724,8 @@ mod tests {
         non_empty.head += 1;
         assert_eq!(non_empty.head, 43);
 
-        let mut non_empty: NonEmptySmallVec<3, _> = NonEmptySmallVec::from((1, smallvec![4, 2, 3]));
+        let mut non_empty: NonEmptySmallVec<3, _> =
+            NonEmptySmallVec::from((1, SmallVec::from([4, 2, 3])));
         non_empty.head *= 42;
         assert_eq!(non_empty.head, 42);
     }
@@ -826,7 +828,7 @@ mod tests {
     #[test]
     fn test_serialization() -> Result<(), Box<dyn std::error::Error>> {
         let ne = non_empty_smallvec![1, 2, 3, 4, 5; _];
-        let ve: SmallVec<[_; 5]> = smallvec![1, 2, 3, 4, 5];
+        let ve: SmallVec<_, 5> = SmallVec::from([1, 2, 3, 4, 5]);
 
         assert_eq!(serde_json::to_string(&ne)?, serde_json::to_string(&ve)?);
 

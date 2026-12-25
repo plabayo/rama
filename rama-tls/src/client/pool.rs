@@ -380,7 +380,7 @@ enum SharedComponent {
 
 // Keep a custom verifier, configuration hook and keylog sink inline together.
 const INLINE_SHARED_COMPONENTS: usize = 3;
-type SharedComponents = SmallVec<[SharedComponent; INLINE_SHARED_COMPONENTS]>;
+type SharedComponents = SmallVec<SharedComponent, INLINE_SHARED_COMPONENTS>;
 
 impl SharedComponent {
     fn capture<T: TlsPoolComponent>(component: &T) -> Self {

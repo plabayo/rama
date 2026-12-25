@@ -30,7 +30,7 @@ pub(super) fn authorized<B>(
     let Some(host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let host = host.strip_suffix(":80").unwrap_or(host);
+    let host = host.trim_suffix(":80");
     let Some(token) = cookie.or_else(|| {
         req.uri()
             .query_params::<GrantQuery<'_>>()
@@ -62,9 +62,9 @@ pub(super) fn authorized<B>(
         .is_ok()
 }
 
-fn message(expiry: &[u8], host: &str) -> SmallVec<[u8; 64]> {
-    let mut message = SmallVec::from_slice(b"rama-fp-http-v1\0");
-    message.extend_from_slice(expiry);
+fn message(expiry: &[u8], host: &str) -> SmallVec<u8, 64> {
+    let mut message = SmallVec::inline(*b"rama-fp-http-v1\0");
+    message.extend_from_slice_copy(expiry);
     message.extend(host.bytes().map(|b| b.to_ascii_lowercase()));
     message
 }

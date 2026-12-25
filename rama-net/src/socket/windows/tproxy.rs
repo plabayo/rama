@@ -23,7 +23,7 @@ const WFP_CONTEXT_BUFFER_MAX_LEN: usize = kib(64);
 const WFP_CONTEXT_QUERY_ATTEMPTS: usize = 3;
 
 /// The internal buffer type used for WFP context.
-type WfpContextBuffer = SmallVec<[u8; WFP_CONTEXT_BUFFER_STACK_LEN]>;
+type WfpContextBuffer = SmallVec<u8, WFP_CONTEXT_BUFFER_STACK_LEN>;
 
 #[derive(Debug, Clone)]
 pub struct ConnectorTargetFromWfpContextLayer<D> {
@@ -127,7 +127,7 @@ where
 
 fn query_wfp_redirect_context(socket: &impl AsRawSocket) -> io::Result<Option<WfpContextBuffer>> {
     // Start with our stack allocated capacity.
-    let mut buffer = WfpContextBuffer::from_elem(0u8, WFP_CONTEXT_BUFFER_STACK_LEN);
+    let mut buffer = WfpContextBuffer::inline([0u8; WFP_CONTEXT_BUFFER_STACK_LEN]);
 
     for _ in 0..WFP_CONTEXT_QUERY_ATTEMPTS {
         let mut bytes_returned = 0u32;

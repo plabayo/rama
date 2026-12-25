@@ -55,7 +55,7 @@ use rama::{
         server::{GeneratedServerAuthConfig, TlsServerConfig},
     },
     utils::{
-        collections::smallvec::smallvec,
+        collections::smallvec::SmallVec,
         octets::{kib, mib},
     },
 };
@@ -317,7 +317,7 @@ fn client(
     drain: bool,
 ) -> impl Service<Request, Output = Response, Error = OpaqueError> {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::HTTP_11])
+        .with_alpn(SmallVec::from([ApplicationProtocol::HTTP_11]))
         .with_server_verify(ServerVerifyMode::Disable);
     EasyHttpWebClient::connector_builder(WeakScope::detached())
         .with_default_tcp_connector()

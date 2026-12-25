@@ -1,18 +1,11 @@
 //! `IntoHtml` for the rama-utils collection types — each element is
 //! rendered in turn and concatenated.
 
-use rama_utils::collections::{
-    NonEmptySmallVec,
-    smallvec::{Array, SmallVec},
-};
+use rama_utils::collections::{NonEmptySmallVec, smallvec::SmallVec};
 
 use crate::protocols::html::core::IntoHtml;
 
-impl<A> IntoHtml for SmallVec<A>
-where
-    A: Array,
-    A::Item: IntoHtml,
-{
+impl<T: IntoHtml, const N: usize> IntoHtml for SmallVec<T, N> {
     #[inline]
     fn into_html(self) -> impl IntoHtml {
         self
@@ -32,7 +25,6 @@ where
 impl<const N: usize, T> IntoHtml for NonEmptySmallVec<N, T>
 where
     T: IntoHtml,
-    [T; N]: Array<Item = T>,
 {
     #[inline]
     fn into_html(self) -> impl IntoHtml {

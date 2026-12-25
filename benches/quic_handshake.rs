@@ -124,7 +124,7 @@ impl DynamicCertIssuer for PreIssued {
     }
 }
 
-fn alpn(split: bool) -> SmallVec<[ApplicationProtocol; 2]> {
+fn alpn(split: bool) -> SmallVec<ApplicationProtocol, 2> {
     let padding = if split { 24 } else { 0 };
     (0..padding)
         .map(|n: u8| ApplicationProtocol::from(vec![b'a' + n % 26; 96]))
@@ -666,7 +666,7 @@ mod mitm {
     }
 
     impl Fixture {
-        fn new(case: &str, alpn: SmallVec<[ApplicationProtocol; 2]>) -> Self {
+        fn new(case: &str, alpn: SmallVec<ApplicationProtocol, 2>) -> Self {
             let certificate = |alpn| {
                 let ca = CertificateAuthorityData::generate(SelfSignedCaConfig::default()).unwrap();
                 let leaf = ServerAuthData::new_issued_by(&ca, Default::default()).unwrap();

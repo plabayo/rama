@@ -227,19 +227,19 @@ impl<'a, R: crate::client::resolver::DnsAddressResolver> HappyEyeballAddressReso
         let loopback = domain.is_loopback();
         let loopback_candidates: LoopbackCandidates = if loopback {
             match dns_mode {
-                DnsResolveIpMode::Dual => smallvec::smallvec![
+                DnsResolveIpMode::Dual => smallvec::SmallVec::from([
                     Ok(ResolvedIpAddr::V6(Ipv6Addr::LOCALHOST.into())),
                     Ok(ResolvedIpAddr::V4(Ipv4Addr::LOCALHOST)),
-                ],
-                DnsResolveIpMode::DualPreferIpV4 => smallvec::smallvec![
+                ]),
+                DnsResolveIpMode::DualPreferIpV4 => smallvec::SmallVec::from([
                     Ok(ResolvedIpAddr::V4(Ipv4Addr::LOCALHOST)),
                     Ok(ResolvedIpAddr::V6(Ipv6Addr::LOCALHOST.into())),
-                ],
+                ]),
                 DnsResolveIpMode::SingleIpV4 => {
-                    smallvec::smallvec![Ok(ResolvedIpAddr::V4(Ipv4Addr::LOCALHOST))]
+                    smallvec::SmallVec::from([Ok(ResolvedIpAddr::V4(Ipv4Addr::LOCALHOST))])
                 }
                 DnsResolveIpMode::SingleIpV6 => {
-                    smallvec::smallvec![Ok(ResolvedIpAddr::V6(Ipv6Addr::LOCALHOST.into()))]
+                    smallvec::SmallVec::from([Ok(ResolvedIpAddr::V6(Ipv6Addr::LOCALHOST.into()))])
                 }
             }
         } else {
@@ -341,21 +341,21 @@ impl<'a, R: crate::client::resolver::DnsAddressResolver> HappyEyeballAddressReso
     }
 }
 
-type LoopbackCandidates = SmallVec<[Result<ResolvedIpAddr, OpaqueError>; 2]>;
+type LoopbackCandidates = SmallVec<Result<ResolvedIpAddr, OpaqueError>, 2>;
 
 pin_project! {
     // Overwrites chain ahead of the resolver; never race the same address twice.
     struct HappyEyeballIpStream<V4, V6, H> {
         #[pin]
         source: HappyEyeballIpSource<V4, V6>,
-        seen: SmallVec<[ResolvedIpAddr; 4]>,
+        seen: SmallVec<ResolvedIpAddr, 4>,
         source_done: bool,
         hints: H,
         use_hints: bool,
         connect: ConnectIpMode,
         preserve_zone: bool,
         // Yielded when the source ends without an address.
-        fallback: smallvec::IntoIter<[Result<ResolvedIpAddr, OpaqueError>; 2]>,
+        fallback: smallvec::IntoIter<Result<ResolvedIpAddr, OpaqueError>, 2>,
     }
 }
 
@@ -433,7 +433,7 @@ pin_project! {
         },
         Static {
             #[pin]
-            stream: stream::Iter<smallvec::IntoIter<[Result<ResolvedIpAddr, OpaqueError>; 2]>>,
+            stream: stream::Iter<smallvec::IntoIter<Result<ResolvedIpAddr, OpaqueError>, 2>>,
         },
         SingleIpV4 {
             #[pin]
