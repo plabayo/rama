@@ -104,26 +104,32 @@ fn with_transport(
     let limit = ProfileAnalysisLimits::default().metadata_bytes;
     let mut profiles = profiles.to_vec();
     for profile in &mut profiles {
-        let mut scopes = profile.scopes.to_vec();
-        for scope in &mut scopes {
-            let Some(FlowKey::Http { connection, .. }) = &mut scope.flow else {
-                continue;
-            };
-            connection.transport = transport;
-            scope.context.connection.transport = transport;
-            scope.context.flow = Some(scope.flow.as_ref().unwrap().canonical(limit).unwrap().id);
+        if transport.is_none() {
+            // Formats 4 and 5 predate both recorded transports and app templates.
+            // A literal key changes the profile ID and every dependent scope ID.
+            profile.key.app_templates.clear();
+            profile.id = profile.key.canonical(limit).unwrap().id;
+        }
+        for scope in &mut profile.scopes {
+            scope.context.profile = profile.id;
+            if let Some(FlowKey::Http { connection, .. }) = &mut scope.flow {
+                connection.transport = transport;
+                scope.context.connection.transport = transport;
+                scope.context.flow =
+                    Some(scope.flow.as_ref().unwrap().canonical(limit).unwrap().id);
+            }
             scope.id = scope.context.canonical(limit).unwrap().id;
             scope.observations.scope = scope.id;
         }
-        scopes.sort_unstable_by_key(|scope| scope.id);
-        profile.scopes = scopes.into();
+        profile.scopes.sort_unstable_by_key(|scope| scope.id);
     }
     profiles
 }
 
 #[test]
 fn legacy_layouts_load_with_unknown_transports_and_recorded_ones_round_trip() {
-    let profiles = with_transport(&decode_compiled_profiles(EMBEDDED).unwrap()[..2], None);
+    let embedded = decode_compiled_profiles(EMBEDDED).unwrap();
+    let profiles = with_transport(&embedded[..2], None);
     let profiles = &profiles[..];
     let current = encode_compiled_profiles(profiles).unwrap();
     let expected = postcard::to_allocvec(&decode_compiled_profiles(&current).unwrap()).unwrap();
@@ -153,7 +159,7 @@ fn legacy_layouts_load_with_unknown_transports_and_recorded_ones_round_trip() {
     // Re-encoding a legacy set writes the current layout.
     assert_eq!(encode_compiled_profiles(&loaded).unwrap(), current);
 
-    let recorded = with_transport(profiles, Some(Transport::TlsTcp));
+    let recorded = with_transport(&embedded[..2], Some(Transport::TlsTcp));
     let encoded = encode_compiled_profiles(&recorded).unwrap();
     assert_eq!(
         encoded[MAGIC.len()],

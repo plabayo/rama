@@ -21,37 +21,45 @@ use rama::{
         fingerprint::Ja4,
         server::{GeneratedServerAuthConfig, TlsServerConfig},
     },
-    ua::profile::{
-        analysis::fingerprint::RecordedFingerprintCache, selection::database::UserAgentDatabase,
-    },
+    ua::profile::{model::ua::UserAgentProfile, selection::database::UserAgentDatabase},
 };
 
 use serde_json::{Value, json};
 
-// A proxy terminates the incoming hop. A captured HTTP/1.1 Connection
-// slot (e.g. Dalvik's keep-alive) is request-owned and may be absent on
-// egress. Still require the recorded method, version and remaining header order.
-fn matches_without_connection(database: &UserAgentDatabase, ua: &str, actual: &Ja4H) -> bool {
-    database
-        .iter()
-        .filter(|profile| {
-            profile.ua_str() == Some(ua)
-                || profile
-                    .key
-                    .app_templates
-                    .iter()
-                    .any(|template| template.header(None).is_ok_and(|value| value == ua))
-        })
-        .flat_map(|profile| profile.recorded_request_headers())
+// Two captured apps can render the same default product. The echo cache
+// deliberately leaves such a User-Agent unresolved. Here we also have the
+// observed fingerprints, so require both to match one and the same profile.
+fn matches_user_agent(profile: &UserAgentProfile, ua: &str) -> bool {
+    profile.ua_str() == Some(ua)
+        || profile
+            .key
+            .app_templates
+            .iter()
+            .any(|template| template.header(None).is_ok_and(|value| value == ua))
+}
+
+fn matches_tls(profile: &UserAgentProfile, actual: &Ja4) -> bool {
+    profile.recorded_tcp_client_hellos().iter().any(|hello| {
+        Ja4::compute_from_client_hello(hello).is_ok_and(|expected| &expected == actual)
+    })
+}
+
+fn matches_http(profile: &UserAgentProfile, actual: &Ja4H, has_connection: bool) -> bool {
+    profile
+        .recorded_request_headers()
+        .into_iter()
         .any(|mut recorded| {
-            recorded.version == Version::HTTP_11
-                && recorded.headers.remove(CONNECTION).is_some()
-                && Ja4H::compute(HttpRequestInput {
-                    header_map: recorded.headers,
-                    http_method: recorded.method,
-                    version: recorded.version,
-                })
-                .is_ok_and(|expected| expected.matches_client_shape(actual))
+            // A proxy terminates the incoming hop. A captured HTTP/1.1
+            // Connection slot (e.g. Dalvik's keep-alive) may be absent on egress.
+            if !has_connection && recorded.version == Version::HTTP_11 {
+                recorded.headers.remove(CONNECTION);
+            }
+            Ja4H::compute(HttpRequestInput {
+                header_map: recorded.headers,
+                http_method: recorded.method,
+                version: recorded.version,
+            })
+            .is_ok_and(|expected| expected.matches_client_shape(actual))
         })
 }
 
@@ -60,10 +68,7 @@ fn matches_without_connection(database: &UserAgentDatabase, ua: &str, actual: &J
 async fn test_http_mitm_proxy_emulate() {
     utils::init_tracing();
 
-    // The origin checks what it observed against the profile recorded for the
-    // User-Agent it received, as the echo service does.
     let database = Arc::new(UserAgentDatabase::try_embedded().expect("embedded profiles"));
-    let recorded = Arc::new(RecordedFingerprintCache::new(&database));
     let tls = TlsServerConfig::new()
         .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
         .expect("self-signed")
@@ -72,48 +77,38 @@ async fn test_http_mitm_proxy_emulate() {
         .with_store_client_hello(true)
         .into_layer(HttpServer::auto(WeakScope::detached()).service(service_fn(
             move |req: Request| {
-                let (database, recorded) = (database.clone(), recorded.clone());
+                let database = database.clone();
                 async move {
                     let user_agent = req
                         .headers()
                         .get(USER_AGENT)
                         .and_then(|value| value.to_str().ok())
                         .map(ToOwned::to_owned);
-                    let profile = user_agent
-                        .as_deref()
-                        .and_then(|ua| recorded.get(&database, ua));
                     let ja4 = Ja4::compute(req.extensions()).ok();
                     let ja4h = Ja4H::compute(&req).ok();
                     let header_names: Vec<_> =
                         req.headers().keys().map(HeaderName::as_str).collect();
-                    let profile_ja4: Option<Vec<_>> = profile.map(|profile| {
-                        profile
-                            .tls
-                            .iter()
-                            .filter_map(|tls| tls.ja4.as_ref().map(ToString::to_string))
-                            .collect()
-                    });
-                    let profile_ja4h: Option<Vec<_>> = profile
-                        .map(|profile| profile.http.iter().map(ToString::to_string).collect());
-                    let ja4_matches = profile.zip(ja4.as_ref()).is_some_and(|(profile, ja4)| {
-                        profile.tls.iter().any(|tls| tls.ja4.as_ref() == Some(ja4))
-                    });
-                    let ja4h_matches = profile.zip(ja4h.as_ref()).is_some_and(|(profile, ja4h)| {
-                        profile.matching_http(ja4h).is_some()
-                            || (!req.headers().contains_key(CONNECTION)
-                                && user_agent.as_deref().is_some_and(|ua| {
-                                    matches_without_connection(&database, ua, ja4h)
-                                }))
+                    let candidates: Vec<_> = database
+                        .iter()
+                        .filter(|profile| {
+                            user_agent
+                                .as_deref()
+                                .is_some_and(|ua| matches_user_agent(profile, ua))
+                        })
+                        .collect();
+                    let has_connection = req.headers().contains_key(CONNECTION);
+                    let matches = ja4.as_ref().zip(ja4h.as_ref()).is_some_and(|(tls, http)| {
+                        candidates.iter().any(|profile| {
+                            matches_tls(profile, tls) && matches_http(profile, http, has_connection)
+                        })
                     });
                     Ok(Json(json!({
                         "header_names": header_names,
                         "user_agent": user_agent,
                         "ja4": ja4.as_ref().map(ToString::to_string),
                         "ja4h": ja4h.as_ref().map(ToString::to_string),
-                        "profile_ja4": profile_ja4,
-                        "profile_ja4h": profile_ja4h,
-                        "ja4_matches_profile": ja4_matches,
-                        "ja4h_matches_profile": ja4h_matches,
+                        "candidate_profiles": candidates.len(),
+                        "matches_profile": matches,
                     })))
                 }
             },
@@ -157,8 +152,7 @@ async fn test_http_mitm_proxy_emulate() {
             Some(selected.as_str()),
             "{observed}"
         );
-        assert_eq!(observed["ja4_matches_profile"], true, "{observed}");
-        assert_eq!(observed["ja4h_matches_profile"], true, "{observed}");
+        assert_eq!(observed["matches_profile"], true, "{observed}");
         observed
     };
 
