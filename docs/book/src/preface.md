@@ -1,134 +1,57 @@
-![rama banner](https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg)
+# The Rama Book
 
-**Rama** (ラマ) is a modular network service and proxy framework for the Rust language.
+rama is a modular service framework for Rust to move and transform your
+network packets. We started building rama to develop proxies. As it turns
+out, in order to build a proxy you typically need both a server and a client.
+You might as well be able to use either of them on their own :)
 
-It gives you fine grained, programmable control over how packets move through your stack.  
-With Rama you can build:
+Say you want to build a reverse proxy. You want to forward requests for
+`/orders` to one of your backends and serve `/health` yourself.
+In rama the proxy and the health check are both
+[services](./intro/services_all_the_way_down.md). You can use the same
+[middleware](./intro/terminology.md) to log how long each request took
+and add authentication only to `/orders`.
 
-- production grade reverse and forward proxies
-- traffic inspection, distortion and security pipelines
-- high volume data extraction systems
-- custom clients, servers and proxies with deep control over the wire
+What if you want to decide where to forward a connection before you even
+get an HTTP request? You can e.g. [inspect the TLS ClientHello](./proxies/sni.md)
+and pick a backend based on the server name. The same [service model](./intro/service_stack.md)
+applies all the way down to the transport layer.
 
-Rama is already used in production by organisations across industries for use cases
-such as network security, routing, API gateways, scraping infrastructure and traffic analytics.
+For an overview of what comes with rama, see
+[Batteries Included](https://ramaproxy.org/#features-table).
 
-Rama is async first and built entirely on top of [`tokio`](https://tokio.rs).
+## Where to start
 
-## Who this book is for
+In case you're new to rama you might want to start with [Why Rama](./why_rama.md).
+If you prefer to dive straight into the code, have a look at the
+[examples](https://github.com/plabayo/rama/tree/main/examples#rama-examples).
 
-This book serves two audiences:
+- [Introduction to rama](./intro.md) walks you through building your own service stack.
+- [A world of proxies](./proxies/intro.md) covers the different kinds of proxies
+  and [how to operate them](./proxies/operate/intro.md).
+- If you're building a [web server](./web_servers.md) or an
+  [HTTP client](./http/http_clients.md), feel free to skip the proxy chapters.
 
-### 1. Developers and teams
+You can also try out rama without writing a single line of Rust.
+[Install the `rama` binary](./deploy/rama-cli.md#install) and give
+`rama https://ramaproxy.org` a go.
 
-You want to understand what Rama is, why it exists, and how to use it to build proxies, servers or clients with full control over networking layers.
+Want to script (part of) your proxy? With [Roto](https://ramaproxy.org/docs/roto/),
+a statically typed scripting language by NLnet Labs, you can do just that.
+You can e.g. [route `/orders` and serve `/health`](https://ramaproxy.org/#roto)
+with a single script and run it with `rama serve -f gateway.roto`.
+Or [embed Roto in your Rust application](./web_servers.md#roto-middleware-and-endpoints)
+and decide for yourself which services and middleware to expose to your scripts.
 
-### 2. Organisations
+## Where to get help
 
-You rely on networking infrastructure and want to understand whether Rama is the right long term foundation.  
-You may also be looking for maintenance, support, feature development or training.
+You can find the API docs for the [latest release on docs.rs](https://docs.rs/rama/latest/rama/)
+and for the [main branch on ramaproxy.org](https://ramaproxy.org/docs/rama/index.html).
 
-If you are new to Rama, begin with [the **Why Rama** chapter](./why_rama.md).  
-If you already know what you want to build, jump to the relevant proxy or web service chapters.
+Feel free to join us on [Discord](https://discord.ramaproxy.org) or in the
+[rama channel on the Tokio Discord](https://discord.com/channels/500028886025895936/1349098858831024209).
+Questions, bug reports and feature requests are also welcome on
+[GitHub](https://github.com/plabayo/rama/issues).
 
-> **rama is already used in production by companies at scale for use cases such as network security,
-> data extraction, API gateways and routing**. We also offer **commercial support**.
->
-> Service contracts and partner offerings are available at [ramaproxy.com](https://ramaproxy.com).
-
-## A new model for programmable networking
-
-In Rama every part of the network stack is a `Service`,
-and middleware is added as `Layer`s around those services.
-
-Traditional frameworks tend to hide or abstract away the networking layers.  
-Rama exposes them, while still giving you safe, ergonomic building blocks.
-
-You choose:
-
-- how requests flow  
-- where they are transformed  
-- which layers apply  
-- whether you operate at transport-, application-, some layer in between or all over the place.
-
-This lets you, for example, inspect a TLS ClientHello, rewrite HTTP headers
-and pick the upstream connection in the same service stack.
-
-## Batteries included
-
-Rama ships with a large set of capabilities so you can focus on your unique logic instead of reinventing common networking primitives.
-
-### Highlights
-
-- **Transports:** TCP, UDP, QUIC, UDS, middleware, instrumentation  
-- **HTTP:** 1.1, 2 and 3 (HTTP/3 needs the `quic` feature and a TLS backend), automatic protocol detection, routing, middleware  
-- **TLS:** Rustls and BoringSSL support  
-- **Proxy protocols:** HTTP CONNECT, HTTPS CONNECT, SOCKS5, HAProxy PROXY protocol  
-- **Web protocols:** SSE, WebSocket  
-- **Telemetry:** tracing and OpenTelemetry  
-- **Fingerprinting:** JA3, JA4, JA4H, PeetPrint, Akamai h2
-- **User Agent emulation:** HTTP + TLS profiles for distortion proxies  
-- **Diagnostics:** HAR and cURL export  
-- **Utilities:** error handling, graceful scopes (two-phase shutdown), connection pooling
-
-The detailed feature matrix can be found in the repository readme or on the website.
-
-## A framework built for proxies
-
-Rama's core strength is proxy development.
-See [the intro to proxy chapters](./proxies/intro.md) for
-learning more about the various kind of proxies.
-
-Once you start to get a feel on the different use cases
-of proxies, you probably also want to read [how to operate proxies](./proxies/operate/intro.md).
-
-## Beyond proxies: web services and clients
-
-While Rama is built with proxies as a primary focus, it is equally suitable for:
-
-* dynamic HTTP APIs (web services as most people know it)
-* gRPC servers (and clients)
-* static file serving
-* WebSocket and Server Sent Events (SSE)
-* Kubernetes health and readiness endpoints
-* metrics and control plane services
-
-The same service and middleware abstractions apply to both **servers** and **clients**.
-
-Rama provides:
-
-* an [`EasyHttpWebClient`] for low level control over HTTP requests and
-  responses * an
-[`HttpClientExt`] trait for a higher level, fluent client API
-
-You can find more detail in the [**Web Services**](./web_servers.md) and
-[**HTTP Clients**](./http/http_clients.md) chapters of this book,
-as well as the dedicated [**gRPC**](./http/grpc.md) chapter.
-
-
-## The `rama` binary
-
-The `rama` CLI lets you use many features without writing Rust code:
-
-* a CLI HTTP client with User Agent emulation and utilities
-* IP and echo services for debugging traffic
-* proxies configured to your needs
-
-The CLI is documented in the [`rama` binary chapter](./deploy/rama-cli.md), including installation instructions and platform specific notes (such as code signing requirements on macOS and Windows).
-
-## Community and where to get help
-
-You can get help, share ideas and follow development in several places:
-
-* Public `#rama` channel on the community Discord: [invite link](https://discord.ramaproxy.org)
-* The Rama channel on [the official Tokio Discord](https://discord.com/channels/500028886025895936/1349098858831024209)
-* GitHub issues for bugs, questions and feature requests:
-  <https://github.com/plabayo/rama/issues>
-
-The latest API documentation is available at:
-
-* Stable docs: [https://docs.rs/rama](https://docs.rs/rama/latest/rama/)
-* Edge docs (main branch): [https://ramaproxy.org/docs/rama/index.html](https://ramaproxy.org/docs/rama/index.html)
-
-[`EasyHttpWebClient`]: https://ramaproxy.org/docs/rama/http/client/struct.EasyHttpWebClient.html
-[`HttpClientExt`]: https://ramaproxy.org/docs/rama/http/service/client/trait.HttpClientExt.html
+In case you're looking for commercial support, development or training,
+have a look at [ramaproxy.com](https://ramaproxy.com).

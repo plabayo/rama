@@ -1511,7 +1511,7 @@ main {
     font-size: 0.92rem;
 }
 
-.legend span {
+.legend > span {
     display: inline-flex;
     align-items: center;
     gap: 0.45rem;
@@ -1543,6 +1543,7 @@ main {
 }
 
 .feature-list {
+    container-type: inline-size;
     display: grid;
     gap: 0.4rem;
     padding: 0;
@@ -1552,13 +1553,14 @@ main {
 
 .feature-list li {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 0.6rem;
     color: var(--text);
 }
 
 .feature-list a {
     min-width: 0;
+    overflow-wrap: anywhere;
     color: var(--text);
 }
 
@@ -1576,7 +1578,6 @@ main {
     font-size: 0.7rem;
     font-weight: 800;
     line-height: 1;
-    transform: translateY(0.12rem);
 }
 
 .mark-done {
@@ -1590,10 +1591,6 @@ main {
 
 .mark-todo {
     border: 1px dashed var(--text-dim);
-}
-
-.mark-todo::before {
-    content: "";
 }
 
 .proof {
@@ -1632,6 +1629,21 @@ main {
     border-color: var(--rama-green-bright);
     background: rgba(0, 200, 0, 0.14);
     text-decoration: none;
+}
+
+/* Keep the label and its check together when the badge needs a second line. */
+@container (max-width: 17rem) {
+    .feature-list li:has(.proof) {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        row-gap: 0.15rem;
+        justify-items: start;
+    }
+
+    .feature-list .proof {
+        grid-column: 2;
+        margin-inline-start: 0;
+    }
 }
 
 .proof-legend {

@@ -23,7 +23,7 @@
     <meta property="og:site_name" content="ramaproxy.org" />
     <meta property="og:image" content="https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg" />
 
-    <link rel="stylesheet" href="static/style.css?v=20261224" />
+    <link rel="stylesheet" href="static/style.css?v=20261225" />
     <script src="static/site.js?v=20261109" defer></script>
 </head>
 
@@ -598,7 +598,7 @@
         <section class="container section" aria-labelledby="features-table">
             <div class="section-head">
                 <h2 id="features-table" class="section-title"><a href="#features-table">Batteries Included</a></h2>
-                <p class="section-lead">Every item links to its documentation or an example.</p>
+                <p class="section-lead">Follow the links to the docs and examples.</p>
                 <p class="legend">
                     <span><span class="mark mark-done" aria-hidden="true"></span> available</span>
                     <span><span class="mark mark-todo" aria-hidden="true"></span> on our radar</span>
@@ -606,7 +606,7 @@
                 </p>
             </div>
             <div class="battery-grid">
-<div class="feature-category">
+                <div class="feature-category">
                     <h3>Transports</h3>
                     <ul class="feature-list">
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
@@ -617,6 +617,8 @@
                                 href="https://ramaproxy.org/docs/rama/unix/index.html">Unix (UDS)</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/quic/index.html">QUIC v1 &amp; v2</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-quic/e2e" aria-label="QUIC interop tested with the quic-interop-runner against quic-go and ngtcp2, and against Quinn, quiche, aioquic and GnuTLS" title="QUIC interop tested with the quic-interop-runner against quic-go and ngtcp2, and against Quinn, quiche, aioquic and GnuTLS">interop tested</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://ramaproxy.org/book/transport.html#when-you-need-ip-packets">Linux Raw IPv4 Sockets</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/net/stream/layer/index.html">Middleware</a></li>
                     </ul>
@@ -724,7 +726,7 @@
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/tls/boring/index.html">BoringSSL</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/tls/acme/index.html">ACME</a></li>
+                                href="https://ramaproxy.org/docs/rama/tls/acme/index.html">ACME &amp; Certificate Renewal</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://github.com/plabayo/rama/blob/main/examples/src/mtls_tunnel_and_service.rs">mTLS</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
@@ -804,6 +806,18 @@
                                 href="https://ramaproxy.org/docs/rama/http/protocols/rss/index.html">RSS</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/http/protocols/html/index.html">HTML</a></li>
+                    </ul>
+                </div>
+
+                <div class="feature-category">
+                    <h3>Ingress</h3>
+                    <ul class="feature-list">
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://github.com/plabayo/rama/blob/main/examples/src/ingress_proxy.rs">TCP &amp; QUIC Load Balancing</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://ramaproxy.org/book/intro/limits.html">Concurrency, Rate &amp; Bandwidth Limits</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://github.com/plabayo/rama/blob/main/examples/src/tcp_graceful_handoff.rs">Graceful TCP Listener Handoff (Unix)</a></li>
                     </ul>
                 </div>
 
@@ -895,11 +909,11 @@
                     <h3>User Agent (UA)</h3>
                     <ul class="feature-list">
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateLayer.html">Http
-                                Emulation</a></li>
+                                href="https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateLayer.html">HTTP Emulation</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateHttpConnectModifier.html">Tls
-                                Emulation</a></li>
+                                href="https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateHttpConnectModifier.html">TLS &amp; QUIC Emulation</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://ramaproxy.org/book/intro/user_agent_capture.html">Browser &amp; Native App Profile Capture</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/ua/struct.UserAgent.html">UA Parsing</a></li>
                     </ul>
@@ -977,6 +991,8 @@
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/book/deploy/rama-cli.html#install">Prebuilt Binaries</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="#roto">Serve a Roto Script</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/book/deploy/rama-cli.html#http-client">HTTP(S) &amp; WebSocket Client</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/book/deploy/rama-cli.html#proxies">HTTP(S) &amp; SOCKS5 Proxy</a></li>
@@ -1009,13 +1025,18 @@
                 </div>
 
                 <div class="feature-category">
-                    <h3>Browser</h3>
+                    <h3>Scripting</h3>
                     <ul class="feature-list">
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/js/struct.JsRuntime.html">JS Runtime</a></li>
+                                href="https://ramaproxy.org/docs/roto/">Roto Scripting</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://ramaproxy.org/book/web_servers.html#roto-middleware-and-endpoints">Roto Middleware &amp; Endpoints</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.rs">Custom Roto Bindings in Rust</a></li>
+                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
+                                href="https://ramaproxy.org/docs/rama/js/struct.JsRuntime.html">JavaScript Runtime</a></li>
                         <li class="todo"><span class="mark mark-todo" aria-hidden="true"></span><span class="visually-hidden">Not yet available: </span><a
-                                href="https://developer.mozilla.org/en-US/docs/Web/API">Web API</a>&nbsp; Emulation
-                        </li>
+                                href="https://developer.mozilla.org/en-US/docs/Web/API">Web API Emulation</a></li>
                     </ul>
                 </div>
             </div>
