@@ -6,6 +6,7 @@ use rama_core::{
     bytes::Bytes,
     error::BoxError,
     extensions::{Extensions, ExtensionsRef as _, Ingress},
+    futures::stream,
     service::service_fn,
 };
 use rama_http_types::{
@@ -231,4 +232,131 @@ async fn response_decoded_size_limit() {
         .with_max_decoded_size(kib(64));
     let err = response_body(&client).await.unwrap_err();
     assert!(is_length_limit(err.as_ref()), "{err}");
+}
+
+#[tokio::test]
+async fn short_headers_at_clean_eof_remain_graceful() {
+    // Chrome and curl accept these prefixes when the HTTP body ends normally.
+    for (encoding, bytes) in [
+        ("gzip", vec![0x1f, 0x8b, 8]),
+        ("br", brotli(false)[..3].to_vec()),
+        ("zstd", vec![0x28, 0xb5, 0x2f]),
+    ] {
+        for tolerate in [false, true] {
+            let client = Decompression::new(service_fn(encoded_response(encoding, bytes.clone())))
+                .with_tolerate_decode_errors(tolerate);
+            assert!(
+                response_body(&client).await.unwrap().is_empty(),
+                "{encoding}, tolerate={tolerate}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_input_before_output_fails_in_both_modes() {
+    for (encoding, bytes) in [
+        ("gzip", vec![0xff; 12]),
+        ("br", vec![0x11]),
+        ("zstd", vec![0xff; 8]),
+    ] {
+        for tolerate in [false, true] {
+            let client = Decompression::new(service_fn(encoded_response(encoding, bytes.clone())))
+                .with_tolerate_decode_errors(tolerate);
+            assert!(
+                response_body(&client).await.is_err(),
+                "{encoding}, tolerate={tolerate}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_deflate_is_response_only_and_respects_decoded_limits() {
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), GzLevel::default());
+    encoder.write_all(&vec![0u8; PLAIN_LEN]).unwrap();
+    let raw = encoder.finish().unwrap();
+    let svc = RequestDecompression::new(service_fn(collect_status));
+    assert_eq!(
+        request_status(&svc, encoded_request("deflate", raw.clone())).await,
+        StatusCode::BAD_REQUEST
+    );
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), GzLevel::default());
+    encoder.write_all(&vec![0u8; PLAIN_LEN]).unwrap();
+    assert_eq!(
+        request_status(&svc, encoded_request("deflate", encoder.finish().unwrap())).await,
+        StatusCode::OK
+    );
+    let collision = vec![0x78, 1, 0, 0xfe, 0xff, b'A', 3, 0];
+    assert_eq!(
+        request_status(&svc, encoded_request("deflate", collision.clone())).await,
+        StatusCode::BAD_REQUEST
+    );
+    let client = Decompression::new(service_fn(encoded_response("deflate", collision)))
+        .with_tolerate_decode_errors(true)
+        .with_max_decoded_size(0);
+    let err = response_body(&client).await.unwrap_err();
+    assert!(is_length_limit(err.as_ref()), "{err}");
+
+    let client = Decompression::new(service_fn(encoded_response("deflate", raw)))
+        .with_tolerate_decode_errors(true)
+        .with_max_decoded_size(kib(64));
+    let err = response_body(&client).await.unwrap_err();
+    assert!(is_length_limit(err.as_ref()), "{err}");
+}
+
+#[tokio::test]
+async fn graceful_eof_after_output_preserves_the_decoded_body() {
+    // A missing gzip trailer yields UnexpectedEof after complete data frames.
+    let mut bytes = gzip();
+    bytes.truncate(bytes.len() - 8);
+    for tolerate in [false, true] {
+        let client = Decompression::new(service_fn(encoded_response("gzip", bytes.clone())))
+            .with_tolerate_decode_errors(tolerate);
+        assert_eq!(response_body(&client).await.unwrap().len(), PLAIN_LEN);
+    }
+}
+
+fn only_empty_frames() -> Body {
+    Body::from_stream(stream::iter([
+        Ok::<_, Infallible>(Bytes::new()),
+        Ok(Bytes::new()),
+    ]))
+}
+
+#[tokio::test]
+async fn empty_frames_are_not_compressed_input() {
+    for coding in ["gzip", "br", "zstd"] {
+        for tolerate in [true, false] {
+            let client = Decompression::new(service_fn(move |_: Request| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header(header::CONTENT_ENCODING, coding)
+                        .body(only_empty_frames())
+                        .unwrap(),
+                )
+            }))
+            .with_tolerate_decode_errors(tolerate);
+            assert!(response_body(&client).await.unwrap().is_empty(), "{coding}");
+        }
+    }
+
+    let svc = RequestDecompression::new(service_fn(
+        |req: Request<DecompressionBody<Body>>| async move {
+            assert!(
+                req.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty()
+            );
+            Ok::<_, Infallible>(Response::new(Body::empty()))
+        },
+    ));
+    let request = Request::builder()
+        .header(header::CONTENT_ENCODING, "deflate")
+        .body(only_empty_frames())
+        .unwrap();
+    assert_eq!(request_status(&svc, request).await, StatusCode::OK);
 }

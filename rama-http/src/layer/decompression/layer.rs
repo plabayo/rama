@@ -81,8 +81,9 @@ impl<M> DecompressionLayer<M> {
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// End a response body cleanly on a mid-stream decode error (after some
-        /// data decoded) instead of surfacing the error. Off by default.
+        /// End a response cleanly if decoding fails after output or while
+        /// finishing at a clean body EOF. Invalid input before any output
+        /// and upstream transport errors still propagate. Off by default.
         ///
         /// Intended for relays that decode → modify → re-encode a response (e.g. a
         /// MITM HTML rewriter): a truncated upstream body then yields a short-but-
