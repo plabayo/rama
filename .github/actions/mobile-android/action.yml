@@ -8,10 +8,17 @@ runs:
       run: |
         grep -E '^(compileApi|buildTools|gradleVersion|jdkVersion)=' \
           rama-fp/mobile/android/gradle.properties >> "$GITHUB_OUTPUT"
-    - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-      with:
-        distribution: temurin
-        java-version: ${{ steps.versions.outputs.jdkVersion }}
+    - name: Select the runner's preinstalled JDK
+      shell: bash
+      env:
+        JDK_VERSION: ${{ steps.versions.outputs.jdkVersion }}
+      run: |
+        home_var="JAVA_HOME_${JDK_VERSION}_X64"
+        if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+          home_var="JAVA_HOME_${JDK_VERSION}_arm64"
+        fi
+        echo "JAVA_HOME=${!home_var:?Missing runner JDK}" >> "$GITHUB_ENV"
+        echo "${!home_var}/bin" >> "$GITHUB_PATH"
     - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
       with:
         # Let manual feature-branch runs warm their own Gradle cache.
