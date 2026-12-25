@@ -3,11 +3,11 @@ use std::sync::Arc;
 #[cfg(all(test, any(feature = "aws-lc", feature = "ring")))]
 use std::time::SystemTime;
 
-use moka::sync::Cache;
+use once_cell::sync::OnceCell;
 use rama_core::{
     Service,
     conversion::{RamaFrom, RamaInto},
-    error::{ArcError, BoxError, BoxErrorExt as _, ErrorContext},
+    error::{BoxError, BoxErrorExt as _, ErrorContext},
     extensions::{Extensions, ExtensionsRef},
     io::Io,
 };
@@ -51,15 +51,10 @@ pub struct TlsAcceptorService<S> {
     inner: S,
 }
 
-/// The native configuration shared by connections, built at most once.
-#[derive(Debug)]
-struct SharedConfig(Cache<(), TlsAcceptorData>);
-
-impl Default for SharedConfig {
-    fn default() -> Self {
-        Self(Cache::new(1))
-    }
-}
+/// One lease for the shared configuration, one clone per connection.
+/// A cache can keep extra clones alive until deferred reclamation runs.
+#[derive(Debug, Default)]
+struct SharedConfig(OnceCell<TlsAcceptorData>);
 
 impl SharedConfig {
     /// Concurrent first connections wait for one build, so one ticket key is ever made.
@@ -67,9 +62,7 @@ impl SharedConfig {
         &self,
         build: impl FnOnce() -> Result<TlsAcceptorData, BoxError>,
     ) -> Result<TlsAcceptorData, BoxError> {
-        self.0
-            .try_get_with((), || build().map_err(ArcError::from))
-            .map_err(|error| ArcError::clone(&error).into())
+        self.0.get_or_try_init(build).cloned()
     }
 }
 
@@ -401,6 +394,10 @@ mod tests {
                 .unwrap(),
         );
         let shared = Arc::new(SharedConfig::default());
+        // A failed build must leave initialization open to the next connection.
+        shared
+            .get_or_try_init(|| Err(BoxError::from_static_str("first build failed")))
+            .unwrap_err();
         let builds = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(8));
         let threads: Vec<_> = (0..8)
@@ -424,6 +421,13 @@ mod tests {
             thread.join().unwrap().unwrap();
         }
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            Arc::strong_count(&config),
+            2,
+            "only the shared copy remains"
+        );
+        drop(shared);
+        assert_eq!(Arc::strong_count(&config), 1);
     }
 
     struct RecordName(Arc<OnceLock<Option<ServerName>>>);
@@ -653,7 +657,7 @@ mod tests {
                 .with_modify_rustls_config(move |_| Ok(selected.clone()));
         }
         acceptor_data.server_config = super::ServerConfig::Stored(Arc::new(native));
-        service.shared.0.insert((), acceptor_data);
+        service.shared.0.set(acceptor_data).unwrap();
         for attempt in 0..3 {
             if attempt == 2 {
                 clock.0.store(expiry + 1, Ordering::Relaxed);

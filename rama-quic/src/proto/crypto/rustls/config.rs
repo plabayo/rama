@@ -291,7 +291,7 @@ mod tests {
     use crate::tls::{BoringTlsProvider, QuicServerConfigProvider as _};
     use crate::tls::{ClientConfigCache, QuicClientConfigProvider, RustlsTlsProvider};
     use crate::{
-        driver::Endpoint,
+        driver::{Endpoint, ShutdownOutcome},
         proto::{
             ClientConfig, ConnectError, ServerConfig,
             crypto::{
@@ -1324,16 +1324,6 @@ mod tests {
         }
     }
 
-    async fn eventually(done: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !done() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("condition reached");
-    }
-
     fn quic_providers() -> Vec<Arc<dyn QuicClientConfigProvider>> {
         vec![
             Arc::new(RustlsTlsProvider::new(configured_provider())),
@@ -1408,9 +1398,9 @@ mod tests {
                         "round {round}: the connection is a user"
                     );
                     client_conn.close(VarInt::from_u32(0), b"done");
-                    client.wait_idle().await;
-                    drop((client_conn, server_conn, client));
-                    eventually(|| client_sink.users() == 0).await;
+                    drop((client_conn, server_conn));
+                    assert_eq!(client.shutdown().await, ShutdownOutcome::Drained);
+                    assert_eq!(client_sink.users(), 0, "round {round}: connection dropped");
                     assert!(
                         Arc::strong_count(&client_dyn) > 1,
                         "round {round}: the cache retains the idle sink"
@@ -1422,9 +1412,9 @@ mod tests {
                 assert!(server_sink.lines() > 0);
                 assert_eq!(server_sink.idle_lines.load(Ordering::SeqCst), 0);
 
-                server.wait_idle().await;
+                assert_eq!(server.shutdown().await, ShutdownOutcome::Drained);
                 drop(server);
-                eventually(|| server_sink.users() == 0).await;
+                assert_eq!(server_sink.users(), 0, "server configuration dropped");
             }
         })
         .await

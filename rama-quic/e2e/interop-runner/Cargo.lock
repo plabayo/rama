@@ -2153,6 +2153,7 @@ name = "rama-tls-rustls"
 version = "0.6.0"
 dependencies = [
  "moka",
+ "once_cell",
  "pin-project-lite",
  "rama-core",
  "rama-crypto",

@@ -313,17 +313,6 @@ fn restored_raw_public_keys_have_no_certificate_expiry() {
     ensure_currently_valid(&malformed, SystemTime::now()).unwrap_err();
 }
 
-/// Wait for spawned server tasks to settle on `done`.
-async fn eventually(done: impl Fn() -> bool) {
-    timeout(Duration::from_secs(5), async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("condition reached");
-}
-
 /// Each client connection leases its sink through the connector's cached configuration
 /// for as long as its stream lives, idle in between; each served connection does the
 /// same, and the acceptor's shared configuration is in use while it can serve.
@@ -340,8 +329,35 @@ async fn keylog_sinks_are_leased_by_their_users() {
     .into_layer(EchoService::new());
     let client_sink = Arc::new(RecordingKeyLog::default());
     let client_dyn: Arc<dyn KeyLogSink> = client_sink.clone();
+    // Keep each server task so that we can observe the leases after it has exited.
+    let (started, mut tasks) = mpsc::unbounded_channel();
+    let dial = Dial(Arc::new(move |io| {
+        let acceptor = acceptor.clone();
+        let task = tokio::spawn(async move {
+            // Dropping the client without close_notify can end the echo with EOF.
+            let _served = acceptor.serve(io).await;
+        });
+        started.send(task).unwrap();
+    }));
+    let mut join_server = async |connections: usize| {
+        let task = tasks.try_recv().expect("one server task per dial");
+        timeout(Duration::from_secs(5), task)
+            .await
+            .expect("server did not stop after the client disconnected")
+            .expect("server task panicked");
+        assert_eq!(
+            server_sink.users(),
+            1,
+            "only the shared configuration remains"
+        );
+        assert_eq!(
+            server_sink.acquires(),
+            1 + connections,
+            "one lease for the shared configuration and one per stream"
+        );
+    };
     let connector = client(
-        echo_origin(acceptor),
+        dial,
         client_config(root(&auth)).with_keylog(KeyLogIntent::Custom(client_dyn.clone())),
     );
     assert_eq!(
@@ -357,7 +373,7 @@ async fn keylog_sinks_are_leased_by_their_users() {
         Arc::strong_count(&client_dyn) > 2,
         "the connector's cached configuration retains the idle sink"
     );
-    eventually(|| server_sink.users() == 1).await;
+    join_server(1).await;
     let first = (client_sink.lines(), server_sink.lines());
     assert!(first.1 > 0);
 
@@ -369,7 +385,7 @@ async fn keylog_sinks_are_leased_by_their_users() {
     );
     assert_eq!(client_sink.users(), 0);
     assert_eq!(client_sink.acquires(), 2);
-    eventually(|| server_sink.users() == 1).await;
+    join_server(2).await;
     assert!(server_sink.lines() > first.1);
 
     // A live connection is a user on both sides until its stream is dropped.
@@ -383,14 +399,18 @@ async fn keylog_sinks_are_leased_by_their_users() {
     conn.write_all(b"x").await.unwrap();
     assert_eq!(conn.read_u8().await.unwrap(), b'x');
     assert_eq!(client_sink.users(), 1, "the open connection is a user");
-    eventually(|| server_sink.users() == 2).await;
+    assert_eq!(
+        server_sink.users(),
+        2,
+        "shared configuration and live stream"
+    );
     drop(conn);
     assert_eq!(client_sink.users(), 0);
-    eventually(|| server_sink.users() == 1).await;
+    join_server(3).await;
 
     // The acceptor lives in the dialer of the connector.
     drop(connector);
-    eventually(|| server_sink.users() == 0).await;
+    assert_eq!(server_sink.users(), 0, "last acceptor dropped");
     for sink in [&client_sink, &server_sink] {
         assert_eq!(sink.acquires(), sink.releases());
         assert_eq!(sink.idle_lines(), 0, "every line arrived while in use");
