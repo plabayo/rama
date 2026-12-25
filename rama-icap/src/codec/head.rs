@@ -2478,8 +2478,8 @@ mod tests {
         );
         assert_eq!(&src[consumed..], b"body");
         let value = head.headers().next().unwrap().value().as_bytes().unwrap();
-        let offset = value.as_ptr() as usize - src.as_ptr() as usize;
-        assert_eq!(&src[offset..offset + value.len()], b"icap.test");
+        let range = src.subslice_range(value).unwrap();
+        assert_eq!(&src[range], b"icap.test");
     }
 
     #[test]

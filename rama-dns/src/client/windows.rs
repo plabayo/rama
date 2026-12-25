@@ -535,7 +535,7 @@ fn own_name_stream<T: HostAddress>(
 /// Whether `domain`, less one root dot, equals one of the non-empty `names`,
 /// ignoring ASCII case.
 fn is_computer_name(domain: &str, names: &[Box<str>]) -> bool {
-    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    let domain = domain.trim_suffix('.');
     !domain.is_empty()
         && names
             .iter()

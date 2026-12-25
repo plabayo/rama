@@ -164,7 +164,7 @@ impl AllowlistSource {
     /// structurally invalid token — caller decides whether to drop
     /// the directive or just the token.
     pub(crate) fn from_token(s: &str) -> Option<Self> {
-        if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        if let Some(inner) = s.strip_circumfix('"', '"') {
             // Quoted sf-string origin. Keep the quotes on the stored
             // value so Display (macro-generated for `Unknown`) emits
             // the canonical wire form unchanged.

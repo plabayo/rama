@@ -107,7 +107,7 @@ impl HostPattern {
             },
             HostPatternKind::Glob(pattern) => {
                 let host = host_text.map_or_else(|| host.to_str(), Cow::Borrowed);
-                let host = host.strip_suffix('.').unwrap_or(&host);
+                let host = host.trim_suffix('.');
                 pattern.is_match(host.as_bytes())
             }
         }

@@ -1160,7 +1160,7 @@ fn single_contiguous_header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a 
     lines.next()?;
     let mut target_may_continue = false;
     for line in lines {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_suffix(b"\r");
         if line.is_empty() {
             break;
         }

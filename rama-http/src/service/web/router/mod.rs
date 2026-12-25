@@ -588,7 +588,7 @@ where
         let router = self.sub_services.get_or_insert_default();
         // `/assets`, `/assets/` and `/assets/?` name the same mount.
         let prefix = prefix.as_ref().trim();
-        let prefix = prefix.strip_suffix("/?").unwrap_or(prefix);
+        let prefix = prefix.trim_suffix("/?");
         let prefix = prefix.trim_end_matches('/');
         let opts = self.path_match_policy.options();
         // A prefix mounted before keeps its services; this one answers after them.

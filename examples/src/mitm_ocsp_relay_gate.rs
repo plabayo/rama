@@ -421,7 +421,7 @@ impl RevocationLedger for GateLedger {
 
 /// Decode a hex serial (optional `0x` prefix) into big-endian bytes.
 fn parse_hex(s: &str) -> Result<Vec<u8>, BoxError> {
-    let s = s.strip_prefix("0x").unwrap_or(s);
+    let s = s.trim_prefix("0x");
     if !s.len().is_multiple_of(2) {
         return Err("odd-length hex serial".into());
     }

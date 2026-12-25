@@ -49,13 +49,13 @@ pub(super) fn parse_line(line: &str) -> RawEventLine<'_> {
     let bytes = line.as_bytes();
     if bytes[0] == b':' {
         let comment = &line[1..];
-        return RawEventLine::Comment(comment.strip_prefix(' ').unwrap_or(comment));
+        return RawEventLine::Comment(comment.trim_prefix(' '));
     }
     // `:` is ASCII, so the byte offset is always a valid char boundary
     match memchr::memchr(b':', bytes) {
         Some(colon) => {
             let value = &line[colon + 1..];
-            let value = value.strip_prefix(' ').unwrap_or(value);
+            let value = value.trim_prefix(' ');
             RawEventLine::Field(&line[..colon], Some(value))
         }
         None => RawEventLine::Field(line, None),

@@ -147,7 +147,7 @@ impl RamaService {
 
     pub(super) fn diagnostics(&self) -> String {
         let bytes: Vec<_> = self.diagnostics.lock().iter().copied().collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy_owned(bytes)
     }
 
     fn wait_for_endpoint(&mut self, protocol: TransportProtocol) {

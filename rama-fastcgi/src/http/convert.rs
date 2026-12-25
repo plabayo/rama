@@ -324,19 +324,17 @@ pub(super) fn fastcgi_response_to_http(
     let mut content_length_matches = true;
 
     for line in header_bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_suffix(b"\r");
         if line.is_empty() {
             continue;
         }
-        let Some(sep) = line.iter().position(|&b| b == b':') else {
+        let Some((raw_name, raw_value)) = line.split_once(|&b| b == b':') else {
             tracing::debug!(
                 line = %String::from_utf8_lossy(line),
                 "fastcgi: dropping malformed CGI response header (no ':' separator)"
             );
             continue;
         };
-        let raw_name = &line[..sep];
-        let raw_value = &line[sep + 1..];
         if raw_name.eq_ignore_ascii_case(b"Content-Length") {
             content_length_matches &= raw_value.split(|&b| b == b',').all(|value| {
                 let value = trim_ows(value);

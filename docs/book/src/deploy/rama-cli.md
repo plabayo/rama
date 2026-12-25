@@ -294,7 +294,7 @@ compile the same release the installer would otherwise download. Both use
 
 #### macOS and Linux
 
-Install [Rust and Cargo](https://rustup.rs/) (Rust 1.97 or newer for
+Install [Rust and Cargo](https://rustup.rs/) (Rust 1.101 or newer for
 `main`). Rama builds BoringSSL locally, so you also need a C/C++ toolchain,
 CMake and libclang.
 

@@ -205,7 +205,7 @@ fn build_native_client_config(
     owner: ConfigOwner,
 ) -> Result<(ClientConfig, Option<Arc<dyn KeyLogSink>>), BoxError> {
     reject_unsupported(value)?;
-    let server_verify_mode = value.verify.map(|verify| verify.0).unwrap_or_default();
+    let server_verify_mode = value.verify.map_or_default(|verify| verify.0);
 
     if server_verify_mode == ServerVerifyMode::Disable {
         if value.server_trust.is_some() {

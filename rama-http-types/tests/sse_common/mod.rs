@@ -22,7 +22,7 @@ pub(crate) mod reference {
     use rama_http_types::body::sse::Event;
 
     pub(crate) fn decode(input: &str) -> Vec<Event<String>> {
-        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+        let input = input.trim_prefix('\u{feff}');
 
         let mut lines = Vec::new();
         let mut cur = String::new();
@@ -56,13 +56,11 @@ pub(crate) mod reference {
                 continue;
             }
             if let Some(comment) = line.strip_prefix(':') {
-                event
-                    .try_set_comment(comment.strip_prefix(' ').unwrap_or(comment))
-                    .unwrap();
+                event.try_set_comment(comment.trim_prefix(' ')).unwrap();
                 continue;
             }
             let (name, value) = match line.split_once(':') {
-                Some((name, value)) => (name, Some(value.strip_prefix(' ').unwrap_or(value))),
+                Some((name, value)) => (name, Some(value.trim_prefix(' '))),
                 None => (line.as_str(), None),
             };
             match name {

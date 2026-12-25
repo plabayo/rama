@@ -38,7 +38,7 @@ impl ServerAuthData {
     /// Decode a leaf-first chain followed by exactly one private key.
     /// The caller must validate time and key agreement before publication.
     pub fn from_pem_bundle(bundle: &str) -> Result<Self, BoxError> {
-        let bundle = bundle.strip_prefix('\u{feff}').unwrap_or(bundle);
+        let bundle = bundle.trim_prefix('\u{feff}');
         let mut certificate = false;
         let mut private_key = false;
         for line in bundle.lines().map(str::trim_end) {

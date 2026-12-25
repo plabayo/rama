@@ -351,8 +351,8 @@ fn sub_value(value: &HeaderValue, kept: &[u8]) -> Option<HeaderValue> {
     let bytes = if value.len() - kept.len() > kept.len() {
         Bytes::copy_from_slice(kept)
     } else {
-        let start = kept.as_ptr() as usize - value.as_bytes().as_ptr() as usize;
-        Bytes::from(value.clone()).slice(start..start + kept.len())
+        let range = value.as_bytes().subslice_range(kept)?;
+        Bytes::from(value.clone()).slice(range)
     };
     let mut sub = HeaderValue::from_maybe_shared(bytes).ok()?;
     sub.set_sensitive(value.is_sensitive());

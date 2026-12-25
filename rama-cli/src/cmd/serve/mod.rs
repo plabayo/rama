@@ -218,7 +218,7 @@ impl TryFrom<ServeSubcommand> for Standalone {
             ServeSubcommand::Icap(cfg) => Self::Icap(cfg.into()),
             ServeSubcommand::Fs(cfg) => Self::Files(cfg.into()),
             ServeSubcommand::Ip(cfg) => Self::IpService(cfg.try_into()?),
-            ServeSubcommand::Proxy(cfg) => Self::Proxy(Box::new((*cfg).into())),
+            ServeSubcommand::Proxy(cfg) => Self::Proxy(Box::map(cfg, Into::into)),
             ServeSubcommand::Stunnel(cfg) => match cfg.commands {
                 stunnel::StunnelSubcommand::Entry(entry) => Self::StunnelEntry(entry.into()),
                 stunnel::StunnelSubcommand::Exit(exit) => Self::StunnelExit(exit.into()),

@@ -122,9 +122,7 @@ impl ReceiveBatch {
             width,
             limit,
             packet_size,
-            buffers: (0..width)
-                .map(|_| Vec::with_capacity(packet_size))
-                .collect(),
+            buffers: Vec::from_fn(width, |_| Vec::with_capacity(packet_size)),
         }
     }
 

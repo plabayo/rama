@@ -220,8 +220,7 @@ enum VerificationSource<'a> {
 fn verification_source(extensions: &Extensions) -> VerificationSource<'_> {
     let mode = extensions
         .get_ref::<TlsServerVerify>()
-        .map(|verify| verify.0)
-        .unwrap_or_default();
+        .map_or_default(|verify| verify.0);
     match mode {
         ServerVerifyMode::Auto if !extensions.contains::<RustlsServerCertVerifier>() => {
             VerificationSource::Policy(extensions.get_ref().unwrap_or(&NATIVE_TRUST))

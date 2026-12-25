@@ -1,4 +1,5 @@
 FROM rust:1-bookworm AS builder
+RUN rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
 
 RUN apt-get update && \
     apt-get install --no-install-recommends -y cmake clang

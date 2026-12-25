@@ -1126,7 +1126,7 @@ mod tests {
             && n != 0
             && !buf.contains(&0)
         {}
-        String::from_utf8_lossy(&buf).into_owned()
+        String::from_utf8_lossy_owned(buf)
     }
 
     impl Drop for FakeResolved {

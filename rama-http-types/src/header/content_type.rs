@@ -169,8 +169,7 @@ struct Candidate<'a> {
 impl<'a> Candidate<'a> {
     fn parse(value: &'a [u8]) -> Option<Self> {
         let value = trim_http_whitespace(value);
-        let slash = value.iter().position(|byte| *byte == b'/')?;
-        let (kind, rest) = (&value[..slash], &value[slash + 1..]);
+        let (kind, rest) = value.split_once(|&byte| byte == b'/')?;
         let semicolon = rest
             .iter()
             .position(|byte| *byte == b';')

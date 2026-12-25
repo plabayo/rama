@@ -756,7 +756,7 @@ impl ConnectorOptions {
         value: &BoringTlsConnectorConfig<'_>,
         prepared: Option<&BoringServerVerification>,
     ) -> Result<Self, BoxError> {
-        let grease_enabled = value.grease.map(|p| p.0).unwrap_or_default();
+        let grease_enabled = value.grease.map_or_default(|p| p.0);
 
         let alpn_protos = value
             .alpn
@@ -929,22 +929,18 @@ impl ConnectorOptions {
             permute_extensions,
             requested_trust_anchors,
             grease,
-            grease_values: value.grease_values.map(|p| p.0).unwrap_or_default(),
-            client_hello_padding: value.client_hello_padding.map(|p| p.0).unwrap_or_default(),
+            grease_values: value.grease_values.map_or_default(|p| p.0),
+            client_hello_padding: value.client_hello_padding.map_or_default(|p| p.0),
             legacy_extensions: value.legacy_extensions.is_some_and(|p| p.0),
             extension_presence: value.extension_presence.copied().unwrap_or_default(),
-            unknown_values: value.unknown_values.map(|p| p.0).unwrap_or_default(),
+            unknown_values: value.unknown_values.map_or_default(|p| p.0),
             extension_bodies: value.extension_bodies.map(|p| p.0.clone()),
-            ocsp_stapling: value.ocsp_stapling.map(|p| p.0).unwrap_or_default(),
-            signed_cert_timestamps: value
-                .signed_cert_timestamps
-                .map(|p| p.0)
-                .unwrap_or_default(),
+            ocsp_stapling: value.ocsp_stapling.map_or_default(|p| p.0),
+            signed_cert_timestamps: value.signed_cert_timestamps.map_or_default(|p| p.0),
             session_tickets: value.tls12_session_tickets.is_none_or(|p| p.0),
             certificate_compression: value
                 .cert_compression
-                .map(|p| native_certificate_compression(&p.0))
-                .unwrap_or_default(),
+                .map_or_default(|p| native_certificate_compression(&p.0)),
             alps: value.alps.map(|p| (p.protocols.clone(), p.new_codepoint)),
             record_size_limit: value.record_size_limit.map(|p| p.0),
             server_padding_request: value.server_padding_request.and_then(|request| request.0),
@@ -967,11 +963,11 @@ impl ConnectorOptions {
             ech_intent: value.encrypted_client_hello.map(|intent| intent.0),
             ech_required: value.ech_requirement
                 == Some(&rama_tls::client::EchRequirement::Required),
-            store_server_certificate_chain: value.store_chain.map(|p| p.0).unwrap_or_default(),
-            store_server_hello: value.store_server_hello.map(|p| p.0).unwrap_or_default(),
+            store_server_certificate_chain: value.store_chain.map_or_default(|p| p.0),
+            store_server_hello: value.store_server_hello.map_or_default(|p| p.0),
             server_name: value.server_name.cloned(),
             sni_policy: value.sni_policy.copied().unwrap_or_default(),
-            server_verify_mode: value.verify.map(|v| v.0).unwrap_or_default(),
+            server_verify_mode: value.verify.map_or_default(|v| v.0),
             server_cert_pins: value.server_cert_pins.cloned(),
             server_cert_chain_policy: value.server_cert_chain_policy.cloned(),
             platform_verifier: match resolve_verification(value, prepared)? {
@@ -992,7 +988,7 @@ fn resolve_verification(
     value: &BoringTlsConnectorConfig<'_>,
     prepared: Option<&BoringServerVerification>,
 ) -> Result<Option<ResolvedServerTrustStore>, BoxError> {
-    let server_verify_mode = value.verify.map(|v| v.0).unwrap_or_default();
+    let server_verify_mode = value.verify.map_or_default(|v| v.0);
     match (server_verify_mode, value.server_trust) {
         (ServerVerifyMode::Auto, Some(trust)) => {
             if value.verify_cert_store.is_some() {
@@ -1018,7 +1014,7 @@ fn security_context(
 ) -> Result<(SslConnectorBuilder, Option<Arc<dyn KeyLogSink>>), BoxError> {
     let session_policy = value.session_scope_with_verification(prepared);
     let session_domain = value.session_domain.copied();
-    let server_verify_mode = value.verify.map(|v| v.0).unwrap_or_default();
+    let server_verify_mode = value.verify.map_or_default(|v| v.0);
     let keylog_intent = value
         .keylog
         .map(|k| k.0.clone())

@@ -114,7 +114,7 @@ fn split_entity_tag(bytes: &[u8]) -> Option<(bool, &[u8])> {
 /// Split `[W/]"<tag>"` without validating the tag bytes.
 fn split_opaque_tag(bytes: &[u8]) -> Option<(bool, &[u8])> {
     let (weak, opaque) = split_weak(bytes);
-    let tag = opaque.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    let tag = opaque.strip_circumfix(b"\"", b"\"")?;
     Some((weak, tag))
 }
 

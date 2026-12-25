@@ -381,7 +381,7 @@ fn parse_delimited_string_list(value: &str) -> Vec<String> {
 ))]
 fn parse_gvariant_string_list(value: &str) -> Vec<String> {
     let value = value.trim();
-    let value = value.strip_prefix("@as ").unwrap_or(value).trim();
+    let value = value.trim_prefix("@as ").trim();
     let value = value
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))

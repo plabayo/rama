@@ -69,7 +69,7 @@ impl FromStr for PseudoHeader {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
-        let s = s.strip_prefix(':').unwrap_or(s);
+        let s = s.trim_prefix(':');
 
         if s.eq_ignore_ascii_case("method") {
             Ok(Self::Method)

@@ -74,7 +74,7 @@ impl<'a> Debug for File<'a> {
         let mut d = f.debug_struct("File");
 
         d.field("path", path)
-            .field("contents", &format!("<{} bytes>", contents.len()));
+            .field_with("contents", |f| write!(f, "\"<{} bytes>\"", contents.len()));
         d.field("metadata", metadata);
 
         d.finish()

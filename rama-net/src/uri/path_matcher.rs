@@ -1699,7 +1699,7 @@ enum CatchAll<'a> {
 /// Returns `None` for anything else — including mid-segment `{*…}` (handled as
 /// a literal by [`parse_segment`]) and `{*bad name}` — which fall through.
 fn parse_catchall(seg: &[u8]) -> Option<CatchAll<'_>> {
-    let inner = seg.strip_prefix(b"{*")?.strip_suffix(b"}")?;
+    let inner = seg.strip_circumfix(b"{*", b"}")?;
     if inner.is_empty() {
         return Some(CatchAll::Anon);
     }

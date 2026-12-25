@@ -675,7 +675,7 @@ impl UriTemplateMatcher {
         // Whether a literal '?' or a `{?...}` already started the query.
         let mut query_started = query_literal_head.is_some();
         // Text of a literal still waiting for the expression it names (`...&name=`).
-        let mut pending = query_literal_head.map(|head| head.strip_prefix('?').unwrap_or(head));
+        let mut pending = query_literal_head.map(|head| head.trim_prefix('?'));
         let mut pending_is_start = true;
         loop {
             if let Some(text) = pending.take() {
