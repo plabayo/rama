@@ -1,5 +1,15 @@
 //! Middleware that decompresses request and response bodies.
 //!
+//! For interoperability, response decoding accepts both zlib-wrapped HTTP
+//! `deflate` and raw DEFLATE. If a plausible zlib stream fails before
+//! producing output, the decoder can retry raw DEFLATE once within the
+//! first 1000 input bytes. Request decoding requires the zlib wrapper.
+//!
+//! Empty bodies and codec-reported unexpected EOF at a clean HTTP body end
+//! are accepted, even for incomplete headers. Tolerant response decoding also
+//! accepts incomplete DEFLATE at EOF. Invalid input rejected before the first
+//! output and transport errors still propagate.
+//!
 //! # Examples
 //!
 //! #### Request
@@ -95,6 +105,7 @@
 //! # }
 //! ```
 
+mod deflate;
 mod request;
 
 use rama_core::extensions::Extension;
@@ -327,47 +338,31 @@ mod tests {
         _ = client.serve(req).await.unwrap();
     }
 
-    // A long, mildly-varied plaintext so the brotli stream spans multiple chunks
-    // (guarantees the decoder yields some output before the truncation errors).
-    fn long_plaintext() -> String {
-        (0..4000)
-            .map(|i| format!("line {i}: the quick brown fox\n"))
-            .collect()
-    }
-
-    // Corrupt a run of bytes in the middle of a valid brotli stream: the decoder
-    // produces output for the valid prefix, then hits an invalid block and errors
-    // with InvalidData (the real "brotli error" case — a clean tail-truncation
-    // instead hits brotli's UnexpectedEof clean-EOF path and would NOT error).
-    fn corrupt_brotli(plaintext: &str) -> Vec<u8> {
-        let mut full = Vec::new();
-        {
-            let mut w = brotli::CompressorWriter::new(&mut full, 4096, 5, 22);
-            w.write_all(plaintext.as_bytes()).unwrap();
-        } // drop finishes the stream
-        let n = full.len();
-        let start = n / 3;
-        let end = (start + n / 4).min(n);
-        for b in &mut full[start..end] {
-            *b ^= 0xFF;
-        }
-        full
+    // Send a flushed prefix and an invalid metadata block in separate frames.
+    // In a single decode call brotli may error without returning any output.
+    fn corrupt_brotli(plaintext: &[u8]) -> Body {
+        let mut bytes = Vec::new();
+        let mut w = brotli::CompressorWriter::new(&mut bytes, 4096, 5, 22);
+        w.write_all(plaintext).unwrap();
+        w.flush().unwrap();
+        let prefix = Bytes::copy_from_slice(w.get_ref());
+        Body::from_stream(stream::iter([
+            Ok::<_, Infallible>(prefix),
+            // Non-final metadata block with the reserved bit set (RFC 7932 §9.2).
+            Ok(Bytes::from_static(&[0x0e])),
+        ]))
     }
 
     async fn collect_truncated_br(
         tolerate: bool,
     ) -> Result<rama_core::bytes::Bytes, rama_core::error::BoxError> {
-        let body = corrupt_brotli(&long_plaintext());
-        let client = Decompression::new(service_fn(move |_req: Request<Body>| {
-            let body = body.clone();
-            async move {
-                Ok::<_, Infallible>(
-                    Response::builder()
-                        .header(header::CONTENT_ENCODING, "br")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-            }
+        let client = Decompression::new(service_fn(move |_req: Request<Body>| async move {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header(header::CONTENT_ENCODING, "br")
+                    .body(corrupt_brotli(b"good prefix"))
+                    .unwrap(),
+            )
         }))
         .with_tolerate_decode_errors(tolerate);
         let req = Request::builder()
@@ -384,21 +379,8 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_brotli_with_tolerance_ends_cleanly() {
-        let collected = collect_truncated_br(true).await;
-        assert!(
-            collected.is_ok(),
-            "tolerant decode must end the stream cleanly, not error"
-        );
-        let bytes = collected.unwrap();
-        // The salvaged output must be a clean prefix of the original (no garbage
-        // from the corrupt block); it may be empty if the decoder had not flushed
-        // output before the corruption — the load-bearing property is that the
-        // stream ENDS rather than ABORTS.
-        assert!(
-            long_plaintext().as_bytes().starts_with(&bytes),
-            "decoded bytes must be a clean prefix of the original plaintext (len={})",
-            bytes.len()
-        );
+        let bytes = collect_truncated_br(true).await.unwrap();
+        assert_eq!(bytes, "good prefix");
     }
 
     #[tokio::test]
@@ -513,3 +495,6 @@ mod tests {
 
 #[cfg(test)]
 mod hardening_tests;
+
+#[cfg(test)]
+mod deflate_tests;

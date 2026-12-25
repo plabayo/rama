@@ -147,6 +147,14 @@ pub(crate) trait DecorateAsyncRead {
     fn get_pin_mut(pinned: Pin<&mut Self::Output>) -> Pin<&mut Self::Input>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Initial,
+    Streaming,
+    Trailers,
+    Done,
+}
+
 pin_project! {
     /// `Body` that has been decorated by an `AsyncRead`
     pub(crate) struct WrapBody<M: DecorateAsyncRead> {
@@ -157,10 +165,8 @@ pin_project! {
         // A buffer to temporarily store the data read from the underlying body.
         // Reused as much as possible to optimize allocations.
         buf: BytesMut,
-        read_all_data: bool,
-        // When set, a mid-stream decode error (after some data was decoded) ends
-        // the body cleanly instead of erroring. Opt-in, response-decompression
-        // only — see `with_tolerate_decode_errors`.
+        state: ReadState,
+        // Opt-in for response decompression only. See `with_tolerate_decode_errors`.
         tolerate_decode_errors: bool,
     }
 }
@@ -194,13 +200,13 @@ impl<M: DecorateAsyncRead> WrapBody<M> {
         Self {
             read,
             buf: BytesMut::with_capacity(Self::INTERNAL_BUF_CAPACITY),
-            read_all_data: false,
+            state: ReadState::Initial,
             tolerate_decode_errors: false,
         }
     }
 
-    /// Opt in to ending the body cleanly on a mid-stream decode error (after at
-    /// least one decoded chunk) instead of surfacing the error.
+    /// Accept an incomplete stream at clean source EOF or a mid-stream
+    /// decoding error after the first decoded chunk.
     ///
     /// Used only for RESPONSE decompression where a downstream consumer re-encodes
     /// and relays the decoded stream (e.g. the MITM HTML-rewrite proxy): a truncated
@@ -227,7 +233,10 @@ where
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
 
-        if !*this.read_all_data {
+        if *this.state == ReadState::Done {
+            return Poll::Ready(None);
+        }
+        if *this.state != ReadState::Trailers {
             if this.buf.capacity() == 0 {
                 this.buf.reserve(Self::INTERNAL_BUF_CAPACITY);
             }
@@ -237,57 +246,46 @@ where
 
             match ready!(result) {
                 Ok(0) => {
-                    *this.read_all_data = true;
+                    *this.state = ReadState::Trailers;
                 }
                 Ok(_) => {
+                    *this.state = ReadState::Streaming;
                     let chunk = this.buf.split().freeze();
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
                 }
                 Err(err) => {
-                    let body_error: Option<B::Error> = M::get_pin_mut(this.read.as_mut())
-                        .get_pin_mut()
-                        .project()
-                        .error
-                        .take();
-
-                    let read_some_data = M::get_pin_mut(this.read.as_mut())
-                        .get_pin_mut()
-                        .project()
-                        .read_some_data;
-
-                    if let Some(body_error) = body_error {
+                    let emitted_data = *this.state == ReadState::Streaming;
+                    let source = M::get_pin_mut(this.read.as_mut()).get_pin_mut().project();
+                    if let Some(body_error) = source.error.take() {
                         return Poll::Ready(Some(Err(body_error.into())));
                     } else if err.raw_os_error() == Some(SENTINEL_ERROR_CODE) {
                         // SENTINEL_ERROR_CODE only gets used when storing
                         // an underlying body error
                         unreachable!()
-                    } else if *read_some_data {
-                        if err.kind() == ErrorKind::UnexpectedEof
-                            && M::get_pin_mut(this.read.as_mut())
-                                .get_pin_mut()
-                                .inner
-                                .yielded_all_data
-                        {
-                            *this.read_all_data = true;
-                        } else if *this.tolerate_decode_errors {
-                            // Opt-in: a mid-stream decode error (e.g. a corrupt /
-                            // truncated upstream body) ends the decoded stream
-                            // cleanly instead of erroring. Already-decoded frames
-                            // were emitted earlier; `buf` is empty at this point (it
-                            // is split on every Ok and not advanced on Err), so we
-                            // lose nothing by ending now. We return None directly
-                            // rather than falling through to the trailer poll, which
-                            // could otherwise surface leftover undecoded source bytes
-                            // as an "extra bytes" error and re-abort the stream. Lets
-                            // a re-encoding relay deliver a short-but-well-formed
-                            // stream instead of an aborted one (RST_STREAM).
+                    } else if source.inner.yielded_all_data
+                        && (!*source.saw_input_bytes
+                            || err.kind() == ErrorKind::UnexpectedEof
+                            || *this.tolerate_decode_errors)
+                    {
+                        // The source ended normally while the decoder still needed input.
+                        // Browsers accept short streams here, even before output.
+                        // Flate reports incomplete streams as Other, not UnexpectedEof.
+                        if *source.saw_input_bytes {
                             rama_core::telemetry::tracing::debug!(
-                                "decompression: tolerating mid-stream decode error ({err}); ending body cleanly"
+                                %err, emitted_data, "decompression: accepting incomplete stream at clean body EOF"
                             );
-                            return Poll::Ready(None);
-                        } else {
-                            return Poll::Ready(Some(Err(err.into())));
                         }
+                        *this.state = ReadState::Trailers;
+                    } else if *this.tolerate_decode_errors && emitted_data {
+                        // Stop at the emitted prefix. Polling for trailers here
+                        // could expose leftover compressed bytes as an error.
+                        rama_core::telemetry::tracing::debug!(
+                            "decompression: tolerating mid-stream decode error ({err}); ending body cleanly"
+                        );
+                        *this.state = ReadState::Done;
+                        return Poll::Ready(None);
+                    } else {
+                        return Poll::Ready(Some(Err(err.into())));
                     }
                 }
             }
@@ -318,7 +316,10 @@ where
                 ))),
             },
             Some(Err(err)) => Poll::Ready(Some(Err(err.into()))),
-            None => Poll::Ready(None),
+            None => {
+                *this.state = ReadState::Done;
+                Poll::Ready(None)
+            }
         }
     }
 }
@@ -440,7 +441,7 @@ pin_project! {
         #[pin]
         inner: S,
         error: Option<E>,
-        read_some_data: bool,
+        saw_input_bytes: bool,
     }
 }
 
@@ -449,7 +450,7 @@ impl<S, E> StreamErrorIntoIoError<S, E> {
         Self {
             inner,
             error: None,
-            read_some_data: false,
+            saw_input_bytes: false,
         }
     }
 
@@ -462,6 +463,7 @@ impl<S, E> StreamErrorIntoIoError<S, E> {
 impl<S, T, E> Stream for StreamErrorIntoIoError<S, E>
 where
     S: Stream<Item = Result<T, E>>,
+    T: Buf,
 {
     type Item = Result<T, io::Error>;
 
@@ -470,7 +472,7 @@ where
         match ready!(this.inner.poll_next(cx)) {
             None => Poll::Ready(None),
             Some(Ok(value)) => {
-                *this.read_some_data = true;
+                *this.saw_input_bytes |= value.has_remaining();
                 Poll::Ready(Some(Ok(value)))
             }
             Some(Err(err)) => {

@@ -57,7 +57,7 @@ where
                 BodyInner::gzip(WrapBody::new(body, CompressionLevel::default()))
             }
             Some(Encoding::Deflate) => {
-                BodyInner::deflate(WrapBody::new(body, CompressionLevel::default()))
+                BodyInner::zlib(WrapBody::new(body, CompressionLevel::default()))
             }
             Some(Encoding::Brotli) => {
                 BodyInner::brotli(WrapBody::new(body, CompressionLevel::default()))

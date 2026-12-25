@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+use super::deflate::HttpDeflateDecoder;
 use crate::HeaderMap;
 use crate::body::{Body, Frame, SizeHint, StreamingBody, util::LengthLimitError};
 use crate::layer::util::compression::{
@@ -69,7 +70,7 @@ where
 }
 
 type GzipBody<B> = WrapBody<GzipDecoder<B>>;
-type DeflateBody<B> = WrapBody<ZlibDecoder<B>>;
+type DeflateBody<B> = WrapBody<HttpDeflateDecoder<B>>;
 type BrotliBody<B> = WrapBody<BrotliWindowGuard<B>>;
 type ZstdBody<B> = WrapBody<ZstdDecoder<B>>;
 
@@ -81,6 +82,9 @@ pin_project! {
     {
         Gzip {
             inner: Pin<Box<GzipBody<B>>>,
+        },
+        Zlib {
+            inner: Pin<Box<WrapBody<ZlibDecoder<B>>>>,
         },
         Deflate {
             inner: Pin<Box<DeflateBody<B>>>,
@@ -108,7 +112,13 @@ impl<B: StreamingBody> BodyInner<B> {
         }
     }
 
-    pub(crate) fn deflate(inner: WrapBody<ZlibDecoder<B>>) -> Self {
+    pub(crate) fn zlib(inner: WrapBody<ZlibDecoder<B>>) -> Self {
+        Self::Zlib {
+            inner: Box::pin(inner),
+        }
+    }
+
+    pub(crate) fn deflate(inner: DeflateBody<B>) -> Self {
         Self::Deflate {
             inner: Box::pin(inner),
         }
@@ -155,6 +165,7 @@ where
                 };
             }
             BodyInnerProj::Gzip { inner } => ready!(inner.as_mut().poll_frame(cx)),
+            BodyInnerProj::Zlib { inner } => ready!(inner.as_mut().poll_frame(cx)),
             BodyInnerProj::Deflate { inner } => ready!(inner.as_mut().poll_frame(cx)),
             BodyInnerProj::Brotli { inner } => ready!(inner.as_mut().poll_frame(cx)),
             BodyInnerProj::Zstd { inner } => ready!(inner.as_mut().poll_frame(cx)),
@@ -185,6 +196,7 @@ where
             BodyInner::Empty { .. } => SizeHint::with_exact(0),
             BodyInner::Brotli { .. }
             | BodyInner::Gzip { .. }
+            | BodyInner::Zlib { .. }
             | BodyInner::Deflate { .. }
             | BodyInner::Zstd { .. } => SizeHint::default(),
         }
@@ -193,6 +205,10 @@ where
 
 impl_decorate_async_read!(GzipDecoder: |input, _quality| {
     GzipDecoder::new(input)
+});
+
+impl_decorate_async_read!(HttpDeflateDecoder: |input, _quality| {
+    HttpDeflateDecoder::new(input)
 });
 
 impl_decorate_async_read!(ZlibDecoder: |input, _quality| {
