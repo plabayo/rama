@@ -197,11 +197,9 @@ fn parse_imf_fixdate(s: &[u8]) -> Option<Fields> {
 /// `Sunday, 06-Nov-94 08:49:37 GMT`; the byte before the hour is not checked, as established
 /// parsers accept any.
 fn parse_rfc850(s: &[u8], now: u64) -> Option<Fields> {
-    let comma = s.iter().position(|&b| b == b',')?;
-    let (name, rest) = s.split_at(comma);
+    let (name, rest) = s.split_once(|&b| b == b',')?;
     let weekday = WEEKDAY_NAMES.iter().position(|full| *full == name)? as u64;
     let [
-        b',',
         b' ',
         d0,
         d1,

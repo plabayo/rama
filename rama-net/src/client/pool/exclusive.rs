@@ -398,7 +398,7 @@ impl<C: ExtensionsRef, ID: ConnID> LruDropPool<C, ID> {
         if !id.is_reusable() {
             return None;
         }
-        let mut wanted: SmallVec<[(ReuseKey, Option<ReuseKey>); 2]> = SmallVec::new();
+        let mut wanted: SmallVec<(ReuseKey, Option<ReuseKey>), 2> = SmallVec::new();
         loop {
             let mut storage = self.storage.lock();
             if self.retired.load(Ordering::Acquire) {

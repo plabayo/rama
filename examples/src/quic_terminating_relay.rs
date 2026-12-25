@@ -81,7 +81,7 @@ use rama::{
         client::TlsClientConfig,
         server::{ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, octets},
+    utils::{collections::smallvec::SmallVec, octets},
 };
 
 use std::{
@@ -637,7 +637,7 @@ fn ended(from: &mut RecvStream, to: &mut SendStream, cancel: &Cancel, error: Box
 /// What a hop presents: its own identity, and the one protocol it speaks.
 fn server_config(auth: &ServerAuthData) -> Result<ServerConfig, BoxError> {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .with_server_auth(auth.clone());
     Ok(ServerConfig::try_from_rama_tls(
         &tls,
@@ -648,7 +648,7 @@ fn server_config(auth: &ServerAuthData) -> Result<ServerConfig, BoxError> {
 /// What a hop trusts: the identity of the one it is dialling, and nothing else.
 fn client_config(anchor: CertificateDer<'static>) -> Result<ClientConfig, BoxError> {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .try_with_server_trust_anchors([anchor])?;
     Ok(ClientConfig::try_from_rama_tls(
         &tls,

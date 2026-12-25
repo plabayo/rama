@@ -19,7 +19,7 @@ use rama_tls::{
     client::TlsClientConfig,
     server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
 };
-use rama_utils::{collections::smallvec::smallvec, octets};
+use rama_utils::{collections::smallvec::SmallVec, octets};
 
 /// The protocol both ends negotiate.
 const ALPN: &[u8] = b"rama-quic-runtime";
@@ -46,7 +46,7 @@ impl Identities {
     #[must_use]
     pub(crate) fn server_config(&self) -> ServerConfig {
         let tls = TlsServerConfig::new()
-            .with_alpn(smallvec![alpn()])
+            .with_alpn(SmallVec::from([alpn()]))
             .with_server_auth(self.auth.clone());
         let mut config = ServerConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();
         config.set_transport_config(Arc::new(transport()));
@@ -57,7 +57,7 @@ impl Identities {
     #[must_use]
     pub(crate) fn client_config(&self) -> ClientConfig {
         let tls = TlsClientConfig::new()
-            .with_alpn(smallvec![alpn()])
+            .with_alpn(SmallVec::from([alpn()]))
             .try_with_server_trust_anchors([self.anchor()])
             .unwrap();
         let mut config = ClientConfig::try_from_rama_tls(&tls, TlsOptions::default()).unwrap();

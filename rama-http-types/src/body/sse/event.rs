@@ -1,3 +1,4 @@
+use core::fmt::NumBuffer;
 use rama_core::bytes::{BufMut as _, Bytes, BytesMut};
 use rama_core::error::{BoxError, ErrorContext as _};
 use rama_utils::macros::generate_set_and_with;
@@ -115,8 +116,8 @@ impl<T: EventDataWrite> Event<T> {
         }
 
         if let Some(retry) = self.retry {
-            let mut buf = itoa::Buffer::new();
-            serialize(b"retry", buf.format(retry.as_millis()).as_bytes());
+            let mut buf = NumBuffer::new();
+            serialize(b"retry", retry.as_millis().format_into(&mut buf).as_bytes());
         }
 
         let mut buffer = match &self.data {

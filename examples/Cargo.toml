@@ -652,7 +652,6 @@ clap = { workspace = true }
 dial9 = { workspace = true, optional = true }
 indexmap = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, default-features = true }
-itoa = { workspace = true }
 jiff = { workspace = true }
 libc = { workspace = true }
 parking_lot = { workspace = true }

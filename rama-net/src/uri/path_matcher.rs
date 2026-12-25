@@ -186,7 +186,7 @@ enum PatternSegment {
     /// segment via greedy backtracking. Inline-sized for the common one- or
     /// two-element segment (a bare literal, capture, or `{pkg}.ext` pair).
     Normal {
-        elems: SmallVec<[Element; 2]>,
+        elems: SmallVec<Element, 2>,
         /// Count of *ambiguity sources* in `elems`: wildcard runs
         /// (`Star`/`Capture`) plus `optional` elements. Each is a backtrack
         /// point; with two or more of them the greedy recursion can revisit
@@ -429,7 +429,7 @@ struct LiteralIndexNode {
 struct LiteralIndexEdge {
     /// The literal's bytes, lower-cased when `opts` ignores ASCII case.
     key: Box<[u8]>,
-    elems: SmallVec<[Element; 2]>,
+    elems: SmallVec<Element, 2>,
     opts: PathMatchOptions,
     child: LiteralIndexNode,
 }
@@ -511,11 +511,7 @@ impl LiteralIndexNode {
     }
 
     /// Collect the position lists of every route whose leading literal segments match.
-    fn collect<'a>(
-        &'a self,
-        mut segments: PathSegments<'_>,
-        found: &mut SmallVec<[&'a [usize]; 8]>,
-    ) {
+    fn collect<'a>(&'a self, mut segments: PathSegments<'_>, found: &mut SmallVec<&'a [usize], 8>) {
         if !self.routes.is_empty() {
             found.push(&self.routes);
         }
@@ -555,7 +551,7 @@ impl LiteralIndexNode {
             edge.child.collect(segments.clone(), found);
         }
         if bytes.iter().any(u8::is_ascii_uppercase) {
-            let folded: SmallVec<[u8; 64]> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            let folded: SmallVec<u8, 64> = bytes.iter().map(u8::to_ascii_lowercase).collect();
             for edge in self.keyed(&folded) {
                 if edge.opts.ignore_ascii_case {
                     edge.child.collect(segments.clone(), found);
@@ -621,7 +617,7 @@ pub struct PathRouteMatch<'a, 'p, T> {
 #[derive(Debug, Clone, Default, Extension)]
 #[extension(tags(net))]
 pub struct PathRouteCaptures {
-    params: SmallVec<[(String, String); 4]>,
+    params: SmallVec<(String, String), 4>,
     glob: Option<String>,
 }
 
@@ -780,7 +776,7 @@ impl<T> PathRouter<T> {
         path: PathRef<'p>,
         max_segments: usize,
     ) -> Option<PathRouteMatch<'a, 'p, T>> {
-        let segments: SmallVec<[EncodedSegment<'p>; 8]> = path
+        let segments: SmallVec<EncodedSegment<'p>, 8> = path
             .segments()
             .map(|segment| segment.as_encoded_str())
             .collect();
@@ -808,7 +804,7 @@ impl<T> PathRouter<T> {
     /// route covers the complete path.
     #[must_use]
     pub fn match_exact<'a, 'p>(&'a self, path: PathRef<'p>) -> Option<PathRouteMatch<'a, 'p, T>> {
-        let segments: SmallVec<[EncodedSegment<'p>; 8]> = path
+        let segments: SmallVec<EncodedSegment<'p>, 8> = path
             .segments()
             .map(|segment| segment.as_encoded_str())
             .collect();
@@ -862,7 +858,7 @@ impl<T> PathRouter<T> {
     #[must_use]
     pub fn match_full<'a, 'p>(&'a self, path: PathRef<'p>) -> Option<PathRouteMatch<'a, 'p, T>> {
         let every;
-        let mut lists: SmallVec<[&[usize]; 8]> = SmallVec::new();
+        let mut lists: SmallVec<&[usize], 8> = SmallVec::new();
         if self.full.len() <= FULL_ROUTE_SCAN_LIMIT {
             every = [0, 1, 2, 3];
             lists.push(&every[..self.full.len()]);
@@ -1490,7 +1486,7 @@ impl PathPattern {
         // Leading literal segments match positionally, so a miss on one settles
         // the pattern before the path is split and collected.
         let mut segments = path.segments().take(consumed.unwrap_or(usize::MAX));
-        let mut all: SmallVec<[Cow<'p, [u8]>; 8]> = SmallVec::new();
+        let mut all: SmallVec<Cow<'p, [u8]>, 8> = SmallVec::new();
         for segment in &self.segments {
             let PatternSegment::Normal {
                 elems,
@@ -1516,7 +1512,7 @@ impl PathPattern {
         } else {
             self.check_trailing(&all)?
         };
-        let mut bindings: SmallVec<[Binding<'p>; 4]> = SmallVec::new();
+        let mut bindings: SmallVec<Binding<'p>, 4> = SmallVec::new();
         let mut sink = Sink::Record(&mut bindings);
         // A trailing slash can remove an empty segment from the content.
         let rest = segs.get(matched..)?;
@@ -1571,7 +1567,7 @@ struct Binding<'p> {
 /// without allocating; `captures` records them.
 enum Sink<'b, 'p> {
     Ignore,
-    Record(&'b mut SmallVec<[Binding<'p>; 4]>),
+    Record(&'b mut SmallVec<Binding<'p>, 4>),
 }
 
 impl<'p> Sink<'_, 'p> {
@@ -1614,7 +1610,7 @@ impl<'p> Sink<'_, 'p> {
 #[derive(Debug, Clone)]
 pub struct PathCaptures<'a, 'p> {
     names: &'a str,
-    bindings: SmallVec<[Binding<'p>; 4]>,
+    bindings: SmallVec<Binding<'p>, 4>,
 }
 
 impl<'a, 'p> PathCaptures<'a, 'p> {
@@ -1699,7 +1695,7 @@ enum CatchAll<'a> {
 /// Returns `None` for anything else — including mid-segment `{*…}` (handled as
 /// a literal by [`parse_segment`]) and `{*bad name}` — which fall through.
 fn parse_catchall(seg: &[u8]) -> Option<CatchAll<'_>> {
-    let inner = seg.strip_prefix(b"{*")?.strip_suffix(b"}")?;
+    let inner = seg.strip_circumfix(b"{*", b"}")?;
     if inner.is_empty() {
         return Some(CatchAll::Anon);
     }
@@ -1717,12 +1713,8 @@ fn parse_catchall(seg: &[u8]) -> Option<CatchAll<'_>> {
 /// literal. An unclosed `{`, or a group whose body isn't a valid token, is kept
 /// literal. `names` accumulates capture names; element name indices
 /// point into it. `capture_free` is cleared whenever a named capture is seen.
-fn parse_segment(
-    seg: &[u8],
-    names: &mut String,
-    capture_free: &mut bool,
-) -> SmallVec<[Element; 2]> {
-    let mut elements: SmallVec<[Element; 2]> = SmallVec::new();
+fn parse_segment(seg: &[u8], names: &mut String, capture_free: &mut bool) -> SmallVec<Element, 2> {
+    let mut elements: SmallVec<Element, 2> = SmallVec::new();
     let mut literal: Vec<u8> = Vec::new();
     let mut i = 0;
 

@@ -70,7 +70,7 @@ enum Part {
     Literal(Range<u32>),
     Expression {
         operator: TemplateOperator,
-        variables: SmallVec<[TemplateVariable; 2]>,
+        variables: SmallVec<TemplateVariable, 2>,
     },
 }
 
@@ -544,9 +544,9 @@ fn encode_value(out: &mut String, value: &str, allow_reserved: bool) {
 pub struct UriTemplateMatcher {
     template: UriTemplate,
     path: PathPattern,
-    path_variables: SmallVec<[TemplateVariable; 4]>,
-    query_variables: SmallVec<[(Box<str>, TemplateVariable); 4]>,
-    query_fixed: SmallVec<[(Box<str>, Option<Box<str>>); 2]>,
+    path_variables: SmallVec<TemplateVariable, 4>,
+    query_variables: SmallVec<(Box<str>, TemplateVariable), 4>,
+    query_fixed: SmallVec<(Box<str>, Option<Box<str>>), 2>,
 }
 
 impl fmt::Debug for UriTemplateMatcher {
@@ -560,7 +560,7 @@ impl fmt::Debug for UriTemplateMatcher {
 /// Variable values captured by [`UriTemplateMatcher::captures`].
 #[derive(Debug, Clone, Default)]
 pub struct UriTemplateCaptures<'a> {
-    values: SmallVec<[(TemplateVariable, Cow<'a, str>); 4]>,
+    values: SmallVec<(TemplateVariable, Cow<'a, str>), 4>,
 }
 
 impl UriTemplateCaptures<'_> {
@@ -670,12 +670,12 @@ impl UriTemplateMatcher {
             ));
         }
 
-        let mut query_variables: SmallVec<[(Box<str>, TemplateVariable); 4]> = SmallVec::new();
+        let mut query_variables: SmallVec<(Box<str>, TemplateVariable), 4> = SmallVec::new();
         let mut query_fixed = SmallVec::new();
         // Whether a literal '?' or a `{?...}` already started the query.
         let mut query_started = query_literal_head.is_some();
         // Text of a literal still waiting for the expression it names (`...&name=`).
-        let mut pending = query_literal_head.map(|head| head.strip_prefix('?').unwrap_or(head));
+        let mut pending = query_literal_head.map(|head| head.trim_prefix('?'));
         let mut pending_is_start = true;
         loop {
             if let Some(text) = pending.take() {
@@ -875,7 +875,7 @@ impl UriTemplateMatcher {
 }
 
 fn push_query_variable(
-    query_variables: &mut SmallVec<[(Box<str>, TemplateVariable); 4]>,
+    query_variables: &mut SmallVec<(Box<str>, TemplateVariable), 4>,
     path_variables: &[TemplateVariable],
     name: Box<str>,
     variable: TemplateVariable,

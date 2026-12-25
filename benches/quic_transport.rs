@@ -26,7 +26,7 @@ use rama::{
         client::TlsClientConfig,
         server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, octets},
+    utils::{collections::smallvec::SmallVec, octets},
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -90,10 +90,10 @@ impl Loopback {
         let runtime = builder.enable_all().build().unwrap();
         let auth = ServerAuthData::new_generated(GeneratedServerAuthConfig::default()).unwrap();
         let server_tls = TlsServerConfig::new()
-            .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+            .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
             .with_server_auth(auth.clone());
         let client_tls = TlsClientConfig::new()
-            .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+            .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
             .try_with_server_trust_anchors([auth.cert_chain.last().unwrap().clone()])
             .unwrap();
         let server_config =

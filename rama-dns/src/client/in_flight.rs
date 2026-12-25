@@ -180,8 +180,8 @@ impl<V> Flight<V> {
 /// the next one, so they take as much room as callers wait at once.
 #[derive(Default)]
 struct Wakers {
-    slots: SmallVec<[Option<Waker>; 4]>,
-    free: SmallVec<[usize; 4]>,
+    slots: SmallVec<Option<Waker>, 4>,
+    free: SmallVec<usize, 4>,
 }
 
 impl Wakers {

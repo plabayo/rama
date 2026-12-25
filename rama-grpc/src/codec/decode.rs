@@ -1,11 +1,10 @@
 use std::{
     fmt, future,
     pin::Pin,
+    sync::SyncView,
     task::ready,
     task::{Context, Poll},
 };
-
-use sync_wrapper::SyncWrapper;
 
 use rama_core::{
     bytes::{Buf, BufMut, Bytes, BytesMut},
@@ -25,12 +24,12 @@ use crate::{Code, Status, metadata::MetadataMap};
 /// This will wrap some inner [`Body`] and [`Decoder`] and provide an interface
 /// to fetch the message stream and trailing metadata
 pub struct Streaming<T> {
-    decoder: SyncWrapper<Box<dyn Decoder<Item = T, Error = Status> + Send + 'static>>,
+    decoder: SyncView<Box<dyn Decoder<Item = T, Error = Status> + Send + 'static>>,
     inner: StreamingInner,
 }
 
 struct StreamingInner {
-    body: SyncWrapper<Body>,
+    body: Body,
     state: State,
     direction: Direction,
     /// Unread bytes of the last received data frame; whole messages are split off it.
@@ -131,17 +130,17 @@ impl<T> Streaming<T> {
     {
         let buffer_size = decoder.buffer_settings().buffer_size;
         Self {
-            decoder: SyncWrapper::new(Box::new(decoder)),
+            decoder: SyncView::new(Box::new(decoder)),
             inner: StreamingInner {
                 // A `Body` is kept as is: its errors become a `Status` where they are polled.
-                body: SyncWrapper::new(try_downcast(body).unwrap_or_else(|body: B| {
+                body: try_downcast(body).unwrap_or_else(|body: B| {
                     Body::new(
                         body.map_frame(|frame| {
                             frame.map_data(|mut buf| buf.copy_to_bytes(buf.remaining()))
                         })
                         .map_err(|err| Status::map_error(err.into())),
                     )
-                })),
+                }),
                 state: State::ReadHeader,
                 direction,
                 chunk: Bytes::new(),
@@ -308,7 +307,7 @@ impl StreamingInner {
 
     // Returns Some(()) if data was found or None if the loop in `poll_next` should break
     fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<()>, Status>> {
-        let frame = match ready!(Pin::new(self.body.get_mut()).poll_frame(cx)) {
+        let frame = match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
             Some(Ok(frame)) => frame,
             Some(Err(err)) => {
                 let status = Status::from_error(err);
@@ -453,9 +452,9 @@ impl<T> Streaming<T> {
     fn decode_chunk(&mut self) -> Result<Option<T>, Status> {
         match self
             .inner
-            .decode_chunk(self.decoder.get_mut().buffer_settings())?
+            .decode_chunk(self.decoder.as_mut().buffer_settings())?
         {
-            Some(mut decode_buf) => match self.decoder.get_mut().decode(&mut decode_buf)? {
+            Some(mut decode_buf) => match self.decoder.as_mut().decode(&mut decode_buf)? {
                 Some(msg) => {
                     self.inner.state = State::ReadHeader;
                     self.inner.message = None;

@@ -176,7 +176,7 @@ impl FromStr for SourceExpression {
         }
 
         // `'nonce-<x>'` / `'<alg>-<x>'`.
-        if let Some(inner) = s.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        if let Some(inner) = s.strip_circumfix('\'', '\'') {
             if let Some(nonce) = inner.strip_prefix("nonce-") {
                 return Ok(Self::Nonce(Cow::Owned(nonce.to_owned())));
             }

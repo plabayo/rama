@@ -1,7 +1,4 @@
-use rama_utils::{
-    collections::smallvec::{SmallVec, smallvec},
-    time::deadline_after,
-};
+use rama_utils::{collections::smallvec::SmallVec, time::deadline_after};
 use std::{
     collections::{BTreeSet, hash_map::Entry},
     convert::TryFrom,
@@ -2376,7 +2373,7 @@ pub(crate) struct ConnectionMeta {
 /// table is sized for every association the engine can report and does not evict a live route.
 #[derive(Debug)]
 struct UsedResetTokens {
-    entries: SmallVec<[Option<Association>; CidQueue::INLINE_PRESENT * RemCid::REMOTES]>,
+    entries: SmallVec<Option<Association>, { CidQueue::INLINE_PRESENT * RemCid::REMOTES }>,
     limit: usize,
 }
 
@@ -2410,7 +2407,10 @@ struct Association {
 impl UsedResetTokens {
     fn new(limit: usize) -> Self {
         Self {
-            entries: smallvec![None; limit.min(CidQueue::INLINE_LIMIT) * RemCid::REMOTES],
+            entries: SmallVec::inline_with_length(
+                [None; CidQueue::INLINE_PRESENT * RemCid::REMOTES],
+                limit.min(CidQueue::INLINE_LIMIT) * RemCid::REMOTES,
+            ),
             limit: limit * RemCid::REMOTES,
         }
     }

@@ -224,7 +224,7 @@ can reuse the argument buffer to encode other successful results. The
 native snapshot reader handles those bytes or falls back to the JS decoder.
 
 A snapshot or failure requires exactly one fresh byte-aligned allocation
-from Wasmtime 51.0.2, including for an empty list. The pointer and length
+from Wasmtime 52.0.1, including for an empty list. The pointer and length
 start at offset eight for snapshots and twelve for failure messages.
 The canonical allocator routes to the active result only during synchronous
 lowering. Up to 16 bytes live inline. Larger lists use malloc and free.

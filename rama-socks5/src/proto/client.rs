@@ -14,7 +14,7 @@ use rama_core::bytes::{BufMut, BytesMut};
 use rama_core::error::ErrorExt;
 use rama_core::telemetry::tracing;
 use rama_net::{address::HostWithPort, user};
-use rama_utils::collections::smallvec::{SmallVec, smallvec};
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::str::{NonEmptyStr, arcstr::ArcStr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -33,11 +33,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Reference: <https://datatracker.ietf.org/doc/html/rfc1928>
 pub struct Header {
     pub version: ProtocolVersion,
-    pub methods: SmallVec<[SocksMethod; 2]>,
+    pub methods: SmallVec<SocksMethod, 2>,
 }
 
 impl Header {
-    pub fn new(methods: impl Into<SmallVec<[SocksMethod; 2]>>) -> Self {
+    pub fn new(methods: impl Into<SmallVec<SocksMethod, 2>>) -> Self {
         Self {
             version: ProtocolVersion::Socks5,
             methods: methods.into(),
@@ -62,12 +62,12 @@ impl Header {
             }
             1 => {
                 let method: SocksMethod = r.read_u8().await?.into();
-                smallvec![method]
+                SmallVec::from([method])
             }
             2 => {
                 let m1: SocksMethod = r.read_u8().await?.into();
                 let m2: SocksMethod = r.read_u8().await?.into();
-                smallvec![m1, m2]
+                SmallVec::from([m1, m2])
             }
             n => {
                 let mut slice = vec![0; n as usize];
@@ -590,7 +590,7 @@ mod tests {
     #[tokio::test]
     async fn test_header_write_read_eq() {
         test_write_read_eq!(
-            Header::new(smallvec![SocksMethod::NoAuthenticationRequired]),
+            Header::new(SmallVec::from([SocksMethod::NoAuthenticationRequired])),
             Header,
         );
         test_write_read_eq!(

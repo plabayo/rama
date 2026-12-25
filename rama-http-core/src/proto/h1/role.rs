@@ -1,3 +1,4 @@
+use core::fmt::NumBuffer;
 use std::mem::MaybeUninit;
 
 use rama_core::{
@@ -18,7 +19,7 @@ use rama_http_types::{
     Method, StatusCode, Version,
     header::{self, Entry, HeaderMap, HeaderValue, trailer::ForbiddenTrailers},
 };
-use rama_utils::collections::smallvec::{SmallVec, smallvec};
+use rama_utils::collections::smallvec::SmallVec;
 
 use super::EncodeHead;
 use crate::{
@@ -129,11 +130,9 @@ impl Http1Transaction for Server {
         // values into it. By not zeroing out the stack memory, this saves
         // a good ~5% on pipeline benchmarks.
         let slots = header_slots(buf, ctx.h1_max_headers.unwrap_or(DEFAULT_MAX_HEADERS));
-        let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; INLINE_HEADERS]> =
-            smallvec![MaybeUninit::uninit(); slots];
+        let mut headers_indices = header_buffer::<HeaderIndices>(slots);
         {
-            let mut headers: SmallVec<[MaybeUninit<httparse::Header<'_>>; INLINE_HEADERS]> =
-                smallvec![MaybeUninit::uninit(); slots];
+            let mut headers = header_buffer::<httparse::Header<'_>>(slots);
             trace!("Request.parse: bytes = {}", buf.len());
             let mut req = httparse::Request::new(&mut []);
             let bytes = buf.as_ref();
@@ -740,7 +739,10 @@ impl Server {
                                         known_len,
                                         "content-length disagrees with the body, sending the body's length"
                                     );
-                                    extend(dst, ::itoa::Buffer::new().format(known_len).as_bytes());
+                                    extend(
+                                        dst,
+                                        known_len.format_into(&mut NumBuffer::new()).as_bytes(),
+                                    );
                                 } else {
                                     extend(dst, value.as_bytes());
                                 }
@@ -921,7 +923,7 @@ impl Server {
                     Some(len) => {
                         header_name_writer
                             .write_header_name_with_colon(dst, &header::CONTENT_LENGTH);
-                        extend(dst, ::itoa::Buffer::new().format(len).as_bytes());
+                        extend(dst, len.format_into(&mut NumBuffer::new()).as_bytes());
                         extend(dst, b"\r\n");
                         Encoder::length(len)
                     }
@@ -972,11 +974,9 @@ impl Http1Transaction for Client {
         // Loop to skip information status code headers (100 Continue, etc).
         loop {
             let slots = header_slots(buf, ctx.h1_max_headers.unwrap_or(DEFAULT_MAX_HEADERS));
-            let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; INLINE_HEADERS]> =
-                smallvec![MaybeUninit::uninit(); slots];
+            let mut headers_indices = header_buffer::<HeaderIndices>(slots);
             let (len, status, reason, version, headers_len) = {
-                let mut headers: SmallVec<[MaybeUninit<httparse::Header<'_>>; INLINE_HEADERS]> =
-                    smallvec![MaybeUninit::uninit(); slots];
+                let mut headers = header_buffer::<httparse::Header<'_>>(slots);
                 trace!("Response.parse: bytes len = {}", buf.len());
                 let mut res = httparse::Response::new(&mut []);
                 let bytes = buf.as_ref();
@@ -1547,6 +1547,13 @@ struct HeaderIndices {
 pub(super) fn max_header_size(ctx: &ParseContext<'_>) -> usize {
     ctx.h1_max_header_size
         .unwrap_or(DEFAULT_MAX_HEADER_LIST_SIZE)
+}
+
+#[inline]
+fn header_buffer<T>(slots: usize) -> SmallVec<MaybeUninit<T>, INLINE_HEADERS> {
+    let mut buffer = SmallVec::with_capacity(slots);
+    buffer.resize_with(slots, MaybeUninit::uninit);
+    buffer
 }
 
 /// Header slots to parse `bytes` with: one per line up to the end of the head, so a short

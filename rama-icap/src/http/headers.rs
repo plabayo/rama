@@ -197,7 +197,7 @@ fn proxy_header_slot_count(head: &[u8]) -> Option<usize> {
     let mut count = 0;
     let mut found = false;
     for line in lines {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_suffix(b"\r");
         if line.is_empty() {
             break;
         }

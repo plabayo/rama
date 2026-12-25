@@ -110,7 +110,7 @@ categories = [
     "web-programming::http-server",
 ]
 authors = ["Glen De Cauwsemaecker <glen@plabayo.tech>"]
-rust-version = "1.97.0"
+rust-version = "1.101.0"
 
 [workspace.dependencies]
 ahash = "0.8"
@@ -137,11 +137,11 @@ compression-core = "0.4"
 const_format = "0.2"
 core-foundation = "0.10"
 csv = "1.4"
-dial9 = { version = "0.5.11", default-features = false, features = ["tokio"] }
+dial9 = { version = "0.5.12", default-features = false, features = ["tokio"] }
 dial9-trace-format = "0.5.7"
 divan = "0.1"
 fastbloom = { version = "0.17", default-features = false }
-fearless_simd = "1.3"
+fearless_simd = "1.4"
 flate2 = "1.1"
 flume = "0.12"
 fnv = "1.0"
@@ -161,7 +161,6 @@ inetnum = "0.1.1"
 ipnet = { version = "2.12", default-features = false }
 iri-string = "0.7"
 itertools = { version = "0.16", default-features = false }
-itoa = "1"
 jemallocator = { package = "tikv-jemallocator", version = "0.8" }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde", "perf-inline"] }
 jni = "0.22"
@@ -173,13 +172,13 @@ md5 = "0.8"
 memchr = { version = "2.8", default-features = false }
 memmap2 = "0.9"
 metrique-writer-core = { version = "0.1.23", default-features = false }
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 mime = "0.3.18"
 mime_guess = { version = "2", default-features = false }
 moka = "0.12"
 ndk-context = "0.1"
 nom = "8.0.0"
-notify = "8.2"
+notify = "9.0"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "internal-logs"] }
 opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
@@ -195,7 +194,7 @@ prost-build = "0.14.6"
 prost-types = "0.14.6"
 protoc-bin-vendored = "3.3.0"
 psl = "2"
-quick-xml = "0.42"
+quick-xml = "0.43"
 quickcheck = "1.1"
 quickcheck_macros = "1.2"
 quote = "1.0"
@@ -274,16 +273,15 @@ sha2 = "0.11"
 simdutf8 = "0.1.5"
 siphasher = "1.0"
 slab = "0.4"
-smallvec = { version = "1.16", default-features = false }
+smallvec = { version = "2.0", default-features = false }
 smol_str = { version = "0.3", default-features = false }
 socket2 = "0.6"
 spmc = "0.3"
 static_assertions = "1"
 syn = "3.0"
-sync_wrapper = "1.0"
 terminal-prompt = "0.2"
 time = "0.3.55"
-tokio = "1.54.2"
+tokio = "1.55.0"
 tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 tokio-stream = "0.1"
@@ -303,10 +301,10 @@ tui-logger = { version = "0.18", features = ["tracing-support"] }
 turmoil = "0.7"
 typeid = "1"
 unicode-normalization = "0.1"
-uuid = "1.29"
+uuid = "1.30"
 venndb = "0.7"
 want = "0.3.2"
-wasmtime = { version = "51.0.2", default-features = false }
+wasmtime = { version = "52", default-features = false }
 webpki-root-certs = "1.0"
 webpki-roots = "1.0.12"
 wildcard = "0.3"
@@ -314,9 +312,9 @@ windows-sys = "0.101"
 x509-ocsp = "0.2"
 x509-ocsp-der = { package = "der", version = "0.7" }
 x509-parser = { version = "0.18", default-features = false }
-yasna = { version = "0.6", default-features = false }
+yasna = { version = "0.7", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
-zstd = "0.14.5"
+zstd = "0.14.6"
 
 [workspace.lints.rust]
 unreachable_pub = "deny"

@@ -55,7 +55,7 @@ pub(super) type IdSlotWait = Pin<Box<dyn Future<Output = Result<IdPermit, Acquir
 /// queue gets back the wakes it sent and the checkout did not use.
 pub(super) struct Waiting {
     pub(super) party: Arc<Party>,
-    pub(super) places: SmallVec<[Place; 2]>,
+    pub(super) places: SmallVec<Place, 2>,
     /// The queue that served the checkout, if filed: the lane of its
     /// connection, or the queue of the eviction chance it took.
     pub(super) served: Option<Arc<WaitQueue>>,
@@ -177,10 +177,7 @@ impl Waiting {
     }
 
     /// The lanes it waits in but `served`.
-    pub(super) fn lanes_but(
-        &self,
-        served: Option<&Arc<WaitQueue>>,
-    ) -> SmallVec<[Arc<WaitQueue>; 1]> {
+    pub(super) fn lanes_but(&self, served: Option<&Arc<WaitQueue>>) -> SmallVec<Arc<WaitQueue>, 1> {
         self.places
             .iter()
             .filter(|place| {

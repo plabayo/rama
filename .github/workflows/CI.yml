@@ -3,7 +3,7 @@ name: CI
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: stable
-  RUST_TOOLCHAIN_MSRV: 1.97.0
+  RUST_TOOLCHAIN_MSRV: 1.101.0
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, "1.97.0"]
+        toolchain: [stable, "1.101.0"]
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
@@ -193,7 +193,7 @@ jobs:
       fail-fast: false
       matrix:
         toolchain:
-          - 1.97.0 # MSRV
+          - 1.101.0 # MSRV
           - stable
         os:
           - ubuntu-latest
@@ -202,9 +202,9 @@ jobs:
         exclude:
           # MSRV clippy is not OS-specific and Linux covers MSRV compilation, so
           # the macOS and Windows MSRV cells run in CI (daily platforms) instead.
-          - toolchain: 1.97.0
+          - toolchain: 1.101.0
             os: macos-latest
-          - toolchain: 1.97.0
+          - toolchain: 1.101.0
             os: windows-latest
     runs-on: ${{ matrix.os }}
     concurrency:
@@ -700,7 +700,7 @@ jobs:
             toolchain: stable
             backends: boring
           - os: ubuntu-latest
-            toolchain: "1.97.0"
+            toolchain: "1.101.0"
             backends: boring
           - os: ubuntu-latest
             toolchain: stable
@@ -709,10 +709,10 @@ jobs:
             toolchain: stable
             backends: rustls-aws-lc
           - os: ubuntu-latest
-            toolchain: "1.97.0"
+            toolchain: "1.101.0"
             backends: rustls-ring
           - os: ubuntu-latest
-            toolchain: "1.97.0"
+            toolchain: "1.101.0"
             backends: rustls-aws-lc
           # Non-Linux provider combinations run in the daily workflow.
     steps:
@@ -972,7 +972,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, "1.97.0"]
+        toolchain: [stable, "1.101.0"]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [precheck-rust, precheck-docs, precheck-fmt, meta-lints]
@@ -1501,15 +1501,13 @@ jobs:
       - precheck-docs
       - precheck-fmt
       - meta-lints
-    env:
-      MIRI_TOOLCHAIN: nightly-2026-09-22
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: nightly-2026-09-22
+          toolchain: nightly
           components: miri, rust-src
       - uses: ./.github/actions/install-tools
         with:

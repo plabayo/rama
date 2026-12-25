@@ -503,7 +503,7 @@ mod tests {
     }
 
     fn unquoted(value: &str) -> Box<str> {
-        let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        let Some(inner) = value.strip_circumfix('"', '"') else {
             assert!(is_http_token(value.as_bytes()), "value {value:?}");
             return value.into();
         };

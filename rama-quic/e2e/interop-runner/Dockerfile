@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
 FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
+RUN rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang libclang-dev && rm -rf /var/lib/apt/lists/*
 

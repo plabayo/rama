@@ -23,7 +23,7 @@ use rama::{
         ClientConfig, Connection, Endpoint, NegotiatedTlsParameters, ServerConfig, StoppedError,
     },
     tls::{client::TlsClientConfig, server::TlsServerConfig},
-    utils::{collections::smallvec::smallvec, octets},
+    utils::{collections::smallvec::SmallVec, octets},
 };
 #[cfg(any(not(feature = "boring"), feature = "peer-rustls"))]
 use {
@@ -282,7 +282,7 @@ pub fn rama_client_config_for(
     scenario: &ResumptionScenario,
 ) -> ClientConfig {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![alpn()])
+        .with_alpn(SmallVec::from([alpn()]))
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted")
         .verify_backend();
@@ -565,7 +565,7 @@ pub fn rama_resuming_server_config(
     early_data: bool,
 ) -> ServerConfig {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![alpn()])
+        .with_alpn(SmallVec::from([alpn()]))
         .with_server_auth(identity.clone())
         .with_modify_rustls_config(move |mut native| {
             native.session_storage = sessions.clone();
@@ -602,7 +602,7 @@ impl RamaResumptionConfigs {
         #[cfg(feature = "boring")]
         let warming = {
             let tls = TlsServerConfig::new()
-                .with_alpn(smallvec![alpn()])
+                .with_alpn(SmallVec::from([alpn()]))
                 .with_server_auth(identity.clone());
             let mut config = crate::backend::server_tls_provider()
                 .server_config(

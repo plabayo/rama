@@ -61,21 +61,21 @@ fn localhost() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)
 }
 
-fn alpn() -> SmallVec<[ApplicationProtocol; 2]> {
+fn alpn() -> SmallVec<ApplicationProtocol, 2> {
     [ApplicationProtocol::from(ALPN)].into_iter().collect()
 }
 
 /// Enough offered protocols to push the ClientHello past one Initial packet.
-fn padded_alpn() -> SmallVec<[ApplicationProtocol; 2]> {
+fn padded_alpn() -> SmallVec<ApplicationProtocol, 2> {
     alpn_padded_with(24)
 }
 
 /// A ClientHello of several KiB: more than one read of a TLS record layer takes.
-fn large_alpn() -> SmallVec<[ApplicationProtocol; 2]> {
+fn large_alpn() -> SmallVec<ApplicationProtocol, 2> {
     alpn_padded_with(64)
 }
 
-fn alpn_padded_with(protocols: u8) -> SmallVec<[ApplicationProtocol; 2]> {
+fn alpn_padded_with(protocols: u8) -> SmallVec<ApplicationProtocol, 2> {
     (0..protocols)
         .map(|n| ApplicationProtocol::from(vec![b'a' + n % 26; 96]))
         .chain([ApplicationProtocol::from(ALPN)])
@@ -95,7 +95,7 @@ fn issue(ca: &CertificateAuthorityData, name: &str) -> ServerAuthData {
 
 fn client_config(
     ca: &CertificateAuthorityData,
-    alpn: SmallVec<[ApplicationProtocol; 2]>,
+    alpn: SmallVec<ApplicationProtocol, 2>,
     provider: &dyn QuicClientConfigProvider,
 ) -> ClientConfig {
     let tls = TlsClientConfig::new()

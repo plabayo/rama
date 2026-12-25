@@ -2,13 +2,13 @@ use std::{
     fmt,
     future::ready,
     pin::Pin,
+    sync::SyncView,
     task::{Context, Poll, ready},
 };
 
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use rama_core::bytes::{Bytes, BytesMut};
-use sync_wrapper::SyncWrapper;
 use tokio::sync::oneshot;
 
 use super::{Body, Frame, SizeHint, StreamingBody};
@@ -160,7 +160,7 @@ pin_project! {
         #[pin]
         inner: B,
         guard: CaptureGuard<S>,
-        pending: SyncWrapper<Option<CaptureFuture>>,
+        pending: Option<SyncView<CaptureFuture>>,
         pending_output: Option<PendingOutput<B::Error>>,
     }
 }
@@ -178,7 +178,7 @@ where
                 sink,
                 finished: false,
             },
-            pending: SyncWrapper::new(None),
+            pending: None,
             pending_output: None,
         }
     }
@@ -232,9 +232,9 @@ where
         let mut this = self.project();
 
         loop {
-            if let Some(future) = this.pending.get_mut().as_mut() {
-                ready!(future.as_mut().poll(cx));
-                *this.pending.get_mut() = None;
+            if let Some(future) = this.pending.as_mut() {
+                ready!(Pin::new(future).poll(cx));
+                *this.pending = None;
 
                 #[expect(
                     clippy::expect_used,
@@ -261,33 +261,22 @@ where
                 return this.inner.poll_frame(cx);
             }
 
-            match this.inner.as_mut().poll_frame(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(frame))) => {
-                    let future = this
-                        .guard
-                        .sink
-                        .capture(BodyCaptureEvent::Frame(frame.clone()));
-                    *this.pending.get_mut() = Some(Box::pin(future));
-                    *this.pending_output = Some(PendingOutput::Frame(frame));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    let future = this
-                        .guard
-                        .sink
-                        .capture(BodyCaptureEvent::End(CaptureOutcome::Error));
-                    *this.pending.get_mut() = Some(Box::pin(future));
-                    *this.pending_output = Some(PendingOutput::Error(error));
-                }
-                Poll::Ready(None) => {
-                    let future = this
-                        .guard
-                        .sink
-                        .capture(BodyCaptureEvent::End(CaptureOutcome::Complete));
-                    *this.pending.get_mut() = Some(Box::pin(future));
-                    *this.pending_output = Some(PendingOutput::End);
-                }
-            }
+            let (event, output) = match ready!(this.inner.as_mut().poll_frame(cx)) {
+                Some(Ok(frame)) => (
+                    BodyCaptureEvent::Frame(frame.clone()),
+                    PendingOutput::Frame(frame),
+                ),
+                Some(Err(error)) => (
+                    BodyCaptureEvent::End(CaptureOutcome::Error),
+                    PendingOutput::Error(error),
+                ),
+                None => (
+                    BodyCaptureEvent::End(CaptureOutcome::Complete),
+                    PendingOutput::End,
+                ),
+            };
+            *this.pending = Some(SyncView::new(Box::pin(this.guard.sink.capture(event))));
+            *this.pending_output = Some(output);
         }
     }
 

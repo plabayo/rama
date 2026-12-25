@@ -85,7 +85,7 @@ use rama::{
         },
         rustls::server::TlsAcceptorLayer,
     },
-    utils::collections::smallvec::smallvec,
+    utils::collections::smallvec::SmallVec,
 };
 
 use std::{convert::Infallible, time::Duration};
@@ -171,7 +171,7 @@ async fn main() {
             cert_chain: vec![cert.into()],
             ocsp: None,
         })
-        .with_alpn(smallvec![ApplicationProtocol::ACME_TLS]);
+        .with_alpn(SmallVec::from([ApplicationProtocol::ACME_TLS]));
 
     let weak_scope = scope.clone_weak();
     let challenge_server_handle = scope.spawn_task(async move {

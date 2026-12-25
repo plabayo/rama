@@ -175,8 +175,8 @@ impl<'a> DomainLabelIter<'a> {
         // After validation, the buffer is non-empty and contains no double
         // dots. Strip the optional leading and trailing FQDN dots so split('.')
         // yields exactly the labels — no leading or trailing empty strings.
-        let s = buf.strip_prefix('.').unwrap_or(buf);
-        let s = s.strip_suffix('.').unwrap_or(s);
+        let s = buf.trim_prefix('.');
+        let s = s.trim_suffix('.');
         Self(s.split('.'))
     }
 }

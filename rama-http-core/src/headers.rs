@@ -12,7 +12,7 @@ use rama_http_types::{
 };
 use rama_utils::{bytes::trim_ows, collections::smallvec::SmallVec};
 
-pub(super) type ConnectionHeaderNames = SmallVec<[HeaderName; 4]>;
+pub(super) type ConnectionHeaderNames = SmallVec<HeaderName, 4>;
 
 /// What a response's `Content-Length` may carry, from its request method and status
 /// (RFC 9110 §8.6, §9.3.2, §9.3.6, §15.4.5): one rule for every HTTP version.

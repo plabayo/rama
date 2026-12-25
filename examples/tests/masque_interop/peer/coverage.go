@@ -142,7 +142,6 @@ func serve() error {
 	}
 	defer socket.Close()
 	proxy := &masque.Proxy{}
-	defer proxy.Close()
 	template := uritemplate.MustNew("https://" + socket.LocalAddr().String() + *templatePath)
 	server := &http3.Server{
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
@@ -168,7 +167,7 @@ func serve() error {
 				w.WriteHeader(400)
 				return
 			}
-			if err := proxy.Proxy(w, req); err != nil {
+			if err := proxy.Proxy(r.Context(), w, req); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 			}
 			return

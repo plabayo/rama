@@ -136,7 +136,7 @@ impl Walk {
                 domains.truncate(1);
             }
             for domain in &domains {
-                let domain = domain.strip_prefix(b".").unwrap_or(domain);
+                let domain = domain.trim_prefix(b".");
                 let searched = [name.as_bytes(), b".", domain].concat();
                 let searched = CString::new(searched).map_err(|_e| {
                     LinuxDnsResolverError::message("dns search domain contains a NUL byte")
@@ -253,7 +253,7 @@ impl Walk {
 }
 
 fn trim_root(name: &[u8]) -> &[u8] {
-    name.strip_suffix(b".").unwrap_or(name)
+    name.trim_suffix(b".")
 }
 
 /// `MAXDNSRCH`, and the size of `defdname`: what `res_ninit` copies of the

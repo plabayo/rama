@@ -353,4 +353,4 @@ mod private_fmt {
     }
 }
 
-type SmallUriStr = SmallVec<[u8; 128]>;
+type SmallUriStr = SmallVec<u8, 128>;

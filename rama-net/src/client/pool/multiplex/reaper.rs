@@ -34,7 +34,7 @@ pub(super) const SCAN_UP_TO: usize = 2 * SAMPLE;
 /// The front of the idle list, see [`Reaper::sample_front`]. Empty and not
 /// covering: none taken, the pool is scanned.
 pub(super) struct Sample<C, ID> {
-    pub(super) conns: SmallVec<[Arc<StoredConnection<C, ID>>; SAMPLE]>,
+    pub(super) conns: SmallVec<Arc<StoredConnection<C, ID>>, SAMPLE>,
     /// Whether these are all it holds.
     pub(super) covered: bool,
 }
@@ -50,12 +50,12 @@ impl<C, ID> Default for Sample<C, ID> {
 
 /// What a step of the reaper found, to take out under the storage lock.
 pub(super) struct Reaped<C, ID> {
-    pub(super) broken: SmallVec<[Arc<StoredConnection<C, ID>>; 2]>,
+    pub(super) broken: SmallVec<Arc<StoredConnection<C, ID>>, 2>,
     /// Idle past the timeout, nothing to ask: retired once still idle.
-    pub(super) expired: SmallVec<[Arc<StoredConnection<C, ID>>; 4]>,
+    pub(super) expired: SmallVec<Arc<StoredConnection<C, ID>>, 4>,
     /// Idle past the timeout as far as the pool knows: their admission is
     /// asked outside the lock.
-    pub(super) expiring: SmallVec<[Arc<StoredConnection<C, ID>>; 2]>,
+    pub(super) expiring: SmallVec<Arc<StoredConnection<C, ID>>, 2>,
     /// When the next connection expires, if any does.
     pub(super) next_expiry: u64,
 }
@@ -202,7 +202,7 @@ impl<C, ID> Reaper<C, ID> {
         // The list's lock, then the queue's: as long as both are held no link
         // nor break publishes a due this step would overwrite.
         let mut list = self.list.lock();
-        let broken: SmallVec<[(usize, u64); 2]> = {
+        let broken: SmallVec<(usize, u64), 2> = {
             let mut broken = self.broken.lock();
             let taken = broken.len().min(left);
             (0..taken).filter_map(|_| broken.pop_front()).collect()

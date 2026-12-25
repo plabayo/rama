@@ -20,7 +20,7 @@ use rama::{
         KeyLogIntent,
         client::{ServerVerifyMode, TlsClientConfig},
     },
-    utils::collections::smallvec::smallvec,
+    utils::collections::smallvec::SmallVec,
 };
 use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{io::AsyncWriteExt as _, task::JoinSet};
@@ -129,7 +129,7 @@ pub async fn run(args: Args, testcase: TestCase) -> Result<(), BoxError> {
     // The interop runner supplies disposable test certificates without a client trust store.
     // This verifier is restricted to this test executable; it is not a production default.
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(testcase.alpn())])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(testcase.alpn())]))
         .with_keylog(KeyLogIntent::Environment)
         .with_server_verify(ServerVerifyMode::Disable);
     #[cfg(feature = "boring")]

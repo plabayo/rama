@@ -451,8 +451,8 @@ impl<'a> UserInfoRef<'a> {
     #[must_use]
     pub fn split_user_password(&self) -> (&'a [u8], Option<&'a [u8]>) {
         let bytes = self.as_bytes();
-        match bytes.iter().position(|&b| b == b':') {
-            Some(i) => (&bytes[..i], Some(&bytes[i + 1..])),
+        match bytes.split_once(|&b| b == b':') {
+            Some((user, password)) => (user, Some(password)),
             None => (bytes, None),
         }
     }
@@ -620,16 +620,16 @@ fn fmt_unambiguous_userinfo(
 // delegates through `UserInfoRef::from(self)`.
 
 fn fmt_redacted(s: &str, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    let (user, password) = match s.bytes().position(|b| b == b':') {
-        Some(i) => (&s[..i], Some(&s[i + 1..])),
-        None => (s, None),
+    let (user, has_password) = match s.split_once(':') {
+        Some((user, _)) => (user, true),
+        None => (s, false),
     };
     let mut dbg = f.debug_struct("UserInfo");
     dbg.field("user", &user);
     // Render the password field as the literal `"***"` regardless of
     // whether it's empty — its mere presence is the credential signal
     // we want to surface in logs.
-    if password.is_some() {
+    if has_password {
         dbg.field("password", &"***");
     }
     dbg.finish()

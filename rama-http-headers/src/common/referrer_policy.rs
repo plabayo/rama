@@ -2,7 +2,6 @@ use std::fmt;
 
 use rama_http_types::{HeaderName, HeaderValue};
 use rama_utils::collections::NonEmptySmallVec;
-use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::enums::enum_builder;
 use rama_utils::macros::generate_set_and_with;
 
@@ -107,13 +106,7 @@ impl ReferrerPolicy {
         Self::single(Policy::StrictOriginWhenCrossOrigin);
 
     const fn single(policy: Policy) -> Self {
-        // Tail is inline-allocated up to 2 elements before spilling to
-        // the heap, so single-token construction and the common
-        // 2-token fallback chain stay heap-free.
-        Self(NonEmptySmallVec {
-            head: policy,
-            tail: SmallVec::new_const(),
-        })
+        Self(NonEmptySmallVec::singleton(policy))
     }
 
     generate_set_and_with! {
@@ -149,10 +142,8 @@ impl HeaderDecode for ReferrerPolicy {
         // the browser still sees a fallback chain on re-encode. Walk
         // all header values, all comma-separated tokens, and skip
         // anything we don't recognise.
-        let mut all: SmallVec<[Policy; 2]> = SmallVec::new();
-        let mut any_value = false;
+        let mut chain: Option<Self> = None;
         for value in values {
-            any_value = true;
             let s = value.to_str().map_err(|_err| Error::invalid())?;
             for raw in s.split(',') {
                 let trimmed = raw.trim();
@@ -165,15 +156,14 @@ impl HeaderDecode for ReferrerPolicy {
                 // Unknown tokens are skipped so the chain falls
                 // through to the next recognised one.
                 if let Some(p) = Policy::strict_parse(trimmed) {
-                    all.push(p);
+                    match &mut chain {
+                        Some(policy) => policy.0.push(p),
+                        None => chain = Some(Self::single(p)),
+                    }
                 }
             }
         }
-        if !any_value {
-            return Err(Error::invalid());
-        }
-        let inner = NonEmptySmallVec::from_smallvec(all).ok_or_else(Error::invalid)?;
-        Ok(Self(inner))
+        chain.ok_or_else(Error::invalid)
     }
 }
 
@@ -234,6 +224,19 @@ mod tests {
         let expected = ReferrerPolicy::NO_REFERRER
             .with_fallback(ReferrerPolicy::STRICT_ORIGIN_WHEN_CROSS_ORIGIN);
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn decode_uses_all_three_inline_slots() {
+        let parsed =
+            test_decode::<ReferrerPolicy>(&["origin, no-referrer", "same-origin"]).unwrap();
+        assert_eq!(
+            parsed,
+            ReferrerPolicy::ORIGIN
+                .with_fallback(ReferrerPolicy::NO_REFERRER)
+                .with_fallback(ReferrerPolicy::SAME_ORIGIN)
+        );
+        assert!(!parsed.0.tail.spilled());
     }
 
     #[test]

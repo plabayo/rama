@@ -1,4 +1,5 @@
 use bytes::{Bytes, BytesMut};
+use core::fmt::NumBuffer;
 
 use std::convert::TryFrom;
 use std::error::Error;
@@ -275,7 +276,7 @@ impl HeaderValue {
     where
         I: IntoIterator<Item = &'a HeaderValue>,
     {
-        let values: SmallVec<[&HeaderValue; 4]> = values.into_iter().collect();
+        let values: SmallVec<&HeaderValue, 4> = values.into_iter().collect();
         let (first, rest) = values.split_first()?;
         if rest.is_empty() {
             return Some((*first).clone());
@@ -598,7 +599,7 @@ macro_rules! from_integers {
             fn from(num: $t) -> HeaderValue {
                 let inner = small_integer_text(usize::try_from(num).ok()).unwrap_or_else(|| {
                     // An exact copy is one allocation.
-                    Bytes::copy_from_slice(::itoa::Buffer::new().format(num).as_bytes())
+                    Bytes::copy_from_slice(num.format_into(&mut NumBuffer::new()).as_bytes())
                 });
                 HeaderValue {
                     inner,

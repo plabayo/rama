@@ -140,7 +140,7 @@ impl<T> DomainTrie<T> {
     /// independent.
     pub fn insert_domain(&mut self, domain: impl AsDomainRef, value: T) -> &mut Self {
         let s = domain.domain_as_str();
-        let (apex, is_subtree) = match s.strip_prefix('.').unwrap_or(s).strip_prefix("*.") {
+        let (apex, is_subtree) = match s.trim_prefix('.').strip_prefix("*.") {
             Some(rest) => (rest, true),
             None => (s, false),
         };

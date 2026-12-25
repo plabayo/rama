@@ -222,7 +222,7 @@ impl Node {
     #[inline(never)]
     fn install_relays(&self) {
         // Installed from the relayed end down, without recursion: a deep tree costs no stack.
-        let mut missing: SmallVec<[&Self; 8]> = SmallVec::new();
+        let mut missing: SmallVec<&Self, 8> = SmallVec::new();
         let mut node = Some(self);
         while let Some(current) = node {
             if current.relayed.load(Ordering::Acquire) {
@@ -252,7 +252,7 @@ impl Node {
 
     /// This node and its ancestors, nearest first. Every walk over them is a loop, so a
     /// deep tree costs no stack.
-    fn chain(&self) -> SmallVec<[&Self; 8]> {
+    fn chain(&self) -> SmallVec<&Self, 8> {
         let mut chain = SmallVec::new();
         let mut node = Some(self);
         while let Some(current) = node {
@@ -1086,7 +1086,7 @@ impl Node {
         let _phase = self.phase();
         // Levels waiting for their parent to be held, nearest last: revival walks up and
         // then down without recursion, so a deep tree costs no stack.
-        let mut waiting: SmallVec<[&Self; 8]> = SmallVec::new();
+        let mut waiting: SmallVec<&Self, 8> = SmallVec::new();
         let mut node = self;
         loop {
             let mut held = loop {

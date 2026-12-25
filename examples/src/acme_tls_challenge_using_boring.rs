@@ -63,7 +63,7 @@ use rama::{
     graceful::Scope,
     http::{client::EasyHttpWebClient, server::HttpServer, service::web::response::IntoResponse},
     layer::ConsumeErrLayer,
-    net::address::Domain,
+    net::{address::Domain, tls::ApplicationProtocol},
     service::service_fn,
     tcp::server::TcpListener,
     telemetry::tracing::{
@@ -89,7 +89,7 @@ use rama::{
             BoringServerConfigExt as _, CacheKind, ServerCertIssuerData, TlsAcceptorLayer,
         },
     },
-    utils::collections::smallvec::smallvec,
+    utils::collections::smallvec::SmallVec,
 };
 
 use std::{convert::Infallible, time::Duration};
@@ -184,7 +184,7 @@ async fn main() {
 
     let tls_server_config = TlsServerConfig::new()
         .with_cert_issuer(ServerCertIssuerData::new(issuer).with_cache_kind(CacheKind::Disabled))
-        .with_alpn(smallvec![rama::net::tls::ApplicationProtocol::ACME_TLS]);
+        .with_alpn(SmallVec::from([ApplicationProtocol::ACME_TLS]));
 
     let weak_scope = scope.clone_weak();
     let challenge_server_handle = scope.spawn_task(async move {

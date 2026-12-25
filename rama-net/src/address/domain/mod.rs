@@ -158,7 +158,7 @@ impl Domain {
     pub fn as_non_fqdn(&self) -> DomainRef<'_> {
         let name = self.as_str();
         // A valid name keeps at least one label once its trailing dot is gone.
-        DomainRef::from_validated_str(name.strip_suffix('.').unwrap_or(name))
+        DomainRef::from_validated_str(name.trim_suffix('.'))
     }
 
     /// Returns `true` if this domain is a wildcard domain (i.e. its leftmost
@@ -476,8 +476,8 @@ impl Domain {
 /// `localhost` as a non-TLD label (`localhost.example.com`) or as a
 /// substring (`mylocalhost`).
 pub(crate) fn is_loopback_name(name: &str) -> bool {
-    let name = name.strip_prefix('.').unwrap_or(name);
-    let name = name.strip_suffix('.').unwrap_or(name);
+    let name = name.trim_prefix('.');
+    let name = name.trim_suffix('.');
     name.rsplit('.')
         .next()
         .is_some_and(|tld| tld.eq_ignore_ascii_case("localhost"))
@@ -1109,8 +1109,8 @@ fn validate_domain_str(s: &str) -> Result<(), DomainParseError> {
 /// Unlike `labels()`, it makes no validity claims about each segment — the
 /// caller doesn't have to know whether `s` is a real domain.
 fn dotted_segments(s: &str) -> impl DoubleEndedIterator<Item = &str> + Clone {
-    let s = s.strip_prefix('.').unwrap_or(s);
-    let s = s.strip_suffix('.').unwrap_or(s);
+    let s = s.trim_prefix('.');
+    let s = s.trim_suffix('.');
     s.split('.').filter(|x| !x.is_empty())
 }
 
@@ -1331,7 +1331,7 @@ pub trait AsDomainRef: seal::AsDomainRefPrivate {
     /// input already a wildcard?" without doing any conversion.
     fn as_wildcard(&self) -> Option<Domain> {
         let s = self.domain_as_str();
-        let trimmed = s.strip_prefix('.').unwrap_or(s);
+        let trimmed = s.trim_prefix('.');
         trimmed.starts_with("*.").then(|| self.to_domain())
     }
 }

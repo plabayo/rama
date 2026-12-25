@@ -257,7 +257,7 @@ impl<'a> PathMut<'a> {
         let prefix = prefix.as_uri_component_bytes();
         let new = {
             let path: &[u8] = &self.owned.path;
-            let body = path.strip_prefix(b"/").unwrap_or(path);
+            let body = path.trim_prefix(b"/");
             let Some(offset) = match_prefix_in_body(body, &prefix, opts) else {
                 return false;
             };
@@ -301,7 +301,7 @@ impl<'a> PathMut<'a> {
         let suffix = suffix.as_uri_component_bytes();
         let new = {
             let path: &[u8] = &self.owned.path;
-            let body = path.strip_prefix(b"/").unwrap_or(path);
+            let body = path.trim_prefix(b"/");
             let Some(keep) = match_suffix_in_body(body, &suffix, opts) else {
                 return false;
             };

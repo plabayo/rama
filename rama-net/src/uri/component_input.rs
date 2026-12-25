@@ -8,6 +8,7 @@
 //! path segment without a manual `.to_string()`.
 
 use crate::std::{borrow::Cow, string::String, vec::Vec};
+use core::fmt::NumBuffer;
 
 use rama_core::bytes::{Bytes, BytesMut};
 
@@ -94,7 +95,7 @@ impl sealed::Sealed for &[u8] {
 }
 impl IntoUriComponent for &[u8] {}
 
-// Integer scalars format to their ASCII decimal rendering via `itoa`
+// Integer scalars format to their ASCII decimal rendering with a stack buffer
 // (no allocation for the format itself; the `Cow::Owned` / `BytesMut`
 // copy is the only allocation). Decimal digits and a leading `-` are all
 // legal in every URI component, so the encoder always takes its
@@ -104,12 +105,12 @@ macro_rules! impl_integer {
         $(
             impl sealed::Sealed for $ty {
                 fn as_uri_component_bytes(&self) -> Cow<'_, [u8]> {
-                    let mut buf = itoa::Buffer::new();
-                    Cow::Owned(buf.format(*self).as_bytes().to_vec())
+                    let mut buf = NumBuffer::new();
+                    Cow::Owned(self.format_into(&mut buf).as_bytes().to_vec())
                 }
                 fn into_uri_component_bytes_mut(self) -> BytesMut {
-                    let mut buf = itoa::Buffer::new();
-                    BytesMut::from(buf.format(self).as_bytes())
+                    let mut buf = NumBuffer::new();
+                    BytesMut::from(self.format_into(&mut buf).as_bytes())
                 }
             }
             impl IntoUriComponent for $ty {}

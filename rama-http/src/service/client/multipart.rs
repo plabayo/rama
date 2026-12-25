@@ -57,7 +57,7 @@ type ChunkStream = Pin<Box<dyn rama_core::futures::Stream<Item = Result<Bytes, B
 #[must_use]
 pub struct Form {
     boundary: SmolStr,
-    parts: SmallVec<[NamedPart; PARTS_INLINE_CAP]>,
+    parts: SmallVec<NamedPart, PARTS_INLINE_CAP>,
 }
 
 #[derive(Debug)]

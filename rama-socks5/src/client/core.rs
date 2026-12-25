@@ -7,7 +7,7 @@ use rama_net::{
     client::ConnectionErrorKind,
     extensions::StreamTransformed,
 };
-use rama_utils::collections::smallvec::smallvec;
+use rama_utils::collections::smallvec::SmallVec;
 use std::fmt;
 
 use crate::{
@@ -480,7 +480,7 @@ impl Client {
         &self,
         stream: &mut S,
     ) -> Result<SocksMethod, HandshakeError> {
-        let header = Header::new(smallvec![SocksMethod::NoAuthenticationRequired]);
+        let header = Header::new(SmallVec::from([SocksMethod::NoAuthenticationRequired]));
         header.write_to(stream).await.map_err(|err| {
             HandshakeError::io(err).with_context("write client headers: no auth required")
         })?;

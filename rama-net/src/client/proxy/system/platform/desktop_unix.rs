@@ -712,7 +712,7 @@ fn merge_kde_entries(contents: &str, entries: &mut HashMap<String, KdeEntry>) {
         {
             let key = key.trim();
             let immutable = group_immutable || key.ends_with("[$i]");
-            let key = key.strip_suffix("[$i]").unwrap_or(key).to_owned();
+            let key = key.trim_suffix("[$i]").to_owned();
             if entries.get(&key).is_some_and(|entry| entry.immutable) {
                 continue;
             }

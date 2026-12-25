@@ -91,7 +91,6 @@ indexmap = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["serde"] }
 # Keep default features (std) off for no_std builds.
 itertools = { workspace = true, default-features = false, features = ["use_alloc"] }
-itoa = { workspace = true }
 jiff = { workspace = true, optional = true }
 lru-slab = { workspace = true, optional = true }
 # Keep default features (std) off for no_std builds.

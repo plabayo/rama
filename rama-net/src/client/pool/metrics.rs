@@ -173,10 +173,13 @@ impl PoolMetricsOpts {
 
     generate_set_and_with! {
         /// Calculate exponentially-spaced bounds for the `active_connection_delay_nanoseconds` metric.
+        /// Zero bounds gives an empty list. A single bound is the rounded maximum.
         pub fn active_connection_delay_nanoseconds_parametrized_bounds(mut self, max: f64, nbounds: usize) -> Self {
-            self.active_connection_delay_nanoseconds_bounds = (0..nbounds)
-                .map(|i| max.powf(i as f64 / (nbounds - 1) as f64).round())
-                .collect();
+            self.active_connection_delay_nanoseconds_bounds = match nbounds {
+                0 => Vec::new(),
+                1 => vec![max.round()],
+                n => Vec::from_fn(n, |i| max.powf(i as f64 / (n - 1) as f64).round()),
+            };
             self
         }
     }
@@ -187,5 +190,22 @@ impl PoolMetricsOpts {
             self.concurrent_streams_bounds = bounds;
             self
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PoolMetricsOpts;
+
+    #[test]
+    fn parametrized_delay_bounds_include_the_maximum() {
+        let bounds = |count| {
+            PoolMetricsOpts::new()
+                .with_active_connection_delay_nanoseconds_parametrized_bounds(100.2, count)
+                .active_connection_delay_nanoseconds_bounds
+        };
+        assert!(bounds(0).is_empty());
+        assert_eq!(bounds(1), [100.0]);
+        assert_eq!(bounds(3), [1.0, 10.0, 100.0]);
     }
 }

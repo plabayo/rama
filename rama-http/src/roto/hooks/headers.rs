@@ -61,7 +61,7 @@ impl Changes {
 
 #[derive(Clone, Default)]
 pub(super) struct HeaderEdits {
-    entries: SmallVec<[(HeaderName, Edit); 1]>,
+    entries: SmallVec<(HeaderName, Edit), 1>,
     pub(super) invalid: bool,
 }
 

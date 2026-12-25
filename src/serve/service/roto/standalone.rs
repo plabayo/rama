@@ -42,7 +42,7 @@ struct Pending<T> {
     settings: T,
     invalid: bool,
     declaration: Declaration,
-    assigned: SmallVec<[&'static str; 4]>,
+    assigned: SmallVec<&'static str, 4>,
 }
 
 impl<T> Pending<T> {

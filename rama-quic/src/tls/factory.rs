@@ -9,6 +9,10 @@ use rama_tls::{
     client::{TlsClientConfig, TlsClientConfigProvider},
     server::TlsServerConfig,
 };
+// The rustls feature enables the adapter dependency independently of the
+// provider. Only build the factory below once a provider is selected.
+#[cfg(all(feature = "rustls", not(any(feature = "aws-lc", feature = "ring"))))]
+use rama_tls_rustls as _;
 #[cfg(feature = "boring")]
 use {
     crate::proto::crypto::boring as boring_crypto,

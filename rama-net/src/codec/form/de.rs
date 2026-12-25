@@ -4,6 +4,7 @@ mod val_or_vec;
 use self::{part::Part, val_or_vec::ValOrVec};
 use super::{decode, pairs, raw_fields, split_field};
 use indexmap::IndexMap;
+use rama_utils::collections::smallvec::SmallVec;
 pub use serde::de::value::Error as DecodeError;
 use serde::{
     Deserialize, Deserializer, de, de::value::MapDeserializer, forward_to_deserialize_any,
@@ -82,12 +83,13 @@ fn visit_grouped<'de, V: de::Visitor<'de>>(
     // At most sixteen fields get a bounded linear search. On larger input,
     // start an index only after observing five distinct keys. Repeated keys
     // alone never need to allocate an index.
-    let mut rows = rama_utils::collections::smallvec::SmallVec::<[Entry<'de>; 4]>::new();
+    const INLINE: usize = 4;
+    let mut rows = SmallVec::<Entry<'de>, INLINE>::new();
     let limit = if input.len() <= 1024 {
         let n = memchr::memchr_iter(b'&', input).take(16).count() + 1;
-        if n <= 16 { n } else { rows.inline_size() }
+        if n <= 16 { n } else { INLINE }
     } else {
-        rows.inline_size()
+        INLINE
     };
     while let Some((key, value)) = fields.next() {
         if let Some((_, values)) = rows.iter_mut().find(|(k, _)| *k == key) {
@@ -109,7 +111,7 @@ fn visit_grouped<'de, V: de::Visitor<'de>>(
             }
             return visitor.visit_map(MapDeserializer::new(indexed.into_iter()));
         } else {
-            if rows.len() == rows.inline_size() {
+            if rows.len() == INLINE {
                 rows.reserve_exact(limit - rows.len());
             }
             rows.push((key, ValOrVec::Val(value)));

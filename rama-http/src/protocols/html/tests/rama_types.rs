@@ -109,14 +109,14 @@ fn pre_escaped_smol_str_passes_through() {
 
 #[test]
 fn smallvec_renders_concat() {
-    let xs: SmallVec<[&str; 4]> = SmallVec::from_slice(&["a", "b", "c"]);
+    let xs: SmallVec<&str, 4> = SmallVec::from(["a", "b", "c"]);
     assert_eq!(span!(xs).into_string(), "<span>abc</span>");
 }
 
 #[test]
 fn smallvec_inlined_and_heap_render_identically() {
-    let inline: SmallVec<[u32; 4]> = SmallVec::from_slice(&[1, 2, 3]);
-    let heap: SmallVec<[u32; 1]> = SmallVec::from_slice(&[1, 2, 3]);
+    let inline: SmallVec<u32, 4> = SmallVec::from([1, 2, 3]);
+    let heap: SmallVec<u32, 1> = SmallVec::from([1, 2, 3]);
     assert!(!inline.spilled());
     assert!(heap.spilled());
     assert_eq!(span!(inline).into_string(), span!(heap).into_string());
@@ -124,13 +124,13 @@ fn smallvec_inlined_and_heap_render_identically() {
 
 #[test]
 fn smallvec_escapes_each_element() {
-    let xs: SmallVec<[&str; 2]> = SmallVec::from_slice(&["<a>", "<b>"]);
+    let xs: SmallVec<&str, 2> = SmallVec::from(["<a>", "<b>"]);
     assert_eq!(p!(xs).into_string(), "<p>&lt;a&gt;&lt;b&gt;</p>");
 }
 
 #[test]
 fn non_empty_small_vec_renders_head_then_tail() {
-    let mut tail: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut tail: SmallVec<&str, 4> = SmallVec::new();
     tail.push("b");
     tail.push("c");
     let nesv: NonEmptySmallVec<4, &str> = NonEmptySmallVec { head: "a", tail };
@@ -139,7 +139,7 @@ fn non_empty_small_vec_renders_head_then_tail() {
 
 #[test]
 fn non_empty_small_vec_escapes_each_element() {
-    let mut tail: SmallVec<[&str; 2]> = SmallVec::new();
+    let mut tail: SmallVec<&str, 2> = SmallVec::new();
     tail.push("<b>");
     let nesv: NonEmptySmallVec<2, &str> = NonEmptySmallVec { head: "<a>", tail };
     assert_eq!(p!(nesv).into_string(), "<p>&lt;a&gt;&lt;b&gt;</p>");
@@ -148,7 +148,7 @@ fn non_empty_small_vec_escapes_each_element() {
 #[test]
 fn non_empty_small_vec_of_owned_strings() {
     // Stresses the trait bound: `T = String` for the head, tail of `String`s.
-    let mut tail: SmallVec<[String; 2]> = SmallVec::new();
+    let mut tail: SmallVec<String, 2> = SmallVec::new();
     tail.push(String::from("two"));
     let nesv: NonEmptySmallVec<2, String> = NonEmptySmallVec {
         head: String::from("one"),

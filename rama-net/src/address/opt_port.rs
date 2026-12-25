@@ -1,7 +1,7 @@
 //! Tri-state optional port — distinguishes "no `:port` suffix" from
 //! "empty `:` with no digits" from "explicit port number".
 
-use core::fmt;
+use core::fmt::{self, NumBuffer};
 
 /// The port component of an authority — tri-state.
 ///
@@ -76,7 +76,7 @@ impl OptPort {
             Self::Empty => writer.write_str(":"),
             Self::Set(n) => {
                 writer.write_str(":")?;
-                writer.write_str(itoa::Buffer::new().format(n))
+                writer.write_str(n.format_into(&mut NumBuffer::new()))
             }
         }
     }

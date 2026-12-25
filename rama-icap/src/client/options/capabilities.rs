@@ -64,7 +64,7 @@ pub enum TransferDisposition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllowedFeatures {
     valid: bool,
-    tokens: SmallVec<[Bytes; 3]>,
+    tokens: SmallVec<Bytes, 3>,
 }
 
 impl Default for AllowedFeatures {
@@ -105,7 +105,7 @@ pub struct SupportedMethods {
     available: bool,
     reqmod: bool,
     respmod: bool,
-    extensions: SmallVec<[Bytes; 1]>,
+    extensions: SmallVec<Bytes, 1>,
 }
 
 impl SupportedMethods {
@@ -155,9 +155,9 @@ impl SupportedMethods {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransferRules {
     valid: bool,
-    preview: SmallVec<[Bytes; 2]>,
-    ignore: SmallVec<[Bytes; 2]>,
-    complete: SmallVec<[Bytes; 2]>,
+    preview: SmallVec<Bytes, 2>,
+    ignore: SmallVec<Bytes, 2>,
+    complete: SmallVec<Bytes, 2>,
     fallback: TransferDisposition,
 }
 
@@ -295,7 +295,7 @@ impl ServiceCapabilities {
         allow_206_offered: bool,
         validation: OptionsValidation,
     ) -> Result<Self, &'static str> {
-        let mut slots = SmallVec::<[HeaderSlot; DEFAULT_MAX_HEADERS]>::new();
+        let mut slots = SmallVec::<HeaderSlot, DEFAULT_MAX_HEADERS>::new();
         slots.resize(max_headers, HeaderSlot::EMPTY);
         let head = response
             .parse_head(&mut slots)
@@ -424,15 +424,15 @@ impl ServiceCapabilities {
 /// remember repeated and conflicting occurrences for strict validation.
 #[derive(Default)]
 struct ParsedCapabilities {
-    method_values: SmallVec<[Bytes; 1]>,
+    method_values: SmallVec<Bytes, 1>,
     service_tag: Singleton,
     service: Singleton,
     service_id: Singleton,
     preview: Singleton,
-    allow_values: SmallVec<[Bytes; 1]>,
-    transfer_preview_values: SmallVec<[Bytes; 1]>,
-    transfer_ignore_values: SmallVec<[Bytes; 1]>,
-    transfer_complete_values: SmallVec<[Bytes; 1]>,
+    allow_values: SmallVec<Bytes, 1>,
+    transfer_preview_values: SmallVec<Bytes, 1>,
+    transfer_ignore_values: SmallVec<Bytes, 1>,
+    transfer_complete_values: SmallVec<Bytes, 1>,
     options_ttl: Singleton,
     max_connections: Singleton,
     date: Singleton,
@@ -760,7 +760,7 @@ fn contains_ascii_case_insensitive(values: &[Bytes], needle: &[u8]) -> bool {
         .is_ok()
 }
 
-fn sort_dedup_ignore_ascii_case<const N: usize>(values: &mut SmallVec<[Bytes; N]>) {
+fn sort_dedup_ignore_ascii_case<const N: usize>(values: &mut SmallVec<Bytes, N>) {
     values.sort_unstable_by(|left, right| {
         cmp_ignore_ascii_case(left, right).then_with(|| left.cmp(right))
     });

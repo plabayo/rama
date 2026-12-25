@@ -10,7 +10,7 @@ const COLD_CONNECTS: usize = 2;
 
 /// Which checkouts a connect may serve: those of its id able to use the same
 /// keyed lanes, each a classifier and the key a request derives in it.
-pub(super) type ConnectKey = SmallVec<[(ReuseKey, ReuseKey); 1]>;
+pub(super) type ConnectKey = SmallVec<(ReuseKey, ReuseKey), 1>;
 
 /// The keyed lanes of `lanes`.
 pub(super) fn connect_key(lanes: &RequestLanes) -> ConnectKey {

@@ -1,3 +1,4 @@
+use core::mem::DropGuard;
 use std::io::{BufWriter, Write as _};
 
 use rama::{
@@ -5,7 +6,7 @@ use rama::{
     error::{BoxError, ErrorContext as _},
     futures::{Stream, StreamExt as _, async_stream::stream_fn},
     stream::io::{ReaderStream, SyncIoBridge},
-    utils::{guard::DropGuard, octets::kib},
+    utils::octets::kib,
 };
 use serde::Serialize;
 
@@ -36,7 +37,7 @@ where
         let abort = task.abort_handle();
         // Skip queued work when its consumer disconnects. A writer that already
         // started instead stops when the reader below closes the bounded pipe.
-        let _cancel = DropGuard::new(move || abort.abort());
+        let _cancel = DropGuard::new(abort, |handle| handle.abort());
         let mut reader = ReaderStream::with_capacity(reader, JSON_BUFFER_SIZE);
         while let Some(chunk) = reader.next().await {
             match chunk {

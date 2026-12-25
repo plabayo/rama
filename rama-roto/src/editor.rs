@@ -68,7 +68,10 @@ impl Locations {
                 continue;
             }
             // Nonempty tokens are subslices of source, in source order.
-            let start = name.as_ptr() as usize - source.as_ptr() as usize;
+            let Some(range) = source.substr_range(name) else {
+                continue;
+            };
+            let start = range.start;
             for ch in source[offset..start].chars() {
                 if ch == '\n' {
                     line += 1;

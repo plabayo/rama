@@ -21,7 +21,7 @@ use rama::{
         server::{ServerAuthData, TlsServerConfig},
     },
     udp::UdpSocketConfig,
-    utils::collections::smallvec::smallvec,
+    utils::collections::smallvec::SmallVec,
 };
 use std::{
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -83,7 +83,7 @@ pub async fn run(args: Args, testcase: TestCase) -> Result<(), BoxError> {
     });
     let scope = shutdown.clone_weak();
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(testcase.alpn())])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(testcase.alpn())]))
         .with_keylog(KeyLogIntent::Environment)
         .with_server_auth(auth);
     let early_data = matches!(testcase, TestCase::ZeroRtt | TestCase::Resumption);

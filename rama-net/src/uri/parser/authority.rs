@@ -430,11 +430,8 @@ fn scan_host_and_port(
     //
     // Split off the rightmost `:` as the port separator (reg-name has no
     // `:` in its grammar, so the rightmost colon is always the port).
-    let (host_bytes_rel, port) = match view.iter().rposition(|&b| b == b':') {
-        Some(colon) => {
-            let port = parse_port(&view[colon + 1..])?;
-            (&view[..colon], port)
-        }
+    let (host_bytes_rel, port) = match view.rsplit_once(|&b| b == b':') {
+        Some((host, port)) => (host, parse_port(port)?),
         None => (view, OptPort::Unset),
     };
     if host_bytes_rel.is_empty() {

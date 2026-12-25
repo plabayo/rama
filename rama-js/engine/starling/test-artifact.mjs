@@ -47,7 +47,7 @@ test("reviewed canonical lowering in the workspace", { skip: !existsSync(lock) }
   ];
   assert.deepEqual(
     versions.map((match) => match[1]),
-    ["51.0.2"],
+    ["52.0.1"],
     "Recheck lower_string and lower_list against host-result.h before changing Wasmtime",
   );
 });

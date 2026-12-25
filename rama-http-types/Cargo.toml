@@ -31,7 +31,6 @@ bytes = { workspace = true, features = ["std"] }
 fnv = { workspace = true }
 futures-core = { workspace = true }
 httparse = { workspace = true }
-itoa = { workspace = true }
 md5 = { workspace = true }
 memchr = { workspace = true, default-features = true }
 mime = { workspace = true }
@@ -49,7 +48,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 simdutf8 = { workspace = true }
-sync_wrapper = { workspace = true }
 tokio = { workspace = true, features = ["macros", "io-std", "sync"] }
 
 [dev-dependencies]

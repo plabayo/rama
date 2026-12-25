@@ -711,10 +711,10 @@ fn trim<C, ID: ConnID>(
     storage: &Mutex<Storage<C, ID>>,
     limits: &IdleLimits<ID>,
     asked: &Asked<ID>,
-) -> SmallVec<[Arc<WaitQueue>; 2]> {
+) -> SmallVec<Arc<WaitQueue>, 2> {
     // Count what went idle without a release that counted it, such as work
     // outliving its handouts ending: asked about here, outside the lock.
-    let uncounted: SmallVec<[Arc<StoredConnection<C, ID>>; 4]> = {
+    let uncounted: SmallVec<Arc<StoredConnection<C, ID>>, 4> = {
         let storage = storage.lock();
         asked_ids(&storage, asked)
             .flat_map(IdBucket::lanes)
@@ -727,8 +727,8 @@ fn trim<C, ID: ConnID>(
         conn.count_if_idle();
     }
     drop(uncounted);
-    let mut busy: SmallVec<[u64; 2]> = SmallVec::new();
-    let mut skipped: SmallVec<[Arc<WaitQueue>; 2]> = SmallVec::new();
+    let mut busy: SmallVec<u64, 2> = SmallVec::new();
+    let mut skipped: SmallVec<Arc<WaitQueue>, 2> = SmallVec::new();
 
     loop {
         let Some((extra, excess)) = pick_extra(&storage.lock(), limits, asked, &busy) else {

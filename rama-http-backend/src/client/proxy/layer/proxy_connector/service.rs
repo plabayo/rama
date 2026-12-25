@@ -263,7 +263,9 @@ pub struct HttpProxyConnectResponseHeaders(Arc<HeaderMap>);
 impl Debug for HttpProxyConnectResponseHeaders {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpProxyConnectResponseHeaders")
-            .field("header_names", &self.0.keys().collect::<Vec<_>>())
+            .field_with("header_names", |f| {
+                f.debug_list().entries(self.0.keys()).finish()
+            })
             .finish_non_exhaustive()
     }
 }

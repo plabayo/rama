@@ -65,7 +65,7 @@ fn layout(ua: &str, probes: &Manifest) -> Result<Option<String>, ()> {
     if probes.calibration.markers().iter().any(|m| ua.contains(m)) || ua.contains(['{', '}']) {
         return Err(());
     }
-    let mut found = SmallVec::<[(usize, usize, usize); 5]>::new();
+    let mut found = SmallVec::<(usize, usize, usize), 5>::new();
     let mut present = [false; 5];
     for (field, marker) in probes.primary.markers().into_iter().enumerate() {
         let mut positions = ua.match_indices(marker);

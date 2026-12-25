@@ -15,7 +15,7 @@ use rama_http_types::utils::structured_fields::{
     BareItem, ListEvent, ListMember, is_token, parse_list,
 };
 use rama_http_types::{HeaderName, HeaderValue, StatusCode};
-use rama_utils::collections::smallvec::{SmallVec, smallvec};
+use rama_utils::collections::smallvec::SmallVec;
 
 // RFC 9651 §4.2.7: synthesize missing padding and tolerate nonzero pad bits.
 static BYTE_SEQUENCE_DECODE: GeneralPurpose = GeneralPurpose::new(
@@ -34,7 +34,7 @@ static BYTE_SEQUENCE_DECODE: GeneralPurpose = GeneralPurpose::new(
 ///
 /// [RFC 9209]: https://www.rfc-editor.org/rfc/rfc9209.html
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProxyStatus(SmallVec<[ProxyStatusEntry; 1]>);
+pub struct ProxyStatus(SmallVec<ProxyStatusEntry, 1>);
 
 /// One intermediary's [`ProxyStatus`] entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl ProxyStatus {
     #[must_use]
     pub fn new(entry: ProxyStatusEntry) -> Self {
         // Usually only this intermediary's own entry, so it stays inline.
-        Self(smallvec![entry])
+        Self(SmallVec::from([entry]))
     }
 
     /// The entries, closest to the origin first.
@@ -228,7 +228,7 @@ impl HeaderDecode for ProxyStatus {
             }
             combined.extend_from_slice(value.as_bytes());
         }
-        let mut entries: SmallVec<[ProxyStatusEntry; 1]> = SmallVec::new();
+        let mut entries: SmallVec<ProxyStatusEntry, 1> = SmallVec::new();
         let mut invalid = false;
         parse_list(&combined, |event| match event {
             ListEvent::Member(ListMember::Item(BareItem::Token(name))) => {
@@ -390,7 +390,7 @@ mod tests {
         denied.details = Some("quote \" and backslash \\".into());
         denied.received_status = Some(403);
         denied.next_protocol = Some(b"h3".as_slice().into());
-        let status = ProxyStatus(smallvec![dns, denied]);
+        let status = ProxyStatus(SmallVec::from([dns, denied]));
         let (wire, decoded) = round_trip(&status);
         assert_eq!(
             wire,

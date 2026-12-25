@@ -56,7 +56,7 @@ pub fn parse_mime_type<'i>(lines: impl IntoIterator<Item = &'i HeaderValue>) -> 
     let value = match lines.next() {
         None => Cow::Borrowed(first),
         Some(second) => {
-            let lines: SmallVec<[&[u8]; 4]> = [first, second.as_bytes()]
+            let lines: SmallVec<&[u8], 4> = [first, second.as_bytes()]
                 .into_iter()
                 .chain(lines.map(HeaderValue::as_bytes))
                 .collect();
@@ -70,14 +70,14 @@ pub fn parse_mime_type<'i>(lines: impl IntoIterator<Item = &'i HeaderValue>) -> 
 /// The field lines, as the parts of the value they combine to (Fetch's "get") are read.
 enum FieldLines<'i> {
     /// Each line split on its own: the same parts, as no line leaves a quoted string open.
-    Split(SmallVec<[&'i [u8]; 4]>),
+    Split(SmallVec<&'i [u8], 4>),
     /// The combined value, for a quoted string that runs from one line into the next.
     Joined(Vec<u8>),
 }
 
 impl<'i> FieldLines<'i> {
     fn new(lines: impl IntoIterator<Item = &'i HeaderValue>) -> Option<Self> {
-        let lines: SmallVec<[&'i [u8]; 4]> = lines.into_iter().map(HeaderValue::as_bytes).collect();
+        let lines: SmallVec<&'i [u8], 4> = lines.into_iter().map(HeaderValue::as_bytes).collect();
         let (_, earlier) = lines.split_last()?;
         Some(if earlier.iter().any(|line| ends_quoted(line)) {
             Self::Joined(join(&lines))
@@ -169,8 +169,7 @@ struct Candidate<'a> {
 impl<'a> Candidate<'a> {
     fn parse(value: &'a [u8]) -> Option<Self> {
         let value = trim_http_whitespace(value);
-        let slash = value.iter().position(|byte| *byte == b'/')?;
-        let (kind, rest) = (&value[..slash], &value[slash + 1..]);
+        let (kind, rest) = value.split_once(|&byte| byte == b'/')?;
         let semicolon = rest
             .iter()
             .position(|byte| *byte == b';')
@@ -196,9 +195,9 @@ impl<'a> Candidate<'a> {
 
     /// The parameters MIME Sniffing keeps: a token name, a value of quoted-string token code
     /// points, the first of a repeated name.
-    fn parameters(self) -> SmallVec<[(&'a str, Cow<'a, [u8]>); 4]> {
+    fn parameters(self) -> SmallVec<(&'a str, Cow<'a, [u8]>), 4> {
         let input = self.parameters;
-        let mut parameters: SmallVec<[(&'a str, Cow<'a, [u8]>); 4]> = SmallVec::new();
+        let mut parameters: SmallVec<(&'a str, Cow<'a, [u8]>), 4> = SmallVec::new();
         let mut position = 0;
         while position < input.len() {
             // At a `;`.

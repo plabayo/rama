@@ -13,8 +13,8 @@ use rama_utils::{any::try_downcast, str::arcstr::ArcStr};
 use serde::de::DeserializeOwned;
 use sse::{EventDataRead, EventStream};
 use std::pin::Pin;
+use std::sync::SyncView;
 use std::task::{Context, Poll};
-use sync_wrapper::SyncWrapper;
 
 #[cfg(test)]
 use std::assert_matches;
@@ -189,7 +189,7 @@ impl Body {
         S: TryStream<Ok: Into<Bytes>, Error: Into<BoxError>> + Send + 'static,
     {
         Self::new(StreamBody {
-            stream: SyncWrapper::new(stream),
+            stream: SyncView::new(stream),
         })
     }
 
@@ -203,7 +203,7 @@ impl Body {
         E: Into<BoxError> + 'static,
     {
         Self::new(FrameStreamBody {
-            stream: SyncWrapper::new(stream),
+            stream: SyncView::new(stream),
         })
     }
 
@@ -495,14 +495,14 @@ impl StreamingBody for BodyDataStream {
 pin_project! {
     struct StreamBody<S> {
         #[pin]
-        stream: SyncWrapper<S>,
+        stream: SyncView<S>,
     }
 }
 
 pin_project! {
     struct FrameStreamBody<S> {
         #[pin]
-        stream: SyncWrapper<S>,
+        stream: SyncView<S>,
     }
 }
 
@@ -518,7 +518,7 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let stream = self.project().stream.get_pin_mut();
+        let stream = self.project().stream.as_pin_mut();
         match rama_core::futures::ready!(stream.try_poll_next(cx)) {
             Some(Ok(frame)) => Poll::Ready(Some(Ok(frame))),
             Some(Err(error)) => Poll::Ready(Some(Err(error.into()))),
@@ -538,7 +538,7 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let stream = self.project().stream.get_pin_mut();
+        let stream = self.project().stream.as_pin_mut();
         match rama_core::futures::ready!(stream.try_poll_next(cx)) {
             Some(Ok(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk.into())))),
             Some(Err(err)) => Poll::Ready(Some(Err(err.into()))),

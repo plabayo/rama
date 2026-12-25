@@ -178,7 +178,7 @@ struct Storage<C, ID> {
     id_slots: HashMap<ID, Arc<IdLimit>>,
     /// The connects in flight per id and keyed lanes, while counted or waited
     /// for.
-    connects: HashMap<ID, SmallVec<[Arc<Connects>; 1]>>,
+    connects: HashMap<ID, SmallVec<Arc<Connects>, 1>>,
     /// What the connections of each id were like: a guess for the next ones
     /// once they are gone.
     learned: HashMap<ID, Learned>,
@@ -764,7 +764,7 @@ where
             return (Snapshot::new(), false);
         }
         // Sorted once: the filter below is a search, not a scan per connection.
-        let mut expiring: SmallVec<[u64; 4]> = swept.expiring.iter().map(|conn| conn.seq).collect();
+        let mut expiring: SmallVec<u64, 4> = swept.expiring.iter().map(|conn| conn.seq).collect();
         expiring.sort_unstable();
         let mut snapshot = Snapshot::new();
         let group = bucket.group_of();
@@ -814,7 +814,7 @@ where
         chances: &Arc<WaitQueue>,
         within: Option<&ID>,
     ) -> Option<Evicted<C, ID>> {
-        let mut busy: SmallVec<[u64; 2]> = SmallVec::new();
+        let mut busy: SmallVec<u64, 2> = SmallVec::new();
         loop {
             let (conn, more) = self.pick_lru_idle(&storage, evictor, chances, within, &busy)?;
             drop(storage);
@@ -903,7 +903,7 @@ where
         storage: &Storage<C, ID>,
         order: u64,
         busy: &[u64],
-        gave_way: &mut SmallVec<[Arc<WaitQueue>; 2]>,
+        gave_way: &mut SmallVec<Arc<WaitQueue>, 2>,
     ) -> Option<(Arc<StoredConnection<C, ID>>, bool)> {
         let sample = if self.reaper.len() > SCAN_UP_TO {
             self.reaper.sample_front(SAMPLE)
@@ -951,7 +951,7 @@ where
         order: u64,
         rivals: Option<&Arc<WaitQueue>>,
         busy: &[u64],
-        gave_way: &mut SmallVec<[Arc<WaitQueue>; 2]>,
+        gave_way: &mut SmallVec<Arc<WaitQueue>, 2>,
     ) -> bool {
         if spoken_for && conn.has_capacity(conn.stream_cap) {
             return false;
@@ -979,7 +979,7 @@ where
         order: u64,
         rivals: Option<&'a Arc<WaitQueue>>,
         busy: &[u64],
-        gave_way: &mut SmallVec<[Arc<WaitQueue>; 2]>,
+        gave_way: &mut SmallVec<Arc<WaitQueue>, 2>,
     ) -> Option<(Arc<StoredConnection<C, ID>>, bool)>
     where
         C: 'a,
@@ -1140,9 +1140,9 @@ where
         // `rejected` ones are alive but refused the stream or serve other
         // requests, and go back to `open`, `retired` ones are gone. Settled
         // under one lock once the checkout is done.
-        let mut rejected: SmallVec<[Arc<StoredConnection<C, ID>>; 2]> = SmallVec::new();
-        let mut retired: SmallVec<[Arc<StoredConnection<C, ID>>; 2]> = SmallVec::new();
-        let mut skip: SmallVec<[u64; 4]> = SmallVec::new();
+        let mut rejected: SmallVec<Arc<StoredConnection<C, ID>>, 2> = SmallVec::new();
+        let mut retired: SmallVec<Arc<StoredConnection<C, ID>>, 2> = SmallVec::new();
+        let mut skip: SmallVec<u64, 4> = SmallVec::new();
         let mut swept = Swept::default();
         let mut handout = None;
 
@@ -1748,7 +1748,7 @@ where
             return;
         }
         let lanes = self.request_lanes(id, input);
-        let with_room: SmallVec<[Arc<WaitQueue>; 2]> = {
+        let with_room: SmallVec<Arc<WaitQueue>, 2> = {
             let mut storage = self.storage.lock();
             let Some(bucket) = storage.by_id.get_mut(id) else {
                 return;

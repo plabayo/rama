@@ -37,7 +37,7 @@ use rama::{
         KeyLogIntent,
         server::{GeneratedServerAuthConfig, TlsServerConfig},
     },
-    utils::{backoff::ExponentialBackoff, collections::smallvec::smallvec, rng::HasherRng},
+    utils::{backoff::ExponentialBackoff, collections::smallvec::SmallVec, rng::HasherRng},
 };
 
 use serde_json::{Value, json};
@@ -344,7 +344,7 @@ async fn test_http_mitm_proxy() {
             .extension(ProxyRoute::Proxy(proxy_address.clone()));
 
         let builder = if let Some(app_protocol) = desired_app_protocol {
-            builder.extension(TlsAlpn(smallvec![app_protocol]))
+            builder.extension(TlsAlpn(SmallVec::from([app_protocol])))
         } else {
             builder
         };

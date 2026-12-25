@@ -108,7 +108,7 @@ impl<'a> PathRef<'a> {
         // Leading `/` is the delimiter before the first segment, not part
         // of it. After stripping, an empty remainder still yields one
         // empty segment — the `/` case.
-        let remaining = self.bytes.strip_prefix(b"/").unwrap_or(self.bytes);
+        let remaining = self.bytes.trim_prefix(b"/");
         PathSegments {
             remaining,
             exhausted: false,
@@ -675,7 +675,7 @@ impl Default for PathMatchOptions {
 /// Drop a single leading `/`, yielding the path "body" used by the matchers.
 #[inline]
 pub(super) fn strip_leading_slash(path: &[u8]) -> &[u8] {
-    path.strip_prefix(b"/").unwrap_or(path)
+    path.trim_prefix(b"/")
 }
 
 /// Trim every leading and trailing `/` from a slice (pattern normalization).

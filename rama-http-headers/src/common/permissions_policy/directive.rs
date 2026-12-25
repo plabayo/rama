@@ -1,6 +1,6 @@
 use std::fmt;
 
-use rama_utils::collections::smallvec::{SmallVec, smallvec};
+use rama_utils::collections::smallvec::SmallVec;
 use rama_utils::macros::enums::enum_builder;
 
 /// A single entry in a [`PermissionsPolicy`](super::PermissionsPolicy):
@@ -19,7 +19,7 @@ pub struct PermissionsPolicyDirective {
     /// Empty allow-list serialises to `name=()` — the deny-all form.
     /// The W3C spec has no `None` allow-list state, so the deny-all
     /// directive is just an empty list.
-    pub allow_list: SmallVec<[AllowlistSource; 4]>,
+    pub allow_list: SmallVec<AllowlistSource, 4>,
 }
 
 impl PermissionsPolicyDirective {
@@ -37,7 +37,7 @@ impl PermissionsPolicyDirective {
     pub fn allow(name: impl Into<PermissionsPolicyDirectiveName>, source: AllowlistSource) -> Self {
         Self {
             name: name.into(),
-            allow_list: smallvec![source],
+            allow_list: SmallVec::from([source]),
         }
     }
 
@@ -164,7 +164,7 @@ impl AllowlistSource {
     /// structurally invalid token — caller decides whether to drop
     /// the directive or just the token.
     pub(crate) fn from_token(s: &str) -> Option<Self> {
-        if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        if let Some(inner) = s.strip_circumfix('"', '"') {
             // Quoted sf-string origin. Keep the quotes on the stored
             // value so Display (macro-generated for `Unknown`) emits
             // the canonical wire form unchanged.

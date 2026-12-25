@@ -38,7 +38,7 @@ impl<'a> HttpFile<'a> {
             variables: None,
             requests: Vec::new(),
         };
-        let input = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let input = source.trim_prefix('\u{feff}');
         let mut region = Region::default();
         let mut offset = 0;
 
@@ -357,7 +357,7 @@ fn trim_layout(mut text: &str) -> &str {
         && let Some((rest, line)) = text.rsplit_once('\n')
         && line.trim_ascii().is_empty()
     {
-        text = rest.strip_suffix('\r').unwrap_or(rest);
+        text = rest.trim_suffix('\r');
     }
 
     if text.trim_ascii().is_empty() {

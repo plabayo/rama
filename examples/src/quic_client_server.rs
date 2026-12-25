@@ -63,7 +63,7 @@ use rama::{
         client::TlsClientConfig,
         server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
     },
-    utils::{collections::smallvec::smallvec, octets},
+    utils::{collections::smallvec::SmallVec, octets},
 };
 
 use std::{
@@ -287,7 +287,7 @@ async fn serve(server: &Endpoint) -> Result<(), BoxError> {
 /// What the server presents: the generated identity, and the one protocol it speaks.
 fn server_config(auth: &ServerAuthData) -> Result<ServerConfig, BoxError> {
     let tls = TlsServerConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .with_server_auth(auth.clone());
     Ok(ServerConfig::try_from_rama_tls(
         &tls,
@@ -298,7 +298,7 @@ fn server_config(auth: &ServerAuthData) -> Result<ServerConfig, BoxError> {
 /// What the client trusts: that identity, and nothing else.
 fn client_config(anchor: CertificateDer<'static>) -> Result<ClientConfig, BoxError> {
     let tls = TlsClientConfig::new()
-        .with_alpn(smallvec![ApplicationProtocol::from(ALPN)])
+        .with_alpn(SmallVec::from([ApplicationProtocol::from(ALPN)]))
         .try_with_server_trust_anchors([anchor])?;
     Ok(ClientConfig::try_from_rama_tls(
         &tls,

@@ -114,15 +114,17 @@ fn known_hop_by_hop_headers() -> impl Iterator<Item = &'static HeaderName> {
 }
 
 fn next_comma_separated_token(mut value: &[u8]) -> Option<(&[u8], &[u8])> {
-    loop {
-        let mut parts = value.splitn(2, |byte| *byte == b',');
-        let token = parts.next()?.trim_ascii();
-        let remaining = parts.next();
+    while !value.is_empty() {
+        let (token, remaining) = value
+            .split_once(|byte| *byte == b',')
+            .unwrap_or((value, &[]));
+        let token = token.trim_ascii();
         if !token.is_empty() {
-            return Some((token, remaining.unwrap_or_default()));
+            return Some((token, remaining));
         }
-        value = remaining?;
+        value = remaining;
     }
+    None
 }
 
 fn comma_separated_tokens(value: &HeaderValue) -> impl Iterator<Item = &[u8]> {
@@ -135,7 +137,7 @@ fn comma_separated_tokens(value: &HeaderValue) -> impl Iterator<Item = &[u8]> {
 }
 
 struct ConnectionHeaderNames {
-    values: SmallVecIntoIter<[HeaderValue; 2]>,
+    values: SmallVecIntoIter<HeaderValue, 2>,
     current: Option<HeaderValue>,
     offset: usize,
 }
@@ -177,7 +179,7 @@ pub fn connection_header_names(headers: &HeaderMap) -> impl Iterator<Item = Head
         .get_all(header::CONNECTION)
         .iter()
         .cloned()
-        .collect::<SmallVec<[HeaderValue; 2]>>()
+        .collect::<SmallVec<HeaderValue, 2>>()
         .into_iter();
     ConnectionHeaderNames {
         values,
@@ -314,15 +316,9 @@ impl UpgradeProtocolVersion {
 
 impl UpgradeProtocol {
     fn parse(value: &[u8]) -> Option<Self> {
-        let name_length = value
-            .iter()
-            .position(|byte| *byte == b'/')
-            .unwrap_or(value.len());
-        let name = &value[..name_length];
-        let version = match value.get(name_length..) {
-            Some([]) => None,
-            Some([b'/', version @ ..]) => Some(version),
-            _ => return None,
+        let (name, version) = match value.split_once(|&byte| byte == b'/') {
+            Some((name, version)) => (name, Some(version)),
+            None => (value, None),
         };
         if name.eq_ignore_ascii_case(b"websocket") {
             Some(Self::WebSocket(UpgradeProtocolVersion::parse(version)?))
@@ -335,7 +331,7 @@ impl UpgradeProtocol {
         } else if is_http_token(name) && version.is_none_or(is_http_token) {
             Some(Self::Other {
                 wire: value.into(),
-                name_length,
+                name_length: name.len(),
             })
         } else {
             None
@@ -368,8 +364,8 @@ impl UpgradeProtocol {
 
 #[derive(Clone, Debug)]
 struct Http1UpgradeIntent {
-    fields: SmallVec<[(HeaderName, HeaderValue); 2]>,
-    protocols: SmallVec<[UpgradeProtocol; 2]>,
+    fields: SmallVec<(HeaderName, HeaderValue), 2>,
+    protocols: SmallVec<UpgradeProtocol, 2>,
 }
 
 /// Connection-specific metadata captured while sanitizing an HTTP message.

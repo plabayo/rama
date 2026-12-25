@@ -185,7 +185,7 @@ impl<'a> HttpFile<'a> {
 
 // Keep a name and a second annotation inline. Preamble comments move
 // into the definition without copying their text.
-type Comments<'a> = SmallVec<[&'a str; 2]>;
+type Comments<'a> = SmallVec<&'a str, 2>;
 
 /// A request before interpolation. Repeated headers and comments retain their order.
 #[derive(Debug, Clone)]
@@ -199,7 +199,7 @@ pub struct Definition<'a> {
     pub method: &'a str,
     pub target: Cow<'a, str>,
     pub version: Option<Version>,
-    headers: SmallVec<[(&'a str, &'a str); 2]>,
+    headers: SmallVec<(&'a str, &'a str), 2>,
     /// An unsupported extension prevents replay of this request only.
     pub unsupported: Option<&'static str>,
     /// Syntax error retained by [HttpFile::parse_recovering].

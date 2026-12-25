@@ -17,7 +17,7 @@ use rama_utils::collections::smallvec::SmallVec;
 /// of ranges is usually very low (since ACK numbers are in consecutive fashion
 /// unless reordering or packet loss occur).
 #[derive(Debug, Default)]
-pub struct ArrayRangeSet(SmallVec<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]>);
+pub struct ArrayRangeSet(SmallVec<Range<u64>, ARRAY_RANGE_SET_INLINE_CAPACITY>);
 
 /// The capacity of elements directly stored in [`ArrayRangeSet`]
 ///

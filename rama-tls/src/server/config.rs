@@ -91,7 +91,7 @@ impl TlsServerConfig {
 
     generate_set_and_with! {
         /// Set the ALPN protocols accepted (in preference order).
-        pub fn alpn(mut self, protocols: SmallVec<[ApplicationProtocol; 2]>) -> Self {
+        pub fn alpn(mut self, protocols: SmallVec<ApplicationProtocol, 2>) -> Self {
             self.0.insert(TlsAlpn(protocols));
             self
         }

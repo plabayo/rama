@@ -184,7 +184,7 @@ pub struct LogFile {
 /// real validation.
 #[must_use]
 pub fn looks_like_har(input: &[u8]) -> bool {
-    let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+    let input = input.trim_prefix(b"\xef\xbb\xbf");
     let Some(start) = input.iter().position(|byte| !byte.is_ascii_whitespace()) else {
         return false;
     };

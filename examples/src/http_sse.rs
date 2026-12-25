@@ -25,6 +25,7 @@
     reason = "example/test/bench: panic-on-error and print-for-output are the standard patterns for demos and harnesses"
 )]
 
+use core::fmt::NumBuffer;
 use rama::{
     Layer,
     error::{BoxError, ErrorContext},
@@ -62,10 +63,10 @@ async fn api_events_endpoint(last_id: Option<TypedHeader<LastEventId>>) -> impl 
         .unwrap_or_default();
 
     let mut next_event = move || {
-        let mut id_buffer = itoa::Buffer::new();
+        let mut id_buffer = NumBuffer::new();
         let event = sse::Event::new()
             .with_data(EXAMPLE_EVENTS[(id as usize) % EXAMPLE_EVENTS.len()].to_owned())
-            .try_with_id(id_buffer.format(id))
+            .try_with_id(id.format_into(&mut id_buffer))
             .context("set next event's id")?;
         id += 1;
         Ok::<_, BoxError>(event)
