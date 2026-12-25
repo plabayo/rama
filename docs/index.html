@@ -23,7 +23,7 @@
     <meta property="og:site_name" content="ramaproxy.org" />
     <meta property="og:image" content="https://raw.githubusercontent.com/plabayo/rama/main/docs/img/rama_banner.jpeg" />
 
-    <link rel="stylesheet" href="static/style.css?v=20261225" />
+    <link rel="stylesheet" href="static/style.css?v=20261225-2" />
     <script src="static/site.js?v=20261109" defer></script>
 </head>
 
@@ -602,7 +602,7 @@
                 <p class="legend">
                     <span><span class="mark mark-done" aria-hidden="true"></span> available</span>
                     <span><span class="mark mark-todo" aria-hidden="true"></span> on our radar</span>
-                    <span><span class="proof proof-legend" aria-hidden="true">verified</span> passes a conformance suite or is interop tested against independent implementations, in CI</span>
+                    <span><span class="proof" aria-hidden="true">verified</span> passes a conformance suite or is interop tested against independent implementations, in CI</span>
                 </p>
             </div>
             <div class="battery-grid">
@@ -615,8 +615,13 @@
                                 href="https://ramaproxy.org/docs/rama/udp/index.html">UDP</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/unix/index.html">Unix (UDS)</a></li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/quic/index.html">QUIC v1 &amp; v2</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-quic/e2e" aria-label="QUIC interop tested with the quic-interop-runner against quic-go and ngtcp2, and against Quinn, quiche, aioquic and GnuTLS" title="QUIC interop tested with the quic-interop-runner against quic-go and ngtcp2, and against Quinn, quiche, aioquic and GnuTLS">interop tested</a></li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-quic/e2e" aria-label="QUIC interop tested with the quic-interop-runner against quic-go and ngtcp2, and against Quinn, quiche, aioquic and GnuTLS" title="QUIC interop tested with the quic-interop-runner against quic-go and ngtcp2, and against Quinn, quiche, aioquic and GnuTLS">interop tested</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/quic/index.html">QUIC v1 &amp; v2</a>
+                            </span>
+                        </li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/book/transport.html#when-you-need-ip-packets">Linux Raw IPv4 Sockets</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
@@ -633,11 +638,19 @@
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/http/server/service/struct.HttpServer.html#method.http1">HTTP/1.1</a>
                         </li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/http/server/service/struct.HttpServer.html#method.h2">H2</a><a class="proof" href="https://github.com/plabayo/rama/blob/main/rama-http-core/ci/h2spec.sh" aria-label="HTTP/2 conformance tested with h2spec" title="HTTP/2 conformance tested with h2spec">passes h2spec</a>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/blob/main/rama-http-core/ci/h2spec.sh" aria-label="HTTP/2 conformance tested with h2spec" title="HTTP/2 conformance tested with h2spec">passes h2spec</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/http/server/service/struct.HttpServer.html#method.h2">H2</a>
+                            </span>
                         </li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/http/server/service/struct.HttpServer.html#method.new_http3">H3</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-quic/e2e/http-interop" aria-label="HTTP/3 interop tested against quic-go and aioquic" title="HTTP/3 interop tested against quic-go and aioquic">interop tested</a>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-quic/e2e/http-interop" aria-label="HTTP/3 interop tested against quic-go and aioquic" title="HTTP/3 interop tested against quic-go and aioquic">interop tested</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/http/server/service/struct.HttpServer.html#method.new_http3">H3</a>
+                            </span>
                         </li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/http/layer/index.html">Middleware</a></li>
@@ -688,9 +701,13 @@
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/proxy/socks5/struct.Socks5ConnectProxyConnectorLayer.html">Socks5 Proxy Connect
                             </a></li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/book/proxies/masque.html#connect-udp">MASQUE CONNECT-UDP
-                            </a><a class="proof" href="https://github.com/plabayo/rama/tree/main/examples/tests/masque_interop" aria-label="CONNECT-UDP interop tested against independent peers" title="CONNECT-UDP interop tested against independent peers">interop tested</a></li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/examples/tests/masque_interop" aria-label="CONNECT-UDP interop tested against independent peers" title="CONNECT-UDP interop tested against independent peers">interop tested</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/book/proxies/masque.html#connect-udp">MASQUE CONNECT-UDP</a>
+                            </span>
+                        </li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/book/proxies/masque.html#connect-ip">MASQUE CONNECT-IP
                             </a></li>
@@ -773,9 +790,13 @@
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://github.com/plabayo/rama/tree/main/examples#socks5-proxies">SOCKS5
                                 Proxy</a></li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/book/proxies/masque.html">MASQUE (CONNECT-UDP,
-                                CONNECT-IP) Proxy</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/examples/tests/masque_interop" aria-label="CONNECT-UDP interop tested against independent peers" title="CONNECT-UDP interop tested against independent peers">interop tested</a></li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/examples/tests/masque_interop" aria-label="CONNECT-UDP interop tested against independent peers" title="CONNECT-UDP interop tested against independent peers">interop tested</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/book/proxies/masque.html">MASQUE (CONNECT-UDP, CONNECT-IP) Proxy</a>
+                            </span>
+                        </li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/js/pac/index.html">Proxy Auto-Configuration
                                 (PAC)</a></li>
@@ -791,8 +812,13 @@
                                 href="https://ramaproxy.org/docs/rama/http/sse/index.html">SSE</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/http/sse/datastar/index.html">Datastar</a></li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/http/ws/index.html">Web Sockets</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-ws/autobahn" aria-label="WebSocket client and server tested with the Autobahn TestSuite" title="WebSocket client and server tested with the Autobahn TestSuite">passes autobahn</a></li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-ws/autobahn" aria-label="WebSocket client and server tested with the Autobahn TestSuite" title="WebSocket client and server tested with the Autobahn TestSuite">passes autobahn</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/http/ws/index.html">Web Sockets</a>
+                            </span>
+                        </li>
                         <li class="todo"><span class="mark mark-todo" aria-hidden="true"></span><span class="visually-hidden">Not yet available: </span>Web Transport</li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/http/grpc/index.html">gRPC</a></li>
@@ -800,8 +826,13 @@
                                 href="https://ramaproxy.org/docs/rama/ttrpc/index.html">ttRPC</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/gateway/fastcgi/index.html">FastCGI</a></li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/icap/index.html">ICAP</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-icap/tests/oracle/c-icap" aria-label="ICAP interop tested against the c-icap reference server" title="ICAP interop tested against the c-icap reference server">tested vs c-icap</a></li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-icap/tests/oracle/c-icap" aria-label="ICAP interop tested against the c-icap reference server" title="ICAP interop tested against the c-icap reference server">tested vs c-icap</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/icap/index.html">ICAP</a>
+                            </span>
+                        </li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
                                 href="https://ramaproxy.org/docs/rama/http/protocols/rss/index.html">RSS</a></li>
                         <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
@@ -1017,10 +1048,20 @@
                 <div class="feature-category">
                     <h3>Data Scraping</h3>
                     <ul class="feature-list">
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/http/protocols/html/index.html">Html Processor</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-http/tests/html5lib-tokenizer" aria-label="HTML tokenizer tested against the html5lib tokenizer corpus: every input round-trips byte for byte" title="HTML tokenizer tested against the html5lib tokenizer corpus: every input round-trips byte for byte">tested vs html5lib</a></li>
-                        <li><span class="mark mark-done" aria-hidden="true"></span><span class="visually-hidden">Available: </span><a
-                                href="https://ramaproxy.org/docs/rama/json/index.html">Json Processor</a><a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-json/tests/jsonpath-compliance" aria-label="JSONPath tested with the JSONPath Compliance Test Suite" title="JSONPath tested with the JSONPath Compliance Test Suite">passes jsonpath cts</a></li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-http/tests/html5lib-tokenizer" aria-label="HTML tokenizer tested against the html5lib tokenizer corpus: every input round-trips byte for byte" title="HTML tokenizer tested against the html5lib tokenizer corpus: every input round-trips byte for byte">tested vs html5lib</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/http/protocols/html/index.html">Html Processor</a>
+                            </span>
+                        </li>
+                        <li>
+                            <span class="mark mark-done" aria-hidden="true"></span>
+                            <span class="verified-feature">
+                                <a class="proof" href="https://github.com/plabayo/rama/tree/main/rama-json/tests/jsonpath-compliance" aria-label="JSONPath tested with the JSONPath Compliance Test Suite" title="JSONPath tested with the JSONPath Compliance Test Suite">passes jsonpath cts</a>
+                                <span class="visually-hidden">Available: </span><a href="https://ramaproxy.org/docs/rama/json/index.html">Json Processor</a>
+                            </span>
+                        </li>
                     </ul>
                 </div>
 

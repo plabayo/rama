@@ -1543,7 +1543,6 @@ main {
 }
 
 .feature-list {
-    container-type: inline-size;
     display: grid;
     gap: 0.4rem;
     padding: 0;
@@ -1598,7 +1597,6 @@ main {
     align-items: center;
     gap: 0.3rem;
     flex-shrink: 0;
-    margin-inline-start: auto;
     padding: 0.05rem 0.45rem;
     border: 1px solid rgba(0, 200, 0, 0.35);
     border-radius: 999px;
@@ -1621,7 +1619,16 @@ main {
     mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 0.8 14 3v4.6c0 3.6-2.5 6.4-6 7.6-3.5-1.2-6-4-6-7.6V3z M6.9 10.6l4.4-4.6-1.1-1-3.3 3.5-1.6-1.6-1.1 1z' fill-rule='evenodd'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
-.feature-list a.proof {
+/* Float beside the first line so a longer label can continue below the badge. */
+.verified-feature {
+    flex: 1;
+    min-width: 0;
+}
+
+.verified-feature .proof {
+    float: inline-end;
+    margin-block-start: 0.125rem;
+    margin-inline-start: 0.6rem;
     color: var(--rama-green-bright);
 }
 
@@ -1629,25 +1636,6 @@ main {
     border-color: var(--rama-green-bright);
     background: rgba(0, 200, 0, 0.14);
     text-decoration: none;
-}
-
-/* Keep the label and its check together when the badge needs a second line. */
-@container (max-width: 17rem) {
-    .feature-list li:has(.proof) {
-        display: grid;
-        grid-template-columns: auto 1fr;
-        row-gap: 0.15rem;
-        justify-items: start;
-    }
-
-    .feature-list .proof {
-        grid-column: 2;
-        margin-inline-start: 0;
-    }
-}
-
-.proof-legend {
-    margin-inline-start: 0;
 }
 
 .feature-list li.todo,
