@@ -13,6 +13,8 @@
 //! run with `-- --incapable-origin`; the gateway waits and the client does not
 //! receive 425.
 
+// Spawning the HTTP/3 gateway future exceeds beta's default trait depth.
+#![recursion_limit = "256"]
 #![expect(
     clippy::expect_used,
     clippy::print_stderr,

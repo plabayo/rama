@@ -34,6 +34,8 @@
 //! Note that in an actual production setting you would usually do this with a (sub)domain
 //! that you control rather than a thirdparty external web service.
 
+// Tracing the proxy's HTTP/2 stream exceeds beta's default trait depth.
+#![recursion_limit = "256"]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
