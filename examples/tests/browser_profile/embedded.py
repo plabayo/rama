@@ -89,6 +89,7 @@ import os
 from pathlib import Path
 import re
 import socket
+from string import Formatter
 import subprocess
 import sys
 import tempfile
@@ -279,6 +280,33 @@ def embedded_profiles(rama):
         yield profile
 
 
+def captured_app_args(key):
+    """Replay the captured product so echo can identify this exact profile.
+
+    Different probe builds can share a template. Rendering the CLI default
+    then gives them the same User-Agent, which echo refuses to disambiguate.
+    """
+    layouts = key.get("app_templates", [])
+    if not layouts:
+        return []
+    for layout in layouts:
+        pattern = ""
+        fields = set()
+        for literal, field, _, _ in Formatter().parse(layout):
+            pattern += re.escape(literal)
+            if field is not None:
+                if field in fields:
+                    pattern += f"(?P={field})"
+                else:
+                    fields.add(field)
+                    pattern += rf"(?P<{field}>[a-zA-Z0-9._+-]{{1,255}})"
+        match = re.fullmatch(pattern, key["user_agent"])
+        if match and {"name", "version"} <= fields:
+            return [arg for name, value in match.groupdict().items()
+                    for arg in (f"--emulate-app-{name}", value)]
+    raise ValueError(f"No app template matches {key['user_agent']!r}")
+
+
 def profile_plans(rama):
     """Per profile: every distinct captured request flow, each with one pinned variant."""
     plans = []
@@ -409,6 +437,7 @@ def profile_plans(rama):
                     PRE_SHARED_KEY_EXTENSION in ids for ids in hellos[kind]),
             })
         plans.append({"user_agent": profile["key"]["user_agent"], "key": profile["key"],
+                      "app_args": captured_app_args(profile["key"]),
                       "flows": flows, "unsupported": unsupported,
                       "unselectable": unselectable})
     return plans
@@ -481,6 +510,7 @@ def request_args(plan, flow, authority, scheme, variant, fields):
 def send_command(args, plan, flow, port, mode="forced"):
     """The `rama send` invocation that replays one flow in one mode against its echo."""
     version = flow["version"]
+    send = [str(args.rama), "send", "--emulate", *plan.get("app_args", [])]
     if mode in (ALT_SVC, ALT_SVC_AUTO):
         # The first request learns the alternative from the origin, the second goes
         # through it; resolving and trust are left to the defaults so learning applies.
@@ -490,7 +520,7 @@ def send_command(args, plan, flow, port, mode="forced"):
         each = request_args(plan, flow, authority, "https",
                             flow["alt_variant"] if forced else None,
                             flow["alt_request_fields"])
-        return [str(args.rama), "send", "--emulate", *([FORCED[version]] if forced else []),
+        return [*send, *([FORCED[version]] if forced else []),
                 "--cacert", str(args.ca), "--last-response-only", "--emulate-seed", DRAW,
                 "--emulate-connection-key", DRAW, "--emulate-request-key", DRAW,
                 *(["--tls-requested-trust-anchors", "0102"] if flow["trust_anchors"] else []),
@@ -501,7 +531,7 @@ def send_command(args, plan, flow, port, mode="forced"):
     scheme = ("ws" if websocket else "http") + (
         "" if flow["plaintext"] else "s")
     command = [
-        str(args.rama), "send", "--emulate", "-k",
+        *send, "-k",
         *([FORCED[version]] if mode == "forced" else ["--ws-alpn"] if websocket else []),
         # Echo answers a WebSocket handshake with its report as response headers.
         *(["-v"] if websocket else []),
@@ -622,7 +652,7 @@ def emulate(args, plan, flow, port, root, mode="forced"):
     verdict["user_agent"] = (echoed.get("ua") or {}).get("user_agent")
     verdict["version"] = http.get("version")
     verdict["method"] = http.get("method")
-    identity_ok = (verdict["user_agent"] in plan.get("wire_agents", [plan["user_agent"]])
+    identity_ok = (verdict["user_agent"] == plan["user_agent"]
                    and verdict["version"] == flow["version"]
                    and verdict["method"] == flow["method"])
     # Echo accepts any recorded shape; the flow's own header list must be sent: the
@@ -697,13 +727,6 @@ def main(argv=None):
         RAMA_TLS_KEY=base64.b64encode(key.read_bytes()).decode(),
         RAMA_TLS_CRT=base64.b64encode(certificate.read_bytes()).decode())
     plans = profile_plans(args.rama)
-    name, version = subprocess.check_output([args.rama, "--version"], text=True).strip().split()[:2]
-    for plan in plans:
-        layouts = plan["key"].get("app_templates", [])
-        plan["wire_agents"] = [
-            layout.format(name=name, version=version, package=name, build=version)
-            for layout in layouts
-        ] or [plan["user_agent"]]
     if args.match:
         plans = [plan for plan in plans if args.match in plan["user_agent"]]
     reports = [dict(plan, results={}) for plan in plans]

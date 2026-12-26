@@ -41,6 +41,7 @@ use rama::{
         },
         server::HttpServer,
     },
+    layer::MapOutputLayer,
     net::{
         address::{HostWithPort, SocketAddress},
         client::ConnectorTarget,
@@ -159,6 +160,18 @@ async fn run(args: Args) -> Result<(), BoxError> {
         },
     ));
 
+    // ForbidEarlyData marks both TLS rejection recovery and HTTP 425 recovery.
+    // Count the gateway's actual 425 responses to distinguish the two.
+    let too_early = Arc::new(AtomicUsize::new(0));
+    let gateway_count = too_early.clone();
+    let gateway = MapOutputLayer::new(move |response: Response| {
+        if response.status() == StatusCode::TOO_EARLY {
+            gateway_count.fetch_add(1, Ordering::Relaxed);
+        }
+        response
+    })
+    .into_layer(gateway);
+
     let identity = ServerAuthData::new_generated(GeneratedServerAuthConfig::default())?;
     let client_tls = TlsClientConfig::new().try_with_server_trust_anchors([identity
         .cert_chain
@@ -208,6 +221,11 @@ async fn run(args: Args) -> Result<(), BoxError> {
         .without_dns_connector()
         .without_proxy_support()
         .with_default_tls_support(client_tls)
+        // Match ServerConfig::try_from_rama_tls. With both TLS backends enabled,
+        // the HTTP client prefers BoringSSL and the QUIC server prefers Rustls.
+        // A HelloRetryRequest for a different key share rejects 0-RTT before
+        // the gateway can exercise either forwarding policy.
+        .with_quic_tls_provider(rama::quic::tls::default_tls_provider()?)
         .with_http3_config(rama::http::core::h3::connection::Config {
             early_requests: true,
             ..Default::default()
@@ -255,14 +273,22 @@ async fn run(args: Args) -> Result<(), BoxError> {
     let response =
         tokio::time::timeout(Duration::from_secs(10), client.serve(request("operation"))).await??;
     assert_eq!(response.status(), StatusCode::OK);
-    // Recovery sets this in the caller extension store, which this response shares.
-    let recovered = response.extensions().contains::<ForbidEarlyData>();
+    let responses = too_early.load(Ordering::Relaxed);
     if args.incapable_origin {
-        assert!(!recovered, "waiting gateway must not force a client retry");
+        assert_eq!(responses, 0, "waiting gateway must not return 425");
     }
+    assert!(responses <= 1);
+    assert_eq!(
+        response.extensions().contains::<ForbidEarlyData>(),
+        responses == 1,
+        "the local client should retry only for a gateway 425"
+    );
     response.into_body().collect().await?;
     assert_eq!(processed.load(Ordering::Relaxed), 1);
-    eprintln!("origin processed once; client recovered from 425: {recovered}");
+    eprintln!(
+        "origin processed once; client recovered from 425: {}",
+        responses == 1
+    );
     drop(client);
     _ = stop.send(());
     endpoint.close(0u32, b"complete");

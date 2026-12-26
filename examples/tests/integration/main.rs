@@ -297,6 +297,14 @@ mod http3_client_server;
     )
 ))]
 mod http_datagram_echo;
+#[cfg(all(
+    feature = "http-full",
+    any(
+        feature = "boring",
+        all(feature = "rustls", any(feature = "ring", feature = "aws-lc"))
+    )
+))]
+mod http_early_data;
 #[cfg(all(feature = "http-full", feature = "boring"))]
 mod masque_connect_udp_proxy;
 #[cfg(all(feature = "http-full", feature = "boring"))]

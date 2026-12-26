@@ -381,6 +381,30 @@ class PlanTests(unittest.TestCase):
             (plan,) = embedded.profile_plans(Path("rama"))
         return plan
 
+    def test_shared_template_replays_each_captured_app_identity(self):
+        layout = "{name}/{version} ({package}; build:{build}) SDK/1.2"
+        for name, version in (("Maps", "1.0"), ("MapsBeta", "2.0")):
+            ua = f"{name}/{version} (org.example.maps; build:42) SDK/1.2"
+            key = {"user_agent": ua, "app_templates": [layout]}
+            with patch.object(embedded, "embedded_profiles", return_value=[
+                {"key": key, "components": {"h1": True, "tls_tcp": True}, "scopes": [scope()]}
+            ]):
+                (plan,) = embedded.profile_plans(Path("rama"))
+            for mode in ("forced", "auto"):
+                command = embedded.send_command(SimpleNamespace(rama=Path("rama")), plan,
+                                                plan["flows"][0], 443, mode)
+                for field, value in (("name", name), ("version", version),
+                                     ("package", "org.example.maps"), ("build", "42")):
+                    self.assertEqual(command[command.index("--emulate-app-" + field) + 1], value)
+                self.assertIn("user-agent: " + ua, command)
+
+    def test_app_template_literals_and_repeated_fields_must_match(self):
+        key = {"app_templates": ["{name}/{version} ({name}) SDK/1.2"]}
+        for ua in ("Maps/1 (Mail) SDK/1.2", "Maps/1 (Maps) SDK/1x2"):
+            with self.assertRaises(ValueError):
+                embedded.captured_app_args(dict(key, user_agent=ua))
+        self.assertEqual(embedded.captured_app_args({"user_agent": PLANNED}), [])
+
     def test_profiles_are_decoded_one_at_a_time_from_the_view(self):
         view = {"format_version": 1, "profiles": [{"n": 1}, {"n": [2, "]"]}]}
 
