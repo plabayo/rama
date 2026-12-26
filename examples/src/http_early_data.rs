@@ -7,6 +7,8 @@
 //! The origin rejects inherited replay exposure; the gateway passes its 425 back;
 //! the ordinary client performs one confirmed recovery. If the handshake finishes
 //! before early sending wins the race, the operation simply succeeds once.
+//! TLS may also reject early data before the gateway sees the request. The
+//! client then retries after confirmation without receiving an HTTP 425.
 //!
 //! The gateway's upstream is ordinary HTTP/1: accepting early input does not
 //! require early output. For an origin without Early-Data/425 support,
@@ -43,6 +45,7 @@ use rama::{
         },
         server::HttpServer,
     },
+    layer::MapOutputLayer,
     net::{
         address::{HostWithPort, SocketAddress},
         client::ConnectorTarget,
@@ -161,6 +164,18 @@ async fn run(args: Args) -> Result<(), BoxError> {
         },
     ));
 
+    // ForbidEarlyData marks both TLS rejection recovery and HTTP 425 recovery.
+    // Count the gateway's actual 425 responses to distinguish the two.
+    let too_early = Arc::new(AtomicUsize::new(0));
+    let gateway_count = too_early.clone();
+    let gateway = MapOutputLayer::new(move |response: Response| {
+        if response.status() == StatusCode::TOO_EARLY {
+            gateway_count.fetch_add(1, Ordering::Relaxed);
+        }
+        response
+    })
+    .into_layer(gateway);
+
     let identity = ServerAuthData::new_generated(GeneratedServerAuthConfig::default())?;
     let client_tls = TlsClientConfig::new().try_with_server_trust_anchors([identity
         .cert_chain
@@ -257,14 +272,20 @@ async fn run(args: Args) -> Result<(), BoxError> {
     let response =
         tokio::time::timeout(Duration::from_secs(10), client.serve(request("operation"))).await??;
     assert_eq!(response.status(), StatusCode::OK);
-    // Recovery sets this in the caller extension store, which this response shares.
-    let recovered = response.extensions().contains::<ForbidEarlyData>();
+    let responses = too_early.load(Ordering::Relaxed);
     if args.incapable_origin {
-        assert!(!recovered, "waiting gateway must not force a client retry");
+        assert_eq!(responses, 0, "waiting gateway must not return 425");
+    }
+    if responses != 0 {
+        assert_eq!(responses, 1);
+        assert!(response.extensions().contains::<ForbidEarlyData>());
     }
     response.into_body().collect().await?;
     assert_eq!(processed.load(Ordering::Relaxed), 1);
-    eprintln!("origin processed once; client recovered from 425: {recovered}");
+    eprintln!(
+        "origin processed once; client recovered from 425: {}",
+        responses == 1
+    );
     drop(client);
     _ = stop.send(());
     endpoint.close(0u32, b"complete");
