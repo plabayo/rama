@@ -96,8 +96,10 @@ def install(platform, root, ca, inspector_ca):
         raw.mkdir(parents=True)
         (raw / "local.crt").write_bytes(ca.read_bytes())
         (raw / "inspector.crt").write_bytes(inspector_ca.read_bytes())
+        # This is the first APK of each library row. Cronet changes native
+        # library names between releases, invalidating incremental packaging.
         subprocess.run(
-            ["gradle", f"-PfixtureRes={root / 'res'}", "assembleDebug"],
+            ["gradle", f"-PfixtureRes={root / 'res'}", "clean", "assembleDebug", "--stacktrace"],
             cwd=ROOT / "android",
             check=True,
             timeout=600,
