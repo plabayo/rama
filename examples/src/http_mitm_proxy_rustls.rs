@@ -60,8 +60,6 @@
 //! curl -k -v -x http://127.0.0.1:12019 --proxy-user 'john:secret' https://www.example.com/
 //! ```
 
-// Tracing the proxy's HTTP/2 stream exceeds beta's default trait depth.
-#![recursion_limit = "256"]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

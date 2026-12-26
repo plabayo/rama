@@ -29,9 +29,6 @@
 //! CONNECT assumes TLS inside the tunnel. Both modes relay WebSockets across
 //! HTTP/1.1, HTTP/2 and HTTP/3; other HTTP/1 upgrade protocols return 501.
 
-// The composed TCP/TLS/QUIC pooled connector exceeds rustc's default type-layout depth.
-#![recursion_limit = "256"]
-
 use clap::{Parser, Subcommand};
 use rama::{
     Layer, Service,

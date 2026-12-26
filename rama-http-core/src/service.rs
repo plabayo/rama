@@ -65,7 +65,14 @@ where
         );
 
         let serve = move |req| {
-            self.svc.serve(req).instrument(span).map(move |response| {
+            let response = self.svc.serve(req);
+            // Bound the Send proof for spawned tasks before tracing and the
+            // protocol drivers wrap the application future. Tokio erases large
+            // tasks in debug builds, where deep proxy stacks can otherwise
+            // exceed rustc's default recursion limit.
+            #[cfg(debug_assertions)]
+            let response = response.boxed();
+            response.instrument(span).map(move |response| {
                 let response = response?.into_response();
                 Ok(match body_limit.and_then(|limit| limit.response()) {
                     Some(limit) => response.map(|body| Body::new(Limited::new(body, limit))),

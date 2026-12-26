@@ -1,5 +1,3 @@
-// The traced HTTP/3 and MASQUE service stacks exceed beta's default trait depth.
-#![recursion_limit = "256"]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
