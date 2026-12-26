@@ -125,10 +125,19 @@ const BASE: Case = Case {
     lifecycle: Lifecycle::Once,
 };
 
-async fn run(case: Case) {
-    timeout(Duration::from_secs(120), run_case(case))
-        .await
-        .unwrap_or_else(|_elapsed| panic!("{case:?}: timed out"));
+// A fixture drops its listeners but spawns detached connection drivers. Give every
+// case its own runtime so those tasks and sockets cannot outlive the case in the
+// full cross product. Multiple runs within a lifecycle still share the fixtures.
+fn run(case: Case) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(120), run_case(case))
+                .await
+                .unwrap_or_else(|_elapsed| panic!("{case:?}: timed out"));
+        });
 }
 
 /// Only a row targeting IPv6 on a host without an IPv6 loopback is skipped; every other
@@ -244,7 +253,14 @@ async fn run_case(case: Case) {
             );
             return;
         }
-        result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        result.unwrap_or_else(|error| {
+            panic!(
+                "{label}: {error:?}, proxy requests: {}, tunnels opened: {}, origin requests: {}",
+                proxy_tasks.requests.load(Ordering::SeqCst),
+                stats.opened(),
+                origin_tasks.requests.load(Ordering::SeqCst),
+            )
+        });
         if case.perspective == Perspective::Direct && case.workload == Workload::Parallel {
             assert_eq!(stats.opened(), run + 1, "{label}: one tunnel per client");
         }
@@ -336,9 +352,9 @@ async fn collect(response: Response) -> Result<Vec<u8>, BoxError> {
 macro_rules! rows {
     ($($name:ident => $case:expr;)*) => {
         $(
-            #[tokio::test]
-            async fn $name() {
-                run($case).await;
+            #[test]
+            fn $name() {
+                run($case);
             }
         )*
     };
@@ -475,6 +491,14 @@ rows! {
     };
     rustls_relay_h3_datagrams => Case { quic: QuicTls::Rustls, perspective: RelayEgress, ..BASE };
     rustls_mitm_h1 => Case { quic: QuicTls::Rustls, perspective: MitmEgress, carrier: Http1, ..BASE };
+    rustls_mitm_h2_ipv6 => Case {
+        quic: QuicTls::Rustls,
+        perspective: MitmEgress,
+        config: ProxyConfig::HttpsWellKnown,
+        carrier: Http2,
+        target: Target::Ipv6,
+        ..BASE
+    };
     rustls_workload_post_large => Case {
         quic: QuicTls::Rustls,
         workload: Workload::PostLarge,
@@ -487,7 +511,7 @@ rows! {
 /// before any inner traffic, so there it is crossed with neither carrier, target nor
 /// workload: the curated `credentials_wrong_password_*` rows cover it, and each of its cells
 /// would wait out the inner handshake timeout.
-async fn cross_product(perspective: Perspective, quic: QuicTls) {
+fn cross_product(perspective: Perspective, quic: QuicTls) {
     for config in [
         ProxyConfig::MasqueDefault,
         ProxyConfig::MasquePath,
@@ -516,8 +540,7 @@ async fn cross_product(perspective: Perspective, quic: QuicTls) {
                             target,
                             workload,
                             lifecycle: Lifecycle::Once,
-                        })
-                        .await;
+                        });
                     }
                 }
             }
@@ -528,10 +551,10 @@ async fn cross_product(perspective: Perspective, quic: QuicTls) {
 macro_rules! cross_product {
     ($($name:ident => ($perspective:expr, $quic:expr);)*) => {
         $(
-            #[tokio::test]
+            #[test]
             #[ignore = "full MASQUE matrix"]
-            async fn $name() {
-                cross_product($perspective, $quic).await;
+            fn $name() {
+                cross_product($perspective, $quic);
             }
         )*
     };
