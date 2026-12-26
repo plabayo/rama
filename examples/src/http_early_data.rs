@@ -7,8 +7,6 @@
 //! The origin rejects inherited replay exposure; the gateway passes its 425 back;
 //! the ordinary client performs one confirmed recovery. If the handshake finishes
 //! before early sending wins the race, the operation simply succeeds once.
-//! TLS may also reject early data before the gateway sees the request. The
-//! client then retries after confirmation without receiving an HTTP 425.
 //!
 //! The gateway's upstream is ordinary HTTP/1: accepting early input does not
 //! require early output. For an origin without Early-Data/425 support,
@@ -223,6 +221,11 @@ async fn run(args: Args) -> Result<(), BoxError> {
         .without_dns_connector()
         .without_proxy_support()
         .with_default_tls_support(client_tls)
+        // Match ServerConfig::try_from_rama_tls. With both TLS backends enabled,
+        // the HTTP client prefers BoringSSL and the QUIC server prefers Rustls.
+        // A HelloRetryRequest for a different key share rejects 0-RTT before
+        // the gateway can exercise either forwarding policy.
+        .with_quic_tls_provider(rama::quic::tls::default_tls_provider()?)
         .with_http3_config(rama::http::core::h3::connection::Config {
             early_requests: true,
             ..Default::default()
@@ -274,10 +277,12 @@ async fn run(args: Args) -> Result<(), BoxError> {
     if args.incapable_origin {
         assert_eq!(responses, 0, "waiting gateway must not return 425");
     }
-    if responses != 0 {
-        assert_eq!(responses, 1);
-        assert!(response.extensions().contains::<ForbidEarlyData>());
-    }
+    assert!(responses <= 1);
+    assert_eq!(
+        response.extensions().contains::<ForbidEarlyData>(),
+        responses == 1,
+        "the local client should retry only for a gateway 425"
+    );
     response.into_body().collect().await?;
     assert_eq!(processed.load(Ordering::Relaxed), 1);
     eprintln!(
