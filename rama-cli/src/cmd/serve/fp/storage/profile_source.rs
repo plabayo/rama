@@ -120,10 +120,12 @@ pub(crate) struct ReadTally {
     pub(crate) dropped_stored_scopes: usize,
     /// Normalized scopes left out of truncated profiles.
     pub(crate) dropped_scopes: usize,
-    /// Stored scopes left out for a newer capture revision of their profile.
+    /// Stored scopes left out for newer revisions of their flow or connection shape.
     pub(crate) superseded_scopes: usize,
     /// Profiles read with scopes left out for a newer capture revision.
     pub(crate) superseded_profiles: usize,
+    /// HTTP/3 bootstrap scopes left without their exact request recipe.
+    pub(crate) unbound_bootstraps: usize,
 }
 
 /// Outcome of charging one analyzed profile against the read budget.
@@ -309,6 +311,7 @@ impl CountedProfileSource {
                         tally.superseded_profiles += 1;
                         tally.superseded_scopes += truncation.superseded_scopes;
                     }
+                    tally.unbound_bootstraps += truncation.unbound_bootstraps;
                     if truncation.is_truncated() {
                         tally.truncated += 1;
                         tally.dropped_stored_scopes += truncation.dropped_stored_scopes;

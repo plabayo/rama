@@ -1,3 +1,4 @@
+use super::headers_priority::HeadersPriorities;
 use super::*;
 use crate::h2::proto::rate_budget::{RateBudgetExhausted, RefusedStreams};
 use rama_core::telemetry::tracing;
@@ -127,6 +128,8 @@ pub(super) struct Counts {
 
     /// Local streams not yet closed, shared with pool admission.
     local_streams: Arc<LocalStreams>,
+    /// Live priority signals retire with their streams.
+    pub(super) headers_priority: HeadersPriorities,
 }
 
 impl Counts {
@@ -147,6 +150,10 @@ impl Counts {
             data_frame_budget_is_auto: config.data_frame_budget.is_auto(),
             num_recv_empty_data_frames: 0,
             local_streams: Arc::new(LocalStreams::new()),
+            headers_priority: HeadersPriorities::new(
+                config.local_no_rfc7540_priorities,
+                config.early_frame_ctx.is_recorder(),
+            ),
         }
     }
 
@@ -327,6 +334,9 @@ impl Counts {
     }
 
     pub(super) fn apply_remote_settings(&mut self, settings: &frame::Settings, is_initial: bool) {
+        if is_initial && settings.config.no_rfc7540_priorities == Some(1) {
+            self.headers_priority.peer_disabled();
+        }
         match settings.config.max_concurrent_streams {
             Some(val) => self.max_send_streams = val as usize,
             None if is_initial => self.max_send_streams = usize::MAX,
@@ -366,6 +376,14 @@ impl Counts {
             self.num_recv_streams,
             self.num_send_streams
         );
+
+        if stream.headers_priority.is_some()
+            && (stream.state.is_reset()
+                || stream.is_closed()
+                || (self.peer.is_server() && stream.state.is_send_closed()))
+        {
+            self.headers_priority.retire(&mut stream);
+        }
 
         if stream.is_closed() {
             if !stream.is_pending_reset_expiration() {
@@ -454,6 +472,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_informational_responses: 0,
             local_refused_stream_budget: None,
+            local_no_rfc7540_priorities: false,
             headers_pseudo_order: None,
             early_frame_ctx: rama_http_types::proto::h2::frame::EarlyFrameStreamContext::new_nop(),
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),

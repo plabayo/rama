@@ -8,6 +8,7 @@ use rama::{
             order::OrderAnalysisConfig,
             profile::{AnalyzedProfile, AnalyzedProfileScope},
         },
+        capture::H2_HEADERS_PRIORITY_REVISION,
         compare::{
             CaptureComparisonLimits, RetainedCaptureComparison, compare_retained_captures,
             mode::ComparisonMode,
@@ -100,6 +101,8 @@ struct Report {
     matched: bool,
     reference_coverage_complete: bool,
     partial_coverage_allowed: bool,
+    /// HTTP/2 request tuples compared without legacy priority evidence.
+    h2_priority_unavailable: usize,
     comparisons: Vec<Comparison>,
     missing_reference_scopes: Vec<ValueId>,
     /// Count of reference scopes the replay did not exercise; the list above is capped.
@@ -208,6 +211,7 @@ fn compare_with_coverage(
         matched: true,
         reference_coverage_complete: true,
         partial_coverage_allowed: allow_partial_coverage,
+        h2_priority_unavailable: 0,
         comparisons: Vec::new(),
         missing_reference_scopes: Vec::new(),
         unexercised_reference_scopes: 0,
@@ -262,7 +266,7 @@ fn compare_with_coverage(
                     return Err(BoxError::from_static_str("comparison variant limit"));
                 }
                 let observed = variant.value.canonical()?;
-                let mut result: Option<RetainedCaptureComparison> = None;
+                let mut result = None;
                 // A short replay cannot show the shuffle its reference scope merged.
                 for (reference, candidates) in &groups {
                     let read = reference
@@ -271,7 +275,7 @@ fn compare_with_coverage(
                     let comparison = compare_retained_captures(
                         candidates,
                         &read,
-                        policy,
+                        policy.for_scope(reference),
                         CaptureComparisonLimits {
                             work: budget,
                             ..Default::default()
@@ -282,14 +286,27 @@ fn compare_with_coverage(
                         .ok_or_else(|| BoxError::from_static_str("comparison work limit"))?;
                     let matched = comparison.matched;
                     if matched || result.is_none() {
-                        result = Some(comparison);
+                        result = Some((comparison, reference.context.revision));
                     }
                     if matched {
                         break;
                     }
                 }
-                let comparison =
+                let (comparison, revision) =
                     result.ok_or_else(|| BoxError::from_static_str("comparison reference"))?;
+                if mode != ComparisonMode::Literal
+                    && revision < H2_HEADERS_PRIORITY_REVISION
+                    && scope.observations.domain == CanonicalDomain::Joint
+                    && matches!(
+                        &scope.flow,
+                        Some(rama::ua::profile::model::identity::FlowKey::Http {
+                            version: rama::http::Version::HTTP_2,
+                            ..
+                        })
+                    )
+                {
+                    report.h2_priority_unavailable += 1;
+                }
                 report.matched &= comparison.matched;
                 report.comparisons.push(Comparison {
                     profile: profile.id,
@@ -447,6 +464,125 @@ mod tests {
         assert!(report.matched);
         assert!(report.reference_coverage_complete);
         assert!(!report.exclusions.is_empty());
+    }
+
+    #[test]
+    fn replay_uses_the_revision_of_each_reference_request() {
+        use rama::{
+            http::{
+                Method, Version,
+                proto::h2::{
+                    PseudoHeader,
+                    ext::{ObservedDependency, ReceivedHeadersPriority},
+                },
+            },
+            ua::profile::{
+                analysis::profile::{ProfileAnalysisLimits, analyze_profile_evidence},
+                capture::pseudo_headers::PseudoHeaderCapture,
+                evidence::{collector::ProfileEvidenceCollector, transaction::CaptureRunId},
+                format::compiled::encode_compiled_profiles,
+                model::identity::FlowKey,
+            },
+        };
+        let profile = |first, second| {
+            let limits = ProfileAnalysisLimits::default();
+            let key = ProfileKey::new("mixed");
+            let mut captures = ProfileEvidenceCollector::new(
+                &key,
+                false,
+                CaptureRunId::new(100, [1; 12]),
+                [2; 32],
+                100,
+                limits,
+            )
+            .unwrap();
+            for (method, priority) in [(Method::GET, first), (Method::POST, second)] {
+                let mut pseudo = PseudoHeaderCapture::capture(
+                    ProfileCaptureCompleteness::Complete,
+                    Version::HTTP_2,
+                    &[
+                        PseudoHeader::Method,
+                        PseudoHeader::Authority,
+                        PseudoHeader::Scheme,
+                        PseudoHeader::Path,
+                    ]
+                    .into_iter()
+                    .collect(),
+                    None,
+                    1024,
+                )
+                .unwrap();
+                pseudo.h2_priority = priority;
+                captures
+                    .observe(
+                        100,
+                        &ProfileCapture {
+                            revision: if priority.is_some() { 2 } else { 1 },
+                            profile: key.clone(),
+                            flow: Some(FlowKey::Http {
+                                version: Version::HTTP_2,
+                                method,
+                                initiator: None,
+                                fetch: None,
+                                connection: ConnectionContext::default(),
+                            }),
+                            connection: ConnectionContext::default(),
+                            joint: JointCapture {
+                                completeness: ProfileCaptureCompleteness::Complete,
+                                level: CaptureLevel::Request,
+                                slots: Box::new([CapturedSlot {
+                                    kind: CapturedSlotKind::PseudoHeaders,
+                                    value: pseudo.canonical(1024).unwrap(),
+                                }]),
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            vec![
+                analyze_profile_evidence(&captures.finish(), false, [2; 32], 100, 1, limits)
+                    .unwrap(),
+            ]
+        };
+        let sent = Some(ReceivedHeadersPriority::Signaled {
+            weight: 15,
+            exclusive: false,
+            dependency: ObservedDependency::Unresolved,
+            after_opt_out: false,
+        });
+        let omitted = Some(ReceivedHeadersPriority::Omitted);
+        let overlapping = Some(ReceivedHeadersPriority::Signaled {
+            weight: 15,
+            exclusive: false,
+            dependency: ObservedDependency::ByWeight,
+            after_opt_out: false,
+        });
+        let reference = profile(None, overlapping);
+        let observed = profile(omitted, sent);
+        let compact =
+            decode_compiled_profiles(&encode_compiled_profiles(&reference).unwrap()).unwrap();
+        use crate::cmd::ua::view::coverage::h2_priority_coverage;
+        assert_eq!(
+            h2_priority_coverage(&observed[0]),
+            (2, 2, ObservedDependency::Unresolved)
+        );
+        for expected in [&reference, &compact] {
+            assert_eq!(
+                h2_priority_coverage(&expected[0]),
+                (1, 2, ObservedDependency::ByWeight)
+            );
+            for mode in [ComparisonMode::Replay, ComparisonMode::NativeReplay] {
+                let compare = |a: &[AnalyzedProfile], b: &[AnalyzedProfile]| {
+                    compare_with_coverage(a, b, false, mode).unwrap()
+                };
+                let result = compare(expected, &observed);
+                assert!(result.matched && result.reference_coverage_complete);
+                assert_eq!(result.h2_priority_unavailable, 1);
+                assert!(!compare(expected, &profile(omitted, omitted)).matched);
+                assert!(!compare(&observed, expected).matched);
+            }
+            assert!(!compare(expected, &observed).unwrap().matched);
+        }
     }
 
     fn archive(value: u64) -> Vec<u8> {

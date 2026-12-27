@@ -415,3 +415,68 @@ fn a_request_pin_to_an_http3_shape_without_fetch_metadata_replays() {
         assert_eq!(drawn.variant, pin);
     }
 }
+
+#[test]
+fn equally_matching_connections_and_requests_prefer_recaptured_evidence() {
+    use crate::profile::model::identity::ConnectionIpFamily;
+    let typed = http_flow(Method::GET, None, Some(NAVIGATE_TYPED));
+    let link = http_flow(Method::GET, None, Some(NAVIGATE_LINK));
+    let mut profile = profile_with_flows("browser", &[typed.clone(), typed.clone(), link.clone()]);
+    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
+    let mut scopes = analysis.scopes.to_vec();
+    let mut recent = scopes[0].clone();
+    recent.id = ValueId([42; 32]);
+    recent.context.revision = 2;
+    recent.context.connection.ip_family = Some(ConnectionIpFamily::V6);
+    scopes.push(recent);
+    for (index, family, revision) in [
+        (1, ConnectionIpFamily::V4, 1),
+        (2, ConnectionIpFamily::V6, 2),
+        (3, ConnectionIpFamily::V4, 1),
+    ] {
+        let request = &mut scopes[index];
+        request.context.connection.ip_family = Some(family);
+        request.context.revision = revision;
+        if let Some(FlowKey::Http { connection, .. }) = &mut request.flow {
+            connection.clone_from(&request.context.connection);
+        }
+        request.context.flow = Some(
+            request
+                .flow
+                .as_ref()
+                .unwrap()
+                .canonical(MAXIMUM_IDENTITY_BYTES)
+                .unwrap()
+                .id,
+        );
+    }
+    let indices = Some((0..scopes.len()).collect::<Box<[usize]>>());
+    analysis.components.h3 = indices.clone();
+    analysis.components.tls_quic = indices.clone();
+    analysis.components.quic = indices;
+    analysis.scopes = scopes.into();
+    let database: UserAgentDatabase = [profile].into_iter().collect();
+    for i in 0..64 {
+        let seed = ProfileSeed([i; 32]);
+        let key = DrawKey([i; 32]);
+        let context = ConnectionContext::default();
+        let selection = database
+            .select(
+                &SelectionRequest {
+                    flow: typed.clone(),
+                    ..request(context.clone())
+                },
+                seed,
+                key,
+            )
+            .unwrap();
+        let connection = selection.connection(&context, seed, key).unwrap();
+        assert_eq!(connection.effective.scope, ValueId([42; 32]));
+        let replayed = selection
+            .request(&connection, &typed, &HeaderMap::new(), seed, key)
+            .unwrap();
+        assert_eq!(replayed.effective.scope, scope_tag(1));
+        // A different site still has its own exact flow and captured header tuple.
+        assert_eq!(replay(&database, &link, i).unwrap().1, scope_tag(2));
+    }
+}

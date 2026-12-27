@@ -5,7 +5,10 @@
 
 use crate::utils::terminal::display_text;
 use rama::{
-    http::proto::{h2::frame::SettingId as H2SettingId, h3::SettingId as H3SettingId},
+    http::proto::{
+        h2::{ext::ReceivedHeadersPriority, frame::SettingId as H2SettingId},
+        h3::SettingId as H3SettingId,
+    },
     quic::proto::transport_parameters::TransportParameterId,
     tls::{
         CertificateCompressionAlgorithm, CipherSuite, CompressionAlgorithm, ECPointFormat,
@@ -239,6 +242,30 @@ fn pseudo_headers(lines: &mut Lines, capture: &PseudoHeaderCapture, indent: usiz
         spans.push(Span::styled(field.name.as_str(), KEY));
     }
     lines.push(indent, spans);
+    if let Some(priority) = capture.h2_priority {
+        let value = match priority {
+            ReceivedHeadersPriority::OmittedAfterOptOut => "omitted after opt-out".to_owned(),
+            ReceivedHeadersPriority::Omitted => "omitted".to_owned(),
+            ReceivedHeadersPriority::Signaled {
+                weight,
+                exclusive,
+                dependency,
+                after_opt_out,
+            } => {
+                format!(
+                    "weight {}, exclusive {exclusive}, parent {dependency:?}, after opt-out {after_opt_out}",
+                    u16::from(weight) + 1
+                )
+            }
+        };
+        lines.push(
+            indent,
+            [
+                Span::styled("HEADERS priority ", DIM),
+                Span::styled(value, KEY),
+            ],
+        );
+    }
 }
 
 fn tls(lines: &mut Lines, capture: &TlsCapture, indent: usize) {

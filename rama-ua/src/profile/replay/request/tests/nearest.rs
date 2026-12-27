@@ -211,6 +211,7 @@ fn static_get_capture() -> RequestSelection {
     )
     .unwrap();
     let pseudo = PseudoHeaderCapture {
+        h2_priority: None,
         completeness: ProfileCaptureCompleteness::Complete,
         version: Version::HTTP_3,
         fields: [

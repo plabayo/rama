@@ -35,7 +35,7 @@ impl OrderNamespace {
         }
     }
 
-    fn from_tag(tag: u8) -> Result<Self, ProfileDataError> {
+    pub(in crate::profile) fn from_tag(tag: u8) -> Result<Self, ProfileDataError> {
         match tag {
             0 => Ok(Self::QuicParameter),
             1 => Ok(Self::Http3Setting),

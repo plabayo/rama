@@ -98,6 +98,12 @@ const MAXIMUM_FETCH_CONTEXT_BYTES: usize = kib(16);
 /// versions the profile captured for that kind of request. Ordinary requests, CONNECT
 /// tunnels and WebSocket handshakes each use their own captured versions.
 ///
+/// HTTP/2 HEADERS priority follows the captured request class. An unknown
+/// class or a profile without evidence omits the prefix. A caller-supplied
+/// [`HeadersPriority`](rama_http::proto::h2::ext::HeadersPriority) wins.
+/// Replay respects a server opt-out unless the capture shows a prefix after
+/// the client acknowledged that setting.
+///
 /// A closest capture replays with the caller's own request context, as those fields
 /// describe the request rather than the browser. The caller's `Sec-Fetch-*` fields
 /// replace the captured ones, and so do its `Accept`, `Priority` and
@@ -750,6 +756,9 @@ fn replay_request<Body>(
         if replayed.send_alt_used {
             req.extensions().insert(SendAltUsed::new());
         }
+    }
+    if let Some(priority) = replayed.h2_priority {
+        req.extensions().get_ref_or_insert(|| priority);
     }
     if let Some(pseudo_headers) = replayed.pseudo_headers {
         req.extensions().insert(pseudo_headers);

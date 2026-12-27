@@ -52,6 +52,7 @@ fn pseudo(index: u64, reverse: bool) -> CanonicalValue {
         fields.reverse();
     }
     PseudoHeaderCapture {
+        h2_priority: None,
         completeness: ProfileCaptureCompleteness::Complete,
         version: Version::HTTP_3,
         fields: fields.into(),

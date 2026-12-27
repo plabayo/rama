@@ -109,3 +109,9 @@ def run(command, environment=None, *, timeout=300):
                 print(f"PostgreSQL fixture cleanup failed: {cleanup_error}", file=sys.stderr)
                 if not failed:
                     raise RuntimeError("PostgreSQL fixture cleanup failed") from cleanup_error
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("usage: native_postgres.py COMMAND [ARG ...]")
+    sys.exit(run(sys.argv[1:]))

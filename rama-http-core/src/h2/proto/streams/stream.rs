@@ -1,5 +1,6 @@
 use crate::h2::Reason;
 
+use super::headers_priority::PriorityState;
 use super::*;
 
 use rama_core::extensions::Extensions;
@@ -34,6 +35,9 @@ pub(super) struct Stream {
     /// Set to `true` while a local stream is counted in the connection's
     /// [`LocalStreams`](super::counts::LocalStreams), from creation until it closes.
     pub is_live_local: bool,
+
+    /// Pending request priority or its live dependency index key.
+    pub headers_priority: Option<PriorityState>,
 
     /// Number of outstanding handles pointing to this stream
     pub ref_count: usize,
@@ -263,6 +267,7 @@ impl Stream {
             ref_count: 0,
             is_counted: false,
             is_live_local: false,
+            headers_priority: None,
 
             // ===== Fields related to sending =====
             next_pending_send: None,

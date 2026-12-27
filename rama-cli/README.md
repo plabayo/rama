@@ -86,9 +86,9 @@ or a placeholder such as `{package}` to find matching profiles.
 
 Without a path, `rama ua view` reads `RAMA_FP_DATABASE_URL`, as does
 `rama ua export --output profiles.json`. Both read public observations from the
-last 14 UTC day buckets by default; `--days` changes the window and `--authorized`
-selects the authorized partition. Export validates every profile before publishing
-the file; `--replace` permits replacing an existing destination.
+last 30 UTC days by default, including today. Use `--days` to shorten the window
+and `--authorized` to select the authorized partition. Export validates every
+profile before publishing the file. Use `--replace` to overwrite an existing file.
 
 `--embed` writes the precompiled profile set that rama-ua embeds: the profiles
 are analyzed at export time, so loading only decompresses and decodes them

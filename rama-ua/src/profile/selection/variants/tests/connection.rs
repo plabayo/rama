@@ -1356,3 +1356,51 @@ fn derived_connection_draw_keeps_the_matching_ordinary_extension_rule() {
         );
     }
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn recaptured_resumption_does_not_displace_the_full_handshake() {
+    let full = alpn_connection(&[]);
+    let resumed = ordinary_connection(
+        TlsCapture {
+            completeness: ProfileCaptureCompleteness::Complete,
+            transport: TlsCaptureTransport::Tcp,
+            protocol_version: 771,
+            ciphers: Box::new([4865]),
+            compression: Box::new([0]),
+            extensions: Box::new([TlsCapturedExtension {
+                id: 41,
+                value: TlsCapturedExtensionValue::PreSharedKeys {
+                    identities: Box::new([32]),
+                    binders: Box::new([32]),
+                },
+            }]),
+        }
+        .canonical(TlsCaptureLimits::default())
+        .unwrap(),
+    );
+    let mut profile = ech_profile(
+        "mixed",
+        vec![
+            (vec![full], ConnectionContext::default()),
+            (vec![resumed], ConnectionContext::default()),
+        ],
+    );
+    let analysis = Arc::make_mut(profile.captured.as_mut().unwrap());
+    analysis.scopes[0].context.revision = 1;
+    analysis.scopes[1].context.revision = 2;
+    let database = [profile].into_iter().collect();
+    let selected = ech_select(&database, None).unwrap();
+    let mut draws = BTreeSet::new();
+    for byte in 0..64 {
+        let connection = selected
+            .connection(
+                &ConnectionContext::default(),
+                ProfileSeed([byte; 32]),
+                DrawKey([byte; 32]),
+            )
+            .unwrap();
+        draws.insert(connection.effective.scope);
+    }
+    assert_eq!(draws, BTreeSet::from([ValueId([1; 32]), ValueId([2; 32])]));
+}

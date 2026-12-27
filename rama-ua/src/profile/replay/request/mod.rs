@@ -12,7 +12,12 @@ use rama_http::{
     },
     headers::{HeaderEncode as _, SecWebSocketKey},
     proto::{
-        h2::{PseudoHeader, PseudoHeaderOrder},
+        h2::{
+            PseudoHeader, PseudoHeaderOrder,
+            ext::{
+                HeadersDependency, HeadersPriority, ObservedDependency, ReceivedHeadersPriority,
+            },
+        },
         h3::{
             observation::ObservedFieldRepresentation,
             qpack::{
@@ -125,6 +130,8 @@ pub enum ProfilePreservationDifference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum LoweredProfileItem {
+    /// Conflicting or unsupported HTTP/2 parent choices fall back to the root.
+    H2HeadersDependency,
     /// SNI presence follows the effective policy and destination identity.
     TlsServerNamePresence,
     /// The caller's explicit ALPN offer was retained.
@@ -257,6 +264,9 @@ impl ProfilePreservationReport {
 pub struct ReplayedRequestProfile {
     pub headers: Option<HeaderMap>,
     pub pseudo_headers: Option<PseudoHeaderOrder>,
+    /// Observed prefix for this request class. A different Fetch mode or
+    /// destination can represent an entirely different priority band.
+    pub h2_priority: Option<HeadersPriority>,
     /// A section-local QPACK Base rule derived from available field metadata.
     pub qpack_base: Option<FieldSectionBase>,
     /// Native field choices matched to the final emitted occurrences.
@@ -412,27 +422,28 @@ impl RequestSelection {
             }
         };
         let mut report = ProfilePreservationReport::default();
-        let (caller_context, method_bound): (&[HeaderName], bool) = match self.effective.flow_match
-        {
-            FlowMatch::Exact => (&[], true),
-            FlowMatch::Nearest {
-                other_destination,
-                other_method,
-            } => {
-                report.push(ProfilePreservationDifference::LoweredProfileItem {
-                    item: LoweredProfileItem::NearestFlow,
-                });
-                // Without Fetch metadata the caller leaves the request context to the capture.
-                let fields = match (caller_fetch, other_destination) {
-                    (false, _) => &[][..],
-                    (true, false) => &REQUEST_CONTEXT_FIELDS[..FETCH_METADATA_FIELDS],
-                    (true, true) => &REQUEST_CONTEXT_FIELDS[..],
-                };
-                (fields, !other_method)
-            }
-        };
+        let (caller_context, method_bound, same_class): (&[HeaderName], bool, bool) =
+            match self.effective.flow_match {
+                FlowMatch::Exact => (&[], true, true),
+                FlowMatch::Nearest {
+                    other_destination,
+                    other_method,
+                } => {
+                    report.push(ProfilePreservationDifference::LoweredProfileItem {
+                        item: LoweredProfileItem::NearestFlow,
+                    });
+                    // Without Fetch metadata the caller leaves the request context to the capture.
+                    let fields = match (caller_fetch, other_destination) {
+                        (false, _) => &[][..],
+                        (true, false) => &REQUEST_CONTEXT_FIELDS[..FETCH_METADATA_FIELDS],
+                        (true, true) => &REQUEST_CONTEXT_FIELDS[..],
+                    };
+                    (fields, !other_method, caller_fetch && !other_destination)
+                }
+            };
         let mut headers = None;
         let mut pseudo_headers = None;
+        let mut h2_priority = None;
         let mut qpack_base = None;
         let mut qpack_headers = None;
         let mut initial_regular_fields = None;
@@ -566,6 +577,39 @@ impl RequestSelection {
                             }
                         }
                     }
+                    if same_class
+                        && let Some(ReceivedHeadersPriority::Signaled {
+                            weight,
+                            exclusive,
+                            dependency,
+                            after_opt_out,
+                        }) = captured.h2_priority
+                    {
+                        let (rule, send_when_peer_disabled) = self
+                            .effective
+                            .plan
+                            .as_ref()
+                            .and_then(|p| p.priority_policy())
+                            .unwrap_or((dependency, after_opt_out));
+                        let dependency = match rule {
+                            ObservedDependency::ByWeight => HeadersDependency::ByWeight,
+                            ObservedDependency::Root | ObservedDependency::Unresolved => {
+                                HeadersDependency::Root
+                            }
+                            ObservedDependency::Other => {
+                                report.push(ProfilePreservationDifference::LoweredProfileItem {
+                                    item: LoweredProfileItem::H2HeadersDependency,
+                                });
+                                HeadersDependency::Root
+                            }
+                        };
+                        let mut priority = HeadersPriority::new(weight, exclusive, dependency);
+                        // Preserve the actual prefix even if the client's own
+                        // settings advertise that it does not use priority.
+                        priority.send_when_locally_disabled = true;
+                        priority.send_when_peer_disabled = send_when_peer_disabled;
+                        h2_priority = Some(priority);
+                    }
                     pseudo_headers = Some(captured.fields.iter().map(|field| field.name).collect());
                 }
                 PlannedSlot::RuntimeMetadata => {}
@@ -582,6 +626,7 @@ impl RequestSelection {
         Ok(ReplayedRequestProfile {
             headers,
             pseudo_headers,
+            h2_priority,
             qpack_base,
             qpack_headers,
             send_alt_used,

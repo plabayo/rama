@@ -53,6 +53,7 @@ fn initial_recipe() -> (
     )
     .unwrap();
     let pseudo = PseudoHeaderCapture {
+        h2_priority: None,
         completeness: ProfileCaptureCompleteness::Complete,
         version: Version::HTTP_3,
         fields: [

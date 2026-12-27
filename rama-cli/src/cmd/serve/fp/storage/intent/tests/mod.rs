@@ -27,6 +27,9 @@ use rama::{
         header::COOKIE,
         proto::h2::{
             PseudoHeader, PseudoHeaderOrder,
+            ext::{
+                HeadersDependency, HeadersPriority, ObservedDependency, ReceivedHeadersPriority,
+            },
             frame::{EarlyFrameStreamContext, Head, Kind, Settings, StreamId},
         },
         server::HttpServer,
@@ -44,6 +47,7 @@ use rama::{
         capture::{
             headers::{HeaderCapture, HeaderCapturePolicy, HeaderValueSource, RequestBinding},
             joint::{CaptureLevel, CapturedSlotKind},
+            pseudo_headers::PseudoHeaderCapture,
         },
         evidence::transaction::{IngestionAttempt, IngestionBatchLimits},
     },
@@ -904,13 +908,24 @@ async fn wire_reports(version: Version) -> (CollectionQueue, CollectionReceiver)
         .with_default_connection_pool()
         .build_client();
     tokio::time::timeout(Duration::from_secs(10), async {
-        for path in ["/report", "/report", "/assets/style.css"] {
+        for (i, path) in ["/report", "/report", "/assets/style.css"]
+            .into_iter()
+            .enumerate()
+        {
             let request = Request::builder()
                 .uri(format!("https://localhost{path}"))
                 .version(version)
                 .header(USER_AGENT, "synthetic-wire-client/1")
                 .body(Body::empty())
                 .unwrap();
+            // The second report is outside the connection's early frame capture.
+            if version == Version::HTTP_2 && i == 1 {
+                request.extensions().insert(HeadersPriority::new(
+                    219,
+                    true,
+                    HeadersDependency::Root,
+                ));
+            }
             let response = client.serve(request).await.unwrap();
             assert_eq!(response.version(), version);
         }
@@ -976,6 +991,7 @@ async fn real_h1_h2_connections_keep_one_tls_tuple_and_one_tuple_per_report() {
                 .any(|slot| slot.kind == CapturedSlotKind::Http2EarlyFrames),
             version == Version::HTTP_2
         );
+        let mut priorities = Vec::new();
         for (_, request) in records
             .iter()
             .filter(|(_, value)| matches!(value.joint.level, CaptureLevel::Request))
@@ -983,13 +999,33 @@ async fn real_h1_h2_connections_keep_one_tls_tuple_and_one_tuple_per_report() {
             assert!(
                 matches!(&request.flow, Some(FlowKey::Http { version: observed, .. }) if *observed==version)
             );
+            let pseudo = request
+                .joint
+                .slots
+                .iter()
+                .find(|slot| slot.kind == CapturedSlotKind::PseudoHeaders);
+            assert_eq!(pseudo.is_some(), version == Version::HTTP_2);
+            if let Some(slot) = pseudo {
+                let capture = PseudoHeaderCapture::from_canonical(
+                    &slot.value,
+                    HeaderCapturePolicy::default().bytes,
+                )
+                .unwrap();
+                priorities.push(capture.h2_priority);
+            }
+        }
+        if version == Version::HTTP_2 {
             assert_eq!(
-                request
-                    .joint
-                    .slots
-                    .iter()
-                    .any(|slot| slot.kind == CapturedSlotKind::PseudoHeaders),
-                version == Version::HTTP_2
+                priorities,
+                [
+                    Some(ReceivedHeadersPriority::Omitted),
+                    Some(ReceivedHeadersPriority::Signaled {
+                        weight: 219,
+                        exclusive: true,
+                        dependency: ObservedDependency::Unresolved,
+                        after_opt_out: false,
+                    }),
+                ]
             );
         }
         assert_eq!(queue.counts().confirmed, 3);

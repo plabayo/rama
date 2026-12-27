@@ -6,7 +6,9 @@ mod reserved_slots;
 
 use std::collections::BTreeSet;
 
-pub use normalize::{NormalizedProfileEvidence, normalize_profile_evidence, normalized_scope_id};
+pub use normalize::{
+    NormalizedProfileEvidence, normalize_profile_evidence, normalized_flow_id, normalized_scope_id,
+};
 
 use crate::profile::capture::joint::normalize_stored_structure;
 

@@ -3,6 +3,7 @@
     reason = "many `&mut self` methods keep API symmetry and locking-position semantics that the `&self` form would lose"
 )]
 
+use super::headers_priority::PriorityState;
 use super::recv::{DataFrameAccounting, RecvHeaderBlockError};
 use super::store::{self, Entry, Resolve, Store};
 use super::{
@@ -21,9 +22,9 @@ use rama_http::proto::RequestHeaders;
 use rama_http::proto::h2::frame::EarlyFrameStreamContext;
 use rama_http_types::conn::HttpOrigin;
 use rama_http_types::proto::ext::Protocol;
-use rama_http_types::proto::h2::PseudoHeaderOrder;
 use rama_http_types::proto::h2::alt_svc::AltSvcObserverExtension;
 use rama_http_types::proto::h2::frame::{self, Frame, Reason, Settings};
+use rama_http_types::proto::h2::{PseudoHeaderOrder, ext::HeadersPriority};
 use rama_http_types::{HeaderMap, Request, Response};
 use rama_net::conn::{ConnectionHealthWatcher, MaxConcurrency};
 use rama_net::extensions::StreamMultiplexed;
@@ -416,6 +417,9 @@ where
         let mut me = self.inner.lock();
 
         me.early_frame_ctx.record_settings_frame(ack);
+        if frame.config.no_rfc7540_priorities == Some(1) {
+            me.counts.headers_priority.acknowledge_opt_out();
+        }
 
         let me = &mut *me;
 
@@ -431,7 +435,11 @@ where
         use super::stream::ContentLength;
         use rama_http_types::Method;
 
-        let protocol = request.extensions().get_ref::<Protocol>().cloned();
+        let (protocol, priority) = request
+            .extensions()
+            .get_many_ref::<(Protocol, HeadersPriority)>();
+        let protocol = protocol.cloned();
+        let priority = priority.copied();
 
         // TODO: There is a hazard with assigning a stream ID before the
         // prioritize layer. If prioritization reorders new streams, this
@@ -493,7 +501,6 @@ where
             protocol,
             end_of_stream,
             me.headers_pseudo_order.clone(),
-            None,
         )?;
         // The fields the frame sends, shared rather than copied.
         req_ext.insert(RequestHeaders::from(headers.share_fields()));
@@ -511,6 +518,7 @@ where
         // Refine the connection snapshot to this HTTP/2 stream, including
         // stream-specific metadata that was unavailable to the outer layers.
         req_ext.insert(Egress(stream.extensions.clone()));
+        stream.headers_priority = priority.map(PriorityState::Pending);
         stream.req_extensions = Some(req_ext);
         stream.alt_svc_origin = alt_svc_origin;
 
@@ -648,6 +656,7 @@ impl<B> DynStreams<'_, B> {
     pub(crate) fn recv_priority(&mut self, frame: &frame::Priority) -> Result<(), Error> {
         let mut me = self.inner.lock();
         me.early_frame_ctx.record_priority_frame(frame);
+        me.counts.headers_priority.reprioritized();
         Ok(())
     }
 
@@ -736,6 +745,9 @@ impl Inner {
             return Ok(RecvOutcome::Processed);
         }
 
+        // Before opening this request, include IDs refused by the concurrency
+        // limit. A peer can still depend on a stream while its reset is in flight.
+        let next_expected = self.actions.recv.next_stream_id().unwrap_or(StreamId::MAX);
         let key = match self.store.find_entry(id) {
             Entry::Occupied(e) => e.key(),
             Entry::Vacant(e) => {
@@ -802,7 +814,7 @@ impl Inner {
 
             let res = if stream.state.is_recv_headers() {
                 let request_ended = frame.is_end_stream();
-                let refusal = match actions.recv.recv_headers(frame, stream, counts) {
+                let refusal = match actions.recv.recv_headers(frame, stream, counts, next_expected) {
                     Ok(()) => Ok(()),
                     Err(RecvHeaderBlockError::State(Error::Reset(
                         id,

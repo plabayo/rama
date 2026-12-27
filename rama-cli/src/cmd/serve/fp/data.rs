@@ -11,10 +11,7 @@ use rama::{
     http::{
         self, HeaderMap,
         conn::LocalH2Settings,
-        core::{
-            h2::frame::EarlyFrameCapture,
-            h3::observation::{FirstRequestObservation, H3Observer},
-        },
+        core::h3::observation::{FirstRequestObservation, H3Observer},
         fingerprint::{AkamaiH2, Ja4H},
         headers::{HeaderMapExt as _, SecFetchMode, SecPurpose},
         proto::{
@@ -336,10 +333,7 @@ pub(super) async fn get_http_info_and_capture(
     let h2_settings = match http_version {
         http::Version::HTTP_2 => Some(H2Report {
             local_settings: ext.get_arc(),
-            client: Http2Settings {
-                http_pseudo_headers: ext.get_ref::<PseudoHeaderOrder>().cloned(),
-                early_frames: ext.get_ref::<EarlyFrameCapture>().cloned(),
-            },
+            client: Http2Settings::capture(ext),
         }),
         _ => None,
     };

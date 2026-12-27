@@ -22,6 +22,48 @@ mod grease;
 mod representative;
 pub(in crate::profile) mod structure;
 
+/// What a captured ClientHello's ALPN offer lets its connection negotiate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::profile) enum AlpnOffer {
+    /// Exactly `http/1.1`.
+    Http1Only,
+    /// `h2`, beside anything else.
+    Http2,
+    /// No ALPN, or protocols that leave HTTP/2 out without being the `http/1.1`-only offer.
+    #[default]
+    Other,
+}
+
+impl AlpnOffer {
+    // A capture holds at most one extension of a type.
+    pub(in crate::profile) fn of(tls: &TlsCapture) -> Self {
+        let protocols = tls
+            .extensions
+            .iter()
+            .find(|extension| {
+                extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
+            })
+            .map(|extension| &extension.value);
+        match protocols {
+            Some(TlsCapturedExtensionValue::Protocols(protocols)) => {
+                if protocols
+                    .iter()
+                    .any(|protocol| protocol.as_ref() == ApplicationProtocol::HTTP_2.as_bytes())
+                {
+                    Self::Http2
+                } else if protocols.len() == 1
+                    && protocols[0].as_ref() == ApplicationProtocol::HTTP_11.as_bytes()
+                {
+                    Self::Http1Only
+                } else {
+                    Self::Other
+                }
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TlsCaptureTransport {
     Tcp,

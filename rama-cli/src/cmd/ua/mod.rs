@@ -15,7 +15,10 @@ mod view;
 
 use rama::{
     error::BoxError,
-    ua::{UserAgent, profile::format::archive::ProfileArchiveLimits},
+    ua::{
+        UserAgent,
+        profile::{evidence::ingestion::RetentionWindow, format::archive::ProfileArchiveLimits},
+    },
 };
 
 #[derive(Debug, Args)]
@@ -51,7 +54,7 @@ pub(crate) struct ExportProfilesCommand {
     #[arg(long)]
     pub output: PathBuf,
     /// Number of UTC day buckets, including the current partial day.
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = RetentionWindow::default().days)]
     pub days: u32,
     /// Export the authorized partition instead of public observations.
     #[arg(long)]
@@ -158,6 +161,27 @@ pub async fn run(command: UaCommand) -> Result<(), BoxError> {
         UaSubcommand::Export(command) => export_counted_profiles(command).await,
         UaSubcommand::Compact(command) => {
             tokio::task::spawn_blocking(move || compact_profile_archive(&command)).await?
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_commands_use_the_retention_window_unless_overridden() {
+        for args in [
+            &["ua", "view"][..],
+            &["ua", "export", "--output", "profiles.json"],
+        ] {
+            for (extra, expected) in [(&[][..], 30), (&["--days", "7"][..], 7)] {
+                let matches = UaCommand::augment_args(clap::Command::new("ua"))
+                    .try_get_matches_from(args.iter().chain(extra))
+                    .unwrap();
+                let (_, command) = matches.subcommand().unwrap();
+                assert_eq!(command.get_one::<u32>("days"), Some(&expected));
+            }
         }
     }
 }

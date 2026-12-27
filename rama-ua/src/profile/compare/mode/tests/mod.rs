@@ -270,6 +270,7 @@ fn single_version_tcp_replay_requires_the_exact_narrowed_offer() {
     let policy = CaptureComparisonPolicy {
         mode: ComparisonMode::NativeReplay,
         tcp_alpn: Some(b"http/1.1"),
+        legacy_h2: false,
     };
     let check = |observed| {
         compare_retained_captures(

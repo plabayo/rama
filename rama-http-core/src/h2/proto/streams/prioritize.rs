@@ -924,7 +924,12 @@ impl Prioritize {
                             }
                             Frame::PushPromise(pp)
                         }
-                        Some(Frame::Headers(frame)) => Frame::Headers(frame),
+                        Some(Frame::Headers(mut frame)) => {
+                            if stream.headers_priority.is_some() {
+                                counts.headers_priority.prepare(&mut stream, &mut frame);
+                            }
+                            Frame::Headers(frame)
+                        }
                         Some(Frame::Priority(frame)) => frame.into(),
                         Some(Frame::AltSvc(frame)) => frame.into(),
                         Some(Frame::Settings(frame)) => frame.into(),

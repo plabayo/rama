@@ -210,6 +210,12 @@ impl EarlyFrameStreamContext {
         }
     }
 
+    /// Whether this connection captures received HTTP/2 observations.
+    #[must_use]
+    pub fn is_recorder(&self) -> bool {
+        matches!(self.kind, EarlyFrameKind::Recorder(_))
+    }
+
     /// Does nothing in case the ctx is not a recorder.
     pub fn freeze_recorder(&mut self) -> Option<EarlyFrameCapture> {
         if let EarlyFrameKind::Recorder(ref mut recorder) = self.kind {

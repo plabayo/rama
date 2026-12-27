@@ -160,7 +160,7 @@ impl ProfileKey {
 }
 
 /// Unknown context is distinct from an observed fresh or resumed connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ResumptionContext {
     #[default]
     Unknown,
@@ -168,14 +168,14 @@ pub enum ResumptionContext {
     Resumed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConnectionIpFamily {
     V4,
     V6,
 }
 
 /// The transport a request travelled on; TLS and QUIC are recorded independently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Transport {
     /// Cleartext TCP.
     Tcp,
@@ -187,7 +187,9 @@ pub enum Transport {
     Quic,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Extension)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Extension,
+)]
 #[extension(tags(ua))]
 pub struct ConnectionContext {
     /// Whether the connection was observed as fresh or resumed; unknown when not observed.

@@ -31,6 +31,7 @@ fn context_with_dynamic(
     let pseudo = CapturedSlot {
         kind: CapturedSlotKind::PseudoHeaders,
         value: PseudoHeaderCapture {
+            h2_priority: None,
             completeness: ProfileCaptureCompleteness::Complete,
             version: Version::HTTP_3,
             fields: [

@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use rama_http::{
     HeaderName, Version,
     header::{ALT_USED, COOKIE},
+    proto::h2::ext::{ObservedDependency, ReceivedHeadersPriority},
 };
 #[cfg(feature = "tls")]
 use rama_tls::ExtensionId;
@@ -28,8 +29,8 @@ use crate::profile::{
     capture::{
         joint::{CapturedSlot, JointCapture, JointCaptureLimits},
         tls::{
-            TlsCapture, TlsCaptureLimits, TlsCaptureTransport, TlsCapturedExtensionValue,
-            structure::sorted_trust_anchors,
+            AlpnOffer, TlsCapture, TlsCaptureLimits, TlsCaptureTransport,
+            TlsCapturedExtensionValue, structure::sorted_trust_anchors,
         },
     },
     format::canonical::ValueId,
@@ -77,6 +78,7 @@ struct ConnectionModes {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ConnectionShape {
+    resumes: bool,
     ordinary: bool,
     paired: bool,
     #[cfg(feature = "tls")]
@@ -85,45 +87,6 @@ struct ConnectionShape {
     grease: bool,
     #[cfg(feature = "tls")]
     alpn: AlpnOffer,
-}
-
-/// What a captured ClientHello's ALPN offer lets its connection negotiate.
-#[cfg(feature = "tls")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum AlpnOffer {
-    /// Exactly `http/1.1`.
-    Http1Only,
-    /// `h2`, beside anything else.
-    Http2,
-    /// No ALPN, or protocols that leave HTTP/2 out without being the `http/1.1`-only offer.
-    #[default]
-    Other,
-}
-
-#[cfg(feature = "tls")]
-impl AlpnOffer {
-    // A capture holds at most one extension of a type.
-    fn of(tls: &TlsCapture) -> Self {
-        let protocols = tls
-            .extensions
-            .iter()
-            .find(|extension| {
-                extension.id == u16::from(ExtensionId::APPLICATION_LAYER_PROTOCOL_NEGOTIATION)
-            })
-            .map(|extension| &extension.value);
-        match protocols {
-            Some(TlsCapturedExtensionValue::Protocols(protocols)) => {
-                if protocols.iter().any(|protocol| protocol.as_ref() == b"h2") {
-                    Self::Http2
-                } else if protocols.len() == 1 && protocols[0].as_ref() == b"http/1.1" {
-                    Self::Http1Only
-                } else {
-                    Self::Other
-                }
-            }
-            _ => Self::Other,
-        }
-    }
 }
 
 /// Decoded ClientHellos of one connection scope variant.
@@ -180,8 +143,10 @@ fn classify_connections(analysis: &AnalyzedProfile) -> ConnectionModes {
                     matches!(extension.value, TlsCapturedExtensionValue::EchInner)
                 });
                 let paired = inner && hellos.outer.is_some();
+                let resumes = tls.resumes_session();
                 let wire = hellos.outer.unwrap_or(tls);
                 Ok(ConnectionShape {
+                    resumes,
                     ordinary: !inner,
                     paired,
                     alpn: AlpnOffer::of(&wire),
@@ -458,9 +423,39 @@ fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     }
 }
 
+/// Only requests after the SETTINGS acknowledgment can establish how
+/// the client responds to a peer opt-out. Conflicting evidence falls back
+/// to the negotiated behavior.
+#[derive(Debug, Default)]
+struct PriorityEvidence {
+    dependency: ObservedDependency,
+    signaled_after_opt_out: bool,
+    omitted_after_opt_out: bool,
+}
+
+impl PriorityEvidence {
+    fn observe(&mut self, plan: &RequestReplayPlan) {
+        match plan.observed_priority() {
+            Some(ReceivedHeadersPriority::Signaled {
+                dependency,
+                after_opt_out,
+                ..
+            }) => {
+                self.dependency = self.dependency.merge(dependency);
+                self.signaled_after_opt_out |= after_opt_out;
+            }
+            Some(ReceivedHeadersPriority::OmittedAfterOptOut) => self.omitted_after_opt_out = true,
+            _ => (),
+        }
+    }
+}
+
 /// Every request variant of a profile by scope and variant, and the fields their plans share.
 #[derive(Debug)]
 struct DecodedRequests {
+    // A sequential root says nothing about overlap. Use positive evidence
+    // from the same profile to let those requests participate as parents.
+    priority: PriorityEvidence,
     scopes: Box<[Box<[Result<DecodedRequest, ProfileDataError>]>]>,
     fields: FieldTable,
 }
@@ -487,6 +482,14 @@ pub(crate) struct RequestPlanRef {
 }
 
 impl RequestPlanRef {
+    pub(crate) fn priority_policy(&self) -> Option<(ObservedDependency, bool)> {
+        let priority = &self.cache.decoded.get()?.priority;
+        Some((
+            priority.dependency,
+            priority.signaled_after_opt_out && !priority.omitted_after_opt_out,
+        ))
+    }
+
     pub(crate) fn resolve(&self) -> Option<(&RequestReplayPlan, &FieldTable)> {
         let decoded = self.cache.decoded.get()?;
         let request = decoded
@@ -535,8 +538,13 @@ impl RequestShapeCache {
             ConnectionShape {
                 ordinary: true,
                 paired: false,
+                resumes: false,
             }
         }
+    }
+
+    pub(super) fn resumes_session(&self, analysis: &AnalyzedProfile, index: usize) -> bool {
+        self.connection_mode(analysis, index).resumes
     }
 
     /// Whether the connection has ordinary-offer evidence.
@@ -650,6 +658,7 @@ impl RequestShapeCache {
     fn decoded(&self, analysis: &AnalyzedProfile) -> &DecodedRequests {
         self.decoded.get_or_init(|| {
             let mut fields = FieldTableBuilder::default();
+            let mut priority = PriorityEvidence::default();
             let scopes = analysis
                 .scopes
                 .iter()
@@ -666,6 +675,7 @@ impl RequestShapeCache {
                                     let (plan, table) = capture.plan().ok_or(
                                         ProfileDataError::Invalid("compact request capture"),
                                     )?;
+                                    priority.observe(plan);
                                     Ok(DecodedRequest {
                                         shape: request_shape(plan, |field| table.get(field)),
                                         plan: DecodedPlan::Compact(Arc::clone(capture)),
@@ -673,6 +683,7 @@ impl RequestShapeCache {
                                 }
                                 VariantValue::Canonical(value) => {
                                     let plan = RequestReplayPlan::decode(value, &mut fields)?;
+                                    priority.observe(&plan);
                                     Ok(DecodedRequest {
                                         shape: request_shape(&plan, |field| fields.get(field)),
                                         plan: DecodedPlan::Decoded(plan),
@@ -686,6 +697,7 @@ impl RequestShapeCache {
                 })
                 .collect();
             DecodedRequests {
+                priority,
                 scopes,
                 fields: fields.finish(),
             }

@@ -2592,6 +2592,12 @@ mod observation_tests {
                 let (request, _response) = connection.accept().await.unwrap().unwrap();
                 let capture = request.extensions().get_ref::<EarlyFrameCapture>();
                 assert_eq!(capture.is_some(), enabled);
+                use rama_http_types::proto::h2::ext::ReceivedHeadersPriority;
+                let priority = request.extensions().get_ref::<ReceivedHeadersPriority>();
+                assert_eq!(
+                    priority,
+                    enabled.then_some(&ReceivedHeadersPriority::Omitted)
+                );
                 if let Some(capture) = capture {
                     assert!(capture.is_complete());
                     assert!(capture.iter().any(|frame| matches!(frame, EarlyFrame::Settings(settings) if settings.observation.as_ref().is_some_and(|wire| wire.complete))));
