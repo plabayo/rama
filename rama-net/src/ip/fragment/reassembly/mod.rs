@@ -280,7 +280,7 @@ fn completed(bytes: &[u8]) -> Result<IpPacket<'_>, Error> {
         return Err(Error::Conflict);
     }
 
-    Ok(packet)
+    Ok(packet.mark_reassembled())
 }
 
 struct Incoming<'a> {
@@ -487,6 +487,10 @@ impl Reassembler {
     /// Duplicate comparison includes all headers. Mixed Not-ECT and ECN-capable
     /// markings discard the set. This conservative policy also covers mixtures
     /// without CE, which RFC 3168 §5.3 leaves unspecified.
+    ///
+    /// If passing a completed packet to a transport, restore provenance
+    /// with `IpPacket::parse(&bytes)?.mark_reassembled()`. [Self::dispatch]
+    /// does this automatically and reuses the output buffer.
     pub fn push(
         &mut self,
         scope: u64,

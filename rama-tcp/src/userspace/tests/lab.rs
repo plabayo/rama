@@ -1,8 +1,12 @@
 //! A deterministic test link. Every send stalls once and accepts only a
 //! single packet, even when the driver has queued several flows.
 
-use crate::userspace::{Handshake, Layout, Policy, Stack, wire::Flags};
+use crate::{
+    fingerprint::{FingerprintError, Ja4T, Ja4TS, P0f, TcpFingerprint},
+    userspace::{Handshake, Layout, Policy, Role, Stack, capture, wire::Flags},
+};
 use parking_lot::Mutex;
+use rama_core::extensions::{Extensions, ExtensionsRef, Ingress};
 use rama_net::ip::io::{
     PacketCapabilities, PacketIoError, PacketMetadata, PacketReceiver, PacketSender,
     memory::{MemoryPacketEndpoint, MemoryPacketSender, linked_pair},
@@ -179,6 +183,35 @@ async fn replay(v6: bool, alternate: bool) -> [Vec<Vec<u8>>; 2] {
     )
     .unwrap();
     let original = Handshake::extract(&server).unwrap().clone();
+    let outbound = Handshake::extract(&client).unwrap().local;
+    let wrapped = Extensions::new();
+    wrapped.insert(Ingress(server.extensions().clone()));
+    assert!(Handshake::extract(&wrapped).is_none());
+    assert_eq!(Ja4T::compute(&wrapped), Err(FingerprintError::Missing));
+    assert_eq!(
+        Ja4T::compute(server.extensions()),
+        Ja4T::compute_from_observation(&original.peer)
+    );
+    assert_eq!(
+        Ja4TS::compute(client.extensions()),
+        Ja4TS::compute_from_observation(&original.local)
+    );
+    assert_eq!(
+        Ja4T::compute(client.extensions()),
+        Err(FingerprintError::NotApplicable)
+    );
+    assert_eq!(
+        Ja4TS::compute(server.extensions()),
+        Err(FingerprintError::NotApplicable)
+    );
+    assert_eq!(
+        P0f::compute(server.extensions()).unwrap(),
+        P0f::compute_from_observation(&outbound).unwrap()
+    );
+    assert_eq!(
+        TcpFingerprint::compute(server.extensions()).unwrap(),
+        TcpFingerprint::compute_from_observation(&outbound).unwrap()
+    );
     assert_eq!(
         original.peer.options.bytes()[0],
         if alternate { 1 } else { 2 }
@@ -197,6 +230,19 @@ async fn replay(v6: bool, alternate: bool) -> [Vec<Vec<u8>>; 2] {
     ad.await.unwrap().unwrap();
     bd.await.unwrap().unwrap();
     let traces = [at.lock().clone(), bt.lock().clone()];
+    for (bytes, receiver, snapshot) in [
+        (&traces[0][0], Role::Passive, outbound),
+        (&traces[1][0], Role::Active, original.local),
+    ] {
+        let wire = capture::syn(bytes, receiver).unwrap();
+        assert_eq!(wire.header, snapshot.header);
+        assert_eq!(wire.options, snapshot.options);
+        assert_eq!(wire.hop_limit, snapshot.hop_limit);
+        assert_eq!(
+            TcpFingerprint::compute_from_observation(&wire).unwrap(),
+            TcpFingerprint::compute_from_observation(&snapshot).unwrap()
+        );
+    }
     for trace in &traces {
         for packet in trace {
             verify_checksum(packet)

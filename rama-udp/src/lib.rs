@@ -120,4 +120,5 @@ pub use socket::bind_udp_with_device;
 #[doc(inline)]
 pub use tokio_util::udp::UdpFramed;
 
+pub mod fingerprint;
 pub mod userspace;

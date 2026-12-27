@@ -21,3 +21,7 @@ Unsupported UNSAFE options and overlapping fragment sets are rejected.
 
 Kernel sockets use plain UDP. [RFC 6864 §4.3](../../rama-tcp/specifications/rfc6864.txt)
 governs ID reuse when IPv4 DF is clear.
+
+[Passive UDP fingerprints](../src/fingerprint/mod.rs) distinguish a zero IPv4
+checksum from missing ancillary evidence and use the RFC 9868 §§8–12
+receive walk for option order. See [comparison and vectors](../../rama-net/specifications/fingerprint/transport.md).

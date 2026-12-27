@@ -16,6 +16,8 @@ authors = { workspace = true }
 rust-version = { workspace = true }
 resolver = "3"
 exclude = [
+    # Uses workspace-only packet fixtures from rama-tcp and rama-udp.
+    "/benches/transport_fingerprint.rs",
     "/docs/**",
     "!/docs/index.html",
     "/ffi/**",
@@ -790,6 +792,11 @@ incremental = false
 [profile.bench]
 codegen-units = 1
 incremental = false
+
+[[bench]]
+name = "transport_fingerprint"
+harness = false
+required-features = ["tcp", "udp"]
 
 [[bench]]
 name = "socket_address"

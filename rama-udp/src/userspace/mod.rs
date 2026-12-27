@@ -62,6 +62,8 @@ use std::{
 
 pub mod capture;
 mod driver;
+#[cfg(test)]
+pub(crate) mod fixtures;
 mod fragment;
 mod identification;
 use identification::Identification;
@@ -72,7 +74,9 @@ mod socket;
 pub mod wire;
 pub use crate::owned::recv_owned_observed;
 pub use driver::Driver;
-pub use path::{Observation, ObservationSource, OptionReport, Path, PathSummary, Surplus};
+pub use path::{
+    Observation, ObservationSource, ObservedPath, OptionReport, Path, PathSummary, Surplus,
+};
 pub use socket::{SendReport, Sender, Socket, TransportOptions};
 
 #[cfg(test)]

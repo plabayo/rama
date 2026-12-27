@@ -1,6 +1,7 @@
 //! TCP option framing shared by received segments and outgoing templates.
 
 use super::{Error, Flags};
+use crate::userspace::Layout;
 use rama_core::bytes::Buf;
 use rama_utils::macros::enums::enum_builder;
 
@@ -26,16 +27,91 @@ enum_builder! {
     }
 }
 
+/// One option in wire order, without cookies, clock values or tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OptionShape {
+    /// Wire kind, including unknown values.
+    pub kind: OptionKind,
+    /// Length in bytes. EOL includes trailing padding.
+    pub len: usize,
+    /// Raw MSS or window scale for this occurrence.
+    pub value: Option<u16>,
+}
+
+/// A single, structurally checked TCP option in a [super::super::Layout].
+/// Numeric accessors preserve the wire values before negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpOption<'a>(&'a [u8]);
+
+impl<'a> TcpOption<'a> {
+    /// The complete option, including its kind and any length byte or EOL padding.
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// The wire kind, including unrecognized values.
+    pub fn kind(self) -> OptionKind {
+        OptionKind::from(self.0[0])
+    }
+
+    /// Advertised MSS, including a zero value that negotiation would ignore.
+    pub fn mss(self) -> Option<u16> {
+        (self.kind() == OptionKind::MaxSegmentSize).then(|| (&self.0[2..]).get_u16())
+    }
+
+    /// Raw shift count, even when it exceeds [super::MAX_WINDOW_SCALE].
+    pub fn window_scale(self) -> Option<u8> {
+        (self.kind() == OptionKind::WindowScale).then(|| self.0[2])
+    }
+
+    /// Sender timestamp (TSval) and echoed timestamp (TSecr) in host order.
+    pub fn timestamp(self) -> Option<(u32, u32)> {
+        (self.kind() == OptionKind::Timestamp).then(|| {
+            let mut values = &self.0[2..];
+            (values.get_u32(), values.get_u32())
+        })
+    }
+
+    /// All bytes after EOL, including nonzero padding.
+    pub fn padding(self) -> Option<&'a [u8]> {
+        (self.kind() == OptionKind::End).then(|| &self.0[1..])
+    }
+
+    /// Framing and advertised numeric settings suitable for comparing layouts.
+    pub fn shape(self) -> OptionShape {
+        OptionShape {
+            kind: self.kind(),
+            len: self.0.len(),
+            value: self.mss().or_else(|| self.window_scale().map(u16::from)),
+        }
+    }
+}
+
 /// Each item includes its kind and length bytes. EOL includes all padding.
 /// A framing error terminates iteration.
 #[derive(Debug, Clone)]
 pub struct Options<'a>(pub(in crate::userspace) &'a [u8]);
 
-impl<'a> Iterator for Options<'a> {
-    type Item = Result<&'a [u8], Error>;
+impl<'a> Options<'a> {
+    /// Decode the remaining options without applying negotiation rules.
+    /// Preserves the order and duplicates, including unknown options.
+    #[inline]
+    pub fn decoded(self) -> impl Iterator<Item = Result<TcpOption<'a>, Error>> {
+        self.map(|result| result.map(TcpOption))
+    }
+
+    // Layout checks the entire sequence on construction. Reuse framing
+    // without validating every known option length on each subsequent walk.
+    #[inline]
+    pub(in crate::userspace) fn from_layout(
+        layout: &'a Layout,
+    ) -> impl Iterator<Item = TcpOption<'a>> {
+        let mut options = Self(layout.bytes());
+        std::iter::from_fn(move || options.next_option(false)?.ok().map(TcpOption))
+    }
 
     #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_option(&mut self, validate: bool) -> Option<Result<&'a [u8], Error>> {
         let bytes = std::mem::take(&mut self.0);
         let kind = OptionKind::from(*bytes.first()?);
         let size = match kind {
@@ -45,9 +121,10 @@ impl<'a> Iterator for Options<'a> {
                 let Some(&len) = bytes.get(1) else {
                     return Some(Err(Error::Options));
                 };
-                if !kind.valid_len(len) {
+                if validate && !kind.valid_len(len) {
                     return Some(Err(Error::Options));
                 }
+                debug_assert!(kind.valid_len(len));
                 usize::from(len)
             }
         };
@@ -56,6 +133,15 @@ impl<'a> Iterator for Options<'a> {
         };
         self.0 = remaining;
         Some(Ok(option))
+    }
+}
+
+impl<'a> Iterator for Options<'a> {
+    type Item = Result<&'a [u8], Error>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_option(true)
     }
 }
 
@@ -79,7 +165,7 @@ pub(super) fn validate(flags: Flags, bytes: &[u8]) -> Result<(), Error> {
     // Check the default layouts without walking each option. Exact lengths
     // leave only the timestamp, MSS and scale values unconstrained by framing.
     match (bytes.len(), bytes) {
-        (0, _) | (12, [1, 1, 8, 10, ..]) => Ok(()),
+        (0, _) | (super::ALIGNED_TIMESTAMP_LEN, [1, 1, 8, 10, ..]) => Ok(()),
         (20, [2, 4, hi, lo, 4, 2, 8, 10, .., 1, 3, 3, _])
             if flags.contains(Flags::SYN) && (*hi | *lo) != 0 =>
         {

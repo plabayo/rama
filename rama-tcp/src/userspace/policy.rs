@@ -1,12 +1,16 @@
 //! Connection-scoped wire settings and immutable handshake observations.
 
-use super::wire::{self, Flags, Header, OptionKind, Options, Segment};
-use rama_core::{bytes::Buf, extensions::ExtensionsRef};
-use rama_net::ip::IpPacket;
+use super::capture::SavedSyn;
+use super::wire::{self, Flags, Header, OptionKind, Options, Segment, TcpOption};
+use rama_core::{
+    bytes::Buf,
+    extensions::{Extension, ExtensionsRef},
+};
+use rama_net::ip::{ETHERNET_MTU, IpPacket};
 use std::{net::SocketAddr, time::Duration};
 
 /// Exact option bytes, including alignment, EOL and padding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     bytes: [u8; wire::MAX_OPTIONS_LEN],
     len: u8,
@@ -43,7 +47,7 @@ impl Layout {
         for o in Options(bytes).flatten() {
             out.append_option(o);
             let invalid = match OptionKind::from(o[0]) {
-                OptionKind::WindowScale => o[2] > 14,
+                OptionKind::WindowScale => o[2] > wire::MAX_WINDOW_SCALE,
                 OptionKind::Sack => true, // Filled from live receive ranges.
                 OptionKind::End => o.iter().any(|b| *b != 0),
                 _ => false,
@@ -53,6 +57,12 @@ impl Layout {
             }
         }
         Ok(out)
+    }
+
+    /// Walk the original options without applying negotiation defaults.
+    #[inline]
+    pub fn iter_options(&self) -> impl Iterator<Item = TcpOption<'_>> {
+        Options::from_layout(self)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -65,6 +75,29 @@ impl Layout {
         let start = usize::from(self.len);
         self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
         self.len += bytes.len() as u8;
+    }
+
+    // Copy only the framing and the advertised numeric settings. The rest
+    // of the option stays zero in a fresh layout, including EOL padding.
+    #[inline]
+    pub(crate) fn append_option_shape(&mut self, option: TcpOption<'_>) {
+        let option = option.bytes();
+        let start = usize::from(self.len);
+        match OptionKind::from(option[0]) {
+            OptionKind::End => {}
+            OptionKind::NoOperation => self.bytes[start] = option[0],
+            OptionKind::MaxSegmentSize => {
+                self.bytes[start..start + 4].copy_from_slice(&option[..4])
+            }
+            OptionKind::WindowScale => self.bytes[start..start + 3].copy_from_slice(&option[..3]),
+            kind => {
+                self.bytes[start..start + 2].copy_from_slice(&option[..2]);
+                if kind == OptionKind::Timestamp {
+                    self.timestamp = self.len + 2;
+                }
+            }
+        }
+        self.len += option.len() as u8;
     }
 
     fn append_option(&mut self, option: &[u8]) {
@@ -210,21 +243,17 @@ pub struct Offer {
 impl Offer {
     pub(super) fn read(options: &[u8]) -> Self {
         let mut p = Self::default();
-        for o in Options(options).flatten() {
-            match OptionKind::from(o[0]) {
-                OptionKind::MaxSegmentSize => {
-                    let size = (&o[2..]).get_u16();
-                    if size != 0 {
-                        p.mss = Some(size);
-                    }
+        for option in Options(options).decoded().flatten() {
+            if let Some(size) = option.mss() {
+                if size != 0 {
+                    p.mss = Some(size);
                 }
-                OptionKind::WindowScale => p.scale = Some(o[2].min(14)),
-                OptionKind::SackPermitted => p.sack = true,
-                OptionKind::Timestamp => {
-                    let mut values = &o[2..];
-                    p.timestamp = Some((values.get_u32(), values.get_u32()));
-                }
-                _ => {}
+            } else if let Some(shift) = option.window_scale() {
+                p.scale = Some(shift.min(wire::MAX_WINDOW_SCALE));
+            } else if let Some(timestamp) = option.timestamp() {
+                p.timestamp = Some(timestamp);
+            } else if option.kind() == OptionKind::SackPermitted {
+                p.sack = true;
             }
         }
         p
@@ -336,7 +365,7 @@ impl Default for Policy {
             ack_delay: Duration::from_millis(20),
             timestamp_tick: Duration::from_millis(1),
             timestamp_offset: None,
-            mtu: 1500,
+            mtu: ETHERNET_MTU,
             reset_unknown: true,
             syn_ack_retries: 5,
             reset: PacketPolicy::default(),
@@ -453,11 +482,13 @@ pub struct Negotiated {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Opening role of the local endpoint, independent of packet direction.
 pub enum Role {
     Active,
     Passive,
 }
 
+/// Packet direction at the local endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Inbound,
@@ -470,30 +501,69 @@ pub struct Ipv4Evidence {
     pub dont_fragment: bool,
 }
 
-/// Handshake evidence. See [super::capture::SavedSyn] for checksum status. Role is always
-/// the local endpoint's role. Extension bytes are a bounded prefix.
+/// A received or emitted SYN or SYN-ACK. See [super::capture::SavedSyn]
+/// for the checksum status of a kernel capture.
+///
+/// The public fields are a snapshot. Editing them changes what consumers see
+/// without changing the connection or its negotiated settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Observation {
+    /// Whether local IP reassembly reconstructed the packet.
+    pub(super) ip_reassembled: bool,
+    /// Packet direction relative to the local endpoint.
     pub direction: Direction,
+    /// Entire IP packet in bytes, including IP and TCP headers.
     pub packet_len: usize,
+    /// TCP data bytes following the header and options.
     pub payload_len: usize,
+    /// Total IPv4 option or IPv6 extension length, even if only a prefix was saved.
     pub ip_options_len: usize,
-    pub(super) ip_options: [u8; 64],
+    pub(super) ip_options: [u8; Self::IP_OPTIONS_CAPACITY],
+    /// Local endpoint's opening role in either direction.
     pub role: Role,
+    /// Sender address and port in the packet.
     pub source: SocketAddr,
+    /// Receiver address and port in the packet.
     pub destination: SocketAddr,
+    /// Fixed TCP fields before negotiation.
     pub header: Header,
+    /// TCP options in wire order, including padding.
     pub options: Layout,
+    /// IPv4 TTL or IPv6 Hop Limit.
     pub hop_limit: u8,
+    /// DSCP and ECN bits in wire order.
     pub traffic_class: u8,
+    /// IPv6 flow label, including zero. Absent for IPv4.
     pub flow_label: Option<u32>,
+    /// IPv4 identification and fragmentation policy. Absent for IPv6.
     pub ipv4: Option<Ipv4Evidence>,
 }
 
 impl Observation {
+    /// Maximum IPv4 option or IPv6 extension bytes retained per handshake packet.
+    pub const IP_OPTIONS_CAPACITY: usize = 64;
+
+    /// Whether local IP reassembly reconstructed this opening packet.
+    pub fn is_reassembled(&self) -> bool {
+        self.ip_reassembled
+    }
+
+    /// Borrow the peer's opening packet on this connection, from a userspace
+    /// handshake or a saved kernel SYN. Inspect [super::capture::SavedSyn]
+    /// directly when the kernel capture's checksum verdict matters.
+    pub fn extract(input: &impl ExtensionsRef) -> Option<&Self> {
+        Handshake::extract(input).map(|h| &h.peer).or_else(|| {
+            input
+                .extensions()
+                .get_connection_ref::<SavedSyn>()
+                .map(|s| &s.observation)
+        })
+    }
+
+    /// Retained prefix. [Self::ip_options_len] gives the full length.
     pub fn ip_options_or_extensions(&self) -> &[u8] {
-        &self.ip_options[..self.ip_options_len.min(64)]
+        &self.ip_options[..self.ip_options_len.min(Self::IP_OPTIONS_CAPACITY)]
     }
 
     pub(super) fn capture(role: Role, packet: IpPacket<'_>, s: Segment<'_>) -> Self {
@@ -501,7 +571,7 @@ impl Observation {
         for option in s.iter_options().flatten() {
             options.append_option(option);
         }
-        let mut ip_options = [0; 64];
+        let mut ip_options = [0; Self::IP_OPTIONS_CAPACITY];
         let headers = match packet {
             IpPacket::V4(ip) => ip.options(),
             IpPacket::V6(ip) => {
@@ -509,9 +579,10 @@ impl Observation {
                 &ip.payload()[..extra]
             }
         };
-        let n = headers.len().min(64);
+        let n = headers.len().min(Self::IP_OPTIONS_CAPACITY);
         ip_options[..n].copy_from_slice(&headers[..n]);
         Self {
+            ip_reassembled: packet.is_reassembled(),
             direction: Direction::Inbound,
             packet_len: packet.as_bytes().len(),
             payload_len: s.payload.len(),
@@ -540,19 +611,31 @@ impl Observation {
 }
 
 /// Inbound peer evidence and the first outbound SYN, frozen at establishment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Extension)]
+#[extension(scope(connection))]
 #[non_exhaustive]
 pub struct Handshake {
+    /// Opening packet received from the remote endpoint.
     pub peer: Observation,
+    /// First SYN or SYN-ACK sent by this endpoint.
     pub local: Observation,
+    /// Local settings requested before the handshake.
     pub requested: Policy,
+    /// Settings in effect after processing the peer’s offer.
     pub negotiated: Negotiated,
 }
 
 impl Handshake {
+    /// Opening packet in the requested direction and the other side of the handshake.
+    pub fn observations(&self, direction: Direction) -> (&Observation, &Observation) {
+        match direction {
+            Direction::Inbound => (&self.peer, &self.local),
+            Direction::Outbound => (&self.local, &self.peer),
+        }
+    }
+
+    /// Borrow this connection’s handshake. Select a wrapped connection explicitly.
     pub fn extract(stream: &impl ExtensionsRef) -> Option<&Self> {
-        stream.extensions().get_ref::<Self>()
+        stream.extensions().get_connection_ref::<Self>()
     }
 }
-
-impl rama_core::extensions::Extension for Handshake {}

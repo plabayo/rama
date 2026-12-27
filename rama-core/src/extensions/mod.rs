@@ -600,6 +600,24 @@ impl Extensions {
         self.find::<T>().and_then(TypeErasedExtension::downcast_ref)
     }
 
+    /// Find a direct entry on this connection, including its stream and
+    /// request levels. Stop at [Self::fork_connection] even for flow-scoped
+    /// types and never descend into wrappers. For example, select the
+    /// [Ingress] wrapper itself without searching a nested [Egress].
+    #[must_use]
+    pub fn get_connection_ref<T: Extension>(&self) -> Option<&T> {
+        let mut level = self;
+        loop {
+            if let Some(value) = level.self_get_ref::<T>() {
+                return Some(value);
+            }
+            if level.is_connection_boundary() {
+                return None;
+            }
+            level = level.parent()?;
+        }
+    }
+
     /// Raw flat [`Self::get_ref`]: returns the most recently inserted `T`, for the oldest, see [`Self::self_first_ref`].
     ///
     /// This only checks this [`Extensions`] store
@@ -1735,6 +1753,23 @@ mod tests {
             fresh.clone_to::<RetryBudget>(&target).as_deref(),
             Some(&RetryBudget(3))
         );
+    }
+
+    #[test]
+    fn direct_connection_lookup_skips_wrappers_and_stops_at_boundaries() {
+        let parent = Extensions::new();
+        parent.insert(RetryBudget(1));
+        let peer = Extensions::new();
+        peer.insert(RetryBudget(2));
+        let request = parent.fork();
+        request.insert(Egress(peer));
+        assert_eq!(request.get_ref::<RetryBudget>(), Some(&RetryBudget(2)));
+        assert_eq!(
+            request.get_connection_ref::<RetryBudget>(),
+            Some(&RetryBudget(1))
+        );
+        let tunnel = request.fork_connection(&NoExtensionsTransfer::new());
+        assert_eq!(tunnel.get_connection_ref::<RetryBudget>(), None);
     }
 
     #[test]

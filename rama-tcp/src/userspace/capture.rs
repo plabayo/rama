@@ -15,7 +15,7 @@ use super::{
     wire::{Flags, Segment},
 };
 use rama_net::ip::{
-    IpPacketError, IpProtocol,
+    IpPacket, IpPacketError, IpProtocol,
     dispatch::{Dispatcher, DropReason, Input},
 };
 
@@ -47,12 +47,13 @@ pub enum CaptureError {
 
 /// Capture a complete inbound SYN or SYN-ACK for the given local role.
 pub fn syn(bytes: &[u8], role: Role) -> Result<Observation, CaptureError> {
-    decode(bytes, role, false).map(|s| s.observation)
+    Observation::from_packet(parse_packet(bytes)?, role)
 }
 
 /// Captured SYN headers may still have a partial checksum on virtual links.
 /// Never use these as verified transport input.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Extension)]
+#[extension(scope(connection))]
 pub struct SavedSyn {
     /// Inbound SYN for a passive local endpoint.
     pub observation: Observation,
@@ -60,68 +61,73 @@ pub struct SavedSyn {
     pub checksum_verified: bool,
 }
 
-impl Extension for SavedSyn {}
-
 /// Inspect a passive SYN captured via a raw socket or `TCP_SAVE_SYN` mode 1.
 /// IPv4 and IPv6 input must include the IP header. A checksum mismatch is
 /// reported in [SavedSyn::checksum_verified]. Use [syn] to reject mismatches.
 pub fn inspect_syn(bytes: &[u8]) -> Result<SavedSyn, CaptureError> {
-    decode(bytes, Role::Passive, true)
+    decode(parse_packet(bytes)?, Role::Passive, true)
+}
+
+impl Observation {
+    /// Inspect an inbound SYN or SYN-ACK from a parsed IP packet. Verifies
+    /// the TCP checksum and preserves [IpPacket::is_reassembled].
+    pub fn from_packet(packet: IpPacket<'_>, role: Role) -> Result<Self, CaptureError> {
+        decode(packet, role, false).map(|s| s.observation)
+    }
+}
+
+fn capture_error(reason: DropReason) -> CaptureError {
+    match reason {
+        DropReason::Malformed(IpPacketError::Truncated) => CaptureError::Truncated,
+        DropReason::Malformed(_) | DropReason::Unhandled(_) => CaptureError::Invalid,
+        _ => CaptureError::Unsupported,
+    }
+}
+
+fn parse_packet(bytes: &[u8]) -> Result<IpPacket<'_>, CaptureError> {
+    let packet = IpPacket::parse(bytes).map_err(|e| capture_error(e.into()))?;
+    if packet.as_bytes().len() != bytes.len() {
+        return Err(CaptureError::Invalid);
+    }
+    Ok(packet)
 }
 
 fn decode(
-    bytes: &[u8],
+    packet: IpPacket<'_>,
     role: Role,
     allow_partial_checksum: bool,
 ) -> Result<SavedSyn, CaptureError> {
-    Dispatcher::default()
-        .dispatch(bytes, |protocol, input| {
-            let Input::Packet { packet, payload } = input else {
-                return None;
-            };
-            if protocol != IpProtocol::TCP {
-                return None;
-            }
-            Some((packet, payload))
+    let payload = Dispatcher::default()
+        .dispatch_packet(packet, |protocol, input| match input {
+            Input::Packet { payload, .. } if protocol == IpProtocol::TCP => Some(payload),
+            _ => None,
         })
-        .map_err(|e| match e {
-            DropReason::Malformed(IpPacketError::Truncated) => CaptureError::Truncated,
-            DropReason::Malformed(_) | DropReason::Unhandled(_) => CaptureError::Invalid,
-            _ => CaptureError::Unsupported,
-        })
-        .and_then(|(packet, payload)| {
-            if packet.as_bytes().len() != bytes.len() {
-                return Err(CaptureError::Invalid);
-            }
-            let (s, checksum_verified) =
-                match Segment::parse(packet.source(), packet.destination(), payload) {
-                    Ok(segment) => (segment, true),
-                    Err(super::wire::Error::Checksum) if allow_partial_checksum => (
-                        Segment::parse_headers(payload).map_err(|_err| CaptureError::Invalid)?,
-                        false,
-                    ),
-                    Err(_) => return Err(CaptureError::Invalid),
-                };
-            if !s.header.flags.contains(Flags::SYN)
-                || s.header.flags.intersects(Flags::RST | Flags::FIN)
-                || s.header.flags.contains(Flags::ACK) != (role == Role::Active)
-            {
-                return Err(CaptureError::Invalid);
-            }
-            let observation = Observation::capture(role, packet, s);
-            if observation.ip_options_len > observation.ip_options_or_extensions().len() {
-                return Err(CaptureError::Truncated);
-            }
-            Ok(SavedSyn {
-                observation,
-                checksum_verified,
-            })
-        })
+        .map_err(capture_error)?;
+    let (s, checksum_verified) =
+        match Segment::parse(packet.source(), packet.destination(), payload) {
+            Ok(segment) => (segment, true),
+            Err(super::wire::Error::Checksum) if allow_partial_checksum => (
+                Segment::parse_headers(payload).map_err(|_err| CaptureError::Invalid)?,
+                false,
+            ),
+            Err(_) => return Err(CaptureError::Invalid),
+        };
+    if !s.header.is_opening() || s.header.flags.contains(Flags::ACK) != (role == Role::Active) {
+        return Err(CaptureError::Invalid);
+    }
+    let observation = Observation::capture(role, packet, s);
+    if observation.ip_options_len > observation.ip_options_or_extensions().len() {
+        return Err(CaptureError::Truncated);
+    }
+    Ok(SavedSyn {
+        observation,
+        checksum_verified,
+    })
 }
 
 #[cfg(target_os = "linux")]
 /// Save once at accept time, before handing the stream to other tasks.
-/// Use fresh per-connection extensions. Readers use `get_arc::<SavedSyn>()`.
+/// Use fresh per-connection extensions. Readers use `get_connection_ref::<SavedSyn>()`.
 pub fn record_saved_syn(
     stream: &impl AsSocketRef,
     extensions: &mut Extensions,
@@ -154,25 +160,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::net::{TcpListener, TcpStream};
 
-    // Linux 7.0.14-linuxkit arm64, live IPv4 and IPv6
-    // captures of synthetic traffic on an isolated veth pair. AF_PACKET
-    // at peer egress matched local ingress with TX checksum, TSO, GSO
-    // and GRO off. Only IP bytes and documentation addresses were kept.
-    const SYN4: [u8; 60] = [
-        0x45, 0x00, 0x00, 0x3c, 0x0e, 0x4e, 0x40, 0x00, 0x40, 0x06, 0xa8, 0x6a, 0xc0, 0x00, 0x02,
-        0x02, 0xc0, 0x00, 0x02, 0x01, 0xca, 0x3b, 0x1b, 0x62, 0x46, 0x26, 0xae, 0xaf, 0x00, 0x00,
-        0x00, 0x00, 0xa0, 0x02, 0xfa, 0xf0, 0x3d, 0x7c, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4, 0x04,
-        0x02, 0x08, 0x0a, 0x73, 0x53, 0x3d, 0xc5, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x03, 0x0a,
-    ];
-
-    const SYN6: [u8; 80] = [
-        0x60, 0x02, 0x84, 0x61, 0x00, 0x28, 0x06, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xc2, 0x5b, 0x1b, 0x62, 0xb0,
-        0xdc, 0xb9, 0x59, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x02, 0xfd, 0x20, 0xbf, 0x85, 0x00, 0x00,
-        0x02, 0x04, 0x05, 0xa0, 0x04, 0x02, 0x08, 0x0a, 0x95, 0xc7, 0x52, 0x3a, 0x00, 0x00, 0x00,
-        0x00, 0x01, 0x03, 0x03, 0x0a,
-    ];
+    use crate::userspace::{
+        fixtures::{SYN4, SYN6},
+        wire::MAX_WINDOW_SCALE,
+    };
 
     #[test]
     fn saved_headers_and_offload() {
@@ -181,6 +172,10 @@ mod tests {
             assert!(saved.checksum_verified);
             let obs = saved.observation;
             assert_eq!(obs, syn(packet, Role::Passive).unwrap());
+            let ip = IpPacket::parse(packet).unwrap().mark_reassembled();
+            let reassembled = Observation::from_packet(ip, Role::Passive).unwrap();
+            assert!(reassembled.is_reassembled());
+            assert_eq!(reassembled.options, obs.options);
             assert_eq!(obs.source.port(), port);
             assert_eq!(obs.packet_len, packet.len());
             assert_eq!((obs.hop_limit, obs.traffic_class), (64, 0));
@@ -210,6 +205,36 @@ mod tests {
             assert!(!inspect_syn(&offload).unwrap().checksum_verified);
             assert_eq!(syn(&offload, Role::Passive), Err(CaptureError::Invalid));
         }
+    }
+
+    #[test]
+    fn raw_options_preserve_values_ignored_or_clamped_by_negotiation() {
+        let mut bytes = SYN4;
+        bytes[40..].copy_from_slice(&[
+            2, 4, 0, 0, 3, 3, 255, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 7,
+        ]);
+        let saved = inspect_syn(&bytes).unwrap();
+        let layout = saved.observation.options;
+        let ip = IpPacket::parse(&bytes).unwrap();
+        let raw = Segment::parse_headers(ip.upper_layer_payload().unwrap()).unwrap();
+        assert!(
+            raw.iter_options()
+                .decoded()
+                .eq(layout.iter_options().map(Ok))
+        );
+        let mut options = layout.iter_options();
+        let mss = options.next().unwrap();
+        assert_eq!(mss.mss(), Some(0));
+        assert_eq!(mss.shape().value, Some(0));
+        assert_eq!(mss.bytes(), &bytes[40..44]);
+        assert_eq!(options.next().unwrap().window_scale(), Some(255));
+        assert_eq!(options.next().unwrap().timestamp(), Some((1, 2)));
+        assert_eq!(options.next().unwrap().padding(), Some([0, 7].as_slice()));
+        assert!(options.next().is_none());
+        let offer = layout.offer();
+        assert_eq!(offer.mss, None);
+        assert_eq!(offer.scale, Some(MAX_WINDOW_SCALE));
+        assert_eq!(offer.timestamp, Some((1, 2)));
     }
 
     #[cfg(target_os = "linux")]

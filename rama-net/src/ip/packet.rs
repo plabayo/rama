@@ -70,7 +70,8 @@ impl IpFragment {
 #[derive(Debug, Clone, Copy)]
 pub struct Ipv4Packet<'a> {
     bytes: &'a [u8],
-    header_len: usize,
+    header_len: u8,
+    reassembled: bool,
 }
 
 impl<'a> Ipv4Packet<'a> {
@@ -80,7 +81,7 @@ impl<'a> Ipv4Packet<'a> {
     }
 
     pub(super) fn parse_inner(bytes: &'a [u8], quoted: bool) -> Result<Self, IpPacketError> {
-        if bytes.len() < 20 {
+        if bytes.len() < Ipv4Header::BASE_LEN {
             return Err(IpPacketError::Truncated);
         }
         if bytes[0] >> 4 != 4 {
@@ -88,7 +89,7 @@ impl<'a> Ipv4Packet<'a> {
         }
         let header_len = usize::from(bytes[0] & 15) * 4;
         let total = usize::from(word(bytes, 2));
-        if header_len < 20 || total < header_len {
+        if header_len < Ipv4Header::BASE_LEN || total < header_len {
             return Err(IpPacketError::Length);
         }
         let length = if quoted {
@@ -103,7 +104,7 @@ impl<'a> Ipv4Packet<'a> {
         if internet_checksum(&bytes[..header_len]) != 0 {
             return Err(IpPacketError::Checksum);
         }
-        validate_ipv4_options(&bytes[20..header_len])?;
+        validate_ipv4_options(&bytes[Ipv4Header::BASE_LEN..header_len])?;
         let flags = word(bytes, 6);
         if flags & 0x8000 != 0 {
             return Err(IpPacketError::Header);
@@ -114,7 +115,17 @@ impl<'a> Ipv4Packet<'a> {
         if usize::from(flags & 0x1fff) * 8 + total > 65535 {
             return Err(IpPacketError::Length);
         }
-        Ok(Self { bytes, header_len })
+        Ok(Self {
+            bytes,
+            header_len: header_len as u8,
+            reassembled: false,
+        })
+    }
+
+    /// Whether this view came from local IP reassembly.
+    #[must_use]
+    pub fn is_reassembled(self) -> bool {
+        self.reassembled
     }
 
     /// Complete packet, bounded by Total Length.
@@ -126,13 +137,13 @@ impl<'a> Ipv4Packet<'a> {
     /// Header including options.
     #[must_use]
     pub fn header(self) -> &'a [u8] {
-        &self.bytes[..self.header_len]
+        &self.bytes[..usize::from(self.header_len)]
     }
 
     /// Options, including padding.
     #[must_use]
     pub fn options(self) -> &'a [u8] {
-        &self.bytes[20..self.header_len]
+        &self.bytes[Ipv4Header::BASE_LEN..usize::from(self.header_len)]
     }
 
     /// Iterate over validated options without re-decoding lengths in callers.
@@ -145,7 +156,7 @@ impl<'a> Ipv4Packet<'a> {
     /// Payload (a fragment's payload if fragmented).
     #[must_use]
     pub fn payload(self) -> &'a [u8] {
-        &self.bytes[self.header_len..]
+        &self.bytes[usize::from(self.header_len)..]
     }
 
     /// Source address.
@@ -258,6 +269,7 @@ fn validate_ipv4_options(mut options: &[u8]) -> Result<(), IpPacketError> {
 pub struct Ipv6Packet<'a> {
     bytes: &'a [u8],
     upper_offset: Option<NonZeroUsize>,
+    reassembled: bool,
     protocol: Option<IpProtocol>,
     fragment: Option<IpFragment>,
 }
@@ -269,24 +281,24 @@ impl<'a> Ipv6Packet<'a> {
     }
 
     pub(super) fn parse_inner(bytes: &'a [u8], quoted: bool) -> Result<Self, IpPacketError> {
-        if bytes.len() < 40 {
+        if bytes.len() < Ipv6Header::BASE_LEN {
             return Err(IpPacketError::Truncated);
         }
         if bytes[0] >> 4 != 6 {
             return Err(IpPacketError::Version);
         }
         let payload_len = usize::from(word(bytes, 4));
-        if payload_len == 0 && bytes.len() > 40 && bytes[6] == 0 {
+        if payload_len == 0 && bytes.len() > Ipv6Header::BASE_LEN && bytes[6] == 0 {
             return Err(IpPacketError::Jumbogram);
         }
-        let total = 40 + payload_len;
+        let total = Ipv6Header::BASE_LEN + payload_len;
         let length = if quoted {
             bytes.len().min(total)
         } else {
             total
         };
         let bytes = bytes.get(..length).ok_or(IpPacketError::Truncated)?;
-        let mut offset = 40;
+        let mut offset = Ipv6Header::BASE_LEN;
         let mut next = bytes[6];
         let mut fragment = None;
         let mut count = 0;
@@ -296,7 +308,7 @@ impl<'a> Ipv6Packet<'a> {
             }
             count += 1;
             let ext = extension(bytes, offset, next)?;
-            if next == 0 && offset != 40 {
+            if next == 0 && offset != Ipv6Header::BASE_LEN {
                 return Err(IpPacketError::Header);
             }
             if next == 0 || next == 60 {
@@ -316,7 +328,7 @@ impl<'a> Ipv6Packet<'a> {
                 if f.more && (remaining == 0 || !remaining.is_multiple_of(8)) {
                     return Err(IpPacketError::Length);
                 }
-                if usize::from(f.offset) + remaining + offset - 40 > 65535 {
+                if usize::from(f.offset) + remaining + offset - Ipv6Header::BASE_LEN > 65535 {
                     return Err(IpPacketError::Length);
                 }
                 fragment = Some(f);
@@ -325,6 +337,7 @@ impl<'a> Ipv6Packet<'a> {
                     return Ok(Self {
                         bytes,
                         upper_offset: None,
+                        reassembled: false,
                         protocol: if IpProtocol::new(ext[0]).is_ipv6_extension() {
                             None
                         } else {
@@ -339,6 +352,7 @@ impl<'a> Ipv6Packet<'a> {
         }
         Ok(Self {
             bytes,
+            reassembled: false,
             upper_offset: if next == IpProtocol::ESP.value()
                 || next == IpProtocol::NO_NEXT_HEADER.value()
             {
@@ -349,6 +363,12 @@ impl<'a> Ipv6Packet<'a> {
             protocol: (next != IpProtocol::ESP.value()).then_some(IpProtocol::new(next)),
             fragment,
         })
+    }
+
+    /// Whether this view came from local IP reassembly.
+    #[must_use]
+    pub fn is_reassembled(self) -> bool {
+        self.reassembled
     }
 
     /// Complete packet, bounded by Payload Length.
@@ -402,7 +422,7 @@ impl<'a> Ipv6Packet<'a> {
     /// Payload including extension headers.
     #[must_use]
     pub fn payload(self) -> &'a [u8] {
-        &self.bytes[40..]
+        &self.bytes[Ipv6Header::BASE_LEN..]
     }
 
     /// Upper-layer bytes, absent for non-initial fragments, ESP and No Next Header.
@@ -422,7 +442,7 @@ impl<'a> Ipv6Packet<'a> {
     pub fn extensions(self) -> Ipv6Extensions<'a> {
         Ipv6Extensions {
             bytes: self.bytes,
-            offset: 40,
+            offset: Ipv6Header::BASE_LEN,
             next: self.bytes[6],
             done: false,
         }
@@ -520,6 +540,28 @@ impl<'a> IpPacket<'a> {
             None => Err(IpPacketError::Truncated),
             _ => Err(IpPacketError::Version),
         }
+    }
+
+    /// True for a view supplied by local IP reassembly. This provenance
+    /// belongs to the view and cannot be recovered by reparsing its bytes.
+    #[must_use]
+    pub fn is_reassembled(self) -> bool {
+        match self {
+            Self::V4(p) => p.reassembled,
+            Self::V6(p) => p.reassembled,
+        }
+    }
+
+    /// Restore provenance after parsing known output of local reassembly,
+    /// for example the owned bytes from [crate::ip::fragment::Reassembler::push].
+    /// This does not change any packet bytes.
+    #[must_use]
+    pub fn mark_reassembled(mut self) -> Self {
+        match &mut self {
+            Self::V4(p) => p.reassembled = true,
+            Self::V6(p) => p.reassembled = true,
+        }
+        self
     }
 
     /// Complete packet bytes.
@@ -659,6 +701,12 @@ pub struct Ipv4Header {
 }
 
 impl Ipv4Header {
+    /// IPv4 header size in bytes before options (RFC 791 §3.1).
+    pub const BASE_LEN: usize = 20;
+
+    /// Maximum option area, including padding. IHL holds up to 15 words.
+    pub const MAX_OPTIONS_LEN: usize = 15 * 4 - Self::BASE_LEN;
+
     /// An unfragmented header with hop limit 64, no ECN/DSCP and identification zero.
     #[must_use]
     pub const fn new(source: Ipv4Addr, destination: Ipv4Addr, protocol: IpProtocol) -> Self {
@@ -714,7 +762,7 @@ impl Ipv4Header {
     ) -> Result<usize, IpPacketError> {
         self.encode_header(options, payload.len(), output)?
             .copy_from_slice(payload);
-        Ok(20 + options.len() + payload.len())
+        Ok(Self::BASE_LEN + options.len() + payload.len())
     }
 
     /// Write the header and return the caller-owned payload region to fill.
@@ -725,7 +773,7 @@ impl Ipv4Header {
         payload_len: usize,
         output: &'b mut [u8],
     ) -> Result<&'b mut [u8], IpPacketError> {
-        if options.len() > 40 || !options.len().is_multiple_of(4) {
+        if options.len() > Self::MAX_OPTIONS_LEN || !options.len().is_multiple_of(4) {
             return Err(IpPacketError::Length);
         }
         validate_ipv4_options(options)?;
@@ -733,7 +781,7 @@ impl Ipv4Header {
         if f.identification > u32::from(u16::MAX) || f.offset & 7 != 0 {
             return Err(IpPacketError::Field);
         }
-        let header_len = 20 + options.len();
+        let header_len = Self::BASE_LEN + options.len();
         let total = header_len
             .checked_add(payload_len)
             .filter(|n| *n <= 65535)
@@ -756,7 +804,7 @@ impl Ipv4Header {
         out[9] = self.protocol.value();
         out[12..16].copy_from_slice(&self.source.octets());
         out[16..20].copy_from_slice(&self.destination.octets());
-        out[20..header_len].copy_from_slice(options);
+        out[Self::BASE_LEN..header_len].copy_from_slice(options);
         let checksum = internet_checksum(&out[..header_len]);
         out[10..12].copy_from_slice(&checksum.to_be_bytes());
         Ok(&mut out[header_len..])
@@ -781,6 +829,9 @@ pub struct Ipv6Header {
 }
 
 impl Ipv6Header {
+    /// IPv6 header size in bytes before extension headers (RFC 8200 §3).
+    pub const BASE_LEN: usize = 40;
+
     /// A header with hop limit 64, zero flow label and no ECN/DSCP.
     #[must_use]
     pub const fn new(source: Ipv6Addr, destination: Ipv6Addr, next_header: IpProtocol) -> Self {
@@ -814,7 +865,7 @@ impl Ipv6Header {
     pub fn encode(&self, payload: &[u8], output: &mut [u8]) -> Result<usize, IpPacketError> {
         self.encode_header(payload.len(), output)?
             .copy_from_slice(payload);
-        Ok(40 + payload.len())
+        Ok(Self::BASE_LEN + payload.len())
     }
 
     /// Write the IPv6 base header and return its payload region for in-place encoding.
@@ -824,7 +875,7 @@ impl Ipv6Header {
         output: &'b mut [u8],
     ) -> Result<&'b mut [u8], IpPacketError> {
         let len = u16::try_from(payload_len).map_err(|_error| IpPacketError::Length)?;
-        let total = 40 + payload_len;
+        let total = Self::BASE_LEN + payload_len;
         let out = output.get_mut(..total).ok_or(IpPacketError::Truncated)?;
         let first = (6u32 << 28) | (u32::from(self.traffic_class) << 20) | self.flow_label;
         out[..4].copy_from_slice(&first.to_be_bytes());
@@ -833,7 +884,7 @@ impl Ipv6Header {
         out[7] = self.hop_limit;
         out[8..24].copy_from_slice(&self.source.octets());
         out[24..40].copy_from_slice(&self.destination.octets());
-        Ok(&mut out[40..])
+        Ok(&mut out[Self::BASE_LEN..])
     }
 }
 
@@ -850,7 +901,7 @@ pub fn decrement_hop_limit(bytes: &mut [u8]) -> Result<(), IpPacketError> {
     }
     match packet {
         IpPacket::V4(p) => {
-            let len = p.header_len;
+            let len = usize::from(p.header_len);
             bytes[8] = hop - 1;
             update_ipv4_checksum(&mut bytes[..len]);
         }
@@ -864,7 +915,7 @@ pub fn decrement_hop_limit(bytes: &mut [u8]) -> Result<(), IpPacketError> {
 pub fn set_traffic_class(bytes: &mut [u8], traffic_class: u8) -> Result<(), IpPacketError> {
     match IpPacket::parse(bytes)? {
         IpPacket::V4(p) => {
-            let len = p.header_len;
+            let len = usize::from(p.header_len);
             bytes[1] = traffic_class;
             update_ipv4_checksum(&mut bytes[..len]);
         }

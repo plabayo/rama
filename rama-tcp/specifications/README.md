@@ -17,3 +17,12 @@ and [packet replay](../src/userspace/tests/lab.rs). See also [fingerprints](../.
 | Congestion | [5681](rfc5681.txt) §3, [6582](rfc6582.txt) §3, [6928](rfc6928.txt) §2 (experimental), [9438](rfc9438.txt) §4 updates 5681 | `newreno_cubic_rack_and_tail_traces` |
 | Classic ECN | [3168](../../rama-udp/specifications/rfc3168.txt) §6.1 | `ecn_negotiation_feedback_and_cwr` |
 | Path MTU | [1191](rfc1191.txt) §§3–4, [8201](../../rama-net/specifications/ip/rfc8201.txt) §5, [4821](rfc4821.txt) §§7–8 | `black_hole_resegments_and_probes_upward` |
+
+## Passive observation
+
+[RFC 9768](rfc9768.txt) §§3.1.1, 3.1.4 and 3.3.1 updates RFC 3168.
+The [RFC Editor text](https://www.rfc-editor.org/rfc/rfc9768.txt) explains
+the AE flag and changing negotiation bits across retries. The
+[tcp1 key](../src/fingerprint/mod.rs) keeps the low nibble of TCP byte 12
+alongside the eight flags. Observing AE does not enable AccECN negotiation.
+See the [comparison and vectors](../../rama-net/specifications/fingerprint/transport.md).

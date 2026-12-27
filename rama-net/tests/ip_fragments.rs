@@ -66,7 +66,16 @@ fn independent_peer_vectors() {
                 let p = parse(&packets[(i + rotation) % packets.len()]);
                 let result = r.push(1, ZERO, p).unwrap();
                 if i + 1 == packets.len() {
-                    assert_eq!(result.as_ref(), Some(&original))
+                    assert_eq!(result.as_ref(), Some(&original));
+                    let view = parse(result.as_deref().unwrap());
+                    assert!(!view.is_reassembled());
+                    let marked = view.mark_reassembled();
+                    assert!(marked.is_reassembled());
+                    assert_eq!(marked.as_bytes(), original);
+                    assert!(match marked {
+                        IpPacket::V4(p) => p.is_reassembled(),
+                        IpPacket::V6(p) => p.is_reassembled(),
+                    });
                 } else {
                     assert_eq!(result, None);
                     let usage = r.usage();

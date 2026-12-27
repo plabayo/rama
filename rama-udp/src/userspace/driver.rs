@@ -387,13 +387,14 @@ impl Stack {
                     summary.request = effective.request.or(summary.request);
                 }
                 let observation = Observation {
+                    ip_reassembled: packet.is_reassembled(),
                     source,
                     ip_options: ip_options.map(Into::into),
                     next_header,
                     header: data.header,
                     path,
                     packet_len: packet.as_bytes().len(),
-                    udp_len: 8 + len,
+                    udp_len: wire::HEADER_LEN + len,
                     checksum: data.checksum,
                     generation: summary.generation,
                     binding: binding.id,
