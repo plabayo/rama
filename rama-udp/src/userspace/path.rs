@@ -12,6 +12,42 @@ pub struct Path {
     pub interface: Option<u32>,
 }
 
+/// Selector scoped to a single connection or socket. For live userspace
+/// observations pass `&observation` so binding and path generations must
+/// match. A bare [Path] only selects detached or kernel evidence.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObservedPath {
+    path: Path,
+    binding: u64,
+    generation: u64,
+}
+
+impl From<&Observation> for ObservedPath {
+    fn from(o: &Observation) -> Self {
+        Self {
+            path: o.path,
+            binding: o.binding,
+            generation: o.generation,
+        }
+    }
+}
+
+impl From<Path> for ObservedPath {
+    fn from(path: Path) -> Self {
+        Self {
+            path,
+            binding: 0,
+            generation: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for ObservedPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedPath").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Surplus {
     Absent,
@@ -64,28 +100,59 @@ pub enum ObservationSource {
 
 /// Snapshot from the received IP packet. Kernel-only ancillary fields
 /// (mark, timestamp, original destination) are unavailable.
+/// Editing public fields changes the snapshot. It cannot create a live
+/// socket binding or renew an expired path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
+    /// Set when the IP dispatcher delivered a locally reassembled packet.
+    pub(super) ip_reassembled: bool,
+    /// How this stack obtained the packet.
     pub source: ObservationSource,
     /// IPv4 options or IPv6 extension bytes in wire order. An empty
     /// slice means absent. None means the chain exceeded 512 bytes.
     pub ip_options: Option<Box<[u8]>>,
     /// First IPv6 Next Header value. Unavailable on IPv4.
     pub next_header: Option<IpProtocol>,
+    /// Local and remote endpoints and the receiving interface, if known.
     pub path: Path,
+    /// Address and IP fields of the received packet.
     pub header: wire::Header,
     /// IP length of the arriving packet. For UDP reassembly the IP
     /// observations and checksum belong to the completing fragment.
     pub packet_len: usize,
     /// Original UDP length including the header after any reassembly.
     pub udp_len: usize,
+    /// UDP checksum on the arriving packet. Zero denotes omission on IPv4.
     pub checksum: u16,
+    /// Surplus area and processing outcome, separate from the UDP payload.
     pub options: Surplus,
     pub(super) generation: u64,
     pub(super) binding: u64,
 }
 
 impl Observation {
+    /// Socket binding within this stack. Detached captures have no binding.
+    pub fn binding_id(&self) -> Option<u64> {
+        (self.binding != 0).then_some(self.binding)
+    }
+
+    /// Incarnation of this path within its binding. Changes after expiry or
+    /// eviction, even if the endpoints are reused. Absent for detached packets.
+    pub fn path_generation(&self) -> Option<u64> {
+        (self.generation != 0).then_some(self.generation)
+    }
+
+    /// Whether the IP dispatcher reconstructed this packet from fragments.
+    pub fn is_ip_reassembled(&self) -> bool {
+        self.ip_reassembled
+    }
+
+    /// True if the local IP or UDP layer reassembled this datagram.
+    pub fn is_reassembled(&self) -> bool {
+        self.ip_reassembled
+            || matches!(&self.options, Surplus::Processed(r) if r.fragments.is_some())
+    }
+
     pub(super) fn ip_fields(packet: IpPacket<'_>) -> Option<(Option<&[u8]>, Option<IpProtocol>)> {
         Some(match packet {
             IpPacket::V4(ip) => (Some(ip.options()), None),

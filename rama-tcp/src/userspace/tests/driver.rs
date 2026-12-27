@@ -1,8 +1,12 @@
 use super::*;
+use crate::{
+    fingerprint::{FingerprintError, P0f, TcpFingerprint},
+    userspace::Handshake,
+};
 
 #[tokio::test]
 async fn memory_driver_forwarding_and_extensions() {
-    use crate::userspace::{Handshake, Stack};
+    use crate::userspace::Stack;
     use rama_core::{
         Service,
         extensions::ExtensionsRef,
@@ -822,7 +826,10 @@ async fn reversed_ip_fragments_reach_tcp_once() {
             let mut buf = [0; 1500];
             loop {
                 let n = left.recv(&mut buf).await.unwrap().len;
-                if n <= 256 {
+                // Split the IPv4 SYN as well. IPv6 requires its full TCP
+                // header in fragment zero, so its empty SYN stays intact.
+                let split_syn = dst.is_ipv4() && tcp(&buf[..n]).header.flags.contains(Flags::SYN);
+                if n <= 256 && !split_syn {
                     to_server.send(&buf[..n]).await.unwrap();
                     continue;
                 }
@@ -842,7 +849,8 @@ async fn reversed_ip_fragments_reach_tcp_once() {
                     p @ IpPacket::V6(_) => p,
                 };
 
-                let mut plan = Fragmenter::new(packet, 256, u32::from(count)).unwrap();
+                let mtu = if split_syn { 36 } else { 256 };
+                let mut plan = Fragmenter::new(packet, mtu, u32::from(count)).unwrap();
                 let mut parts = Vec::new();
                 while plan.remaining() > 0 {
                     let mut part = vec![0; plan.next_len()];
@@ -870,6 +878,19 @@ async fn reversed_ip_fragments_reach_tcp_once() {
                 listener.accept()
             )
             .unwrap();
+            let handshake = Handshake::extract(&reader).unwrap();
+            assert_eq!(handshake.peer.ip_reassembled, dst.is_ipv4());
+            assert!(!handshake.local.ip_reassembled);
+            let key = TcpFingerprint::compute_from_observation(&handshake.peer);
+            if dst.is_ipv4() {
+                assert_eq!(key.unwrap_err(), FingerprintError::Reassembled);
+                assert_eq!(
+                    P0f::compute_from_observation(&handshake.peer).unwrap_err(),
+                    FingerprintError::Reassembled
+                );
+            } else {
+                key.unwrap();
+            }
             let data: Vec<_> = (0..3001).map(|i| (i % 251) as u8).collect();
             writer.write_all(&data).await.unwrap();
             let mut result = vec![0; data.len()];

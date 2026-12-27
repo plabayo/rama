@@ -4,6 +4,7 @@ use crate::{
     DatagramDemux, DatagramError, DatagramSender, DatagramSenderExt, DatagramSenderOwnedExt,
     DatagramSocket, DatagramSocketExt, DatagramSocketOwnedExt, DemuxBytes, DemuxConfig,
     DemuxedSocket, OwnedSendDatagram, SendDatagram,
+    fingerprint::{FingerprintError, UdpFingerprint},
     proxy::{DatagramForwardService, EcnPolicy, Peer},
 };
 use rama_core::{Service, error::BoxError, graceful::WeakScope, io::Bridge, service::service_fn};
@@ -632,6 +633,10 @@ async fn wire_options_stay_with_their_own_batch_entry() {
         let second = obs[1].as_ref().unwrap();
         assert_eq!(first.ip_options.as_deref(), Some([1, 1, 0, 0].as_slice()));
         assert_eq!(first.options, Surplus::Present(Box::new([1, 0])));
+        assert!(first.binding_id().is_some());
+        assert_eq!(first.binding_id(), second.binding_id());
+        assert!(first.path_generation().is_some());
+        assert_ne!(first.path_generation(), second.path_generation());
         assert_eq!(second.options, Surplus::Absent);
         assert_eq!(second.path.peer, addr(3));
         assert_eq!(second.udp_len, 8);
@@ -797,7 +802,7 @@ async fn reversed_ip_fragments_reach_udp_once() {
 
         let exercise = async {
             let mut last_id = None;
-            for _ in 0..2 {
+            for reverse in [true, false] {
                 let report = sender.send_ip_fragmented(&datagram, opts).await.unwrap();
                 assert_eq!(report.packets, 4);
 
@@ -823,15 +828,35 @@ async fn reversed_ip_fragments_reach_udp_once() {
                 );
 
                 let mut out = [0; 4096];
-                for b in packets[1..].iter().rev() {
+                if reverse {
+                    packets.reverse();
+                }
+                let last = packets.pop().unwrap();
+                for b in &packets {
                     wire.send(b).await.unwrap();
                 }
                 tokio::time::timeout(Duration::from_millis(1), listener.recv(&mut out))
                     .await
                     .unwrap_err();
 
-                wire.send(&packets[0]).await.unwrap();
-                let meta = listener.recv(&mut out).await.unwrap();
+                wire.send(&last).await.unwrap();
+                let mut observations = [None];
+                let mut metadata = [DatagramMetadata::empty()];
+                listener
+                    .recv_observed(
+                        &mut [IoSliceMut::new(&mut out)],
+                        &mut metadata,
+                        &mut observations,
+                    )
+                    .await
+                    .unwrap();
+                let meta = metadata[0];
+                let observation = observations[0].as_ref().unwrap();
+                assert!(observation.ip_reassembled);
+                assert_eq!(
+                    UdpFingerprint::compute_from_observation(observation),
+                    Err(FingerprintError::Reassembled)
+                );
                 assert_eq!(&out[..meta.len], payload);
                 assert_eq!(meta.peer, local);
                 tokio::time::timeout(Duration::from_millis(1), listener.recv(&mut out))

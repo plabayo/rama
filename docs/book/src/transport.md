@@ -124,37 +124,28 @@ e.g. to discover which devices exist prior to binding, or for diagnostics (`rama
 
 ## When you need IP packets
 
-For a TCP proxy or UDP relay on a host, use `rama::tcp::server::TcpListener`
-or `rama::udp::UdpSocket`. Often the socket already provides the evidence
-you need. For example, on Linux a proxy can save the client's SYN on its
-listener and inspect the TCP options on the accepted connection with
-`rama::tcp::userspace::capture`. A UDP relay can use
-`rama::udp::userspace::capture::Capture::ancillary` for the local address
-and interface when the receive operation supplies them.
+For most proxies and relays, a socket gives you enough information about the
+connection or datagram. A [raw socket](https://ramaproxy.org/docs/rama/net/ip/io/raw/index.html)
+can observe packets across ports. The host can still respond to that traffic.
 
-For a packet view across ports, use
-`rama::net::ip::io::raw::RawIpv4Socket` on Linux with `CAP_NET_RAW`.
-Bind it to a device, local IPv4 address and protocol. Receive with
-`PacketReceiverExt::recv` and filter on both ends of the flow.
-The `raw_tcp` and `raw_udp` examples echo a message on loopback while
-a separate observer reports TCP SYN options or UDP traffic class and TTL.
+Rama's userspace transports let you control how packets are sent and received.
+They need a path where the host stack won't respond to the same flows. The
+[TCP](https://github.com/plabayo/rama/blob/main/rama-tcp/examples/userspace_tcp.rs)
+and [UDP](https://github.com/plabayo/rama/blob/main/rama-udp/examples/userspace_udp.rs)
+examples use an in-memory link so you can try both without special privileges.
 
-Linux supplies the IPv4 header after fragment reassembly. IPv6 raw sockets
-deliver upper-layer data and separate metadata, so they cannot provide
-the original IP packet required by `PacketReceiver`.
+## Passive fingerprints
 
-**Raw sockets do not reserve flows.** Linux can still send TCP resets
-or ICMP errors and deliver datagrams to kernel sockets.
+Rama can describe how a peer opens a TCP connection or sends a UDP datagram
+on a particular path. A proxy may be the peer you observe. A matching
+fingerprint alone cannot identify the original client or its operating system.
 
-To run Rama's userspace TCP or UDP stack, give it a packet path where
-the host stack cannot respond to the same flows. With a tunnel, this
-depends on routing. Try both ends on an in-memory link without privileges
-from the repository root.
-
-```sh
-cargo run -p rama-tcp --example userspace_tcp
-cargo run -p rama-udp --example userspace_udp
-```
+The [offline example](https://github.com/plabayo/rama/blob/main/rama-tcp/examples/transport_fingerprint.rs)
+shows how two packets can share a fingerprint and still differ. See the
+[TCP](https://ramaproxy.org/docs/rama/tcp/fingerprint/index.html) and
+[UDP](https://ramaproxy.org/docs/rama/udp/fingerprint/index.html) API docs for computing
+fingerprints and the [format reference](https://github.com/plabayo/rama/blob/main/rama-net/specifications/fingerprint/transport.md)
+for comparing them.
 
 ## Examples
 

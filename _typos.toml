@@ -3,6 +3,13 @@ ratatui = "ratatui"
 ba = "ba"
 flate = "flate"
 ede = "ede"
+# ECN-Capable Transport and retransmission timeout
+ect = "ect"
+rto = "rto"
 
 [files]
-extend-exclude = ["rama-icap/specifications/**"]
+extend-exclude = [
+    "rama-icap/specifications/**",
+    # Preserve the RFC Editor's original text when running typos -w.
+    "**/specifications/**/rfc[0-9]*.txt",
+]

@@ -7,6 +7,8 @@ use rama_net::ip::InternetChecksum;
 
 /// Cap work per packet through EOL, excluding trailing padding.
 pub const MAX_OPTIONS_BYTES: usize = 512;
+/// Maximum number of options visited, counting NOPs and EOL.
+pub const MAX_OPTIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -168,16 +170,20 @@ fn scan<'a>(
     bytes: &'a [u8],
     payload: Option<&[u8]>,
     transmit: bool,
+    mut visit: impl FnMut(UdpOption<'a>),
 ) -> Result<Parsed<'a>, DiscardReason> {
     let mut result = Parsed::default();
     let mut seen = 0u8;
     let mut rest = bytes;
-    for _ in 0..64 {
+    for _ in 0..MAX_OPTIONS {
         let Some((&kind, tail)) = rest.split_first() else {
             break;
         };
         if result.used >= MAX_OPTIONS_BYTES {
             return Err(Limit);
+        }
+        if kind <= 1 {
+            visit(UdpOption(&rest[..1]));
         }
         if kind == 0 {
             if tail.iter().any(|&b| b != 0) {
@@ -228,6 +234,7 @@ fn scan<'a>(
         if result.used > MAX_OPTIONS_BYTES {
             return Err(Limit);
         }
+        visit(UdpOption(option));
         rest = remaining;
         if kind > 7 {
             if transmit {
@@ -299,8 +306,53 @@ fn scan<'a>(
     Ok(result)
 }
 
+/// One UDP option with checked framing, borrowed from the surplus area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpOption<'a>(&'a [u8]);
+
+impl<'a> UdpOption<'a> {
+    /// Wire kind, including unknown values.
+    pub fn kind(self) -> u8 {
+        self.0[0]
+    }
+
+    /// The complete option, including its kind and any length bytes.
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Data after the short or extended header (RFC 9868 §10).
+    /// EOL and NOP have no data.
+    pub fn value(self) -> &'a [u8] {
+        match self.0 {
+            [_, 255, _, _, data @ ..] | [_, _, data @ ..] => data,
+            _ => &[],
+        }
+    }
+}
+
+/// Visit a datagram's UDP options in wire order, including duplicates, NOPs
+/// and EOL. Pass the body from [Options::Present], without alignment or OCS.
+/// Use [UdpOption::value] to skip the short or extended length field.
+///
+/// A malformed suffix or a fragment can return an error after earlier calls.
+/// Discard partial results on error. This walk does not verify checksums.
+pub fn visit_options<'a>(
+    bytes: &'a [u8],
+    visit: impl FnMut(UdpOption<'a>),
+) -> Result<(), DiscardReason> {
+    if bytes.len() > MAX_OPTIONS_BYTES {
+        return Err(Limit);
+    }
+    let parsed = scan(bytes, None, false, visit)?;
+    if parsed.fragment.is_some() {
+        return Err(DiscardReason::Fragment);
+    }
+    Ok(())
+}
+
 pub(in crate::userspace) fn report(options: &[u8], payload: &[u8]) -> Result<Report, super::Error> {
-    scan(options, Some(payload), false)
+    scan(options, Some(payload), false, |_| {})
         .map(|p| p.report)
         .map_err(|_error| super::Error::Options)
 }
@@ -340,7 +392,7 @@ pub(in crate::userspace) fn decode_area(
     } else if checksum(area, bytes.len()) != 0 {
         return Options::Discarded(DiscardReason::BadOcs);
     }
-    match scan(body, None, false) {
+    match scan(body, None, false, |_| {}) {
         Ok(parsed) => match parsed.fragment {
             Some(_) if payload_len != 0 => Options::Discarded(DiscardReason::Fragment),
             Some(mut fragment) => {
@@ -361,7 +413,7 @@ pub(in crate::userspace) fn size(options: &[u8], odd: bool) -> Result<usize, sup
     if options.len() > 65525 {
         return Err(super::Error::Length);
     }
-    scan(options, None, true).map_err(|_reason| super::Error::Options)?;
+    scan(options, None, true, |_| {}).map_err(|_reason| super::Error::Options)?;
     Ok(usize::from(odd) + 2 + options.len())
 }
 

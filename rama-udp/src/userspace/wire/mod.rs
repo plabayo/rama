@@ -8,13 +8,17 @@ use std::{
 };
 
 mod options;
-pub use options::{DiscardReason, Fragment, MAX_OPTIONS_BYTES, Mrds, Options, Report};
+pub use options::{
+    DiscardReason, Fragment, MAX_OPTIONS, MAX_OPTIONS_BYTES, Mrds, Options, Report, UdpOption,
+    visit_options,
+};
 pub(super) use options::{crc, decode_area, report};
 
 #[cfg(test)]
 mod tests;
 
-const HEADER: usize = 8;
+/// Fixed UDP header length in bytes (RFC 768).
+pub const HEADER_LEN: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -157,7 +161,7 @@ impl<'a> Base<'a> {
             return Err(Error::Protocol);
         }
         let bytes = packet.upper_layer_payload().ok_or(Error::Protocol)?;
-        let mut fields = bytes.get(..HEADER).ok_or(Error::Length)?;
+        let mut fields = bytes.get(..HEADER_LEN).ok_or(Error::Length)?;
         let source = fields.get_u16();
         let destination = fields.get_u16();
         let length = usize::from(fields.get_u16());
@@ -165,7 +169,7 @@ impl<'a> Base<'a> {
         if destination == 0 {
             return Err(Error::Port);
         }
-        let payload = bytes.get(HEADER..length).ok_or(Error::Length)?;
+        let payload = bytes.get(HEADER_LEN..length).ok_or(Error::Length)?;
         let src = packet.source();
         let dst = packet.destination();
         let ip = match packet {
@@ -260,7 +264,7 @@ impl Header {
         if self.destination.port() == 0 {
             return Err(Error::Port);
         }
-        let length = u16::try_from(HEADER + payload.len()).map_err(|_error| Error::Length)?;
+        let length = u16::try_from(HEADER_LEN + payload.len()).map_err(|_error| Error::Length)?;
         let total = usize::from(length) + size;
         let src = self.source.ip();
         let dst = self.destination.ip();
@@ -290,7 +294,7 @@ impl Header {
             _ => return Err(Error::AddressFamily),
         };
         let (udp, surplus) = body.split_at_mut(length.into());
-        let (mut header, data) = udp.split_at_mut(HEADER);
+        let (mut header, data) = udp.split_at_mut(HEADER_LEN);
         header.put_u16(self.source.port());
         header.put_u16(self.destination.port());
         header.put_u16(length);

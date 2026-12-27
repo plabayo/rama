@@ -3,17 +3,22 @@
 //! for example to compare the IP length and UDP checksum with a peer capture.
 
 use super::{
-    Observation, ObservationSource, Path, Surplus,
+    Observation, ObservationSource, ObservedPath, Path, Surplus,
     wire::{self, Options},
 };
 use crate::{DatagramError, DatagramFeature, DatagramMetadata};
+use rama_core::extensions::{Extension, ExtensionsRef};
 use rama_net::ip::{
     IpPacket, IpProtocol,
     dispatch::{Dispatcher, Input},
 };
 
 /// Evidence from one complete IP packet or a kernel datagram receive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Use a fresh extension fork for each datagram. Inserting repeatedly
+/// on one connection retains every capture until that connection closes.
+#[derive(Debug, Clone, PartialEq, Eq, Extension)]
+#[extension(scope(connection))]
 pub enum Capture {
     /// Checked transport and IP headers detached from any live binding.
     Packet(Observation),
@@ -41,7 +46,25 @@ pub enum CaptureError {
     Receive(DatagramError),
 }
 
+impl From<&Capture> for ObservedPath {
+    fn from(capture: &Capture) -> Self {
+        match capture {
+            Capture::Packet(o) => Self::from(o),
+            Capture::Ancillary { path, .. } => Self::from(*path),
+        }
+    }
+}
+
 impl Capture {
+    /// Borrow the most recent capture only if it belongs to this path.
+    /// Use a fresh extension fork for each datagram.
+    pub fn extract(input: &impl ExtensionsRef, path: impl Into<ObservedPath>) -> Option<&Self> {
+        input
+            .extensions()
+            .get_connection_ref::<Self>()
+            .filter(|c| ObservedPath::from(*c) == path.into())
+    }
+
     /// Convert one DatagramSocketExt::recv result without inventing fields.
     /// For an individual batch entry pass Ok(metadata).
     pub fn ancillary(entry: Result<DatagramMetadata, DatagramError>) -> Result<Self, CaptureError> {
@@ -75,6 +98,14 @@ impl Capture {
         if packet.as_bytes().len() != bytes.len() {
             return Err(wire::Error::Length);
         }
+        Observation::from_packet(packet, interface).map(Self::Packet)
+    }
+}
+
+impl Observation {
+    /// Capture a checked, detached datagram from an IP view. Preserves
+    /// [IpPacket::is_reassembled] and never authorises a socket reply.
+    pub fn from_packet(packet: IpPacket<'_>, interface: Option<u32>) -> Result<Self, wire::Error> {
         let packet = Dispatcher::default()
             .dispatch_packet(packet, |proto, input| match input {
                 Input::Packet { packet, .. } if proto == IpProtocol::UDP => Some(packet),
@@ -89,9 +120,9 @@ impl Capture {
             Options::Discarded(reason) => Surplus::Discarded(reason),
             Options::Fragment(_) => return Err(wire::Error::Options),
         };
-        let (ip_options, next_header) =
-            Observation::ip_fields(packet).ok_or(wire::Error::Protocol)?;
-        Ok(Self::Packet(Observation {
+        let (ip_options, next_header) = Self::ip_fields(packet).ok_or(wire::Error::Protocol)?;
+        Ok(Self {
+            ip_reassembled: packet.is_reassembled(),
             source: ObservationSource::Capture,
             ip_options: ip_options.map(Into::into),
             next_header,
@@ -101,13 +132,13 @@ impl Capture {
                 interface,
             },
             header: d.header,
-            packet_len: bytes.len(),
-            udp_len: d.payload.len() + 8,
+            packet_len: packet.as_bytes().len(),
+            udp_len: d.payload.len() + wire::HEADER_LEN,
             checksum: d.checksum,
             options,
             generation: 0,
             binding: 0,
-        }))
+        })
     }
 }
 
@@ -117,22 +148,11 @@ mod tests {
     use rama_net::{address::SocketAddress, ip::io::memory::linked_pair};
     use std::io;
 
-    // Linux 7.0.14-linuxkit arm64, live IPv4 and IPv6
-    // captures of synthetic traffic on an isolated veth pair. AF_PACKET
-    // at peer egress matched local ingress with TX checksum, TSO, GSO
-    // and GRO off. Only IP bytes and documentation addresses were kept.
-    const UDP4: [u8; 32] = [
-        0x45, 0x00, 0x00, 0x20, 0xb8, 0x65, 0x40, 0x00, 0x40, 0x11, 0xfe, 0x63, 0xc0, 0x00, 0x02,
-        0x02, 0xc0, 0x00, 0x02, 0x01, 0x1b, 0x58, 0x1b, 0x59, 0x00, 0x0c, 0x77, 0x4e, 0x65, 0x63,
-        0x68, 0x6f,
-    ];
-
-    const UDP6: [u8; 52] = [
-        0x60, 0x04, 0x57, 0xfc, 0x00, 0x0c, 0x11, 0x40, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x1b, 0x58, 0x1b, 0x59, 0x00,
-        0x0c, 0x9f, 0xdd, 0x65, 0x63, 0x68, 0x6f,
-    ];
+    use crate::{
+        fingerprint::{FingerprintError, UdpFingerprint},
+        userspace::fixtures::{UDP4, UDP6},
+    };
+    use rama_core::extensions::{Extensions, NoExtensionsTransfer};
 
     #[tokio::test]
     async fn detached_capture_cannot_authorize_reply() {
@@ -177,6 +197,15 @@ mod tests {
             let Capture::Packet(obs) = Capture::packet(packet, Some(3)).unwrap() else {
                 panic!()
             };
+            let ip = IpPacket::parse(packet).unwrap().mark_reassembled();
+            let marked = Observation::from_packet(ip, Some(3)).unwrap();
+            assert!(marked.is_ip_reassembled());
+            assert!(marked.is_reassembled());
+            assert_eq!(
+                UdpFingerprint::compute_from_observation(&marked),
+                Err(FingerprintError::Reassembled)
+            );
+            assert_eq!(marked.path, obs.path);
             assert_eq!(obs.path.peer.port(), 7000);
             assert_eq!(obs.path.local.port(), 7001);
             assert_eq!(obs.udp_len, 12);
@@ -242,5 +271,42 @@ mod tests {
             Capture::ancillary(Err(DatagramError::Closed)),
             Err(CaptureError::Receive(DatagramError::Closed))
         ));
+    }
+
+    #[test]
+    fn capture_lookup_respects_path_generation_and_connection() {
+        let mut o = Observation::from_packet(IpPacket::parse(&UDP4).unwrap(), None).unwrap();
+        assert_eq!(o.binding_id(), None);
+        assert_eq!(o.path_generation(), None);
+        o.binding = 5;
+        o.generation = 1;
+        assert_eq!(o.binding_id(), Some(5));
+        assert_eq!(o.path_generation(), Some(1));
+        let connection = Extensions::new();
+        connection.insert(Capture::Packet(o.clone()));
+        assert_eq!(
+            UdpFingerprint::compute(&connection.fork(), &o),
+            UdpFingerprint::compute_from_observation(&o)
+        );
+        assert_eq!(
+            UdpFingerprint::compute(&connection, o.path),
+            Err(FingerprintError::Missing)
+        );
+        let mut rebound = o.clone();
+        rebound.binding += 1;
+        assert!(Capture::extract(&connection, &rebound).is_none());
+        let inner = connection.fork_connection(&NoExtensionsTransfer::new());
+        assert_eq!(
+            UdpFingerprint::compute(&inner, &o),
+            Err(FingerprintError::Missing)
+        );
+        let migrated = connection.fork();
+        let mut next = o.clone();
+        next.generation += 1;
+        migrated.insert(Capture::Packet(next));
+        assert_eq!(
+            UdpFingerprint::compute(&migrated, &o),
+            Err(FingerprintError::Missing)
+        );
     }
 }

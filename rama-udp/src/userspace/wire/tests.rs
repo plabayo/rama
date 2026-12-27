@@ -376,3 +376,35 @@ fn fragment_ocs_negative_zero_and_terminal_format() {
         assert_eq!(f.data, data);
     }
 }
+
+#[test]
+fn visit_datagram_options_borrows_each_occurrence() {
+    let bytes = [1, 30, 2, 30, 3, 99, 0, 0];
+    let mut options = Vec::new();
+    visit_options(&bytes, |option| options.push(option.bytes())).unwrap();
+    assert_eq!(
+        options,
+        [&bytes[..1], &bytes[1..3], &bytes[3..6], &bytes[6..7]]
+    );
+    let mut extended = [0; MAX_OPTIONS_BYTES];
+    extended[..4].copy_from_slice(&[30, 255, 2, 0]);
+    let mut values = Vec::new();
+    for area in [&bytes[..], &extended] {
+        visit_options(area, |o| values.push((o.kind(), o.value()))).unwrap();
+    }
+    assert_eq!(
+        values,
+        [
+            (1, &[][..]),
+            (30, &[]),
+            (30, &[99]),
+            (0, &[]),
+            (30, &extended[4..])
+        ]
+    );
+    assert_eq!(visit_options(&[30, 1], |_| {}), Err(DiscardReason::Length));
+    assert_eq!(
+        visit_options(&[1; MAX_OPTIONS + 1], |_| {}),
+        Err(DiscardReason::Limit)
+    );
+}

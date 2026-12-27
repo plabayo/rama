@@ -34,6 +34,7 @@ pub mod codec;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod conn;
 pub mod extensions;
+pub mod fingerprint;
 pub mod forwarded;
 pub mod gate;
 pub mod input_ext;

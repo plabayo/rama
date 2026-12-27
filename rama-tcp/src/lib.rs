@@ -28,6 +28,7 @@ pub mod server;
 
 pub mod stream;
 pub use stream::{TcpStream, TokioTcpStream};
+pub mod fingerprint;
 pub mod userspace;
 
 #[cfg(feature = "roto")]

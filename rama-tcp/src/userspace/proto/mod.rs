@@ -337,7 +337,11 @@ impl Connection {
     }
 
     fn overhead(&self) -> u32 {
-        if self.local.is_ipv4() { 40 } else { 60 }
+        if self.local.is_ipv4() {
+            wire::IPV4_OVERHEAD
+        } else {
+            wire::IPV6_OVERHEAD
+        }
     }
 
     pub(super) fn capacity(&self) -> usize {

@@ -51,15 +51,15 @@ here; see the cross-references at the bottom.
 
 * [rfc8446.txt](./tls/rfc8446.txt) — TLS 1.3.
   Used by the ClientHello parser
-  [`src/tls/client/parser.rs`](../src/tls/client/parser.rs) and
-  the enum definitions in [`src/tls/enums.rs`](../src/tls/enums.rs).
+  [`rama-tls/src/client/parser.rs`](../../rama-tls/src/client/parser.rs) and
+  the enum definitions in [`rama-tls/src/enums.rs`](../../rama-tls/src/enums.rs).
 
 * [rfc5246.txt](./tls/rfc5246.txt) — TLS 1.2 (record / handshake
   framing inherited by 1.3 extensions).
 
 * [rfc6066.txt](./tls/rfc6066.txt) — TLS extensions (SNI, MFL,
   status_request, etc.). SNI handling lives in
-  [`src/tls/server/sni.rs`](../src/tls/server/sni.rs) and
+  [`rama-tls/src/server/sni.rs`](../../rama-tls/src/server/sni.rs) and
   `parser.rs`.
 
 * [rfc7301.txt](./tls/rfc7301.txt) — ALPN. See
@@ -73,8 +73,8 @@ here; see the cross-references at the bottom.
 
 * [rfc5280.txt](./tls/rfc5280.txt) — X.509 / PKIX. Certificate
   chain types are part of the public API of
-  [`src/tls/server/config.rs`](../src/tls/server/config.rs) and
-  `src/tls/client/config.rs`. Validation itself lives in the
+  [`rama-tls/src/server/config.rs`](../../rama-tls/src/server/config.rs) and
+  [`rama-tls/src/client/config.rs`](../../rama-tls/src/client/config.rs). Validation itself lives in the
   `rama-tls-*` crates.
 
 * [rfc5077.txt](./tls/rfc5077.txt) — TLS session resumption with
@@ -101,6 +101,9 @@ Packet parsing and construction in [`src/ip/`](../src/ip/):
 
 * [rfc791.txt](./ip/rfc791.txt) — IPv4 headers, options and fragmentation.
   Traffic class remains raw DSCP/ECN bits; identification is caller-owned.
+* [rfc6437.txt](./ip/rfc6437.txt) — [IPv6 Flow Label](https://www.rfc-editor.org/rfc/rfc6437.txt)
+  §§2–3, obsoletes 3697 and updates 2205 and 2460. [Native transport keys](fingerprint/transport.md)
+  exclude the label. The p0f signature records whether it was nonzero.
 * [rfc8200.txt](./ip/rfc8200.txt) — IPv6 base/extension headers and fragments.
   See [IP fragmentation](../src/ip/fragment/) for §4.5,
   [RFC 5722](ip/rfc5722.txt) §4, [RFC 6946](ip/rfc6946.txt) §4,
@@ -173,13 +176,8 @@ IPv4 carried inside IPv6 addresses, extracted by
 
 ### Fingerprinting
 
-The fingerprint algorithms implemented under
-[`src/fingerprint/`](../src/fingerprint) are not RFCs; they are
-third-party formats whose authoritative descriptions live in external
-repositories or whitepapers. We do not vendor these documents but link out.
-See [fingerprint/README.md](./fingerprint/README.md) for the
-full breakdown — JA3, JA4 / JA4H, Akamai HTTP/2, and PeetPrint —
-with per-spec implementation cross-references and license notes.
+See the [fingerprint index](./fingerprint/README.md) for TCP, UDP, TLS
+and HTTP formats, implementations, licence notes and upstream references.
 
 ### Misc
 

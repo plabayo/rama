@@ -38,6 +38,9 @@ pub use packet::{
     Ipv6Extension, Ipv6Extensions, Ipv6Header, Ipv6Packet, decrement_hop_limit, set_traffic_class,
 };
 
+/// Conventional IP MTU in bytes on Ethernet without jumbo frames.
+pub const ETHERNET_MTU: u16 = 1500;
+
 /// Explicit Congestion Notification codepoint from the low two IP traffic-class bits.
 ///
 /// RFC 8311 permits protocol-specific experimental use of ECT(1), so this type

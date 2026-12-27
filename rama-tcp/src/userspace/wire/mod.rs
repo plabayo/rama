@@ -2,12 +2,12 @@
 
 use super::policy::PreparedOptions;
 use rama_core::bytes::{Buf, BufMut};
-use rama_net::ip::InternetChecksum;
+use rama_net::ip::{InternetChecksum, Ipv4Header, Ipv6Header};
 use std::net::IpAddr;
 
 mod options;
 
-pub use options::{OptionKind, Options};
+pub use options::{OptionKind, OptionShape, Options, TcpOption};
 
 bitflags::bitflags! {
     /// TCP control bits (RFC 9293 §3.1). All eight bits have defined meanings.
@@ -75,14 +75,40 @@ pub struct Header {
     pub reserved: u8,
 }
 
-pub(super) const FIXED_LEN: usize = 20;
+/// TCP header size before options, in bytes (RFC 9293 §3.1).
+pub const FIXED_LEN: usize = 20;
 
-// RFC 9293 §3.1. Data Offset counts 32-bit words in four bits.
-pub(super) const MAX_OPTIONS_LEN: usize = 15 * 4 - FIXED_LEN;
+/// Maximum TCP option area in bytes. Data Offset holds up to 15 words.
+pub const MAX_OPTIONS_LEN: usize = 15 * 4 - FIXED_LEN;
+
+/// Maximum receive window shift count (RFC 7323 §2.3).
+pub const MAX_WINDOW_SCALE: u8 = 14;
+
+/// Timestamp option and two alignment NOPs, in bytes (RFC 7323 Appendix A).
+pub const ALIGNED_TIMESTAMP_LEN: usize = 12;
+
+/// Combined IPv4 and TCP headers without options, in bytes.
+pub const IPV4_OVERHEAD: u32 = (Ipv4Header::BASE_LEN + FIXED_LEN) as u32;
+
+/// Combined IPv6 and TCP headers without extensions or options, in bytes.
+pub const IPV6_OVERHEAD: u32 = (Ipv6Header::BASE_LEN + FIXED_LEN) as u32;
 
 const CHECKSUM: std::ops::Range<usize> = 16..18;
 
 impl Header {
+    /// A SYN or SYN-ACK with no conflicting control flags.
+    pub fn is_opening(&self) -> bool {
+        self.reserved <= 0xf
+            && self.flags.contains(Flags::SYN)
+            && !self.flags.intersects(Flags::RST | Flags::FIN)
+    }
+
+    /// The Accurate ECN bit in the low bit of byte 12 (RFC 9768 §3.1.1).
+    /// Reading this bit does not imply that AccECN was negotiated.
+    pub fn ae(&self) -> bool {
+        self.reserved & 1 != 0
+    }
+
     fn validate_flags(&self) -> Result<(), Error> {
         let control = self.flags & (Flags::SYN | Flags::RST | Flags::FIN);
         if self.reserved != 0 || control.bits().count_ones() > 1 {

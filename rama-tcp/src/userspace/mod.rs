@@ -21,13 +21,17 @@
 //! A forwarding proxy can instead call
 //! [rama_net::ip::dispatch::Dispatcher::dispatch_packet] on
 //! packets selected for local delivery and feed [proto::Connection].
-//! That layer owns no device, random generator or runtime timer.
+//! When reparsing owned output from [rama_net::ip::fragment::Reassembler::push],
+//! apply [rama_net::ip::IpPacket::mark_reassembled] before dispatch.
+//! The connection owns no device, random generator or runtime timer.
 //!
 //! [Driver::with_ip_reassembly] accepts fragmented traffic from peers.
 //! Transmit still uses MSS and path MTU and keeps IPv4 DF set.
 
 pub mod capture;
 mod driver;
+#[cfg(test)]
+pub(crate) mod fixtures;
 mod policy;
 pub mod proto;
 mod receive;

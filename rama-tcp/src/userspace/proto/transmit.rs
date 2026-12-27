@@ -484,10 +484,11 @@ impl Connection {
         let total = size + self.overhead() as usize - wire::FIXED_LEN;
         if syn && self.first_tx.is_none() {
             self.first_tx = Some(Observation {
+                ip_reassembled: false,
                 direction: Direction::Outbound,
                 packet_len: total,
                 payload_len: count,
-                ip_options: [0; 64],
+                ip_options: [0; Observation::IP_OPTIONS_CAPACITY],
                 ip_options_len: 0,
                 role: self.role,
                 source: self.local,
@@ -534,7 +535,14 @@ impl FinalAck {
     ) -> Result<Vec<u8>, wire::Error> {
         let options = self.policy.options.bytes();
         let size = wire::FIXED_LEN + options.len();
-        let mut bytes = vec![0; size + if local.is_ipv4() { 20 } else { 40 }];
+        let mut bytes = vec![
+            0;
+            size + if local.is_ipv4() {
+                Ipv4Header::BASE_LEN
+            } else {
+                Ipv6Header::BASE_LEN
+            }
+        ];
         let payload = ip_payload(
             local.ip(),
             peer.ip(),
@@ -623,7 +631,14 @@ pub(in crate::userspace) fn closed_reply(
     };
     let options = p.options.bytes();
     let size = wire::FIXED_LEN + options.len();
-    let mut out = vec![0; size + if local.is_ipv4() { 20 } else { 40 }];
+    let mut out = vec![
+        0;
+        size + if local.is_ipv4() {
+            Ipv4Header::BASE_LEN
+        } else {
+            Ipv6Header::BASE_LEN
+        }
+    ];
     let dst = ip_payload(local.ip(), peer.ip(), p, p.traffic_class, size, &mut out)?;
     Segment {
         header,

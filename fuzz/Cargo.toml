@@ -477,10 +477,17 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "transport_fingerprint"
+path = "fuzz_targets/transport_fingerprint.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 arbitrary = { workspace = true }
 libfuzzer-sys = { workspace = true, features = ["arbitrary-derive"] }
-rama = { path = "../", features = ["tcp", "dns", "ua", "http-backend", "net", "html", "icap", "js", "quic", "ring", "rustls", "fuzz-utils", "unstable", "masque", "haproxy", "socks5", "ws", "grpc", "multipart"] }
+rama = { path = "../", features = ["tcp", "udp", "dns", "ua", "http-backend", "net", "html", "icap", "js", "quic", "ring", "rustls", "fuzz-utils", "unstable", "masque", "haproxy", "socks5", "ws", "grpc", "multipart"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
