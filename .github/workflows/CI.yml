@@ -363,6 +363,9 @@ jobs:
           # sccache is a net loss on Windows (mozilla/sccache#2789: ~0% hits, every
           # write bounces) and its failed entries evict useful macOS/Linux ones.
           sccache: ${{ startsWith(matrix.os, 'windows') && 'false' || 'true' }}
+      - name: Locate PostgreSQL fixture tools
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.shard == 'applications' }}
+        run: pg_config --bindir >> "$GITHUB_PATH"
       - name: Build core tests
         id: build_core
         run: cargo nextest run --cargo-profile ci --profile ci --all-features ${{ matrix.packages }} --no-run --timings
@@ -373,6 +376,11 @@ jobs:
       - name: Run ignored core tests
         if: ${{ !cancelled() && steps.build_core.outcome == 'success' }}
         run: cargo nextest run --cargo-profile ci --profile ci --test-threads 4 --all-features ${{ matrix.packages }} --run-ignored=only
+      - name: Test mixed-revision profile export against PostgreSQL
+        if: ${{ !cancelled() && steps.build_core.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.shard == 'applications' }}
+        run: |
+          python3 examples/tests/browser_profile/native_postgres.py \
+            cargo nextest run --cargo-profile ci --profile ci --all-features ${{ matrix.packages }} --run-ignored=only export_mixed_revisions
       - name: Save build timings
         if: always()
         continue-on-error: true

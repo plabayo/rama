@@ -1,4 +1,4 @@
-//! Run via examples/tests/browser_profile/native_postgres.py's run() fixture.
+//! python3 examples/tests/browser_profile/native_postgres.py cargo test -p rama-cli --bin rama -- --ignored export_mixed_revisions
 use super::super::super::{collector, migrations};
 use super::*;
 use rama::{
@@ -98,6 +98,14 @@ fn connection(
 #[tokio::test]
 #[ignore = "requires a disposable browser_profile PostgreSQL fixture"]
 async fn export_mixed_revisions() {
+    // Workspace CI also runs all ignored tests without a database. Only the
+    // browser fixture may supply the database for this destructive test.
+    if std::env::var_os("RAMA_BROWSER_TEST_PG_NATIVE").is_none()
+        && std::env::var_os("RAMA_BROWSER_TEST_PG_CONTAINER").is_none()
+    {
+        eprintln!("skipping export_mixed_revisions outside the disposable PostgreSQL fixture");
+        return;
+    }
     let url = std::env::var("RAMA_BROWSER_CAPTURE_DATABASE_URL").unwrap();
     let (mut client, driver) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
