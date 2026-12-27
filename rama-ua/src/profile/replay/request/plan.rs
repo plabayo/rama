@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use ahash::{HashMap, HashSet};
+use rama_http::proto::h2::ext::ReceivedHeadersPriority;
 use rama_http::{
     HeaderName, HeaderValue, Version, proto::h3::observation::ObservedFieldRepresentation,
 };
@@ -210,6 +211,13 @@ impl FieldTableBuilder {
 }
 
 impl RequestReplayPlan {
+    pub(crate) fn observed_priority(&self) -> Option<ReceivedHeadersPriority> {
+        self.slots.iter().find_map(|slot| match slot {
+            PlannedSlot::PseudoHeaders(capture) => capture.h2_priority,
+            _ => None,
+        })
+    }
+
     /// Decode and validate `capture` with the same checks replay applies.
     pub(crate) fn decode(
         capture: &CanonicalValue,

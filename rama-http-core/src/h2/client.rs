@@ -164,10 +164,7 @@ use rama_http_types::{
         ext::Protocol,
         h2::{
             PseudoHeader, PseudoHeaderOrder, PseudoHeaderSensitivity,
-            frame::{
-                Headers, Pseudo, Reason, SettingOrder, Settings, SettingsConfig, StreamDependency,
-                StreamId,
-            },
+            frame::{Headers, Pseudo, Reason, SettingOrder, Settings, SettingsConfig, StreamId},
             hpack::BytesStr,
         },
     },
@@ -2144,7 +2141,6 @@ impl Peer {
         protocol: Option<Protocol>,
         end_of_stream: bool,
         headers_pseudo_order: Option<PseudoHeaderOrder>,
-        headers_priority: Option<StreamDependency>,
     ) -> Result<(Headers, Extensions), SendError> {
         let (
             Parts {
@@ -2221,7 +2217,7 @@ impl Peer {
         }
 
         // Create the HEADERS frame
-        let mut frame = Headers::new(id, pseudo, headers, headers_priority);
+        let mut frame = Headers::new(id, pseudo, headers, None);
 
         if end_of_stream {
             frame.set_end_stream()
@@ -2311,8 +2307,7 @@ mod pseudo_sensitivity_tests {
             request.headers_mut().insert(header::HOST, host);
 
             let (frame, _) =
-                Peer::convert_send_message(StreamId::from(1), request, None, true, None, None)
-                    .unwrap();
+                Peer::convert_send_message(StreamId::from(1), request, None, true, None).unwrap();
             let authority = frame.pseudo().authority.as_deref().unwrap();
             assert_eq!(
                 authority.as_bytes(),
@@ -2346,8 +2341,7 @@ mod pseudo_sensitivity_tests {
                 .headers_mut()
                 .insert(rama_http_types::header::HOST, value);
             let (frame, _) =
-                Peer::convert_send_message(StreamId::from(1), request, None, true, None, None)
-                    .unwrap();
+                Peer::convert_send_message(StreamId::from(1), request, None, true, None).unwrap();
             assert_eq!(
                 frame.pseudo().authority.as_deref(),
                 Some(expected),
@@ -2373,7 +2367,7 @@ mod pseudo_sensitivity_tests {
             .headers_mut()
             .insert(rama_http_types::header::HOST, host);
         let (frame, _) =
-            Peer::convert_send_message(StreamId::from(1), request, None, true, None, None).unwrap();
+            Peer::convert_send_message(StreamId::from(1), request, None, true, None).unwrap();
         assert!(frame.pseudo().authority.is_none());
         assert!(frame.fields()[rama_http_types::header::HOST].is_sensitive());
     }

@@ -3,7 +3,10 @@
 use rama_http::{
     Method, Version,
     proto::{
-        h2::{PseudoHeader, PseudoHeaderOrder},
+        h2::{
+            PseudoHeader, PseudoHeaderOrder,
+            ext::{ObservedDependency, ReceivedHeadersPriority},
+        },
         h3::observation::ObservedFieldRepresentation,
     },
 };
@@ -34,6 +37,10 @@ pub struct PseudoHeaderOccurrence {
 pub struct PseudoHeaderCapture {
     pub completeness: ProfileCaptureCompleteness,
     pub version: Version,
+    /// Optional HTTP/2 HEADERS prefix of this same request. Older captures
+    /// and HTTP/3 have no observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h2_priority: Option<ReceivedHeadersPriority>,
     pub fields: Box<[PseudoHeaderOccurrence]>,
 }
 
@@ -74,6 +81,7 @@ impl PseudoHeaderCapture {
         let capture = Self {
             completeness,
             version,
+            h2_priority: None,
             fields: order
                 .iter()
                 .enumerate()
@@ -190,6 +198,39 @@ impl PseudoHeaderCapture {
                 },
             )?;
         }
+        // Preserve the original bytes and structural grouping of old captures.
+        // A priority is part of the sampled request, never its field order.
+        if let Some(priority) = self.h2_priority {
+            if version != 2 {
+                return Err(invalid());
+            }
+            if !structural {
+                match priority {
+                    ReceivedHeadersPriority::Omitted => writer.u8(0)?,
+                    ReceivedHeadersPriority::OmittedAfterOptOut => writer.u8(17)?,
+                    ReceivedHeadersPriority::Signaled {
+                        weight,
+                        exclusive,
+                        dependency,
+                        after_opt_out,
+                    } => {
+                        // Tag zero is omission. The next 16 tags encode four
+                        // dependency observations and the two independent flags.
+                        let parent = match dependency {
+                            ObservedDependency::Unresolved => 0,
+                            ObservedDependency::Root => 1,
+                            ObservedDependency::ByWeight => 2,
+                            ObservedDependency::Other => 3,
+                        };
+                        writer.u8(1
+                            + u8::from(exclusive)
+                            + 2 * parent
+                            + 8 * u8::from(after_opt_out))?;
+                        writer.u8(weight)?;
+                    }
+                }
+            }
+        }
         Ok(writer.finish())
     }
 
@@ -235,10 +276,33 @@ impl PseudoHeaderCapture {
                 representation: decode_representation(&mut reader)?,
             });
         }
+        let h2_priority = if reader.is_finished() {
+            None
+        } else if version == Version::HTTP_2 && !structural {
+            Some(match reader.u8()? {
+                0 => ReceivedHeadersPriority::Omitted,
+                17 => ReceivedHeadersPriority::OmittedAfterOptOut,
+                tag @ 1..=16 => ReceivedHeadersPriority::Signaled {
+                    weight: reader.u8()?,
+                    exclusive: (tag - 1) & 1 != 0,
+                    dependency: match ((tag - 1) >> 1) & 3 {
+                        0 => ObservedDependency::Unresolved,
+                        1 => ObservedDependency::Root,
+                        2 => ObservedDependency::ByWeight,
+                        _ => ObservedDependency::Other,
+                    },
+                    after_opt_out: tag > 8,
+                },
+                _ => return Err(invalid()),
+            })
+        } else {
+            return Err(invalid());
+        };
         reader.finish()?;
         let capture = Self {
             completeness,
             version,
+            h2_priority,
             fields: fields.into(),
         };
         if capture.encode(maximum_bytes, structural)?.bytes != value.bytes {

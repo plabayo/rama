@@ -7,7 +7,6 @@ use rama_http::{
     Version,
     headers::{ContentType, HeaderMapExt, SecFetchMode, SecPurpose, XRequestedWith},
     inspect::capture::{CaptureMetadata, CaptureStore, StoredRecord},
-    proto::h2::{PseudoHeaderOrder, frame::EarlyFrameCapture},
 };
 use rama_inspect::search::matches_display;
 
@@ -52,10 +51,8 @@ impl ProfileInspector {
             .headers
             .get(rama_http::header::USER_AGENT)
             .and_then(|value| value.to_str().ok());
-        let settings = (parts.version == Version::HTTP_2).then(|| Http2Settings {
-            http_pseudo_headers: parts.extensions.get_ref::<PseudoHeaderOrder>().cloned(),
-            early_frames: parts.extensions.get_ref::<EarlyFrameCapture>().cloned(),
-        });
+        let settings =
+            (parts.version == Version::HTTP_2).then(|| Http2Settings::capture(&parts.extensions));
         // The handshake's request initiator is supplied by the WS adapter.
         let websocket =
             parts.extensions.get_ref::<RequestInitiator>() == Some(&RequestInitiator::Ws);

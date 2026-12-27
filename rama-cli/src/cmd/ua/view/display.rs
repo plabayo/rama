@@ -5,6 +5,7 @@ use crate::utils::terminal::display_text;
 use jiff::{Timestamp, tz::TimeZone};
 use rama::{
     error::{BoxError, BoxErrorExt as _},
+    http::proto::h2::ext::ObservedDependency,
     ua::UserAgent,
     ua::profile::{
         analysis::{
@@ -368,6 +369,20 @@ impl Row {
             },
             self.weight
         );
+        if let Some(profile) = &self.profile.captured {
+            let (covered, total, dependency) = super::coverage::h2_priority_coverage(profile);
+            if total != 0 {
+                let rule = match dependency {
+                    ObservedDependency::Unresolved => "unknown",
+                    ObservedDependency::Root => "root",
+                    ObservedDependency::ByWeight => "by-weight",
+                    ObservedDependency::Other => "unsupported",
+                };
+                summary.push_str(&format!(
+                    "  h2-priority={covered}/{total} flows  h2-parent={rule}"
+                ));
+            }
+        }
         for template in &self.profile.key.app_templates {
             summary.push_str("  app-template=");
             summary.push_str(template.as_str());

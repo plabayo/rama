@@ -98,16 +98,21 @@ remote-healthcheck *ARGS:
 # The database is only reachable over Fly's private network, e.g. after `fly wireguard`.
 # Refresh rama-ua's embedded profiles from the fp database in RAMA_FP_DATABASE_URL.
 [unix]
-update-embedded-profiles DAYS="30":
+update-embedded-profiles DAYS="":
     #!/usr/bin/env bash
     set -euo pipefail
     days={{quote(DAYS)}}
-    case "$days" in ''|*[!0-9]*) echo "DAYS must be a positive integer" >&2; exit 1 ;; esac
+    # Leave the default window to rama ua export.
+    case "$days" in
+        '') set -- ;;
+        *[!0-9]*|0) echo "DAYS must be a positive integer" >&2; exit 1 ;;
+        *) set -- --days "$days" ;;
+    esac
     : "${RAMA_FP_DATABASE_URL:?set RAMA_FP_DATABASE_URL to the fp database}"
     target=rama-ua/src/profile/format/embed_profiles.bin
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    cargo run -p rama-cli -- ua export --authorized --embed --days "$days" --output "$tmp/embed_profiles.bin"
+    cargo run -p rama-cli -- ua export --authorized --embed "$@" --output "$tmp/embed_profiles.bin"
     cargo run -p rama-cli -- ua view "$tmp/embed_profiles.bin" --summary
     mv "$tmp/embed_profiles.bin" "$target"
     # The temporary file is private; the tracked one is not.

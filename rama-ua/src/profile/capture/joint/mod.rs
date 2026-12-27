@@ -1,5 +1,10 @@
 //! Complete component tuples retain observed cross-component correlations.
 
+#[cfg(feature = "tls")]
+mod revision;
+#[cfg(feature = "tls")]
+pub use revision::{ConnectionCaptureKind, connection_capture_kind};
+
 use rama_utils::octets::kib;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};

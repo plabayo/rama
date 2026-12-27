@@ -1627,7 +1627,6 @@ mod tests {
             None,
             true,
             None,
-            None,
         )
         .unwrap();
         let mut wire = BytesMut::new();
@@ -1970,7 +1969,6 @@ mod tests {
             None,
             true,
             None,
-            None,
         )
         .ok()?;
         frame
@@ -2176,7 +2174,6 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
             )
             .unwrap();
             assert_eq!(
@@ -2206,7 +2203,6 @@ mod tests {
                     request(uri, hosts),
                     None,
                     true,
-                    None,
                     None,
                 )
                 .unwrap_err();
@@ -2374,7 +2370,6 @@ mod tests {
                         protocol,
                         true,
                         None,
-                        None,
                     )
                     .unwrap_or_else(|error| panic!("{version} {case} h2: {error:?}"));
                     assert_eq!(
@@ -2509,7 +2504,6 @@ mod tests {
                 protocol.map(rama_http_types::proto::ext::Protocol::from_static),
                 true,
                 None,
-                None,
             )
             .unwrap();
             assert_eq!(frame.pseudo().path.as_deref(), Some(wire_path), "h2 {case}");
@@ -2621,7 +2615,6 @@ mod tests {
                         None,
                         true,
                         None,
-                        None,
                     )
                     .unwrap();
                     let (pseudo, _) = frame.into_parts();
@@ -2669,7 +2662,6 @@ mod tests {
             from_h1(),
             None,
             true,
-            None,
             None,
         )
         .unwrap();
@@ -2927,7 +2919,6 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
             )
             .ok()
             .map(|(frame, _)| frame.pseudo().authority.as_deref().unwrap().to_owned());
@@ -2990,7 +2981,6 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
             )
             .ok()
             .map(|(frame, _)| frame.pseudo().authority.as_deref().unwrap().to_owned());
@@ -3023,7 +3013,6 @@ mod tests {
                 extended(),
                 Some(ext::Protocol::WEBSOCKET),
                 true,
-                None,
                 None,
             )
             .unwrap();
@@ -3129,7 +3118,6 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
             )
             .unwrap();
             assert!(
@@ -3213,7 +3201,6 @@ mod tests {
                         request,
                         None,
                         true,
-                        None,
                         None,
                     )
                     .unwrap();
@@ -3687,7 +3674,6 @@ mod tests {
                     protocol,
                     true,
                     None,
-                    None,
                 );
                 if let Ok((frame, _)) = &sent_h2 {
                     assert_routed(
@@ -3765,7 +3751,6 @@ mod tests {
                     request,
                     None,
                     true,
-                    None,
                     None,
                 )
                 .unwrap();
@@ -3870,7 +3855,6 @@ mod tests {
                     received(),
                     None,
                     true,
-                    None,
                     None,
                 )
                 .unwrap();

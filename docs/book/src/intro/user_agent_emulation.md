@@ -49,6 +49,13 @@ never stands in for an ordinary request, nor the other way around. The
 [`ProfileEmulateLayer`](https://ramaproxy.org/docs/rama/ua/layer/emulate/struct.ProfileEmulateLayer.html)
 documentation has the complete rules.
 
+For HTTP/2, `rama ua view --summary` shows how many flows have priority
+observations (`h2-priority`) and which parent selection rule the captures
+support (`h2-parent`). A request without priority evidence sends no prefix.
+An unknown parent rule uses stream zero. If the server opts out of HTTP/2
+priorities, Rama stops signaling unless the profile shows that the client
+kept signaling after acknowledging the opt-out.
+
 ## HTTP/3 profile budgets
 
 Browsers advertise larger QPACK receive limits than Rama's defaults; Chrome, for
@@ -74,7 +81,15 @@ The embedded profiles are stored at [`rama-ua/src/profile/format/embed_profiles.
 - counted TLS ClientHellos over TCP and over QUIC
 - QUIC transport parameters and first-flight structure, where the browser used HTTP/3
 
-The profiles are analyzed when they are exported, so loading them decompresses and decodes the file and recomputes the content digests it leaves out, in well under a second. Refresh it with `just update-embedded-profiles`; `rama ua compact profiles.json --output embed_profiles.bin` compiles an archive of your own the same way. `rama ua export --embed` and `rama ua compact` accept `--exclude-user-agent` to leave out a profile that cannot emulate itself; the refresh recipe passes the exclusions listed in `rama-fp/justfile`.
+Profiles are analyzed at export time. Loading decompresses and decodes the
+file and recomputes the content digests it leaves out. To refresh the embedded
+set from authorized captures, use `just update-embedded-profiles`. It uses
+the [same capture window as the CLI](./user_agent_capture.md#refreshing-profiles).
+Pass the number of days to override it, for example `just update-embedded-profiles 7`.
+
+To compile your own archive, run `rama ua compact profiles.json --output embed_profiles.bin`.
+Both `rama ua export --embed` and `rama ua compact` accept `--exclude-user-agent`
+to leave out a profile that cannot emulate itself.
 
 To see which browsers, versions and protocols (H1, H2, H3, TLS over TCP, QUIC) your build embeds, run `rama ua view --embedded`; add `--summary` for a plain list. `rama ua view FILE` does the same for an exported archive or a compiled set, such as the embedded file of another Rama version.
 

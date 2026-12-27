@@ -2,19 +2,23 @@
 
 use rama::{
     error::CauseExt as _,
+    futures::TryStreamExt as _,
+    http::{Method, Version},
     telemetry::tracing,
     ua::profile::{
         analysis::profile::{
-            ProfileAnalysisLimits, normalize_profile_evidence, normalized_scope_id,
+            ProfileAnalysisLimits, normalize_profile_evidence, normalized_flow_id,
+            normalized_scope_id,
         },
+        capture::joint::connection_capture_kind,
         evidence::{
             ProfileEvidence, ProfileScopeEvidence,
             window::{DayBucketSnapshot, RetainedBucketsSnapshot},
         },
-        model::identity::ProfileKey,
+        model::identity::{FlowKey, ProfileKey},
     },
 };
-use tokio_postgres::IsolationLevel;
+use tokio_postgres::{IsolationLevel, types::ToSql};
 
 use super::*;
 
@@ -45,8 +49,10 @@ pub(in super::super) struct ScopeTruncation {
     pub dropped_stored_scopes: usize,
     /// Normalized scopes those dropped stored scopes belong to.
     pub dropped_scopes: usize,
-    /// Stored scopes not exported because the profile has captures of a newer revision.
+    /// Stored scopes not exported when a newer revision covers the same flow or connection kind.
     pub superseded_scopes: usize,
+    /// HTTP/3 bootstrap scopes left without their exact request recipe.
+    pub unbound_bootstraps: usize,
 }
 
 impl ScopeTruncation {
@@ -64,37 +70,8 @@ fn canonical(id: Vec<u8>, bytes: Option<Vec<u8>>) -> Result<CanonicalValue, BoxE
     })
 }
 
-/// SQL capture revision of bucket `b`: the structure-ID frame tells revision 0 from a u16 tail.
-macro_rules! scope_revision {
-    () => {
-        "(CASE WHEN substring(b.scope_canonical FROM octet_length(b.scope_canonical)-41 FOR 8)
-           ='\\x0000000000000020'::bytea
-          THEN get_byte(b.scope_canonical,octet_length(b.scope_canonical)-2)*256
-           +get_byte(b.scope_canonical,octet_length(b.scope_canonical)-1) ELSE 0 END)"
-    };
-}
-
 /// Run `count` loads in pipelined chunks. Each chunk's bytes are charged before the next
 /// chunk starts, so beyond the budget at most one chunk of loads holds retained bytes.
-/// Each flow's best-ranked row per layer, then the rest, both in rank order, so a
-/// new flow is never evicted by more popular shapes of known flows.
-fn coverage_first<T, K: Ord>(
-    rows: impl IntoIterator<Item = T>,
-    mut coverage: impl FnMut(&T) -> Result<K, BoxError>,
-) -> Result<Vec<T>, BoxError> {
-    let mut covered = BTreeSet::new();
-    let (mut ranked, mut rest) = (Vec::new(), Vec::new());
-    for row in rows {
-        if covered.insert(coverage(&row)?) {
-            ranked.push(row);
-        } else {
-            rest.push(row);
-        }
-    }
-    ranked.append(&mut rest);
-    Ok(ranked)
-}
-
 async fn load_in_chunks<T, F, Fut>(
     count: usize,
     remaining: &mut usize,
@@ -138,6 +115,98 @@ async fn load_budgeted_bucket(
     let stored =
         load_retained_bucket(transaction, authorized, day, input, seed, limits, &mut left).await?;
     Ok((stored, budget - left))
+}
+
+/// Only aliases cross the wire. The first structure of a connection kind
+/// names its group for this query only and never becomes a stored identity.
+#[derive(Default)]
+struct RevisionKeys {
+    stored: Vec<Vec<u8>>,
+    normalized: Vec<Vec<u8>>,
+    bootstraps: BTreeMap<ValueId, (ValueId, Method)>,
+}
+
+/// Stream the distinct keys so superseded shapes cannot fill an unbounded
+/// result vector. Charge them before decoding or admitting any aliases.
+async fn revision_keys(
+    keys: tokio_postgres::RowStream,
+    maximum: usize,
+    work: &mut usize,
+) -> Result<RevisionKeys, BoxError> {
+    let mut keys = std::pin::pin!(keys);
+    let mut groups = BTreeMap::new();
+    let mut result = RevisionKeys::default();
+    while let Some(row) = keys.try_next().await? {
+        let value = canonical(row.try_get(1)?, row.try_get(2)?)?;
+        *work = work
+            .checked_sub(value.bytes.len() + 64)
+            .ok_or_else(|| bounded("export revision work"))?;
+        let group = if row.try_get::<_, bool>(0)? {
+            let (kind, initial) = connection_capture_kind(&value, maximum)?;
+            if let Some(request) = initial {
+                result.bootstraps.insert(value.id, request);
+            }
+            *groups.entry(kind).or_insert(value.id)
+        } else {
+            normalized_flow_id(&value, maximum)?
+        };
+        if group != value.id {
+            result.stored.push(value.id.0.to_vec());
+            result.normalized.push(group.0.to_vec());
+        }
+    }
+    Ok(result)
+}
+
+/// An H3 connection can name only the exact request recipe in its context.
+/// Its structure includes the recipe id, so all values in a scope agree.
+fn remove_unbound_bootstraps(
+    scopes: &mut Vec<ProfileScopeEvidence>,
+    bootstraps: &BTreeMap<ValueId, (ValueId, Method)>,
+    maximum: usize,
+) -> Result<usize, BoxError> {
+    let mut newest = BTreeMap::new();
+    let mut recipes = BTreeSet::new();
+    for scope in scopes
+        .iter()
+        .filter(|s| s.window.domain == CanonicalDomain::Joint)
+    {
+        let Some(flow) = &scope.flow else { continue };
+        if let FlowKey::Http {
+            version: Version::HTTP_3,
+            method,
+            mut connection,
+            ..
+        } = FlowKey::from_canonical(flow, maximum)?
+        {
+            let revision = ProfileObservationScope::from_canonical(&scope.scope, maximum)?.revision;
+            connection.transport = None;
+            let latest = newest.entry(connection.clone()).or_insert(revision);
+            *latest = (*latest).max(revision);
+            for day in &scope.window.buckets {
+                for value in &day.bucket.values {
+                    recipes.insert((connection.clone(), value.id, method.clone()));
+                }
+            }
+        }
+    }
+    let mut unbound = BTreeSet::new();
+    for scope in scopes.iter() {
+        if let Some((request, method)) = bootstraps.get(&scope.structure.id) {
+            let context = ProfileObservationScope::from_canonical(&scope.scope, maximum)?;
+            // Only a newer request can have retired an older recipe. A current
+            // connection whose recipe aged out can still serve ordinary traffic.
+            if newest
+                .get(&context.connection)
+                .is_some_and(|&revision| revision > context.revision)
+                && !recipes.contains(&(context.connection, *request, method.clone()))
+            {
+                unbound.insert(scope.scope.id);
+            }
+        }
+    }
+    scopes.retain(|scope| !unbound.contains(&scope.scope.id));
+    Ok(unbound.len())
 }
 
 /// One profile with buckets in the export window, in export order.
@@ -257,22 +326,19 @@ pub(in super::super) async fn load_profile(
         let profile = canonical(row.try_get(0)?, row.try_get(1)?)?;
         // Independent lookups share one round trip.
         let (first_sql, current_sql) = (i64::from(first), i64::from(current_day));
-        let (quota, newest) = future::try_join(
+        let (quota, keys) = future::try_join(
             transaction.query_one(
                 "SELECT watermark,sampler_seed,buckets,runs,interned_values FROM fp_v2.quotas WHERE authorized=$1",
                 &[&authorized],
             ),
-            transaction.query_one(
-                concat!(
-                    "SELECT max(",
-                    scope_revision!(),
-                    ") FROM fp_v2.buckets b
-                     WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4"
-                ),
-                &[&authorized, &&profile.id.0[..], &first_sql, &current_sql],
+            transaction.query_raw(
+                include_str!("revision_keys.sql"),
+                [&authorized as &(dyn ToSql + Sync), &&profile.id.0[..], &first_sql, &current_sql, &maximum],
             ),
-        )
-        .await?;
+        ).await?;
+        let mut work = analysis_limits.maximum_work;
+        let RevisionKeys { stored, normalized, bootstraps } =
+            revision_keys(keys, analysis_limits.metadata_bytes, &mut work).await?;
         if u32::try_from(quota.try_get::<_, i64>(0)?)? > current_day {
             return Err(invalid("export clock predates store watermark"));
         }
@@ -283,82 +349,34 @@ pub(in super::super) async fn load_profile(
             quota.try_get(4)?,
         )?
         .ok_or_else(|| invalid("export sampler seed missing"))?;
-        // Rank and limit only the newest revision so superseded captures never replay.
-        let newest: i32 = newest
-            .try_get::<_, Option<i32>>(0)?
-            .ok_or_else(|| invalid("export profile without buckets"))?;
-        let stored_limit = bounded_rows(analysis_limits.stored_scopes)?;
-        let (rows, superseded) = future::try_join(transaction.query(
-            concat!("SELECT b.scope,
-              CASE WHEN octet_length(b.scope_canonical)::bigint <= $5 THEN b.scope_canonical END,
-              b.domain,b.structure_id,
-              CASE WHEN octet_length(s.canonical)::bigint <= $5 THEN s.canonical END,
-              b.flow_id,CASE WHEN octet_length(f.canonical)::bigint <= $5 THEN f.canonical END,
-              array_agg(b.day ORDER BY b.day)
-             FROM fp_v2.buckets b JOIN fp_v2.structures s ON s.authorized=b.authorized AND s.id=b.structure_id
-             LEFT JOIN fp_v2.flows f ON f.authorized=b.authorized AND f.profile_id=b.profile_id AND f.id=b.flow_id
-             WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND ",
-             scope_revision!(),
-             "=$7
-             GROUP BY b.scope,b.scope_canonical,b.domain,b.structure_id,s.canonical,b.flow_id,f.canonical
-             ORDER BY (SELECT count(DISTINCT x.run) FROM fp_v2.samples x WHERE x.authorized=$1
-               AND x.scope=b.scope AND x.day BETWEEN $3 AND $4) DESC,
-              count(*) DESC, sum(b.total) DESC, b.scope LIMIT $6"),
-            &[&authorized,&&profile.id.0[..],&first_sql,&current_sql,&maximum,&stored_limit,&newest],
-        ), transaction.query_one(
-                concat!(
-                    "SELECT count(DISTINCT b.scope) FROM fp_v2.buckets b
-                     WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND ",
-                    scope_revision!(),
-                    "<>$5"
-                ),
-                &[&authorized, &&profile.id.0[..], &first_sql, &current_sql, &newest],
-        ))
-        .await?;
-        let superseded: i64 = superseded.try_get(0)?;
+        let rows = transaction.query(
+            include_str!("export.sql"),
+            &[&authorized, &&profile.id.0[..], &first_sql, &current_sql, &maximum,
+              &integer(analysis_limits.stored_scopes)?, &stored, &normalized],
+        ).await?;
+        let counts = rows.first().ok_or_else(|| invalid("export profile without buckets"))?;
+        let stored_scopes = usize::try_from(counts.try_get::<_, i64>(9)?)?;
         let mut truncation = ScopeTruncation {
-            stored_scopes: rows.len(),
-            superseded_scopes: usize::try_from(superseded)?,
+            stored_scopes,
+            superseded_scopes: usize::try_from(counts.try_get::<_, i64>(10)?)?,
+            dropped_stored_scopes: stored_scopes.checked_sub(rows.len())
+                .ok_or_else(|| invalid("export retained scope count"))?,
             ..ScopeTruncation::default()
         };
-        if rows.len() > analysis_limits.stored_scopes {
-            let stored: i64 = transaction
-                .query_one(
-                    concat!(
-                        "SELECT count(DISTINCT b.scope) FROM fp_v2.buckets b
-                         WHERE b.authorized=$1 AND b.profile_id=$2 AND b.day BETWEEN $3 AND $4 AND ",
-                        scope_revision!(),
-                        "=$5"
-                    ),
-                    &[&authorized, &&profile.id.0[..], &i64::from(first), &i64::from(current_day), &newest],
-                )
-                .await?
-                .try_get(0)?;
-            truncation.stored_scopes = usize::try_from(stored)?;
-            truncation.dropped_stored_scopes =
-                truncation.stored_scopes - analysis_limits.stored_scopes;
-        }
         let mut remaining = analysis_limits
             .bytes
             .checked_sub(profile.bytes.len())
             .ok_or_else(|| bounded("export bytes"))?;
         let mut planned = Vec::new();
         let mut seen = BTreeSet::new();
-        // Rows rank by capture runs, then days, then volume, so a burst of
-        // high-volume shapes cannot evict shapes seen across runs and days.
-        let ranked = coverage_first(
-            rows.into_iter().take(analysis_limits.stored_scopes),
-            |row| Ok((row.try_get::<_, Option<Vec<u8>>>(5)?, row.try_get::<_, i32>(2)?)),
-        )?;
         let mut kept = BTreeSet::new();
         let mut dropped = BTreeSet::new();
-        let mut work = analysis_limits.maximum_work;
-        for row in ranked {
+        for row in rows {
             let scope = canonical(row.try_get(0)?, row.try_get(1)?)?;
             let revision =
                 ProfileObservationScope::from_canonical(&scope, analysis_limits.metadata_bytes)?
                     .revision;
-            if i32::from(revision) != newest {
+            if i32::from(revision) != row.try_get::<_, i32>(8)? {
                 return Err(invalid("export scope revision"));
             }
             if !seen.insert(scope.id) {
@@ -468,6 +486,11 @@ pub(in super::super) async fn load_profile(
                 window,
             });
         }
+        if !bootstraps.is_empty() {
+            let removed = remove_unbound_bootstraps(&mut scopes, &bootstraps, analysis_limits.metadata_bytes)?;
+            truncation.unbound_bootstraps = removed;
+            truncation.stored_scopes -= removed;
+        }
         let normalized = normalize_profile_evidence(
             &ProfileEvidence {
                 format_version: 1,
@@ -497,7 +520,7 @@ pub(in super::super) async fn load_profile(
             stored_scopes = truncation.stored_scopes,
             dropped_stored_scopes = truncation.dropped_stored_scopes,
             dropped_scopes = truncation.dropped_scopes,
-            "profile export dropped scopes over its bound; kept every flow, then those seen in the most runs and days"
+            "profile export dropped scopes over its bound; prioritized flow coverage, then runs and days"
         );
     }
     Ok(Some((evidence, seed, truncation)))
@@ -538,24 +561,6 @@ mod tests {
         assert_eq!(&*listed.label, "library");
     }
 
-    #[test]
-    fn every_flow_layer_ranks_before_more_popular_shapes_of_known_ones() {
-        // (flow, layer, rank) in popularity order.
-        let rows = [
-            ("old", 1, 0),
-            ("old", 1, 1),
-            ("old", 2, 2),
-            ("old", 1, 3),
-            ("new", 1, 4),
-            ("new", 1, 5),
-        ];
-        let ranked = coverage_first(rows, |&(flow, layer, _)| Ok((flow, layer))).unwrap();
-        assert_eq!(
-            ranked.iter().map(|&(_, _, rank)| rank).collect::<Vec<_>>(),
-            [0, 2, 4, 1, 3, 5]
-        );
-    }
-
     #[tokio::test]
     async fn chunks_are_charged_before_the_next_chunk_starts() {
         let started = AtomicUsize::new(0);
@@ -578,3 +583,7 @@ mod tests {
         assert_eq!(started.load(Ordering::Relaxed), 2 * PIPELINED_BUCKET_LOADS);
     }
 }
+
+#[cfg(test)]
+#[path = "revision_tests.rs"]
+mod revision_tests;

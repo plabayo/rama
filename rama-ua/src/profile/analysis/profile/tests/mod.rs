@@ -150,7 +150,7 @@ fn tls_slot(transport: TlsCaptureTransport, resumed: bool) -> CapturedSlot {
 
 #[test]
 fn evidence_of_every_capture_revision_analyzes_under_its_own_revision() {
-    for revision in [0, CAPTURE_REVISION] {
+    for revision in 0..=CAPTURE_REVISION {
         let evidence = evidence_of_revision(
             vec![vec![CapturedSlot {
                 kind: CapturedSlotKind::Http3Settings,
@@ -1104,6 +1104,7 @@ fn dynamic_path_evidence(indexes: impl IntoIterator<Item = u64>) -> ProfileEvide
     let mut windows = BTreeMap::new();
     for (sequence, index) in indexes.into_iter().enumerate() {
         let pseudo = PseudoHeaderCapture {
+            h2_priority: None,
             completeness: ProfileCaptureCompleteness::Complete,
             version: Version::HTTP_3,
             fields: [

@@ -555,7 +555,7 @@ docker-build-rama-cli:
 
 # Refresh rama-ua's embedded profiles from production.
 [unix]
-update-embedded-profiles DAYS="14":
+update-embedded-profiles DAYS="":
     just rama-fp/update-embedded-profiles {{quote(DAYS)}}
 
 example NAME:

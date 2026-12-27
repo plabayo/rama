@@ -220,18 +220,17 @@ impl ProfileExport {
                         .canonical(&policy)?,
                 }];
                 if version == Version::HTTP_2
-                    && let Some(order) = observed
-                        .h2_settings
-                        .as_ref()
-                        .and_then(|settings| settings.http_pseudo_headers.as_ref())
+                    && let Some(settings) = &observed.h2_settings
+                    && let Some(order) = &settings.http_pseudo_headers
                 {
-                    let pseudo = PseudoHeaderCapture::capture(
+                    let mut pseudo = PseudoHeaderCapture::capture(
                         ProfileCaptureCompleteness::Complete,
                         version,
                         order,
                         None,
                         policy.bytes,
                     )?;
+                    pseudo.h2_priority = settings.headers_priority;
                     pseudo.validate_method(&method)?;
                     slots.push(CapturedSlot {
                         kind: CapturedSlotKind::PseudoHeaders,

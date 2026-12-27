@@ -153,6 +153,7 @@ fn pseudo_import_rejects_duplicates_response_names_and_missing_request_shapes() 
         ],
     ] {
         let capture = PseudoHeaderCapture {
+            h2_priority: None,
             completeness: ProfileCaptureCompleteness::Complete,
             version: Version::HTTP_3,
             fields: names
@@ -468,4 +469,118 @@ fn static_qpack_name_and_value_bindings_reject_forged_regular_headers() {
             Some(&[literal]),
         )
         .unwrap();
+}
+
+#[test]
+fn h2_priority_distinguishes_legacy_omitted_and_explicit_defaults() {
+    let mut request = capture(Version::HTTP_2);
+    let structure = request.structural(1024).unwrap();
+    // Pin the original request bytes, including domain, version and order.
+    assert_eq!(
+        request.canonical(1024).unwrap().bytes.as_ref(),
+        b"rama-profile\0\0\x01\0\x0e\x02\x01\0\0\0\0\0\0\0\x04\0\0\x02\0\x01\0\x03\0"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    for priority in [
+        None,
+        Some(ReceivedHeadersPriority::Omitted),
+        Some(ReceivedHeadersPriority::OmittedAfterOptOut),
+        Some(ReceivedHeadersPriority::Signaled {
+            weight: 15,
+            exclusive: false,
+            dependency: ObservedDependency::Unresolved,
+            after_opt_out: false,
+        }),
+        Some(ReceivedHeadersPriority::Signaled {
+            weight: 255,
+            exclusive: true,
+            dependency: ObservedDependency::Other,
+            after_opt_out: true,
+        }),
+    ] {
+        request.h2_priority = priority;
+        let encoded = request.canonical(1024).unwrap();
+        assert!(ids.insert(encoded.id));
+        assert_eq!(request.structural(1024).unwrap().bytes, structure.bytes);
+        assert_eq!(
+            PseudoHeaderCapture::from_canonical(&encoded, 1024)
+                .unwrap()
+                .h2_priority,
+            priority
+        );
+        request.canonical(encoded.bytes.len() - 1).unwrap_err();
+    }
+    request.version = Version::HTTP_3;
+    request.canonical(1024).unwrap_err();
+    for tail in [&[3][..], &[1], &[2], &[0, 0], &[18, 0], &[255, 255]] {
+        let mut bytes = capture(Version::HTTP_2)
+            .canonical(1024)
+            .unwrap()
+            .bytes
+            .to_vec();
+        bytes.extend_from_slice(tail);
+        PseudoHeaderCapture::from_canonical(&value(bytes), 1024).unwrap_err();
+    }
+}
+
+#[test]
+fn comparison_distinguishes_known_h2_priorities() {
+    use crate::profile::compare::{
+        CaptureComparisonLimits, compare_retained_captures,
+        mode::{CaptureComparisonPolicy, ComparisonMode},
+    };
+    let mut request = capture(Version::HTTP_2);
+    let unknown = request.canonical(1024).unwrap();
+    request.h2_priority = Some(ReceivedHeadersPriority::Omitted);
+    let omitted = request.canonical(1024).unwrap();
+    request.h2_priority = Some(ReceivedHeadersPriority::Signaled {
+        weight: 15,
+        exclusive: false,
+        dependency: ObservedDependency::Unresolved,
+        after_opt_out: false,
+    });
+    let sent = request.canonical(1024).unwrap();
+    let matches = |expected: &CanonicalValue, mode: CaptureComparisonPolicy| {
+        compare_retained_captures(
+            std::slice::from_ref(expected),
+            &sent,
+            mode,
+            CaptureComparisonLimits::default(),
+        )
+        .unwrap()
+        .matched
+    };
+    let mut legacy = crate::profile::fixture::captured_profile(
+        &ProfileKey::new("legacy"),
+        vec![],
+        vec![crate::profile::fixture::RequestFixture::navigate(
+            Version::HTTP_2,
+            HeaderMap::new(),
+        )],
+    )
+    .captured
+    .unwrap();
+    let legacy = std::sync::Arc::make_mut(&mut legacy);
+    for scope in &mut legacy.scopes {
+        scope.context.revision = 1;
+    }
+    assert!(matches(
+        &unknown,
+        ComparisonMode::Replay.for_reference(legacy)
+    ));
+    assert!(!matches(
+        &unknown,
+        ComparisonMode::Literal.for_reference(legacy)
+    ));
+    assert!(!matches(&omitted, ComparisonMode::Replay.into()));
+    request.h2_priority = Some(ReceivedHeadersPriority::Signaled {
+        weight: 15,
+        exclusive: false,
+        dependency: ObservedDependency::ByWeight,
+        after_opt_out: true,
+    });
+    let overlapping = request.canonical(1024).unwrap();
+    assert!(!matches(&overlapping, ComparisonMode::Literal.into()));
+    assert!(matches(&overlapping, ComparisonMode::Replay.into()));
+    assert!(matches(&overlapping, ComparisonMode::NativeReplay.into()));
 }

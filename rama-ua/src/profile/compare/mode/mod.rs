@@ -1,7 +1,9 @@
 //! Explicit comparison policies; stored evidence is never rewritten.
 
 use rama_http::Version;
+use rama_http::proto::h2::ext::ReceivedHeadersPriority;
 use rama_http::proto::h3::observation::{FieldRepresentation, ObservedFieldRepresentation};
+use rama_net::tls::ApplicationProtocol;
 #[cfg(feature = "tls")]
 use rama_tls::ExtensionId;
 use serde::Serialize;
@@ -12,8 +14,9 @@ use crate::profile::capture::tls::{
     TlsCaptureLimits, TlsCaptureTransport, TlsCapturedExtensionValue,
 };
 use crate::profile::{
-    analysis::profile::AnalyzedProfile,
+    analysis::profile::{AnalyzedProfile, AnalyzedProfileScope},
     capture::{
+        H2_HEADERS_PRIORITY_REVISION,
         headers::HeaderCapturePolicy,
         http2::H2CaptureLimits,
         http3::{H3CapturedEvent, H3SequenceCaptureLimits, bootstrap::H3BootstrapLimits},
@@ -50,10 +53,14 @@ impl ComparisonMode {
             Self::Literal => &[],
             Self::Replay => &[
                 "HTTP/2 SETTINGS acknowledgements",
+                "HTTP/2 HEADERS parent selection and opt-out timing on the captured connection",
+                "HTTP/2 HEADERS priority when the reference request predates capture revision 2",
                 "QPACK dynamic-table reference indexes (connection-local state)",
             ],
             Self::NativeReplay => &[
                 "HTTP/2 SETTINGS acknowledgements",
+                "HTTP/2 HEADERS parent selection and opt-out timing on the captured connection",
+                "HTTP/2 HEADERS priority when the reference request predates capture revision 2",
                 "QPACK dynamic-table reference indexes (connection-local state)",
                 "HTTP/3 publication order across independent streams (stream IDs and per-stream order stay exact)",
                 "reference TCP ALPN narrowed to the sole captured TCP HTTP version",
@@ -62,10 +69,26 @@ impl ComparisonMode {
         }
     }
 
-    /// Use captured flow versions to derive the native replay offer for this archive.
+    /// Derive the native replay offer from the whole profile. For mixed revisions
+    /// also select the reference scope with [`CaptureComparisonPolicy::for_scope`].
     #[must_use]
     pub fn for_reference(self, profile: &AnalyzedProfile) -> CaptureComparisonPolicy {
         let mut policy = CaptureComparisonPolicy::from(self);
+        let mut h2 = profile
+            .scopes
+            .iter()
+            .filter(|scope| {
+                matches!(
+                    &scope.flow,
+                    Some(FlowKey::Http {
+                        version: Version::HTTP_2,
+                        ..
+                    })
+                )
+            })
+            .peekable();
+        policy.legacy_h2 = h2.peek().is_some()
+            && h2.all(|scope| scope.context.revision < H2_HEADERS_PRIORITY_REVISION);
         if self == Self::NativeReplay {
             let mut versions = profile.scopes.iter().filter_map(|scope| match &scope.flow {
                 Some(FlowKey::Http { version, .. }) if *version != Version::HTTP_3 => {
@@ -77,8 +100,8 @@ impl ComparisonMode {
                 && versions.all(|other| other == version)
             {
                 policy.tcp_alpn = match version {
-                    Version::HTTP_11 => Some(b"http/1.1"),
-                    Version::HTTP_2 => Some(b"h2"),
+                    Version::HTTP_11 => Some(ApplicationProtocol::HTTP_11.as_bytes()),
+                    Version::HTTP_2 => Some(ApplicationProtocol::HTTP_2.as_bytes()),
                     _ => None,
                 };
             }
@@ -92,6 +115,7 @@ impl ComparisonMode {
 pub struct CaptureComparisonPolicy {
     pub(super) mode: ComparisonMode,
     tcp_alpn: Option<&'static [u8]>,
+    legacy_h2: bool,
 }
 
 impl From<ComparisonMode> for CaptureComparisonPolicy {
@@ -99,11 +123,20 @@ impl From<ComparisonMode> for CaptureComparisonPolicy {
         Self {
             mode,
             tcp_alpn: None,
+            legacy_h2: false,
         }
     }
 }
 
 impl CaptureComparisonPolicy {
+    /// Compare against this reference scope's capture capabilities while
+    /// retaining the profile-wide TLS offer. Literal mode always stays exact.
+    #[must_use]
+    pub fn for_scope(mut self, reference: &AnalyzedProfileScope) -> Self {
+        self.legacy_h2 = reference.context.revision < H2_HEADERS_PRIORITY_REVISION;
+        self
+    }
+
     pub(super) fn project<'a>(
         self,
         value: &'a CanonicalValue,
@@ -218,12 +251,33 @@ impl CaptureComparisonPolicy {
                 })?
             }
             DecodedCapture::PseudoHeaders(mut capture) => {
-                if !project_dynamic_indexes(
-                    capture
-                        .fields
-                        .iter_mut()
-                        .map(|field| &mut field.representation),
-                ) {
+                let original = capture.h2_priority;
+                if self.legacy_h2 {
+                    capture.h2_priority = None;
+                } else {
+                    match &mut capture.h2_priority {
+                        Some(ReceivedHeadersPriority::Signaled {
+                            dependency,
+                            after_opt_out,
+                            ..
+                        }) => {
+                            *dependency = Default::default();
+                            *after_opt_out = false;
+                        }
+                        Some(ReceivedHeadersPriority::OmittedAfterOptOut) => {
+                            capture.h2_priority = Some(ReceivedHeadersPriority::Omitted)
+                        }
+                        _ => (),
+                    }
+                }
+                if original == capture.h2_priority
+                    && !project_dynamic_indexes(
+                        capture
+                            .fields
+                            .iter_mut()
+                            .map(|field| &mut field.representation),
+                    )
+                {
                     return Ok(Cow::Borrowed(value));
                 }
                 capture.canonical(bytes)?

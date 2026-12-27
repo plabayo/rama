@@ -177,28 +177,50 @@ fn fill_transport(
     if context.connection.transport.is_some() {
         return Ok(Some(flow.clone()));
     }
-    let mut key = FlowKey::from_canonical(flow, maximum_bytes)?;
+    let key = FlowKey::from_canonical(flow, maximum_bytes)?;
+    let Some((filled, transport)) = with_transport(key, maximum_bytes)? else {
+        return Ok(Some(flow.clone()));
+    };
+    context.connection.transport = Some(transport);
+    context.flow = Some(filled.id);
+    Ok(Some(filled))
+}
+
+/// Identity used when selecting a capture revision before loading its buckets.
+/// Legacy HTTP/2 and HTTP/3 requests acquire the same transport as in analysis.
+pub fn normalized_flow_id(
+    flow: &CanonicalValue,
+    maximum_bytes: usize,
+) -> Result<ValueId, ProfileDataError> {
+    let key = FlowKey::from_canonical(flow, maximum_bytes)?;
+    if matches!(&key, FlowKey::Http { connection, .. } if connection.transport.is_some()) {
+        return Ok(flow.id);
+    }
+    Ok(with_transport(key, maximum_bytes)?.map_or(flow.id, |(filled, _)| filled.id))
+}
+
+fn with_transport(
+    mut key: FlowKey,
+    maximum_bytes: usize,
+) -> Result<Option<(CanonicalValue, Transport)>, ProfileDataError> {
     let FlowKey::Http {
         version,
         connection,
         ..
     } = &mut key
     else {
-        return Ok(Some(flow.clone()));
+        return Ok(None);
     };
     let transport = match *version {
         Version::HTTP_2 => Transport::TlsTcp,
         Version::HTTP_3 => Transport::QuicTls,
-        _ => return Ok(Some(flow.clone())),
+        _ => return Ok(None),
     };
     if connection.transport.is_some() {
         return Err(ProfileDataError::Invalid("flow connection context"));
     }
     connection.transport = Some(transport);
-    context.connection.transport = Some(transport);
-    let filled = key.canonical(maximum_bytes)?;
-    context.flow = Some(filled.id);
-    Ok(Some(filled))
+    Ok(Some((key.canonical(maximum_bytes)?, transport)))
 }
 
 fn owned_context(

@@ -791,6 +791,21 @@ impl SelectedProfile {
         {
             scopes.retain(|(index, _)| self.request_shapes.ech_connection(analysis, *index));
         }
+        // A recaptured resumption offer cannot replace a full handshake.
+        // Leave the common single-revision draw untouched.
+        if let Some((_, first)) = scopes.first()
+            && scopes
+                .iter()
+                .any(|(_, s)| s.context.revision != first.context.revision)
+        {
+            let group = |index| usize::from(self.request_shapes.resumes_session(analysis, index));
+            let mut newest = [0; 2];
+            for (index, scope) in &scopes {
+                let latest = &mut newest[group(*index)];
+                *latest = (*latest).max(scope.context.revision);
+            }
+            scopes.retain(|(index, scope)| scope.context.revision == newest[group(*index)]);
+        }
         scopes.sort_unstable_by_key(|(_index, scope)| scope.id);
         let mut scope_draw = ProfileDraw::new(
             seed,
@@ -1082,6 +1097,15 @@ impl SelectedProfile {
         }
         if candidates.is_empty() {
             return Err(SelectionError::IncompatibleRequestShape);
+        }
+        // Request pins, flow distance and header fit take precedence. Do not mix
+        // legacy and recaptured evidence at the same distance (e.g. IPv4 and IPv6).
+        if let Some(newest) = candidates
+            .iter()
+            .map(|(_, scope, ..)| scope.context.revision)
+            .max()
+        {
+            candidates.retain(|(_, scope, ..)| scope.context.revision == newest);
         }
         candidates.sort_unstable_by_key(|(_index, scope, _variants, _covered)| scope.id);
 

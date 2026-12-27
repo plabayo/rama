@@ -334,6 +334,7 @@ fn every_reason() -> (ReadTally, ExportLeftOut) {
         ],
         left_window: vec!["gone/1\u{1b}[31m".into()],
         superseded_scopes: 3,
+        unbound_bootstraps: 2,
         superseded_profiles: 1,
         ..ReadTally::default()
     };
@@ -369,6 +370,7 @@ fn export_report_accounts_for_every_listed_profile() {
         let bound = format!("{} MiB", budget.maximum_work().unwrap() / mib(1));
         assert!(unread(&command).contains(&bound));
     }
+    assert!(text.contains("2 HTTP/3 bootstrap scopes"));
     assert!(text.lines().any(|line| line.contains("export days (2)")));
     assert!(text.lines().any(|line| line.contains("1 of 2 excluded")));
     assert!(

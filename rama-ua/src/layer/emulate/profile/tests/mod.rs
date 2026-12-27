@@ -77,6 +77,7 @@ use crate::{
 
 mod bootstrap;
 mod connection_compiler;
+mod h2_priority;
 // Every embedded browser profile replays a TLS ClientHello.
 #[cfg(all(feature = "embed-profiles", feature = "tls"))]
 mod embedded;

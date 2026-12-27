@@ -1,6 +1,7 @@
 mod buffer;
 mod counts;
 mod flow_control;
+mod headers_priority;
 mod prioritize;
 mod recv;
 mod send;
@@ -55,6 +56,9 @@ pub(crate) struct Config {
 
     /// The stream ID to start the next local stream with
     pub local_next_stream_id: StreamId,
+
+    /// Initial local SETTINGS_NO_RFC7540_PRIORITIES opt-out.
+    pub local_no_rfc7540_priorities: bool,
 
     /// If the local peer is willing to receive push promises
     pub local_push_enabled: bool,

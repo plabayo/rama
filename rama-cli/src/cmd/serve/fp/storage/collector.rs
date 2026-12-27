@@ -6,7 +6,7 @@ use rama::{
     http::{
         HeaderMap, Method, Version,
         proto::{
-            h2::{PseudoHeaderOrder, frame::EarlyFrameCapture},
+            h2::{PseudoHeaderOrder, ext::ReceivedHeadersPriority, frame::EarlyFrameCapture},
             h3::observation::{H3RequestObservation, ObservedEncoderInstruction},
         },
     },
@@ -147,13 +147,16 @@ pub(super) fn request_capture(
         value: captured.canonical(&policy)?,
     }];
     if let Some(order) = pseudo_order {
-        let pseudo = PseudoHeaderCapture::capture(
+        let mut pseudo = PseudoHeaderCapture::capture(
             ProfileCaptureCompleteness::Complete,
             version,
             order,
             pseudo_representations,
             policy.bytes,
         )?;
+        if version == Version::HTTP_2 {
+            pseudo.h2_priority = ext.get_ref::<ReceivedHeadersPriority>().copied();
+        }
         pseudo.validate_method(&method)?;
         slots.push(CapturedSlot {
             kind: CapturedSlotKind::PseudoHeaders,

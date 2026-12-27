@@ -196,6 +196,7 @@ impl Recv {
         frame: frame::Headers,
         stream: &mut store::Ptr,
         counts: &mut Counts,
+        next_expected: StreamId,
     ) -> Result<(), RecvHeaderBlockError<Option<frame::Headers>>> {
         tracing::trace!("opening stream; init_window={}", self.init_window_sz);
         let is_initial = stream.state.recv_open(&frame)?;
@@ -319,6 +320,7 @@ impl Recv {
 
         let stream_id = frame.stream_id();
         let header_size = frame.calculate_header_list_size();
+        let priority = frame.stream_dependency().cloned();
         let (pseudo, mut fields) = frame.into_parts();
         if strip_length && has_length {
             fields.remove(header::CONTENT_LENGTH);
@@ -354,6 +356,13 @@ impl Recv {
                 // Server receiving a request
                 let ext = Extensions::new();
                 ext.insert(Ingress(stream.extensions.clone()));
+                if let Some(observation) =
+                    counts
+                        .headers_priority
+                        .observe(stream, next_expected, priority)
+                {
+                    ext.insert(observation);
+                }
                 ext
             } else {
                 // Client receiving a response
@@ -1593,6 +1602,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_informational_responses: 0,
             local_refused_stream_budget: None,
+            local_no_rfc7540_priorities: false,
             headers_pseudo_order: None,
             early_frame_ctx: frame::EarlyFrameStreamContext::new_nop(),
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),

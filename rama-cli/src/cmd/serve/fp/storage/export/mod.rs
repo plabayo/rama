@@ -265,14 +265,21 @@ fn report_export(
     if read.truncated > 0 {
         writeln!(
             out,
-            "Profile export: {} profiles over their scope bound kept every flow, then the scopes seen in the most runs and days; {} scopes ({} stored) left out.",
+            "Profile export: {} profiles over their scope bound prioritized flow coverage, then runs and days; {} scopes ({} stored) left out.",
             read.truncated, read.dropped_scopes, read.dropped_stored_scopes,
+        )?;
+    }
+    if read.unbound_bootstraps > 0 {
+        writeln!(
+            out,
+            "Profile export: {} HTTP/3 bootstrap scopes left out because their request recipe was unavailable.",
+            read.unbound_bootstraps,
         )?;
     }
     if read.superseded_scopes > 0 {
         writeln!(
             out,
-            "Profile export: {} stored scopes of {} profiles left out for a newer capture revision.",
+            "Profile export: {} stored scopes of {} profiles left out for newer revisions of the same flow or connection shape.",
             read.superseded_scopes, read.superseded_profiles,
         )?;
     }

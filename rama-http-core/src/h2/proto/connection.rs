@@ -185,6 +185,8 @@ where
                 initial_max_send_streams: config.initial_max_send_streams,
                 local_max_buffer_size: config.max_send_buffer_size,
                 local_next_stream_id: config.next_stream_id,
+                local_no_rfc7540_priorities: config.settings.config.no_rfc7540_priorities
+                    == Some(1),
                 local_push_enabled: config
                     .settings
                     .config

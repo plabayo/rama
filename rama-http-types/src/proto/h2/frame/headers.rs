@@ -322,7 +322,9 @@ impl Headers {
                 decode_state: DecodeState::default(),
                 pseudo: Pseudo::default(),
             },
-            flags,
+            // The prefix has been consumed. Keep one source of truth for
+            // priority, as for a locally constructed frame.
+            flags: HeadersFlag(flags.0 & (END_STREAM | END_HEADERS)),
         };
 
         Ok((headers, src))
@@ -351,6 +353,16 @@ impl Headers {
 
     pub fn is_end_headers(&self) -> bool {
         self.flags.is_end_headers()
+    }
+
+    /// Priority carried on these HEADERS, including explicit defaults.
+    pub fn stream_dependency(&self) -> Option<&StreamDependency> {
+        self.stream_dep.as_ref()
+    }
+
+    /// Set or omit the priority prefix of this frame.
+    pub fn set_stream_dependency(&mut self, dependency: Option<StreamDependency>) {
+        self.stream_dep = dependency;
     }
 
     /// Whether the stream depends on itself: a stream error once its field block is decoded,
@@ -440,11 +452,19 @@ impl Headers {
 
         self.header_block
             .into_encoding(encoder)
-            .encode(head, dst, Some(encoder), |_| {})
+            .encode(head, dst, Some(encoder), |dst| {
+                if let Some(dep) = self.stream_dep {
+                    dep.encode(dst);
+                }
+            })
     }
 
     fn head(&self) -> Head {
-        Head::new(Kind::Headers, self.flags.into(), self.stream_id)
+        let mut flags = u8::from(self.flags);
+        if self.stream_dep.is_some() {
+            flags |= PRIORITY;
+        }
+        Head::new(Kind::Headers, flags, self.stream_id)
     }
 }
 
@@ -1338,6 +1358,104 @@ fn pseudo_scheme(scheme: &rama_net::Protocol) -> BytesStr {
 mod test {
     use super::*;
     use crate::proto::h2::hpack::DecoderError;
+
+    #[test]
+    fn headers_priority_wire_bytes() {
+        for (dep, prefix) in [
+            (None, &[][..]),
+            (
+                Some(StreamDependency::new(StreamId::ZERO, 15, false)),
+                &[0, 0, 0, 0, 15],
+            ),
+            (
+                Some(StreamDependency::new(StreamId::new(3), 0, true)),
+                &[0x80, 0, 0, 3, 0],
+            ),
+            (
+                Some(StreamDependency::new(StreamId::MAX, 255, false)),
+                &[0x7f, 255, 255, 255, 255],
+            ),
+        ] {
+            let mut frame = Headers::new(
+                StreamId::new(5),
+                Pseudo::default(),
+                HeaderMap::new(),
+                dep.clone(),
+            );
+            frame.set_end_stream();
+            let mut buf = BytesMut::new();
+            assert!(
+                frame
+                    .encode(
+                        &mut hpack::Encoder::default(),
+                        &mut (&mut buf).limit(16_384 + 9)
+                    )
+                    .is_none()
+            );
+            let flags = if dep.is_some() { 0x25 } else { 5 };
+            assert_eq!(&buf[..9], &[0, 0, prefix.len() as u8, 1, flags, 0, 0, 0, 5]);
+            assert_eq!(&buf[9..], prefix);
+            let (decoded, rest) = Headers::load(
+                Head::new(Kind::Headers, flags, StreamId::new(5)),
+                buf.split_off(9),
+            )
+            .unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(decoded.stream_dependency(), dep.as_ref());
+        }
+    }
+
+    #[test]
+    fn priority_consumes_only_first_frame_capacity() {
+        fn encode(max: usize, dep: Option<StreamDependency>) -> BytesMut {
+            let mut fields = HeaderMap::new();
+            fields.insert(
+                HeaderName::from_static("x-big"),
+                HeaderValue::from_str(&"b".repeat(48_000)).unwrap(),
+            );
+            let mut frame = Headers::new(StreamId::new(3), Pseudo::default(), fields, dep);
+            frame.set_end_stream();
+            let mut buf = BytesMut::new();
+            let mut next = frame.encode(
+                &mut hpack::Encoder::default(),
+                &mut (&mut buf).limit(max + 9),
+            );
+            while let Some(frame) = next {
+                next = frame.encode(&mut (&mut buf).limit(max + 9));
+            }
+            buf
+        }
+        let plain = encode(65_535, None);
+        let hpack = &plain[9..];
+        for max in [16_384, hpack.len(), hpack.len() + 4, hpack.len() + 5] {
+            let mut buf = encode(
+                max,
+                Some(StreamDependency::new(StreamId::new(1), 255, true)),
+            );
+            let mut remaining = hpack;
+            let mut first = true;
+            while !buf.is_empty() {
+                let size = buf.get_uint(3) as usize;
+                let prefix = if first { 5 } else { 0 };
+                assert_eq!(size, max.min(remaining.len() + prefix));
+                assert_eq!(buf.get_u8(), if first { 1 } else { 9 });
+                let end = size == remaining.len() + prefix;
+                assert_eq!(
+                    buf.get_u8(),
+                    (if first { 0x21 } else { 0 }) | if end { 4 } else { 0 }
+                );
+                assert_eq!(buf.get_u32(), 3);
+                if first {
+                    assert_eq!(&buf.split_to(5)[..], &[0x80, 0, 0, 1, 255]);
+                }
+                let (part, rest) = remaining.split_at(size - prefix);
+                assert_eq!(&buf.split_to(part.len())[..], part);
+                remaining = rest;
+                first = false;
+            }
+            assert!(remaining.is_empty());
+        }
+    }
 
     /// A shared block encodes byte for byte as an owned one: order, duplicates,
     /// casing, never-index, empty values, removed fields and CONTINUATION, also

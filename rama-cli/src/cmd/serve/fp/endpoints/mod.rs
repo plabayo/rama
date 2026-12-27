@@ -474,6 +474,30 @@ fn extend_tables_with_h2_settings(h2_settings: Http2Settings, tables: &mut Vec<T
             rows: vec![("order".to_owned(), pseudo.iter().join(", "))],
         });
     }
+    if let Some(priority) = h2_settings.headers_priority {
+        tables.push(Table {
+            title: "H2 HEADERS priority".to_owned(),
+            rows: match priority {
+                h2::ext::ReceivedHeadersPriority::OmittedAfterOptOut => {
+                    vec![("priority".to_owned(), "omitted after opt-out".to_owned())]
+                }
+                h2::ext::ReceivedHeadersPriority::Omitted => {
+                    vec![("priority".to_owned(), "omitted".to_owned())]
+                }
+                h2::ext::ReceivedHeadersPriority::Signaled {
+                    weight,
+                    exclusive,
+                    dependency,
+                    after_opt_out,
+                } => vec![
+                    ("weight".to_owned(), (u16::from(weight) + 1).to_string()),
+                    ("exclusive".to_owned(), exclusive.to_string()),
+                    ("dependency".to_owned(), format!("{dependency:?}")),
+                    ("after opt-out".to_owned(), after_opt_out.to_string()),
+                ],
+            },
+        });
+    }
     if let Some(early_frames) = &h2_settings.early_frames {
         for (index, early_frame) in early_frames.iter().enumerate() {
             tables.push(match early_frame {

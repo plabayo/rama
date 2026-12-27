@@ -50,7 +50,7 @@ transport parameters and first flight, HTTP/3 SETTINGS and header order.
 
    ```sh
    export RAMA_FP_DATABASE_URL="$DATABASE_URL"
-   rama ua export --output profiles.json   # --days N, 14 by default
+   rama ua export --output profiles.json   # --days N, 30 by default
    rama ua view profiles.json
    ```
 
@@ -62,6 +62,33 @@ transport parameters and first flight, HTTP/3 SETTINGS and header order.
 
    [Verifying a fingerprint with Wireshark](./user_agent_emulation.md#verifying-a-fingerprint-with-wireshark)
    shows how to compare the result with the original.
+
+## Refreshing profiles
+
+Choose a capture window that includes the browsers, devices and request types
+you want to emulate. The default covers 30 UTC days, including today. A shorter
+window excludes older observations and can leave out infrequent clients.
+
+Before replacing a known-good set, export a candidate from the same data source
+and compare the summaries. For example, to check a week of captures, run
+
+```sh
+rama ua export --days 7 --output candidate.json
+rama ua view --summary profiles.json
+rama ua view --summary candidate.json
+```
+
+Check which clients and protocols are present, then replay representative
+requests. A coverage ratio only describes the flows in that export. If an
+important flow is missing, capture it again or widen the window up to the
+retention limit of 30 days. Check the export report for profiles or flows
+that exceeded the size or sampling limits.
+
+When the collector starts recording a new field, older flows can still be
+replayed without it. Each flow moves to its newest capture revision as it is
+recaptured. Connection observations are selected separately. Include both fresh
+and reused connections in a capture run, and overlap requests to observe how
+the client handles concurrent streams.
 
 ## Native app profiles
 

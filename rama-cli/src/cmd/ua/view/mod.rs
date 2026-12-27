@@ -3,6 +3,7 @@
 //! Source loading, display summaries, JSON inspection and terminal interaction
 //! have separate owners; this module only selects the requested output.
 
+pub(super) mod coverage;
 mod display;
 mod inspect;
 mod render;
@@ -11,6 +12,7 @@ mod tui;
 
 use clap::Args;
 use rama::error::{BoxError, BoxErrorExt as _};
+use rama::ua::profile::evidence::ingestion::RetentionWindow;
 use std::{
     io::{self, IsTerminal as _, Write as _},
     path::PathBuf,
@@ -27,7 +29,7 @@ pub(super) struct ViewCommand {
     #[arg(long)]
     authorized: bool,
     /// Database freshness window, including the current partial UTC day.
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = RetentionWindow::default().days)]
     days: u32,
     /// Print a text summary; also used automatically outside a terminal.
     #[arg(short = 's', long)]
