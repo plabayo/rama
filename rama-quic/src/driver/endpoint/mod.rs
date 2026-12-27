@@ -70,7 +70,7 @@ pub use routing::{EndpointRoute, EndpointRouteDirectory, EndpointRouteRegistrati
 
 const BATCH_SIZE: usize = 32;
 // Per-entry receive memory ceiling, independent of backend capability claims.
-const MAX_RECEIVE_SEGMENTS: usize = 64;
+pub(crate) const MAX_RECEIVE_SEGMENTS: usize = 64;
 
 /// A QUIC endpoint.
 ///
@@ -873,6 +873,13 @@ impl Endpoint {
             &self.inner.shared,
             false,
         );
+    }
+
+    /// Request a close from a socket callback, without retaining an endpoint
+    /// handle or re-entering the endpoint lock held by the receive driver.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn shutdown_trigger(&self) -> crate::driver::Lifecycle {
+        self.inner.shared.lifecycle.clone()
     }
 
     /// Stop the endpoint and join all drivers, releasing sockets even with retained handles.
@@ -2338,6 +2345,18 @@ impl PacketDispatch<'_> {
     }
 }
 
+/// Maximum bytes the driver offers for one receive entry, including GRO.
+pub(crate) fn receive_slot_size(
+    capabilities: DatagramCapabilities,
+    config: &EndpointConfig,
+) -> usize {
+    let payload = config.get_max_udp_payload_size().min(octets::kib_u64(64)) as usize;
+    payload
+        * capabilities
+            .max_receive_segments
+            .clamp(1, MAX_RECEIVE_SEGMENTS)
+}
+
 impl RecvState {
     fn start_recv_cycle(&self) -> WorkCycle {
         #[cfg(test)]
@@ -2377,16 +2396,9 @@ impl RecvState {
         capabilities: DatagramCapabilities,
         endpoint: &crate::proto::Endpoint,
     ) -> (usize, usize) {
-        let payload = endpoint
-            .config()
-            .get_max_udp_payload_size()
-            .min(octets::kib_u64(64)) as usize;
         (
             capabilities.max_receive_batch.clamp(1, BATCH_SIZE),
-            payload
-                * capabilities
-                    .max_receive_segments
-                    .clamp(1, MAX_RECEIVE_SEGMENTS),
+            receive_slot_size(capabilities, endpoint.config()),
         )
     }
 

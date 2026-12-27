@@ -312,7 +312,7 @@ fn dual_stack_listeners() {
     assert!(server.get("/").starts_with("HTTP/1.1 204"));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn handoff_requires_a_stable_address() {
     let dir = rama::utils::fs::tempdir().unwrap();

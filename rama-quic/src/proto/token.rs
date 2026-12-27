@@ -1,13 +1,11 @@
-use std::{
-    mem::size_of,
-    net::{IpAddr, SocketAddr},
-};
+use std::{mem::size_of, net::SocketAddr};
 
 use rama_core::bytes::{Buf, BufMut, Bytes};
 use rama_crypto::hmac::HmacSha2;
 use rama_net::address::{SocketAddress, SocketAddressV6};
 use rand::{Rng, RngExt};
 
+use super::address::{decode_ip, encode_ip};
 use crate::proto::{Duration, ServerConfig, SystemTime, UNIX_EPOCH, crypto::HandshakeTokenKey};
 use rama_quic_proto::{
     ConnectionId, RESET_TOKEN_SIZE, ResetToken, Version,
@@ -519,27 +517,6 @@ fn decode_addr(buf: &mut &[u8]) -> Option<SocketAddress> {
     let ip = decode_ip(buf)?;
     let port = buf.get().ok()?;
     Some(SocketAddress::new(ip, port))
-}
-
-fn encode_ip(buf: &mut Vec<u8>, ip: IpAddr) {
-    match ip {
-        IpAddr::V4(x) => {
-            buf.put_u8(0);
-            buf.put_slice(&x.octets());
-        }
-        IpAddr::V6(x) => {
-            buf.put_u8(1);
-            buf.put_slice(&x.octets());
-        }
-    }
-}
-
-fn decode_ip<B: Buf>(buf: &mut B) -> Option<IpAddr> {
-    match buf.get::<u8>().ok()? {
-        0 => buf.get().ok().map(IpAddr::V4),
-        1 => buf.get().ok().map(IpAddr::V6),
-        _ => None,
-    }
 }
 
 fn decode_version<B: Buf>(buf: &mut B) -> Option<Version> {

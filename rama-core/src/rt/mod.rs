@@ -18,6 +18,9 @@ pub use idle::{IdleActivity, IdleGuard, IdleProgress};
 
 pub mod blocking;
 
+#[cfg(windows)]
+pub mod windows;
+
 pub mod future;
 
 #[cfg(test)]

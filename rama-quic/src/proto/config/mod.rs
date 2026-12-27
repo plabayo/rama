@@ -114,6 +114,9 @@ pub struct EndpointConfig {
 }
 
 impl EndpointConfig {
+    // Ethernet MTU less the IPv4 and UDP headers.
+    pub(crate) const DEFAULT_MAX_UDP_PAYLOAD: u32 = 1500 - 20 - 8;
+
     /// Create an endpoint configuration with the supplied secret reset key.
     ///
     /// Reuse the same key and HMAC algorithm to keep reset tokens stable across restarts.
@@ -131,7 +134,7 @@ impl EndpointConfig {
             || -> Box<dyn ConnectionIdGenerator> { Box::<HashedConnectionIdGenerator>::default() };
         Self {
             reset_key,
-            max_udp_payload_size: (1500u32 - 28).into(), // Ethernet MTU minus IP + UDP headers
+            max_udp_payload_size: Self::DEFAULT_MAX_UDP_PAYLOAD.into(),
             payload_ceiling: None,
             connection_id_generator_factory: Arc::new(cid_factory),
             supported_versions: DEFAULT_SUPPORTED_VERSIONS.to_vec(),

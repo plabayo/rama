@@ -324,5 +324,5 @@ mod roto_custom;
 #[cfg(feature = "roto")]
 mod roto_http;
 
-#[cfg(all(unix, feature = "tcp"))]
+#[cfg(all(any(unix, windows), feature = "tcp"))]
 mod tcp_graceful_handoff;

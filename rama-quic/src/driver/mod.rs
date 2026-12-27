@@ -47,6 +47,11 @@ mod endpoint;
 mod gate;
 pub(crate) mod incoming;
 mod lifecycle;
+#[cfg(any(unix, windows))]
+pub(crate) use {
+    endpoint::{MAX_RECEIVE_SEGMENTS, default_socket_config, receive_slot_size},
+    lifecycle::Lifecycle,
+};
 pub(crate) mod queue;
 mod recv_stream;
 mod send_stream;

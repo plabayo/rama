@@ -92,5 +92,8 @@ rama = { path = "..", features = ["test-utils"] }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

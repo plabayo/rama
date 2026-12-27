@@ -10,11 +10,15 @@
 //!
 //! A small direct-mapped cache remembers validated server CIDs. A miss
 //! tries each registered key. For large fleets prefer
-//! indexed QUIC-LB routing or a bounded directory populated before CID issuance.
+//! indexed [QUIC-LB](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html)
+//! routing or a bounded directory populated before CID issuance.
 //! A tag only selects an endpoint. It never authenticates the peer or replaces
 //! [QUIC path validation](https://www.rfc-editor.org/rfc/rfc9000#section-8).
 
+mod issued;
 mod relay;
+
+pub(crate) use issued::{IssuedCids, destination};
 pub use relay::QuicBackendRelay;
 
 use crate::{ConnectionIdGenerator, RandomConnectionIdGenerator};
@@ -22,10 +26,7 @@ use ahash::HashMap;
 use rama_core::error::BoxError;
 use rama_crypto::hmac::HmacSha2;
 use rama_net::proxy::backend::BackendId;
-use rama_quic_proto::{
-    ConnectionId, InvalidCid, MAX_CID_SIZE, Version,
-    packet::{FixedLengthConnectionIdParser, RoutingPacket},
-};
+use rama_quic_proto::{ConnectionId, InvalidCid, MAX_CID_SIZE};
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
@@ -83,9 +84,7 @@ impl ConnectionIdGenerator for RoutedConnectionIdGenerator {
 /// The caller owns backend leases and supplies admission only on a new Initial.
 /// Use a single router for all peers on one public socket.
 pub struct QuicBackendRouter {
-    keys: Vec<(BackendId, RoutedConnectionIdGenerator)>,
-    // Independent of Initial pins. Eviction only costs another key scan.
-    validated: Box<[Option<(ConnectionId, BackendId)>]>,
+    issuers: IssuedCids<BackendId>,
     pins: HashMap<ConnectionId, BackendId>,
     expiry: VecDeque<(Instant, ConnectionId)>,
     limit: usize,
@@ -102,9 +101,8 @@ impl QuicBackendRouter {
     /// up to a power of two from the Initial limit. Only exact hits route.
     pub fn new(limit: usize, lifetime: Duration) -> Self {
         Self {
-            keys: Vec::new(),
+            issuers: IssuedCids::new(limit),
             lifetime,
-            validated: vec![None; limit.min(1024).next_power_of_two()].into_boxed_slice(),
             pins: HashMap::default(),
             expiry: VecDeque::new(),
             limit,
@@ -117,22 +115,13 @@ impl QuicBackendRouter {
     /// Install a key before the backend becomes eligible. Register a fresh
     /// identity and key for a replacement. Duplicate identities are rejected.
     pub fn register(&mut self, id: BackendId, issuer: RoutedConnectionIdGenerator) -> bool {
-        if self.keys.iter().any(|(known, _)| *known == id) {
-            return false;
-        }
-        self.keys.push((id, issuer));
-        true
+        self.issuers.register(id, issuer)
     }
 
     /// Forget the key only after endpoint completion or forced shutdown.
     /// Keep old Initial pins until expiry so a delayed retry cannot switch backends.
     pub fn retire(&mut self, id: BackendId) {
-        self.keys.retain(|(known, _)| *known != id);
-        for slot in &mut self.validated {
-            if slot.is_some_and(|(_, known)| known == id) {
-                *slot = None;
-            }
-        }
+        self.issuers.retire(id)
     }
 
     /// Initial pins still occupying capacity, including retired tombstones.
@@ -166,48 +155,17 @@ impl QuicBackendRouter {
     /// The caller must still check that the returned identity has a live route.
     pub fn route(
         &mut self,
-        mut bytes: &[u8],
+        bytes: &[u8],
         now: Instant,
         admit: impl FnOnce() -> Option<BackendId>,
     ) -> Option<BackendId> {
         self.expire(now);
-        let parser = FixedLengthConnectionIdParser::new(MAX_CID_SIZE);
-        let parse = |b| RoutingPacket::decode(b, &parser, &[Version::V1, Version::V2], true).ok();
-        let first = parse(bytes)?;
-        let id = *first.dst_cid();
-        let initial = first.is_initial() && bytes.len() >= 1200 && id.len() >= 8;
-        bytes = &bytes[first.data().len()..];
-        while !bytes.is_empty() {
-            let next = parse(bytes)?;
-            if *next.dst_cid() != id {
-                return None;
-            }
-            bytes = &bytes[next.data().len()..];
-        }
-        // The random nonce supplies uniformly distributed index bits.
-        // Never install unverified IDs or use the index alone for routing.
-        if id.len() == MAX_CID_SIZE {
-            let index =
-                usize::from(u16::from_be_bytes([id[0], id[1]])) & (self.validated.len() - 1);
-            let slot = &mut self.validated[index];
-            if let Some((cached, generation)) = *slot
-                && cached == id
-            {
-                return Some(generation);
-            }
-            if let Some((generation, _)) =
-                self.keys.iter().find(|(_, key)| key.validate(&id).is_ok())
-            {
-                *slot = Some((id, *generation));
-                return Some(*generation);
-            }
+        let (id, initial) = destination(bytes)?;
+        if let Some(generation) = self.issuers.lookup(id) {
+            return Some(generation);
         }
         if let Some(generation) = self.pins.get(&id) {
-            return self
-                .keys
-                .iter()
-                .any(|(g, _)| g == generation)
-                .then_some(*generation);
+            return self.issuers.contains(*generation).then_some(*generation);
         }
         if !initial {
             self.misses += 1;
@@ -217,7 +175,7 @@ impl QuicBackendRouter {
             self.denied += 1;
             return None;
         };
-        if !self.keys.iter().any(|(known, _)| *known == generation) {
+        if !self.issuers.contains(generation) {
             self.denied += 1;
             return None;
         }

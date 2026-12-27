@@ -8,6 +8,8 @@ use rama::{
 };
 
 use crate::utils::http3::Http3Endpoints;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 
 pub mod discard;
 pub mod echo;
@@ -36,7 +38,28 @@ pub async fn run(cfg: ServeCommand) -> Result<(), BoxError> {
         )?
     };
 
-    let graceful_timeout = (cfg.graceful > 0.).then(|| Duration::from_secs_f64(cfg.graceful));
+    let graceful_timeout = (cfg.graceful > 0.)
+        .then(|| Duration::try_from_secs_f64(cfg.graceful))
+        .transpose()?;
+    #[cfg(any(unix, windows))]
+    if cfg.handoff && graceful_timeout.is_none_or(|d| d.is_zero()) {
+        return Err(BoxError::from_static_str(
+            "--handoff requires a positive --graceful timeout",
+        ));
+    }
+
+    // Subscribe before COMMIT so a stop racing the handoff cannot land
+    // between the serving and draining phases.
+    #[cfg(any(unix, windows))]
+    let mut terminate = cfg
+        .handoff
+        .then(|| {
+            cfg_select! {
+                unix => signal(SignalKind::terminate()),
+                windows => graceful::windows::Request::Stop.subscribe(),
+            }
+        })
+        .transpose()?;
 
     let (etx, mut erx) = tokio::sync::mpsc::channel::<BoxError>(1);
     let scope = Scope::new()
@@ -63,8 +86,8 @@ pub async fn run(cfg: ServeCommand) -> Result<(), BoxError> {
     let endpoints = http3_endpoints.clone();
     let started = Box::pin(startup::prepare(
         weak_scope.clone(),
-        #[cfg(unix)]
-        cfg.handoff.then_some(cfg.handoff_child),
+        #[cfg(any(unix, windows))]
+        cfg.handoff.then_some((cfg.handoff_child, graceful_timeout)),
         async move {
             match (cfg.file, cfg.commands) {
                 (Some(path), None) => roto::start(path, weak_scope, etx, endpoints.clone()).await,
@@ -76,25 +99,73 @@ pub async fn run(cfg: ServeCommand) -> Result<(), BoxError> {
                 )),
             }
         },
-    ))
-    .await;
-    if let Err(error) = started {
+    ));
+    #[cfg(windows)]
+    let started = async {
+        let Some(stop) = &mut terminate else {
+            return started.await;
+        };
+        let mut started = started;
+        tokio::select! {
+            biased;
+            Some(()) = stop.recv() => {
+                // Let preparation tear down its staging batch. Never abandon
+                // an in-flight READY/COMMIT decision on the blocking pool.
+                scope.cancel(graceful::Cause::Signal);
+                started.await
+            }
+            result = &mut started => result,
+        }
+    };
+    if let Err(error) = started.await {
         scope.cancel(graceful::Cause::Owner);
         let _joined = scope.join().await;
         return Err(error);
     }
     // Serve until cancelled, then wait for in-flight work to drain.
+    #[cfg(windows)]
+    if let Some(signal) = &mut terminate {
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => {},
+            Some(()) = signal.recv() => {
+                scope.cancel(graceful::Cause::Signal);
+            },
+        }
+    }
     scope.cancelled().await;
-    let delay = match scope.join().await {
+    let replacing = matches!(scope.cause(), Some(graceful::Cause::Handoff));
+    #[cfg(any(unix, windows))]
+    let outcome = if replacing && let Some(signal) = &mut terminate {
+        let control = scope.clone_weak();
+        let mut join = std::pin::pin!(scope.join());
+        tokio::select! {
+            result = join.as_mut() => result,
+            Some(()) = signal.recv() => {
+                control.abort(graceful::Cause::Signal);
+                join.await
+            }
+        }
+    } else {
+        scope.join().await
+    };
+    #[cfg(not(any(unix, windows)))]
+    let outcome = scope.join().await;
+    let delay = match outcome {
         Ok(delay) => delay,
         Err(error) => {
+            tracing::warn!(replacing, drain_ms = error.elapsed().as_millis() as u64, %error, "forced shutdown");
             // Drained or not, HTTP/3 peers learn of the exit now instead of at their idle timeout.
             http3_endpoints.shutdown(Duration::from_millis(100)).await;
             return Err(error.into());
         }
     };
 
-    tracing::info!("gracefully shutdown with a delay of: {delay:?}");
+    tracing::info!(
+        replacing,
+        drain_ms = delay.elapsed().as_millis() as u64,
+        "graceful shutdown complete"
+    );
     Ok(())
 }
 
@@ -110,24 +181,26 @@ pub struct ServeCommand {
     #[arg(short = 'f', long, required = true)]
     file: Option<PathBuf>,
 
-    /// Replace this process on SIGUSR2 using the installed executable and current arguments.
-    /// Supports up to 16 TCP and QUIC relay sockets combined. The old process drains after successor readiness.
-    /// Pending ACME maintenance can delay transfer by up to 11 minutes.
-    /// The serving PID changes. Use only if your supervisor supports this and send stop
-    /// signals to the current PID. Unsuitable for a container entrypoint that must remain PID 1.
-    /// Accepted connections can finish TLS and send their first HTTP request within
-    /// the protocol and shutdown deadlines. The default --graceful allows one second.
-    /// Increase it for slow clients. Silent HTTP connections still have a ten-second
-    /// first-request timeout by default. Idle HTTP/1 keep-alives close immediately.
-    /// Established streams drain in the old process. TLS sessions are not shared.
-    /// Bind changes that overlap old sockets fail without stopping the current server.
-    #[cfg(unix)]
+    /// Start a new worker and let existing connections finish on SIGUSR2
+    /// (Unix) or the `Local\rama-handoff-<PID>` event (Windows).
+    ///
+    /// The new worker uses the installed executable and the same arguments.
+    /// The serving PID changes. Your supervisor must keep the new worker alive
+    /// when the original exits. Send SIGTERM or set
+    /// `Local\rama-stop-<PID>` on Windows to end a drain.
+    ///
+    /// Set a positive --graceful (default 1 second). Built-in services also
+    /// enforce --timeout-grace (default 5 seconds). The earlier deadline wins.
+    ///
+    /// Transfer up to 16 TCP, HTTP/3 and QUIC relay sockets in total. For HTTP/3,
+    /// keep the same fixed addresses and set --graceful to at most 300 seconds.
+    /// Up to three older workers can drain per HTTP/3 listener.
+    #[cfg(any(unix, windows))]
     #[arg(long, global = true)]
     handoff: bool,
 
-    // The parent connects stdin to the private handoff stream. It becomes
-    // EOF on commit and is never read again by the server.
-    #[cfg(unix)]
+    // The parent supplies a private channel for this startup only.
+    #[cfg(any(unix, windows))]
     #[arg(long, global = true, hide = true, requires = "handoff")]
     handoff_child: bool,
 

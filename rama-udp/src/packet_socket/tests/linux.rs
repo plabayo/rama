@@ -391,3 +391,141 @@ async fn the_offload_capabilities_linux_enables_are_all_reported() {
     assert!(capabilities.receive_interface, "IP_PKTINFO");
     assert!(capabilities.receive_timestamp, "SO_TIMESTAMPNS");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_read_interest_ends_with_the_receiver() {
+    let std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let destination = std.local_addr().unwrap();
+    let other = std.try_clone().unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Data queued before registration must not need a second arrival.
+    peer.send_to(b"start", destination).await.unwrap();
+    let mut socket = crate::UdpSocketConfig::default().wrap_shared(std).unwrap();
+    let mut sender = socket.create_sender();
+    let mut buf = [0; 8];
+    let wake = Arc::new(SendWake::default());
+    let waker = Waker::from(wake.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let path = socket.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..path.len], b"start");
+        assert!(
+            std::pin::pin!(socket.recv(&mut buf))
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(socket);
+        sender
+            .send(SendDatagram::new(peer.local_addr().unwrap(), b"reply"))
+            .await
+            .unwrap();
+        let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, destination);
+        assert_eq!(&buf[..n], b"reply");
+        peer.send_to(b"next", destination).await.unwrap();
+        let mut next = crate::UdpSocketConfig::default()
+            .wrap_shared(other)
+            .unwrap();
+        let path = next.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..path.len], b"next");
+        assert!(!wake.woken.load(Ordering::Relaxed));
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_write_interest_is_temporary_even_on_cancellation() {
+    use std::os::fd::AsFd as _;
+    let std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = crate::UdpSocketConfig::default().wrap_shared(std).unwrap();
+    let mut sender = socket.create_sender();
+    drop(socket);
+    let primary = &mut sender.primary;
+    let blocked = |_: &sys::PairedSocket| Err::<(), _>(io::ErrorKind::WouldBlock.into());
+    // Count only our socket's inode. Other tests may open files in parallel.
+    let inode =
+        std::fs::read_link(format!("/proc/self/fd/{}", primary.io.as_fd().as_raw_fd())).unwrap();
+    let descriptors = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|target| *target == inode)
+            .count()
+    };
+    let mut cancelled = vec![primary.clone(); 64];
+    assert_eq!(descriptors(), 1);
+    for waiter in &mut cancelled {
+        assert!(
+            waiter
+                .poll_transmit(&mut Context::from_waker(Waker::noop()), blocked)
+                .is_pending()
+        );
+    }
+    assert_eq!(descriptors(), 2);
+    drop(cancelled);
+    assert_eq!(descriptors(), 1);
+    // Two independent waits on the same socket, then retry with no waiter.
+    let mut other = primary.clone();
+    let retry = async |sender: &mut PacketSender| {
+        let mut attempts = 0;
+        std::future::poll_fn(|cx| {
+            sender.poll_transmit(cx, |io| {
+                attempts += 1;
+                // Simulate only the initial backpressure. Once writable,
+                // sending must succeed or there is no new edge to wake us.
+                if attempts == 1 { blocked(io) } else { Ok(()) }
+            })
+        })
+        .await
+        .unwrap();
+        assert!(sender.writable.is_none());
+        assert_matches!(
+            sender.poll_transmit(&mut Context::from_waker(Waker::noop()), |_| Ok(())),
+            Poll::Ready(Ok(()))
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(retry(primary), retry(&mut other));
+    })
+    .await
+    .unwrap();
+    assert_eq!(descriptors(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_socket_delivers_an_error_queued_before_the_wait() {
+    let socket = crate::UdpSocketConfig::default()
+        .wrap_shared(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .unwrap();
+    let mut errors = socket.icmp_error_receiver().unwrap();
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut sender = socket.create_sender();
+    drop(socket);
+    sender
+        .send(SendDatagram::new(closed, b"probe"))
+        .await
+        .unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(5), errors.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.destination(), Some(closed.into()));
+    // A timeout alone would also pass if stale readiness kept waking us.
+    let mut next = std::pin::pin!(errors.recv());
+    let mut polls = 0;
+    let wait = std::future::poll_fn(|cx| {
+        polls += 1;
+        next.as_mut().poll(cx)
+    });
+    tokio::time::timeout(Duration::from_millis(20), wait)
+        .await
+        .expect_err("no ICMP error pending");
+    assert!(polls <= 4, "empty error queue polled {polls} times");
+}

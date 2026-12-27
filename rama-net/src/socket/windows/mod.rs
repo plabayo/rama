@@ -1,4 +1,5 @@
 pub(super) mod compartment;
+pub mod handoff;
 pub(super) mod interface;
 
 mod tproxy;

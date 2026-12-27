@@ -39,7 +39,7 @@
 //! }
 //! ```
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod handoff;
 
 mod listener;

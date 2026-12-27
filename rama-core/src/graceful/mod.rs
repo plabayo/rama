@@ -32,6 +32,8 @@ mod scope;
 mod signal;
 mod spawn;
 mod sync;
+#[cfg(windows)]
+pub mod windows;
 
 pub use cause::Cause;
 pub use context::{ScopeClosed, attach_scope, enter_scope, enter_scope_with, scope_context};

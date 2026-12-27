@@ -1,6 +1,9 @@
 pub use socket2 as core;
 
 mod shared_port;
+
+#[cfg(any(unix, windows))]
+pub mod handoff;
 #[doc(inline)]
 pub use shared_port::bind_shared_port;
 

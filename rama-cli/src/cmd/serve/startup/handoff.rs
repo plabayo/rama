@@ -1,23 +1,44 @@
-//! SIGUSR2 starts the installed executable with the original arguments.
-//! The private stdin socket belongs exclusively to a replacement attempt.
+//! Start the installed executable with the original arguments.
 
-use super::*;
 use rama::{
+    error::{BoxError, BoxErrorExt as _},
     futures::future::join_all,
-    tcp::server::handoff::{Inventory, Pending, Sockets},
+    graceful::{Cause, WeakScope},
+    net::{
+        address::SocketAddress,
+        socket::{SocketOptions, handoff::Command},
+    },
+    quic::{
+        Endpoint, EndpointBuilder,
+        handoff::{Listeners, MAX_DRAIN},
+    },
+    serve::service::metrics,
+    tcp::server::{
+        TcpListener,
+        handoff::{Inventory, Pending, PendingState, Sockets},
+    },
     telemetry::tracing,
     tls::acme::Identity,
 };
 use std::{
-    io,
-    os::{fd::AsFd, unix::net::UnixStream},
-    process::Command,
-    time::Duration,
+    env, io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    task::spawn_blocking,
-};
+use tokio::{net::UdpSocket, task::spawn_blocking};
+
+cfg_select! {
+    unix => {
+        use tokio::signal::unix::{Signal as Requests, SignalKind, signal};
+    }
+    windows => {
+        use rama::{
+            graceful::windows::{Request, Subscription as Requests},
+            tcp::server::handoff::windows::Readers,
+        };
+    }
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -26,84 +47,112 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(660);
 
 pub(super) struct Transfer {
+    requests: Requests,
     incoming: Sockets,
-    pending: Option<Pending>,
+    executable: PathBuf,
+    grace: Option<Duration>,
+    pending: PendingState<Listeners>,
     inventory: Inventory,
-    count: usize,
     pub(super) identities: Vec<Identity>,
 }
 
 impl Transfer {
-    pub(super) async fn new(scope: WeakScope, successor: bool) -> Result<Self, BoxError> {
+    pub(super) async fn new(
+        scope: WeakScope,
+        successor: bool,
+        grace: Option<Duration>,
+    ) -> Result<Self, BoxError> {
+        // Install before compiling the script, restoring credentials or
+        // waiting for health checks. Signals during preparation coalesce.
+        let requests = cfg_select! {
+            unix => signal(SignalKind::user_defined2())?,
+            windows => Request::Handoff.subscribe()?,
+        };
         let inventory = Inventory::new(scope.clone())?;
+        let executable = env::current_exe()?;
         let (pending, incoming) = if successor {
-            let (pending, sockets) = spawn_blocking(move || {
-                let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-                Pending::receive_sockets(stream, TIMEOUT, &scope)
+            spawn_blocking(move || {
+                let stream = Pending::control()?;
+                Pending::receive_with::<Listeners>(stream, TIMEOUT, &scope)
             })
-            .await??;
-            (Some(pending), sockets)
+            .await??
         } else {
-            (None, Sockets::default())
+            (PendingState::default(), Sockets::default())
         };
         Ok(Self {
             inventory,
+            requests,
             incoming,
+            executable,
+            grace,
             pending,
-            count: 0,
             identities: Vec::new(),
         })
     }
 
     pub(super) fn take(&mut self, addr: SocketAddress) -> Option<io::Result<TcpListener>> {
-        let index = self
-            .incoming
-            .tcp
-            .iter()
-            .position(|l| l.local_addr().ok() == Some(addr.into()))?;
-        let listener = self.incoming.tcp.swap_remove(index);
+        let listener = self.incoming.take_tcp(addr.into())?;
         Some(self.track(&listener).map(|()| listener))
     }
 
-    pub(super) fn track(&mut self, listener: &TcpListener) -> io::Result<()> {
-        self.inventory.track(listener)?;
-        self.count += 1;
-        Ok(())
+    pub(super) fn track(&self, listener: &TcpListener) -> io::Result<()> {
+        self.inventory.track(listener)
     }
 
-    pub(super) fn take_udp(&mut self, addr: SocketAddress) -> Option<tokio::net::UdpSocket> {
-        let index = self
-            .incoming
-            .udp
-            .iter()
-            .position(|s| s.local_addr().ok() == Some(addr.into()))?;
-        Some(self.incoming.udp.swap_remove(index))
+    #[cfg(windows)]
+    pub(super) fn readers(&self) -> Readers {
+        self.inventory.readers()
     }
 
-    pub(super) fn track_udp(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<()> {
-        self.inventory.track_datagram(socket)?;
-        self.count += 1;
-        Ok(())
+    pub(super) fn take_udp(&mut self, addr: SocketAddress) -> Option<UdpSocket> {
+        self.incoming.take_udp(addr.into())
+    }
+
+    pub(super) fn track_udp(&self, socket: &UdpSocket) -> io::Result<()> {
+        self.inventory.track_datagram(socket)
+    }
+
+    pub(super) fn terminal(
+        &mut self,
+        addr: SocketAddress,
+        builder: EndpointBuilder,
+    ) -> Result<Endpoint, BoxError> {
+        if self.grace.is_none_or(|d| d.is_zero() || d > MAX_DRAIN) {
+            return Err(BoxError::from_static_str(
+                "HTTP/3 handoff requires --graceful in (0, 300] seconds",
+            ));
+        }
+        let socket = if let Some(socket) = self.take_udp(addr) {
+            socket
+        } else {
+            bind_udp(addr)?
+        };
+        self.track_udp(&socket)?;
+        Ok(self.pending.state_mut().prepare(socket, builder)?)
     }
 
     pub(super) fn is_successor(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_successor()
     }
 
     pub(super) async fn commit(self, scope: WeakScope) -> Result<(), BoxError> {
-        if self.count == 0 {
+        if self.inventory.is_empty() {
             return Err(BoxError::from_static_str(
                 "handoff requires a transferable socket",
             ));
         }
         drop(self.incoming);
-        let mut requests = signal(SignalKind::user_defined2())?;
-        let executable = std::env::current_exe()?;
+        let mut requests = self.requests;
+        let executable = self.executable;
         let hold = scope.try_hold()?;
-        if let Some(pending) = self.pending {
-            spawn_blocking(move || pending.ready()).await??;
-            rama::serve::service::metrics::record_replacement(true);
-        }
+        let pending = self.pending;
+        let mut quic = if pending.is_successor() {
+            let active = spawn_blocking(move || pending.ready()).await??;
+            metrics::record_replacement(true);
+            active
+        } else {
+            pending.ready()?
+        };
         let mut inventory = self.inventory;
         let identities = self.identities;
         hold.into_spawn_task(async move {
@@ -128,35 +177,48 @@ impl Transfer {
                     result = tokio::time::timeout(MAINTENANCE_TIMEOUT, pause) => match result {
                         Ok(guards) => guards,
                         Err(_elapsed) => {
-                            rama::serve::service::metrics::record_replacement(false);
+                            metrics::record_replacement(false);
                             tracing::warn!(identities = identities.len(), "ACME maintenance still active, continuing to serve");
                             continue;
                         }
                     }
                 };
+                let started = Instant::now();
                 let mut cmd = successor_command(&executable);
                 let attempt = spawn_blocking(move || {
-                    let result = inventory.replace(&mut cmd, TIMEOUT);
-                    (inventory, result)
+                    let result = if quic.is_empty() {
+                        inventory.replace(&mut cmd, TIMEOUT)
+                    } else {
+                        inventory.replace_with(&mut cmd, TIMEOUT, &mut quic)
+                    };
+                    (inventory, quic, result)
                 })
                 .await;
                 match attempt {
-                    Ok((_, Ok(child))) => {
-                        tracing::info!(pid = child.id(), "successor ready, draining");
+                    Ok((_, _, Ok(child))) => {
+                        tracing::info!(pid = child.id(), ready_ms = started.elapsed().as_millis() as u64, "successor ready, draining");
                         // The worker outlives this process. Reap an early exit during drain.
-                        std::thread::spawn(move || {
+                        thread::spawn(move || {
                             let mut child = child;
-                            let _wait = child.wait();
+                            match child.wait() {
+                                Ok(status) if status.success() => {}
+                                Ok(status) => tracing::warn!(pid = child.id(), %status, "successor exited during drain"),
+                                Err(error) => tracing::error!(%error, "could not reap successor"),
+                            }
                         });
                         return;
                     }
-                    Ok((retained, Err(error))) => {
-                        rama::serve::service::metrics::record_replacement(false);
+                    Ok((retained, active, Err(error))) => {
+                        quic = active;
+                        metrics::record_replacement(false);
                         inventory = retained;
-                        tracing::error!(%error, "successor failed, continuing to serve");
+                        tracing::error!(%error, rollback_ms = started.elapsed().as_millis() as u64, "successor failed, continuing to serve");
                     }
                     Err(error) => {
+                        // A panicking task lost the inventory at an unknown
+                        // point in the handshake. Let the supervisor restart us.
                         tracing::error!(%error, "handoff supervisor stopped");
+                        scope.abort(Cause::error(error));
                         return;
                     }
                 }
@@ -166,9 +228,9 @@ impl Transfer {
     }
 }
 
-fn successor_command(executable: &std::path::Path) -> Command {
+fn successor_command(executable: &Path) -> Command {
     let mut cmd = Command::new(executable);
-    let mut args = std::env::args_os().skip(1);
+    let mut args = env::args_os().skip(1);
     for arg in args.by_ref() {
         cmd.arg(&arg);
         if arg == "--handoff" {
@@ -178,4 +240,16 @@ fn successor_command(executable: &std::path::Path) -> Command {
     }
     cmd.args(args.skip_while(|arg| arg == "--handoff-child"));
     cmd
+}
+
+pub(super) fn bind_udp(addr: SocketAddress) -> io::Result<UdpSocket> {
+    let socket = SocketOptions {
+        address: Some(addr),
+        #[cfg(windows)]
+        exclusive_address_use: Some(true),
+        ..SocketOptions::default_udp()
+    }
+    .try_build_socket(addr.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
 }

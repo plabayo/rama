@@ -327,9 +327,8 @@ impl Socket for UdpPacketSocket {
 }
 
 /// Send handle for a [`UdpPacketSocket`].
-#[derive(Debug)]
-/// Cloning gives another handle with its own readiness registration.
-#[derive(Clone)]
+/// Clones wait independently for send readiness.
+#[derive(Debug, Clone)]
 pub struct UdpPacketSender {
     primary: PacketSender,
     #[cfg(target_vendor = "apple")]
@@ -429,6 +428,9 @@ impl DatagramSender for UdpPacketSender {
 /// Packet-oriented Tokio UDP socket with portable ancillary metadata.
 #[derive(Debug)]
 struct PacketSocket {
+    #[cfg(target_os = "linux")]
+    // Keep the size cost for ordinary sockets to one pointer.
+    reader: Option<Box<sys::Reader>>,
     io: Arc<sys::PairedSocket>,
     socket_is_ipv6: bool,
     cached_bound_address: Option<ReceiveEndpoints>,
@@ -449,6 +451,8 @@ impl PacketSocket {
         let socket_is_ipv6 = socket.local_addr()?.is_ipv6();
         let io = sys::PairedSocket::new(socket, setup)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            reader: None,
             io: Arc::new(io),
             socket_is_ipv6,
             cached_bound_address: None,
@@ -473,8 +477,18 @@ impl PacketSocket {
         }
         socket.set_nonblocking(true)?;
         let socket_is_ipv6 = socket.local_addr()?.is_ipv6();
+        #[cfg(target_os = "linux")]
+        let io = if setup.shared {
+            sys::PairedSocket::shared(socket, setup)?
+        } else {
+            sys::PairedSocket::new(UdpSocket::from_std(socket)?, setup)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let io = sys::PairedSocket::new(UdpSocket::from_std(socket)?, setup)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            // Fail before a handoff reports readiness, while rollback is possible.
+            reader: io.reader()?,
             io: Arc::new(io),
             socket_is_ipv6,
             cached_bound_address: None,
@@ -520,12 +534,25 @@ impl PacketSocket {
         cx: &mut Context<'_>,
         limit: usize,
     ) -> Poll<Result<usize, DatagramError>> {
+        self.poll_read(cx, || self.io.discard(limit))
+    }
+
+    fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut() -> io::Result<usize>,
+    ) -> Poll<Result<usize, DatagramError>> {
         loop {
-            ready!(self.io.poll_recv_ready(cx))?;
-            match self
-                .io
-                .try_io(Interest::READABLE, || self.io.discard(limit))
-            {
+            cfg_select! {
+                target_os = "linux" => {
+                    let result = ready!(self.io.poll_read(cx, self.reader.as_deref(), &mut read));
+                }
+                _ => {
+                    ready!(self.io.poll_recv_ready(cx))?;
+                    let result = self.io.try_io(Interest::READABLE, &mut read);
+                }
+            }
+            match result {
                 Ok(received) => return Poll::Ready(Ok(received)),
                 Err(error) if is_would_block(&error) => {}
                 // A burst of absorbed ICMP errors: try again after other tasks ran.
@@ -544,22 +571,7 @@ impl PacketSocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [sys::RecvMeta],
     ) -> Poll<Result<usize, DatagramError>> {
-        loop {
-            ready!(self.io.poll_recv_ready(cx))?;
-            let result = self
-                .io
-                .try_io(Interest::READABLE, || self.io.recv(buffers, metadata));
-            match result {
-                Ok(received) => return Poll::Ready(Ok(received)),
-                Err(error) if is_would_block(&error) => {}
-                // A burst of absorbed ICMP errors: try again after other tasks ran.
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Err(error) => return Poll::Ready(Err(error.into())),
-            }
-        }
+        self.poll_read(cx, || self.io.recv(buffers, metadata))
     }
 }
 
@@ -758,7 +770,14 @@ impl PacketSender {
 
             // `try_io` must observe `WouldBlock` from the syscall so Tokio can
             // clear its cached WRITABLE readiness before we wait again.
-            match self.io.try_io(Interest::WRITABLE, || send(&self.io)) {
+            let result = self.io.try_io(Interest::WRITABLE, || send(&self.io));
+            #[cfg(target_os = "linux")]
+            if self.io.is_shared() && !matches!(&result, Err(error) if is_would_block(error)) {
+                // A shared socket uses a one-shot wait. The next send must
+                // start optimistically again, without registering a waiter.
+                self.writable = None;
+            }
+            match result {
                 Ok(sent) => return Poll::Ready(Ok(sent)),
                 // Tokio keeps an ICMP-errored UDP socket write-closed: wait on a timer instead.
                 Err(error) if is_would_block(&error) && readiness == WriteReadiness::Closed => {
