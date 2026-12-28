@@ -139,12 +139,12 @@ compression-core = "0.4"
 const_format = "0.2"
 core-foundation = "0.10"
 csv = "1.4"
-dial9 = { version = "0.5.12", default-features = false, features = ["tokio"] }
-dial9-trace-format = "0.5.7"
+dial9 = { version = "0.5.13", default-features = false, features = ["tokio"] }
+dial9-trace-format = "0.5.8"
 divan = "0.1"
 fastbloom = { version = "0.17", default-features = false }
 fearless_simd = "1.4"
-flate2 = "1.1"
+flate2 = "1.2"
 flume = "0.12"
 fnv = "1.0"
 futures = { version = "0.3", default-features = false }
@@ -203,9 +203,9 @@ quickcheck_macros = "1.2"
 quote = "1.0"
 radix_trie = "0.3"
 rama = { version = "0.6.0", path = ".", default-features = false }
-rama-boring = { version = "0.9.0", default-features = false }
-rama-boring-sys = { version = "0.9.0", default-features = false }
-rama-boring-tokio = { version = "0.9.0", default-features = false }
+rama-boring = { version = "0.10.0", default-features = false }
+rama-boring-sys = { version = "0.10.0", default-features = false }
+rama-boring-tokio = { version = "0.10.0", default-features = false }
 rama-core = { version = "0.6.0", path = "./rama-core", default-features = false }
 rama-crypto = { version = "0.6.0", path = "./rama-crypto", default-features = false }
 rama-dns = { version = "0.6.0", path = "./rama-dns", default-features = false }
@@ -284,7 +284,7 @@ static_assertions = "1"
 syn = "3.0"
 terminal-prompt = "0.2"
 time = "0.3.55"
-tokio = "1.55.0"
+tokio = "1.55.1"
 tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 tokio-stream = "0.1"

@@ -323,8 +323,7 @@ fn build_leaf_certificate(
             .subject_name()
             .entries_by_nid(Nid::ORGANIZATIONNAME)
             .next()
-            .and_then(|entry| entry.data().as_utf8().ok())
-            .map(|value| value.to_string())
+            .and_then(|entry| entry.data().to_string().ok())
     });
     let mut request = request.clone();
     if let Some((ca_cert, _)) = issuer {

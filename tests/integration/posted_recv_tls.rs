@@ -30,7 +30,11 @@ fn reply(len: usize) -> Vec<u8> {
 
 /// Serve TLS on a loopback port; each connection gets `reply(len)` and is
 /// then closed with `close_notify`, or reset when `reset` is set.
-async fn spawn_tls_origin(len: usize, reset: bool) -> std::net::SocketAddr {
+async fn spawn_tls_origin(
+    len: usize,
+    reset: bool,
+    connections: usize,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let config = TlsServerConfig::new()
         .try_with_generated_server_auth(GeneratedServerAuthConfig::default())
         .expect("self-signed");
@@ -50,20 +54,17 @@ async fn spawn_tls_origin(len: usize, reset: bool) -> std::net::SocketAddr {
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
+    let server = tokio::spawn(async move {
+        for _ in 0..connections {
             let (stream, _) = listener.accept().await.unwrap();
             if reset {
                 // Dropping the TLS stream without close_notify then resets.
                 stream.set_zero_linger().unwrap();
             }
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                _ = acceptor.serve(TcpStream::new(stream)).await;
-            });
+            acceptor.serve(TcpStream::new(stream)).await.unwrap();
         }
     });
-    addr
+    (addr, server)
 }
 
 async fn connect(addr: std::net::SocketAddr) -> TlsStream<PostedRecv<TcpStream>> {
@@ -94,20 +95,22 @@ async fn read_until_end<R: tokio::io::AsyncRead + Unpin>(
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_over_posted_recv_reads_to_end() {
     for len in [234, 6554, 200 * 1024] {
-        let addr = spawn_tls_origin(len, false).await;
+        let (addr, server) = spawn_tls_origin(len, false, 1).await;
         let mut stream = connect(addr).await;
         stream.write_all(REQUEST).await.unwrap();
         let (bytes, end) = read_until_end(&mut stream).await;
         assert_eq!(bytes, reply(len), "N={len}");
         end.unwrap();
+        server.await.unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_over_posted_recv_keeps_reply_before_reset() {
+    const CONNECTIONS: usize = 10;
     for len in [234, 6554] {
-        let addr = spawn_tls_origin(len, true).await;
-        for _ in 0..10 {
+        let (addr, server) = spawn_tls_origin(len, true, CONNECTIONS).await;
+        for _ in 0..CONNECTIONS {
             let mut stream = connect(addr).await;
             stream.write_all(REQUEST).await.unwrap();
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -118,5 +121,6 @@ async fn tls_over_posted_recv_keeps_reply_before_reset() {
                 "a reset without close_notify must not look clean"
             );
         }
+        server.await.unwrap();
     }
 }

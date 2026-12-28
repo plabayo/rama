@@ -207,10 +207,7 @@ fn gen_leaf_signed_by_ca_covers_requested_identity() {
         .next()
         .expect("leaf common name");
     assert_eq!(
-        cn.data()
-            .as_utf8()
-            .expect("leaf common name utf8")
-            .to_string(),
+        cn.data().to_string().expect("leaf common name utf8"),
         "leaf.rama.test"
     );
 
@@ -219,6 +216,24 @@ fn gen_leaf_signed_by_ca_covers_requested_identity() {
         san.iter()
             .any(|name| name.dnsname() == Some("leaf.rama.test"))
     );
+}
+
+#[test]
+fn leaf_inherits_the_full_issuer_organisation() {
+    let organisation = "Rama\0Test";
+    let mut ca = sample_data("ca.rama.test");
+    ca.organisation_name = Some(organisation.to_owned());
+    let (ca_cert, ca_key) = generate_test_ca(&ca).expect("generate CA");
+
+    let mut leaf = sample_data("leaf.rama.test");
+    leaf.organisation_name = None;
+    let (cert, _) = issue_test_leaf(&leaf, &ca_cert, &ca_key).expect("generate leaf");
+    let entry = cert
+        .subject_name()
+        .entries_by_nid(Nid::ORGANIZATIONNAME)
+        .next()
+        .expect("inherited organisation");
+    assert_eq!(entry.data().to_string().unwrap(), organisation);
 }
 
 #[test]

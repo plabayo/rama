@@ -159,7 +159,7 @@ fn fmt_crt_name(
         let short = obj.nid().short_name().unwrap_or("OBJ");
         let separator = if index == 0 { " " } else { ", " };
         let entry_data = e.data();
-        if let Ok(utf8_str) = entry_data.as_utf8() {
+        if let Ok(utf8_str) = entry_data.to_string() {
             write!(w, "{separator}{short}={utf8_str}")?;
         } else {
             write!(
