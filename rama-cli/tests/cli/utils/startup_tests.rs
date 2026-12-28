@@ -328,7 +328,7 @@ fn idle_ech_reload_does_not_hold_graceful_shutdown() {
     let _drained = service.stderr_drained.recv_timeout(Duration::from_secs(1));
     assert!(status.success(), "{status}: {}", service.diagnostics());
     assert!(
-        service.diagnostics().contains("gracefully shutdown"),
+        service.diagnostics().contains("graceful shutdown complete"),
         "{}",
         service.diagnostics()
     );

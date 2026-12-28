@@ -130,6 +130,9 @@ with `Alt-Svc` (port 0 gives HTTP/3 a port of its own); `--http-version` selects
 `h3`) and `--h3-bind` another UDP address. On Windows a `[::]` bind serves
 IPv6 only, over TCP and UDP alike; bind `0.0.0.0` to serve IPv4 clients.
 
+On Unix and Windows, [replace a running worker](./handoff.md) with `rama serve --handoff`
+to give requests in progress time to finish during an upgrade.
+
 ## TLS tunnels
 
 `rama serve stunnel` runs a TLS tunnel, similar to `stunnel`. As an entry node

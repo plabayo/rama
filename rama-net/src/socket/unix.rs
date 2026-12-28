@@ -7,13 +7,30 @@
 //! receipt with process creation. Use a fresh pair without extra ancillary
 //! socket options and only accept descriptors from a trusted process.
 
+use super::core::SockRef;
 use std::{
-    io, mem,
+    io::{self, IoSlice},
+    mem::{self, MaybeUninit},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::net::UnixStream,
+        unix::net::{UnixDatagram, UnixStream},
     },
 };
+
+/// Send one datagram without blocking, even when another process sharing
+/// the descriptor changes its file status flags. The socket must be connected.
+pub fn try_send_vectored(socket: &UnixDatagram, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+    SockRef::from(socket).send_vectored_with_flags(bufs, libc::MSG_DONTWAIT)
+}
+
+/// Probe a Unix stream without consuming data or changing the shared flags.
+/// Returns zero at EOF, one for available data and WouldBlock for an idle peer.
+pub fn try_peek(stream: &UnixStream) -> io::Result<usize> {
+    SockRef::from(stream).recv_with_flags(
+        &mut [MaybeUninit::uninit()],
+        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+    )
+}
 
 /// Maximum number of descriptors per transfer.
 pub const MAX_FDS: usize = 16;

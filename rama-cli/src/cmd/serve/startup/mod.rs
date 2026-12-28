@@ -1,10 +1,10 @@
 //! Queue accept loops until every constructor has succeeded. Dropping a
 //! batch closes its sockets without ever polling the service futures.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod handoff;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rama::tls::acme::Identity;
 
 use rama::{
@@ -20,7 +20,7 @@ struct Batch {
     readiness: Vec<Readiness>,
     tasks: Vec<Box<dyn FnOnce() + Send>>,
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     transfer: Option<handoff::Transfer>,
 }
 
@@ -30,29 +30,35 @@ tokio::task_local! {
 
 pub(super) async fn prepare(
     scope: WeakScope,
-    #[cfg(unix)] handoff: Option<bool>,
+    #[cfg(any(unix, windows))] handoff: Option<(bool, Option<std::time::Duration>)>,
     build: impl Future<Output = Result<(), BoxError>>,
 ) -> Result<(), BoxError> {
     let batch = Batch {
         tasks: Vec::new(),
         readiness: Vec::new(),
 
-        #[cfg(unix)]
-        transfer: if let Some(successor) = handoff {
-            Some(handoff::Transfer::new(scope.clone(), successor).await?)
+        #[cfg(any(unix, windows))]
+        transfer: if let Some((successor, grace)) = handoff {
+            Some(handoff::Transfer::new(scope.clone(), successor, grace).await?)
         } else {
             None
         },
     };
     BATCH
         .scope(RefCell::new(batch), async {
-            build.await?;
+            // The batch is still private. A stop may abandon construction
+            // now, but must never abandon a later READY/COMMIT exchange.
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return Err(BoxError::from_static_str("shutdown during startup")),
+                result = build => result?,
+            }
             let batch = BATCH.with(|cell| cell.take());
             if scope.is_cancelled() {
                 return Err(BoxError::from_static_str("shutdown during startup"));
             }
 
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if let Some(transfer) = batch.transfer {
                 if transfer.is_successor() {
                     for condition in &batch.readiness {
@@ -63,6 +69,11 @@ pub(super) async fn prepare(
                     for condition in &batch.readiness {
                         condition.check()?;
                     }
+                }
+                if scope.is_cancelled() {
+                    return Err(BoxError::from_static_str(
+                        "shutdown before handoff readiness",
+                    ));
                 }
                 transfer.commit(scope).await?;
             }
@@ -75,7 +86,7 @@ pub(super) async fn prepare(
 }
 
 pub(crate) fn is_successor() -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     return BATCH
         .try_with(|batch| {
             batch
@@ -86,11 +97,11 @@ pub(crate) fn is_successor() -> bool {
         })
         .unwrap_or(false);
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     false
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn track_identity(id: &Identity) -> Result<(), BoxError> {
     BATCH
         .try_with(|cell| {
@@ -136,20 +147,41 @@ where
     })
 }
 
-pub(crate) fn datagram() -> Result<(), BoxError> {
-    #[cfg(unix)]
-    if BATCH
+pub(crate) fn replacing() -> bool {
+    #[cfg(any(unix, windows))]
+    return BATCH
         .try_with(|cell| cell.borrow().transfer.is_some())
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn terminal(
+    addr: SocketAddress,
+    builder: rama::quic::EndpointBuilder,
+) -> Result<rama::quic::Endpoint, BoxError> {
+    check_handoff_address(addr)?;
+    BATCH.with(|cell| {
+        cell.borrow_mut()
+            .transfer
+            .as_mut()
+            .ok_or_else(|| BoxError::from_static_str("no active handoff"))?
+            .terminal(addr, builder)
+    })
+}
+
+pub(crate) fn datagram() -> Result<(), BoxError> {
+    if replacing() {
         return Err(BoxError::from_static_str(
-            "--handoff does not transfer stateful HTTP/3 endpoints or standalone UDP utilities",
+            "--handoff does not transfer standalone UDP utilities",
         ));
     }
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn check_handoff_address(addr: SocketAddress) -> Result<(), BoxError> {
     // The successor finds the inherited socket by its declared address.
     if addr.port() == 0
@@ -171,10 +203,10 @@ pub(crate) async fn bind(addr: SocketAddress, scope: WeakScope) -> Result<TcpLis
         .try_with(|_| ())
         .map_err(|_access| BoxError::from_static_str("bind outside preparation"))?;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     check_handoff_address(addr)?;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(listener) = BATCH
         .try_with(|cell| cell.borrow_mut().transfer.as_mut()?.take(addr))
         .ok()
@@ -184,39 +216,54 @@ pub(crate) async fn bind(addr: SocketAddress, scope: WeakScope) -> Result<TcpLis
     }
     let listener = TcpListener::bind_address(addr, scope).await?;
 
-    #[cfg(unix)]
-    if let Ok(Some(result)) = BATCH.try_with(|cell| {
-        cell.borrow_mut()
-            .transfer
-            .as_mut()
-            .map(|t| t.track(&listener))
-    }) {
+    #[cfg(any(unix, windows))]
+    if let Ok(Some(result)) =
+        BATCH.try_with(|cell| cell.borrow().transfer.as_ref().map(|t| t.track(&listener)))
+    {
         result?;
     }
     Ok(listener)
 }
 
+#[cfg(windows)]
+pub(crate) fn guard_relay<F: Future>(run: F) -> impl Future<Output = F::Output> {
+    let readers = BATCH.with(|cell| {
+        cell.borrow()
+            .transfer
+            .as_ref()
+            .map(handoff::Transfer::readers)
+    });
+    async move {
+        match readers {
+            Some(readers) => readers.run(run).await,
+            None => run.await,
+        }
+    }
+}
+
 /// The QUIC relay restores CID routes before starting either direction.
 pub(crate) async fn bind_relay(addr: SocketAddress) -> Result<tokio::net::UdpSocket, BoxError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     check_handoff_address(addr)?;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let retained = BATCH.with(|cell| cell.borrow_mut().transfer.as_mut()?.take_udp(addr));
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let retained = None;
 
     let socket = match retained {
         Some(socket) => socket,
+        #[cfg(windows)]
+        None if replacing() => handoff::bind_udp(addr)?,
         None => tokio::net::UdpSocket::bind(addr.into_std()).await?,
     };
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(result) = BATCH.with(|cell| {
-        cell.borrow_mut()
+        cell.borrow()
             .transfer
-            .as_mut()
+            .as_ref()
             .map(|t| t.track_udp(&socket))
     }) {
         result?;
@@ -239,7 +286,7 @@ mod tests {
             let scope = Scope::new();
             let result = prepare(
                 scope.clone_weak(),
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 None,
                 async {
                     let flag = ran.clone();
@@ -259,12 +306,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_interrupts_stalled_preparation() {
+        let scope = Scope::new();
+        let result = prepare(
+            scope.clone_weak(),
+            #[cfg(any(unix, windows))]
+            None,
+            async {
+                scope.cancel(rama::graceful::Cause::Signal);
+                std::future::pending().await
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap_err();
+    }
+
+    #[tokio::test]
     async fn cancellation_drops_deferred_tasks_without_polling() {
         let scope = Scope::new();
         let (sent, mut received) = tokio::sync::oneshot::channel();
         let result = prepare(
             scope.clone_weak(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             None,
             async {
                 defer_spawn(scope.clone_weak().try_hold()?, async move {

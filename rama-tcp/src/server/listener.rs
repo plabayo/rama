@@ -1,30 +1,36 @@
-use rama_core::Service;
-use rama_core::error::BoxError;
-use rama_core::error::ErrorContext;
-use rama_core::extensions::ExtensionsRef;
-use rama_core::futures::Stream;
-use rama_core::graceful::WeakScope;
-use rama_core::graceful::attach_scope;
-use rama_core::telemetry::tracing::{self, Instrument, trace_root_span};
-use rama_net::address::SocketAddress;
-use rama_net::conn::{AcceptBackoff, PolledAcceptBackoff};
+#[cfg(windows)]
+use super::handoff::windows::Readers;
+use crate::TcpStream;
+use rama_core::{
+    Service,
+    error::{BoxError, ErrorContext},
+    extensions::ExtensionsRef,
+    futures::Stream,
+    graceful::{WeakScope, attach_scope},
+    telemetry::tracing::{self, Instrument, trace_root_span},
+};
+#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+use rama_net::socket::DeviceName;
 #[cfg(all(
     test,
     any(target_os = "android", target_os = "linux", target_vendor = "apple")
 ))]
 use rama_net::socket::tcp::DEFAULT_NOTSENT_LOWAT;
-use rama_net::stream::Socket;
-use rama_net::stream::SocketInfo;
-use std::pin::{Pin, pin};
-use std::task::{Context, Poll, ready};
-use std::{io, net::SocketAddr};
+use rama_net::{
+    address::SocketAddress,
+    conn::{AcceptBackoff, PolledAcceptBackoff},
+    socket::{SocketOptions, opts::Domain},
+    stream::{Socket, SocketInfo},
+};
+#[cfg(windows)]
+use std::sync::OnceLock;
+use std::{
+    io,
+    net::{SocketAddr, TcpListener as StdListener},
+    pin::{Pin, pin},
+    task::{Context, Poll, ready},
+};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
-
-#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-use rama_net::socket::DeviceName;
-use rama_net::socket::{SocketOptions, opts::Domain};
-
-use crate::TcpStream;
 
 #[derive(Clone, Debug)]
 /// Builder for `TcpListener`.
@@ -144,6 +150,8 @@ impl TcpListenerBuilder {
 pub struct TcpListener {
     inner: TokioTcpListener,
     scope: WeakScope,
+    #[cfg(windows)]
+    pub(super) handoff: OnceLock<Readers>,
 }
 
 impl TcpListener {
@@ -210,14 +218,14 @@ fn bind_socket_internal(
     socket: rama_net::socket::core::Socket,
     scope: WeakScope,
 ) -> Result<TcpListener, BoxError> {
-    let listener = std::net::TcpListener::from(socket);
+    let listener = StdListener::from(socket);
     listener
         .set_nonblocking(true)
         .context("set socket as non-blocking")?;
-    Ok(TcpListener {
-        inner: TokioTcpListener::from_std(listener)?,
+    Ok(TcpListener::from_tokio_tcp_listener(
+        TokioTcpListener::from_std(listener)?,
         scope,
-    })
+    ))
 }
 
 impl TcpListener {
@@ -254,7 +262,7 @@ impl TcpListener {
     /// This is useful for zero-downtime restarts where listener file descriptors
     /// need to be passed between processes via `SCM_RIGHTS`.
     #[inline(always)]
-    pub fn into_std(self) -> io::Result<std::net::TcpListener> {
+    pub fn into_std(self) -> io::Result<StdListener> {
         let std_listener = self.inner.into_std()?;
         std_listener.set_nonblocking(false)?;
         Ok(std_listener)
@@ -274,6 +282,8 @@ impl TcpListener {
         Self {
             inner: listener,
             scope,
+            #[cfg(windows)]
+            handoff: Default::default(),
         }
     }
 
@@ -284,20 +294,19 @@ impl TcpListener {
         scope: impl Into<WeakScope>,
     ) -> Result<Self, std::io::Error> {
         let scope = scope.into();
-        let listener = std::net::TcpListener::from(socket);
+        let listener = StdListener::from(socket);
         Self::try_from_std_tcp_listener(listener, scope)
     }
 
     pub fn try_from_std_tcp_listener(
-        listener: std::net::TcpListener,
+        listener: StdListener,
         scope: impl Into<WeakScope>,
     ) -> Result<Self, std::io::Error> {
-        let scope = scope.into();
         listener.set_nonblocking(true)?;
-        Ok(Self {
-            inner: TokioTcpListener::from_std(listener)?,
+        Ok(Self::from_tokio_tcp_listener(
+            TokioTcpListener::from_std(listener)?,
             scope,
-        })
+        ))
     }
 }
 
@@ -318,13 +327,44 @@ fn accepted(socket: TokioTcpStream, peer: SocketAddr) -> (TcpStream, Option<Sock
 }
 
 impl TcpListener {
+    #[inline]
+    fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<(TokioTcpStream, SocketAddr)>> {
+        // Mio polls AFD readiness on Windows. The accept itself completes
+        // synchronously within this poll, so no AcceptEx remains in flight.
+        #[cfg(windows)]
+        if let Some(gate) = self.handoff.get() {
+            return gate.poll(|| self.inner.poll_accept(cx));
+        }
+        self.inner.poll_accept(cx)
+    }
+
+    #[cfg(not(windows))]
+    #[inline]
+    fn accept_inner(&self) -> impl Future<Output = io::Result<(TokioTcpStream, SocketAddr)>> {
+        self.inner.accept()
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    async fn accept_inner(&self) -> io::Result<(TokioTcpStream, SocketAddr)> {
+        if let Some(gate) = self.handoff.get() {
+            // Each accept future registers its own waiter. poll_accept only
+            // remembers the last waker, which suffices for the stream below.
+            return gate.run(self.inner.accept()).await;
+        }
+        self.inner.accept().await
+    }
+
     /// Accept a single connection from this listener,
     /// what you can do with whatever you want.
     ///
+    /// On Windows, race this future against cancellation when tracking the
+    /// listener for handoff. Once committed, the old listener remains pending.
+    ///
     /// The connection carries its [`SocketInfo`], as a served one does.
     #[inline]
-    pub async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddress)> {
-        let (stream, peer) = self.inner.accept().await?;
+    pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddress)> {
+        let (stream, peer) = self.accept_inner().await?;
         Ok((accepted(stream, peer).0, peer.into()))
     }
 
@@ -363,7 +403,7 @@ impl TcpListener {
                     tracing::trace!("signal received: initiate graceful shutdown");
                     break;
                 }
-                result = self.inner.accept() => {
+                result = self.accept_inner() => {
                     match result {
                         Ok((socket, peer_addr)) => {
                             accept_backoff.reset();
@@ -415,6 +455,9 @@ impl TcpListener {
 
 /// The connections a [`TcpListener`] accepts, as [`TcpListener::accept`] returns them;
 /// it never ends. After a listener error it pauses as [`TcpListener::serve`] does.
+///
+/// On Windows a tracked stream stays pending after handoff. Poll it in a
+/// cancellable task on the serving scope.
 #[derive(Debug)]
 pub struct TcpListenerStream {
     listener: TcpListener,
@@ -434,7 +477,7 @@ impl Stream for TcpListenerStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let Self { listener, backoff } = self.get_mut();
-        let result = ready!(backoff.poll_accept(cx, |cx| listener.inner.poll_accept(cx)));
+        let result = ready!(backoff.poll_accept(cx, |cx| listener.poll_accept(cx)));
         Poll::Ready(Some(
             result.map(|(stream, peer)| (accepted(stream, peer).0, peer.into())),
         ))

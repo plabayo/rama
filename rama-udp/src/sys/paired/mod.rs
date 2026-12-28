@@ -7,6 +7,17 @@ use std::{
 
 use tokio::net::UdpSocket;
 
+cfg_select! {
+    target_os = "linux" => {
+        mod registration;
+        pub(crate) use registration::Reader;
+        use registration::Registration;
+    }
+    _ => {
+        type Registration = UdpSocket;
+    }
+}
+
 use super::{RecvMeta, Transmit, UdpSocketState};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -24,16 +35,27 @@ mod windows;
 pub(crate) struct PairedSocket {
     // Safety invariant: `state` was created by `UdpSocketState::new` for this `io`, which
     // stays open and is never replaced while `state` lives.
-    io: UdpSocket,
+    io: Registration,
     state: UdpSocketState,
 }
 
 impl PairedSocket {
     #[inline(always)]
     pub(crate) fn new(io: UdpSocket, setup: super::SocketSetup) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let io = Registration::Tokio(io);
         let state = UdpSocketState::new((&io).into(), setup)?;
         // Safety invariant: `state` was just created for `io`, and both move in together.
         Ok(Self { io, state })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shared(io: std::net::UdpSocket, setup: super::SocketSetup) -> io::Result<Self> {
+        let state = UdpSocketState::new((&io).into(), setup)?;
+        Ok(Self {
+            io: Registration::shared(io),
+            state,
+        })
     }
 
     pub(crate) fn state(&self) -> &UdpSocketState {
@@ -62,9 +84,9 @@ impl PairedSocket {
 }
 
 impl Deref for PairedSocket {
-    type Target = UdpSocket;
+    type Target = Registration;
 
-    fn deref(&self) -> &UdpSocket {
+    fn deref(&self) -> &Registration {
         &self.io
     }
 }

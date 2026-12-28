@@ -111,7 +111,7 @@ class Processes:
             text = (self.output / f"{name}.log").read_text()
             self.stopped[name] = {
                 "exit_code": code,
-                "graceful": "gracefully shutdown" in text if name.startswith("rama") else None,
+                "graceful": "graceful shutdown complete" in text if name.startswith("rama") else None,
                 "clean_exit": code == 0 if name.startswith("rama") else code == 0 or (running and code == -signal.SIGTERM),
             }
         self.running = []

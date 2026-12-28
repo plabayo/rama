@@ -187,6 +187,7 @@ impl HttpListeners {
                     // HTTP/3 that `auto` only implied must not take h1 and h2 down with it.
                     Err(error)
                         if tcp.is_some()
+                            && !crate::cmd::serve::startup::replacing()
                             && !versions.http3_explicit()
                             && http3.h3_bind().is_none() =>
                     {
@@ -276,6 +277,10 @@ async fn bind_http3_with_capture(
     }
     config.set_transport_config(Arc::new(transport));
     let builder = Endpoint::build(WeakScope::detached()).with_server_config(config);
+    #[cfg(any(unix, windows))]
+    if crate::cmd::serve::startup::replacing() {
+        return crate::cmd::serve::startup::terminal(addr, builder);
+    }
     #[cfg(target_os = "windows")]
     let endpoint = builder
         .bind_address_with_socket_config(addr, exclusive_socket_config())
@@ -329,7 +334,6 @@ impl Http3Endpoints {
             Err(error) => tracing::warn!(%error, "{name} HTTP/3 service ready: unknown address"),
         }
         self.0.lock().push(endpoint.clone());
-        crate::cmd::serve::startup::datagram()?;
         let hold = scope.try_hold()?;
         let task = endpoint.serve(scope.clone(), service);
         crate::cmd::serve::startup::defer(move || {

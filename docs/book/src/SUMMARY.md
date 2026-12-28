@@ -96,6 +96,8 @@
 
 - [Overview of deploying options](./deploy/overview.md)
 - [⌨️ `rama` binary](./deploy/rama-cli.md)
+- [Graceful process replacement](./deploy/handoff.md)
+  - [Supervising a handoff](./deploy/handoff-supervisor.md)
 
 # Appendices
 

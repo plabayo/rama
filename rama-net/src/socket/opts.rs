@@ -42,6 +42,46 @@ use super::{
 };
 use crate::address::SocketAddress;
 
+/// Which kernel buffer of a socket to grow.
+#[derive(Debug, Clone, Copy)]
+pub enum SocketBuffer {
+    /// Incoming queue.
+    Receive,
+    /// Outgoing queue.
+    Send,
+}
+
+impl SocketBuffer {
+    /// Kernel-reported buffer size in bytes.
+    pub fn get(self, socket: &Socket) -> io::Result<usize> {
+        match self {
+            Self::Receive => socket.recv_buffer_size(),
+            Self::Send => socket.send_buffer_size(),
+        }
+    }
+
+    fn set(self, socket: &Socket, bytes: usize) -> io::Result<()> {
+        match self {
+            Self::Receive => socket.set_recv_buffer_size(bytes),
+            Self::Send => socket.set_send_buffer_size(bytes),
+        }
+    }
+
+    /// Best effort. Keep any larger buffer. If the platform refuses a
+    /// request over its limit, try progressively smaller increases. The
+    /// actual size may be capped or include kernel accounting overhead.
+    ///
+    /// Returns the original size in bytes, or zero if it could not be queried.
+    pub fn grow(self, socket: &Socket, wanted: usize) -> usize {
+        let before = self.get(socket).unwrap_or(0);
+        let mut request = wanted;
+        while request > before && self.set(socket, request).is_err() {
+            request /= 2;
+        }
+        before
+    }
+}
+
 /// Specification of the communication domain for a [`Socket`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, Eq, PartialEq)]
 pub enum Domain {
@@ -1963,7 +2003,25 @@ mod tests {
         .try_build_socket(Domain::IPv6);
         // Raw sockets need CAP_NET_RAW; without it there is nothing to observe.
         if let Ok(socket) = built {
-            assert!(socket.header_included_v6().unwrap());
+            // socket2 0.6.7 sets IPV6_HDRINCL on Linux but its IPv6
+            // getter reads IP_HDRINCL. Query the actual Linux option.
+            let mut value: libc::c_int = 0;
+            let mut len = size_of_val(&value) as libc::socklen_t;
+            // SAFETY: socket owns the live descriptor. IPV6_HDRINCL returns
+            // an int. Both outputs are exclusive and aligned, and len gives
+            // the exact capacity. getsockopt retains neither pointer.
+            let result = unsafe {
+                libc::getsockopt(
+                    std::os::fd::AsRawFd::as_raw_fd(&socket),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_HDRINCL,
+                    (&raw mut value).cast(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(len as usize, size_of_val(&value));
+            assert_ne!(value, 0);
         }
     }
 

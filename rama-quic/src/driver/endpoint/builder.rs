@@ -90,6 +90,13 @@ impl EndpointBuilder {
         }
     }
 
+    pub(crate) fn take_config(&mut self) -> io::Result<EndpointConfig> {
+        match self.config.take() {
+            Some(config) => Ok(config),
+            None => EndpointConfig::try_with_rand_key().map_err(io::Error::other),
+        }
+    }
+
     /// Bind the address, and the addresses this endpoint advertises as preferred with it.
     ///
     /// The advertised sockets are bound before the endpoint exists, so it advertises the
@@ -121,23 +128,20 @@ impl EndpointBuilder {
 
     /// Same as [`Self::bind_address`] but with a custom [`UdpSocketConfig`], applied as given.
     pub async fn bind_address_with_socket_config(
-        self,
+        mut self,
         address: impl Into<SocketAddress>,
         socket_config: UdpSocketConfig,
     ) -> Result<Endpoint, DatagramError> {
+        let config = self.take_config()?;
         let Self {
             scope,
-            config,
+            config: _,
             server_config,
             shutdown_budget,
             #[cfg(feature = "opentelemetry")]
             metrics,
         } = self;
 
-        let config = match config {
-            Some(config) => config,
-            None => EndpointConfig::try_with_rand_key().map_err(io::Error::other)?,
-        };
         let factory = UdpSocketFactory::new(socket_config);
         let listener = factory.bind(address.into()).await?;
         let (server_config, advertised) = bind_advertised(&factory, server_config).await?;
@@ -206,20 +210,16 @@ impl EndpointBuilder {
     }
 
     /// Where a prepared socket becomes an endpoint.
-    pub(crate) fn on_socket(self, socket: Socket) -> Result<Endpoint, DatagramError> {
+    pub(crate) fn on_socket(mut self, socket: Socket) -> Result<Endpoint, DatagramError> {
+        let config = self.take_config()?;
         let Self {
             scope,
-            config,
+            config: _,
             server_config,
             shutdown_budget,
             #[cfg(feature = "opentelemetry")]
             metrics,
         } = self;
-
-        let config = match config {
-            Some(config) => config,
-            None => EndpointConfig::try_with_rand_key().map_err(io::Error::other)?,
-        };
 
         let endpoint = Endpoint::new_with_advertised(
             config,

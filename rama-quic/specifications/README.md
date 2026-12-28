@@ -16,3 +16,8 @@ Retrieved 2026-09-16:
 - [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html): QUIC version 2.
 
 TLS 1.3's [RFC 8446](../../rama-net/specifications/tls/rfc8446.txt) is shared with the TLS implementations. Each RFC retains its copyright and license notices.
+
+Retrieved 2026-12-26:
+
+- [RFC 9312](https://www.rfc-editor.org/rfc/rfc9312.html), QUIC manageability, especially connection identification across migration.
+- [QUIC-LB revision 22](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.txt), an Internet-Draft on routable connection IDs. Rama's private handoff routes use the existing backend issuer and do not implement this draft's wire format.

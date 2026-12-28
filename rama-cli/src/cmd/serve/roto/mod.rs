@@ -307,6 +307,8 @@ pub(super) async fn start(
         let ingress = startup::bind_relay(public).await?;
         let egress = startup::bind_relay(private).await?;
         let run = relay.prepare(ingress, egress, scope.clone()).await?;
+        #[cfg(windows)]
+        let run = startup::guard_relay(run);
         let hold = scope.try_hold()?;
         let errors = etx.clone();
         startup::defer(move || {
@@ -340,7 +342,7 @@ pub(super) async fn start(
         server.h2_mut().set_observe_early_frames(capture_http2);
         let server = server.service(svc);
         if let Some(Identity::Managed(managed)) = tls {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             super::startup::track_identity(&managed.identity)?;
 
             if !managed.restore().await? && super::startup::is_successor() {

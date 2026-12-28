@@ -1,6 +1,9 @@
 //! Socket configuration and Rama service integration.
 
-use std::net::SocketAddr;
+use std::{
+    io,
+    net::{SocketAddr, UdpSocket as StdUdpSocket},
+};
 
 use rama_core::{Service, error::BoxError, telemetry::tracing};
 use rama_net::{
@@ -8,7 +11,7 @@ use rama_net::{
     socket::{
         SocketOptions,
         core::Socket,
-        opts::{Domain, Protocol, Type},
+        opts::{Domain, Protocol, SocketBuffer as Buffer, Type},
     },
 };
 
@@ -99,6 +102,19 @@ impl UdpSocketConfig {
         options: &SocketOptions,
         _fixed_peer: Option<SocketAddr>,
     ) -> Result<UdpPacketSocket, DatagramError> {
+        let setup = cfg_select! {
+            target_os = "linux" => SocketSetup { fixed_peer: _fixed_peer, ..self.setup },
+            _ => self.setup,
+        };
+        self.prepare_with_setup(socket, options, setup)
+    }
+
+    fn prepare_with_setup(
+        &self,
+        socket: Socket,
+        options: &SocketOptions,
+        setup: SocketSetup,
+    ) -> Result<UdpPacketSocket, DatagramError> {
         if let Some(wanted) = self.min_buffer_size {
             if options.recv_buffer_size.is_none() {
                 grow_buffer(&socket, Buffer::Receive, wanted);
@@ -107,13 +123,6 @@ impl UdpSocketConfig {
                 grow_buffer(&socket, Buffer::Send, wanted);
             }
         }
-        #[cfg(target_os = "linux")]
-        let setup = SocketSetup {
-            fixed_peer: _fixed_peer,
-            ..self.setup
-        };
-        #[cfg(not(target_os = "linux"))]
-        let setup = self.setup;
         let mut socket = UdpPacketSocket::from_std(socket.into(), setup)?;
         #[cfg(any(
             target_vendor = "apple",
@@ -154,10 +163,33 @@ impl UdpSocketConfig {
 
     /// The same for a standard socket. See [`wrap_core`](Self::wrap_core).
     #[inline(always)]
-    pub fn wrap_std(&self, socket: std::net::UdpSocket) -> Result<UdpPacketSocket, DatagramError> {
+    pub fn wrap_std(&self, socket: StdUdpSocket) -> Result<UdpPacketSocket, DatagramError> {
         let socket = UdpPacketSocket::from_std(socket, self.setup)?;
         self.validate_capabilities(socket.capabilities())?;
         Ok(socket)
+    }
+
+    /// Adopt a bound, unconnected socket shared between workers.
+    /// Its local address must remain stable. For ordinary sockets use
+    /// [Self::wrap_std].
+    /// Apply the same buffer floor, receive metadata and address caching as
+    /// the factory. Bind-time options remain the caller's responsibility.
+    ///
+    /// On Linux the receiver owns a separate read registration. Dropping
+    /// the receiver disarms it even while senders still share the socket.
+    /// Blocked senders share a temporary writable registration. Waiting
+    /// for ICMP errors uses one more descriptor and can wake the runtime
+    /// on incoming datagrams even when no receiver remains.
+    pub fn wrap_shared(&self, socket: StdUdpSocket) -> Result<UdpPacketSocket, DatagramError> {
+        if socket.local_addr()?.port() == 0 || socket.peer_addr().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
+        let setup = SocketSetup {
+            #[cfg(target_os = "linux")]
+            shared: true,
+            ..self.setup
+        };
+        self.prepare_with_setup(socket.into(), &self.socket_options, setup)
     }
 
     /// Wrap a registered socket whose default peer can change.
@@ -272,46 +304,23 @@ impl Default for UdpSocketConfig {
     }
 }
 
-/// Which kernel buffer of a socket to grow.
-#[derive(Debug, Clone, Copy)]
-enum Buffer {
-    Receive,
-    Send,
-}
-
-impl Buffer {
-    fn get(self, socket: &Socket) -> std::io::Result<usize> {
-        match self {
-            Self::Receive => socket.recv_buffer_size(),
-            Self::Send => socket.send_buffer_size(),
-        }
-    }
-
-    fn set(self, socket: &Socket, bytes: usize) -> std::io::Result<()> {
-        match self {
-            Self::Receive => socket.set_recv_buffer_size(bytes),
-            Self::Send => socket.set_send_buffer_size(bytes),
-        }
-    }
-
-    /// Lift the platform cap for a privileged process; anything refused is left as it was.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn force(self, socket: &Socket, bytes: usize) {
-        let name = match self {
-            Self::Receive => libc::SO_RCVBUFFORCE,
-            Self::Send => libc::SO_SNDBUFFORCE,
-        };
-        // The kernel takes the value as a C int; a request past that is simply not forceable.
-        let Ok(value) = libc::c_int::try_from(bytes) else {
-            return;
-        };
-        drop(crate::sys::set_socket_option(
-            socket,
-            libc::SOL_SOCKET,
-            name,
-            value,
-        ));
-    }
+/// Lift the platform cap for a privileged process; anything refused is left as it was.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn force(buffer: Buffer, socket: &Socket, bytes: usize) {
+    let name = match buffer {
+        Buffer::Receive => libc::SO_RCVBUFFORCE,
+        Buffer::Send => libc::SO_SNDBUFFORCE,
+    };
+    // The kernel takes the value as a C int; a request past that is simply not forceable.
+    let Ok(value) = libc::c_int::try_from(bytes) else {
+        return;
+    };
+    drop(crate::sys::set_socket_option(
+        socket,
+        libc::SOL_SOCKET,
+        name,
+        value,
+    ));
 }
 
 /// Grow one buffer of `socket` towards `wanted` bytes: the platform may cap the request, a
@@ -319,17 +328,13 @@ impl Buffer {
 /// lifts the cap. The size read back is what the kernel accounts with, so a Linux socket that
 /// reports the doubled value counts as satisfied.
 fn grow_buffer(socket: &Socket, buffer: Buffer, wanted: usize) {
-    let before = buffer.get(socket).unwrap_or(0);
+    let before = buffer.grow(socket, wanted);
     if before >= wanted {
         return;
     }
-    let mut request = wanted;
-    while request > before && buffer.set(socket, request).is_err() {
-        request /= 2;
-    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if buffer.get(socket).unwrap_or(0) < wanted {
-        buffer.force(socket, wanted);
+        force(buffer, socket, wanted);
     }
     let after = buffer.get(socket).unwrap_or(0);
     if after < wanted {
@@ -381,7 +386,7 @@ impl UdpSocketFactory {
     {
         let address = address
             .try_into()
-            .map_err(|error| std::io::Error::other(error.into()))?;
+            .map_err(|error| io::Error::other(error.into()))?;
         self.bind_address(address)
     }
 

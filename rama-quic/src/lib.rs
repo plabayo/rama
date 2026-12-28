@@ -51,6 +51,9 @@ pub use handshake_parameters::{QuicHandshakeParameters, QuicTransportLimits};
 pub mod profile;
 mod proto;
 pub mod proxy;
+
+#[cfg(any(unix, windows))]
+pub mod handoff;
 pub mod qlog;
 #[cfg(feature = "opentelemetry")]
 pub mod telemetry;

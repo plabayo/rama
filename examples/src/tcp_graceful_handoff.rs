@@ -3,10 +3,10 @@
 //! `cargo run -p rama-examples --features tcp --bin tcp_graceful_handoff`
 //!
 //! The parent keeps accepting until the child confirms readiness. A private
-//! connected socket on the child's stdin avoids a public control endpoint.
+//! control channel avoids a public control endpoint.
 //! The parent also acts as a test client and supervisor for this demonstration.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[expect(
     clippy::print_stdout,
     reason = "demonstrate when each generation accepts a connection"
@@ -24,20 +24,26 @@ mod demo {
             },
         },
     };
-    use std::{
-        io::{self, Read},
-        net::SocketAddr,
-        os::{
-            fd::{AsFd, OwnedFd},
-            unix::net::UnixStream,
-        },
-        process::Stdio,
-        time::Duration,
-    };
+    use std::{env, io, net::SocketAddr, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        process::Command,
+        net::TcpStream as ClientStream,
+        task::spawn_blocking,
     };
+
+    cfg_select! {
+        unix => {
+            use std::{
+                io::Read,
+                os::{fd::OwnedFd, unix::net::UnixStream},
+                process::Stdio,
+            };
+            use tokio::process::Command;
+        }
+        windows => {
+            use rama::{graceful::windows::Request, net::socket::handoff::{Command, Control}};
+        }
+    }
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -54,26 +60,31 @@ mod demo {
 
     async fn child(addr: SocketAddr, fail: bool) -> Result<(), BoxError> {
         let scope = Scope::new().with_grace(TIMEOUT);
-        let channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        #[cfg(windows)]
+        let mut stop = Request::Stop.subscribe()?;
         let weak = scope.clone_weak();
-        let (ready, listeners) =
-            tokio::task::spawn_blocking(move || Pending::receive(channel, &[addr], TIMEOUT, &weak))
-                .await??;
+        let (ready, mut sockets) =
+            spawn_blocking(move || Pending::receive(Pending::control()?, TIMEOUT, &weak)).await??;
         if fail {
             return Ok(());
         }
-        for listener in listeners {
-            serve(listener, &scope, 2)
-        }
-        tokio::task::spawn_blocking(move || ready.ready()).await??;
+        let listener = sockets
+            .take_tcp(addr)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
+        drop(sockets);
+        spawn_blocking(move || ready.ready()).await??;
+        serve(listener, &scope, 2);
         // The supervisor drops its last copy to stop this example.
-        tokio::task::spawn_blocking(|| io::stdin().read(&mut [0])).await??;
+        #[cfg(unix)]
+        spawn_blocking(|| io::stdin().read(&mut [0])).await??;
+        #[cfg(windows)]
+        stop.recv().await;
         scope.cancel(Cause::Owner);
         scope.join().await?;
         Ok(())
     }
 
-    async fn probe(stream: &mut tokio::net::TcpStream) -> io::Result<u8> {
+    async fn probe(stream: &mut ClientStream) -> io::Result<u8> {
         stream.write_u8(0).await?;
         stream.read_u8().await
     }
@@ -84,27 +95,36 @@ mod demo {
         let addr = listener.local_addr()?;
         let mut inventory = Inventory::capture(&[&listener], scope.clone_weak())?;
         serve(listener, &scope, 1);
-        let mut existing = tokio::net::TcpStream::connect(addr).await?;
+        let mut existing = ClientStream::connect(addr).await?;
         assert_eq!(probe(&mut existing).await?, 1);
         for mode in ["fail", "ready"] {
-            let (channel, child_socket) = UnixStream::pair()?;
-            let supervisor = channel.try_clone()?;
-            let mut command = Command::new(std::env::current_exe()?);
-            command
-                .args([mode, &addr.to_string()])
-                .stdin(Stdio::from(OwnedFd::from(child_socket)))
-                .kill_on_drop(true);
-            let mut process = command.spawn()?;
-            drop(command);
+            #[cfg(unix)]
+            let (channel, supervisor, mut process) = {
+                let (channel, child_socket) = UnixStream::pair()?;
+                let supervisor = channel.try_clone()?;
+                let mut command = Command::new(env::current_exe()?);
+                command
+                    .args([mode, &addr.to_string()])
+                    .stdin(Stdio::from(OwnedFd::from(child_socket)))
+                    .kill_on_drop(true);
+                let process = command.spawn()?;
+                (channel, supervisor, process)
+            };
+            #[cfg(windows)]
+            let (mut process, channel) = spawn_blocking(move || {
+                let mut cmd = Command::new(env::current_exe()?);
+                cmd.args([mode, &addr.to_string()]);
+                Control::spawn(&mut cmd, TIMEOUT, || false)
+            })
+            .await??;
 
-            let handoff = tokio::task::spawn_blocking(move || {
+            let handoff = spawn_blocking(move || {
                 let result = inventory.offer(channel, TIMEOUT);
                 (inventory, result)
             });
             let requests = async {
                 for _ in 0..100 {
-                    let generation =
-                        probe(&mut tokio::net::TcpStream::connect(addr).await?).await?;
+                    let generation = probe(&mut ClientStream::connect(addr).await?).await?;
                     assert!(generation == 1 || (mode == "ready" && generation == 2));
                 }
                 Ok::<_, io::Error>(())
@@ -115,35 +135,44 @@ mod demo {
             probes?;
             if mode == "fail" {
                 assert!(result.is_err() && !scope.is_cancelled());
-                assert_eq!(
-                    probe(&mut tokio::net::TcpStream::connect(addr).await?).await?,
-                    1
-                );
+                assert_eq!(probe(&mut ClientStream::connect(addr).await?).await?, 1);
                 println!("failed successor left generation 1 accepting");
             } else {
                 result?;
                 assert_eq!(probe(&mut existing).await?, 1);
                 existing.shutdown().await?;
                 scope.join().await?;
-                assert_eq!(
-                    probe(&mut tokio::net::TcpStream::connect(addr).await?).await?,
-                    2
-                );
+                assert_eq!(probe(&mut ClientStream::connect(addr).await?).await?, 2);
                 println!(
                     "existing connection drained on generation 1, new connection on generation 2"
                 );
-                drop(supervisor);
-                assert!(process.wait().await?.success());
+                cfg_select! {
+                    unix => {
+                        drop(supervisor);
+                        assert!(process.wait().await?.success());
+                    }
+                    windows => {
+                        Request::Stop.send(process.id())?;
+                        assert!(process.wait()?.success());
+                    }
+                }
                 break;
             }
-            drop(supervisor);
-            assert!(process.wait().await?.success());
+            cfg_select! {
+                unix => {
+                    drop(supervisor);
+                    assert!(process.wait().await?.success());
+                }
+                windows => {
+                    assert!(process.wait()?.success());
+                }
+            }
         }
         Ok(())
     }
 
     pub(super) async fn run() -> Result<(), BoxError> {
-        let mut args = std::env::args().skip(1);
+        let mut args = env::args().skip(1);
         match (args.next(), args.next()) {
             (Some(mode), Some(addr)) => child(addr.parse()?, mode == "fail").await,
             _ => tokio::time::timeout(TIMEOUT * 3, parent()).await?,
@@ -151,13 +180,13 @@ mod demo {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), rama::error::BoxError> {
     demo::run().await
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn main() -> Result<(), &'static str> {
-    Err("TCP handoff requires Unix descriptor passing")
+    Err("TCP handoff requires Unix or Windows")
 }

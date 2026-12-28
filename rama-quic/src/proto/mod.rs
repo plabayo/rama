@@ -17,6 +17,7 @@ use rama_net::address::SocketAddress;
 
 use rama_quic_proto::{EcnCodepoint, Version};
 
+pub(crate) mod address;
 mod admission;
 pub use admission::AdmissionConfig;
 pub(crate) use admission::{Admission, AdmissionLease, Decision, Refusal, SourceKey};

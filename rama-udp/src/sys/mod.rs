@@ -44,6 +44,8 @@ mod imp;
 
 mod paired;
 pub(crate) use paired::PairedSocket;
+#[cfg(target_os = "linux")]
+pub(crate) use paired::Reader;
 
 pub(crate) use imp::UdpSocketState;
 #[cfg(all(test, target_os = "linux"))]
@@ -58,6 +60,8 @@ pub(crate) const BATCH_SIZE: usize = imp::BATCH_SIZE;
 pub(crate) struct SocketSetup {
     #[cfg(target_os = "linux")]
     pub(crate) fixed_peer: Option<SocketAddr>,
+    #[cfg(target_os = "linux")]
+    pub(crate) shared: bool,
     pub(crate) receive_original_destination: bool,
     pub(crate) receive_mark: bool,
     pub(crate) send_mark: bool,
@@ -69,6 +73,8 @@ impl Default for SocketSetup {
         Self {
             #[cfg(target_os = "linux")]
             fixed_peer: None,
+            #[cfg(target_os = "linux")]
+            shared: false,
             receive_original_destination: false,
             receive_mark: false,
             send_mark: false,
