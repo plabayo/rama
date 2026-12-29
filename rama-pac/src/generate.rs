@@ -1,6 +1,7 @@
 //! Generate a PAC script from typed routing rules.
 
 use rama_net::address::{Domain, ip::ipnet::IpNet};
+use std::fmt::Write as _;
 
 use crate::{PacDirectives, PacScript};
 
@@ -179,17 +180,7 @@ impl PacGenerator {
 
         for (index, route) in self.routes.iter().enumerate() {
             match &route.matcher {
-                RouteMatcher::Network(net) => {
-                    let literal = match net.network() {
-                        std::net::IpAddr::V4(ip) => format!("{:08x}", u32::from(ip)),
-                        std::net::IpAddr::V6(ip) => format!("{:032x}", u128::from(ip)),
-                    };
-                    out.push_str(&format!(
-                        "    if (inNetwork(ip, \"{literal}\", {})) {{ return {}; }}\n",
-                        net.prefix_len(),
-                        js_string(&route.directives.to_string())
-                    ));
-                }
+                RouteMatcher::Network(net) => write_network(&mut out, *net, &route.directives),
                 RouteMatcher::Domains {
                     domains,
                     subdomains,
@@ -209,6 +200,44 @@ impl PacGenerator {
 
         PacScript::from(out)
     }
+}
+
+// Compare fixed-width hex literals without converting IPv6 into a lossy
+// JavaScript number. Emit only the significant digits and any partial nibble.
+fn write_network(out: &mut String, network: IpNet, directives: &PacDirectives) {
+    let literal = match network.network() {
+        std::net::IpAddr::V4(ip) => format!("{:08x}", u32::from(ip)),
+        std::net::IpAddr::V6(ip) => format!("{:032x}", u128::from(ip)),
+    };
+    let bits = usize::from(network.prefix_len());
+    let digits = bits / 4;
+    if digits == literal.len() {
+        let _ = write!(out, "    if (ip === \"{literal}\"");
+    } else {
+        let _ = write!(out, "    if (ip.length === {}", literal.len());
+        if digits > 0 {
+            let _ = write!(out, " && ip.indexOf(\"{}\") === 0", &literal[..digits]);
+        }
+        if bits % 4 != 0 {
+            let shift = 4 - bits % 4;
+            let value = literal.as_bytes()[digits];
+            let nibble = if value <= b'9' {
+                value - b'0'
+            } else {
+                value - b'a' + 10
+            };
+            let _ = write!(
+                out,
+                " && (parseInt(ip.charAt({digits}), 16) >> {shift}) === {}",
+                nibble >> shift
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        ") {{ return {}; }}",
+        js_string(&directives.to_string())
+    );
 }
 
 /// Exact hosts go in an object literal (hash lookup); with `subdomains`
@@ -446,8 +475,29 @@ mod tests {
     }
 
     #[test]
+    fn network_lookup_is_optional_and_shared() {
+        assert!(
+            !PacGenerator::new()
+                .generate()
+                .as_str()
+                .contains("literalIP")
+        );
+        let mut generator = PacGenerator::new();
+        for network in ["0.0.0.0/0", "2001:db8::/33", "192.0.2.1/32"] {
+            generator.set_network(PacDirectives::direct(), network.parse::<IpNet>().unwrap());
+        }
+        let script = generator.generate();
+        assert_eq!(
+            script.as_str().matches("var ip = literalIP(host)").count(),
+            1
+        );
+        assert!(!script.as_str().contains("dnsResolve"));
+    }
+
+    #[test]
     fn generated_script_stays_pre_es6() {
         let script = PacGenerator::new()
+            .with_network(PacDirectives::direct(), "::/0".parse::<IpNet>().unwrap())
             .with_route(
                 directives("PROXY p:1"),
                 [Domain::from_static("example.com")],

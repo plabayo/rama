@@ -1,5 +1,8 @@
 // Match only IP literals. No DNS requests or nonstandard PAC helpers.
 function literalIP(host) {
+  // Most lookups are domain names. Reject them before allocating arrays.
+  // The longest bracketed IPv6 address with a dotted tail is 47 bytes.
+  if (host.length > 47 || (host.indexOf(":") < 0 && !/^[0-9.]+$/.test(host))) return "";
   var cut, parts, hex, i, j;
   var s = host;
   if (s.charAt(0) === "[") {
@@ -31,13 +34,4 @@ function literalIP(host) {
     result += ("000" + words[j]).slice(-4);
   }
   return result;
-}
-function inNetwork(ip, network, bits) {
-  var n = Math.floor(bits / 4),
-    shift = 4 - (bits % 4);
-  return (
-    ip.length === network.length &&
-    ip.slice(0, n) === network.slice(0, n) &&
-    (shift === 4 || parseInt(ip[n], 16) >> shift === parseInt(network[n], 16) >> shift)
-  );
 }
