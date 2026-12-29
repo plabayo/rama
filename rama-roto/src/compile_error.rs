@@ -163,6 +163,19 @@ fn ignores_braces_in_strings_and_comments() {
 }
 
 #[test]
+fn compiler_report_is_bounded_even_for_large_source_lines() {
+    let source = format!("fn main() {{ missing(); }} // {}", "é".repeat(LIMIT));
+    let error = crate::Library::default()
+        .compile_str("large.roto", source)
+        .err()
+        .unwrap();
+    let report = error.downcast_ref::<CompileError>().unwrap();
+    assert!(report.message.len() <= LIMIT + '…'.len_utf8());
+    assert!(report.message.ends_with('…'));
+    assert_eq!(report.location().unwrap().declaration(), Some("main"));
+}
+
+#[test]
 fn truncation_preserves_unicode() {
     let mut text = ReportText::default();
     assert!(fmt::Write::write_str(&mut text, &"€".repeat(LIMIT)).is_err());

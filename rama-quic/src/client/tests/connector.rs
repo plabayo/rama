@@ -240,14 +240,12 @@ mod out_of_band {
                     .with_server_auth(identity.clone());
                 let server = Endpoint::bind_server(
                     WeakScope::detached(),
-                    crate::tls::RustlsTlsProvider::new(
-                        crate::proto::crypto::rustls::configured_provider(),
-                    )
-                    .server_config(
-                        &tls,
-                        TlsOptions::default().with_alpn(AlpnPolicy::OutOfBandAgreement),
-                    )
-                    .unwrap(),
+                    crate::tls::RustlsTlsProvider::configured()
+                        .server_config(
+                            &tls,
+                            TlsOptions::default().with_alpn(AlpnPolicy::OutOfBandAgreement),
+                        )
+                        .unwrap(),
                     SocketAddress::local_ipv4(0),
                 )
                 .await
@@ -273,9 +271,7 @@ mod out_of_band {
                 let quic = QuicConnector::new(
                     SharedQuicEndpoint::managed(WeakScope::detached()),
                     client_tls,
-                    std::sync::Arc::new(crate::tls::RustlsTlsProvider::new(
-                        crate::proto::crypto::rustls::configured_provider(),
-                    )),
+                    std::sync::Arc::new(crate::tls::RustlsTlsProvider::configured()),
                 );
                 let input =
                     ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));

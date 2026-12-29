@@ -106,8 +106,7 @@ async fn endpoint_remembering(store: Arc<AskedStore>) -> Endpoint {
             native.session_storage = store.clone();
             Ok(native)
         });
-    let provider =
-        crate::tls::RustlsTlsProvider::new(crate::proto::crypto::rustls::configured_provider());
+    let provider = crate::tls::RustlsTlsProvider::configured();
     let server_config = provider
         .server_config(&tls, TlsOptions::default())
         .expect("the server config is built");

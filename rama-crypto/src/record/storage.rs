@@ -31,7 +31,8 @@ impl<S: Read + Write + Seek> Storage for SeekStorage<S> {
     }
 }
 
-/// Location of a sealed record. Keep the logical identity separately.
+/// In-memory location of a sealed record in this store. Keep the logical
+/// identity separately. There is no serialized index or restart protocol.
 #[derive(Clone, Copy, Debug)]
 pub struct Record {
     offset: u64,
@@ -117,6 +118,53 @@ impl<S: Storage> SealedStorage<S> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    struct PartialWrite {
+        backend: SeekStorage<Cursor<Vec<u8>>>,
+        fail: bool,
+    }
+
+    impl Storage for PartialWrite {
+        fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), BoxError> {
+            if std::mem::take(&mut self.fail) {
+                self.backend.write_at(offset, &bytes[..bytes.len() / 2])?;
+                return Err("interrupted write".into());
+            }
+            self.backend.write_at(offset, bytes)
+        }
+
+        fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), BoxError> {
+            self.backend.read_at(offset, bytes)
+        }
+    }
+
+    #[test]
+    fn failed_write_does_not_commit_a_record() -> Result<(), BoxError> {
+        let backend = PartialWrite {
+            backend: SeekStorage(Cursor::new(Vec::new())),
+            fail: false,
+        };
+        let mut store = SealedStorage::new(backend, RecordKey::new(&[2; 32])?, 256, 32);
+        let first = store.append(b"1", b"first")?;
+        let end = store.stored_bytes();
+        store.inner_mut().fail = true;
+        store.append(b"2", b"discard").unwrap_err();
+        assert_eq!(store.stored_bytes(), end);
+        store
+            .read(
+                b"2",
+                Record {
+                    offset: end,
+                    len: first.len,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(store.read(b"1", first)?, b"first");
+        let next = store.append(b"3", b"next")?;
+        assert_eq!(next.offset, end);
+        assert_eq!(store.read(b"3", next)?, b"next");
+        Ok(())
+    }
 
     #[test]
     fn bounded_records_support_independent_retrieval() -> Result<(), BoxError> {
