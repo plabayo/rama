@@ -6,6 +6,7 @@ Native and packet oracles still verify each declared stream independently.
 """
 
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
@@ -26,6 +27,54 @@ from qpack_fields_wire import matching_representations
 DISCOVERY = "discover_h3"
 HINT_DISCOVERY = "discover_client_hints"
 DISCOVERIES = {DISCOVERY, HINT_DISCOVERY}
+
+
+def _priority(capture):
+    return next(
+        slot["capture"].get("h2_priority")
+        for slot in capture["slots"]
+        if slot["kind"] == "PseudoHeaders"
+    )
+
+
+def _matches_priority(capture, wire):
+    priority = _priority(capture)
+    if priority is None:  # Older archives predate priority capture.
+        return True
+    if wire is None:
+        return priority in ("Omitted", "OmittedAfterOptOut")
+    if not isinstance(priority, dict) or "Signaled" not in priority:
+        return False
+    observed = priority["Signaled"]
+    return (
+        observed["weight"] == wire.weight
+        and observed["exclusive"] == wire.exclusive
+        and observed["dependency"]
+        in (("Root", "Unresolved") if wire.parent == 0 else ("ByWeight", "Other", "Unresolved"))
+    )
+
+
+def _resolve_overlap(captures):
+    # The server may finish a parent before its child arrives. Replay merges
+    # dependency evidence across the profile. Prefer the informative sample
+    # only when the two pins differ solely by this live-stream observation.
+    if len(captures) != 2:
+        return
+    for key, (scope, capture) in captures.items():
+        priority = _priority(capture)
+        if not isinstance(priority, dict) or priority["Signaled"]["dependency"] != "Unresolved":
+            continue
+        other = next(k for k in captures if k != key)
+        other_scope, resolved = captures[other]
+        if scope is not other_scope:
+            continue
+        normalized = deepcopy(resolved)
+        evidence = _priority(normalized)
+        if isinstance(evidence, dict) and evidence["Signaled"]["dependency"] in ("ByWeight", "Root"):
+            evidence["Signaled"]["dependency"] = "Unresolved"
+            if normalized == capture:
+                del captures[key]
+                return
 
 
 @dataclass(frozen=True)
@@ -360,7 +409,7 @@ class OperationLedger:
             profile, connection_scope, _variant = self.connection_recipe(
                 inspected, operation.joint
             )
-            candidates, captures = set(), {}
+            captures = {}
             for scope in profile["scopes"]:
                 if not scope_matches(
                     scope, block, operation.flow
@@ -378,6 +427,8 @@ class OperationLedger:
                         )
                         is None
                     ):
+                        continue
+                    if block.protocol == "h2" and not _matches_priority(capture, block.h2_priority):
                         continue
                     if block.protocol == "h3":
                         section = sections.get(
@@ -400,13 +451,15 @@ class OperationLedger:
                         ),
                         "invalid declared request joint ID",
                     )
-                    candidates.add(bytes(raw).hex())
                     captures[bytes(raw).hex()] = scope, capture
+            if block.protocol == "h2" and block.h2_priority is not None:
+                _resolve_overlap(captures)
             require(
-                len(candidates) == 1, "declared request joint is missing or ambiguous"
+                len(captures) == 1,
+                f"declared request joint is missing or ambiguous: {operation.name} "
+                f"({block.protocol} stream {block.stream}, {len(captures)} candidates)",
             )
-            identifier = candidates.pop()
-            scope, capture = captures[identifier]
+            identifier, (scope, capture) = captures.popitem()
             observed.append(
                 replace(
                     operation,

@@ -13,6 +13,16 @@ Local checks (requires just, uv, actionlint, Bash and jq):
 
 Keep helpers small and test their behavior rather than duplicating workflow policy.
 
+## Pages toolchains
+
+The book, Roto examples and site assembly use stable Rust. Only the API
+reference uses a dated nightly for `doc(cfg)` feature and platform labels.
+
+Review the [`RUSTDOC_TOOLCHAIN` pin](../../.github/workflows/mdbook.yml)
+when updating the workspace `rust-version`. Advance it to a recent nightly
+once the locked Linux, macOS and Windows rustdoc builds and the assembled
+Pages site pass in the PR.
+
 ## Before tagging a release
 
 Run `just publish-dry-run` from a clean checkout to package and build the

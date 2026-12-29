@@ -598,21 +598,9 @@ fn udp_on_client_datagram_no_demand_after_receiver_dropped() {
     engine.stop(0);
 }
 
-/// Each `on_server_bytes` invocation blocks the bridge task that
-/// called it until the user closure returns. If the dispatcher
-/// embeds a synchronous wait on a Swift dispatch queue inside that
-/// closure (the historical shape) and several flows end up with
-/// stalled queues at the same time, every Tokio worker can land on
-/// a blocked closure and the runtime stops scheduling. The engine's
-/// shutdown path then wedges because the bridge tasks holding
-/// flow-guard clones never unblock.
-///
-/// Pin the property: even with N concurrent sessions whose
-/// `on_server_bytes` blocks longer than any single Tokio worker, the
-/// engine must still complete `stop()` within bounded time. The
-/// underlying invariant — bridge tasks must not be held hostage to
-/// arbitrary user-closure stalls — is what the dispatcher's
-/// `queue.async`-with-atomics shape preserves on the Swift side.
+/// Start shutdown while both runtime workers are inside synchronous TCP
+/// callbacks. Once those callbacks return, every flow must drain, including
+/// the queued flows whose services have not yet been polled.
 #[test]
 fn tcp_engine_stop_completes_when_on_server_bytes_callbacks_block() {
     let handler = TestHandler {
@@ -625,15 +613,9 @@ fn tcp_engine_stop_completes_when_on_server_bytes_callbacks_block() {
                         mut ingress,
                         egress: _egress,
                     } = bridge;
-                    // Continuously produce bytes so the bridge keeps
-                    // calling on_server_bytes until cancel.
-                    loop {
-                        if ingress.write_all(b"X").await.is_err() {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(())
+                    _ = ingress.write_all(b"X").await;
+                    // Only cancellation can finish this service.
+                    std::future::pending().await
                 },
             )
             .boxed(),
@@ -645,17 +627,26 @@ fn tcp_engine_stop_completes_when_on_server_bytes_callbacks_block() {
     };
     let engine = build_engine(handler);
 
-    const SESSIONS: usize = 8;
-    let mut sessions = Vec::with_capacity(SESSIONS);
-    for _ in 0..SESSIONS {
-        let SessionFlowAction::Intercept(mut session) = engine.new_tcp_session(
-            TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp)
-                .with_remote_endpoint(HostWithPort::example_domain_with_port(443)),
-            // on_server_bytes intentionally blocks the calling
-            // bridge task on a sync sleep — this is the shape of a
-            // Swift-side `queue.sync` against a stalled flow queue.
-            |_bytes| {
-                std::thread::sleep(Duration::from_millis(80));
+    const FLOWS: std::ops::Range<u64> = 0xC10C_0000..0xC10C_0008;
+    let root = engine.engine_scope().unwrap().into_weak_scope();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let mut sessions = Vec::new();
+    for id in FLOWS {
+        let mut meta = TransparentProxyFlowMeta::new(TransparentProxyFlowProtocol::Tcp)
+            .with_remote_endpoint(HostWithPort::example_domain_with_port(443));
+        meta.flow_id = id;
+        let entered = entered.clone();
+        let root = root.clone();
+        let SessionFlowAction::Intercept(session) = engine.new_tcp_session(
+            meta,
+            move |_| {
+                _ = entered.send(id);
+                // Observe the synchronous cancellation signal without needing
+                // a free worker. Bound the wait even if setup unwinds.
+                let start = Instant::now();
+                while !root.is_cancelled() && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 TcpDeliverStatus::Accepted
             },
             || {},
@@ -663,26 +654,43 @@ fn tcp_engine_stop_completes_when_on_server_bytes_callbacks_block() {
         ) else {
             panic!("expected intercept session");
         };
-        session.activate(|_| TcpDeliverStatus::Accepted, || {}, || {});
         sessions.push(session);
     }
 
-    // Let bridge work pile up so several workers land in the
-    // blocking callback before we stop.
-    std::thread::sleep(Duration::from_millis(50));
+    // Activate the first two separately so Tokio cannot queue both on the
+    // same worker behind the first blocked callback.
+    for (i, session) in sessions.iter_mut().enumerate() {
+        session.activate(|_| TcpDeliverStatus::Accepted, || {}, || {});
+        if i < 2 {
+            assert_eq!(
+                ready
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("callback entered"),
+                FLOWS.start + i as u64,
+            );
+        }
+    }
 
+    // Dropping sessions first would synchronously wait for callback locks
+    // and cancel the very work that stop is supposed to drain.
     let started = Instant::now();
-    drop(sessions);
     engine.stop(0);
     let elapsed = started.elapsed();
-
-    // Bridge tasks must observe their flow-guard cancellation and
-    // exit the user closure within bounded time. Allow 3 s slack
-    // for the slowest closure to return on a busy CI machine; a
-    // wedged runtime would never finish (the historical bug needed
-    // a force-kill).
     assert!(
         elapsed < Duration::from_secs(3),
-        "engine.stop() took {elapsed:?} with blocking on_server_bytes; runtime is wedged",
+        "engine.stop() took {elapsed:?}"
     );
+    for id in FLOWS {
+        // Active flows emit one event per direction. A queued flow may
+        // close before activation and emit a single shutdown event.
+        assert_eq!(
+            flow_close_reason(id).as_deref(),
+            Some("shutdown"),
+            "flow {id}"
+        );
+        if id < FLOWS.start + 2 {
+            assert_eq!(flow_close_count(id), 2);
+        }
+    }
+    drop(sessions);
 }

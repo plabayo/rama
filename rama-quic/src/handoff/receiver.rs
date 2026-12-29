@@ -231,6 +231,30 @@ impl DatagramSocket for Receiver {
                 }
             }
         }
+        state.poll_batch(
+            cx,
+            buffers,
+            metadata,
+            &mut self.sparse,
+            |cx, buffers, metadata| public.poll_recv(cx, buffers, metadata),
+        )
+    }
+}
+
+impl State {
+    #[inline]
+    pub(super) fn poll_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        metadata: &mut [DatagramMetadata],
+        sparse: &mut bool,
+        mut recv: impl FnMut(
+            &mut Context<'_>,
+            &mut [IoSliceMut<'_>],
+            &mut [DatagramMetadata],
+        ) -> Poll<Result<usize, DatagramError>>,
+    ) -> Poll<Result<usize, DatagramError>> {
         // Forwarded entries never reach the driver's work limiter. Allow
         // at most one batch of entries per poll, including coalesced ones.
         // Re-arm readiness inline after forwarding an isolated request so
@@ -240,11 +264,10 @@ impl DatagramSocket for Receiver {
             // A single slot skips batch setup for the empty probe and the
             // next isolated request. A burst costs two single reads before
             // the next iteration returns to full batches.
-            let slots = if self.sparse { 1 } else { remaining };
-            let count =
-                ready!(public.poll_recv(cx, &mut buffers[..slots], &mut metadata[..slots]))?;
-            let kept = state.dispatch(&mut buffers[..count], &mut metadata[..count]);
-            self.sparse = count == 1 && remaining == buffers.len() && kept == 0;
+            let slots = if *sparse { 1 } else { remaining };
+            let count = ready!(recv(cx, &mut buffers[..slots], &mut metadata[..slots]))?;
+            let kept = self.dispatch(&mut buffers[..count], &mut metadata[..count]);
+            *sparse = count == 1 && remaining == buffers.len() && kept == 0;
             if kept != 0 {
                 return Poll::Ready(Ok(kept));
             }
@@ -255,9 +278,7 @@ impl DatagramSocket for Receiver {
             }
         }
     }
-}
 
-impl State {
     // Compact the packets left for this endpoint without allocating or
     // reordering them. Only packets following a forwarded one need copying.
     pub(super) fn dispatch(

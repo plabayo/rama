@@ -1009,11 +1009,13 @@ fn main() {{
     // flushes final WINDOW_UPDATEs. Only allow that race after NO_ERROR
     // and after validating every byte and EOF on every stream.
     if let Err(error) = timeout(WAIT, h2_driver).await?? {
+        use std::io::ErrorKind;
+        let kind = error.get_io().map(std::io::Error::kind);
         assert!(
             matches!(
-                error.get_io().map(std::io::Error::kind),
-                Some(std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)
-            ),
+                kind,
+                Some(ErrorKind::BrokenPipe | ErrorKind::ConnectionReset)
+            ) || (cfg!(windows) && kind == Some(ErrorKind::ConnectionAborted)),
             "HTTP/2 driver failed: {error}"
         );
     }
