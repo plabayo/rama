@@ -184,26 +184,12 @@ pub trait QuicServerConfigProvider: fmt::Debug + Send + Sync {
 /// Prefer BoringSSL like the HTTP client, then Rustls with an enabled crypto provider.
 /// Pass an explicit provider to pin a backend regardless of feature unification.
 pub fn default_tls_provider() -> Result<Arc<dyn QuicClientConfigProvider>, TlsConfigError> {
-    #[cfg(all(
-        not(feature = "boring"),
-        feature = "rustls",
-        any(feature = "aws-lc", feature = "ring")
-    ))]
-    {
-        Ok(Arc::new(RustlsTlsProvider::new(
-            rustls_crypto::configured_provider(),
-        )))
-    }
-    #[cfg(feature = "boring")]
-    {
-        Ok(Arc::new(BoringTlsProvider::new()))
-    }
-    #[cfg(not(any(
-        feature = "boring",
-        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
-    )))]
-    {
-        Err(TlsConfigError::BackendUnavailable)
+    core::cfg_select! {
+        feature = "boring" => Ok(Arc::new(BoringTlsProvider::new())),
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring")) => {
+            Ok(Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider())))
+        }
+        _ => Err(TlsConfigError::BackendUnavailable),
     }
 }
 
@@ -623,26 +609,12 @@ impl ServerConfig {
 /// Select the server provider with the same priority as [default_tls_provider].
 #[cfg_attr(docsrs, doc(cfg(any(feature = "boring", feature = "rustls"))))]
 pub fn default_server_tls_provider() -> Result<Arc<dyn QuicServerConfigProvider>, TlsConfigError> {
-    #[cfg(all(
-        not(feature = "boring"),
-        feature = "rustls",
-        any(feature = "aws-lc", feature = "ring")
-    ))]
-    {
-        Ok(Arc::new(RustlsTlsProvider::new(
-            rustls_crypto::configured_provider(),
-        )))
-    }
-    #[cfg(feature = "boring")]
-    {
-        Ok(Arc::new(BoringTlsProvider::new()))
-    }
-    #[cfg(not(any(
-        feature = "boring",
-        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
-    )))]
-    {
-        Err(TlsConfigError::BackendUnavailable)
+    core::cfg_select! {
+        feature = "boring" => Ok(Arc::new(BoringTlsProvider::new())),
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring")) => {
+            Ok(Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider())))
+        }
+        _ => Err(TlsConfigError::BackendUnavailable),
     }
 }
 

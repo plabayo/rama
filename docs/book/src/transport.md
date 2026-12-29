@@ -94,8 +94,8 @@ This transport-first model is also part of why Rama's [gRPC support](./http/grpc
 QUIC needs the `quic` feature and a TLS provider. Built-in providers use either `boring`,
 or `rustls` together with `ring` or `aws-lc`. Inject [`BoringTlsProvider`] or
 [`RustlsTlsProvider`] through the QUIC configuration factory; automatic
-selection prefers Rustls when both are available. Custom implementations use
-the same
+selection uses BoringSSL for both clients and servers when both are available.
+Choose Rustls explicitly for Rustls-specific settings. Custom implementations use the same
 [`QuicClientConfigProvider`] and [`QuicServerConfigProvider`] interfaces,
 without enabling a built-in TLS provider. The lower-level TLS session
 interfaces remain available too.
