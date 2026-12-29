@@ -225,7 +225,7 @@ impl Library {
         let runtime = roto::Runtime::from_lib(self.items).map_err(|e| e.to_string())?;
         runtime
             .check(path.as_ref())
-            .map_err(|error| report(&error))?;
+            .map_err(crate::compile_error::report)?;
         self.diagnostics.finish_compilation()
     }
 
@@ -268,7 +268,9 @@ impl Library {
     fn compile_tree(mut self, tree: roto::load::FileTree) -> Result<Program, BoxError> {
         self.finish_modules();
         let runtime = roto::Runtime::from_lib(self.items).map_err(|e| e.to_string())?;
-        let compiled = runtime.compile(tree).map_err(|error| report(&error))?;
+        let compiled = runtime
+            .compile(tree)
+            .map_err(crate::compile_error::report)?;
         self.diagnostics.finish_compilation()?;
         Ok(Program(
             compiled,
@@ -276,95 +278,4 @@ impl Library {
             crate::Startup::default(),
         ))
     }
-}
-
-fn report(error: &roto::RotoReport) -> BoxError {
-    let mut message = String::new();
-    let _written = error.write(&mut message, false);
-    let location = primary_location(error, &message);
-    CompileError { message, location }.into()
-}
-
-/// A Roto compiler report. Display includes the original diagnostic and
-/// potentially sensitive source snippets. Do not send it to untrusted clients.
-#[derive(Debug)]
-pub struct CompileError {
-    message: String,
-    pub location: Option<SourceLocation>,
-}
-
-impl std::fmt::Display for CompileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad(&self.message)
-    }
-}
-
-impl std::error::Error for CompileError {}
-
-/// Best-effort editor hint. Line and Unicode scalar column are one-based.
-/// A declaration name is included only inside a recognized function body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceLocation {
-    pub file: String,
-    pub line: usize,
-    pub column: usize,
-    pub declaration: Option<String>,
-}
-
-// Roto 0.14 keeps its primary span private. Isolate the Ariadne display
-// adapter here. Check the source name and position against the compiler's
-// original input and gracefully omit the hint on unknown output formats.
-fn primary_location(report: &roto::RotoReport, message: &str) -> Option<SourceLocation> {
-    let line_ref = message
-        .lines()
-        .nth(1)?
-        .trim()
-        .strip_prefix("╭─[ ")?
-        .strip_suffix(" ]")?;
-    let (prefix, column) = line_ref.rsplit_once(':')?;
-    let (name, line) = prefix.rsplit_once(':')?;
-    let file = report.files.iter().find(|f| f.name() == name)?;
-    let line = line.parse::<usize>().ok()?;
-    let column = column.parse::<usize>().ok()?;
-    let line_idx = line.checked_sub(file.location_offset)?.checked_sub(1)?;
-    let row = file.contents.split('\n').nth(line_idx)?;
-    let col = column.checked_sub(1)?;
-    let end = row
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain([row.len()])
-        .nth(col)?;
-    let offset = file.contents.substr_range(row)?.start.checked_add(end)?;
-    let declaration = enclosing_declaration(file.contents.get(..offset)?);
-    Some(SourceLocation {
-        file: file.name.clone(),
-        line,
-        column,
-        declaration,
-    })
-}
-
-fn enclosing_declaration(prefix: &str) -> Option<String> {
-    let (tokens, _) = crate::editor::tokens(prefix);
-    let mut name = None;
-    let mut depth = 0usize;
-    let mut iter = tokens.into_iter();
-    while let Some(token) = iter.next() {
-        match token {
-            "fn" | "filter" | "filtermap" if depth == 0 => name = iter.next(),
-            "{" => depth = depth.saturating_add(1),
-            "}" => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    name = None;
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth == 0 {
-        return None;
-    }
-    name.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'))
-        .map(str::to_owned)
 }

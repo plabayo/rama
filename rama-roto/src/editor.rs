@@ -5,45 +5,68 @@
 use crate::Reference;
 use std::collections::BTreeMap;
 
-pub(crate) fn tokens(source: &str) -> (Vec<&str>, bool) {
-    let mut result = Vec::new();
-    let mut rest = source;
-    while !rest.is_empty() {
-        let start = rest;
-        if rest.starts_with("//") {
-            let Some((_, tail)) = rest.split_once('\n') else {
-                return (result, false);
-            };
-            rest = tail;
-            continue;
-        }
-        let Some(ch) = rest.chars().next() else { break };
-        rest = &rest[ch.len_utf8()..];
-        if ch.is_whitespace() {
-            continue;
-        }
-        if ch == '"' {
-            let mut chars = rest.chars();
-            loop {
-                match chars.next() {
-                    Some('\\') => {
-                        chars.next();
-                    }
-                    Some('"') => break,
-                    Some(_) => {}
-                    None => return (result, false),
-                }
-            }
-            rest = chars.as_str();
-            result.push("");
-        } else {
-            if ch.is_alphanumeric() || ch == '_' {
-                rest = rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
-            }
-            result.push(&start[..start.len() - rest.len()]);
+pub(crate) struct Tokens<'a> {
+    rest: &'a str,
+    code: bool,
+}
+
+impl<'a> Tokens<'a> {
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            rest: source,
+            code: true,
         }
     }
-    (result, true)
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut rest = std::mem::take(&mut self.rest);
+        while !rest.is_empty() {
+            let start = rest;
+            if rest.starts_with("//") {
+                let Some((_, tail)) = rest.split_once('\n') else {
+                    self.code = false;
+                    return None;
+                };
+                rest = tail;
+                continue;
+            }
+            let Some(ch) = rest.chars().next() else { break };
+            rest = &rest[ch.len_utf8()..];
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == '"' {
+                let mut chars = rest.chars();
+                loop {
+                    match chars.next() {
+                        Some('\\') => {
+                            chars.next();
+                        }
+                        Some('"') => break,
+                        Some(_) => {}
+                        None => {
+                            self.code = false;
+                            return None;
+                        }
+                    }
+                }
+                rest = chars.as_str();
+                self.rest = rest;
+                return Some("");
+            } else {
+                if ch.is_alphanumeric() || ch == '_' {
+                    rest = rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+                }
+                self.rest = rest;
+                return Some(&start[..start.len() - rest.len()]);
+            }
+        }
+        None
+    }
 }
 
 /// Keep unique binding locations from the compiled input without retaining
@@ -53,18 +76,19 @@ pub(crate) struct Locations(BTreeMap<String, Option<(usize, usize)>>);
 
 impl Locations {
     pub(crate) fn new(source: &str) -> Self {
-        let (tokens, _) = tokens(source);
+        let mut tokens = Tokens::new(source).peekable();
+        let mut previous = "";
         let mut result = Self::default();
         let (mut offset, mut line, mut column) = (0, 1, 1);
-        for (i, parts) in tokens.windows(2).enumerate() {
-            let [name, "("] = parts else {
+        while let Some(name) = tokens.next() {
+            let declaration = matches!(previous, "fn" | "filter" | "filtermap");
+            previous = name;
+            if declaration || tokens.peek() != Some(&"(") {
                 continue;
             };
             // Include host functions in the root namespace, skipping
             // declarations and punctuation such as the opening parenthesis.
-            if !name.starts_with(|c: char| c.is_alphabetic() || c == '_')
-                || (i > 0 && matches!(tokens[i - 1], "fn" | "filter" | "filtermap"))
-            {
+            if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
                 continue;
             }
             // Nonempty tokens are subslices of source, in source order.
@@ -81,11 +105,11 @@ impl Locations {
                 }
             }
             offset = start;
-            result
-                .0
-                .entry((*name).to_owned())
-                .and_modify(|location| *location = None)
-                .or_insert(Some((line, column)));
+            if let Some(location) = result.0.get_mut(name) {
+                *location = None;
+            } else {
+                result.0.insert(name.to_owned(), Some((line, column)));
+            }
         }
         result
     }
@@ -100,8 +124,9 @@ impl Reference {
     /// local bindings and chained calls. No evaluation, filesystem access or JIT.
     /// The empty namespace indicates top-level completion.
     pub fn completion_namespace(&self, before_cursor: &str) -> Option<String> {
-        let (mut words, code) = tokens(before_cursor);
-        if !code {
+        let mut scanner = Tokens::new(before_cursor);
+        let mut words: Vec<_> = scanner.by_ref().collect();
+        if !scanner.code {
             return None;
         }
         if before_cursor.ends_with(|c: char| c.is_alphanumeric() || c == '_') {

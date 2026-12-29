@@ -25,6 +25,7 @@
 //! to tracing can set `cranelift_jit=warn,cranelift_codegen=warn` to avoid
 //! logging the full compiler output for each function.
 
+mod compile_error;
 mod docs;
 mod editor;
 mod env;
@@ -36,7 +37,8 @@ mod program;
 mod time;
 mod value;
 
+pub use compile_error::{CompileError, SourceLocation};
 pub use docs::{Binding, Documentation, Example, Reference};
-pub use library::{CompileError, Library, RegistrationError, SourceLocation};
+pub use library::{Library, RegistrationError};
 pub use program::{Declaration, Diagnostics, Program, Startup};
 pub use value::{Inline, Object, Prefix, Text, Type};

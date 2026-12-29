@@ -174,11 +174,11 @@ fn embedded_diagnostics_include_the_source_name() {
         .expect("unknown function");
     assert!(error.to_string().contains("embedded.roto"), "{error}");
     let hint = error.downcast_ref::<rama_roto::CompileError>().unwrap();
-    let loc = hint.location.as_ref().unwrap_or_else(|| panic!("{error}"));
-    assert_eq!(loc.file, "embedded.roto");
-    assert_eq!(loc.line, 1);
-    assert_eq!(loc.column, 13);
-    assert_eq!(loc.declaration.as_deref(), Some("main"));
+    let loc = hint.location().unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(loc.file(), "embedded.roto");
+    assert_eq!(loc.line(), 1);
+    assert_eq!(loc.column(), 13);
+    assert_eq!(loc.declaration(), Some("main"));
 }
 
 #[test]
@@ -191,10 +191,10 @@ fn compiler_hints_preserve_drive_letters_and_use_character_columns() {
         .err()
         .unwrap();
     let hint = error.downcast_ref::<rama_roto::CompileError>().unwrap();
-    let loc = hint.location.as_ref().unwrap_or_else(|| panic!("{error}"));
-    assert_eq!(loc.file, r"C:\scripts\a.roto");
-    assert_eq!((loc.line, loc.column), (2, 18));
-    assert_eq!(loc.declaration.as_deref(), Some("main"));
+    let loc = hint.location().unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(loc.file(), r"C:\scripts\a.roto");
+    assert_eq!((loc.line(), loc.column()), (2, 18));
+    assert_eq!(loc.declaration(), Some("main"));
 }
 
 #[test]
