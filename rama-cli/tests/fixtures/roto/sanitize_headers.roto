@@ -1,0 +1,19 @@
+filtermap handle_request(req: Request) {
+    accept req.remove_header("x-debug").remove_header("x-internal-user")
+}
+
+// Standalone service
+fn endpoint(req: Request) -> Response {
+    match req.get_header("x-internal-user") {
+        Some(user) => http.text(user),
+        None => match req.get_header("x-debug") {
+            Some(value) => http.text(value),
+            None => http.text("anonymous"),
+        },
+    }
+}
+
+fn main() {
+    let app = http.endpoint().layers([http.roto_layer()]);
+    http.listen("127.0.0.1:8080").serve(app);
+}

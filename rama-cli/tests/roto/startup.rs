@@ -347,7 +347,7 @@ filtermap handle_requst(req: Request) {
 fn handle_response(res: Response) -> Response { res }
 
 fn main() {
-    let app = http.status(204).layers([http.middleware()]);
+    let app = http.status(204).layers([http.roto_layer()]);
     http.listen("127.0.0.1:8080").serve(app);
 }
 "#,

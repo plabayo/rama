@@ -176,7 +176,7 @@ fn main() {{
 
     http.listen("{monitor}").serve(origin.prometheus());
     http.listen("{clear}").serve(app);
-    http.listen("{hooked}").serve(app.layers([http.middleware()]));
+    http.listen("{hooked}").serve(app.layers([http.roto_layer()]));
     http.listen("{tls}").tls("cert.pem", "key.pem").serve(app);
     tcp.listen("{relay}").serve(tcp.pool(["{tls}"]));
     http.listen("{limited}").max_connections(512).serve(shaped);

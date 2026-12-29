@@ -2,23 +2,14 @@
 // views, retaining fragment URLs for bookmarks and browser history.
 const index = document.querySelector('#index');
 const view = document.querySelector('#view');
-const menu = document.querySelector('nav details');
-const search = document.querySelector('nav input');
-const narrow = matchMedia('(max-width:740px)');
 const groups = Array.from(index.querySelectorAll('section'));
 const entries = Array.from(index.querySelectorAll('article[id]'));
 const examples = entries.filter(item => item.classList.contains('example'));
 
-function element(tag, text, className) {
-    const node = document.createElement(tag);
-    if (text) node.textContent = text;
-    if (className) node.className = className;
-    return node;
-}
-
 function link(id, title) {
     const a = element('a', title || id);
-    a.href = '#' + id;
+    const example = document.getElementById(id)?.querySelector('h3 a');
+    a.href = example?.href || '#' + id;
     return a;
 }
 
@@ -66,30 +57,12 @@ function typeView(group, omit) {
     }
 }
 
-// Highlight only the displayed example. The original source drives the
-// download, clipboard, and searchable text, including blank lines.
-function highlight(code) {
-    const source = code.textContent;
-    const tokens = /\/\/[^\n]*|f?"(?:\\.|[^"\\])*"|\b(?:const|fn|filtermap|filter|let|if|else|match|return|accept|reject|true|false)\b|\b[a-zA-Z_]\w*(?=\s*\()|(?:[\da-fA-F]*:){2,}[\da-fA-F:]*(?:\/\d+)?|\b\d+(?:\.\d+)*(?:\/\d+)?\b/g;
-    let offset = 0;
-    code.replaceChildren();
-    for (const match of source.matchAll(tokens)) {
-        const word = match[0];
-        const kind = word.startsWith('//') ? 'comment' : word.endsWith('"') ? 'lit' :
-            /^\d|:/.test(word) ? 'num' :  /^(const|fn|filtermap|filter|let|if|else|match|return|accept|reject|true|false)$/.test(word) ? 'kw' : 'fn';
-        code.append(source.slice(offset, match.index), element('span', word, kind));
-        offset = match.index + word.length;
-    }
-    code.append(source.slice(offset));
-}
-
 function showExample(item, title) {
     const card = copyOf(item);
-    const code = card.querySelector('pre code');
-    const download = card.querySelector('.toolbar a[download]');
+    const download = card.querySelector('.snippet:last-child a[download]');
     const heading = element('div', '', 'example-heading');
     heading.append(title);
-    highlight(code);
+    card.querySelectorAll('.snippet code').forEach(highlight);
     const run = element('p', 'Save the file and run ');
     run.append(element('code', 'rama serve -f ' + download.download));
     view.append(heading, card, run);
@@ -115,7 +88,7 @@ function exampleList() {
         const card = copyOf(item);
         const open = link(item.id, 'View code →');
         open.className = 'open-example';
-        card.querySelector('.snippet').replaceWith(open);
+        card.querySelector('.program').replaceWith(open);
         return card;
     });
     const status = element('p', 'No matching examples.');
@@ -186,6 +159,14 @@ function filter(term) {
 function navigate() {
     const id = location.hash.slice(1);
     const item = document.getElementById(id);
+    // Follow bookmarks from the former single-file site.
+    if (item && (id === 'examples' || examples.includes(item))) {
+        const target = id === 'examples' ? menu.querySelector('.examples') : item.querySelector('h3 a');
+        if (target && !target.hash) {
+            location.replace(target.href);
+            return;
+        }
+    }
     const selected = item && index.contains(item) && item.matches('section, article');
     menu.open = !narrow.matches;
     search.value = '';
@@ -201,8 +182,9 @@ function navigate() {
         show(item);
         view.focus({preventScroll:true});
     }
+    const overview = menu.querySelector('a');
     for (const a of menu.querySelectorAll('a')) {
-        if (a.hash.slice(1) === (selected ? item.closest('section').id : '')) {
+        if (selected ? a.hash.slice(1) === item.closest('section').id : a === overview) {
             a.setAttribute('aria-current', 'page');
         } else {
             a.removeAttribute('aria-current');
@@ -229,41 +211,15 @@ search.oninput = () => {
     window.scrollTo(0, 0);
 };
 
-document.addEventListener('click', async event => {
-    if (narrow.matches && (!menu.contains(event.target) || event.target.closest('a'))) {
-        menu.open = false;
-    }
+document.addEventListener('click', event => {
     const anchor = event.target.closest('a[href^="#"]');
     if (anchor && anchor.hash === location.hash) {
         event.preventDefault();
         navigate();
     }
-    const button = event.target.closest('.copy');
-    if (!button) return;
-    const code = button.closest('.snippet').querySelector('code');
-    try {
-        await navigator.clipboard.writeText(code.textContent);
-        button.textContent = 'Copied';
-    } catch {
-        const range = document.createRange();
-        range.selectNodeContents(code);
-        getSelection().removeAllRanges();
-        getSelection().addRange(range);
-        button.textContent = 'Text selected';
-    }
-    setTimeout(() => button.textContent = 'Copy code', 1800);
 });
-
-document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && narrow.matches && menu.open) {
-        menu.open = false;
-        menu.querySelector('summary').focus();
-    }
-});
-narrow.addEventListener('change', () => menu.open = !narrow.matches);
-window.addEventListener('hashchange', navigate);
-document.body.classList.add('enhanced');
 if (!location.hash && document.body.dataset.topic) {
     history.replaceState(null, '', '#' + document.body.dataset.topic);
 }
 navigate();
+window.addEventListener('hashchange', navigate);

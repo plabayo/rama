@@ -61,7 +61,7 @@ async fn standalone_services_survive_compiler_drop() {
         endpoint.serve(request("/")).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
-    let layer = roto::middleware(&mut load("middleware.roto")).unwrap();
+    let layer = roto::RotoLayer::from_program(&mut load("middleware.roto")).unwrap();
     let service = layer.into_layer(endpoint);
     let res = service.serve(request("/internal/data")).await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
@@ -82,7 +82,8 @@ async fn response_hooks_preserve_or_replace_a_stream() {
         ("replace_response", StatusCode::SERVICE_UNAVAILABLE, ""),
         ("invalid_header", StatusCode::INTERNAL_SERVER_ERROR, ""),
     ] {
-        let layer = roto::middleware_named(&mut program, "handle_request", name).unwrap();
+        let layer =
+            roto::RotoLayer::from_named_hooks(&mut program, "handle_request", name).unwrap();
         let service = layer.into_layer(service_fn(async |_: Request| {
             let body = Body::from_stream(stream::iter([Ok::<_, Infallible>("one "), Ok("two")]));
             let mut response = Response::new(body);
@@ -107,7 +108,7 @@ async fn hooks_keep_uri_headers_and_body() {
     use rama_http::{HeaderValue, Response};
     use std::convert::Infallible;
 
-    let layer = roto::middleware(&mut load("middleware.roto")).unwrap();
+    let layer = roto::RotoLayer::from_program(&mut load("middleware.roto")).unwrap();
 
     let mut request = Request::builder()
         .uri("/items?sort=date")
@@ -258,7 +259,8 @@ async fn upstream_fingerprints_use_the_server_hello_only() {
     let hello = ServerHello::parse_handshake(&bytes).unwrap();
     let ja3s = Ja3S::compute_from_server_hello(&hello).hash();
     let ja4s = Ja4S::compute_from_server_hello(&hello).unwrap().to_string();
-    let layer = roto::middleware_named(&mut load("ja4.roto"), "passthrough", "server").unwrap();
+    let layer =
+        roto::RotoLayer::from_named_hooks(&mut load("ja4.roto"), "passthrough", "server").unwrap();
     let svc = layer.into_layer(service_fn(move |req: Request| {
         let res = Response::new(Body::empty());
         res.extensions().insert(NegotiatedTlsParameters {
@@ -306,7 +308,7 @@ async fn hooks_keep_untouched_lines_in_wire_order() {
         ("passthrough", "unchanged", false),
         ("edit_request", "edit_response", true),
     ] {
-        let layer = roto::middleware_named(&mut program, before, after).unwrap();
+        let layer = roto::RotoLayer::from_named_hooks(&mut program, before, after).unwrap();
         let mut original = HeaderMap::new();
         let mut expected = Vec::new();
         for (name, value) in [
@@ -382,7 +384,7 @@ async fn headers_read_the_first_surviving_value_and_fail_on_invalid_edits() {
         ),
         ("append_and_read", "unchanged", StatusCode::OK),
     ] {
-        let hooks = roto::middleware_named(&mut program, before, after).unwrap();
+        let hooks = roto::RotoLayer::from_named_hooks(&mut program, before, after).unwrap();
         let service = hooks.into_layer(service_fn(async |req: Request| {
             let names: Vec<_> = req
                 .headers()
@@ -402,6 +404,36 @@ async fn headers_read_the_first_surviving_value_and_fail_on_invalid_edits() {
 }
 
 #[tokio::test]
+async fn named_layers_only_run_the_selected_hook() {
+    let mut program = load("middleware.roto");
+    let endpoint = || roto::endpoint(&mut load("endpoint.roto")).unwrap();
+
+    let request = roto::RotoLayer::from_request_hook(&mut program, "handle_request").unwrap();
+    let reply = roto::RotoService::new(endpoint(), request)
+        .serve(Request::default())
+        .await
+        .unwrap();
+    assert!(!reply.headers().contains_key("x-origin"));
+    assert_eq!(reply.try_into_string().await.unwrap(), "Hello from rama!");
+
+    let response = roto::RotoLayer::from_response_hook(&mut program, "handle_response").unwrap();
+    let reply = response
+        .into_layer(endpoint())
+        .serve(Request::default())
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.headers()["x-origin"], "edge");
+
+    for name in ["missing", "handle_response"] {
+        assert!(roto::RotoLayer::from_request_hook(&mut program, name).is_err());
+    }
+    for name in ["missing", "handle_request"] {
+        assert!(roto::RotoLayer::from_response_hook(&mut program, name).is_err());
+    }
+}
+
+#[tokio::test]
 async fn conventional_hooks_are_independently_optional() {
     fn program(source: &str) -> Program {
         let mut library = Library::default();
@@ -415,7 +447,7 @@ async fn conventional_hooks_are_independently_optional() {
         accept req.header("x-gateway", "rama")
     }"#,
     );
-    let response = roto::middleware(&mut request)
+    let response = roto::RotoLayer::from_program(&mut request)
         .unwrap()
         .into_layer(endpoint())
         .serve(Request::new(Body::empty()))
@@ -431,7 +463,7 @@ async fn conventional_hooks_are_independently_optional() {
         res.header("x-origin", "edge")
     }"#,
     );
-    let reply = roto::middleware(&mut response)
+    let reply = roto::RotoLayer::from_program(&mut response)
         .unwrap()
         .into_layer(endpoint())
         .serve(Request::new(Body::empty()))
@@ -447,7 +479,7 @@ async fn conventional_hooks_are_independently_optional() {
         let source = format!(
             "filtermap handle_request(req: Request) {{ {verdict} }} fn handle_response(r: Response) -> Response {{ r }}"
         );
-        let layer = roto::middleware(&mut program(&source)).unwrap();
+        let layer = roto::RotoLayer::from_program(&mut program(&source)).unwrap();
         let reply = layer
             .into_layer(endpoint())
             .serve(Request::new(Body::empty()))
@@ -455,17 +487,17 @@ async fn conventional_hooks_are_independently_optional() {
             .unwrap();
         assert_eq!(reply.status(), expected);
         let typo = source.replace("handle_request", "handle_requst");
-        assert!(roto::middleware(&mut program(&typo)).is_err());
+        assert!(roto::RotoLayer::from_program(&mut program(&typo)).is_err());
     }
 
-    assert!(roto::middleware(&mut load("endpoint.roto")).is_err());
-    assert!(roto::middleware_named(&mut request, "handle_request", "typo").is_err());
+    assert!(roto::RotoLayer::from_program(&mut load("endpoint.roto")).is_err());
+    assert!(roto::RotoLayer::from_named_hooks(&mut request, "handle_request", "typo").is_err());
     for src in [
         "filtermap handle_requst(req: Request) { accept req } fn handle_response(r: Response) -> Response { r }",
         "filtermap handle_request(req: Request) { accept req } fn handle_respnse(r: Response) -> Response { r }",
         "fn handle_request(req: Request) -> Response { http.response(200) } fn handle_response(r: Response) -> Response { r }",
         "filtermap handle_request(req: Request) { accept req } fn handle_response() -> Response { http.response(200) }",
     ] {
-        assert!(roto::middleware(&mut program(src)).is_err());
+        assert!(roto::RotoLayer::from_program(&mut program(src)).is_err());
     }
 }

@@ -2,6 +2,7 @@
 from html.parser import HTMLParser
 from pathlib import Path
 import sys
+from urllib.parse import unquote_to_bytes, urlsplit
 
 
 class HomepageExample(HTMLParser):
@@ -33,6 +34,8 @@ class NativeLinks(HTMLParser):
         self.inherent = set()
         self.ids = set()
         self.targets = set()
+        self.links = []
+        self.downloads = {}
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -44,12 +47,19 @@ class NativeLinks(HTMLParser):
         if tag != "a":
             return
         href = attributes["href"]
+        if "download" in attributes:
+            self.downloads[attributes["download"]] = unquote_to_bytes(href.partition(",")[2])
+        elif not urlsplit(href).scheme:
+            self.links.append(href)
         if href.startswith("#") and len(href) > 1:
             self.targets.add(href[1:])
-        if attributes.get("class") != "rust":
+        prefix = "https://ramaproxy.org/docs/"
+        if attributes.get("class") != "rust" and not href.startswith(prefix + "rama/"):
             return
-        path, _, anchor = href.removeprefix("https://ramaproxy.org/docs/").partition("#")
+        path, _, anchor = href.removeprefix(prefix).partition("#")
         page = self.docs / path
+        if path.endswith("/"):
+            page = page / "index.html"
         if not page.is_file() or (anchor and f'id="{anchor}"' not in page.read_text()):
             raise ValueError(f"Unresolved Roto reference link {href}")
         if anchor.startswith("method.") and page.name.startswith(("enum.", "struct.")):
@@ -60,6 +70,36 @@ class NativeLinks(HTMLParser):
                 raise ValueError(f"Expected an inherent Rust method for {href}")
             self.inherent.add((page.name, anchor))
         self.count += 1
+
+
+def check_site(root, api):
+    site = (api.docs / "roto").resolve()
+    catalog = site / "examples"
+    pages = {site: api}
+    names = [name.removeprefix("examples.") for name in api.ids if name.startswith("examples.")]
+    if not names:
+        raise ValueError("Missing example links in the API reference")
+    for folder in [catalog, *(catalog / name for name in names)]:
+        page = NativeLinks(api.docs)
+        page.feed((folder / "index.html").read_text())
+        page.close()
+        pages[folder] = page
+        if folder != catalog:
+            fixture = root / "rama-cli/tests/fixtures/roto" / (folder.name + ".roto")
+            source = fixture.read_bytes()
+            downloads = {fixture.name: source}
+            hooks, boundary, _ = source.partition(b"\n// Standalone service")
+            if boundary:
+                downloads[folder.name + ".middleware.roto"] = hooks.removesuffix(b"\r")
+            if page.downloads != downloads:
+                raise ValueError(f"Incorrect example download for {folder.name}")
+    for folder, page in pages.items():
+        for link in page.links:
+            url = urlsplit(link)
+            target = pages.get((folder / url.path).resolve())
+            if target is None or (url.fragment and url.fragment not in target.ids):
+                raise ValueError(f"Unresolved link {link} from {folder}")
+    print(f"Checked {len(pages)} static Roto pages")
 
 
 if __name__ == "__main__":
@@ -75,6 +115,8 @@ if __name__ == "__main__":
     html = sys.stdin.read() if sys.argv[2:] == ["-"] else (checker.docs / "roto/index.html").read_text()
     checker.feed(html)
     checker.close()
+    if sys.argv[2:] != ["-"]:
+        check_site(root, checker)
     if not checker.count:
         raise ValueError("Missing Rust links in the Roto reference")
     if ("struct.Uri.html", "method.host") not in checker.inherent:

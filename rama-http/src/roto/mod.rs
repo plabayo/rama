@@ -12,10 +12,7 @@ use crate::{
         web::{Router, response::IntoResponse},
     },
 };
-pub use hooks::{
-    Middleware, MiddlewareService, endpoint, endpoint_named, middleware, middleware_named,
-    register_handlers,
-};
+pub use hooks::{RotoLayer, RotoService, endpoint, endpoint_named, register_handlers};
 use rama_core::extensions::Extensions;
 use rama_core::{
     Layer, Service,

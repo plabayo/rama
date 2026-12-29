@@ -18,7 +18,7 @@ async fn main() -> Result<(), BoxError> {
         roto::register_handlers(&mut library)?;
         let mut program = rama::roto::include_roto!(library, "roto_http.roto")?;
         let endpoint = roto::endpoint(&mut program)?;
-        let layer = roto::middleware(&mut program)?;
+        let layer = roto::RotoLayer::from_program(&mut program)?;
         Ok::<_, BoxError>(layer.into_layer(endpoint))
     })
     .await??;

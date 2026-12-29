@@ -54,7 +54,7 @@ fn default_cli_includes_roto_reference() {
             assert!(count > 0);
             assert_eq!(
                 text.matches(r#"<a class="download" download=""#).count(),
-                count
+                count + 3
             );
             assert!(
                 text.contains(r#"download="gateway.roto" href="data:text/plain;charset=utf-8,"#)
@@ -83,6 +83,7 @@ fn manual_topics_use_the_registered_reference() {
         ("Echo.mode", "Echo.mode(value: String)"),
         ("examples", "examples.portal"),
         ("examples.ingress", "net.least_connections()"),
+        ("examples.hooks.middleware", ".SS hooks.middleware.roto"),
     ] {
         let out = Command::new(CLI)
             .args(["roto", "docs", "--man", topic])
@@ -92,6 +93,9 @@ fn manual_topics_use_the_registered_reference() {
         let manual = String::from_utf8(out.stdout).unwrap();
         assert!(manual.starts_with(".TH RAMA-ROTO 7 "));
         assert!(manual.contains(expected), "{manual}");
+        if topic == "examples.hooks.middleware" {
+            assert!(!manual.contains(".SH RUN"));
+        }
         if topic == "examples.ingress" {
             assert!(manual.contains(r"rama serve \-f ingress.roto"));
         }

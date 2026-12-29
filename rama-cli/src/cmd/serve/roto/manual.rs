@@ -86,7 +86,17 @@ pub(super) fn render(topic: Option<&str>, reference: &str) -> String {
         }
     }
 
-    if let Some(entry) = topic
+    if let Some(name) = topic.and_then(|t| t.strip_prefix("examples."))
+        && name.ends_with(".middleware")
+    {
+        out.push_str(".SH MIDDLEWARE\n");
+        example(
+            &mut out,
+            name,
+            "Load these hooks in an existing HTTP service.",
+            reference,
+        );
+    } else if let Some(entry) = topic
         .and_then(|t| t.strip_prefix("examples."))
         .and_then(|name| EXAMPLES.iter().find(|e| e.name == name))
     {

@@ -46,7 +46,7 @@ pub struct Command {
 enum Action {
     /// Print available bindings for this build
     Docs {
-        /// Module, type, function, examples or examples.NAME
+        /// Module, type, function, examples, examples.NAME or examples.NAME.middleware
         topic: Option<String>,
 
         /// Resolve native links using a local Cargo documentation directory
@@ -56,6 +56,10 @@ enum Action {
         /// Render a standalone HTML reference
         #[arg(long, conflicts_with = "man")]
         html: bool,
+
+        /// Write the API reference and individual example pages to a directory
+        #[arg(long, conflicts_with_all = ["topic", "html", "man", "json", "snippets"])]
+        site: Option<PathBuf>,
 
         /// Write one section 7 manual with examples and API reference.
         /// Pipe to `man -l -` (Linux) or `mandoc -Tutf8 | less` (macOS).
@@ -198,6 +202,23 @@ async fn compile(path: PathBuf, scope: Option<WeakScope>) -> Result<Plan, BoxErr
     .await?
 }
 
+fn decorate_html(reference: &str, site: bool) -> String {
+    let logo = include_str!("../../../../assets/rama_logo.svg");
+    let logo = logo.split_once('\n').map_or(logo, |(_, svg)| svg);
+    let usage = include_str!("usage.html");
+    let page = reference.replacen("<!--logo-->", logo, 1);
+    if site {
+        page.replacen("<!--usage-->", &usage.replace("#examples", "examples/"), 1)
+            .replacen(
+                "<!--favicon-->",
+                r#"<link rel="icon" href="/static/old_logo.svg">"#,
+                1,
+            )
+    } else {
+        page.replacen("<!--usage-->", usage, 1)
+    }
+}
+
 pub async fn run(cmd: Command) -> Result<(), BoxError> {
     let scope = Scope::new();
     let result = match cmd.action {
@@ -205,6 +226,7 @@ pub async fn run(cmd: Command) -> Result<(), BoxError> {
             topic,
             rustdoc,
             html,
+            site,
             man,
             json,
             snippets,
@@ -213,6 +235,26 @@ pub async fn run(cmd: Command) -> Result<(), BoxError> {
             if let Some(root) = rustdoc {
                 lib.resolve_rustdoc(&root)?;
             }
+            if let Some(root) = site {
+                let write_page = |path: PathBuf, topic: Option<&str>| -> Result<(), BoxError> {
+                    let html = lib
+                        .reference()
+                        .render_site_page(topic, examples::EXAMPLES)?;
+                    std::fs::create_dir_all(&path)?;
+                    std::fs::write(path.join("index.html"), decorate_html(&html, true))?;
+                    Ok(())
+                };
+                write_page(root.clone(), None)?;
+                let catalog = root.join("examples");
+                write_page(catalog.clone(), Some("examples"))?;
+                for example in examples::EXAMPLES {
+                    write_page(
+                        catalog.join(example.name),
+                        Some(&format!("examples.{}", example.name)),
+                    )?;
+                }
+                return Ok(());
+            }
             let reference = if json || snippets {
                 catalog::render(lib.reference(), snippets)?
             } else {
@@ -220,12 +262,7 @@ pub async fn run(cmd: Command) -> Result<(), BoxError> {
                     .render_with_examples(topic.as_deref(), html, examples::EXAMPLES)?
             };
             let reference = if html {
-                let logo = include_str!("../../../../assets/rama_logo.svg");
-                let logo = logo.split_once('\n').map_or(logo, |(_, svg)| svg);
-                let usage = include_str!("usage.html");
-                reference
-                    .replacen("<!--logo-->", logo, 1)
-                    .replacen("<!--usage-->", usage, 1)
+                decorate_html(&reference, false)
             } else if man {
                 manual::render(topic.as_deref(), &reference)
             } else {

@@ -15,6 +15,43 @@ async fn published_examples() {
         assert_eq!(docs(topic), source);
 
         match name {
+            "add_header" => {
+                let response = Server::start(name, &[]).get("/");
+                assert!(response.starts_with("HTTP/1.1 204"));
+                assert_eq!(
+                    response
+                        .lines()
+                        .filter(|line| line.eq_ignore_ascii_case("cache-control: no-store"))
+                        .count(),
+                    1
+                );
+            }
+            "sanitize_headers" => {
+                let mut server = Server::start(name, &[]);
+                for headers in [
+                    "X-Debug: on\r\nx-debug: verbose\r\n",
+                    "X-Internal-User: root\r\nx-internal-user: admin\r\nX-Debug: yes\r\n",
+                ] {
+                    let response = server.get_with_headers("/", headers);
+                    assert!(response.ends_with("anonymous"), "{response}");
+                }
+            }
+            "greeting" => {
+                let mut server = Server::start(name, &[]);
+                assert!(server.get("/").ends_with("Hello, world!"));
+                assert!(server.get("/?name=Ada").ends_with("Hello, Ada!"));
+            }
+            "layers" => {
+                let mut server = Server::start(name, &[]);
+                let public = server.get("/").to_ascii_lowercase();
+                assert!(public.starts_with("http/1.1 204"), "{public}");
+                assert!(public.contains("x-route: public"));
+                assert!(public.contains("cache-control: no-store"));
+                let private = server.get("/private").to_ascii_lowercase();
+                assert!(private.starts_with("http/1.1 403"), "{private}");
+                assert!(!private.contains("x-route:"));
+                assert!(private.contains("cache-control: no-store"));
+            }
             "gateway" => reverse_proxy(),
             "sni" => encrypted_sni_passthrough(),
             "operations" => operations(),
@@ -34,6 +71,9 @@ async fn published_examples() {
     assert_eq!(
         tested,
         [
+            "add_header",
+            "sanitize_headers",
+            "greeting",
             "balance",
             "gateway",
             "sni",
@@ -43,6 +83,7 @@ async fn published_examples() {
             "firewall",
             "hooks",
             "ingress",
+            "layers",
             "php",
             "portal",
             "utilities"
@@ -50,6 +91,52 @@ async fn published_examples() {
         .into()
     );
     assert!(docs("http.compression").starts_with("http.compression() -> HttpLayer"));
+}
+
+#[tokio::test]
+async fn published_examples_middleware() {
+    use rama::{
+        Layer, Service,
+        http::{Body, Request, Response, roto},
+        roto::Library,
+        service::service_fn,
+    };
+
+    for name in ["add_header", "sanitize_headers", "hooks"] {
+        let source = docs(&format!("examples.{name}.middleware"));
+        assert!(!source.contains("fn main("));
+        assert!(!source.contains("fn endpoint("));
+        let mut library = Library::default();
+        roto::register_handlers(&mut library).unwrap();
+        let dir = rama::utils::fs::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.middleware.roto"));
+        fs::write(&path, source).unwrap();
+        let mut program = library.compile(path).unwrap();
+        let layer = roto::RotoLayer::from_program(&mut program).unwrap();
+        let service = layer.into_layer(service_fn(move |req: Request| async move {
+            if name != "add_header" {
+                assert!(!req.headers().contains_key("x-debug"));
+            }
+            if name == "sanitize_headers" {
+                assert!(!req.headers().contains_key("x-internal-user"));
+            } else if name == "hooks" {
+                assert_eq!(req.headers()["x-gateway"], "rama");
+            }
+            Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
+        }));
+        let req = Request::builder()
+            .header("x-debug", "true")
+            .header("x-internal-user", "admin")
+            .body(Body::empty())
+            .unwrap();
+        let res = service.serve(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        if name == "add_header" {
+            assert_eq!(res.headers()["cache-control"], "no-store");
+        } else if name == "hooks" {
+            assert_eq!(res.headers()["x-powered-by"], "rama");
+        }
+    }
 }
 
 fn hooks() {

@@ -50,7 +50,7 @@ def build_archive(site: Path, output: Path) -> None:
                 info = archive.gettarinfo(str(path), arcname="./" + page.as_posix())
                 if not info.isfile():
                     raise ValueError(f"Unexpected file type at {page}")
-                if page.parts[0] == "docs" and page.suffix == ".html":
+                if page.parts[0] == "docs" and page.parts[1] != "roto" and page.suffix == ".html":
                     html = pack_html(path.read_bytes(), page)
                     info.size = len(html)
                     archive.addfile(info, io.BytesIO(html))

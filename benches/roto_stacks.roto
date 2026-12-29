@@ -16,7 +16,7 @@ fn handle_response(res: Response) -> Response {
 }
 
 fn filtered() -> HttpService {
-    routes().layers([http.middleware()])
+    routes().layers([http.roto_layer()])
 }
 
 fn forward(target: String) -> TcpPool {
