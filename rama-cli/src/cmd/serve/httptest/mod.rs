@@ -1,5 +1,8 @@
 //! Http Test service for various purposes
 
+use crate::utils::tls::service_tls_config;
+use rama::serve::service::tls_acceptor_layers;
+use rama::tls::acme::Identity;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use clap::Args;
@@ -33,14 +36,13 @@ use rama::{
     },
     serve::connection_scope,
     telemetry::tracing,
-    tls::{boring::server::TlsAcceptorLayer, server::TlsServerConfig},
+    tls::server::TlsServerConfig,
     utils::{backoff::ExponentialBackoff, octets::mib},
 };
 
 use crate::utils::{
     connection::ConnectionGraceArgs,
     http3::{Http3Args, Http3Endpoints, HttpListeners},
-    tls::try_new_server_config,
 };
 
 mod endpoint;
@@ -119,13 +121,15 @@ impl From<CliCommandHttpTest> for HttpTest {
 pub async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
+    identity: Option<Identity>,
     cfg: HttpTest,
 ) -> Result<(), BoxError> {
     let tcp_version = cfg.http_version().tcp();
     let maybe_tls_server_config = cfg
         .secure()
         .then(|| {
-            try_new_server_config(
+            service_tls_config(
+                identity,
                 Some(match tcp_version {
                     Some(TcpHttpVersion::Auto) | None => vec![
                         ApplicationProtocol::HTTP_2,
@@ -290,7 +294,7 @@ where
         connection_limit,
         throttle,
         body_limit,
-        maybe_tls_server_config.map(|cfg| TlsAcceptorLayer::new(cfg).with_store_client_hello(true)),
+        maybe_tls_server_config.map(|cfg| tls_acceptor_layers(cfg, true)),
     );
 
     let bind = cfg.bind();

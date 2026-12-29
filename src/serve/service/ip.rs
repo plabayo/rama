@@ -47,15 +47,8 @@ use crate::{
 #[cfg(feature = "quic")]
 use crate::quic;
 
-core::cfg_select! {
-    feature = "boring" => {
-        use crate::tls::boring::server::TlsAcceptorLayer;
-    }
-    feature = "rustls" => {
-        use crate::tls::rustls::server::TlsAcceptorLayer;
-    }
-    _ => {}
-}
+#[cfg(any(feature = "boring", feature = "rustls"))]
+use super::tls_acceptor_layers;
 
 #[cfg(any(feature = "rustls", feature = "boring"))]
 use crate::{http::headers::StrictTransportSecurity, tls::server::TlsServerConfig};
@@ -284,7 +277,9 @@ impl IpServiceBuilder<mode::Http> {
         BoxError,
     > {
         #[cfg(any(feature = "rustls", feature = "boring"))]
-        let maybe_tls_accept_layer = self.tls_server_config.map(TlsAcceptorLayer::new);
+        let maybe_tls_accept_layer = self
+            .tls_server_config
+            .map(|cfg| tls_acceptor_layers(cfg, false));
 
         let (tcp_forwarded_layer, http_forwarded_layer) = match &self.forward {
             None => (None, None),
@@ -573,7 +568,9 @@ impl IpServiceBuilder<mode::Transport> {
     ) -> Result<impl Service<TcpStream, Output = (), Error = Infallible>, BoxError> {
         let connection_scope = connection_scope(&scope.into(), self.timeout, self.timeout_grace);
         #[cfg(any(feature = "rustls", feature = "boring"))]
-        let maybe_tls_accept_layer = self.tls_server_config.map(TlsAcceptorLayer::new);
+        let maybe_tls_accept_layer = self
+            .tls_server_config
+            .map(|cfg| tls_acceptor_layers(cfg, false));
 
         let tcp_forwarded_layer = match &self.forward {
             None => None,

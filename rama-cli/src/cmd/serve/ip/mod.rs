@@ -1,5 +1,7 @@
 //! rama ip service
 
+use crate::utils::tls::service_tls_config;
+use rama::tls::acme::Identity;
 use std::{convert::Infallible, sync::Arc};
 
 use clap::Args;
@@ -21,7 +23,6 @@ use std::time::Duration;
 use crate::utils::{
     connection::ConnectionGraceArgs,
     http3::{Http3Args, Http3Endpoints, HttpListeners},
-    tls::try_new_server_config,
 };
 
 #[derive(Debug, Args)]
@@ -121,6 +122,7 @@ impl TryFrom<CliCommandIp> for Listener<ClientIp> {
 pub async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
+    identity: Option<Identity>,
     cfg: Listener<ClientIp>,
 ) -> Result<(), BoxError> {
     // opt-in IP geolocation, configured via the RAMA_IP_GEO_DB env var
@@ -130,7 +132,7 @@ pub async fn run(
     let (address, service) = cfg.into_parts();
     let (bind, builder) = match service {
         ClientIp::Tcp { builder } => {
-            return run_transport(scope, address, secure, builder, geo_db).await;
+            return run_transport(scope, identity, address, secure, builder, geo_db).await;
         }
         ClientIp::Http { bind, builder } => (bind, builder),
     };
@@ -138,7 +140,8 @@ pub async fn run(
     let tcp_version = bind.versions().tcp();
     let maybe_tls_server_config = secure
         .then(|| {
-            try_new_server_config(
+            service_tls_config(
+                identity,
                 Some(match tcp_version {
                     Some(TcpHttpVersion::H1) => vec![ApplicationProtocol::HTTP_11],
                     Some(TcpHttpVersion::H2) => vec![ApplicationProtocol::HTTP_2],
@@ -182,13 +185,14 @@ pub async fn run(
 
 async fn run_transport(
     scope: WeakScope,
+    identity: Option<Identity>,
     address: SocketAddress,
     secure: bool,
     builder: IpServiceBuilder<mode::Transport>,
     geo_db: Option<Arc<IpGeoDb>>,
 ) -> Result<(), BoxError> {
     let maybe_tls_server_config = secure
-        .then(|| try_new_server_config(None, scope.clone()))
+        .then(|| service_tls_config(identity, None, scope.clone()))
         .transpose()?;
 
     let tcp_service = builder

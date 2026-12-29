@@ -46,6 +46,18 @@ fn invalid_programs_fail_before_startup() {
     let path = dir.path().join("bad.roto");
     for src in [
         "fn foo() {}",
+        r#"fn main() {
+            serve.tls_managed(acme.lets_encrypt("state").tls_alpn01(["discard.example.org"]));
+            serve.discard().bind("127.0.0.1:9881").mode("tls").start();
+        }"#,
+        r#"fn main() {
+            serve.tls_managed(acme.lets_encrypt("state").http01(["fp.example.org"]));
+            serve.fp().bind("127.0.0.1:9443").secure().start();
+        }"#,
+        r#"fn main() {
+            serve.tls_managed(acme.lets_encrypt("state").tls_alpn01(["h3.example.org"]));
+            serve.fp().bind("127.0.0.1:9443").secure().http_version("h3").start();
+        }"#,
         r#"const BAD: Header = http.header("not a name", "bad");
 
            fn handle(req: Request) -> Response { http.response(204).set_header(BAD) }

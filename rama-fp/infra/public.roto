@@ -1,0 +1,146 @@
+// Defaults use distinct loopback ports and require IPv6 for the IPv6 origin.
+// Set each HTTP and HTTPS bind to an IP and port. Services sharing a port
+// need distinct IPs. QUIC shares the HTTPS port. For TLS-ALPN-01, public
+// TCP 443 must reach this process for every name, including the H3 bootstrap.
+// Keep PROXY and forwarded headers disabled on these direct listeners.
+//
+// For staging or a private CA, set RAMA_ACME_DIRECTORY and optionally
+// RAMA_ACME_TRUST_ROOTS (a PEM file). Keep state/ private and persistent.
+// Add .accept_terms() only after accepting the CA terms for registration.
+// Check offline with rama roto check rama-fp/infra/public.roto
+
+fn main() {
+    let directory = env.get_or("RAMA_ACME_DIRECTORY", "");
+    let roots = env.get_or("RAMA_ACME_TRUST_ROOTS", "");
+    let authority = if directory == "" {
+        acme.lets_encrypt("state/acme")
+    } else {
+        acme.issuer(directory, "state/acme")
+    };
+    let issuer = if roots == "" { authority } else { authority.trust_roots(roots) };
+    let cert = issuer.tls_alpn01([
+        "echo.ramaproxy.org",
+        "fp.ramaproxy.org",
+        "h1.fp.ramaproxy.org",
+        "h2.fp.ramaproxy.org",
+        "h3.fp.ramaproxy.org",
+        "http-test.ramaproxy.org",
+        "ipv4.ramaproxy.org",
+        "ipv6.ramaproxy.org",
+        "ech.fp.ramaproxy.org",
+        "h1.ech.fp.ramaproxy.org",
+        "h2.ech.fp.ramaproxy.org",
+        "h3.ech.fp.ramaproxy.org",
+        "fp.ss.ramaproxy.org",
+        "h1.fp.ss.ramaproxy.org",
+        "h2.fp.ss.ramaproxy.org",
+        "fp.xss.ramaproxy.com",
+        "h1.fp.xss.ramaproxy.com",
+        "h2.fp.xss.ramaproxy.com"
+    ]);
+    serve.tls_managed(cert);
+
+    // echo.ramaproxy.org
+    let echo_http = env.socket_addr_or("RAMA_ECHO_HTTP_BIND", "127.0.0.1:8080");
+    let echo_https = env.socket_addr_or("RAMA_ECHO_HTTPS_BIND", "127.0.0.1:8443");
+    serve.echo().bind(echo_http)
+        .mode("http").ws()
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(300))
+        .start();
+    serve.echo().bind(echo_https)
+        .mode("https").ws()
+        .h3_bind(echo_https).h3_mtu_upper_bound(1280)
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(300))
+        .start();
+
+    // fp.ramaproxy.org
+    let fp_http = env.socket_addr_or("RAMA_FP_HTTP_BIND", "127.0.0.1:8081");
+    let fp_https = env.socket_addr_or("RAMA_FP_HTTPS_BIND", "127.0.0.1:8444");
+    serve.fp().bind(fp_http)
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+    serve.fp().bind(fp_https)
+        .secure()
+        .h3_bind(fp_https).h3_mtu_upper_bound(1280)
+        .same_site_domain("fp.ss.ramaproxy.org")
+        .cross_site_domain("fp.xss.ramaproxy.com")
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+
+    // h1.fp.ramaproxy.org
+    let fp_h1_http = env.socket_addr_or("RAMA_FP_H1_HTTP_BIND", "127.0.0.1:8082");
+    let fp_h1_https = env.socket_addr_or("RAMA_FP_H1_HTTPS_BIND", "127.0.0.1:8445");
+    serve.fp().bind(fp_h1_http)
+        .http_version("h1")
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+    serve.fp().bind(fp_h1_https)
+        .secure()
+        .http_version("h1")
+        .same_site_domain("h1.fp.ss.ramaproxy.org")
+        .cross_site_domain("h1.fp.xss.ramaproxy.com")
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+
+    // h2.fp.ramaproxy.org
+    let fp_h2_http = env.socket_addr_or("RAMA_FP_H2_HTTP_BIND", "127.0.0.1:8083");
+    let fp_h2_https = env.socket_addr_or("RAMA_FP_H2_HTTPS_BIND", "127.0.0.1:8446");
+    serve.fp().bind(fp_h2_http)
+        .http_version("h2")
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+    serve.fp().bind(fp_h2_https)
+        .secure()
+        .http_version("h2")
+        .same_site_domain("h2.fp.ss.ramaproxy.org")
+        .cross_site_domain("h2.fp.xss.ramaproxy.com")
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+
+    // h3.fp.ramaproxy.org
+    let fp_h3_https = env.socket_addr_or("RAMA_FP_H3_HTTPS_BIND", "127.0.0.1:8447");
+    serve.fp().bind(fp_h3_https)
+        .secure()
+        .http_version("h3")
+        .h3_bootstrap_bind(fp_h3_https).h3_mtu_upper_bound(1280)
+        .same_site_domain("fp.ss.ramaproxy.org")
+        .cross_site_domain("fp.xss.ramaproxy.com")
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(120))
+        .start();
+
+    // http-test.ramaproxy.org
+    let http_test_http = env.socket_addr_or("RAMA_HTTP_TEST_HTTP_BIND", "127.0.0.1:8085");
+    let http_test_https = env.socket_addr_or("RAMA_HTTP_TEST_HTTPS_BIND", "127.0.0.1:8448");
+    serve.http_test().bind(http_test_http)
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(300))
+        .start();
+    serve.http_test().bind(http_test_https)
+        .secure()
+        .h3_bind(http_test_https).h3_mtu_upper_bound(1280)
+        .concurrent(2048).rate(100).throttle(1048576).timeout(time.seconds(300))
+        .start();
+
+    // ipv4.ramaproxy.org
+    let ipv4_http = env.socket_addr_or("RAMA_IPV4_HTTP_BIND", "127.0.0.1:8086");
+    let ipv4_https = env.socket_addr_or("RAMA_IPV4_HTTPS_BIND", "127.0.0.1:8449");
+    serve.ip().bind(ipv4_http)
+        .concurrent(2048).rate(100).throttle(1048576)
+        .start();
+    serve.ip().bind(ipv4_https)
+        .secure()
+        .h3_bind(ipv4_https).h3_mtu_upper_bound(1280)
+        .concurrent(2048).rate(100).throttle(1048576)
+        .start();
+
+    // ipv6.ramaproxy.org
+    let ipv6_http = env.socket_addr_or("RAMA_IPV6_HTTP_BIND", "[::1]:8087");
+    let ipv6_https = env.socket_addr_or("RAMA_IPV6_HTTPS_BIND", "[::1]:8450");
+    serve.ip().bind(ipv6_http)
+        .concurrent(2048).rate(100).throttle(1048576)
+        .start();
+    serve.ip().bind(ipv6_https)
+        .secure()
+        .http_version("h1,h2")
+        .concurrent(2048).rate(100).throttle(1048576)
+        .start();
+}

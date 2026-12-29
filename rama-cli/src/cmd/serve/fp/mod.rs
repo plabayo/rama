@@ -1,5 +1,9 @@
 //! Echo service that echos the http request and tls client config
 
+use crate::utils::tls::{configure_server_ech_from_env, service_tls_config};
+use rama::serve::service::tls_acceptor_layers;
+use rama::tls::acme::Identity;
+use std::env;
 use std::{
     convert::Infallible,
     fmt,
@@ -54,7 +58,7 @@ use rama::{
     service::service_fn,
     telemetry::tracing,
     tls::{
-        boring::{core::memcmp, server::TlsAcceptorLayer},
+        boring::core::memcmp,
         server::{StoreOuterClientHelloLayer, TlsServerConfig},
     },
     ua::layer::classifier::UserAgentClassifierLayer,
@@ -79,14 +83,13 @@ pub(crate) use storage::{
 
 use sites::{SiteTokens, Sites, site_cors_layer};
 #[doc(inline)]
-use state::State;
+pub(super) use state::State;
 
 use crate::utils::{
     connection::ConnectionGraceArgs,
     http3::{
         Http3Args, Http3BootstrapCleanupLayer, Http3Endpoints, HttpListeners, OBSERVATION_LIMITS,
     },
-    tls::try_new_server_config,
 };
 
 const REPORT_METHODS: MethodMatcher = MethodMatcher::GET
@@ -222,9 +225,11 @@ impl From<CliCommandFingerprint> for Fingerprint {
 }
 
 /// run the rama FP service
-pub async fn run(
+pub(super) async fn run(
     scope: WeakScope,
     http3_endpoints: Http3Endpoints,
+    identity: Option<Identity>,
+    shared: &mut Option<State>,
     cfg: Fingerprint,
 ) -> Result<(), BoxError> {
     let (tcp_forwarded_layer, http_forwarded_layer) = match cfg.forward() {
@@ -262,7 +267,8 @@ pub async fn run(
     let mut maybe_tls_server_config = cfg
         .secure()
         .then(|| {
-            try_new_server_config(
+            service_tls_config(
+                identity,
                 Some(match cfg.http_version().tcp() {
                     Some(TcpHttpVersion::H1) => vec![ApplicationProtocol::HTTP_11],
                     Some(TcpHttpVersion::H2) => vec![ApplicationProtocol::HTTP_2],
@@ -275,7 +281,7 @@ pub async fn run(
         })
         .transpose()?;
     let store_outer_client_hello = match maybe_tls_server_config.as_mut() {
-        Some(config) => crate::utils::tls::configure_server_ech_from_env(config, &scope)?,
+        Some(config) => configure_server_ech_from_env(config, &scope)?,
         None => false,
     };
     let listeners = HttpListeners::bind_observed(
@@ -288,17 +294,24 @@ pub async fn run(
     .await
     .context("bind fp service")?;
 
-    let pg_url = std::env::var("DATABASE_URL").ok();
-    let storage_auth = std::env::var("RAMA_FP_STORAGE_COOKIE").ok();
-
-    let mut state = State::new(pg_url, storage_auth.as_deref(), &scope)
-        .await
-        .context("create state")?;
+    // Each listener has its own probe policy, but all write through one
+    // collection worker, migration and database pool per serve program.
+    let mut state = if let Some(state) = shared {
+        state.clone()
+    } else {
+        let pg_url = env::var("DATABASE_URL").ok();
+        let storage_auth = env::var("RAMA_FP_STORAGE_COOKIE").ok();
+        let state = State::new(pg_url, storage_auth.as_deref(), &scope)
+            .await
+            .context("create state")?;
+        *shared = Some(state.clone());
+        state
+    };
     state.probe_http3 = listeners.http3.is_some() && listeners.tcp.is_some();
     state.sites = Sites::try_new(
         cfg.same_site_domain().cloned(),
         cfg.cross_site_domain().cloned(),
-        storage_auth.as_deref(),
+        state.storage_auth.as_deref(),
     )
     .context("configure site probes")?;
 
@@ -557,7 +570,7 @@ where
         collection_layer,
         cleartext,
         outer_hello_layer,
-        maybe_tls_server_config.map(|cfg| TlsAcceptorLayer::new(cfg).with_store_client_hello(true)),
+        maybe_tls_server_config.map(|cfg| tls_acceptor_layers(cfg, true)),
     );
 
     let bind = cfg.bind();

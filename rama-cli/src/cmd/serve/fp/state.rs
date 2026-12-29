@@ -10,7 +10,7 @@ use super::{data::DataSource, redacted_storage_auth, sites::Sites, storage::Stor
 
 #[derive(Clone)]
 #[non_exhaustive]
-pub(super) struct State {
+pub(in crate::cmd::serve) struct State {
     pub(super) data_source: DataSource,
     pub(super) probe_http3: bool,
     pub(super) storage: Option<Storage>,

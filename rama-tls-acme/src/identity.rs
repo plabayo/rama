@@ -17,7 +17,8 @@ use rama_crypto::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
 };
 use rama_http::{Body, Method, Request, Response};
-use rama_net::address::{Domain, HostWithOptPort};
+use rama_net::address::{Domain, DomainLabels as _, HostWithOptPort};
+use rama_tls::server::{CertificateIssuanceContext, DynamicCertIssuer, ServerAuthData};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use zeroize::Zeroize as _;
@@ -37,6 +38,12 @@ pub struct Credential {
     pub key: PrivatePkcs8KeyDer<'static>,
     pub(crate) start: i64,
     pub(crate) expires: i64,
+}
+
+impl From<&Credential> for ServerAuthData {
+    fn from(value: &Credential) -> Self {
+        Self::new(value.chain.clone(), value.key.clone_key().into())
+    }
 }
 
 impl Drop for Credential {
@@ -167,7 +174,48 @@ pub struct Identity {
     pub(crate) maintenance: Arc<Mutex<()>>,
 }
 
+/// Serve the current credential for a covered DNS SNI. Disable the backend's
+/// issuer cache so that a renewal takes effect on the next handshake.
+/// TLS-ALPN-01 proofs are served separately on the validating TCP listener.
+impl DynamicCertIssuer for Identity {
+    async fn issue_cert(
+        &self,
+        ctx: CertificateIssuanceContext,
+    ) -> Result<ServerAuthData, BoxError> {
+        let name = ctx
+            .client_hello
+            .ext_server_domain()
+            .context("missing managed TLS SNI")?;
+        if !self.matches_dns_name(name) {
+            return Err(BoxError::from_static_str("unrecognized managed TLS name"));
+        }
+        let cert = self.current().context("no valid managed TLS certificate")?;
+        Ok(cert.as_ref().into())
+    }
+}
+
 impl Identity {
+    /// Challenge selected when creating this identity.
+    pub fn challenge_type(&self) -> &ChallengeType {
+        &self.kind
+    }
+
+    /// Match a DNS identifier, with a wildcard covering exactly one label.
+    pub fn matches_dns_name(&self, name: &Domain) -> bool {
+        if name.is_wildcard() {
+            return false;
+        }
+        self.names
+            .iter()
+            .filter_map(Identifier::as_domain)
+            .any(|id| {
+                if !id.is_wildcard() {
+                    return id == name;
+                }
+                id.labels().skip(1).eq(name.labels().skip(1))
+            })
+    }
+
     /// Present DNS-01 records with a built-in provider or wrap a custom
     /// Rama service with [`crate::dns::Provider::new`].
     pub fn dns01(

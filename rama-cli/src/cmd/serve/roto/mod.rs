@@ -9,7 +9,7 @@ mod manual;
 mod utilities;
 
 use super::Http3Endpoints;
-use super::Standalone;
+use super::{ServiceResources, Standalone, startup};
 use binds::Binds;
 use clap::{Args, Subcommand};
 use rama::{
@@ -19,14 +19,18 @@ use rama::{
     http::{roto::Endpoint, server::HttpServer},
     net::{address::SocketAddress, rate::Traffic},
     roto::{LibraryBuilder, Object, Startup},
-    serve::service::{metrics::observe_pem_bundle, quic_ingress::QuicIngress},
+    serve::service::{
+        acme::{ManagedTls, maintain},
+        metrics::observe_pem_bundle,
+        quic_ingress::QuicIngress,
+    },
     tcp::{
         proxy::Readiness,
         roto::{Listener as TcpListener, Pool},
     },
     telemetry::tracing,
     tls::{
-        acme::roto::Managed,
+        acme::{proto::server::ChallengeType, roto::Managed},
         boring::server::{
             TlsAcceptorLayer,
             pem::{from_pem_bundle, from_pem_files, watch_pem_bundle},
@@ -95,6 +99,20 @@ struct HttpPlan {
     traffic: Traffic,
 }
 
+async fn start_managed(managed: Arc<Managed>, scope: &WeakScope) -> Result<(), BoxError> {
+    #[cfg(any(unix, windows))]
+    startup::track_identity(&managed.identity)?;
+    if !managed.restore().await? && startup::is_successor() {
+        return Err(BoxError::from_static_str(
+            "handoff requires a cached valid ACME certificate",
+        ));
+    }
+    let worker = scope.clone();
+    startup::defer_spawn(scope.try_hold()?, async move {
+        maintain(managed, worker).await;
+    })
+}
+
 struct Plan {
     readiness: Readiness,
     quic: Vec<Relay>,
@@ -102,6 +120,7 @@ struct Plan {
     tcp: Vec<(SocketAddress, TcpListener, Object<Pool>)>,
     http: Vec<HttpPlan>,
     services: Vec<Standalone>,
+    managed: Option<Arc<Managed>>,
 }
 
 async fn compile(path: PathBuf, scope: Option<WeakScope>) -> Result<Plan, BoxError> {
@@ -110,11 +129,12 @@ async fn compile(path: PathBuf, scope: Option<WeakScope>) -> Result<Plan, BoxErr
         let base = path
             .parent()
             .ok_or_else(|| BoxError::from_static_str("missing program directory"))?;
-        let host = LibraryBuilder::default()
+        let mut host = LibraryBuilder::default()
             .with_base_dir(base)
             .maybe_with_scope(scope)
             .build()?;
 
+        host.library.register_env()?;
         let mut program = host.library.compile(&path)?;
         program.run()?;
         let listeners = host.declarations.take_listeners();
@@ -179,9 +199,45 @@ async fn compile(path: PathBuf, scope: Option<WeakScope>) -> Result<Plan, BoxErr
             binds.add(*public, true)?;
             binds.add(*private, true)?;
         }
+        let managed = listeners.services.managed.clone();
         let services = Standalone::collect(listeners.services);
+        let mut secure = false;
+        let mut secure_tcp = false;
         for service in &services {
-            binds.service(service)?;
+            let accepts_tcp = binds.service(service)?;
+            if managed.is_none() {
+                continue;
+            }
+            let uses_identity = match service {
+                Standalone::Echo(c) => c.is_secure(),
+                Standalone::Fingerprint(c) => c.secure(),
+                Standalone::IpService(c) => c.is_secure(),
+                Standalone::HttpTest(c) => c.secure(),
+                Standalone::Discard(c) if !c.is_secure() => false,
+                Standalone::Files(c) if !c.is_secure() => false,
+                Standalone::Icap(c) if !c.is_secure() => false,
+                Standalone::StunnelEntry(_) => false,
+                _ => {
+                    return Err(BoxError::from_static_str(
+                        "serve.tls_managed supports secure echo, fp, ip and http_test only",
+                    ));
+                }
+            };
+            secure |= uses_identity;
+            secure_tcp |= uses_identity && accepts_tcp;
+        }
+        if let Some(cert) = &managed {
+            if !secure {
+                return Err(BoxError::from_static_str(
+                    "serve.tls_managed requires a secure service",
+                ));
+            }
+            if cert.identity.challenge_type() == &ChallengeType::TlsAlpn01 && !secure_tcp {
+                return Err(BoxError::from_static_str(
+                    "TLS-ALPN-01 requires a secure TCP listener or HTTP/3 bootstrap",
+                ));
+            }
+            cert.resolve(&mut program)?;
         }
         if quic.is_empty() && tcp.is_empty() && http.is_empty() && services.is_empty() {
             return Err(BoxError::from_static_str("program declares no listeners"));
@@ -193,6 +249,7 @@ async fn compile(path: PathBuf, scope: Option<WeakScope>) -> Result<Plan, BoxErr
             tcp,
             http,
             services,
+            managed,
         })
     })
     .await?
@@ -210,6 +267,7 @@ pub async fn run(cmd: Command) -> Result<(), BoxError> {
             snippets,
         } => {
             let mut lib = rama::roto::library()?;
+            lib.register_env()?;
             if let Some(root) = rustdoc {
                 lib.resolve_rustdoc(&root)?;
             }
@@ -235,7 +293,8 @@ pub async fn run(cmd: Command) -> Result<(), BoxError> {
             Ok(())
         }
         Action::Lsp => {
-            let lib = rama::roto::library()?;
+            let mut lib = rama::roto::library()?;
+            lib.register_env()?;
             lsp::run(
                 lib.reference(),
                 std::io::stdin().lock(),
@@ -271,26 +330,26 @@ pub(super) async fn start(
             let service = $service;
             let hold = scope.try_hold()?;
             if $traffic.is_empty() {
-                super::startup::defer_spawn(hold, $listener.serve(service))?;
+                startup::defer_spawn(hold, $listener.serve(service))?;
             } else {
-                super::startup::defer_spawn(hold, $listener.serve($traffic.into_layer(service)))?;
+                startup::defer_spawn(hold, $listener.serve($traffic.into_layer(service)))?;
             }
         }};
     }
 
     let plan = compile(file, Some(scope.clone())).await?;
     plan.startup.prepare().await?;
-    super::startup::require_ready(plan.readiness)?;
+    startup::require_ready(plan.readiness)?;
     let mut listeners = Vec::with_capacity(plan.http.len());
     for http in plan.http {
-        let listener = super::startup::bind(http.address, scope.clone()).await?;
+        let listener = startup::bind(http.address, scope.clone()).await?;
         listeners.push((listener, http));
     }
 
     let mut pools = rama::serve::service::roto::Pools::default();
     for (addr, config, pool) in plan.tcp {
         let fallback = pools.resolve(pool, &scope).await?;
-        let listener = crate::cmd::serve::startup::bind(addr, scope.clone()).await?;
+        let listener = startup::bind(addr, scope.clone()).await?;
         tracing::info!(address = %listener.local_addr()?, "prepared TCP listener");
         if config.sni.is_empty() {
             serve!(listener, config.traffic, fallback);
@@ -303,7 +362,6 @@ pub(super) async fn start(
         }
     }
     for (public, private, relay) in plan.quic {
-        use super::startup;
         let ingress = startup::bind_relay(public).await?;
         let egress = startup::bind_relay(private).await?;
         let run = relay.prepare(ingress, egress, scope.clone()).await?;
@@ -319,9 +377,21 @@ pub(super) async fn start(
             });
         })?;
     }
+    let identity = if let Some(managed) = plan.managed {
+        let identity = managed.identity.clone();
+        start_managed(managed, &scope).await?;
+        Some(identity)
+    } else {
+        None
+    };
+    let mut resources = ServiceResources {
+        identity,
+        fingerprint: None,
+    };
     for command in plan.services {
         Box::pin(super::start_service(
             command,
+            &mut resources,
             scope.clone(),
             etx.clone(),
             endpoints.clone(),
@@ -342,21 +412,9 @@ pub(super) async fn start(
         server.h2_mut().set_observe_early_frames(capture_http2);
         let server = server.service(svc);
         if let Some(Identity::Managed(managed)) = tls {
-            #[cfg(any(unix, windows))]
-            super::startup::track_identity(&managed.identity)?;
-
-            if !managed.restore().await? && super::startup::is_successor() {
-                return Err(BoxError::from_static_str(
-                    "handoff requires a cached valid ACME certificate",
-                ));
-            }
-            let worker = scope.clone();
+            start_managed(managed.clone(), &scope).await?;
             let server =
-                rama::serve::service::acme::ManagedTls::new(managed.identity.clone(), server)
-                    .with_store_client_hello(capture);
-            super::startup::defer_spawn(scope.try_hold()?, async move {
-                rama::serve::service::acme::maintain(managed, worker).await;
-            })?;
+                ManagedTls::new(managed.identity.clone(), server).with_store_client_hello(capture);
             serve!(listener, traffic, Arc::new(server));
         } else if let Some(Identity::Watched(path)) = tls {
             let watch = scope.clone();

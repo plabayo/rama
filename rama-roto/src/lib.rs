@@ -27,6 +27,7 @@
 
 mod docs;
 mod editor;
+mod env;
 mod host;
 mod library;
 mod macros;

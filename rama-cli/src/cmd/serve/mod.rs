@@ -1,3 +1,4 @@
+use rama::tls::acme::Identity;
 use std::{path::PathBuf, time::Duration};
 
 use clap::{Args, Subcommand};
@@ -92,7 +93,14 @@ pub async fn run(cfg: ServeCommand) -> Result<(), BoxError> {
             match (cfg.file, cfg.commands) {
                 (Some(path), None) => roto::start(path, weak_scope, etx, endpoints.clone()).await,
                 (None, Some(command)) => {
-                    start_service(command.try_into()?, weak_scope, etx, endpoints.clone()).await
+                    start_service(
+                        command.try_into()?,
+                        &mut ServiceResources::default(),
+                        weak_scope,
+                        etx,
+                        endpoints.clone(),
+                    )
+                    .await
                 }
                 _ => Err(BoxError::from_static_str(
                     "choose a serve command or --file",
@@ -300,12 +308,21 @@ impl TryFrom<ServeSubcommand> for Standalone {
     }
 }
 
+/// Shared for the lifetime of one serve program, including all its native listeners.
+#[derive(Default)]
+struct ServiceResources {
+    identity: Option<Identity>,
+    fingerprint: Option<fp::State>,
+}
+
 async fn start_service(
     command: Standalone,
+    resources: &mut ServiceResources,
     weak_scope: graceful::WeakScope,
     etx: tokio::sync::mpsc::Sender<BoxError>,
     http3_endpoints: Http3Endpoints,
 ) -> Result<(), BoxError> {
+    let identity = resources.identity.clone();
     match command {
         Standalone::Discard(cfg) => {
             cfg.validate()?;
@@ -313,15 +330,22 @@ async fn start_service(
         }
         Standalone::Echo(cfg) => {
             cfg.validate()?;
-            echo::run(weak_scope, etx, http3_endpoints, cfg).await?
+            echo::run(weak_scope, etx, http3_endpoints, identity, cfg).await?
         }
         Standalone::Fingerprint(cfg) => {
             cfg.validate()?;
-            fp::run(weak_scope, http3_endpoints, cfg).await?
+            fp::run(
+                weak_scope,
+                http3_endpoints,
+                identity,
+                &mut resources.fingerprint,
+                cfg,
+            )
+            .await?
         }
         Standalone::HttpTest(cfg) => {
             cfg.validate()?;
-            httptest::run(weak_scope, http3_endpoints, cfg).await?
+            httptest::run(weak_scope, http3_endpoints, identity, cfg).await?
         }
         Standalone::Icap(cfg) => {
             cfg.validate()?;
@@ -330,7 +354,7 @@ async fn start_service(
         Standalone::Files(cfg) => fs::run(weak_scope, cfg).await?,
         Standalone::IpService(cfg) => {
             cfg.validate()?;
-            ip::run(weak_scope, http3_endpoints, cfg).await?
+            ip::run(weak_scope, http3_endpoints, identity, cfg).await?
         }
         Standalone::Proxy(cfg) => {
             cfg.validate().map_err(proxy::validation_error)?;

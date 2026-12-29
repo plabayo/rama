@@ -22,8 +22,14 @@ impl Binds {
         Ok(())
     }
 
-    /// Include every socket used by a standalone service.
-    pub(super) fn service(&mut self, service: &Standalone) -> Result<(), BoxError> {
+    /// Register the sockets and report whether this service accepts TCP.
+    pub(super) fn service(&mut self, service: &Standalone) -> Result<bool, BoxError> {
+        let before = self.tcp.len();
+        self.add_service(service)?;
+        Ok(self.tcp.len() != before)
+    }
+
+    fn add_service(&mut self, service: &Standalone) -> Result<(), BoxError> {
         let (bind, versions, h3, extra) = match service {
             Standalone::Echo(c) => match c.service() {
                 Echo::Udp { .. } => return self.add(c.address(), true),
@@ -87,8 +93,8 @@ mod tests {
         );
         let discard =
             Standalone::Discard(DiscardMode::Udp.listener(bind, Default::default()).unwrap());
-        binds.service(&echo).unwrap();
-        binds.service(&discard).unwrap();
+        assert!(binds.service(&echo).unwrap());
+        assert!(!binds.service(&discard).unwrap());
         binds.service(&echo).unwrap_err();
         binds.service(&discard).unwrap_err();
         binds

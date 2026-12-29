@@ -21,6 +21,30 @@ use std::convert::Infallible;
 #[cfg(any(feature = "boring", feature = "rustls"))]
 use {super::TlsAcceptorLayer, crate::tls::server::TlsServerConfig};
 
+#[cfg(all(feature = "boring", feature = "acme"))]
+use super::acme::TlsAlpn01ChallengeLayer;
+
+#[cfg(all(feature = "boring", feature = "acme"))]
+pub type TlsAcceptorLayers = (Option<TlsAlpn01ChallengeLayer>, TlsAcceptorLayer);
+
+#[cfg(all(
+    any(feature = "boring", feature = "rustls"),
+    not(all(feature = "boring", feature = "acme"))
+))]
+pub type TlsAcceptorLayers = TlsAcceptorLayer;
+
+/// Accept TCP TLS with the configured challenge handler ahead of the
+/// application handshake. QUIC uses the same server configuration directly.
+#[cfg(any(feature = "boring", feature = "rustls"))]
+pub fn tls_acceptor_layers(config: TlsServerConfig, store_client_hello: bool) -> TlsAcceptorLayers {
+    #[cfg(all(feature = "boring", feature = "acme"))]
+    let challenge = TlsAlpn01ChallengeLayer::from_config(&config);
+    let accept = TlsAcceptorLayer::new(config).with_store_client_hello(store_client_hello);
+    #[cfg(all(feature = "boring", feature = "acme"))]
+    let accept = (challenge, accept);
+    accept
+}
+
 // Type-check the common layers once. Inlining them into every protocol stack
 // makes the compiler check both branches of every optional layer together.
 // Keeping the inner service generic preserves static dispatch.
@@ -48,7 +72,7 @@ impl ConnectionLimits {
         let service = (
             with_ha_proxy.then(|| HaProxyLayer::new().with_peek(true)),
             #[cfg(any(feature = "boring", feature = "rustls"))]
-            tls.map(TlsAcceptorLayer::new),
+            tls.map(|cfg| tls_acceptor_layers(cfg, false)),
         )
             .into_layer(EchoService::new());
 

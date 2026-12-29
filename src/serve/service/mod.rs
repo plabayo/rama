@@ -37,6 +37,9 @@ pub mod wire_names;
 
 mod transport;
 
+#[cfg(any(feature = "boring", feature = "rustls"))]
+pub use transport::{TlsAcceptorLayers, tls_acceptor_layers};
+
 #[cfg(feature = "roto")]
 pub mod roto;
 

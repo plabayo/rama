@@ -4,12 +4,14 @@ use rama::{
     graceful::WeakScope,
     http::tls::CertIssuerHttpClient,
     net::{address::Host, tls::ApplicationProtocol},
+    serve::service::acme::managed_tls_config,
     telemetry::tracing,
     tls::boring::{
         core::x509::X509,
         server::{BoringServerConfigExt as _, ServerCertIssuerData},
     },
     tls::{
+        acme::Identity,
         client::TlsServerCertPin,
         server::{GeneratedServerAuthConfig, ServerAuthData, TlsServerConfig},
     },
@@ -22,6 +24,21 @@ use std::path::Path;
 
 mod ech;
 pub(crate) use ech::configure_server_ech_from_env;
+
+pub fn service_tls_config(
+    identity: Option<Identity>,
+    alpn: Option<Vec<ApplicationProtocol>>,
+    scope: WeakScope,
+) -> Result<TlsServerConfig, BoxError> {
+    let Some(identity) = identity else {
+        return try_new_server_config(alpn, scope);
+    };
+    let mut config = managed_tls_config(identity);
+    if let Some(alpn) = alpn {
+        config.set_alpn(alpn.into());
+    }
+    Ok(config)
+}
 
 pub fn try_new_server_config(
     alpn: Option<Vec<ApplicationProtocol>>,

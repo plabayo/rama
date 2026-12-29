@@ -5,6 +5,12 @@ use rama_crypto::pki_types::PrivatePkcs8KeyDer;
 use rama_crypto::{dep::rcgen, jose::JWK};
 use rama_http::StatusCode;
 use rama_http::{Body, body::util::BodyExt as _};
+use rama_net::address::Domain;
+use rama_tls::{
+    ProtocolVersion,
+    client::{ClientHello, ClientHelloExtension},
+    server::{CertificateIdentity, CertificateIssuanceContext, DynamicCertIssuer as _},
+};
 use rama_utils::fs::TempDir;
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
@@ -227,6 +233,18 @@ impl Service<Request> for Ca {
     }
 }
 
+fn handshake(sni: Option<&'static str>) -> CertificateIssuanceContext {
+    let extensions = sni
+        .into_iter()
+        .map(|name| ClientHelloExtension::ServerName(Some(Domain::from_static(name).into())))
+        .collect();
+    CertificateIssuanceContext {
+        client_hello: ClientHello::new(ProtocolVersion::TLSv1_3, vec![], vec![], extensions),
+        // A fallback authority must not substitute for the client's SNI.
+        server_identity: Some(CertificateIdentity::Dns(Domain::from_static("example.org"))),
+    }
+}
+
 #[tokio::test]
 async fn managed_issuance_restore_and_ari_replacement() -> Result<(), BoxError> {
     for id in [
@@ -250,12 +268,26 @@ async fn managed_issuance_restore_and_ari_replacement() -> Result<(), BoxError> 
         assert_eq!(ca.orders.load(Ordering::Relaxed), 0);
         let issuer = issuer.with_terms_accepted(true);
         let other = id.clone();
+        let hello = handshake(Some("example.org"));
+        let err = other.issue_cert(hello.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("no valid managed TLS certificate"));
         assert!(issuer.step(&id, ca.clone()).await? > 1);
         assert!(issuer.step(&id, ca.clone()).await? > 1);
         assert_eq!(ca.orders.load(Ordering::Relaxed), 1);
         assert!(id.proof.load().is_none());
         let first = id.current().unwrap();
         assert!(Arc::ptr_eq(&first, &other.current().unwrap()));
+        for (sni, reason) in [
+            (None, "missing managed TLS SNI"),
+            (Some("unknown.example.org"), "unrecognized managed TLS name"),
+        ] {
+            let err = other.issue_cert(handshake(sni)).await.unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+        assert_eq!(
+            other.issue_cert(hello.clone()).await?.cert_chain,
+            first.chain
+        );
         let restored = Identity::http01(["example.org".parse()?])?;
         assert!(issuer.restore(&restored).await?);
         assert_eq!(restored.current().unwrap().chain, first.chain);
@@ -269,7 +301,9 @@ async fn managed_issuance_restore_and_ari_replacement() -> Result<(), BoxError> 
             ca.orders.load(Ordering::Relaxed),
             if ca.conflict { 3 } else { 2 }
         );
-        assert_ne!(other.current().unwrap().chain, first.chain);
+        let renewed = other.issue_cert(hello).await?;
+        assert_ne!(renewed.cert_chain, first.chain);
+        assert_eq!(renewed.cert_chain, id.current().unwrap().chain);
         let name = issuer.key(Some(&id))?;
         issuer.store.write(&name, b"invalid").await?;
         issuer.restore(&id).await.unwrap_err();

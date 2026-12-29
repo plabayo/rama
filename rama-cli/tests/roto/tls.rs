@@ -342,7 +342,7 @@ fn main() {{
     }
 }
 
-fn tls_forwarder(backend: SocketAddr, chain: &str, key: &str) -> Server {
+pub(super) fn tls_forwarder(backend: SocketAddr, chain: &str, key: &str) -> Server {
     Server::program(
         &format!(
             r#"
