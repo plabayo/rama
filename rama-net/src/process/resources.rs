@@ -1,6 +1,14 @@
 //! Safe, current-process-only access to platform counters.
 //! No caller-supplied PID, file names, network addresses or untrusted format strings.
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::FILETIME,
+    System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::{GetCurrentProcess, GetProcessHandleCount, GetProcessTimes},
+    },
+};
 
 /// Point-in-time counters for this process. Unsupported or failed queries
 /// leave individual fields empty. CPU times are cumulative across threads.
@@ -18,10 +26,39 @@ pub struct Resources {
 
 /// Read current process counters synchronously. May enumerate descriptors
 /// and read procfs. Sample periodically off the request path.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Darwin, Linux, Android and the BSDs provide CPU and peak memory
+/// counters. Other fields depend on the platform and process permissions.
+/// Unsupported platforms return an empty snapshot.
 pub fn resources() -> Resources {
+    platform()
+}
+
+#[cfg(not(any(
+    windows,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn platform() -> Resources {
+    Resources::default()
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn platform() -> Resources {
     let mut result = Resources::default();
-    // SAFETY: libc's Linux and Darwin rusage fields are integers or
+    // SAFETY: libc's Unix rusage fields are integers or
     // integer timevals. All admit zero. ABI padding (including libc's
     // MaybeUninit padding wrappers) has no initialization requirement.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -35,30 +72,38 @@ pub fn resources() -> Resources {
         };
         result.user_cpu_ms = ms(usage.ru_utime);
         result.kernel_cpu_ms = ms(usage.ru_stime);
-        let scale = if cfg!(target_os = "macos") { 1 } else { 1024 };
+        let scale = if cfg!(target_vendor = "apple") {
+            1
+        } else {
+            rama_utils::octets::kib_u64(1)
+        };
         result.peak_resident_bytes = u64::try_from(usage.ru_maxrss)
             .ok()
             .and_then(|n| n.checked_mul(scale));
     }
     // Reading the directory opens one transient descriptor itself.
-    result.open_descriptors = std::fs::read_dir("/dev/fd").ok().and_then(|mut dir| {
-        dir.try_fold(0u32, |n, entry| entry.map(|_| n.saturating_add(1)))
-            .ok()?
-            .checked_sub(1)
+    let fd_dir = if cfg!(any(target_os = "linux", target_os = "android")) {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    result.open_descriptors = std::fs::read_dir(fd_dir).ok().and_then(|mut dir| {
+        dir.try_fold(0u32, |n, entry| {
+            entry.map(|e| {
+                n.saturating_add(u32::from(
+                    e.file_name()
+                        .as_encoded_bytes()
+                        .iter()
+                        .all(u8::is_ascii_digit),
+                ))
+            })
+        })
+        .ok()?
+        .checked_sub(1)
     });
-    #[cfg(target_os = "linux")]
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        let field = |key| {
-            status
-                .lines()
-                .find_map(|s| s.strip_prefix(key))?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        };
-        result.resident_bytes = field("VmRSS:").and_then(|kb| kb.checked_mul(1024));
-        result.threads = field("Threads:").and_then(|n| n.try_into().ok());
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(status) = std::fs::read("/proc/self/status") {
+        read_status(&status, &mut result);
     }
     #[cfg(target_os = "macos")]
     {
@@ -83,16 +128,29 @@ pub fn resources() -> Resources {
     result
 }
 
+// A process name can contain arbitrary bytes. Decode only numeric fields.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn read_status(status: &[u8], result: &mut Resources) {
+    for line in status.split(|b| *b == b'\n') {
+        if let Some(raw) = line
+            .strip_prefix(b"VmRSS:")
+            .and_then(|v| v.strip_suffix(b" kB"))
+        {
+            result.resident_bytes = str::from_utf8(raw.trim_ascii())
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .and_then(|kb| kb.checked_mul(rama_utils::octets::kib_u64(1)));
+        } else if let Some(raw) = line.strip_prefix(b"Threads:") {
+            result.threads = str::from_utf8(raw.trim_ascii())
+                .ok()
+                .and_then(|v| v.parse().ok());
+        }
+    }
+}
+
 /// Read counters from the current process pseudo-handle.
 #[cfg(windows)]
-pub fn resources() -> Resources {
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::{
-            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-            Threading::{GetCurrentProcess, GetProcessHandleCount, GetProcessTimes},
-        },
-    };
+fn platform() -> Resources {
     let mut result = Resources::default();
     let Ok(size) = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()) else {
         return result;
@@ -140,6 +198,21 @@ pub fn resources() -> Resources {
     result
 }
 
+#[test]
+fn status_fields_are_independent() {
+    let mut r = Resources::default();
+    read_status(b"Name:\t\xff\nVmRSS:\t 12 kB\nThreads: 4\n", &mut r);
+    assert_eq!(r.resident_bytes, Some(12 * 1024));
+    assert_eq!(r.threads, Some(4));
+    read_status(b"VmRSS: 18446744073709551615 kB\nThreads: -1", &mut r);
+    assert_eq!(r.resident_bytes, None);
+    assert_eq!(r.threads, None);
+    read_status(b"VmRSS: 15 MB\nThreads: 1", &mut r);
+    assert_eq!(r.resident_bytes, None);
+    assert_eq!(r.threads, Some(1));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn own_process_counters() {
     let snapshot = resources();

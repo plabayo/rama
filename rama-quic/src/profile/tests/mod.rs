@@ -9,6 +9,8 @@
 )]
 
 #[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
+use crate::tls::QuicClientConfigProvider as _;
+#[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
 use std::assert_matches;
 use std::{
     cell::Cell,
@@ -534,7 +536,6 @@ fn the_firefox_profile_is_refused_on_a_rustls_client() {
         .with_alpn([b"rama-quic-test".as_slice().into()].into_iter().collect())
         .try_with_server_trust_anchors([identity.cert_chain.last().unwrap().clone()])
         .unwrap();
-    use crate::tls::QuicClientConfigProvider as _;
     let provider =
         crate::tls::RustlsTlsProvider::new(crate::proto::crypto::rustls::configured_provider());
     let mut config = provider

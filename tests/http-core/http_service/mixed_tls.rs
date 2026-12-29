@@ -1,4 +1,8 @@
 //! Native TLS settings belong to their provider; common trust applies to both.
+use rama::tls::boring::{
+    client::BoringClientConfigExt as _,
+    core::x509::{X509, store::X509StoreBuilder},
+};
 use rama::{
     extensions::Extensions,
     http::conn::{HttpServiceCandidate, HttpServiceCandidates},
@@ -112,11 +116,6 @@ async fn check_policy(
 
 #[tokio::test]
 async fn boring_stream_policy_is_independent_of_rustls_quic() {
-    use rama::tls::boring::{
-        client::BoringClientConfigExt as _,
-        core::x509::{X509, store::X509StoreBuilder},
-    };
-
     let (auth, tls) = credentials();
     let (unrelated, _) = credentials();
     let mut store = X509StoreBuilder::new().unwrap();

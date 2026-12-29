@@ -1,5 +1,7 @@
 //! Synchronous staging for streaming writers. Run on a blocking worker.
 use super::TempDir;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -35,7 +37,6 @@ impl StagedFile {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
         let file = options.open(dir.path().join("payload"))?;
@@ -52,7 +53,6 @@ impl StagedFile {
         let reader = File::open(self.dir.path().join("payload"))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt as _;
             let original = self.file.metadata()?;
             let current = reader.metadata()?;
             if (original.dev(), original.ino()) != (current.dev(), current.ino()) {

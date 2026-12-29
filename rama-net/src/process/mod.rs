@@ -4,9 +4,7 @@
 //! authorization decisions: a process can exit and its PID can be reused.
 //! Retain a child/process handle and check its lifetime when identifying a child.
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod resources;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use resources::{Resources, resources};
 
 use crate::transport::TransportProtocol;
