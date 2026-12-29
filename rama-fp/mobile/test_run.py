@@ -12,6 +12,25 @@ from run import CLIENTS, SCENARIOS, WS, validate
 from versions import releases
 
 
+class GrantTests(unittest.TestCase):
+    @patch("cloud.time.sleep")
+    @patch("cloud._grant_once")
+    def test_only_transient_bootstrap_errors_are_retried(self, fetch, sleep):
+        fetch.side_effect = [cloud.ssl.SSLEOFError(), "token"]
+        self.assertEqual(cloud.grant(), "token")
+        sleep.assert_called_once_with(1)
+        for error, attempts in [
+            (TimeoutError(), cloud.ORIGIN_ATTEMPTS),
+            (cloud.ssl.SSLCertVerificationError(), 1),
+            (RuntimeError("Storage grant denied"), 1),
+        ]:
+            fetch.reset_mock()
+            fetch.side_effect = error
+            with self.assertRaises(type(error)):
+                cloud.grant()
+            self.assertEqual(fetch.call_count, attempts)
+
+
 class ProxyCaptureTests(unittest.TestCase):
     def test_only_ios_get_timeouts_allow_another_capture(self):
         ok = {"client": "Alamofire", "scenario": "get", "status": 200}

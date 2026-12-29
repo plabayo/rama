@@ -6,9 +6,47 @@ import unittest
 
 from operations_tests.fixtures import bound, frames, inspected, ledger, reports
 from replay import connection_warmups
+from wire import H2Priority
 
 
 class OperationPinTests(unittest.TestCase):
+    def test_h2_overlap_only_resolves_equivalent_priority_evidence(self):
+        for parent, dependency in [(7, "ByWeight"), (0, "Root")]:
+            rows = [
+                replace(row, h2_priority=H2Priority(182, True, parent))
+                if row.protocol == "h2" and row.stream == 11 else row
+                for row in frames()
+            ]
+            value, sections = inspected(rows)
+            plan = ledger(rows).with_joints(reports())
+            scope = next(
+                scope for scope in value["profiles"][0]["scopes"]
+                if scope.get("flow", {}).get("Http", {}).get("method") == "CONNECT"
+            )
+            first = scope["variants"][0]
+            priority = dict(weight=182, exclusive=True, dependency="Unresolved", after_opt_out=False)
+            first["capture"]["slots"][1]["capture"]["h2_priority"] = {"Signaled": priority}
+            other = deepcopy(first)
+            other["id"] = [99] * 32
+            observed = other["capture"]["slots"][1]["capture"]["h2_priority"]["Signaled"]
+            observed["dependency"] = dependency
+            scope["variants"].append(other)
+
+            def chosen():
+                return next(op.request for op in plan.with_requests(value, rows, sections).operations if op.name == "ws")
+
+            self.assertEqual(chosen(), bytes(other["id"]).hex())
+            scope["variants"].reverse()
+            self.assertEqual(chosen(), bytes(other["id"]).hex())
+            observed["after_opt_out"] = True
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                chosen()
+            observed["dependency"] = "Root" if parent else "ByWeight"
+            self.assertEqual(chosen(), bytes(first["id"]).hex())
+            priority["weight"] = 181
+            with self.assertRaisesRegex(ValueError, "missing"):
+                chosen()
+
     def test_missing_raw_section_or_changed_huffman_flags_cannot_select_request(self):
         rows = frames()
         value, sections = inspected(rows)

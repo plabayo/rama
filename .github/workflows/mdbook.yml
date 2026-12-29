@@ -12,9 +12,9 @@ name: Deploy mdBook site to Pages
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: stable
-  # Rustdoc uses `--cfg docsrs`, which enables nightly-only `doc_cfg`
-  # annotations. Track latest nightly, same as docs.rs does.
-  RUSTDOC_TOOLCHAIN: nightly
+  # Only rustdoc needs nightly for doc(cfg). Review this pin with each
+  # workspace rust-version update (see scripts/ci/README.md).
+  RUSTDOC_TOOLCHAIN: nightly-2026-12-28
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 5
   # rustdoc env shared by every doc job. Each job appends nothing platform-
   # specific; the platform comes from `--target` (or native target for
@@ -54,7 +54,7 @@ jobs:
         run: bash scripts/ci/check-format.sh
 
   # ---- Per-target rustdoc builds ------------------------------------------
-  # Each job runs `cargo +${RUSTDOC_TOOLCHAIN} doc --all-features --no-deps -p rama`
+  # Each job runs `cargo +${RUSTDOC_TOOLCHAIN} doc --locked --all-features --no-deps -p rama`
   # for one target and uploads its `target/[<triple>/]doc/` tree as an artifact.
   # The merge `build` job assembles them into a single site.
 
@@ -76,7 +76,7 @@ jobs:
           env-vars: RUSTDOC_TOOLCHAIN
           cache-bin: "false"
       - name: cargo doc (linux)
-        run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --all-features --no-deps -p rama
+        run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --locked --all-features --no-deps -p rama
         env:
           RUSTDOCFLAGS: ${{env.RUSTDOCFLAGS_BASE}}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -107,7 +107,7 @@ jobs:
           env-vars: RUSTDOC_TOOLCHAIN
           cache-bin: "false"
       - name: cargo doc (macos)
-        run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --all-features --no-deps -p rama
+        run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --locked --all-features --no-deps -p rama
         env:
           RUSTDOCFLAGS: ${{env.RUSTDOCFLAGS_BASE}}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -141,7 +141,7 @@ jobs:
           # Match CI.yml: per-crate build dirs overflow sccache's rustc argv (os error 206).
           sccache: "false"
       - name: cargo doc (windows)
-        run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --all-features --no-deps -p rama
+        run: cargo +${{ env.RUSTDOC_TOOLCHAIN }} doc --locked --all-features --no-deps -p rama
         env:
           RUSTDOCFLAGS: ${{env.RUSTDOCFLAGS_BASE}}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

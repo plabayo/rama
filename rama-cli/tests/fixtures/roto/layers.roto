@@ -1,0 +1,30 @@
+const CACHE: Header = http.header("cache-control", "no-store");
+const PUBLIC: Header = http.header("x-route", "public");
+
+fn main() {
+    let app = http.status(204).layers([
+        http.roto_request_layer("strip_debug"),
+        http.roto_response_layer("no_store"),
+        http.roto_layer_named("check_path", "mark_public"),
+    ]);
+    http.listen("127.0.0.1:8080").serve(app);
+}
+
+filtermap strip_debug(req: Request) {
+    accept req.remove_header("x-debug")
+}
+
+fn no_store(res: Response) -> Response {
+    res.set_header(CACHE)
+}
+
+filtermap check_path(req: Request) {
+    if req.uri().has_path_prefix("/private") {
+        reject http.response(403)
+    }
+    accept req
+}
+
+fn mark_public(res: Response) -> Response {
+    res.set_header(PUBLIC)
+}

@@ -164,7 +164,7 @@ fn outbound(res: Response) -> Response {{
 fn main() {{
     let origin = tcp.pool(["{addr}"]).http(){};
     let app = origin.reverse_proxy()
-        .layers([http.middleware_named("inbound", "outbound")]);
+        .layers([http.roto_layer_named("inbound", "outbound")]);
 
     http.listen("127.0.0.1:0").serve(app);
 }}
@@ -244,7 +244,7 @@ fn outbound(res: Response) -> Response {{
 fn main() {{
     let origin = tcp.pool(["{addr}"]).http().http2();
     let app = origin.reverse_proxy()
-        .layers([http.middleware_named("inbound", "outbound")]);
+        .layers([http.roto_layer_named("inbound", "outbound")]);
 
     http.listen("127.0.0.1:0").serve(app);
 }}

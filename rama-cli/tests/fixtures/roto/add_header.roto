@@ -1,0 +1,11 @@
+const CACHE: Header = http.header("cache-control", "no-store");
+
+fn handle_response(res: Response) -> Response {
+    res.set_header(CACHE)
+}
+
+// Standalone service
+fn main() {
+    let app = http.status(204).layers([http.roto_layer()]);
+    http.listen("127.0.0.1:8080").serve(app);
+}

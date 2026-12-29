@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import ssl
 import sys
 import time
 from pathlib import Path
@@ -24,13 +25,29 @@ SESSION_ATTEMPTS = 2
 
 
 def grant():
+    # A reset during TLS setup precedes the device journey. Retry only the
+    # read-only bootstrap on a new connection, never a denied grant.
+    for attempt in range(1, ORIGIN_ATTEMPTS + 1):
+        try:
+            return _grant_once()
+        except (ConnectionError, TimeoutError, ssl.SSLEOFError, http.client.IncompleteRead) as error:
+            if attempt == ORIGIN_ATTEMPTS:
+                raise
+            print(f"Retrying grant after {type(error).__name__}", flush=True)
+            time.sleep(attempt)
+
+
+def _grant_once():
     # Only the runner sees the storage cookie. Pass the report's short-lived
     # grant to the probe without changing any library's default headers.
     conn = http.client.HTTPSConnection("fp.ramaproxy.org", timeout=20)
     try:
         cookie = os.environ["RAMA_FP_STORAGE_COOKIE"]
         conn.request("GET", "/report?h3_probe=1", headers={"Cookie": "rama-storage-auth=" + cookie})
-        page = conn.getresponse().read().decode()
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Collector report returned HTTP {response.status}")
+        page = response.read().decode()
     finally:
         conn.close()
     match = re.search(r'name="rama-fp-sites" content="([^"]+)', page)

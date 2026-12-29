@@ -1,5 +1,5 @@
 use super::*;
-use crate::layer::bandwidth::BandwidthLayer;
+use crate::layer::{bandwidth::BandwidthLayer, normalize_path::NormalizePathLayer};
 use rama_core::layer::{
     LimitLayer,
     limit::policy::{ConcurrentPolicy, LimitReached, RateLimitReached},
@@ -13,6 +13,18 @@ pub(super) fn register(m: &mut Library, errors: Diagnostics) -> Result<(), BoxEr
     let bad_limit = errors.clone();
 
     rama_roto::functions!(m, {
+        /// Trim trailing slashes before routing. Preserve the root path and query string.
+        #[rust = "rama::http::layer::normalize_path::NormalizePathLayer::trim_trailing_slash"]
+        fn trim_trailing_slash() {
+            HttpLayer::native(NormalizePathLayer::trim_trailing_slash())
+        }
+
+        /// Append a missing trailing slash before routing. Preserve the query string.
+        #[rust = "rama::http::layer::normalize_path::NormalizePathLayer::append_trailing_slash"]
+        fn append_trailing_slash() {
+            HttpLayer::native(NormalizePathLayer::append_trailing_slash())
+        }
+
         /// One token bucket across this layer. Reject with 429 and Retry-After, or use pace() to wait.
         #[rust = "rama::net::rate::Quota::shared"]
         fn rate_limit(rate: Object<Quota>) {

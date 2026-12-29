@@ -1,6 +1,7 @@
 //! Build native HTTP stacks at startup. Only explicit script hooks execute per request.
 
 mod forwarded;
+mod headers;
 mod hooks;
 mod policies;
 
@@ -12,10 +13,7 @@ use crate::{
         web::{Router, response::IntoResponse},
     },
 };
-pub use hooks::{
-    Middleware, MiddlewareService, endpoint, endpoint_named, middleware, middleware_named,
-    register_handlers,
-};
+pub use hooks::{RotoLayer, RotoService, endpoint, endpoint_named, register_handlers};
 use rama_core::extensions::Extensions;
 use rama_core::{
     Layer, Service,
@@ -377,6 +375,7 @@ pub fn register(
             let file_base = base.clone();
             let mime_base = base.clone();
             policies::register(m, diagnostics.clone())?;
+            headers::register(m)?;
             hooks::functions(m)?;
             forwarded::functions(m)?;
 

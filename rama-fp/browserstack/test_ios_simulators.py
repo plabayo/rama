@@ -20,7 +20,7 @@ class SimulatorStartupTests(unittest.TestCase):
                 child.side_effect = child_error
                 error = None
                 try:
-                    ios_simulators.run_device("26.0.1", "target", output)
+                    ios_simulators.run_device("26.0.1", ["target"], output)
                 except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as caught:
                     error = caught
                 receipt = json.loads((output / "ios-26.0.1-simulator.json").read_text())
@@ -28,6 +28,29 @@ class SimulatorStartupTests(unittest.TestCase):
                     call("boot", "target", "Booted"), call("shutdown", "target", "Shutdown")
                 ] * receipt["startup_attempts"])
                 return error, receipt, child.call_args_list
+
+    def test_retry_uses_another_phone_on_the_same_runtime(self):
+        runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-0"
+        devices = {runtime: [
+            {"name": name, "udid": udid, "isAvailable": True}
+            for name, udid in [("iPhone 17", "first"), ("iPad", "skip"), ("iPhone 16", "second")]
+        ]}
+        runtimes = [{"identifier": runtime, "version": "26.0.1", "isAvailable": True}]
+        [(version, phones)] = ios_simulators.devices_by_runtime(devices, runtimes)
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            ios_simulators, "transition"
+        ) as transition, patch.object(ios_simulators, "simctl"), patch.object(
+            ios_simulators, "run_bounded", side_effect=[subprocess.TimeoutExpired("probe", 300), None, None]
+        ) as child:
+            ios_simulators.run_device(version, phones, Path(directory))
+            self.assertEqual(
+                [c.kwargs["env"]["RAMA_FP_IOS_SIMULATOR_UDID"] for c in child.call_args_list],
+                ["first", "second", "second"],
+            )
+            self.assertEqual(transition.call_args_list, [
+                call("boot", "first", "Booted"), call("shutdown", "first", "Shutdown"),
+                call("boot", "second", "Booted"), call("shutdown", "second", "Shutdown"),
+            ])
 
     def test_status_timeout_requires_safari_probe_before_journeys(self):
         error, receipt, calls = self.run_device(

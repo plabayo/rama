@@ -47,6 +47,28 @@ REORDER_SEGMENTS = ("-o", "tcp.reassemble_out_of_order:TRUE")
 
 
 @dataclass(frozen=True)
+class H2Priority:
+    weight: int
+    exclusive: bool
+    parent: int
+
+
+def h2_priority(frame):
+    if not values(frame, "http2.headers.weight"):
+        if values(frame, "http2.flags.priority") == ["True"]:
+            raise ValueError("missing HTTP/2 HEADERS priority")
+        return None
+    exclusive = one(frame, "http2.exclusive")
+    if exclusive not in ("True", "False"):
+        raise ValueError("invalid HTTP/2 exclusive flag")
+    return H2Priority(
+        int(one(frame, "http2.headers.weight")),
+        exclusive == "True",
+        int(one(frame, "http2.stream_dependency")),
+    )
+
+
+@dataclass(frozen=True)
 class HeaderBlock:
     protocol: str
     packet: int
@@ -57,6 +79,7 @@ class HeaderBlock:
     data: bytes = b""
     websocket_text: tuple[str, ...] = ()
     header_decoder: str = "tshark"
+    h2_priority: H2Priority | None = None
 
 
 def data_payloads(frame, protocol):
@@ -261,6 +284,7 @@ def parse_pdml(
                         if qpack is not None and recovered_key in qpack.recovered
                         else "tshark"
                     ),
+                    h2_priority(frame) if protocol == "h2" and pairs else None,
                 )
             )
     if not blocks and not allow_empty:

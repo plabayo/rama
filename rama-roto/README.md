@@ -7,4 +7,4 @@ alongside Rama's built-ins or on their own.
 
 Run only trusted scripts. They execute native code in your process.
 
-[API reference](https://ramaproxy.org/docs/roto/) · [Tested examples](https://ramaproxy.org/docs/roto/#examples) · [Rust bindings](https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.rs) · [Roto script](https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.roto)
+[API reference](https://ramaproxy.org/docs/roto/) · [Tested examples](https://ramaproxy.org/docs/roto/examples/) · [Rust bindings](https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.rs) · [Roto script](https://github.com/plabayo/rama/blob/main/examples/src/roto_custom.roto)

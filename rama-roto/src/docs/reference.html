@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rama · Roto API reference</title>
+<title><!--title--></title>
 <!--favicon-->
 <style>
 /* Mirror the website tokens here so CLI exports remain self-contained. */
@@ -44,6 +44,7 @@ h2 a{color:inherit}
 .argument,.result{color:#d0e7d3;text-decoration:underline;text-decoration-color:#58705b}
 .call:hover,.lead a:hover,.result:hover,.argument:hover,h2 a:hover{text-decoration:underline}
 .lead a{font-weight:600}
+.program p a{color:var(--rama-green-bright);text-decoration:underline;text-underline-offset:3px}
 nav .topics>a:first-child,nav .examples{font:600 .94rem var(--font-sans);padding:10px 8px}
 nav a[aria-current]{background:var(--bg-card);color:var(--rama-green-bright)}
 nav summary{display:none}
@@ -131,10 +132,19 @@ pre code{tab-size:4}
 @media(max-width:385px){.brand span[lang]{display:none}}
 @media(max-width:360px){.brand svg{display:none}.bar{gap:8px}}
 
+
+body:not(.enhanced) :is(.copy, nav input, .categories){display:none}
+.catalog .categories{margin:22px 0}
+.example-page h1{font-size:clamp(2rem,4vw,2.8rem);margin:12px 0 18px}
+.example-page article{border:0;padding:0}
+.example-page .links{margin:16px 0 24px}
+.example-page h2{font-size:1.2rem;margin-top:24px}
+.example-page pre{overflow:auto}
+main>div{min-width:0}
 </style></head>
 <body data-topic="<!--topic-->">
 <header><div class="bar">
-<a class="brand" href="#" aria-label="Rama Roto reference home"><!--logo--><span>rama<sup>®</sup></span><span lang="ja">ラマ</span><strong>roto</strong></a>
+<a class="brand" href="#home" aria-label="Rama Roto reference home"><!--logo--><span>rama<sup>®</sup></span><span lang="ja">ラマ</span><strong>roto</strong></a>
 <!--example-link-->
 <a target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/book/">Book</a>
 <a target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/docs/rama/">Rust docs</a>
@@ -144,19 +154,10 @@ pre code{tab-size:4}
 <main><nav aria-label="API topics">
 <input type="search" aria-label="Search reference" placeholder="Search reference…">
 <details open><summary>Browse</summary>
-<div class="topics"><a href="#">Overview</a><!--navigation--></div>
+<div class="topics"><a href="#home">Overview</a><!--navigation--></div>
 </details></nav>
 <div>
-<div id="view" tabindex="-1" hidden></div>
-<div id="index">
-<div id="intro"><h1>Roto <span>API reference</span></h1>
-<p class="lead">Rama embeds <a target="_blank" rel="noopener noreferrer" href="https://codeberg.org/NLnetLabs/roto">Roto</a>, a typed scripting language from NLnet Labs, so you can compose services and write policies without rebuilding your Rust application.</p>
-<!--usage-->
-<div id="overview"><!--overview--></div>
-</div>
-<p role="status" hidden>No matching bindings.</p>
-<!--entries-->
-</div>
+<!--content-->
 <footer>Generated from registered Rust bindings for Rama Roto.<br>
 <a target="_blank" rel="noopener noreferrer" href="https://github.com/plabayo/rama/blob/main/LICENSE-MIT">MIT</a> or
 <a target="_blank" rel="noopener noreferrer" href="https://github.com/plabayo/rama/blob/main/LICENSE-APACHE">Apache 2.0</a> ·

@@ -703,25 +703,45 @@ async fn forwarded_reads_rearm_inline_but_yield_at_the_batch_limit() {
         "unnecessary self-wake"
     );
 
-    // A second queued entry fills the two-slot budget. The driver must
-    // yield, then process the local packet without any further arrival.
-    for _ in 0..2 {
-        peer.send_to(&foreign, addr).unwrap();
-    }
-    peer.send_to(b"local", addr).unwrap();
-    wait().await.unwrap();
-    assert!(poll().is_pending());
+    // A loopback wake guarantees neither the number of queued datagrams
+    // nor that a second send has arrived. Supply one ready slot per read
+    // to exercise the exact yield boundary and inline re-poll deterministically.
+    let mut sparse = true;
+    let mut poll_queued = |queue: &mut std::collections::VecDeque<&[u8]>| {
+        let mut packets = [[0; 64]; 2];
+        let mut slots = packets.each_mut().map(|b| IoSliceMut::new(b));
+        let mut paths = [DatagramMetadata::empty(); 2];
+        active
+            .state
+            .lock()
+            .poll_batch(
+                &mut Context::from_waker(&waker),
+                &mut slots,
+                &mut paths,
+                &mut sparse,
+                |_, slots, paths| {
+                    let packet = queue.pop_front().unwrap();
+                    slots[0][..packet.len()].copy_from_slice(packet);
+                    paths[0].peer = peer.local_addr().unwrap().into();
+                    paths[0].local = addr.into();
+                    paths[0].len = packet.len();
+                    paths[0].original_len = packet.len();
+                    Poll::Ready(Ok(1))
+                },
+            )
+            .map(|result| {
+                assert_eq!(result.unwrap(), 1);
+                packets[0][..paths[0].len].to_vec()
+            })
+    };
+    let mut queued = std::collections::VecDeque::from([foreign.as_slice(), &foreign, b"local"]);
+    assert!(poll_queued(&mut queued).is_pending());
     assert_eq!(active.stats().forwarded, 3);
-    wait().await.unwrap();
-    assert_eq!(poll(), Poll::Ready(b"local".to_vec()));
+    assert_eq!(signal.0.load(Ordering::Relaxed), before + 1);
+    assert_eq!(poll_queued(&mut queued), Poll::Ready(b"local".to_vec()));
 
-    // A local packet immediately behind an isolated foreign one is
-    // delivered in this same poll, with its own metadata.
-    assert!(poll().is_pending());
-    peer.send_to(&foreign, addr).unwrap();
-    peer.send_to(b"next", addr).unwrap();
-    wait().await.unwrap();
-    assert_eq!(poll(), Poll::Ready(b"next".to_vec()));
+    queued.extend([foreign.as_slice(), b"next"]);
+    assert_eq!(poll_queued(&mut queued), Poll::Ready(b"next".to_vec()));
     assert_eq!(active.stats().forwarded, 4);
     assert_eq!(active.stats().dropped, 0);
 }

@@ -311,26 +311,50 @@ pub(super) fn functions(m: &mut Library) -> Result<(), BoxError> {
             HttpService::build(move |program| endpoint_named(program, &name))
         }
 
-        /// Apply `handle_request`, `handle_response` or both around the inner service.
-        /// Request rejection skips the inner service and response hook.
+        /// Wrap a service with `.layers([http.roto_layer()])`. At startup Rama looks up
+        /// `handle_request` and `handle_response` by name in the same script. Define either or both.
+        /// The request filter can pass an edited request to the service or reject it immediately.
+        /// The response hook runs only on replies from the service.
         /// If a hook is omitted, no other function may have its signature.
-        #[rust = "rama::http::roto::middleware"]
-        fn middleware() {
-            Object::new(HttpLayer(Box::new(|program, inner| {
-                Ok(boxed(middleware(program)?.into_layer(inner)))
-            })))
+        #[rust = "rama::http::roto::RotoLayer::from_program"]
+        fn roto_layer() {
+            script_layer(RotoLayer::from_program)
         }
 
         /// Select a named pair of request and response hooks. Both must exist.
-        #[rust = "rama::http::roto::middleware_named"]
-        fn middleware_named(handle_request: String, handle_response: String) {
-            Object::new(HttpLayer(Box::new(move |program, inner| {
-                Ok(boxed(
-                    middleware_named(program, &handle_request, &handle_response)?.into_layer(inner),
-                ))
-            })))
+        /// To stack multiple pairs, list them in `.layers([...])` in request order.
+        /// Responses travel in reverse order. A rejection skips the rejecting layer’s
+        /// response hook but still passes through outer response hooks.
+        /// Hooks are top-level definitions referenced by name. Inline closures are unsupported.
+        #[rust = "rama::http::roto::RotoLayer::from_named_hooks"]
+        fn roto_layer_named(handle_request: String, handle_response: String) {
+            script_layer(move |program| {
+                RotoLayer::from_named_hooks(program, &handle_request, &handle_response)
+            })
+        }
+
+        /// Run only the named request filter. It can accept an edited request
+        /// or reject it without calling the inner service.
+        #[rust = "rama::http::roto::RotoLayer::from_request_hook"]
+        fn roto_request_layer(name: String) {
+            script_layer(move |program| RotoLayer::from_request_hook(program, &name))
+        }
+
+        /// Run only the named response hook. Place it before a request
+        /// filter in the layer list to edit replies rejected by that filter.
+        #[rust = "rama::http::roto::RotoLayer::from_response_hook"]
+        fn roto_response_layer(name: String) {
+            script_layer(move |program| RotoLayer::from_response_hook(program, &name))
         }
     })
+}
+
+fn script_layer(
+    resolve: impl Fn(&mut Program) -> Result<RotoLayer, BoxError> + Send + Sync + 'static,
+) -> Object<HttpLayer> {
+    Object::new(HttpLayer(Box::new(move |program, inner| {
+        Ok(boxed(resolve(program)?.into_layer(inner)))
+    })))
 }
 
 /// Register request, response and URI bindings without file or listener capabilities.
@@ -361,72 +385,127 @@ type ResponseHook = Arc<dyn Fn(Inline<Reply>) -> Inline<Reply> + Send + Sync>;
 
 /// A compiled request filter and response transform. The native service
 /// owns the async boundary, preserving streaming bodies on both sides.
+///
+/// # Loading a middleware file
+///
+/// Download the middleware file from the
+/// [header sanitizing example](https://ramaproxy.org/docs/roto/examples/sanitize_headers/).
+/// The Rust application supplies the listener and the inner service. The script
+/// only needs the hooks it uses, without a `main` or `endpoint`.
+///
+/// Call [`register_handlers`] to expose the HTTP types and functions, then
+/// compile the file once at startup. Compilation blocks, so run it before
+/// starting the async runtime or on a blocking thread. Use [`Self::from_program`]
+/// for conventional hook names or [`Self::from_named_hooks`] for an explicit pair.
+/// To select just one hook by name, use [`Self::from_request_hook`] or
+/// [`Self::from_response_hook`]. Apply the layer with [`Layer::into_layer`] or [`RotoService::new`].
+///
+/// ```no_run
+/// use rama_core::{Layer, Service, error::BoxError};
+/// use rama_http::{Request, Response, roto};
+/// use rama_roto::Library;
+///
+/// fn wrap<S>(inner: S) -> Result<roto::RotoService<S>, BoxError>
+/// where
+///     S: Service<Request, Output = Response>,
+/// {
+///     let mut library = Library::default();
+///     roto::register_handlers(&mut library)?;
+///     let mut program = library.compile("sanitize_headers.middleware.roto")?;
+///     let layer = roto::RotoLayer::from_program(&mut program)?;
+///     Ok(layer.into_layer(inner))
+/// }
+/// ```
+///
+/// With the `rama` facade, import `rama::{Layer, Service, error::BoxError}`,
+/// `rama::http::{Request, Response, roto}` and `rama::roto::Library`.
 #[derive(Clone)]
-pub struct Middleware {
+pub struct RotoLayer {
     request: Option<RequestHook>,
     response: Option<ResponseHook>,
 }
 
-/// Resolve `handle_request`, `handle_response` or both. When a conventional
-/// name is missing, a function with its signature makes the choice ambiguous.
-/// Use [`middleware_named`] to select a specific pair in that case.
-pub fn middleware(program: &mut Program) -> Result<Middleware, BoxError> {
-    let request = request_hook(program, "handle_request")?;
-    let response = program
-        .optional_function::<Inline<Reply>, Inline<Reply>>("handle_response")?
-        .map(|f| Arc::new(f) as ResponseHook);
+impl RotoLayer {
+    /// Resolve `handle_request`, `handle_response` or both. When a conventional
+    /// name is missing, a function with its signature makes the choice ambiguous.
+    /// Use [`Self::from_named_hooks`] to select a specific pair in that case.
+    pub fn from_program(program: &mut Program) -> Result<Self, BoxError> {
+        let request = request_hook(program, "handle_request")?;
+        let response = program
+            .optional_function::<Inline<Reply>, Inline<Reply>>("handle_response")?
+            .map(|f| Arc::new(f) as ResponseHook);
 
-    if request.is_none() && response.is_none() {
-        return Err(BoxError::from_static_str(
-            "expected handle_request or handle_response",
-        ));
-    }
-
-    // A typo in the request filter must never silently admit traffic.
-    // Ask the compiler about compatible functions only for an absent hook.
-    if request.is_none() {
-        // A missing verdict or a bare accept/reject has the unit type.
-        macro_rules! check_filter {
-            ($accept:ty, $reject:ty) => {
-                if let Some(name) = program
-                    .filter_names::<Inline<Head>, $accept, $reject>()
-                    .next()
-                {
-                    return Err(format!("found request filter {name} but no handle_request").into());
-                }
-            };
+        if request.is_none() && response.is_none() {
+            return Err(BoxError::from_static_str(
+                "expected handle_request or handle_response",
+            ));
         }
 
-        check_filter!(Inline<Head>, Inline<Reply>);
-        check_filter!(Inline<Head>, ());
-        check_filter!((), Inline<Reply>);
-        check_filter!((), ());
+        // A typo in the request filter must never silently admit traffic.
+        // Ask the compiler about compatible functions only for an absent hook.
+        if request.is_none() {
+            // A missing verdict or a bare accept/reject has the unit type.
+            macro_rules! check_filter {
+                ($accept:ty, $reject:ty) => {
+                    if let Some(name) = program
+                        .filter_names::<Inline<Head>, $accept, $reject>()
+                        .next()
+                    {
+                        return Err(
+                            format!("found request filter {name} but no handle_request").into()
+                        );
+                    }
+                };
+            }
+
+            check_filter!(Inline<Head>, Inline<Reply>);
+            check_filter!(Inline<Head>, ());
+            check_filter!((), Inline<Reply>);
+            check_filter!((), ());
+        }
+
+        if response.is_none()
+            && let Some(name) = program
+                .function_names::<Inline<Reply>, Inline<Reply>>()
+                .next()
+        {
+            return Err(format!("found response hook {name} but no handle_response").into());
+        }
+
+        Ok(Self { request, response })
     }
 
-    if response.is_none()
-        && let Some(name) = program
-            .function_names::<Inline<Reply>, Inline<Reply>>()
-            .next()
-    {
-        return Err(format!("found response hook {name} but no handle_response").into());
+    /// Resolve both named callbacks. A misspelling must never silently omit a filter.
+    pub fn from_named_hooks(
+        program: &mut Program,
+        handle_request: &str,
+        handle_response: &str,
+    ) -> Result<Self, BoxError> {
+        let mut layer = Self::from_request_hook(program, handle_request)?;
+        layer.response = Some(Arc::new(
+            program.function::<Inline<Reply>, Inline<Reply>>(handle_response)?,
+        ));
+        Ok(layer)
     }
 
-    Ok(Middleware { request, response })
-}
+    /// Resolve just the named request filter. Ignore any response hooks.
+    pub fn from_request_hook(program: &mut Program, name: &str) -> Result<Self, BoxError> {
+        let request =
+            request_hook(program, name)?.ok_or_else(|| format!("missing request hook {name}"))?;
+        Ok(Self {
+            request: Some(request),
+            response: None,
+        })
+    }
 
-/// Resolve both named callbacks. A misspelling must never silently omit a filter.
-pub fn middleware_named(
-    program: &mut Program,
-    handle_request: &str,
-    handle_response: &str,
-) -> Result<Middleware, BoxError> {
-    let request = request_hook(program, handle_request)?
-        .ok_or_else(|| format!("missing request hook {handle_request}"))?;
-    let response = program.function::<Inline<Reply>, Inline<Reply>>(handle_response)?;
-    Ok(Middleware {
-        request: Some(request),
-        response: Some(Arc::new(response)),
-    })
+    /// Resolve just the named response hook. Ignore any request filters.
+    pub fn from_response_hook(program: &mut Program, name: &str) -> Result<Self, BoxError> {
+        let response = program.function::<Inline<Reply>, Inline<Reply>>(name)?;
+        Ok(Self {
+            request: None,
+            response: Some(Arc::new(response)),
+        })
+    }
 }
 
 fn request_hook(program: &mut Program, name: &str) -> Result<Option<RequestHook>, BoxError> {
@@ -458,24 +537,36 @@ fn request_hook(program: &mut Program, name: &str) -> Result<Option<RequestHook>
     Err(format!("invalid request hook {name}: {error}").into())
 }
 
+/// An HTTP service wrapped by [`RotoLayer`]. A rejected request skips the
+/// inner service and this layer’s response hook. Inner errors propagate unchanged.
 #[derive(Clone)]
-pub struct MiddlewareService<S> {
-    hooks: Middleware,
+pub struct RotoService<S> {
+    hooks: RotoLayer,
     inner: S,
 }
 
-impl<S> Layer<S> for Middleware {
-    type Service = MiddlewareService<S>;
+impl<S> RotoService<S> {
+    /// Wrap an existing service with hooks resolved at startup.
+    pub const fn new(inner: S, hooks: RotoLayer) -> Self {
+        Self { inner, hooks }
+    }
+
+    rama_utils::macros::define_inner_service_accessors!();
+}
+
+impl<S> Layer<S> for RotoLayer {
+    type Service = RotoService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        MiddlewareService {
-            hooks: self.clone(),
-            inner,
-        }
+        RotoService::new(inner, self.clone())
+    }
+
+    fn into_layer(self, inner: S) -> Self::Service {
+        RotoService::new(inner, self)
     }
 }
 
-impl<S: Service<Request, Output = Response>> Service<Request> for MiddlewareService<S> {
+impl<S: Service<Request, Output = Response>> Service<Request> for RotoService<S> {
     type Output = Response;
 
     type Error = S::Error;

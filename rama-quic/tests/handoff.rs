@@ -62,7 +62,9 @@ use tokio::net::UdpSocket;
 const CHILD: &str = "RAMA_QUIC_TEST_READER";
 const TIMEOUT: Duration = Duration::from_secs(90);
 const BLOCK: usize = octets::kib(16);
-const MIB: usize = 32;
+// Keep the full measurement in release. Debug CI exercises all four paths
+// under load, where the 288 MiB release workload can outlast the watchdog.
+const MIB: usize = if cfg!(debug_assertions) { 4 } else { 32 };
 
 async fn connect(server: &Endpoint, identities: &Identities) -> (Endpoint, Connection, Connection) {
     let client = Endpoint::build(WeakScope::detached())
@@ -114,8 +116,8 @@ async fn measure(label: &str, peer: &Connection, owner: &Connection, full: bool)
     if full {
         // Every configuration, including the already established connection,
         // gets the same untimed warmup for MTU discovery and congestion control.
-        bulk(&mut upload, &mut incoming, 4).await;
-        bulk(&mut download, &mut reply, 4).await;
+        bulk(&mut upload, &mut incoming, MIB / 8).await;
+        bulk(&mut download, &mut reply, MIB / 8).await;
     }
     let mut samples = Vec::new();
     let n = if full { 2100 } else { 10 };

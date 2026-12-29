@@ -192,7 +192,7 @@ fn main() {
         .idle_timeout(time.seconds(5));
 
     let proxy = origin.reverse_proxy()
-        .layers([http.middleware_named("ingress", "egress")]);
+        .layers([http.roto_layer_named("ingress", "egress")]);
 
     http.listen("127.0.0.1:0").serve(proxy);
 }

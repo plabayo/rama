@@ -36,7 +36,7 @@ def devices_by_runtime(devices, runtimes):
         iphones = [device for device in devices.get(runtime, [])
                    if device.get("isAvailable") and device["name"].startswith("iPhone")]
         if iphones:
-            selected.append((version, iphones[0]["udid"]))
+            selected.append((version, [device["udid"] for device in iphones[:2]]))
     if not selected:
         raise RuntimeError("no available iPhone simulator runtimes")
     return selected
@@ -115,7 +115,8 @@ def run_bounded(arguments, timeout, env=None):
             raise subprocess.CalledProcessError(returncode, arguments)
 
 
-def run_device(version, udid, output):
+def run_device(version, udids, output):
+    udid = udids[0]
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     receipt = {"version": version, "udid": udid, "status": "failed",
@@ -123,8 +124,11 @@ def run_device(version, udid, output):
                "bootstatus_timed_out": False}
     stage = "boot"
     try:
-        environment = {**os.environ, "RAMA_FP_IOS_SIMULATOR_UDID": udid}
-        for startup_attempt in range(2):
+        # A wedged Safari can survive a reboot. Spend the existing second
+        # attempt on a different iPhone on the same runtime when available.
+        for startup_attempt, udid in enumerate((udids[0], udids[-1])):
+            receipt["udid"] = udid
+            environment = {**os.environ, "RAMA_FP_IOS_SIMULATOR_UDID": udid}
             receipt["startup_attempts"] = startup_attempt + 1
             stage = "boot"
             transition("boot", udid, "Booted")
@@ -199,10 +203,10 @@ def main():
     runtimes = simctl_listing("runtimes")["runtimes"]
     failed = False
     journeys = []
-    for version, udid in devices_by_runtime(devices, runtimes):
+    for version, udids in devices_by_runtime(devices, runtimes):
         journeys.append(str(args.output / ("ios-" + version)))
         try:
-            run_device(version, udid, args.output)
+            run_device(version, udids, args.output)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             print(f"FAILED iOS {version}: {error}", file=sys.stderr, flush=True)
             failed = True

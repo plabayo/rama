@@ -1,0 +1,10 @@
+fn endpoint(req: Request) -> Response {
+    match req.uri().first_query_value("name") {
+        Some(name) => http.text(f"Hello, {name}!"),
+        None => http.text("Hello, world!"),
+    }
+}
+
+fn main() {
+    http.listen("127.0.0.1:8080").serve(http.endpoint());
+}

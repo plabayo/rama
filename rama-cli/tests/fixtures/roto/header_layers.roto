@@ -1,0 +1,11 @@
+fn main() {
+    let app = http.status(204).layers([
+        http.remove_request_header("x-debug"),
+        http.remove_request_headers_with_prefix("x-internal-"),
+        http.remove_forwarding_metadata(),
+        http.set_response_header("cache-control", "no-store"),
+        http.add_required_response_headers(),
+    ]);
+
+    http.listen("127.0.0.1:8080").serve(app);
+}

@@ -114,6 +114,8 @@ pub struct Example<'a> {
     pub category: &'a str,
     pub title: &'a str,
     pub summary: &'a str,
+    /// In an HTTP middleware example, put the hooks before a
+    /// `// Standalone service` line to offer a separate hook download.
     pub source: &'a str,
     pub bindings: &'a [&'a str],
 }
@@ -178,35 +180,97 @@ fn inline(mut text: &str) -> String {
     html
 }
 
-fn examples_html(examples: &[Example<'_>]) -> Result<String, BoxError> {
-    let mut out = String::from(
-        r#"<section id="examples"><h2>Examples</h2><p>Save a program as a .roto file and start it with <code>rama serve -f</code>. Each example runs in the CLI integration suite.</p>"#,
+// Keep the hook file an exact prefix of the tested program, including
+// constants. A named boundary survives edits above the standalone section.
+fn middleware_source<'a>(example: &Example<'a>) -> Option<&'a str> {
+    if !example.bindings.contains(&"http.roto_layer") {
+        return None;
+    }
+    let (source, rest) = example.source.split_once("\n// Standalone service")?;
+    if !rest.starts_with('\n') && !rest.starts_with("\r\n") {
+        return None;
+    }
+    Some(source.strip_suffix('\r').unwrap_or(source))
+}
+
+fn snippet(name: &str, source: &str) -> Result<String, BoxError> {
+    let name = escape(name);
+    let mut out = String::new();
+    write!(
+        out,
+        r#"<div class="snippet"><div class="toolbar"><span>{name}.roto</span><div class="actions"><a class="download" download="{name}.roto" href="data:text/plain;charset=utf-8,{}" aria-label="Download {name}.roto">↓ Download</a><button type="button" class="copy">Copy code</button></div></div><pre><code>{}</code></pre></div>"#,
+        utf8_percent_encode(source, NON_ALPHANUMERIC),
+        escape(source)
+    )?;
+    Ok(out)
+}
+
+fn example_card(
+    example: &Example<'_>,
+    home: &str,
+    detail: bool,
+    show_layers: bool,
+) -> Result<String, BoxError> {
+    let name = escape(example.name);
+    let title = escape(example.title);
+    let mut out = format!(
+        r#"<article class="example" id="examples.{name}"><small>{}</small>"#,
+        escape(example.category)
     );
-
-    for example in examples {
-        let name = escape(example.name);
-        write!(
-            out,
-            r##"<article class="example" id="examples.{name}"><small>{}</small><h3><a href="#examples.{name}">{}</a></h3><p>{}</p><div class="links">"##,
-            escape(example.category),
-            escape(example.title),
-            inline(example.summary)
-        )?;
-
-        for binding in example.bindings {
-            let target = escape(binding);
-            write!(out, r##"<a href="#{target}">{target}</a>"##)?;
+    let url = if home.is_empty() {
+        format!("#examples.{name}")
+    } else {
+        format!("{home}examples/{name}/")
+    };
+    if detail {
+        write!(out, "<h1>{title}</h1>")?;
+    } else {
+        write!(out, r#"<h3><a href="{url}">{title}</a></h3>"#)?;
+    }
+    write!(
+        out,
+        r#"<p>{}</p><div class="links">"#,
+        inline(example.summary)
+    )?;
+    for binding in example.bindings {
+        let target = escape(binding);
+        write!(out, r#"<a href="{home}#{target}">{target}</a>"#)?;
+    }
+    out.push_str("</div>");
+    if detail || home.is_empty() {
+        out.push_str(r#"<div class="program">"#);
+        if let Some(source) = middleware_source(example) {
+            out.push_str(r#"<h2>Middleware only</h2><p>Your application supplies the listener and endpoint. Load this file once at startup and wrap your service with the <a target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/docs/rama/http/roto/struct.RotoService.html">RotoService</a> adapter.</p>"#);
+            out.push_str(r#"<a class="rust" target="_blank" rel="noopener noreferrer" href="https://ramaproxy.org/docs/rama/http/roto/struct.RotoLayer.html#loading-a-middleware-file"><b>Rust</b> <span>How to load this file and wrap a service</span></a>"#);
+            out.push_str(&snippet(&format!("{}.middleware", example.name), source)?);
+            out.push_str(r#"<h2>Standalone service</h2><p><code>main</code> starts a listener. <code>.layers([http.roto_layer()])</code> wraps the service. At startup Rama looks for <code>handle_request</code> and <code>handle_response</code>. Define either or both.</p>"#);
+            if source.contains("handle_request(") {
+                out.push_str(r#"<p><code>handle_request</code> runs first. An <code>accept</code> passes the request to the service. A <code>reject</code> returns immediately and skips the service and response hook.</p>"#);
+            }
+            if source.contains("handle_response(") {
+                out.push_str(r#"<p><code>handle_response</code> receives the service’s reply and returns the response to send to the client.</p>"#);
+            }
+            if show_layers {
+                let layers = if home.is_empty() {
+                    "#examples.layers".to_owned()
+                } else {
+                    format!("{home}examples/layers/")
+                };
+                write!(
+                    out,
+                    r#"<p>Chain edits in one hook or <a href="{layers}">stack named pairs</a> in the same file. Each pair needs both names. Inline closures aren’t supported.</p>"#
+                )?;
+            }
         }
-
+        out.push_str(&snippet(example.name, example.source)?);
+        out.push_str("</div>");
+    } else {
         write!(
             out,
-            r#"</div><div class="snippet"><div class="toolbar"><span>{name}.roto</span><div class="actions"><a class="download" download="{name}.roto" href="data:text/plain;charset=utf-8,{}" aria-label="Download {name}.roto">↓ Download</a><button type="button" class="copy">Copy code</button></div></div><pre><code>{}</code></pre></div></article>"#,
-            utf8_percent_encode(example.source, NON_ALPHANUMERIC),
-            escape(example.source)
+            r#"<a class="open-example" href="{url}">View code →</a>"#
         )?;
     }
-
-    out.push_str("</section>");
+    out.push_str("</article>");
     Ok(out)
 }
 
@@ -278,6 +342,26 @@ impl Reference {
         html: bool,
         examples: &[Example<'_>],
     ) -> Result<String, BoxError> {
+        self.render_page(topic, html, examples, false)
+    }
+
+    /// Render a static site page. The API lives at the root, the catalog at
+    /// `examples/`, and each runnable program at `examples/NAME/`.
+    pub fn render_site_page(
+        &self,
+        topic: Option<&str>,
+        examples: &[Example<'_>],
+    ) -> Result<String, BoxError> {
+        self.render_page(topic, true, examples, true)
+    }
+
+    fn render_page(
+        &self,
+        topic: Option<&str>,
+        html: bool,
+        examples: &[Example<'_>],
+        site: bool,
+    ) -> Result<String, BoxError> {
         if !html && !examples.is_empty() {
             if topic == Some("examples") {
                 let mut index = String::new();
@@ -300,7 +384,21 @@ impl Reference {
             }
         }
 
+        // A text export is just the hooks. HTML shows both files together.
+        let mut topic = topic;
+        if !site
+            && let Some(parent) = topic.and_then(|id| id.strip_suffix(".middleware"))
+            && let Some(name) = parent.strip_prefix("examples.")
+            && let Some(example) = examples.iter().find(|e| e.name == name)
+            && let Some(source) = middleware_source(example)
+        {
+            if !html {
+                return Ok(source.to_owned());
+            }
+            topic = Some(parent);
+        }
         let show_examples = html && !examples.is_empty();
+        let show_layers = examples.iter().any(|example| example.name == "layers");
         let mut found = topic.is_none_or(|t| {
             show_examples
                 && (t == "examples"
@@ -346,8 +444,19 @@ impl Reference {
         let mut nav = String::new();
         let mut out = String::new();
         let mut section = "";
+        let home = match (site, topic) {
+            (false, _) => "",
+            (true, None) => "./",
+            (true, Some("examples")) => "../",
+            (true, Some(_)) => "../../",
+        };
+        let catalog = if site {
+            format!("{home}examples/")
+        } else {
+            "#examples".into()
+        };
         if show_examples {
-            nav.push_str(r##"<a class="examples" href="#examples">Examples</a>"##);
+            write!(nav, r#"<a class="examples" href="{catalog}">Examples</a>"#)?;
         }
 
         for ((kind, ns), mut items) in groups {
@@ -373,7 +482,10 @@ impl Reference {
                     r##"<div><dt><a href="#{name}">{name}</a></dt><dd>{}</dd></div>"##,
                     description.map_or_else(String::new, |doc| inline(doc))
                 )?;
-                write!(nav, r##"<a href="#{name}">{name}</a>"##)?;
+                write!(nav, r#"<a href="{home}#{name}">{name}</a>"#)?;
+                if site && topic.is_some() {
+                    continue;
+                }
                 write!(
                     out,
                     r##"<section id="{name}"><h2><a href="#{name}">{name}</a></h2>"##
@@ -412,23 +524,67 @@ impl Reference {
         if !overview.is_empty() {
             overview.push_str("</dl>");
         }
-        if show_examples {
-            out.push_str(&examples_html(examples)?);
-        }
-
+        let mut title = String::from("Rama · Roto API reference");
+        let mut script = include_str!("reference.js");
+        let content = if site && let Some(topic) = topic {
+            script = include_str!("examples.js");
+            let mut page = format!(r#"<div class="crumbs"><a href="{home}">API reference</a> / "#);
+            if topic == "examples" {
+                title = "Examples · Rama Roto".into();
+                page.push_str(r#"Examples</div><div class="catalog"><h1>Roto <span>examples</span></h1><p>Choose a tested program to run locally or adapt for your own service.</p><div class="categories"></div><p role="status" hidden>No matching examples.</p>"#);
+                for example in examples {
+                    page.push_str(&example_card(example, home, false, show_layers)?);
+                }
+            } else {
+                let example = examples
+                    .iter()
+                    .find(|e| topic.strip_prefix("examples.") == Some(e.name))
+                    .ok_or_else(|| BoxError::from_static_str("unknown example"))?;
+                title = format!("{} · Rama Roto", escape(example.title));
+                write!(
+                    page,
+                    r#"<a href="{catalog}">Examples</a></div><div class="example-page">{}<h2>Run locally</h2><pre><code>rama serve -f {}.roto</code></pre>"#,
+                    example_card(example, home, true, show_layers)?,
+                    escape(example.name)
+                )?;
+            }
+            page.push_str("</div>");
+            page
+        } else {
+            if show_examples {
+                out.push_str(r#"<section id="examples"><h2>Examples</h2>"#);
+                for example in examples {
+                    out.push_str(&example_card(
+                        example,
+                        if site { home } else { "" },
+                        false,
+                        show_layers,
+                    )?);
+                }
+                out.push_str("</section>");
+            }
+            include_str!("index.html")
+                .replace("<!--overview-->", &overview)
+                .replace("<!--entries-->", &out)
+        };
+        let link = if show_examples {
+            format!(r#"<a class="example-link" href="{catalog}">Examples</a>"#)
+        } else {
+            String::new()
+        };
         Ok(include_str!("reference.html")
-            .replace("<!--topic-->", &escape(topic.unwrap_or_default()))
-            .replace("<!--script-->", include_str!("reference.js"))
-            .replace("<!--navigation-->", &nav)
-            .replace("<!--overview-->", &overview)
+            .replace("<!--title-->", &title)
+            .replace("#home", if site { home } else { "#" })
             .replace(
-                "<!--example-link-->",
-                if show_examples {
-                    r##"<a class="example-link" href="#examples">Examples</a>"##
-                } else {
-                    ""
-                },
+                "<!--topic-->",
+                &escape(topic.filter(|_| !site).unwrap_or_default()),
             )
-            .replace("<!--entries-->", &out))
+            .replace(
+                "<!--script-->",
+                &format!("{}\n{script}", include_str!("common.js")),
+            )
+            .replace("<!--navigation-->", &nav)
+            .replace("<!--example-link-->", &link)
+            .replace("<!--content-->", &content))
     }
 }

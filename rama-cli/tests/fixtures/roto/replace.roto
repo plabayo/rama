@@ -11,6 +11,6 @@ fn handle_response(res: Response) -> Response {
 
 fn main() {
     let site = http.files("public")
-        .layers([http.middleware()]);
+        .layers([http.roto_layer()]);
     http.listen("127.0.0.1:8080").serve(site);
 }

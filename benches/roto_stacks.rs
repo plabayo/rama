@@ -25,7 +25,7 @@ use rama::{
     graceful::WeakScope,
     http::{
         Body, HeaderName, HeaderValue, Request, Response, StatusCode,
-        roto::{Endpoint, HttpService},
+        roto::{Endpoint, HttpService, RotoLayer},
         service::web::{Router, response::IntoResponse},
     },
     net::proxy::backend::BalancePolicy,
@@ -515,8 +515,6 @@ impl Step {
     }
 
     fn wrap(self, router: Endpoint, program: &mut Program) -> Endpoint {
-        use rama::http::roto::middleware_named;
-
         match self {
             Self::Native => router,
             Self::Rust => Endpoint::new(Policy.into_layer(router)),
@@ -544,7 +542,8 @@ impl Step {
                     Self::Prepared => "typed_response",
                     _ => "unchanged",
                 };
-                let layer = middleware_named(program, request, response).expect("hook pair");
+                let layer =
+                    RotoLayer::from_named_hooks(program, request, response).expect("hook pair");
                 Endpoint::new(layer.into_layer(router))
             }
         }
