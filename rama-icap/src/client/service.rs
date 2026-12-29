@@ -1,5 +1,4 @@
-use rama_core::error::BoxError;
-use rama_core::{Service, extensions::ExtensionsRef, io::Io};
+use rama_core::{Service, error::BoxError, extensions::ExtensionsRef, io::Io};
 use rama_net::client::{
     ConnectRequest, ConnectionError, ConnectorService, EstablishedClientConnection,
     pool::{BasicConnId, BasicConnIdentifier, LruDropPool, PooledConnector},

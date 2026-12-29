@@ -112,7 +112,7 @@ impl<C: Debug, P: Debug> Debug for ConnectionResult<C, P> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Extension)]
 #[non_exhaustive]
 /// Connection pool that doesn't store connections and has no limits.
 ///

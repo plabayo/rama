@@ -10,7 +10,7 @@ pub(super) struct Sink {
 }
 
 impl Sink {
-    pub(super) fn new(source: String) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         Self {
             source: source.encode_utf16().chain([0]).collect(),
             message: Vec::with_capacity(super::MAX_BYTES + 1),
@@ -63,7 +63,7 @@ impl Sink {
 
 #[test]
 fn utf16_message_reuses_storage_and_terminates() {
-    let mut sink = Sink::new("test".into());
+    let mut sink = Sink::new("test");
     let start = sink.message.as_ptr();
     sink.encode(&"a".repeat(super::MAX_BYTES));
     sink.encode("🚀");

@@ -8,10 +8,10 @@ pub(super) struct Sink {
 }
 
 impl Sink {
-    pub(super) fn new(source: String) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         let mut message = String::with_capacity(6 + source.len() + MAX_BYTES);
         message.push_str("<14>");
-        message.push_str(&source);
+        message.push_str(source);
         message.push_str(": ");
         Self {
             socket: None,
@@ -56,7 +56,7 @@ impl Sink {
 
 #[test]
 fn formats_in_place_without_stale_bytes() {
-    let mut sink = Sink::new("test".into());
+    let mut sink = Sink::new("test");
     let start = sink.message.as_ptr();
     sink.format(Level::WARN, &"x".repeat(MAX_BYTES));
     assert!(sink.message.starts_with("<12>test: "));

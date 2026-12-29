@@ -69,14 +69,13 @@ impl NativeLogLayer {
                 "invalid native log source",
             ));
         }
-        let source = source.to_owned();
+        let mut sink = Sink::new(source);
         let (queue, receiver) = mpsc::sync_channel::<(Level, Cow<'static, str>)>(256);
         let dropped = Arc::new(AtomicU64::default());
         let lost = dropped.clone();
         std::thread::Builder::new()
             .name("rama-native-log".into())
             .spawn(move || {
-                let mut sink = Sink::new(source);
                 for (level, line) in receiver {
                     if !sink.emit(level, &line) {
                         lost.fetch_add(1, Ordering::Relaxed);
@@ -142,7 +141,7 @@ struct Sink;
 
 #[cfg(all(test, not(any(target_os = "linux", windows))))]
 impl Sink {
-    fn new(_: String) -> Self {
+    fn new(_: &str) -> Self {
         Self
     }
 

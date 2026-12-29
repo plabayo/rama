@@ -778,7 +778,7 @@ async fn http_connect_tunnel_carries_and_reuses_plain_icap() {
     }
     let unpooled = Arc::new(crate::client::Client::new(PooledConnector::new(
         transport.clone(),
-        rama_net::client::pool::NoPool,
+        rama_net::client::pool::NoPool::default(),
         BasicConnIdentifier::new(),
     )));
     let client = Arc::new(
