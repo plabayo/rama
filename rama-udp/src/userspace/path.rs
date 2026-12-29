@@ -185,6 +185,7 @@ pub struct PathSummary {
     /// Last matched ICMP feedback, including on shared unconnected sockets.
     pub last_error: Option<rama_net::ip::icmp::IcmpErrorKind>,
     pub(super) generation: u64,
+    pub(super) flow_label: Option<u32>,
     pub(super) quote: Option<([u8; 8], u32)>,
 }
 
@@ -293,6 +294,7 @@ impl PathSummary {
             request: None,
             last_error: None,
             generation,
+            flow_label: None,
             quote: None,
         }
     }

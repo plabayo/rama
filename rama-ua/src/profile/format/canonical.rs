@@ -24,6 +24,7 @@ use crate::profile::{
         pseudo_headers::PseudoHeaderCapture,
         quic::{QuicFlightCapture, QuicFlightCaptureLimits},
         runtime::RuntimeProfileCapture,
+        transport::{TransportCapture, TransportKey},
     },
     model::{
         identity::{FlowKey, ProfileKey},
@@ -60,6 +61,8 @@ pub enum CanonicalDomain {
     // Tags 22 to 24 are retired and never reused.
     H3Bootstrap = 25,
     H3BootstrapStructure = 26,
+    Transport = 27,
+    TransportStructure = 28,
 }
 
 impl From<CanonicalDomain> for u16 {
@@ -101,6 +104,8 @@ impl TryFrom<u16> for CanonicalDomain {
             21 => Ok(Self::QuicFlightStructure),
             25 => Ok(Self::H3Bootstrap),
             26 => Ok(Self::H3BootstrapStructure),
+            27 => Ok(Self::Transport),
+            28 => Ok(Self::TransportStructure),
             _ => Err(ProfileDataError::Unsupported("canonical content domain")),
         }
     }
@@ -187,6 +192,15 @@ impl fmt::Display for ProfileDataError {
 impl Error for ProfileDataError {}
 
 impl CanonicalValue {
+    /// Compute the identity of owned canonical bytes. The domain decoder still
+    /// verifies the envelope, version and content before exposing any fields.
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        Self {
+            id: ValueId(Sha256::digest(&bytes).into()),
+            bytes,
+        }
+    }
+
     /// Validate the owned payload and return its persistent domain tag.
     /// Storage adapters use this instead of interpreting the canonical envelope.
     pub fn validated_domain(
@@ -263,6 +277,12 @@ impl CanonicalValue {
                         ..QuicFlightCaptureLimits::default()
                     },
                 )?;
+            }
+            CanonicalDomain::TransportStructure => {
+                TransportKey::from_structure(self, maximum_bytes)?;
+            }
+            CanonicalDomain::Transport => {
+                TransportCapture::from_canonical(self, maximum_bytes)?;
             }
             CanonicalDomain::QuicFlight => {
                 QuicFlightCapture::from_canonical(
@@ -409,10 +429,7 @@ impl CanonicalWriter {
     }
 
     pub(in crate::profile) fn finish(self) -> CanonicalValue {
-        CanonicalValue {
-            id: ValueId(Sha256::digest(&self.bytes).into()),
-            bytes: self.bytes.into(),
-        }
+        CanonicalValue::from_bytes(self.bytes.into())
     }
 }
 
@@ -525,6 +542,8 @@ mod tests {
             (21, CanonicalDomain::QuicFlightStructure),
             (25, CanonicalDomain::H3Bootstrap),
             (26, CanonicalDomain::H3BootstrapStructure),
+            (27, CanonicalDomain::Transport),
+            (28, CanonicalDomain::TransportStructure),
         ] {
             assert_eq!(u16::from(domain), tag);
             assert_eq!(CanonicalDomain::try_from(tag).unwrap(), domain);
@@ -535,7 +554,7 @@ mod tests {
                 domain
             );
         }
-        for tag in [0, 27, u16::MAX] {
+        for tag in [0, 29, u16::MAX] {
             CanonicalDomain::try_from(tag).unwrap_err();
             serde_json::from_str::<CanonicalDomain>(&tag.to_string()).unwrap_err();
         }

@@ -33,6 +33,7 @@ mod driver;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod policy;
+pub mod profile;
 pub mod proto;
 mod receive;
 mod recovery;

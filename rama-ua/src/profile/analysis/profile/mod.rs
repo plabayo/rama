@@ -117,6 +117,7 @@ fn slot(
         CanonicalDomain::RuntimeMetadata => CapturedSlotKind::RuntimeMetadata,
         CanonicalDomain::H2 => CapturedSlotKind::Http2EarlyFrames,
         CanonicalDomain::QuicFlight => CapturedSlotKind::QuicFirstFlight,
+        CanonicalDomain::Transport => CapturedSlotKind::Transport,
         CanonicalDomain::H3Sequence => CapturedSlotKind::Http3Sequence,
         CanonicalDomain::H3Bootstrap => CapturedSlotKind::Http3Bootstrap,
         CanonicalDomain::Order => match OrderedProtocolCapture::from_canonical(
@@ -361,6 +362,7 @@ pub fn analyze_profile_evidence(
                     // effective TLS companion owns transport and resumption.
                     CapturedSlotKind::TlsOuter
                     | CapturedSlotKind::QuicOuterParameters
+                    | CapturedSlotKind::Transport
                     | CapturedSlotKind::RuntimeMetadata => (),
                 }
             }

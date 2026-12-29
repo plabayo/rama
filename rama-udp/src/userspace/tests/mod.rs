@@ -469,7 +469,7 @@ async fn overrides_scopes_ids_and_budgets() {
             SocketOptions {
                 send: SendOptions {
                     hop_limit: Some(20),
-                    traffic_class: Some(0x20),
+                    traffic_class: Some(TrafficClass::from_bits(0x20)),
                     ..Default::default()
                 },
                 udp_options: true,

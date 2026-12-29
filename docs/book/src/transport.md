@@ -147,6 +147,28 @@ shows how two packets can share a fingerprint and still differ. See the
 fingerprints and the [format reference](https://github.com/plabayo/rama/blob/main/rama-net/specifications/fingerprint/transport.md)
 for comparing them.
 
+TCP `Policy::for_ip` and UDP `UdpProfile` configure packet layouts and
+behaviour before binding or dialing. A smaller path MTU can limit the MSS
+in the opening SYN. When pairing transport and browser profiles, use
+observations from the same client connection. Record the OS, build, path
+and provenance in the capture manifest.
+
+A saved SYN only describes the opening. For a controlled TCP exchange,
+`TransportCapture::tcp_trace` also measures the ACK, data, retransmission
+and FIN layouts, receive windows and timer intervals. The probe uses
+complete packets with verified checksums. It models one unread byte,
+a delayed ACK and one timeout after a retried handshake. It rejects
+incompatible measurements. Repeat the probe before treating a variant
+as representative. See
+`rama_tcp::userspace::capture::Trace::capture` for the packet sequence.
+The stack generates live sequence numbers, timestamps and loss recovery.
+
+Use `WithTransport` with `TcpConnector` for TLS or with `UdpConnector`
+inside QUIC's `QuicEndpointConnector` for HTTP/3. Inspect `Applied` on
+the connection for differences. QUIC controls datagram sizes and ECN
+validation. Its UDP binding retains subsequent path adjustments in
+`udp_feedback`.
+
 ## Examples
 
 These examples show how to set up Rama's transport services

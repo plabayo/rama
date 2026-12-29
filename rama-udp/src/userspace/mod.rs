@@ -43,11 +43,13 @@
 use crate::DatagramCapabilities;
 use ahash::HashMap;
 use parking_lot::Mutex;
+use rama_core::extensions::Extensions;
 use rama_net::{
     address::SocketAddress,
     ip::{
+        TrafficClass,
         fragment::{Limits as FragmentLimits, Reassembler},
-        io::{PacketIoError, PacketReceiverOwned, PacketSenderOwned},
+        io::{PacketCapabilities, PacketIoError, PacketReceiverOwned, PacketSenderOwned},
     },
 };
 use rama_utils::octets::mib;
@@ -68,6 +70,7 @@ mod fragment;
 mod identification;
 use identification::Identification;
 mod path;
+pub mod profile;
 mod requirements;
 pub use requirements::{ReceivePolicy, Required, Requirements};
 mod socket;
@@ -134,7 +137,7 @@ pub struct SendOptions {
     /// IPv4 TTL or IPv6 Hop Limit. Defaults to 64.
     pub hop_limit: Option<u8>,
     /// DSCP and ECN bits. Descriptor ECN replaces only the low two bits.
-    pub traffic_class: Option<u8>,
+    pub traffic_class: Option<TrafficClass>,
     /// IPv4 DF, enabled by default. See [SendReport::forced_df].
     pub dont_fragment: Option<bool>,
     /// IPv4 ID. Automatically allocated for non-atomic packets when absent.
@@ -168,6 +171,7 @@ pub struct Stack(Arc<Shared>);
 struct Shared {
     policy: Policy,
     mtu: usize,
+    capabilities: PacketCapabilities,
     reassembly: bool,
     rewrites_zero_ipv4_id: bool,
     entropy: fn() -> (u16, u16),
@@ -214,6 +218,11 @@ enum Entry {
 }
 
 impl Stack {
+    /// Effective packet limits of the receive and send endpoints.
+    pub fn packet_capabilities(&self) -> PacketCapabilities {
+        self.0.capabilities
+    }
+
     /// Validate link capabilities and create one driver for this link.
     pub fn new<R: PacketReceiverOwned>(
         endpoint: R,
@@ -270,6 +279,12 @@ impl Stack {
             policy,
             entropy,
             mtu: caps.max_packet_size.min(tx.max_packet_size),
+            capabilities: {
+                let mut limits = tx;
+                limits.max_packet_size = caps.max_packet_size.min(tx.max_packet_size);
+                limits.max_receive_batch = caps.max_receive_batch;
+                limits
+            },
             reassembly: limits.is_some(),
             rewrites_zero_ipv4_id: tx.rewrites_zero_ipv4_id,
             state: Mutex::default(),
@@ -354,6 +369,8 @@ impl Stack {
             },
         );
         Ok(Socket {
+            extensions: Extensions::new(),
+            transport: None,
             stack: self.clone(),
             local,
             id,
@@ -375,8 +392,17 @@ impl Stack {
             .into())
     }
 
-    fn capabilities(&self, options: SocketOptions) -> DatagramCapabilities {
-        let mtu = self.0.mtu.min(self.0.policy.send_bytes);
+    fn capabilities(
+        &self,
+        options: SocketOptions,
+        transport: Option<&profile::Bound>,
+    ) -> DatagramCapabilities {
+        let mut mtu = self.0.mtu.min(self.0.policy.send_bytes);
+        if let Some(binding) = transport {
+            mtu = mtu
+                .min(options.send.max_packet_size.unwrap_or(mtu))
+                .saturating_sub(binding.overhead);
+        }
         DatagramCapabilities {
             max_payload_ipv4: mtu.saturating_sub(28).min(crate::MAX_UDP_PAYLOAD_IPV4),
             max_payload_ipv6: mtu.saturating_sub(48).min(crate::MAX_UDP_PAYLOAD_IPV6),
@@ -391,7 +417,7 @@ impl Stack {
             max_receive_batch: 64,
             max_send_batch: 64,
             may_fragment: options.send.dont_fragment == Some(false),
-            send_ecn: true,
+            send_ecn: transport.is_none_or(|t| t.ecn),
             receive_ecn: true,
             send_source_ip: true,
             receive_local_ip: true,

@@ -133,7 +133,7 @@ fn legacy_layouts_load_with_unknown_transports_and_recorded_ones_round_trip() {
     let profiles = &profiles[..];
     let current = encode_compiled_profiles(profiles).unwrap();
     let expected = postcard::to_allocvec(&decode_compiled_profiles(&current).unwrap()).unwrap();
-    let ech = has_paired_ech(profiles).unwrap();
+    let ech = slot_features(profiles).unwrap().1;
     let legacy = legacy_frame(
         if ech {
             u8::from(FormatVersion::LegacyEch)
@@ -312,7 +312,7 @@ fn foreign_stale_empty_and_corrupt_sets_are_refused() {
 #[test]
 fn baseline_sets_refuse_paired_ech_slots() {
     let profiles = decode_compiled_profiles(EMBEDDED).unwrap();
-    assert!(has_paired_ech(&profiles).unwrap());
+    assert!(slot_features(&profiles).unwrap().1);
     let encoded = encode_compiled_profiles(&profiles).unwrap();
     assert_eq!(encoded[MAGIC.len()], u8::from(FormatVersion::TemplatesEch));
     let mut baseline = encoded.clone();
@@ -329,8 +329,20 @@ fn baseline_sets_refuse_paired_ech_slots() {
     let error = decode_compiled_profiles(&baseline).unwrap_err();
     assert!(error.to_string().contains("paired ECH"), "{error}");
 
+    let mut combined = profiles;
+    combined.extend(
+        decode_compiled_profiles(include_bytes!(
+            "../../../../tests/transport_profiles/profiles.bin"
+        ))
+        .unwrap(),
+    );
+    let joint = encode_compiled_profiles(&combined).unwrap();
+    assert_eq!(joint[MAGIC.len()], u8::from(FormatVersion::TransportSlots));
+    let decoded = decode_compiled_profiles(&joint).unwrap();
+    assert_eq!(slot_features(&decoded).unwrap(), (true, true, false));
+
     let mut unknown = encoded;
-    unknown[MAGIC.len()] = u8::from(FormatVersion::TemplatesEch) + 1;
+    unknown[MAGIC.len()] = u8::from(FormatVersion::TransportTraces) + 1;
     let error = format!("{:?}", decode_compiled_profiles(&unknown).unwrap_err());
     for supported in [
         u8::from(FormatVersion::Legacy),
@@ -339,6 +351,8 @@ fn baseline_sets_refuse_paired_ech_slots() {
         u8::from(FormatVersion::TransportEch),
         u8::from(FormatVersion::Templates),
         u8::from(FormatVersion::TemplatesEch),
+        u8::from(FormatVersion::TransportSlots),
+        u8::from(FormatVersion::TransportTraces),
     ] {
         assert!(
             error.contains(&format!("\"supported\": {supported}")),

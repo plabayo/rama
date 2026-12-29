@@ -1,6 +1,7 @@
 #[cfg(feature = "tls")]
 use std::mem::take;
 pub mod compiler;
+pub mod transport;
 
 pub mod preparation;
 
@@ -31,6 +32,7 @@ use crate::profile::{
         joint::{CaptureLevel, CapturedSlotKind, JointCapture, JointCaptureLimits},
         order::{OrderCaptureLimits, OrderNamespace, OrderedProtocolCapture},
         quic::{QuicFlightCapture, QuicFlightCaptureLimits},
+        transport::TransportCapture,
     },
     format::canonical::{CanonicalValue, ProfileDataError},
     replay::request::{
@@ -64,6 +66,7 @@ pub struct PreparedConnectionComponents {
     pub quic_versions: Option<OrderedProtocolCapture>,
     pub h2_early_frames: Option<Arc<[EarlyFrame]>>,
     pub quic_first_flight: Option<QuicFlightCapture>,
+    pub transport: Option<TransportCapture>,
     pub h3_sequence: Option<H3ClientSequenceCapture>,
     pub h3_bootstrap: Option<H3BootstrapCapture>,
     pub preservation_report: ProfilePreservationReport,
@@ -279,6 +282,7 @@ impl ConnectionSelection {
             quic_versions: None,
             h2_early_frames: None,
             quic_first_flight: None,
+            transport: None,
             h3_sequence: None,
             h3_bootstrap: None,
             preservation_report: ProfilePreservationReport::default(),
@@ -341,6 +345,12 @@ impl ConnectionSelection {
                         .into(),
                     );
                 }
+                CapturedSlotKind::Transport => {
+                    prepared.transport = Some(TransportCapture::from_canonical(
+                        &slot.value,
+                        limits.value_bytes,
+                    )?);
+                }
                 CapturedSlotKind::QuicFirstFlight => {
                     prepared.quic_first_flight = Some(QuicFlightCapture::from_canonical(
                         &slot.value,
@@ -397,6 +407,7 @@ fn check_connection_component(
         | CapturedSlotKind::QuicParameters
         | CapturedSlotKind::QuicOuterParameters
         | CapturedSlotKind::QuicVersions
+        | CapturedSlotKind::Transport
         | CapturedSlotKind::QuicFirstFlight => compiled.supports(component),
         CapturedSlotKind::Http3Bootstrap => {
             // The association also identifies a static initial request. Dynamic

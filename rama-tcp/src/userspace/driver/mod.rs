@@ -17,14 +17,18 @@ use rama_net::ip::{
     IpProtocol,
     dispatch::{Dispatcher, Input},
     fragment::{DispatchError, Limits as FragmentLimits, Reassembler},
-    io::{PacketMetadata, PacketReceiverOwned, PacketSenderOwned, ReceiveBatch},
+    io::{
+        PacketCapabilities, PacketMetadata, PacketReceiverOwned, PacketSenderOwned, ReceiveBatch,
+    },
+    profile::Family,
 };
+use rand::random;
 use slab::Slab;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::poll_fn,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     task::{Poll, Waker},
     time::Duration,
@@ -209,7 +213,7 @@ impl std::fmt::Debug for SequenceKey {
 
 impl Default for SequenceKey {
     fn default() -> Self {
-        Self(HmacSha2::new_256(&rand::random()))
+        Self(HmacSha2::new_256(&random()))
     }
 }
 
@@ -234,6 +238,13 @@ impl SequenceKey {
     }
 }
 
+#[derive(Debug)]
+struct AdmissionPolicies {
+    fallback: CheckedPolicy,
+    peers: BTreeMap<IpAddr, CheckedPolicy>,
+    accept: mpsc::Sender<Stream>,
+}
+
 #[derive(Debug, Default)]
 struct Table {
     #[cfg(test)]
@@ -243,7 +254,7 @@ struct Table {
     queue_promoted: bool,
     reset_at: Duration,
     replies: VecDeque<Vec<u8>>,
-    listeners: BTreeMap<SocketAddr, (CheckedPolicy, mpsc::Sender<Stream>)>,
+    listeners: BTreeMap<SocketAddr, AdmissionPolicies>,
     // Only incoming packets and admission need a tuple lookup. The
     // driver and stream wakeups address the bounded slab directly.
     index: BTreeMap<Key, usize>,
@@ -288,7 +299,12 @@ impl Table {
         #[cfg(test)]
         let isn = self.fixed_isn.unwrap_or(isn);
         let isn = self.recent.initial_seq(key, now, isn);
-        let mut conn = Connection::with_policy(key.0, key.1, policy, role, isn)?;
+        let ip_seed = if policy.get().syn.ip_profile.is_some() {
+            random()
+        } else {
+            0
+        };
+        let mut conn = Connection::with_policy(key.0, key.1, policy, role, isn, ip_seed)?;
         if policy.get().timestamp_offset.is_none() {
             // Keep the clock offset stable across incarnations of this
             // tuple without exposing the ISN offset or a host-wide clock.
@@ -372,7 +388,10 @@ impl Table {
                     }
                     return;
                 }
-                let listener = self.listeners.get(&local);
+                let listener = self
+                    .listeners
+                    .get(&local)
+                    .map(|p| (p.peers.get(&peer.ip()).unwrap_or(&p.fallback), &p.accept));
                 let timestamps = h.flags.contains(Flags::SYN)
                     && listener
                         .is_some_and(|(p, _)| p.get().syn_ack.options.offer().timestamp.is_some());
@@ -479,7 +498,7 @@ pub struct Stack {
     table: Arc<Mutex<Table>>,
     signal: Arc<Signal>,
     default: CheckedPolicy,
-    capacity: usize,
+    capabilities: PacketCapabilities,
 }
 
 /// A listener reserves one of its backlog slots for every admitted SYN.
@@ -568,7 +587,12 @@ impl Stack {
             })),
             signal: Default::default(),
             default: CheckedPolicy::new(default).map_err(|_err| invalid())?,
-            capacity: b.max_packet_size.min(a.max_packet_size),
+            capabilities: {
+                let mut limits = b;
+                limits.max_packet_size = b.max_packet_size.min(a.max_packet_size);
+                limits.max_receive_batch = a.max_receive_batch;
+                limits
+            },
         };
         stack.policy(None)?;
         let receive = ReceiveBatch::new(a.max_receive_batch, a.max_packet_size);
@@ -591,12 +615,17 @@ impl Stack {
         Ok((stack, driver))
     }
 
+    /// Effective packet limits of the receive and send endpoints.
+    pub fn packet_capabilities(&self) -> PacketCapabilities {
+        self.capabilities
+    }
+
     fn policy(&self, choice: Option<Policy>) -> io::Result<CheckedPolicy> {
         let p = match choice {
             Some(p) => CheckedPolicy::new(p).map_err(|_err| invalid())?,
             None => self.default,
         };
-        if usize::from(p.get().mtu) > self.capacity {
+        if usize::from(p.get().mtu) > self.capabilities.max_packet_size {
             return Err(invalid());
         }
         Ok(p)
@@ -617,11 +646,56 @@ impl Stack {
         policy: Option<Policy>,
         backlog: usize,
     ) -> io::Result<Listener> {
-        if !(1..=self.table.lock().limits.max_half_open).contains(&backlog) {
+        self.listen_inner(addr, policy, backlog, &[])
+    }
+
+    /// Select a policy for each remote IP address before the SYN-ACK.
+    /// The caller resolves the table before binding. Admission does only an
+    /// immutable lookup and never invokes an application callback under lock.
+    /// Up to 256 explicit peers per listener. Others use the fallback policy.
+    pub fn listen_with_peers(
+        &self,
+        addr: SocketAddr,
+        policy: Option<Policy>,
+        overrides: &[(IpAddr, Policy)],
+    ) -> io::Result<Listener> {
+        let backlog = self.table.lock().limits.max_half_open.min(BACKLOG);
+        self.listen_inner(addr, policy, backlog, overrides)
+    }
+
+    fn listen_inner(
+        &self,
+        addr: SocketAddr,
+        policy: Option<Policy>,
+        backlog: usize,
+        overrides: &[(IpAddr, Policy)],
+    ) -> io::Result<Listener> {
+        if overrides.len() > 256 || !(1..=self.table.lock().limits.max_half_open).contains(&backlog)
+        {
             return Err(invalid());
         }
+        let mut peers = BTreeMap::new();
+        for &(peer, candidate) in overrides {
+            if peer.is_ipv4() != addr.is_ipv4()
+                || peer.is_unspecified()
+                || peer.is_multicast()
+                || candidate
+                    .syn
+                    .ip_profile
+                    .is_some_and(|h| h.family() != Family::of(addr.ip()))
+                || (peer.is_ipv6() && candidate.mtu < 1280)
+                || peers.insert(peer, self.policy(Some(candidate))?).is_some()
+            {
+                return Err(invalid());
+            }
+        }
         let policy = self.policy(policy)?;
-        if addr.port() == 0
+        if policy
+            .get()
+            .syn
+            .ip_profile
+            .is_some_and(|h| h.family() != Family::of(addr.ip()))
+            || addr.port() == 0
             || addr.ip().is_unspecified()
             || addr.ip().is_multicast()
             || addr.is_ipv6() && policy.get().mtu < 1280
@@ -636,7 +710,14 @@ impl Stack {
             return Err(io::ErrorKind::AddrInUse.into());
         }
         let (tx, rx) = mpsc::channel(backlog);
-        table.listeners.insert(addr, (policy, tx));
+        table.listeners.insert(
+            addr,
+            AdmissionPolicies {
+                fallback: policy,
+                peers,
+                accept: tx,
+            },
+        );
         Ok(Listener {
             stack: self.clone(),
             addr,

@@ -161,6 +161,7 @@ fn decoded_lines(lines: &mut Lines, decoded: &DecodedCapture<'_>, indent: usize)
             }
         }
         DecodedCapture::Quic(capture) => tree(lines, capture, indent),
+        DecodedCapture::Transport(capture) => tree(lines, capture, indent),
         DecodedCapture::H3(capture) => tree(lines, capture, indent),
         DecodedCapture::H3Bootstrap(capture) => tree(lines, capture, indent),
         DecodedCapture::Runtime(capture) => tree(lines, capture, indent),

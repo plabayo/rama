@@ -1,4 +1,5 @@
 use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use tokio::time::timeout;
 
 use rama::{
     Layer, Service,
@@ -29,6 +30,29 @@ use rama::tls::{
     server::TlsServerConfig,
 };
 
+#[cfg(feature = "ua-embed-profiles")]
+use rama::extensions::{Egress, ExtensionsRef};
+#[cfg(feature = "ua-embed-profiles")]
+use rama::tcp::{fingerprint::TcpFingerprint, userspace::Role};
+#[cfg(feature = "ua-embed-profiles")]
+use rama::ua::{
+    PlatformKind,
+    layer::emulate::{ProfileEmulateHttpConnectModifier, ProfileEmulateHttpRequestModifierLayer},
+    profile::{
+        model::identity::{ConnectionContext, ConnectionIpFamily, FlowKey, Transport},
+        replay::connection::transport::{TcpConnector, WithTransport},
+        selection::database::transport::Selection,
+        selection::{
+            DrawKey, ProfileSeed,
+            capabilities::CapabilitySet,
+            database::UserAgentDatabase,
+            variants::{ProfileSelector, SelectionRequest, VariantPins, VersionOffer},
+        },
+    },
+};
+#[cfg(feature = "ua-embed-profiles")]
+use std::sync::Arc;
+
 async fn over_tcp(
     local: SocketAddr,
     peer: SocketAddr,
@@ -44,7 +68,7 @@ async fn over_tcp(
         application(connector, listener).await;
         Ok(())
     });
-    tokio::time::timeout(Duration::from_secs(10), Box::pin(run))
+    timeout(Duration::from_secs(10), Box::pin(run))
         .await
         .unwrap()
         .unwrap();
@@ -66,6 +90,113 @@ fn post(uri: &str, version: Version) -> (Request, Bytes) {
         .body(Body::from(payload.clone()))
         .unwrap();
     (req, payload)
+}
+
+#[cfg(feature = "ua-embed-profiles")]
+#[tokio::test]
+async fn correlated_transport_and_http_over_ipv4() {
+    let browsers = UserAgentDatabase::try_from_compiled(include_bytes!(
+        "../../rama-ua/tests/transport_profiles/profiles.bin"
+    ))
+    .unwrap();
+    let seed = ProfileSeed([7; 32]);
+    let draw = DrawKey([1; 32]);
+    let context = ConnectionContext {
+        ip_family: Some(ConnectionIpFamily::V4),
+        ..Default::default()
+    };
+    let browser = browsers
+        .select(
+            &SelectionRequest {
+                client: ProfileSelector {
+                    platform: Some(PlatformKind::Linux),
+                    ..Default::default()
+                },
+                required: CapabilitySet {
+                    h1: true,
+                    ..Default::default()
+                },
+                flow: FlowKey::Http {
+                    version: Version::HTTP_11,
+                    method: Method::GET,
+                    initiator: None,
+                    fetch: None,
+                    connection: ConnectionContext {
+                        transport: Some(Transport::Tcp),
+                        ..context
+                    },
+                },
+                pins: VariantPins::default(),
+                offer: VersionOffer::Fixed,
+            },
+            seed,
+            draw,
+        )
+        .unwrap();
+
+    let connection = browser.connection(&context, seed, draw).unwrap();
+    let choice = Selection::from_connection(&browser, &connection).unwrap();
+    let expected = TcpFingerprint::from_profile(choice.tcp().unwrap(), Role::Active).unwrap();
+    let key = choice.variant().key.clone();
+    let (a, b) = linked_pair(4.try_into().unwrap(), 1500.try_into().unwrap());
+    let (stack, cd) = Stack::new(a, Policy::default()).unwrap();
+    let (server, sd) = Stack::new(b, Policy::default()).unwrap();
+    let dst = "192.0.2.2:80".parse().unwrap();
+    let mut listener = server.listen(dst, None).unwrap();
+    let run = Driver::run_until([cd, sd], async move {
+        let origin = async {
+            let stream = listener.accept().await.unwrap();
+            let syn = &Handshake::extract(&stream).unwrap().peer;
+            assert_eq!(
+                TcpFingerprint::compute_from_observation(syn).unwrap(),
+                expected
+            );
+            assert_eq!(syn.header.window, 64240);
+            assert_eq!(syn.options.offer().scale, Some(10));
+            HttpServer::new_http1(WeakScope::detached())
+                .service(service_fn(async |req: Request| {
+                    assert_eq!(req.headers()["user-agent"], "Fixture/1.0 (Linux)");
+                    Ok::<_, Infallible>(Response::new(Body::empty()))
+                }))
+                .serve(stream)
+                .await
+                .unwrap();
+        };
+        let request = async {
+            let req = Request::builder()
+                .uri(format!("http://{dst}/"))
+                .body(Body::empty())
+                .unwrap();
+            Arc::new(browser)
+                .emulation_context(seed, draw, draw)
+                .publish(req.extensions());
+            let tcp = TcpConnector::new(stack, "192.0.2.1:0".parse().unwrap(), 1500);
+            let connector = ProfileEmulateHttpConnectModifier::new(tcp).with_connection_compiler(
+                WithTransport {
+                    inner: (),
+                    transport: key,
+                },
+            );
+            let EstablishedClientConnection { input, conn } = HttpConnectorLayer::<Body>::default()
+                .into_layer(connector)
+                .serve(req)
+                .await
+                .unwrap();
+            input.extensions().insert(Egress(conn.extensions().clone()));
+            let response = ProfileEmulateHttpRequestModifierLayer
+                .layer(conn)
+                .serve(input)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        };
+        tokio::join!(origin, request);
+        Ok(())
+    });
+    timeout(Duration::from_secs(10), Box::pin(run))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

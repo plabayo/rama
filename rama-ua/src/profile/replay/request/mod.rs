@@ -27,6 +27,7 @@ use rama_http::{
         },
     },
 };
+use rama_net::transport::replay::Difference;
 use serde::Serialize;
 
 pub use self::plan::CompactCapture;
@@ -87,6 +88,7 @@ pub enum H2ClientParameter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 /// One observable difference between the selected capture and emitted request.
 pub enum ProfilePreservationDifference {
+    Transport(Difference),
     /// Reserved SETTINGS were retained without classification evidence.
     UnanalyzedHttp3ReservedSettings,
     /// No capture proves how to lay out several caller cookie pairs; retain

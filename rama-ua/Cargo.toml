@@ -40,7 +40,9 @@ rama-http = { workspace = true }
 rama-inspect = { workspace = true, optional = true }
 rama-net = { workspace = true, features = ["std"] }
 rama-quic-proto = { workspace = true, default-features = false, features = ["std"] }
+rama-tcp = { workspace = true }
 rama-tls = { workspace = true, optional = true }
+rama-udp = { workspace = true }
 rama-utils = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -51,7 +53,7 @@ zstd = { workspace = true, optional = true }
 [dev-dependencies]
 rama-proxy = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread","test-util"] }
 
 [lints]
 workspace = true

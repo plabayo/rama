@@ -8,11 +8,12 @@
 use crate::userspace::{
     Observation, ObservedPath, Surplus,
     capture::Capture,
+    profile::UdpProfile,
     wire::{self, IpFields},
 };
 use rama_core::extensions::Extensions;
 pub use rama_net::fingerprint::FingerprintError;
-use rama_net::ip::{IpProtocol, Ipv4Header};
+use rama_net::ip::{IpProtocol, Ipv4Header, profile::Header};
 use rama_utils::collections::smallvec::SmallVec;
 use std::fmt;
 
@@ -30,6 +31,28 @@ pub struct UdpFingerprint {
 }
 
 impl UdpFingerprint {
+    /// Expected UDP layout before resolving endpoint capabilities. Option
+    /// order comes from the same typed settings as [crate::userspace::Sender].
+    pub fn from_profile(profile: &UdpProfile) -> Result<Self, FingerprintError> {
+        let ipv4_df = match profile.ip.header {
+            Header::V4 { dont_fragment, .. } => Some(dont_fragment),
+            Header::V6 { .. } => None,
+        };
+        let mut storage = [0; 28];
+        let raw = profile.options().write(&[], &mut storage);
+        Ok(Self {
+            ipv4_df,
+            ip_options_len: 0,
+            next_header: ipv4_df.is_none().then_some(IpProtocol::UDP),
+            checksum_present: !profile.omit_ipv4_checksum,
+            options: if raw.is_empty() {
+                None
+            } else {
+                Some(option_layout(raw)?)
+            },
+        })
+    }
+
     /// Select only the latest capture on the requested path.
     pub fn compute(
         ext: &Extensions,

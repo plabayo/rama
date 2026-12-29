@@ -10,8 +10,22 @@ use rama::http::server::HttpServer;
 use rama::http::{Body, Response};
 use rama::http::{HeaderMap, HeaderName, HeaderValue};
 use rama::http::{Method, Version};
-use rama::net::client::EstablishedClientConnection;
+use rama::net::{
+    client::{ConnectorTarget, EstablishedClientConnection},
+    ip::{
+        io::{PacketReceiver, PacketReceiverExt, PacketSenderExt, memory::linked_pair},
+        profile::{Family, Header, IpProfile},
+    },
+    transport::TransportProtocol,
+};
 use rama::service::service_fn;
+use rama::tcp::{
+    fingerprint::TcpFingerprint,
+    userspace::{
+        Handshake, Layout, Policy, Role, Stack,
+        capture::{PacketShape, Trace},
+    },
+};
 use rama::tls::boring::client::TlsConnector;
 use rama::tls::boring::client::profile::compiler::ConnectionProfileCompiler;
 use rama::tls::boring::server::TlsAcceptorLayer;
@@ -35,11 +49,15 @@ use rama::ua::profile::capture::joint::{
 };
 use rama::ua::profile::capture::observation::ProfileCapture;
 use rama::ua::profile::capture::tls::{TlsCapture, TlsCaptureLimits, TlsCaptureTransport};
+use rama::ua::profile::capture::transport::{
+    Opening, Provenance, Sender, TransportCapture, TransportKey,
+};
 use rama::ua::profile::evidence::collector::ProfileEvidenceCollector;
 use rama::ua::profile::evidence::transaction::CaptureRunId;
 use rama::ua::profile::model::identity::{ConnectionContext, FetchContext, FlowKey, ProfileKey};
 use rama::ua::profile::model::runtime_hints::RequestInitiator;
 use rama::ua::profile::model::ua::UserAgentProfile;
+use rama::ua::profile::replay::connection::transport::{Applied, TcpConnector, WithTransport};
 use rama::ua::profile::selection::database::UserAgentDatabase;
 use rama::ua::{PlatformKind, UserAgent, UserAgentKind};
 use rama::{Layer, Service};
@@ -49,9 +67,10 @@ use std::fmt;
 use std::sync::Arc;
 #[cfg(feature = "ua-embed-profiles")]
 use std::sync::atomic::AtomicUsize;
-use tokio::io::duplex;
+use std::time::Duration;
 #[cfg(feature = "ua-embed-profiles")]
 use tokio::task::JoinSet;
+use tokio::{io::duplex, sync::oneshot, time::timeout};
 
 #[derive(Debug)]
 struct TestCase {
@@ -296,6 +315,7 @@ async fn test_ua_emulation() {
             &client_hello,
             &marked_early_frames(),
             &test_case.h2_headers_navigate,
+            None,
         );
         assert_eq!(profile.ua_kind, Some(test_case.ua_kind), "{description}");
         assert_eq!(profile.platform, test_case.ua_platform, "{description}");
@@ -339,6 +359,21 @@ async fn test_ua_emulation() {
             .unwrap();
 
         client.serve(req).await.expect(description);
+
+        let state = State {
+            expected,
+            description,
+        };
+        Box::pin(correlated_tls(
+            &test_case,
+            &user_agent,
+            &client_hello,
+            service_fn(move |req: Request| {
+                req.extensions().insert(state.clone());
+                server_svc_fn(req)
+            }),
+        ))
+        .await;
     }
 }
 
@@ -494,6 +529,185 @@ where
 
 use rama::net::test_utils::client::MockSocket;
 
+async fn correlated_tls(
+    test: &TestCase,
+    ua: &str,
+    hello: &ClientHello,
+    svc: impl Service<Request, Output = Response, Error = Infallible> + Clone,
+) {
+    const OPTIONS: &[u8] = &[2, 4, 5, 180, 1, 3, 3, 5, 1, 1, 4, 2];
+    let shape = |hop_limit| PacketShape {
+        ip: IpProfile {
+            hop_limit,
+            ..IpProfile::new(Family::V4)
+        },
+        options: Layout::replay(&[1, 1, 1, 1]).unwrap(),
+    };
+    let row = TransportCapture {
+        key: TransportKey {
+            os: test.ua_platform.unwrap().as_str().into(),
+            release: "test".into(),
+            build: "test".into(),
+            sender: Sender::Client,
+            family: Family::V4,
+            protocol: TransportProtocol::Tcp,
+            scenario: "h2".into(),
+            path_class: "direct".into(),
+            provenance: Provenance::Synthetic,
+        },
+        name: "test-h2".into(),
+        ip: IpProfile {
+            header: Header::V4 {
+                dont_fragment: true,
+                generate_id: true,
+            },
+            hop_limit: 53,
+            traffic_class: Default::default(),
+        },
+        trace: Some(Box::new(Trace {
+            ack: shape(51),
+            data: shape(50),
+            retry: shape(49),
+            close: shape(48),
+            queued_window: 2047,
+            empty_window: 2048,
+            opening_retry: Duration::from_secs(2),
+            data_retry: Duration::from_secs(4),
+            ack_delay: Duration::from_millis(32),
+            timestamp_tick: None,
+        })),
+        opening: Opening::Tcp {
+            options: Layout::replay(OPTIONS).unwrap(),
+            window: 53760,
+            ecn: false,
+        },
+    };
+    let profile = captured_profile(
+        ua,
+        hello,
+        &marked_early_frames(),
+        &test.h2_headers_navigate,
+        Some(&row),
+    );
+    let database: UserAgentDatabase = [profile].into_iter().collect();
+    let expected = TcpFingerprint::from_profile(&row.tcp_policy().unwrap(), Role::Active).unwrap();
+    let link = || linked_pair(32.try_into().unwrap(), 1500.try_into().unwrap());
+    let (a, mut outgoing) = link();
+    let (mut incoming, b) = link();
+    let mut to_client = outgoing.create_sender().unwrap();
+    let mut to_server = incoming.create_sender().unwrap();
+    let (sent, first) = oneshot::channel();
+    let (data, hello_packet) = oneshot::channel();
+    let forward = tokio::spawn(async move {
+        let mut bytes = [0; 1500];
+        let mut sent = Some(sent);
+        let mut data = Some(data);
+        while let Ok(packet) = outgoing.recv(&mut bytes).await {
+            let wire = &bytes[..packet.len];
+            if let Some(sent) = sent.take() {
+                sent.send(wire.to_vec()).unwrap();
+            }
+            if wire.len() > 20 + usize::from(wire[32] >> 4) * 4
+                && let Some(data) = data.take()
+            {
+                data.send(wire.to_vec()).unwrap();
+            }
+            to_server.send(wire).await.unwrap();
+        }
+    });
+    let reverse = tokio::spawn(async move {
+        let mut bytes = [0; 1500];
+        while let Ok(packet) = incoming.recv(&mut bytes).await {
+            to_client.send(&bytes[..packet.len]).await.unwrap();
+        }
+    });
+    let (stack, cd) = Stack::new(a, Policy::default()).unwrap();
+    let (peer, sd) = Stack::new(b, Policy::default()).unwrap();
+    let dst = ([192, 0, 2, 2], 443).into();
+    let mut listener = peer.listen(dst, None).unwrap();
+    let run = async move {
+        let origin = async {
+            let stream = listener.accept().await.unwrap();
+            let wire = first.await.unwrap();
+            assert_eq!(wire[0], 0x45);
+            assert_eq!(&wire[6..10], &[0x40, 0, 53, 6]);
+            assert_eq!(&wire[32..36], &[0x80, 2, 0xd2, 0]);
+            assert_eq!(&wire[40..], OPTIONS);
+            let syn = &Handshake::extract(&stream).unwrap().peer;
+            assert_eq!(syn.header.window, 53760);
+            assert_eq!(
+                TcpFingerprint::compute_from_observation(syn).unwrap(),
+                expected
+            );
+            let mut http = HttpServer::auto(WeakScope::detached());
+            http.h2_mut().set_observe_early_frames(true);
+            TlsAcceptorLayer::new(TlsServerConfig::default_http().unwrap())
+                .with_store_client_hello(true)
+                .into_layer(http.service(svc))
+                .serve(stream)
+                .await
+                .unwrap();
+        };
+        let request = async {
+            let tcp = TcpConnector::new(stack, ([192, 0, 2, 1], 0).into(), 1500);
+            let client = ProfileEmulateLayer::new(Arc::new(database)).into_layer(service_fn(
+                move |req: Request| {
+                    let tcp = tcp.clone();
+                    let key = row.key.clone();
+                    async move {
+                        req.extensions().insert(ConnectorTarget::Socket(dst.into()));
+                        let config =
+                            TlsClientConfig::new().with_server_verify(ServerVerifyMode::Disable);
+                        config.write_to(req.extensions());
+                        let connector = HttpConnectorLayer::<Body>::default().into_layer(
+                            ProfileEmulateHttpConnectModifier::new(RequestVersionAdapter::new(
+                                TlsConnector::secure(tcp),
+                            ))
+                            .with_connection_compiler(WithTransport {
+                                inner: ConnectionProfileCompiler::new(config),
+                                transport: key,
+                            }),
+                        );
+                        let EstablishedClientConnection { input, conn } =
+                            connector.serve(req).await.unwrap();
+                        assert!(conn.extensions().contains::<Applied>());
+                        input.extensions().insert(Egress(conn.extensions().clone()));
+                        Ok::<_, Infallible>(
+                            ProfileEmulateHttpRequestModifierLayer
+                                .layer(conn)
+                                .serve(input)
+                                .await
+                                .unwrap(),
+                        )
+                    }
+                },
+            ));
+            let req = Request::builder()
+                .uri(test.uri)
+                .header("te", "trailers")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(client.serve(req).await.unwrap().status(), 200);
+        };
+        // Drive both queues only for this exchange. The two relay links
+        // have independent EOFs and no further requests to drain.
+        tokio::select! {
+            result = cd.run() => panic!("client driver ended early {result:?}"),
+            result = sd.run() => panic!("server driver ended early {result:?}"),
+            _ = async { tokio::join!(origin, request); } => {}
+        }
+    };
+    timeout(Duration::from_secs(10), Box::pin(run))
+        .await
+        .unwrap();
+    let hello = hello_packet.await.unwrap();
+    assert_eq!(hello[8], 50);
+    assert_eq!(&hello[40..44], &[1, 1, 1, 1]);
+    assert_eq!(hello[44], 22); // TLS handshake record
+    forward.abort();
+    reverse.abort();
+}
+
 /// A profile recorded with one TLS connection carrying `early` and a navigation under
 /// each TCP HTTP version, the HTTP/2 one with `h2_headers`.
 fn captured_profile(
@@ -501,6 +715,7 @@ fn captured_profile(
     hello: &ClientHello,
     early: &EarlyFrameCapture,
     h2_headers: &HeaderMap,
+    transport: Option<&TransportCapture>,
 ) -> UserAgentProfile {
     const DAY: u32 = 1;
     let key = ProfileKey::from_user_agent(&UserAgent::new(user_agent.to_owned()));
@@ -527,7 +742,7 @@ fn captured_profile(
     };
     let tls_limits = TlsCaptureLimits::default();
     let h2_limits = H2CaptureLimits::default();
-    let connection = vec![
+    let mut connection = vec![
         CapturedSlot {
             kind: CapturedSlotKind::TcpTls,
             value: TlsCapture::capture(
@@ -548,6 +763,9 @@ fn captured_profile(
                 .unwrap(),
         },
     ];
+    if let Some(t) = transport {
+        connection.push(t.slot(2048).unwrap());
+    }
     collector
         .observe(DAY, &capture(None, CaptureLevel::Connection, connection))
         .unwrap();

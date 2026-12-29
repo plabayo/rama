@@ -7,7 +7,7 @@ use rama_core::{Service, extensions::Extensions, graceful::WeakScope, rt::spawn}
 use rama_http_core::h3::{
     client as h3_client, connection::Config, server as h3_server, transport::Connection as _,
 };
-use rama_http_types::{Body, Request, Response};
+use rama_http_types::{Body, HeaderMap, Request, Response};
 use rama_net::{
     Protocol,
     address::{Host, HostWithPort, SocketAddress},
@@ -58,6 +58,7 @@ mod derived;
 mod preserve;
 mod providers;
 mod selection;
+mod transport;
 mod wire;
 
 /// What a connection would be established with, read before any endpoint is used.
@@ -181,6 +182,10 @@ impl Fixture {
 }
 
 async fn request(transport: Http3Transport) {
+    request_with_headers(transport, Default::default()).await;
+}
+
+async fn request_with_headers(transport: Http3Transport, headers: HeaderMap) {
     let connection = transport.connection.clone();
     let (mut sender, driver) = h3_client::handshake::<Body, _>(
         transport.connection,
@@ -189,15 +194,12 @@ async fn request(transport: Http3Transport) {
     )
     .unwrap();
     spawn(driver.run());
-    let response = sender
-        .send_request(
-            Request::builder()
-                .uri("https://localhost/profile-template")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut req = Request::builder()
+        .uri("https://localhost/profile-template")
+        .body(Body::empty())
         .unwrap();
+    *req.headers_mut() = headers;
+    let response = sender.send_request(req).await.unwrap();
     assert_eq!(response.status(), 200);
     connection.close(VarInt::from_u32(0), b"request complete");
 }

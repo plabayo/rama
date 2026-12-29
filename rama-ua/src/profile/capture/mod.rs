@@ -17,6 +17,8 @@ pub mod http2;
 
 pub mod http3;
 
+pub mod transport;
+
 pub mod quic;
 #[cfg(feature = "tls")]
 pub mod tls;

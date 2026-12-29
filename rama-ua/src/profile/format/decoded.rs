@@ -19,6 +19,7 @@ use crate::profile::capture::{
     pseudo_headers::PseudoHeaderCapture,
     quic::{QuicFlightCapture, QuicFlightCaptureLimits},
     runtime::RuntimeProfileCapture,
+    transport::TransportCapture,
 };
 
 /// Bounds applied before and during decoding of one canonical value.
@@ -81,6 +82,7 @@ pub enum DecodedCapture<'a> {
     // Runtime metadata is substantially larger than the wire capture variants.
     Runtime(Box<RuntimeProfileCapture>),
     Quic(QuicFlightCapture),
+    Transport(TransportCapture),
     Joint(JointCapture),
     #[cfg(feature = "tls")]
     Tls(TlsCapture),
@@ -120,6 +122,9 @@ impl<'a> DecodedCapture<'a> {
             CanonicalDomain::RuntimeMetadata => Self::Runtime(Box::new(
                 RuntimeProfileCapture::from_canonical(value, limits.bytes)?,
             )),
+            CanonicalDomain::Transport => {
+                Self::Transport(TransportCapture::from_canonical(value, limits.bytes)?)
+            }
             CanonicalDomain::QuicFlight => {
                 Self::Quic(QuicFlightCapture::from_canonical(value, limits.quic)?)
             }

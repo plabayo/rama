@@ -62,6 +62,7 @@ pub(crate) struct RequestShapeCache {
     decoded: OnceLock<DecodedRequests>,
     cookie_layouts: OnceLock<[CookieLayoutEvidence; 2]>,
     flow_versions: OnceLock<FlowVersions>,
+    transport: OnceLock<bool>,
     #[cfg(feature = "tls")]
     connection_modes: OnceLock<ConnectionModes>,
     #[cfg(feature = "tls")]
@@ -514,6 +515,15 @@ pub(super) struct DecodedRequestShape {
 }
 
 impl RequestShapeCache {
+    pub(super) fn has_transport(&self, profile: &AnalyzedProfile) -> bool {
+        *self.transport.get_or_init(|| {
+            profile
+                .scopes
+                .iter()
+                .any(|scope| scope.observations.domain == CanonicalDomain::Transport)
+        })
+    }
+
     #[cfg(feature = "tls")]
     /// Borrow the retained evidence for ordinary offers.
     pub(super) fn ordinary_evidence(&self, analysis: &AnalyzedProfile) -> &OrdinaryEvidence {
@@ -534,7 +544,7 @@ impl RequestShapeCache {
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (analysis, index);
+            let _ = (self, analysis, index);
             ConnectionShape {
                 ordinary: true,
                 paired: false,
@@ -571,7 +581,7 @@ impl RequestShapeCache {
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (analysis, index);
+            let _ = (self, analysis, index);
             false
         }
     }
@@ -584,7 +594,7 @@ impl RequestShapeCache {
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (analysis, index);
+            let _ = (self, analysis, index);
             false
         }
     }
@@ -607,7 +617,7 @@ impl RequestShapeCache {
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (analysis, index, variant);
+            let _ = (self, analysis, index, variant);
             false
         }
     }

@@ -404,6 +404,7 @@ pub(in crate::profile) fn analyze_capture_bucket_preserving(
             | CanonicalDomain::H2
             | CanonicalDomain::PseudoHeaders
             | CanonicalDomain::RuntimeMetadata
+            | CanonicalDomain::Transport
             | CanonicalDomain::QuicFlight
             | CanonicalDomain::H3Bootstrap
             | CanonicalDomain::H3Sequence
