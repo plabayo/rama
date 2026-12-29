@@ -37,6 +37,6 @@ mod time;
 mod value;
 
 pub use docs::{Binding, Documentation, Example, Reference};
-pub use library::{Library, RegistrationError};
+pub use library::{CompileError, Library, RegistrationError, SourceLocation};
 pub use program::{Declaration, Diagnostics, Program, Startup};
 pub use value::{Inline, Object, Prefix, Text, Type};

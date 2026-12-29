@@ -1,5 +1,8 @@
 //! generic client net logic
 
+mod observation;
+pub use observation::{AttemptEvent, observe_attempt};
+
 mod attempt;
 #[doc(inline)]
 pub use attempt::{ConnectionAttempt, ConnectionAttemptTransfer, ConnectionPolicyScope};

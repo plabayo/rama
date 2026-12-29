@@ -5,7 +5,7 @@
 use crate::Reference;
 use std::collections::BTreeMap;
 
-fn tokens(source: &str) -> (Vec<&str>, bool) {
+pub(crate) fn tokens(source: &str) -> (Vec<&str>, bool) {
     let mut result = Vec::new();
     let mut rest = source;
     while !rest.is_empty() {
