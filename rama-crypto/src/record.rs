@@ -4,6 +4,8 @@
 
 use rama_core::error::{BoxError, ErrorContext as _};
 
+pub mod storage;
+
 const VERSION: &[u8] = b"rama-record-v1";
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
