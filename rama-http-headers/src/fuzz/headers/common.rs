@@ -46,7 +46,8 @@ pub(super) const HEADERS: &[ValuesExercise] = &[
             rama_http_types::mime::APPLICATION_JSON,
         ];
         if let Some(index) = h.preferred_index(&offers) {
-            assert_eq!(h.preferred_index(&offers[index..=index]), Some(0));
+            let selected = offers.get(index..=index).unwrap_or_default();
+            assert_eq!(h.preferred_index(selected), Some(0));
         }
         for qv in h.0.iter() {
             quality_value(qv);

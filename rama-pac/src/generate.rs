@@ -212,13 +212,13 @@ fn write_network(out: &mut String, network: IpNet, directives: &PacDirectives) {
     let bits = usize::from(network.prefix_len());
     let digits = bits / 4;
     if digits == literal.len() {
-        let _ = write!(out, "    if (ip === \"{literal}\"");
+        let _written = write!(out, "    if (ip === \"{literal}\"");
     } else {
-        let _ = write!(out, "    if (ip.length === {}", literal.len());
+        let _written = write!(out, "    if (ip.length === {}", literal.len());
         if digits > 0 {
-            let _ = write!(out, " && ip.indexOf(\"{}\") === 0", &literal[..digits]);
+            let _written = write!(out, " && ip.indexOf(\"{}\") === 0", &literal[..digits]);
         }
-        if bits % 4 != 0 {
+        if !bits.is_multiple_of(4) {
             let shift = 4 - bits % 4;
             let value = literal.as_bytes()[digits];
             let nibble = if value <= b'9' {
@@ -226,14 +226,14 @@ fn write_network(out: &mut String, network: IpNet, directives: &PacDirectives) {
             } else {
                 value - b'a' + 10
             };
-            let _ = write!(
+            let _written = write!(
                 out,
                 " && (parseInt(ip.charAt({digits}), 16) >> {shift}) === {}",
                 nibble >> shift
             );
         }
     }
-    let _ = writeln!(
+    let _written = writeln!(
         out,
         ") {{ return {}; }}",
         js_string(&directives.to_string())

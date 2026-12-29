@@ -100,12 +100,12 @@ fn specificity(range: &Mime, offer: &Mime) -> Option<(u8, usize)> {
     } else {
         return None;
     };
-    let mut count = 0;
+    let mut count = 0usize;
     for (name, value) in range.params() {
         if offer.get_param(name) != Some(value) {
             return None;
         }
-        count += 1;
+        count = count.saturating_add(1);
     }
     Some((rank, count))
 }

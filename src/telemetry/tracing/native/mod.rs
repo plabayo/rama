@@ -126,29 +126,15 @@ impl<S: Subscriber> Layer<S> for NativeLogLayer {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use linux::Sink;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::Sink;
-
-#[cfg(all(test, not(any(target_os = "linux", windows))))]
-struct Sink;
-
-#[cfg(all(test, not(any(target_os = "linux", windows))))]
-impl Sink {
-    fn new(_: &str) -> Self {
-        Self
-    }
-
-    fn emit(&mut self, _: Level, _: &str) -> bool {
-        false
-    }
-}
 
 #[cfg(test)]
 mod tests {
