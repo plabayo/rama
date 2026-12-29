@@ -2060,12 +2060,13 @@ mod tests {
         let pinned = builder().with_tls_support_using_rustls(TlsClientConfig::new());
         // Only the Boring adapter implements ECH from endpoint configuration.
         assert!(automatic.stage.quic_tls.unwrap().supports_ech());
-        #[cfg(any(feature = "ring", feature = "aws-lc"))]
-        assert!(!pinned.stage.quic_tls.as_ref().unwrap().supports_ech());
-        // Without a Rustls packet provider, an explicit choice must still
-        // reject HTTP/3 rather than falling back to the automatic backend.
-        #[cfg(not(any(feature = "ring", feature = "aws-lc")))]
-        assert!(pinned.stage.quic_tls.is_none());
+        // Feature unification can enable packet crypto in rama-quic alone.
+        // If it is unavailable, an explicit Rustls choice must fail closed.
+        let available = crate::quic::tls::rustls_tls_provider().is_ok();
+        assert_eq!(pinned.stage.quic_tls.is_some(), available);
+        if let Some(provider) = &pinned.stage.quic_tls {
+            assert!(!provider.supports_ech());
+        }
         let provider: Arc<dyn QuicClientConfigProvider> = Arc::new(BoringTlsProvider::new());
         let custom = pinned.with_quic_tls_provider(provider.clone());
         assert!(Arc::ptr_eq(&custom.stage.quic_tls.unwrap(), &provider));
