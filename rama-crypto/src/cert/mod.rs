@@ -408,7 +408,7 @@ impl CertificateAuthorityData {
         }
         validate_certificate_authority_key(&certificate_chain[0], &private_key)?;
         for (index, certificate) in certificate_chain.iter().enumerate() {
-            let (_, parsed) = x509_parser::parse_x509_certificate(certificate.as_ref())
+            let parsed = parse_certificate_der(certificate.as_ref())
                 .context("parse certificate authority chain")?;
             let is_ca = parsed
                 .basic_constraints()
@@ -426,7 +426,7 @@ impl CertificateAuthorityData {
                 ));
             }
             if let Some(parent) = certificate_chain.get(index + 1) {
-                let (_, parent) = x509_parser::parse_x509_certificate(parent.as_ref())
+                let parent = parse_certificate_der(parent.as_ref())
                     .context("parse parent certificate authority")?;
                 if parsed.issuer() != parent.subject() {
                     return Err(BoxError::from_static_str(
@@ -564,7 +564,7 @@ impl Clone for CertificateAuthorityData {
 /// This is the industry-standard TLS pin input, usually exchanged in the
 /// `sha256/<base64 digest>` format.
 pub fn spki_sha256(certificate: &CertificateDer<'_>) -> Result<[u8; 32], BoxError> {
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(certificate.as_ref())
+    let cert = parse_certificate_der(certificate.as_ref())
         .context("parse x509 certificate for spki digest")?;
     Ok(sha2::Sha256::digest(cert.public_key().raw).into())
 }

@@ -1,5 +1,8 @@
 //! BoringSSL-backed self-signed certificate generation (feature `boring`).
 
+#[path = "request.rs"]
+pub mod request;
+
 use super::{
     CanonicalIdentity, CertificateAuthorityData, CertificateKeyKind, CertificateSubject,
     CertificateValidity, GeneratedServerAuthConfig, LeafCertRequest, LeafCertUsage,
@@ -317,8 +320,25 @@ fn build_leaf_certificate(
 ) -> Result<(X509, PKey<Private>), BoxError> {
     validate_leaf_request(request, usage)?;
     let privkey = generate_certificate_key(request.config.key_kind)?;
+    let signing_key = issuer.map(|(_, key)| key).unwrap_or(&privkey);
+    let cert = build_leaf_with_key(
+        request,
+        issuer.map(|(cert, _)| cert.as_ref()),
+        usage,
+        &privkey,
+        signing_key,
+    )?;
+    Ok((cert, privkey))
+}
 
-    let inherited_organisation = issuer.and_then(|(ca_cert, _)| {
+fn build_leaf_with_key<T: rama_boring::pkey::HasPublic>(
+    request: &LeafCertRequest,
+    issuer: Option<&X509Ref>,
+    usage: LeafCertUsage,
+    public_key: &PKeyRef<T>,
+    signing_key: &PKeyRef<Private>,
+) -> Result<X509, BoxError> {
+    let inherited_organisation = issuer.and_then(|ca_cert| {
         ca_cert
             .subject_name()
             .entries_by_nid(Nid::ORGANIZATIONNAME)
@@ -326,7 +346,7 @@ fn build_leaf_certificate(
             .and_then(|entry| entry.data().to_string().ok())
     });
     let mut request = request.clone();
-    if let Some((ca_cert, _)) = issuer {
+    if let Some(ca_cert) = issuer {
         if request.config.subject.organisation_name.is_none() {
             request
                 .config
@@ -370,26 +390,23 @@ fn build_leaf_certificate(
     cert_builder
         .set_issuer_name(
             issuer
-                .map(|(ca_cert, _)| ca_cert.subject_name())
+                .map(|ca_cert| ca_cert.subject_name())
                 .unwrap_or_else(|| x509_name.as_ref()),
         )
         .context("x509 cert builder: set issuer name")?;
     cert_builder
-        .set_pubkey(&privkey)
+        .set_pubkey(public_key)
         .context("x509 cert builder: set pub key")?;
     cert_builder
         .set_subject_name(&x509_name)
         .context("x509 cert builder: set subject name")?;
-    cert_builder
-        .set_pubkey(&privkey)
-        .context("x509 cert builder: set public key using private key (ref)")?;
     let (not_before, not_after) = validity_times(request.config.validity)?;
     let not_before_ref = issuer
-        .map(|(ca_cert, _)| ca_cert.not_before())
+        .map(|ca_cert| ca_cert.not_before())
         .filter(|ca_not_before| not_before.as_ref() < *ca_not_before)
         .unwrap_or_else(|| not_before.as_ref());
     let not_after_ref = issuer
-        .map(|(ca_cert, _)| ca_cert.not_after())
+        .map(|ca_cert| ca_cert.not_after())
         .filter(|ca_not_after| not_after.as_ref() > *ca_not_after)
         .unwrap_or_else(|| not_after.as_ref());
     if not_before_ref >= not_after_ref {
@@ -414,7 +431,7 @@ fn build_leaf_certificate(
         .context("x509 cert builder: add basic constraints as x509 extension")?;
     let mut key_usage = KeyUsage::new();
     key_usage.critical().digital_signature();
-    if usage == LeafCertUsage::ServerAuth && privkey.id() == Id::RSA {
+    if usage == LeafCertUsage::ServerAuth && public_key.id() == Id::RSA {
         key_usage.key_encipherment();
     }
     cert_builder
@@ -456,7 +473,7 @@ fn build_leaf_certificate(
             }
         }
         let subject_alt_name = subject_alt_name
-            .build(&cert_builder.x509v3_context(issuer.map(|(cert, _)| cert.as_ref()), None))
+            .build(&cert_builder.x509v3_context(issuer, None))
             .context("x509 cert builder: build subject alt name")?;
 
         cert_builder
@@ -465,13 +482,13 @@ fn build_leaf_certificate(
     }
 
     let subject_key_identifier = SubjectKeyIdentifier::new()
-        .build(&cert_builder.x509v3_context(issuer.map(|(cert, _)| cert.as_ref()), None))
+        .build(&cert_builder.x509v3_context(issuer, None))
         .context("x509 cert builder: build subject key id")?;
     cert_builder
         .append_extension(subject_key_identifier.as_ref())
         .context("x509 cert builder: add subject key id x509 extension")?;
 
-    if let Some((ca_cert, _)) = issuer
+    if let Some(ca_cert) = issuer
         && ca_cert.subject_key_id().is_some()
     {
         let auth_key_identifier = AuthorityKeyIdentifier::new()
@@ -482,19 +499,16 @@ fn build_leaf_certificate(
         cert_builder
             .append_extension(auth_key_identifier.as_ref())
             .context("x509 cert builder: set auth key id extension")?;
-    } else if let Some((ca_cert, _)) = issuer {
+    } else if let Some(ca_cert) = issuer {
         let auth_key_identifier = aki_from_ca_pubkey_keyid(ca_cert)?;
         cert_builder
             .append_extension(auth_key_identifier.as_ref())
             .context("x509 cert builder: set derived auth key id extension")?;
     }
 
-    let signing_key = issuer.map(|(_, key)| key).unwrap_or(&privkey);
     sign_x509(&mut cert_builder, signing_key).context("x509 cert builder: sign cert")?;
 
-    let cert = cert_builder.build();
-
-    Ok((cert, privkey))
+    Ok(cert_builder.build())
 }
 
 /// Generate a self-signed certificate authority.
