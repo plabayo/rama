@@ -3,6 +3,8 @@
     reason = "macro-generated `#[allow]` attributes whose underlying lints fire only for some expansions"
 )]
 
+pub mod mount;
+
 use std::{
     any::Any,
     convert::Infallible,

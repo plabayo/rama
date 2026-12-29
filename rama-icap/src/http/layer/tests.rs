@@ -764,14 +764,16 @@ async fn http_connect_tunnel_carries_and_reuses_plain_icap() {
         HttpConnectProxyConnectorLayer::new().into_layer(
             HttpConnector::<_, ProxyRequestBody<Body>>::new(transport, WeakScope::detached()),
         );
-    let pool = LruDropPool::try_new(1, 2)
-        .unwrap()
-        .with_drop_connection_if_no_response(false);
-    let client = Arc::new(crate::client::Client::new(PooledConnector::new(
-        transport,
-        pool,
-        BasicConnIdentifier::new(),
-    )));
+    let client = Arc::new(
+        crate::client::Client::pooled(
+            transport,
+            1,
+            2,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
     let mut endpoint = ServiceEndpoint::new("icap://icap.test/scan").unwrap();
     endpoint.insert_connection_extension(ProxyRoute::Proxy(
         "http://proxy.test:8080".parse::<ProxyAddress>().unwrap(),
