@@ -186,7 +186,17 @@ pub trait QuicServerConfigProvider: fmt::Debug + Send + Sync {
 pub fn default_tls_provider() -> Result<Arc<dyn QuicClientConfigProvider>, TlsConfigError> {
     core::cfg_select! {
         feature = "boring" => Ok(Arc::new(BoringTlsProvider::new())),
-        all(feature = "rustls", any(feature = "aws-lc", feature = "ring")) => {
+        feature = "rustls" => rustls_tls_provider(),
+        _ => Err(TlsConfigError::BackendUnavailable),
+    }
+}
+
+/// Select Rustls explicitly, even when feature unification also enables BoringSSL.
+/// Return [TlsConfigError::BackendUnavailable] if no Rustls packet provider is built.
+#[cfg(feature = "rustls")]
+pub fn rustls_tls_provider() -> Result<Arc<dyn QuicClientConfigProvider>, TlsConfigError> {
+    core::cfg_select! {
+        any(feature = "aws-lc", feature = "ring") => {
             Ok(Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider())))
         }
         _ => Err(TlsConfigError::BackendUnavailable),
