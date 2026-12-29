@@ -1946,3 +1946,45 @@ async fn scoped_worker_dns_can_poll_timers() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn networks_match_literals_in_rule_order() {
+    use rama_net::address::{Domain, ip::ipnet::IpNet};
+    use rama_pac::{PacDirectives, PacGenerator};
+    let route = || "PROXY internal:8080".parse::<PacDirectives>().unwrap();
+    let script = PacGenerator::new()
+        .with_network(
+            PacDirectives::direct(),
+            "192.0.2.1".parse::<std::net::IpAddr>().unwrap(),
+        )
+        .with_network(route(), "192.0.2.0/25".parse::<IpNet>().unwrap())
+        .with_network(route(), "2001:db8::/33".parse::<IpNet>().unwrap())
+        .with_network(PacDirectives::direct(), "::/0".parse::<IpNet>().unwrap())
+        .with_route(route(), [Domain::from_static("example.org")])
+        .generate();
+    let resolver = crate::resolver_builder()
+        .build_static(script.as_str())
+        .unwrap();
+    for (host, matched) in [
+        ("192.0.2.1", false),
+        ("192.0.2.127", true),
+        ("192.0.2.128", false),
+        ("[2001:db8::1]", true),
+        ("[2001:db8:8000::]", false),
+        ("[::1]", false),
+        ("www.example.org", true),
+        ("unrelated.test", false),
+    ] {
+        let request = format!("http://{host}/");
+        let routes = resolver.find_proxy(&uri(&request)).await.unwrap();
+        assert_eq!(
+            routes.to_string(),
+            if matched {
+                "PROXY internal:8080"
+            } else {
+                "DIRECT"
+            },
+            "{host}"
+        );
+    }
+}

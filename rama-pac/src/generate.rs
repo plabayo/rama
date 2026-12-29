@@ -1,6 +1,6 @@
 //! Generate a PAC script from typed routing rules.
 
-use rama_net::address::Domain;
+use rama_net::address::{Domain, ip::ipnet::IpNet};
 
 use crate::{PacDirectives, PacScript};
 
@@ -24,6 +24,7 @@ struct Route {
 /// added without breaking the generated script's shape.
 #[derive(Debug, Clone)]
 enum RouteMatcher {
+    Network(IpNet),
     /// The listed domains, and optionally any subdomain of them.
     Domains {
         domains: Vec<Domain>,
@@ -86,6 +87,28 @@ impl PacGenerator {
         self.push_route(directives, domains, false)
     }
 
+    /// Match an IPv4 or IPv6 literal without resolving DNS names. Use
+    /// `IpNet::from(address)` for a single IP. Networks are normalized and
+    /// ordered like domain rules, so an earlier broad prefix wins.
+    #[must_use]
+    pub fn with_network(mut self, directives: PacDirectives, network: impl Into<IpNet>) -> Self {
+        self.set_network(directives, network);
+        self
+    }
+
+    /// See [Self::with_network].
+    pub fn set_network(
+        &mut self,
+        directives: PacDirectives,
+        network: impl Into<IpNet>,
+    ) -> &mut Self {
+        self.routes.push(Route {
+            directives,
+            matcher: RouteMatcher::Network(network.into()),
+        });
+        self
+    }
+
     fn push_route(
         &mut self,
         directives: PacDirectives,
@@ -145,8 +168,28 @@ impl PacGenerator {
              if (host.charCodeAt(host.length - 1) === 46) { host = host.slice(0, -1); }\n",
         );
 
+        if self
+            .routes
+            .iter()
+            .any(|r| matches!(r.matcher, RouteMatcher::Network(_)))
+        {
+            out.push_str(include_str!("network.js"));
+            out.push_str("    var ip = literalIP(host);\n");
+        }
+
         for (index, route) in self.routes.iter().enumerate() {
             match &route.matcher {
+                RouteMatcher::Network(net) => {
+                    let literal = match net.network() {
+                        std::net::IpAddr::V4(ip) => format!("{:08x}", u32::from(ip)),
+                        std::net::IpAddr::V6(ip) => format!("{:032x}", u128::from(ip)),
+                    };
+                    out.push_str(&format!(
+                        "    if (inNetwork(ip, \"{literal}\", {})) {{ return {}; }}\n",
+                        net.prefix_len(),
+                        js_string(&route.directives.to_string())
+                    ));
+                }
                 RouteMatcher::Domains {
                     domains,
                     subdomains,
