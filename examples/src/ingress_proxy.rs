@@ -57,10 +57,10 @@
 
 use clap::Parser;
 
-#[cfg(not(feature = "rustls"))]
+#[cfg(feature = "boring")]
 use rama::tls::boring::server::TlsAcceptorLayer;
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(feature = "boring")))]
 use rama::tls::rustls::server::TlsAcceptorLayer;
 
 use rama::{

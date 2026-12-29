@@ -17,19 +17,8 @@ use rama::{
         layer::alt_svc::AltSvcCache,
     },
     net::address::{HostWithPort, SocketAddress},
-    quic::{
-        Endpoint,
-        client::SharedQuicEndpoint,
-        tls::{BoringTlsProvider, default_tls_provider},
-    },
-    tls::{
-        boring::{
-            client::BoringClientConfigExt as _,
-            core::x509::{X509, store::X509StoreBuilder},
-        },
-        client::TlsClientConfig,
-        rustls::client::RustlsClientConfigExt as _,
-    },
+    quic::{Endpoint, client::SharedQuicEndpoint, tls::BoringTlsProvider},
+    tls::{client::TlsClientConfig, rustls::client::RustlsClientConfigExt as _},
 };
 use std::{
     fmt::Debug,
@@ -123,6 +112,11 @@ async fn check_policy(
 
 #[tokio::test]
 async fn boring_stream_policy_is_independent_of_rustls_quic() {
+    use rama::tls::boring::{
+        client::BoringClientConfigExt as _,
+        core::x509::{X509, store::X509StoreBuilder},
+    };
+
     let (auth, tls) = credentials();
     let (unrelated, _) = credentials();
     let mut store = X509StoreBuilder::new().unwrap();
@@ -153,7 +147,7 @@ async fn boring_stream_policy_is_independent_of_rustls_quic() {
         .with_default_dns_connector()
         .with_default_proxy_support()
         .with_tls_support_using_boringssl(tls)
-        .with_quic_tls_provider(default_tls_provider().unwrap())
+        .with_quic_tls_provider(rama::quic::tls::rustls_tls_provider().unwrap())
         .with_default_http_connector()
         .with_default_connection_pool()
         .with_alt_svc_cache(cache)

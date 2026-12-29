@@ -2046,12 +2046,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(
-        feature = "quic",
-        feature = "boring",
-        feature = "rustls",
-        any(feature = "ring", feature = "aws-lc")
-    ))]
+    #[cfg(all(feature = "quic", feature = "boring", feature = "rustls"))]
     #[tokio::test]
     async fn quic_follows_the_tls_stage_unless_overridden() {
         let builder = || {
@@ -2065,7 +2060,12 @@ mod tests {
         let pinned = builder().with_tls_support_using_rustls(TlsClientConfig::new());
         // Only the Boring adapter implements ECH from endpoint configuration.
         assert!(automatic.stage.quic_tls.unwrap().supports_ech());
+        #[cfg(any(feature = "ring", feature = "aws-lc"))]
         assert!(!pinned.stage.quic_tls.as_ref().unwrap().supports_ech());
+        // Without a Rustls packet provider, an explicit choice must still
+        // reject HTTP/3 rather than falling back to the automatic backend.
+        #[cfg(not(any(feature = "ring", feature = "aws-lc")))]
+        assert!(pinned.stage.quic_tls.is_none());
         let provider: Arc<dyn QuicClientConfigProvider> = Arc::new(BoringTlsProvider::new());
         let custom = pinned.with_quic_tls_provider(provider.clone());
         assert!(Arc::ptr_eq(&custom.stage.quic_tls.unwrap(), &provider));

@@ -819,6 +819,13 @@ jobs:
           for features in ring aws-lc ring,aws-lc rustls boring,rustls boring,ring boring,aws-lc boring,ring,aws-lc boring,rustls,ring boring,rustls,aws-lc rustls,ring,aws-lc boring,rustls,ring,aws-lc; do
             just rama-quic/qa-backend "$features"
           done
+      - name: HTTP/3 respects automatic and explicit TLS providers
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.backends == 'boring' && matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable' }}
+        run: >-
+          cargo test -p rama --locked --no-default-features --features http-full,boring,rustls,ring
+          --lib --test http-core --
+          http::client::builder::tests::quic_follows_the_tls_stage_unless_overridden
+          http_service::mixed_tls::
       # Independent steps keep collecting failures without combining backend features.
       - name: Isolated QUIC library tests and lints (boring)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.backends == 'boring' }}

@@ -9,12 +9,12 @@ async fn connector_egress_binds_the_relay_to_the_verified_host_and_target_port()
     use rama_net::{address::HostWithPort, client::ConnectRequest};
     use rama_quic::{
         client::{QuicConnector, SharedQuicEndpoint},
-        tls::default_tls_provider,
+        tls::rustls_tls_provider,
     };
     use rama_tls::client::ServerVerifyMode;
 
     let providers = [
-        default_tls_provider().unwrap(),
+        rustls_tls_provider().unwrap(),
         #[cfg(feature = "boring")]
         Arc::new(rama_quic::tls::BoringTlsProvider::new()),
     ];

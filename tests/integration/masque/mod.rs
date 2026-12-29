@@ -61,10 +61,7 @@ use rama::{
         Endpoint, MIN_UDP_PAYLOAD, ServerConfig, SocketCapacityError, TransportConfig,
         proto::VarInt,
         proxy::{InputWithQuicClientHello, PeekQuicClientHelloService, QuicMitmRelay, QuicRelay},
-        tls::{
-            BoringTlsProvider, QuicClientConfigProvider, TlsOptions, default_server_tls_provider,
-            default_tls_provider,
-        },
+        tls::{BoringTlsProvider, QuicClientConfigProvider, TlsOptions},
     },
     service::{BoxService, service_fn},
     tcp::{TcpStream, client::service::TcpConnector, server::TcpListener},
@@ -144,7 +141,7 @@ impl Carrier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuicTls {
     Boring,
-    /// The feature default: Rustls with every feature enabled.
+    #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
     Rustls,
 }
 
@@ -152,7 +149,8 @@ impl QuicTls {
     fn client(self) -> Arc<dyn QuicClientConfigProvider> {
         match self {
             Self::Boring => Arc::new(BoringTlsProvider::new()),
-            Self::Rustls => default_tls_provider().unwrap(),
+            #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
+            Self::Rustls => Arc::new(rama::quic::tls::RustlsTlsProvider::configured()),
         }
     }
 
@@ -163,10 +161,11 @@ impl QuicTls {
                 TlsOptions::default(),
                 &BoringTlsProvider::new(),
             ),
+            #[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
             Self::Rustls => ServerConfig::try_from_rama_tls_with_provider(
                 tls,
                 TlsOptions::default(),
-                default_server_tls_provider().unwrap().as_ref(),
+                &rama::quic::tls::RustlsTlsProvider::configured(),
             ),
         }
         .unwrap()
