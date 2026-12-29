@@ -457,11 +457,11 @@ roto = [
 ]
 default = ["std"]
 std = [
-    "dep:windows-sys",
     "dep:ahash",
     "dep:rama-json",
     "dep:tokio-util",
     "dep:tracing-subscriber",
+    "dep:windows-sys",
     "rama-core/std",
     "rama-json/std",
     "rama-icap?/std",
@@ -722,11 +722,11 @@ tokio = { workspace = true, features = ["macros", "io-std"], optional = true }
 tokio-util = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"], optional = true }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_EventLog", "Win32_Security"], optional = true }
-
 [target.'cfg(target_family = "unix")'.dependencies]
 rama-unix = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_EventLog", "Win32_Security"], optional = true }
 
 [build-dependencies]
 rustversion = { workspace = true }
