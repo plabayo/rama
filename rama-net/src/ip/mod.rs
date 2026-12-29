@@ -27,6 +27,12 @@ pub mod icmp;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod io;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod profile;
+
+mod traffic_class;
+pub use traffic_class::{Dscp, TrafficClass};
 
 mod protocol;
 pub use protocol::IpProtocol;

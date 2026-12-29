@@ -5,6 +5,7 @@ mod revision;
 #[cfg(feature = "tls")]
 pub use revision::{ConnectionCaptureKind, connection_capture_kind};
 
+use rama_net::transport::TransportProtocol;
 use rama_utils::octets::kib;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -28,6 +29,7 @@ use crate::profile::{
         pseudo_headers::PseudoHeaderCapture,
         quic::{QuicFlightCapture, QuicFlightCaptureLimits},
         runtime::RuntimeProfileCapture,
+        transport::{TransportCapture, TransportKey},
     },
     format::canonical::{
         CanonicalDomain, CanonicalReader, CanonicalValue, CanonicalWriter, HEADER_DOMAIN,
@@ -90,6 +92,8 @@ pub enum CapturedSlotKind {
     TlsOuter,
     /// Wire outer parameters when ECH carries a different effective parameter tuple.
     QuicOuterParameters,
+    /// A redacted TCP opening or UDP datagram observed on this connection.
+    Transport,
 }
 
 impl CapturedSlotKind {
@@ -115,6 +119,7 @@ impl CapturedSlotKind {
             Self::Http3Bootstrap => 12,
             Self::TlsOuter => 13,
             Self::QuicOuterParameters => 14,
+            Self::Transport => 15,
         }
     }
 
@@ -134,6 +139,7 @@ impl CapturedSlotKind {
             12 => Ok(Self::Http3Bootstrap),
             13 => Ok(Self::TlsOuter),
             14 => Ok(Self::QuicOuterParameters),
+            15 => Ok(Self::Transport),
             _ => Err(ProfileDataError::Unsupported("joint slot kind")),
         }
     }
@@ -148,6 +154,7 @@ impl CapturedSlotKind {
     fn namespace(self) -> Option<OrderNamespace> {
         match self {
             Self::Headers
+            | Self::Transport
             | Self::Http3Sequence
             | Self::Http3Bootstrap
             | Self::QuicFirstFlight
@@ -174,6 +181,11 @@ impl CapturedSlot {
     /// The same owned normalization is used by joint and individual buckets.
     pub fn structural(&self, maximum_bytes: usize) -> Result<CanonicalValue, ProfileDataError> {
         validate_slot(self, false, maximum_bytes)?;
+        if self.kind == CapturedSlotKind::Transport {
+            return TransportCapture::from_canonical(&self.value, maximum_bytes)?
+                .key
+                .structural(maximum_bytes);
+        }
         if self.kind == CapturedSlotKind::Http3Bootstrap {
             let limits = H3BootstrapLimits {
                 bytes: maximum_bytes,
@@ -316,6 +328,16 @@ fn validate_slot(
             maximum,
         );
     }
+    if slot.kind == CapturedSlotKind::Transport {
+        return slot.value.validate_content(
+            if structural {
+                CanonicalDomain::TransportStructure
+            } else {
+                CanonicalDomain::Transport
+            },
+            maximum,
+        );
+    }
     if slot.kind == CapturedSlotKind::QuicFirstFlight {
         return slot.value.validate_content(
             if structural {
@@ -401,11 +423,21 @@ fn encode_joint(
     let mut transport = None;
     for slot in &capture.slots {
         let current = match slot.kind {
+            CapturedSlotKind::Transport => {
+                let key = if structural {
+                    TransportKey::from_structure(&slot.value, limits.value_bytes)?
+                } else {
+                    TransportCapture::from_canonical(&slot.value, limits.value_bytes)?.key
+                };
+                Some(key.protocol)
+            }
             CapturedSlotKind::Headers
             | CapturedSlotKind::TlsOuter
             | CapturedSlotKind::PseudoHeaders
             | CapturedSlotKind::RuntimeMetadata => None,
-            CapturedSlotKind::TcpTls | CapturedSlotKind::Http2EarlyFrames => Some(0),
+            CapturedSlotKind::TcpTls | CapturedSlotKind::Http2EarlyFrames => {
+                Some(TransportProtocol::Tcp)
+            }
             CapturedSlotKind::Http3Sequence
             | CapturedSlotKind::Http3Bootstrap
             | CapturedSlotKind::QuicFirstFlight
@@ -413,7 +445,7 @@ fn encode_joint(
             | CapturedSlotKind::QuicParameters
             | CapturedSlotKind::QuicOuterParameters
             | CapturedSlotKind::Http3Settings
-            | CapturedSlotKind::QuicVersions => Some(1),
+            | CapturedSlotKind::QuicVersions => Some(TransportProtocol::Udp),
         };
         if let Some(current) = current {
             if transport.is_some_and(|previous| previous != current) {
@@ -562,7 +594,7 @@ fn decode_joint(
 
 /// Visit the slot tags and value bytes of a trusted joint capture without decoding TLS.
 #[cfg(feature = "embed-profiles")]
-fn for_each_joint_slot<'a>(
+pub(in crate::profile) fn for_each_joint_slot<'a>(
     value: &'a CanonicalValue,
     mut visit: impl FnMut(u16, &'a [u8]),
 ) -> Result<(), ProfileDataError> {
@@ -575,16 +607,6 @@ fn for_each_joint_slot<'a>(
         visit(tag, reader.bytes(limits.value_bytes)?);
     }
     reader.finish()
-}
-
-/// Inspect the slot tags of an already validated tuple without requiring TLS support.
-#[cfg(feature = "embed-profiles")]
-pub(in crate::profile) fn has_ech_outer(value: &CanonicalValue) -> Result<bool, ProfileDataError> {
-    let mut paired = false;
-    for_each_joint_slot(value, |tag, _bytes| {
-        paired |= tag == CapturedSlotKind::TlsOuter.tag();
-    })?;
-    Ok(paired)
 }
 
 /// The slot values of a trusted joint capture, sharing its buffer without decoding TLS.

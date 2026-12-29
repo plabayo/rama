@@ -1,4 +1,4 @@
-//! Inspect a peer's SYN while kernel TCP handles the connection.
+//! Inspect a peer's SYN or measure a controlled exchange with [Trace].
 //!
 //! On Linux, enable `rama_net::socket::tcp::set_tcp_save_syn` before the
 //! handshake and call `record_saved_syn` on the accepted stream. This associates the SYN
@@ -9,6 +9,9 @@
 //! [CaptureError::Truncated]. On loopback or virtual links, checksum offload
 //! can leave a complete SYN with a partial checksum. In that case
 //! [SavedSyn::checksum_verified] is false.
+
+mod trace;
+pub use trace::{PacketShape, Trace};
 
 use super::{
     Observation, Role,
@@ -97,21 +100,7 @@ fn decode(
     role: Role,
     allow_partial_checksum: bool,
 ) -> Result<SavedSyn, CaptureError> {
-    let payload = Dispatcher::default()
-        .dispatch_packet(packet, |protocol, input| match input {
-            Input::Packet { payload, .. } if protocol == IpProtocol::TCP => Some(payload),
-            _ => None,
-        })
-        .map_err(capture_error)?;
-    let (s, checksum_verified) =
-        match Segment::parse(packet.source(), packet.destination(), payload) {
-            Ok(segment) => (segment, true),
-            Err(super::wire::Error::Checksum) if allow_partial_checksum => (
-                Segment::parse_headers(payload).map_err(|_err| CaptureError::Invalid)?,
-                false,
-            ),
-            Err(_) => return Err(CaptureError::Invalid),
-        };
+    let (s, checksum_verified) = segment(packet, allow_partial_checksum)?;
     if !s.header.is_opening() || s.header.flags.contains(Flags::ACK) != (role == Role::Active) {
         return Err(CaptureError::Invalid);
     }
@@ -123,6 +112,28 @@ fn decode(
         observation,
         checksum_verified,
     })
+}
+
+fn segment(
+    packet: IpPacket<'_>,
+    allow_partial_checksum: bool,
+) -> Result<(Segment<'_>, bool), CaptureError> {
+    let payload = Dispatcher::default()
+        .dispatch_packet(packet, |protocol, input| match input {
+            Input::Packet { payload, .. } if protocol == IpProtocol::TCP => Some(payload),
+            _ => None,
+        })
+        .map_err(capture_error)?;
+    Ok(
+        match Segment::parse(packet.source(), packet.destination(), payload) {
+            Ok(segment) => (segment, true),
+            Err(super::wire::Error::Checksum) if allow_partial_checksum => (
+                Segment::parse_headers(payload).map_err(|_err| CaptureError::Invalid)?,
+                false,
+            ),
+            Err(_) => return Err(CaptureError::Invalid),
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]

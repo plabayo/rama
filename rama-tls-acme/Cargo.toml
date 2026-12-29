@@ -21,7 +21,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-roto = ["dep:rama-roto", "dep:rama-tls", "rama-http/roto"]
+roto = ["dep:rama-roto", "rama-http/roto"]
 
 [dependencies]
 arc-swap = { workspace = true }
@@ -35,7 +35,7 @@ rama-dns = { workspace = true }
 rama-http = { workspace = true }
 rama-net = { workspace = true, features = ["std"] }
 rama-roto = { workspace = true, optional = true }
-rama-tls = { workspace = true, optional = true }
+rama-tls = { workspace = true }
 rama-utils = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 serde = { workspace = true }

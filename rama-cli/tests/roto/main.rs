@@ -11,6 +11,7 @@ mod examples;
 mod handoff;
 mod limits;
 mod proxy;
+mod public;
 mod sockstat;
 mod startup;
 mod tls;

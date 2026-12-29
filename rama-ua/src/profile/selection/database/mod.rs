@@ -1,6 +1,12 @@
 mod index;
+pub mod transport;
 
-use std::{ptr, sync::Arc};
+#[cfg(feature = "embed-profiles")]
+use crate::profile::format::compiled::try_load_compiled_profiles;
+use std::{
+    ptr,
+    sync::{Arc, OnceLock},
+};
 
 use ahash::HashMap;
 use index::ProfileVersionIndex;
@@ -26,6 +32,7 @@ use crate::profile::{
 /// how often each was observed, and can be looked up by exact User-Agent header value.
 pub struct UserAgentDatabase {
     profiles: Vec<UserAgentProfile>,
+    transport: OnceLock<Result<Box<transport::TransportIndex>, transport::Error>>,
     request_shapes: Vec<Option<Arc<RequestShapeCache>>>,
     #[cfg(feature = "tls")]
     pub(crate) derived_evidence: Arc<DatabaseEvidence>,
@@ -34,6 +41,12 @@ pub struct UserAgentDatabase {
 }
 
 impl UserAgentDatabase {
+    /// Load a trusted compiled set produced by Rama's profile exporter.
+    #[cfg(feature = "embed-profiles")]
+    pub fn try_from_compiled(bytes: &[u8]) -> Result<Self, BoxError> {
+        Ok(Self::from_iter(try_load_compiled_profiles(bytes)?))
+    }
+
     /// Load the profiles embedded with the rama-ua crate.
     ///
     /// This function is only available if the `embed-profiles` feature is enabled.
@@ -150,6 +163,7 @@ impl UserAgentDatabase {
     /// Insert a new [`UserAgentProfile`] into the database,
     /// also indexing it by its User-Agent header value.
     pub fn insert(&mut self, profile: UserAgentProfile) {
+        self.transport.take();
         #[cfg(feature = "tls")]
         if let Some(analysis) = &profile.captured {
             Arc::make_mut(&mut self.derived_evidence).insert(Arc::clone(analysis));

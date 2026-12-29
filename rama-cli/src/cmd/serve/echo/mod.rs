@@ -2,6 +2,8 @@
 //! when using in HTTP(S) mode or else when using in udp/tcp/tls mode
 //! it simply echos the bytes back.
 
+use crate::utils::tls::{configure_server_ech_from_env, service_tls_config};
+use rama::tls::acme::Identity;
 use std::sync::Arc;
 
 use clap::{
@@ -26,7 +28,6 @@ use tokio::sync::mpsc::Sender;
 use crate::utils::{
     connection::ConnectionGraceArgs,
     http3::{Http3Args, Http3Endpoints, HttpListeners, OBSERVATION_LIMITS},
-    tls::try_new_server_config,
 };
 
 #[derive(Debug, Clone, Args)]
@@ -141,6 +142,7 @@ pub async fn run(
     scope: WeakScope,
     etx: Sender<BoxError>,
     http3_endpoints: Http3Endpoints,
+    identity: Option<Identity>,
     cfg: Listener<Echo>,
 ) -> Result<(), BoxError> {
     let secure = cfg.is_secure();
@@ -148,7 +150,8 @@ pub async fn run(
     let mut maybe_tls_server_config = secure
         .then(|| {
             tracing::info!("create tls server config...");
-            try_new_server_config(
+            service_tls_config(
+                identity,
                 match &service {
                     Echo::Http { bind, .. } => Some(match bind.versions().tcp() {
                         Some(TcpHttpVersion::H1) => vec![ApplicationProtocol::HTTP_11],
@@ -165,7 +168,7 @@ pub async fn run(
         .transpose()?;
 
     let store_outer_client_hello = match maybe_tls_server_config.as_mut() {
-        Some(config) => crate::utils::tls::configure_server_ech_from_env(config, &scope)?,
+        Some(config) => configure_server_ech_from_env(config, &scope)?,
         None => false,
     };
 

@@ -30,7 +30,10 @@ use self::{
 };
 use crate::profile::{
     analysis::profile::{AnalyzedProfile, PROFILE_CLASSIFIER_REVISION},
-    capture::joint::has_ech_outer,
+    capture::{
+        joint::{CapturedSlotKind, for_each_joint_slot},
+        transport::has_trace,
+    },
     format::canonical::{CanonicalDomain, ProfileDataError},
     model::ua::UserAgentProfile,
 };
@@ -48,6 +51,8 @@ enum_builder! {
         TransportEch => 7,
         Templates => 8,
         TemplatesEch => 9,
+        TransportSlots => 10,
+        TransportTraces => 11,
     }
 }
 
@@ -81,7 +86,12 @@ pub fn encode_compiled_profiles(profiles: &[AnalyzedProfile]) -> Result<Vec<u8>,
     }
     let profiles: Vec<_> = profiles.iter().map(retained).collect();
     let mut output = frame(&compile_set(&profiles)?)?;
-    if has_paired_ech(&profiles)? {
+    let (transport, ech, traces) = slot_features(&profiles)?;
+    if traces {
+        output[MAGIC.len()] = u8::from(FormatVersion::TransportTraces);
+    } else if transport {
+        output[MAGIC.len()] = u8::from(FormatVersion::TransportSlots);
+    } else if ech {
         output[MAGIC.len()] = u8::from(FormatVersion::TemplatesEch);
     }
     // Ids not stored are recomputed at load, so export proves they come back exactly.
@@ -127,7 +137,7 @@ pub fn decode_compiled_profiles(bytes: &[u8]) -> Result<Vec<AnalyzedProfile>, Bo
     let version = FormatVersion::try_from(version).map_err(|_unknown| {
         let error = BoxError::from_static_str("unsupported compiled profile set format version")
             .context_field("version", version);
-        (u8::from(FormatVersion::Legacy)..=u8::from(FormatVersion::TemplatesEch))
+        (u8::from(FormatVersion::Legacy)..=u8::from(FormatVersion::TransportTraces))
             .fold(error, |error, supported| {
                 error.context_field("supported", supported)
             })
@@ -162,7 +172,10 @@ pub fn decode_compiled_profiles(bytes: &[u8]) -> Result<Vec<AnalyzedProfile>, Bo
                 .context("decode literal profile set")?
                 .into()
         }
-        FormatVersion::Templates | FormatVersion::TemplatesEch => {
+        FormatVersion::Templates
+        | FormatVersion::TemplatesEch
+        | FormatVersion::TransportSlots
+        | FormatVersion::TransportTraces => {
             postcard::from_bytes(&encoded).context("decode compiled profile set")?
         }
     };
@@ -178,32 +191,66 @@ pub fn decode_compiled_profiles(bytes: &[u8]) -> Result<Vec<AnalyzedProfile>, Bo
         return Err(ProfileDataError::Incomplete("compiled profile set profiles").into());
     }
     let profiles = load_set(set)?;
+    let (transport, ech, traces) = slot_features(&profiles)?;
+    if matches!(
+        version,
+        FormatVersion::TransportSlots | FormatVersion::TransportTraces
+    ) != transport
+        || matches!(version, FormatVersion::TransportTraces) != traces
+    {
+        return Err(ProfileDataError::Invalid("transport capture format version").into());
+    }
     // Readers of the baseline version do not know paired ECH slots.
     if matches!(
         version,
         FormatVersion::Legacy | FormatVersion::Transport | FormatVersion::Templates
-    ) && has_paired_ech(&profiles)?
+    ) && ech
     {
         return Err(ProfileDataError::Invalid("paired ECH slots in a baseline profile set").into());
     }
     Ok(profiles)
 }
 
-/// Whether any connection capture pairs an ECH inner with its wire outer.
-fn has_paired_ech(profiles: &[AnalyzedProfile]) -> Result<bool, ProfileDataError> {
-    for value in profiles
-        .iter()
-        .flat_map(|profile| &profile.scopes)
-        .filter(|scope| scope.observations.domain == CanonicalDomain::Joint)
-        .flat_map(|scope| &scope.observations.variants)
-        // Compact values are request captures, which never hold TLS slots.
-        .filter_map(|variant| variant.value.as_canonical())
-    {
-        if has_ech_outer(value)? {
-            return Ok(true);
+// Check the tags in one pass. Older sets have no explicit feature bits.
+fn slot_features(profiles: &[AnalyzedProfile]) -> Result<(bool, bool, bool), ProfileDataError> {
+    let mut traces = false;
+    let mut transport = false;
+    let mut ech = false;
+    for scope in profiles.iter().flat_map(|p| &p.scopes) {
+        match scope.observations.domain {
+            CanonicalDomain::Transport => {
+                transport = true;
+                traces |= scope
+                    .observations
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.value.as_canonical())
+                    .any(|v| has_trace(&v.bytes));
+            }
+            CanonicalDomain::Joint => {
+                // Compact values are request captures, with neither slot.
+                for value in scope
+                    .observations
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.value.as_canonical())
+                {
+                    for_each_joint_slot(value, |tag, bytes| {
+                        if tag == CapturedSlotKind::Transport.tag() {
+                            transport = true;
+                            traces |= has_trace(bytes);
+                        }
+                        ech |= tag == CapturedSlotKind::TlsOuter.tag();
+                    })?;
+                }
+            }
+            _ => (),
+        }
+        if traces && ech {
+            break;
         }
     }
-    Ok(false)
+    Ok((transport, ech, traces))
 }
 
 /// Decode a precompiled profile set into emulation profiles.

@@ -24,6 +24,7 @@ use crate::profile::{
                 InstalledConnectionProfile,
             },
             preparation::ConnectionPreparation,
+            transport::finish_transport,
         },
         request::{LoweredProfileItem, ProfilePreservationDifference, ProfilePreservationReport},
     },
@@ -224,6 +225,8 @@ where
                 .or_else(|| req.extensions().get_ref::<ConnectionSelection>())
                 .cloned()
                 .unwrap_or_else(|| admission.into_selection());
+            finish_transport(req.extensions(), conn.extensions(), &selection)
+                .map_err(|e| ConnectionError::local(e, ConnectionErrorKind::InvalidInput))?;
             conn.extensions().insert(selection);
             ProfileConnectionReuse::new(context, version, req.extensions())
                 .publish(conn.extensions());

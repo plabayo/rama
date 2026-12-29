@@ -6,7 +6,9 @@ use rama_core::{
     bytes::Buf,
     extensions::{Extension, ExtensionsRef},
 };
-use rama_net::ip::{ETHERNET_MTU, IpPacket};
+use rama_net::ip::{
+    ETHERNET_MTU, EcnCodepoint, IpPacket, TrafficClass, profile::Header as IpHeader,
+};
 use std::{net::SocketAddr, time::Duration};
 
 /// Exact option bytes, including alignment, EOL and padding.
@@ -67,6 +69,17 @@ impl Layout {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
+    }
+
+    /// Keep option order, alignment and advertised settings while erasing
+    /// timestamps and opaque values. Check replay support separately.
+    #[must_use]
+    pub fn shape(&self) -> Self {
+        let mut layout = Self::EMPTY;
+        for option in self.iter_options() {
+            layout.append_option_shape(option);
+        }
+        layout
     }
 
     // Appending validated slices. Rendering removes groups or replaces them
@@ -261,12 +274,15 @@ impl Offer {
 }
 
 /// IP fields and TCP option layout for a single packet class.
-/// Traffic class holds DSCP in the upper six bits. TCP owns ECN.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// TCP owns ECN negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PacketPolicy {
+    /// With a profile, IDs and labels are generated per flow. Literal
+    /// identification and flow_label must both be zero in that case.
+    pub ip_profile: Option<IpHeader>,
     pub options: Layout,
     pub hop_limit: u8,
-    pub traffic_class: u8,
+    pub traffic_class: TrafficClass,
     /// IPv4 Don't Fragment. Must be true while identification is fixed.
     pub df: bool,
     pub identification: u16,
@@ -276,9 +292,10 @@ pub struct PacketPolicy {
 impl Default for PacketPolicy {
     fn default() -> Self {
         Self {
+            ip_profile: None,
             options: Layout::EMPTY,
             hop_limit: 64,
-            traffic_class: 0,
+            traffic_class: TrafficClass::default(),
             df: true,
             identification: 0,
             flow_label: 0,
@@ -286,7 +303,7 @@ impl Default for PacketPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Controller {
     NewReno,
     Cubic,
@@ -294,8 +311,10 @@ pub enum Controller {
 
 /// Frozen connection settings. Construct with struct update syntax using
 /// [Self::default]. Admission calls [Self::validate] before emitting a packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Policy {
+    /// Initial retransmission timeout before RTT samples (RFC 6298 §2.1).
+    pub initial_rto: Duration,
     pub syn: PacketPolicy,
     pub syn_ack: PacketPolicy,
     pub data: PacketPolicy,
@@ -352,6 +371,7 @@ impl Default for Policy {
             ..Default::default()
         };
         Self {
+            initial_rto: Duration::from_secs(1),
             syn,
             syn_ack: syn,
             data: normal,
@@ -408,6 +428,10 @@ impl Policy {
                 u32::from(self.initial_window) <= self.receive_capacity,
             ),
             ("mtu", self.mtu >= 576),
+            (
+                "initial_rto",
+                (Duration::from_secs(1)..=Duration::from_secs(60)).contains(&self.initial_rto),
+            ),
             ("pacing", self.pacing <= Duration::from_secs(60)),
             (
                 "timestamp_tick",
@@ -430,6 +454,20 @@ impl Policy {
             (self.close, Flags::FIN | Flags::ACK),
             (self.reset, Flags::RST),
         ] {
+            match (self.syn.ip_profile, p.ip_profile) {
+                (
+                    Some(IpHeader::V4 { .. }),
+                    Some(IpHeader::V4 {
+                        dont_fragment: true,
+                        ..
+                    }),
+                ) => (),
+                (a, b) if a == b && !matches!(a, Some(IpHeader::V4 { .. })) => (),
+                _ => return Err(wire::Error::Policy("ip_profile")),
+            }
+            if p.ip_profile.is_some() && (p.identification != 0 || p.flow_label != 0) {
+                return Err(wire::Error::Policy("ip_profile"));
+            }
             if p.hop_limit == 0 {
                 return Err(wire::Error::Policy("hop_limit"));
             }
@@ -441,7 +479,7 @@ impl Policy {
             if p.flow_label > 0xfffff {
                 return Err(wire::Error::Policy("flow_label"));
             }
-            if p.traffic_class & 3 != 0 {
+            if p.traffic_class.ecn() != EcnCodepoint::NotEct {
                 return Err(wire::Error::Policy("traffic_class"));
             }
             Layout::new(f, p.options.bytes())?;

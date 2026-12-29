@@ -1,12 +1,18 @@
-use super::{Entry, Observation, Path, PathSummary, SendOptions, SocketOptions, Stack, wire};
+use super::{
+    Entry, Observation, Path, PathSummary, SendOptions, SocketOptions, Stack, profile::Bound, wire,
+};
 use crate::{
     DatagramCapabilities, DatagramError, DatagramMetadata, DatagramSender, DatagramSocket,
     SendDatagram, meta::validate_slots,
 };
-use rama_core::bytes::BufMut;
+use rama_core::{
+    bytes::BufMut,
+    extensions::{Extensions, ExtensionsRef},
+};
 use rama_net::{
     address::SocketAddress,
-    ip::{IpPacket, fragment::Fragmenter},
+    ip::{IpPacket, fragment::Fragmenter, profile::Header as IpHeader},
+    transport::replay::{Difference, Reason},
 };
 use std::{
     future::poll_fn,
@@ -16,8 +22,10 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[derive(Debug)]
+#[derive(Debug, ExtensionsRef)]
 pub struct Socket {
+    pub(super) extensions: Extensions,
+    pub(super) transport: Option<Bound>,
     pub(super) stack: Stack,
     pub(super) local: SocketAddr,
     pub(super) id: u64,
@@ -157,6 +165,7 @@ impl DatagramSocket for Socket {
             binding: self.id,
             id: state.generation,
             options: self.options,
+            transport: self.transport.clone(),
         }
     }
 
@@ -181,12 +190,14 @@ impl DatagramSocket for Socket {
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
-        self.stack.capabilities(self.options)
+        self.stack
+            .capabilities(self.options, self.transport.as_ref())
     }
 }
 
 #[derive(Debug)]
 pub struct Sender {
+    transport: Option<Bound>,
     stack: Stack,
     local: SocketAddr,
     binding: u64,
@@ -212,6 +223,14 @@ pub struct SendReport {
     pub size_clamped: bool,
     /// DF was forced for UDP fragments or to avoid IPv4 ID reuse.
     pub forced_df: bool,
+}
+
+fn profile_error(field: &'static str, reason: Reason) -> DatagramError {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        Difference::new("udp", field, reason),
+    )
+    .into()
 }
 
 fn invalid() -> DatagramError {
@@ -243,6 +262,9 @@ pub struct TransportOptions {
 /// validation are performed once, before entering the send queue.
 #[derive(Clone, Copy, Default)]
 struct Outgoing<'a> {
+    profile: Option<IpHeader>,
+    strict: bool,
+    generic: bool,
     ip_fragment: bool,
     bytes: &'a [u8],
     repeat: bool,
@@ -251,7 +273,7 @@ struct Outgoing<'a> {
 }
 
 impl TransportOptions {
-    fn write<'a>(self, payload: &[u8], storage: &'a mut [u8; 28]) -> &'a [u8] {
+    pub(crate) fn write<'a>(self, payload: &[u8], storage: &'a mut [u8; 28]) -> &'a [u8] {
         let mut out = &mut storage[..];
         if self.apc {
             out.put_slice(&[2, 6]);
@@ -293,22 +315,49 @@ impl Sender {
         if !self.options.udp_options {
             return Err(invalid());
         }
+        self.send_profile(datagram, ip, options, None, false).await
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "one pending send per sender waker"
+    )]
+    pub(super) async fn send_profile(
+        &mut self,
+        datagram: &SendDatagram<'_>,
+        ip: SendOptions,
+        options: TransportOptions,
+        profile: Option<IpHeader>,
+        strict: bool,
+    ) -> Result<SendReport, DatagramError> {
+        poll_fn(|cx| self.poll_profile::<false>(cx, datagram, ip, options, profile, strict)).await
+    }
+
+    fn poll_profile<const GENERIC: bool>(
+        &self,
+        cx: &Context<'_>,
+        datagram: &SendDatagram<'_>,
+        ip: SendOptions,
+        options: TransportOptions,
+        profile: Option<IpHeader>,
+        strict: bool,
+    ) -> Poll<Result<SendReport, DatagramError>> {
         let mut storage = [0; 28];
         let raw = Outgoing {
+            profile,
+            strict,
+            generic: GENERIC,
             ip_fragment: false,
             bytes: options.write(datagram.payload(), &mut storage),
             repeat: options.per_fragment,
             mrds: options.mrds,
             response: options.response,
         };
-        poll_fn(|cx| {
-            if options.fragment {
-                self.submit::<true, true>(cx, datagram, ip, raw, None)
-            } else {
-                self.submit::<false, true>(cx, datagram, ip, raw, None)
-            }
-        })
-        .await
+        if options.fragment {
+            self.submit::<true, true>(cx, datagram, ip, raw, None)
+        } else {
+            self.submit::<false, true>(cx, datagram, ip, raw, None)
+        }
     }
 
     /// Queue a datagram with typed overrides and raw RFC 9868 TLVs through EOL.
@@ -324,6 +373,9 @@ impl Sender {
             return Err(invalid());
         }
         let raw = Outgoing {
+            profile: None,
+            strict: false,
+            generic: false,
             ip_fragment: false,
             bytes: surplus,
             repeat: false,
@@ -385,7 +437,13 @@ impl Sender {
         reply: Option<&Observation>,
     ) -> Poll<Result<SendReport, DatagramError>> {
         let surplus = if EXTENDED { outgoing.bytes } else { &[] };
-        let mut capabilities = self.capabilities();
+        // Explicit profile sends validate the actual option length below.
+        // Generic senders advertise the worst case including alignment.
+        let mut capabilities = if outgoing.generic {
+            self.capabilities()
+        } else {
+            self.stack.capabilities(self.options, None)
+        };
         if FRAGMENT || outgoing.ip_fragment {
             // UDP FRAG splits before IP encoding. IP fragmentation still
             // requires the original datagram to fit the IP length field.
@@ -446,7 +504,7 @@ impl Sender {
             source: local,
             destination: peer,
             hop_limit: options.hop_limit.or(defaults.hop_limit).unwrap_or(64),
-            traffic_class: d.ecn().map_or(class, |ecn| (class & !3) | ecn.bits()),
+            traffic_class: d.ecn().map_or(class, |ecn| class.with_ecn(ecn)).bits(),
             ip: if local.is_ipv4() {
                 wire::IpFields::V4 {
                     dont_fragment: options
@@ -529,6 +587,38 @@ impl Sender {
                     .map_or(usize::MAX, |m| m as usize),
             );
 
+        // Generic transports use PayloadTooLarge for path MTU feedback.
+        if outgoing.strict && !outgoing.generic && packet_len > mtu {
+            return Poll::Ready(Err(profile_error("mtu", Reason::PathMtu)));
+        }
+        if let Some(profile) = outgoing.profile {
+            match profile {
+                IpHeader::V6 {
+                    generate_label: true,
+                } => {
+                    let flow_label = summary.and_then(|s| s.flow_label).unwrap_or_else(|| {
+                        let (hi, lo) = (self.stack.0.entropy)();
+                        ((u32::from(hi & 15) << 16) | u32::from(lo)).max(1)
+                    });
+                    header.ip = wire::IpFields::V6 { flow_label };
+                }
+                IpHeader::V4 {
+                    dont_fragment,
+                    generate_id,
+                } => {
+                    let identification = if dont_fragment && generate_id {
+                        (self.stack.0.entropy)().0.max(1)
+                    } else {
+                        0
+                    };
+                    header.ip = wire::IpFields::V4 {
+                        dont_fragment,
+                        identification,
+                    };
+                }
+                IpHeader::V6 { .. } => (),
+            }
+        }
         if FRAGMENT && packet_len > mtu {
             let limit = summary
                 .and_then(|p| p.mrds)
@@ -628,11 +718,18 @@ impl Sender {
             if let Some(id) = state.ids.reserve(
                 src,
                 peer.ip(),
-                options.identification.or(defaults.identification),
+                if outgoing.profile.is_some() {
+                    None
+                } else {
+                    options.identification.or(defaults.identification)
+                },
                 now,
             ) {
                 *identification = id;
             } else {
+                if outgoing.strict {
+                    return Poll::Ready(Err(profile_error("df", Reason::Endpoint)));
+                }
                 if split {
                     return Poll::Ready(Err(
                         io::Error::from(io::ErrorKind::AddrNotAvailable).into()
@@ -688,6 +785,14 @@ impl Sender {
         }
 
         let summary = binding.paths.touch_slot(slot, path, policy, now);
+        if outgoing.profile
+            == Some(IpHeader::V6 {
+                generate_label: true,
+            })
+            && let wire::IpFields::V6 { flow_label } = header.ip
+        {
+            summary.flow_label = Some(flow_label);
+        }
         summary.sent = summary.sent.saturating_add(1);
         summary.sent_bytes = summary.sent_bytes.saturating_add(payload.len() as u64);
         summary.quote = Some((quote, quoted_len as u32));
@@ -715,12 +820,25 @@ impl DatagramSender for Sender {
         cx: &mut Context<'_>,
         d: &SendDatagram<'_>,
     ) -> Poll<Result<(), DatagramError>> {
+        if let Some(binding) = &self.transport {
+            return self
+                .poll_profile::<true>(
+                    cx,
+                    d,
+                    self.options.send,
+                    binding.options,
+                    Some(binding.header),
+                    binding.strict,
+                )
+                .map_ok(|report| binding.feedback.record(report));
+        }
         self.submit::<false, false>(cx, d, SendOptions::default(), Outgoing::default(), None)
             .map_ok(|_| ())
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
-        self.stack.capabilities(self.options)
+        self.stack
+            .capabilities(self.options, self.transport.as_ref())
     }
 }
 
@@ -734,6 +852,7 @@ impl Clone for Sender {
             binding: self.binding,
             id: state.generation,
             options: self.options,
+            transport: self.transport.clone(),
         }
     }
 }

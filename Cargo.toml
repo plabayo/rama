@@ -18,6 +18,7 @@ resolver = "3"
 exclude = [
     # Uses workspace-only packet fixtures from rama-tcp and rama-udp.
     "/benches/transport_fingerprint.rs",
+    "/benches/transport_profiles.rs",
     "/docs/**",
     "!/docs/index.html",
     "/ffi/**",
@@ -792,6 +793,11 @@ incremental = false
 [profile.bench]
 codegen-units = 1
 incremental = false
+
+[[bench]]
+name = "transport_profiles"
+harness = false
+required-features = ["ua", "tcp", "udp"]
 
 [[bench]]
 name = "transport_fingerprint"

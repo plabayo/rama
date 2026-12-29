@@ -86,6 +86,7 @@ impl Serialize for CaptureView<'_> {
             DecodedCapture::Order(value) => value.serialize(serializer),
             DecodedCapture::Runtime(value) => value.serialize(serializer),
             DecodedCapture::Quic(value) => value.serialize(serializer),
+            DecodedCapture::Transport(value) => value.serialize(serializer),
             DecodedCapture::H3(value) => value.serialize(serializer),
             DecodedCapture::H3Bootstrap(value) => value.serialize(serializer),
             DecodedCapture::Joint(joint) => {

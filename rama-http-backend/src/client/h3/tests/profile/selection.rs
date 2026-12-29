@@ -4,10 +4,11 @@ use rama_quic_proto::{
     transport_parameters::TransportParameterId,
 };
 use rama_ua::profile::capture::order::ProtocolValue;
+use rama_ua::profile::capture::transport::TransportCapture;
 use rama_ua::profile::{
     capture::{
         CAPTURE_REVISION,
-        headers::{HeaderCapture, HeaderCapturePolicy},
+        headers::HeaderCapturePolicy,
         joint::{CaptureLevel, CapturedSlot, JointCapture, JointCaptureLimits},
         observation::ProfileCapture,
         order::{OrderCaptureLimits, OrderNamespace, OrderedProtocolCapture},
@@ -40,6 +41,16 @@ pub(super) fn selected(
     parameters: Option<&OrderedProtocolCapture>,
     flight: Option<&QuicFlightCapture>,
 ) -> (EmulationContext, ConnectionSelection) {
+    selected_transport(client, capture, parameters, flight, None)
+}
+
+pub(super) fn selected_transport(
+    client: &str,
+    capture: &TlsCapture,
+    parameters: Option<&OrderedProtocolCapture>,
+    flight: Option<&QuicFlightCapture>,
+    transport: Option<&TransportCapture>,
+) -> (EmulationContext, ConnectionSelection) {
     let flow = FlowKey::Http {
         version: Version::HTTP_3,
         method: "GET".parse().unwrap(),
@@ -47,7 +58,7 @@ pub(super) fn selected(
         fetch: None,
         connection: ConnectionContext::default(),
     };
-    let database = database(client, capture, None, parameters, flight);
+    let database = database_with_transport(client, capture, None, parameters, flight, transport);
     let selected = Arc::new(
         database
             .select(
@@ -87,6 +98,17 @@ pub(super) fn database(
     parameters: Option<&OrderedProtocolCapture>,
     flight: Option<&QuicFlightCapture>,
 ) -> UserAgentDatabase {
+    database_with_transport(client, capture, outer, parameters, flight, None)
+}
+
+fn database_with_transport(
+    client: &str,
+    capture: &TlsCapture,
+    outer: Option<&TlsCapture>,
+    parameters: Option<&OrderedProtocolCapture>,
+    flight: Option<&QuicFlightCapture>,
+    transport: Option<&TransportCapture>,
+) -> UserAgentDatabase {
     let flow = FlowKey::Http {
         version: Version::HTTP_3,
         method: "GET".parse().unwrap(),
@@ -95,10 +117,16 @@ pub(super) fn database(
         connection: ConnectionContext::default(),
     };
     let mut scopes = Vec::new();
+    let mut profile = ProfileKey::new(client);
+    let mut headers = HeaderMap::new();
+    if transport.is_some() {
+        profile.user_agent = Some("Fixture/1.0 (Linux)".into());
+        headers.insert("user-agent", "Fixture/1.0 (Linux)".parse().unwrap());
+    }
     for level in [CaptureLevel::Connection, CaptureLevel::Request] {
         let observation = ProfileCapture {
             revision: CAPTURE_REVISION,
-            profile: ProfileKey::new(client),
+            profile: profile.clone(),
             flow: (level == CaptureLevel::Request).then(|| flow.clone()),
             connection: ConnectionContext::default(),
             joint: JointCapture {
@@ -112,11 +140,15 @@ pub(super) fn database(
                         },
                         CapturedSlot {
                             kind: CapturedSlotKind::Http3Settings,
-                            value: OrderedProtocolCapture {
-                                completeness: ProfileCaptureCompleteness::Complete,
-                                namespace: OrderNamespace::Http3Setting,
-                                fields: Box::default(),
-                            }
+                            value: OrderedProtocolCapture::capture(
+                                ProfileCaptureCompleteness::Complete,
+                                OrderNamespace::Http3Setting,
+                                transport.into_iter().flat_map(|_| {
+                                    [(6, 64000u64.to_be_bytes()), (1, 0u64.to_be_bytes())]
+                                }),
+                                OrderCaptureLimits::default(),
+                            )
+                            .unwrap()
                             .canonical(OrderCaptureLimits::default())
                             .unwrap(),
                         },
@@ -168,17 +200,23 @@ pub(super) fn database(
                                 .unwrap(),
                         });
                     }
+                    if let Some(t) = transport {
+                        slots.push(t.slot(2048).unwrap());
+                    }
                     slots.into()
                 } else {
                     vec![CapturedSlot {
                         kind: CapturedSlotKind::Headers,
-                        value: HeaderCapture {
-                            completeness: ProfileCaptureCompleteness::Complete,
-                            version: Version::HTTP_3,
-                            fields: Box::default(),
-                        }
-                        .canonical(&HeaderCapturePolicy::default())
-                        .unwrap(),
+                        value: HeaderCapturePolicy::default()
+                            .capture(
+                                ProfileCaptureCompleteness::Complete,
+                                Version::HTTP_3,
+                                &headers,
+                                None,
+                            )
+                            .unwrap()
+                            .canonical(&HeaderCapturePolicy::default())
+                            .unwrap(),
                     }]
                     .into()
                 },
@@ -221,7 +259,7 @@ pub(super) fn database(
             .write_profile(ProfileArchiveEntry {
                 evidence: ProfileEvidence {
                     format_version: 1,
-                    profile: ProfileKey::new(client).canonical(65536).unwrap(),
+                    profile: profile.canonical(65536).unwrap(),
                     scopes: scopes.into(),
                 },
                 sampler_seed: [3; 32],

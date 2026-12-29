@@ -50,7 +50,10 @@ use crate::{
         selection::{
             DrawDomain, DrawKey, ProfileDraw, ProfileDrawContext, ProfileDrawError, ProfileSeed,
             capabilities::CapabilitySet,
-            database::{ProfileCandidateFilter, ProfileCapabilities, UserAgentDatabase},
+            database::{
+                ProfileCandidateFilter, ProfileCapabilities, UserAgentDatabase,
+                transport::Selection as TransportSelection,
+            },
         },
     },
 };
@@ -297,14 +300,16 @@ pub struct ProfileConnectionReuse {
     profile: ValueId,
     connection_pin: Option<ValueId>,
     caller_kept: CallerKept,
+    transport: Option<TransportSelection>,
     negotiated: Version,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProfileReuseKey {
     profile: ValueId,
     connection_pin: Option<ValueId>,
     caller_kept: CallerKept,
+    transport: Option<TransportSelection>,
 }
 
 /// Connection layers the caller kept for itself instead of emulating them.
@@ -1223,6 +1228,7 @@ impl ProfileConnectionReuse {
             profile: context.selected.profile_id(),
             connection_pin: context.pins.connection,
             caller_kept: CallerKept::of(input),
+            transport: TransportSelection::of(input).cloned(),
             negotiated,
         }
     }
@@ -1242,6 +1248,7 @@ impl ConnectionReusePolicy for ProfileConnectionReuse {
             profile: self.profile,
             connection_pin: self.connection_pin,
             caller_kept: self.caller_kept,
+            transport: self.transport.clone(),
         }))
     }
 
@@ -1253,7 +1260,39 @@ impl ConnectionReusePolicy for ProfileConnectionReuse {
             return None;
         }
 
+        // Pool lookup precedes compilation. Include the joint transport draw
+        // in both directions, even across databases with the same UA key.
+        let explicit = TransportSelection::of(input);
+        let transport = if context
+            .selected
+            .profile
+            .captured
+            .as_deref()
+            .is_some_and(|p| context.selected.request_shapes.has_transport(p))
+        {
+            let connection = context
+                .selected
+                .connection(
+                    &input
+                        .get_ref::<ConnectionContext>()
+                        .cloned()
+                        .unwrap_or_default(),
+                    context.seed,
+                    context.connection_key,
+                )
+                .ok()?;
+            let selected =
+                TransportSelection::from_connection(&context.selected, &connection).ok()?;
+            match explicit {
+                Some(choice) if choice.variant() != selected.variant() => return None,
+                Some(choice) => Some(choice.clone()),
+                None => Some(selected),
+            }
+        } else {
+            explicit.cloned()
+        };
         Some(ReuseKey::new(ProfileReuseKey {
+            transport,
             profile: context.selected.profile_id(),
             connection_pin: context.pins.connection,
             caller_kept: CallerKept::of(input),
@@ -2036,7 +2075,7 @@ fn prefer_exact_weights(weights: &mut [u64], exact: &[bool]) {
     }
 }
 
-fn analyzed_weight(weight: &AnalyzedOrderWeight) -> Result<u64, SelectionError> {
+pub(super) fn analyzed_weight(weight: &AnalyzedOrderWeight) -> Result<u64, SelectionError> {
     Ok(match weight {
         AnalyzedOrderWeight::Counted(weight) => analyzed_observation_weight(*weight),
         AnalyzedOrderWeight::Sample { observed, .. } => *observed as u64,

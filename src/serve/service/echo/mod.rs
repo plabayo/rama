@@ -78,15 +78,8 @@ use crate::{
     quic::{self, QuicConnectionInfo, proto::capture::QuicObservation},
 };
 
-core::cfg_select! {
-    feature = "boring" => {
-        use crate::tls::boring::server::TlsAcceptorLayer;
-    }
-    feature = "rustls" => {
-        use crate::tls::rustls::server::TlsAcceptorLayer;
-    }
-    _ => {}
-}
+#[cfg(any(feature = "boring", feature = "rustls"))]
+use super::tls_acceptor_layers;
 
 #[cfg(any(feature = "rustls", feature = "boring"))]
 use crate::{
@@ -440,7 +433,7 @@ where
                 .then_some(crate::tls::server::StoreOuterClientHelloLayer::new()),
             #[cfg(any(feature = "rustls", feature = "boring"))]
             self.tls_server_config
-                .map(|cfg| TlsAcceptorLayer::new(cfg).with_store_client_hello(true)),
+                .map(|cfg| tls_acceptor_layers(cfg, true)),
         );
 
         let http_transport_service = match self.http_version {

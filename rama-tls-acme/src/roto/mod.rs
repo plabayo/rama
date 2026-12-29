@@ -47,13 +47,33 @@ impl Config {
 }
 
 #[derive(Clone)]
-struct Binding {
+/// Roto certificate declaration shared between native and scripted listeners.
+pub struct Binding {
     dns: Option<Object<DnsProvider>>,
     config: Object<Config>,
     id: Option<Identity>,
 }
 
 impl Binding {
+    /// Prepare a managed identity without opening the store or contacting the CA.
+    pub fn managed(&self) -> Result<Arc<Managed>, BoxError> {
+        let identity = self
+            .id
+            .clone()
+            .ok_or_else(|| BoxError::from_static_str("invalid ACME identity"))?;
+        let issuer = self.config.issuer.clone();
+        let issuer = match &self.config.encryption {
+            Some(secret) => Storage::Encrypted(issuer.encrypted(&secret.0)?),
+            None => Storage::Plain(issuer),
+        };
+        Ok(Arc::new(Managed {
+            identity,
+            dns: self.dns.clone(),
+            tls: self.config.tls.clone(),
+            issuer,
+        }))
+    }
+
     fn new(
         config: Object<Config>,
         result: Result<Identity, BoxError>,
@@ -277,24 +297,13 @@ pub fn register(lib: &mut Library, base: PathBuf) -> Result<(), BoxError> {
         /// New handshakes fail until a valid certificate is available and after expiry.
         #[rust = "rama::tls::acme::Identity"]
         fn tls_managed(mut l, cert: Object<Binding>) {
-            if let Some(identity) = cert.id.clone() {
-                if l.extensions.get_ref::<Managed>().is_some() {
-                    errors.error_at("tls_managed", "listener already has a managed identity");
-                }
-                let issuer = cert.config.issuer.clone();
-                let issuer = match &cert.config.encryption {
-                    Some(secret) => issuer.encrypted(&secret.0).map(Storage::Encrypted),
-                    None => Ok(Storage::Plain(issuer)),
-                };
-                match issuer {
-                    Ok(issuer) => {
+            if l.extensions.get_ref::<Managed>().is_some() {
+                errors.error_at("tls_managed", "listener already has a managed identity");
+            } else {
+                match cert.managed() {
+                    Ok(managed) => {
                         let ext = l.extensions.fork();
-                        ext.insert_arc(Arc::new(Managed {
-                            identity,
-                            dns: cert.dns.clone(),
-                            tls: cert.config.tls.clone(),
-                            issuer,
-                        }));
+                        ext.insert_arc(managed);
                         l.make_mut().extensions = ext;
                     }
                     Err(err) => errors.error_at("tls_managed", err.to_string()),

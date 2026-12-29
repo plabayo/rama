@@ -100,7 +100,12 @@ here; see the cross-references at the bottom.
 Packet parsing and construction in [`src/ip/`](../src/ip/):
 
 * [rfc791.txt](./ip/rfc791.txt) — IPv4 headers, options and fragmentation.
-  Traffic class remains raw DSCP/ECN bits; identification is caller-owned.
+  Packet accessors preserve the raw octet. Identification is caller-owned.
+* [rfc2474.txt](./ip/rfc2474.txt) — [RFC Editor](https://www.rfc-editor.org/rfc/rfc2474.txt)
+  §3 defines the six-bit DSCP. [TrafficClass](../src/ip/traffic_class.rs)
+  combines it with [ECN](../../rama-udp/specifications/rfc3168.txt) (§5).
+  RFCs 3260 and 8436 update terminology and codepoint allocation.
+  See `every_codepoint_round_trips`.
 * [rfc6437.txt](./ip/rfc6437.txt) — [IPv6 Flow Label](https://www.rfc-editor.org/rfc/rfc6437.txt)
   §§2–3, obsoletes 3697 and updates 2205 and 2460. [Native transport keys](fingerprint/transport.md)
   exclude the label. The p0f signature records whether it was nonzero.

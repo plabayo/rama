@@ -1,9 +1,10 @@
 use super::{FingerprintError, ipv4, is_syn_ack, peer};
 use crate::userspace::{
-    Layout, Observation,
+    Layout, Observation, Policy, Role,
     wire::{Flags, OptionShape},
 };
 use rama_core::extensions::Extensions;
+use rama_net::ip::profile::Header;
 use std::fmt;
 
 /// Rama's tcp1 key. Equality and hashing use only the fields in the canonical text.
@@ -23,6 +24,36 @@ pub struct TcpFingerprint {
 }
 
 impl TcpFingerprint {
+    /// Expected opening key before path limits or peer negotiation. A
+    /// passive offer assumes a peer accepting all configured options.
+    pub fn from_profile(profile: &Policy, role: Role) -> Result<Self, FingerprintError> {
+        let (packet, mut flags) = match role {
+            Role::Active => (profile.syn, Flags::SYN),
+            Role::Passive => (profile.syn_ack, Flags::SYN | Flags::ACK),
+        };
+        if profile.ecn {
+            flags |= Flags::ECE;
+            if role == Role::Active {
+                flags |= Flags::CWR;
+            }
+        }
+        Ok(Self {
+            ipv4_df: match packet.ip_profile.ok_or(FingerprintError::MissingHeaders)? {
+                Header::V4 { dont_fragment, .. } => Some(dont_fragment),
+                Header::V6 { .. } => None,
+            },
+            flags: flags.bits(),
+            reserved: 0,
+            window: profile.initial_window,
+            options: packet.options,
+            unexpected_ack: false,
+            zero_ack: false,
+            unexpected_urgent: false,
+            unexpected_echo: false,
+            nonzero_padding: false,
+        })
+    }
+
     /// Compute from the peer's handshake or a saved SYN on this connection.
     pub fn compute(ext: &Extensions) -> Result<Self, FingerprintError> {
         Self::compute_from_observation(peer(ext)?)

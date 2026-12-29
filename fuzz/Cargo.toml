@@ -484,6 +484,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "transport_profiles"
+path = "fuzz_targets/transport_profiles.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 arbitrary = { workspace = true }
 libfuzzer-sys = { workspace = true, features = ["arbitrary-derive"] }

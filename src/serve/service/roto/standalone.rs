@@ -3,6 +3,11 @@
 use super::settings::{Discard, Echo, Files, IpService};
 use super::startup;
 use crate::serve::service::fs::FsServiceBuilder;
+#[cfg(all(feature = "acme", feature = "boring"))]
+use crate::tls::acme::{
+    proto::server::ChallengeType,
+    roto::{Binding, Managed},
+};
 use crate::utils::collections::smallvec::SmallVec;
 use crate::{
     error::{BoxError, BoxErrorExt as _},
@@ -182,6 +187,9 @@ macro_rules! service {
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Services {
+    /// Shared DNS-01 or TLS-ALPN-01 identity for secure echo, fp, ip and http_test servers.
+    #[cfg(all(feature = "acme", feature = "boring"))]
+    pub managed: Option<Arc<Managed>>,
     pub echo: Vec<Listener<startup::Echo>>,
     pub discard: Vec<Listener<startup::Discard>>,
     pub fs: Vec<Listener<FsServiceBuilder<()>>>,
@@ -289,6 +297,34 @@ pub(crate) fn register_standalone(
     base: PathBuf,
     listeners: ListenerSink,
 ) -> Result<(), BoxError> {
+    #[cfg(all(feature = "acme", feature = "boring"))]
+    {
+        let sink = listeners.clone();
+        let errors = lib.diagnostics();
+        lib.module("serve", "Standalone services.", |m| {
+            m.function(
+                "tls_managed(identity)",
+                "Share a DNS-01 or TLS-ALPN-01 certificate across secure echo, fp, ip and http_test services. For TLS-ALPN-01, public TCP port 443 for every name must reach a secure listener in this process.",
+                move |cert: Object<Binding>| match cert.managed() {
+                    Ok(managed) if !matches!(
+                        managed.identity.challenge_type(),
+                        ChallengeType::Dns01 | ChallengeType::TlsAlpn01
+                    ) => errors.error_at(
+                        "tls_managed",
+                        "standalone services require DNS-01 or TLS-ALPN-01",
+                    ),
+                    Ok(managed) => sink.push(|out| {
+                        if out.services.managed.is_some() {
+                            errors.error_at("tls_managed", "duplicate standalone identity");
+                        } else {
+                            out.services.managed = Some(managed);
+                        }
+                    }),
+                    Err(err) => errors.error_at("tls_managed", err.to_string()),
+                },
+            )
+        })?;
+    }
     let start = (Arc::new(base), listeners);
 
     service!(

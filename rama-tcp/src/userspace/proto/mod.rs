@@ -9,7 +9,9 @@ use super::{
     wire::{self, Flags, OptionKind, Segment},
 };
 use rama_core::bytes::Buf;
-use rama_net::ip::{EcnCodepoint, IpPacket, IpProtocol, dispatch::Input, icmp::IcmpErrorKind};
+use rama_net::ip::{
+    EcnCodepoint, IpPacket, IpProtocol, dispatch::Input, icmp::IcmpErrorKind, profile::Family,
+};
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
@@ -79,6 +81,8 @@ pub struct Connection {
     local: SocketAddr,
     peer: SocketAddr,
     policy: Policy,
+    // Flow-local generator state, independent of sequence numbers and clocks.
+    ip_seed: u32,
     pseudo: wire::PseudoHeader,
     pub(super) clock_bias: u32,
     role: Role,
@@ -143,7 +147,20 @@ impl Connection {
         role: Role,
         iss: u32,
     ) -> Result<Self, wire::Error> {
-        Self::with_policy(local, peer, CheckedPolicy::new(p)?, role, iss)
+        Self::with_ip_seed(local, peer, p, role, iss, 0)
+    }
+
+    /// Like [Self::new], with an independent IP generator seed. The stack
+    /// supplies fresh entropy. Use fixed values only in deterministic tests.
+    pub fn with_ip_seed(
+        local: SocketAddr,
+        peer: SocketAddr,
+        p: Policy,
+        role: Role,
+        iss: u32,
+        ip_seed: u32,
+    ) -> Result<Self, wire::Error> {
+        Self::with_policy(local, peer, CheckedPolicy::new(p)?, role, iss, ip_seed)
     }
 
     pub(super) fn with_policy(
@@ -152,9 +169,13 @@ impl Connection {
         policy: CheckedPolicy,
         role: Role,
         iss: u32,
+        ip_seed: u32,
     ) -> Result<Self, wire::Error> {
         let p = *policy.get();
-        if local == peer
+        if p.syn
+            .ip_profile
+            .is_some_and(|h| h.family() != Family::of(local.ip()))
+            || local == peer
             || local.is_ipv4() != peer.is_ipv4()
             || [local, peer].iter().any(|a| {
                 matches!(a,SocketAddr::V6(v) if v.scope_id()!=0 || v.flowinfo()!=0)
@@ -171,6 +192,7 @@ impl Connection {
             local,
             peer,
             policy: p,
+            ip_seed,
             pseudo: wire::PseudoHeader::new(local.ip(), peer.ip())?,
             clock_bias: 0,
             role,
@@ -196,7 +218,12 @@ impl Connection {
             sws: None,
             rx: Receive::default(),
             tx: VecDeque::new(),
-            recovery: Recovery::new(p.controller, if local.is_ipv4() { 536 } else { 1220 }),
+            recovery: {
+                let mut recovery =
+                    Recovery::new(p.controller, if local.is_ipv4() { 536 } else { 1220 });
+                recovery.rto = p.initial_rto;
+                recovery
+            },
             reset: None,
             last_window: 0,
             duplicate: None,

@@ -225,6 +225,7 @@ fn diagnostic(value: DecodedCapture<'_>, bytes: usize) -> Result<Value, ProfileD
         DecodedCapture::PseudoHeaders(value) => json(value),
         DecodedCapture::Runtime(value) => json(value),
         DecodedCapture::Quic(value) => json(value),
+        DecodedCapture::Transport(value) => json(value),
         #[cfg(feature = "tls")]
         DecodedCapture::Tls(value) => json(value),
         DecodedCapture::Joint(joint) => {

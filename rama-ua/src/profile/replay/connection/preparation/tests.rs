@@ -168,6 +168,7 @@ fn prepared_connection_components_stop_at_child_connections() {
         quic_versions: None,
         h2_early_frames: None,
         quic_first_flight: None,
+        transport: None,
         h3_sequence: None,
         h3_bootstrap: None,
         preservation_report: ProfilePreservationReport::default(),

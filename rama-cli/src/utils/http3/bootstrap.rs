@@ -23,8 +23,9 @@ use rama::{
         server::HttpServer,
         service::web::response::IntoResponse,
     },
-    layer::{ConsumeErrLayer, layer_fn},
+    layer::{ConsumeErrLayer, TimeoutLayer, layer_fn},
     net::{address::SocketAddress, tls::ApplicationProtocol, uri::Uri},
+    serve::service::acme::TlsAlpn01ChallengeLayer,
     telemetry::tracing,
     tls::{boring::server::TlsAcceptorLayer, server::TlsServerConfig},
 };
@@ -375,6 +376,9 @@ pub(crate) async fn serve(
     );
     let service = (
         ConsumeErrLayer::trace_as(tracing::Level::DEBUG),
+        // Bound the entire one-request bootstrap, including the ACME ClientHello.
+        TimeoutLayer::new(Duration::from_secs(30)),
+        TlsAlpn01ChallengeLayer::from_config(&tls),
         layer_fn(QuicHeadStart),
         // Only HTTP/1.1 can close the connection the reload must not reuse.
         TlsAcceptorLayer::new(tls.with_alpn([ApplicationProtocol::HTTP_11].into_iter().collect())),

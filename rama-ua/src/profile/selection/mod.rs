@@ -55,6 +55,8 @@ pub enum DrawDomain {
     ReservedIdentifiers = 7,
     /// Independent choice among equivalent native User-Agent layouts.
     AppTemplate = 8,
+    /// Standalone OS transport draw within one exact manifest key.
+    Transport = 9,
 }
 
 /// Every logical draw is independent of scheduling and other draw consumption.

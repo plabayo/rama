@@ -5,6 +5,7 @@ use crate::profile::{
         headers::{HeaderCapture, HeaderCapturePolicy},
         joint::{CaptureLevel, CapturedSlotKind, JointCapture, JointCaptureLimits},
         pseudo_headers::PseudoHeaderCapture,
+        transport::{Sender, TransportCapture},
     },
     format::canonical::{CanonicalValue, ProfileDataError},
     model::{
@@ -96,6 +97,21 @@ impl ProfileCapture {
             _ => return Err(ProfileDataError::Invalid("capture flow ownership")),
         }
         let value = self.joint.canonical(limits)?;
+        for slot in &self.joint.slots {
+            if slot.kind == CapturedSlotKind::Transport {
+                let capture = TransportCapture::from_canonical(&slot.value, limits.value_bytes)?;
+                capture.check_context(&self.connection)?;
+                if self.profile.user_agent.is_some()
+                    && (capture.key.sender != Sender::Client
+                        || self
+                            .profile
+                            .platform
+                            .is_some_and(|p| !p.as_str().eq_ignore_ascii_case(&capture.key.os)))
+                {
+                    return Err(ProfileDataError::Invalid("client transport identity"));
+                }
+            }
+        }
         let structure = self.joint.structural(limits)?;
         let profile = self.profile.canonical(limits.value_bytes)?;
         let flow = self

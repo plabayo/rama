@@ -10,7 +10,8 @@ use crate::userspace::{
     policy::PreparedOptions,
     wire::{self, Flags, Header, Segment},
 };
-use rama_net::ip::{IpProtocol, Ipv4Header, Ipv6Header};
+use rama_net::ip::EcnCodepoint;
+use rama_net::ip::{IpProtocol, Ipv4Header, Ipv6Header, profile::Header as IpHeader};
 use std::{
     net::{IpAddr, SocketAddr},
     ops::Range,
@@ -368,8 +369,25 @@ impl Connection {
         (&head[bytes.start..], &tail[..end])
     }
 
+    fn ip_fields(&self, mut packet: PacketPolicy) -> PacketPolicy {
+        match packet.ip_profile {
+            Some(IpHeader::V4 {
+                generate_id: true, ..
+            }) => {
+                packet.identification = (self.ip_seed as u16).max(1);
+            }
+            Some(IpHeader::V6 {
+                generate_label: true,
+            }) => {
+                packet.flow_label = (self.ip_seed & 0xfffff).max(1);
+            }
+            _ => (),
+        }
+        packet
+    }
+
     pub(in crate::userspace) fn final_ack(&self, now: Time) -> FinalAck {
-        let mut policy = self.policy.ack;
+        let mut policy = self.ip_fields(self.policy.ack);
         policy.options = *PreparedOptions::established(policy.options, || {
             (
                 self.policy.clock(now).wrapping_add(self.clock_bias),
@@ -400,6 +418,7 @@ impl Connection {
             policy,
             fresh,
         } = segment;
+        let policy = self.ip_fields(policy);
         let count = bytes.len();
         self.ack = None;
         if self.ce && !flags.intersects(Flags::SYN | Flags::RST) {
@@ -473,7 +492,12 @@ impl Connection {
         } else {
             u32::from(header.window) << self.neg.local_scale
         };
-        let traffic_class = policy.traffic_class | if fresh && self.neg.ecn { 2 } else { 0 };
+        let ecn = if fresh && self.neg.ecn {
+            EcnCodepoint::Ect0
+        } else {
+            EcnCodepoint::NotEct
+        };
+        let traffic_class = policy.traffic_class.with_ecn(ecn).bits();
         let size = wire::FIXED_LEN + options.layout().bytes().len() + count;
         let (src, dst) = (self.local.ip(), self.peer.ip());
         let packet = ip_payload(src, dst, policy, traffic_class, size, out)?;
@@ -503,6 +527,9 @@ impl Connection {
                     dont_fragment: policy.df,
                 }),
             });
+        }
+        if src.is_ipv4() && policy.ip_profile.is_some_and(|h| h.generated()) {
+            self.ip_seed = u32::from(policy.identification.wrapping_add(1).max(1));
         }
         Ok(total)
     }
@@ -547,7 +574,7 @@ impl FinalAck {
             local.ip(),
             peer.ip(),
             self.policy,
-            self.policy.traffic_class,
+            self.policy.traffic_class.bits(),
             size,
             &mut bytes,
         )?;
@@ -639,7 +666,14 @@ pub(in crate::userspace) fn closed_reply(
             Ipv6Header::BASE_LEN
         }
     ];
-    let dst = ip_payload(local.ip(), peer.ip(), p, p.traffic_class, size, &mut out)?;
+    let dst = ip_payload(
+        local.ip(),
+        peer.ip(),
+        p,
+        p.traffic_class.bits(),
+        size,
+        &mut out,
+    )?;
     Segment {
         header,
         options,
