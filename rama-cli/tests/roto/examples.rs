@@ -52,6 +52,38 @@ async fn published_examples() {
                 assert!(!private.contains("x-route:"));
                 assert!(private.contains("cache-control: no-store"));
             }
+            "header_layers" => {
+                let reply = Server::start(name, &[]).get("/").to_ascii_lowercase();
+                assert!(reply.starts_with("http/1.1 204"), "{reply}");
+                for header in ["cache-control: no-store", "server:", "date:"] {
+                    assert!(reply.contains(header), "{reply}");
+                }
+            }
+            "request_id" => {
+                let mut server = Server::start(name, &[]);
+                let mut fetch = |path, headers| {
+                    let reply = server.get_with_headers(path, headers);
+                    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+                    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+                    let ids: Vec<_> = head
+                        .lines()
+                        .filter_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("x-request-id")
+                                .then(|| value.trim())
+                        })
+                        .collect();
+                    assert_eq!(ids, [body]);
+                    body.to_owned()
+                };
+                let first = fetch("/id/", "");
+                assert_eq!(first.len(), 36);
+                assert_ne!(fetch("/id", ""), first);
+                assert_eq!(fetch("/id///?q=/", "X-Request-Id: given\r\n"), "given");
+                let missing = server.get("/other").to_ascii_lowercase();
+                assert!(missing.starts_with("http/1.1 404"));
+                assert!(missing.contains("x-request-id:"));
+            }
             "gateway" => reverse_proxy(),
             "sni" => encrypted_sni_passthrough(),
             "operations" => operations(),
@@ -82,6 +114,8 @@ async fn published_examples() {
             "files",
             "firewall",
             "hooks",
+            "header_layers",
+            "request_id",
             "ingress",
             "layers",
             "php",

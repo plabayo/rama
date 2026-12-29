@@ -8,6 +8,8 @@ use rama_core::{Layer, Service};
 use rama_http::{Body, BodyExtractExt, Request, StatusCode, roto};
 use rama_roto::{Library, Program};
 
+mod layers;
+
 fn load(file: &str) -> Program {
     let mut lib = Library::default();
     roto::register_handlers(&mut lib).unwrap();

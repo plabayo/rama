@@ -1,0 +1,17 @@
+fn endpoint(req: Request) -> Response {
+    match req.get_header("x-request-id") {
+        Some(id) => http.text(id),
+        None => http.response(500),
+    }
+}
+
+fn main() {
+    let app = http.router()
+        .get("/id", http.endpoint())
+        .layers([
+            http.trim_trailing_slash(),
+            http.request_id(),
+        ]);
+
+    http.listen("127.0.0.1:8080").serve(app);
+}

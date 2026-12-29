@@ -80,6 +80,20 @@ pub(super) const EXAMPLES: &[Example<'_>] = &[
         ]
     ),
     example!(
+        "header_layers",
+        "HTTP",
+        "Edit fixed headers without a hook",
+        "Use built-in layers for unconditional edits. Remove debug headers, internal fields and forwarding metadata from requests. Fill missing response headers and set `Cache-Control` on every reply. Try `curl -i http://127.0.0.1:8080/`.",
+        [
+            "http.remove_request_header",
+            "http.remove_request_headers_with_prefix",
+            "http.remove_forwarding_metadata",
+            "http.set_response_header",
+            "http.add_required_response_headers",
+            "HttpService.layers"
+        ]
+    ),
+    example!(
         "quotas",
         "Traffic control",
         "Share download bandwidth while keeping separate client quotas",
@@ -197,6 +211,18 @@ pub(super) const EXAMPLES: &[Example<'_>] = &[
             "http.router",
             "HttpService.get",
             "HttpService.path_prefix"
+        ]
+    ),
+    example!(
+        "request_id",
+        "HTTP",
+        "Give each request an ID",
+        "Try `curl -i http://127.0.0.1:8080/id/`. Trim trailing slashes before routing to `/id`. The ID in the body matches `X-Request-Id` in the reply. The layer preserves a supplied ID. To always generate a fresh one, put `http.remove_request_header(\"x-request-id\")` before `http.request_id()`.",
+        [
+            "http.request_id",
+            "http.trim_trailing_slash",
+            "http.remove_request_header",
+            "Request.get_header"
         ]
     ),
     example!(

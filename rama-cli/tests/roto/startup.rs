@@ -366,3 +366,35 @@ fn main() {
         "{message}"
     );
 }
+
+#[test]
+fn invalid_header_layers_fail_at_startup() {
+    let dir = rama::utils::fs::tempdir().unwrap();
+    let path = dir.path().join("bad.roto");
+    for layer in [
+        r#"http.remove_request_header("bad name")"#,
+        r#"http.remove_response_headers_with_prefix("")"#,
+        r#"http.remove_request_headers_with_prefix("x-bad:")"#,
+        r#"http.set_request_header("bad name", "private-value")"#,
+        r#"http.append_response_header("x-test", "private-value\nother")"#,
+    ] {
+        fs::write(
+            &path,
+            format!(
+                r#"fn main() {{
+            http.listen("127.0.0.1:8080").serve(http.status(204).layers([{layer}]));
+        }}"#
+            ),
+        )
+        .unwrap();
+        let out = Command::new(CLI)
+            .args(["roto", "check"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{layer}");
+        assert!(error.contains("invalid HTTP header"), "{error}");
+        assert!(!error.contains("private-value"), "{error}");
+    }
+}

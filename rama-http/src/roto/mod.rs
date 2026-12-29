@@ -1,6 +1,7 @@
 //! Build native HTTP stacks at startup. Only explicit script hooks execute per request.
 
 mod forwarded;
+mod headers;
 mod hooks;
 mod policies;
 
@@ -374,6 +375,7 @@ pub fn register(
             let file_base = base.clone();
             let mime_base = base.clone();
             policies::register(m, diagnostics.clone())?;
+            headers::register(m)?;
             hooks::functions(m)?;
             forwarded::functions(m)?;
 
