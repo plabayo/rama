@@ -181,18 +181,20 @@ pub trait QuicServerConfigProvider: fmt::Debug + Send + Sync {
 }
 
 /// Select the feature-default configuration provider once when constructing a connector.
-/// Rustls with an enabled cryptographic implementation is preferred, then BoringSSL.
+/// Prefer BoringSSL like the HTTP client, then Rustls with an enabled crypto provider.
+/// Pass an explicit provider to pin a backend regardless of feature unification.
 pub fn default_tls_provider() -> Result<Arc<dyn QuicClientConfigProvider>, TlsConfigError> {
-    #[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
+    #[cfg(all(
+        not(feature = "boring"),
+        feature = "rustls",
+        any(feature = "aws-lc", feature = "ring")
+    ))]
     {
         Ok(Arc::new(RustlsTlsProvider::new(
             rustls_crypto::configured_provider(),
         )))
     }
-    #[cfg(all(
-        feature = "boring",
-        not(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))
-    ))]
+    #[cfg(feature = "boring")]
     {
         Ok(Arc::new(BoringTlsProvider::new()))
     }
@@ -618,18 +620,20 @@ impl ServerConfig {
     }
 }
 
-/// Select the feature-default server configuration provider.
+/// Select the server provider with the same priority as [default_tls_provider].
+#[cfg_attr(docsrs, doc(cfg(any(feature = "boring", feature = "rustls"))))]
 pub fn default_server_tls_provider() -> Result<Arc<dyn QuicServerConfigProvider>, TlsConfigError> {
-    #[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
+    #[cfg(all(
+        not(feature = "boring"),
+        feature = "rustls",
+        any(feature = "aws-lc", feature = "ring")
+    ))]
     {
         Ok(Arc::new(RustlsTlsProvider::new(
             rustls_crypto::configured_provider(),
         )))
     }
-    #[cfg(all(
-        feature = "boring",
-        not(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))
-    ))]
+    #[cfg(feature = "boring")]
     {
         Ok(Arc::new(BoringTlsProvider::new()))
     }
@@ -1209,4 +1213,15 @@ mod tests {
             &retained_boring.crypto
         ));
     }
+}
+
+#[cfg(all(test, feature = "boring"))]
+#[test]
+fn default_providers_prefer_boring_when_available() {
+    let expected = format!("{:?}", BoringTlsProvider::new());
+    assert_eq!(format!("{:?}", default_tls_provider().unwrap()), expected);
+    assert_eq!(
+        format!("{:?}", default_server_tls_provider().unwrap()),
+        expected
+    );
 }

@@ -26,8 +26,9 @@ use rama_utils::{collections::smallvec::SmallVec, octets};
 use tokio::time::timeout;
 
 use crate::{
-    driver::{ClientConfig, Endpoint, ServerConfig},
+    driver::Endpoint,
     proto::crypto::rustls::TlsOptions,
+    tls::{QuicClientConfigProvider as _, QuicServerConfigProvider as _},
 };
 
 use super::{owned::Owned, subscribe};
@@ -105,7 +106,10 @@ async fn endpoint_remembering(store: Arc<AskedStore>) -> Endpoint {
             native.session_storage = store.clone();
             Ok(native)
         });
-    let server_config = ServerConfig::try_from_rama_tls(&tls, TlsOptions::default())
+    let provider =
+        crate::tls::RustlsTlsProvider::new(crate::proto::crypto::rustls::configured_provider());
+    let server_config = provider
+        .server_config(&tls, TlsOptions::default())
         .expect("the server config is built");
     let mut endpoint = Endpoint::bind_server(
         rama_core::graceful::WeakScope::detached(),
@@ -119,7 +123,8 @@ async fn endpoint_remembering(store: Arc<AskedStore>) -> Endpoint {
         .try_with_server_trust_anchors([anchor])
         .expect("the trust anchor is accepted");
     endpoint.set_default_client_config(
-        ClientConfig::try_from_rama_tls(&client_tls, TlsOptions::default())
+        provider
+            .client_config(&client_tls, TlsOptions::default())
             .expect("the client config is built"),
     );
     endpoint

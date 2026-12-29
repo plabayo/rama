@@ -221,11 +221,6 @@ async fn run(args: Args) -> Result<(), BoxError> {
         .without_dns_connector()
         .without_proxy_support()
         .with_default_tls_support(client_tls)
-        // Match ServerConfig::try_from_rama_tls. With both TLS backends enabled,
-        // the HTTP client prefers BoringSSL and the QUIC server prefers Rustls.
-        // A HelloRetryRequest for a different key share rejects 0-RTT before
-        // the gateway can exercise either forwarding policy.
-        .with_quic_tls_provider(rama::quic::tls::default_tls_provider()?)
         .with_http3_config(rama::http::core::h3::connection::Config {
             early_requests: true,
             ..Default::default()
