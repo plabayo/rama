@@ -14,6 +14,7 @@ use rama_core::Service;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::graceful::WeakScope;
 use rama_http::{Request, Response};
+use rama_net::http::server::peek::H2_MAGIC_PREFIX;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
@@ -28,8 +29,6 @@ use super::{
     HeaderReadTimeout, IdleTimeout, http1, http2,
     timeout::{Activity, ConnTimer},
 };
-
-const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Http1 or Http2 connection builder.
 ///
@@ -200,6 +199,73 @@ impl Builder {
         }
     }
 
+    /// Run the auto server's normal protocol detection before serving, so a
+    /// relay can exchange SETTINGS with its peer first. The returned state
+    /// owns the consumed bytes and the original connection timer.
+    pub async fn detect<I: AsyncRead + Unpin>(&self, io: &mut I) -> io::Result<Option<Detection>> {
+        let (version, io, mut timer) = read_version(io, self.detection_timer()).await?;
+        if matches!(version, Version::H2) {
+            self.http2.configure_timer(&mut timer);
+        }
+        let (_, prefix) = io.into_inner();
+        // Empty EOF or the first idle deadline: there is no request to serve.
+        Ok((!prefix.is_empty()).then_some(Detection {
+            version,
+            prefix,
+            timer,
+        }))
+    }
+
+    /// Continue [`Self::detect`] on the same connection without reading the prefix twice.
+    pub fn serve_detected_with_upgrades<I, S>(
+        &self,
+        io: I,
+        service: S,
+        detection: Detection,
+    ) -> UpgradeableConnection<'_, I, S>
+    where
+        S: Service<Request<Incoming>, Output = Response, Error = Infallible> + Clone,
+        I: AsyncRead + AsyncWrite + Send + Unpin + ExtensionsRef + 'static,
+    {
+        let Detection {
+            version,
+            prefix,
+            timer,
+        } = detection;
+        UpgradeableConnection {
+            state: self.upgradeable_state(
+                version,
+                Rewind::new_buffered(io, prefix),
+                timer,
+                service,
+            ),
+        }
+    }
+
+    fn upgradeable_state<'a, I, S>(
+        &self,
+        version: Version,
+        io: Rewind<I>,
+        timer: ConnTimer,
+        service: S,
+    ) -> UpgradeableConnState<'a, I, S>
+    where
+        S: Service<Request<Incoming>, Output = Response, Error = Infallible> + Clone,
+        I: AsyncRead + AsyncWrite + Send + Unpin + ExtensionsRef + 'static,
+    {
+        match version {
+            Version::H1 => UpgradeableConnState::H1 {
+                conn: self
+                    .http1
+                    .serve_connection_with_timer(io, service, timer)
+                    .with_upgrades(),
+            },
+            Version::H2 => UpgradeableConnState::H2 {
+                conn: self.http2.serve_connection_with_timer(io, service, timer),
+            },
+        }
+    }
+
     /// The deadlines of protocol detection, handed on to the detected protocol.
     fn detection_timer(&self) -> ConnTimer {
         ConnTimer::new(
@@ -215,13 +281,59 @@ enum Version {
     H2,
 }
 
+/// A protocol decision and the bytes and deadlines that must accompany it.
+#[derive(Debug)]
+pub struct Detection {
+    version: Version,
+    prefix: Bytes,
+    timer: ConnTimer,
+}
+
+impl Detection {
+    /// Whether the client sent the HTTP/2 connection preface.
+    pub fn is_h2(&self) -> bool {
+        matches!(self.version, Version::H2)
+    }
+
+    /// Inspect the mandatory initial SETTINGS on an HTTP/2 connection.
+    /// HTTP/1 is left alone. All bytes are replayed when serving the connection.
+    pub async fn inspect_h2_settings<I>(
+        &mut self,
+        io: &mut I,
+    ) -> crate::Result<Option<crate::h2::server::ClientInitialFrames>>
+    where
+        I: AsyncRead + AsyncWrite + Unpin + ExtensionsRef,
+    {
+        if !self.is_h2() {
+            return Ok(None);
+        }
+        let read = crate::h2::server::inspect_client_settings_after_preface(io);
+        tokio::pin!(read);
+        let bytes = self.prefix.len() as u64;
+        let (replay, frames) = std::future::poll_fn(|cx| {
+            if self.timer.head_elapsed(bytes) {
+                return Poll::Ready(Err(crate::Error::new_header_timeout()));
+            }
+            if let Poll::Ready(result) = read.as_mut().poll(cx) {
+                return Poll::Ready(result.map_err(crate::Error::new_h2));
+            }
+            ready!(self.timer.poll(cx, Activity::Head { bytes, block: 0 }));
+            Poll::Ready(Err(crate::Error::new_header_timeout()))
+        })
+        .await?;
+        self.timer.mark_busy();
+        self.prefix = replay.into_inner().1;
+        Ok(Some(frames))
+    }
+}
+
 fn read_version<I>(io: I, timer: ConnTimer) -> ReadVersion<I>
 where
     I: AsyncRead + Unpin,
 {
     ReadVersion {
         io: Some(io),
-        buf: [0; 24],
+        buf: [0; H2_MAGIC_PREFIX.len()],
         filled: 0,
         version: Version::H2,
         cancelled: false,
@@ -233,7 +345,7 @@ where
 pin_project! {
     struct ReadVersion<I> {
         io: Option<I>,
-        buf: [u8; 24],
+        buf: [u8; H2_MAGIC_PREFIX.len()],
         // the amount of `buf` thats been filled
         filled: usize,
         version: Version,
@@ -267,7 +379,7 @@ where
         buf.advance(*this.filled);
 
         // We start as H2 and switch to H1 as soon as we don't have the preface.
-        while buf.filled().len() < H2_PREFACE.len() {
+        while buf.filled().len() < H2_MAGIC_PREFIX.len() {
             let len = buf.filled().len();
             // A ready read cannot extend an expired preface deadline.
             if this.timer.head_elapsed(len as u64) {
@@ -304,7 +416,7 @@ where
             *this.filled = buf.filled().len();
 
             if buf.filled().len() == len
-                || buf.filled()[len..] != H2_PREFACE[len..buf.filled().len()]
+                || buf.filled()[len..] != H2_MAGIC_PREFIX[len..buf.filled().len()]
             {
                 *this.version = Version::H1;
                 break;
@@ -317,10 +429,13 @@ where
             ))));
         };
 
-        let buf = buf.filled().to_vec();
+        let prefix = match this.version {
+            Version::H2 => Bytes::from_static(H2_MAGIC_PREFIX),
+            Version::H1 => Bytes::copy_from_slice(buf.filled()),
+        };
         Poll::Ready(Ok((
             *this.version,
-            Rewind::new_buffered(io, Bytes::from(buf)),
+            Rewind::new_buffered(io, prefix),
             mem::replace(this.timer, ConnTimer::new(None, None)),
         )))
     }
@@ -534,8 +649,14 @@ where
     where
         G: Send + Sync + 'static,
     {
-        if let UpgradeableConnState::ReadVersion { upgrade_guard, .. } = &mut self.state {
-            *upgrade_guard = Some(Box::new(guard));
+        match &mut self.state {
+            UpgradeableConnState::ReadVersion { upgrade_guard, .. } => {
+                *upgrade_guard = Some(Box::new(guard))
+            }
+            UpgradeableConnState::H1 { conn } => {
+                conn.set_boxed_upgrade_guard(Some(Box::new(guard)))
+            }
+            UpgradeableConnState::H2 { .. } => {}
         }
         self
     }
@@ -615,22 +736,11 @@ where
                             "unexpected error: auto http svc in upgradeable connection already taken, report bug in rama repo",
                         )));
                     };
-                    match version {
-                        Version::H1 => {
-                            let conn = builder
-                                .http1
-                                .serve_connection_with_timer(io, service, timer)
-                                .with_upgrades()
-                                .with_boxed_upgrade_guard(upgrade_guard.take());
-                            this.state.set(UpgradeableConnState::H1 { conn });
-                        }
-                        Version::H2 => {
-                            let conn = builder
-                                .http2
-                                .serve_connection_with_timer(io, service, timer);
-                            this.state.set(UpgradeableConnState::H2 { conn });
-                        }
+                    let mut state = builder.upgradeable_state(version, io, timer, service);
+                    if let UpgradeableConnState::H1 { conn } = &mut state {
+                        conn.set_boxed_upgrade_guard(upgrade_guard.take());
                     }
+                    this.state.set(state);
                 }
                 UpgradeableConnStateProj::H1 { conn } => {
                     return conn.poll(cx).map_err(Into::into);
@@ -873,7 +983,7 @@ mod tests {
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::{Builder, H2_PREFACE, Version, read_version};
+    use super::{Builder, H2_MAGIC_PREFIX, Version, read_version};
     use crate::{
         server::conn::{HeaderReadTimeout, IdleTimeout, timeout::ConnTimer},
         service::RamaHttpService,
@@ -943,7 +1053,7 @@ mod timeout_tests {
     #[tokio::test(start_paused = true)]
     async fn fragmented_preface_survives_repoll_and_is_rewound() {
         let (mut client, server) = duplex(64);
-        client.write_all(&H2_PREFACE[..5]).await.unwrap();
+        client.write_all(&H2_MAGIC_PREFIX[..5]).await.unwrap();
         let future = read_version(server, default_timer());
         pin!(future);
         assert!(
@@ -951,12 +1061,12 @@ mod timeout_tests {
                 .await
                 .is_pending()
         );
-        client.write_all(&H2_PREFACE[5..]).await.unwrap();
+        client.write_all(&H2_MAGIC_PREFIX[5..]).await.unwrap();
         let (version, mut io, _timer) = future.await.unwrap();
         assert!(matches!(version, Version::H2));
-        let mut bytes = [0; 24];
+        let mut bytes = [0; H2_MAGIC_PREFIX.len()];
         io.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(bytes, H2_PREFACE);
+        assert_eq!(bytes, H2_MAGIC_PREFIX);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1026,14 +1136,14 @@ mod timeout_tests {
             };
             pin!(connection);
 
-            client.write_all(&H2_PREFACE[..5]).await.unwrap();
+            client.write_all(&H2_MAGIC_PREFIX[..5]).await.unwrap();
             assert!(
                 poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
             advance(SECOND * 2).await;
-            client.write_all(&H2_PREFACE[5..]).await.unwrap();
+            client.write_all(&H2_MAGIC_PREFIX[5..]).await.unwrap();
 
             let result = poll_fn(|cx| Poll::Ready(connection.as_mut().poll(cx))).await;
             assert!(
@@ -1069,7 +1179,7 @@ mod timeout_tests {
         let started = Instant::now();
         settle().await;
         advance(SECOND * 5).await;
-        client.write_all(H2_PREFACE).await.unwrap();
+        client.write_all(H2_MAGIC_PREFIX).await.unwrap();
         // An empty SETTINGS frame.
         client
             .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])

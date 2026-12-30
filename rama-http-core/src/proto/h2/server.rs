@@ -272,7 +272,7 @@ where
                 self.close_pending = true;
             }
             State::Serving(srv) => {
-                srv.conn.graceful_shutdown();
+                srv.start_drain(&mut self.timer);
             }
         }
     }
@@ -343,7 +343,8 @@ where
                 State::Serving(srv) => {
                     // graceful_shutdown was called before handshaking finished,
                     if me.close_pending {
-                        srv.conn.graceful_shutdown();
+                        srv.start_drain(&mut me.timer);
+                        me.close_pending = false;
                     }
                     ready!(srv.poll_server(cx, &mut me.service, &me.scope, &mut me.timer))?;
                     return Poll::Ready(Ok(Dispatched::Shutdown));
@@ -358,6 +359,16 @@ impl<T> Serving<T>
 where
     T: AsyncRead + AsyncWrite + Unpin + ExtensionsRef,
 {
+    /// A peer may vanish without answering the graceful GOAWAY's PING.
+    /// Bound only idle phases, including when normal idle timeouts are off.
+    fn start_drain(&mut self, timer: &mut ConnTimer) {
+        if self.closing.is_none() {
+            self.conn.graceful_shutdown();
+            self.closing = Some(Closing::Draining);
+            timer.start_drain();
+        }
+    }
+
     #[expect(clippy::needless_pass_by_ref_mut)]
     fn poll_server<S>(
         &mut self,
@@ -530,8 +541,8 @@ where
         match (expired, self.closing) {
             (Expired::Idle, _) => {
                 debug!("idle deadline elapsed, sending a graceful GOAWAY");
-                self.conn.graceful_shutdown();
-                self.closing = Some(Closing::Draining);
+                self.start_drain(timer);
+                return None;
             }
             (Expired::Head, _) => {
                 debug!("request head deadline elapsed, sending GOAWAY");

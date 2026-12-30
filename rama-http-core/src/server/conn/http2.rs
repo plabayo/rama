@@ -415,6 +415,12 @@ impl Builder {
         }
     }
 
+    /// The configured idle budget, if any.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Option<IdleTimeout> {
+        self.h2_builder.idle_timeout
+    }
+
     rama_utils::macros::generate_set_and_with! {
         /// Set whether a successful response to CONNECT that carries `Content-Length`
         /// resets its stream, rather than having that field dropped.
@@ -449,6 +455,13 @@ impl Builder {
             self.h2_builder.header_read_timeout,
         );
         self.serve_connection_with_timer(io, service, timer)
+    }
+
+    pub(super) fn configure_timer(&self, timer: &mut ConnTimer) {
+        timer.reconfigure(
+            self.h2_builder.idle_timeout,
+            self.h2_builder.header_read_timeout,
+        );
     }
 
     /// Bind a connection whose deadlines already started, as during protocol detection.

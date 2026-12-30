@@ -1,5 +1,5 @@
 //! An HTTP/2 MITM relay forwards outer SP and HTAB of field values as received,
-//! unless configured otherwise, on eager and lazy egress connections.
+//! unless configured otherwise, on negotiated and inferred HTTP/2 connections.
 
 #![expect(clippy::unwrap_used, reason = "test fixtures")]
 
@@ -28,10 +28,10 @@ const CSP: &str = "default-src 'self'; script-src 'self'; ";
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Eager,
-    Lazy,
+    Inferred,
 }
 
-const MODES: [Mode; 2] = [Mode::Eager, Mode::Lazy];
+const MODES: [Mode; 2] = [Mode::Eager, Mode::Inferred];
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -338,7 +338,7 @@ async fn the_egress_io_decides_over_a_policy_on_the_ingress_io() {
     }
 }
 
-/// Setting up the egress connection leaves the forwarded request as it was, lazily too:
+/// Setting up the egress connection leaves the forwarded request as it was:
 /// relay middleware sees what reached the request from the ingress, never the egress policy.
 #[tokio::test]
 async fn egress_setup_leaves_the_forwarded_request_unchanged() {

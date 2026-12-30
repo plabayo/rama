@@ -248,7 +248,7 @@ impl ConnDeadlines {
 
     /// Whether any deadline is configured.
     pub(crate) fn is_enabled(&self) -> bool {
-        self.idle.is_some() || self.head.is_some()
+        self.idle.is_some() || self.head.is_some() || self.drain.is_some()
     }
 
     /// Replace the budgets, keeping what was observed so far.

@@ -618,9 +618,8 @@ where
         self
     }
 
-    pub(super) fn with_boxed_upgrade_guard(mut self, guard: Option<UpgradeGuard>) -> Self {
+    pub(super) fn set_boxed_upgrade_guard(&mut self, guard: Option<UpgradeGuard>) {
         self.upgrade_guard = guard;
-        self
     }
 
     /// True before the first request head is dispatched. An idle keep-alive

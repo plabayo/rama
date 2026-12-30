@@ -8,6 +8,7 @@ pub mod service;
 pub use service::HttpServer;
 
 mod core_conn;
+pub(crate) use core_conn::map_boxed_http_core_result;
 mod versions;
 
 pub use versions::{HttpVersions, TcpHttpVersion};
