@@ -2390,7 +2390,7 @@ fn test_build_and_validate_path_reserved_dos_names() {
     for path in reserved {
         let result = variant.build_and_validate_path(
             &DirSource::Filesystem(base.into()),
-            path,
+            rama_net::uri::PathRef::from_raw_str(path),
             &HiddenPathFilter::default(),
         );
         if cfg!(windows) {

@@ -360,7 +360,10 @@ fn directory_step(
             } else {
                 // Normalise leading slashes too. A Location starting with // names an authority.
                 let mut target = uri.clone();
-                target.path_mut().append_trailing_slash();
+                target
+                    .path_mut()
+                    .ensure_single_leading_slash()
+                    .ensure_trailing_slash();
                 let mut location = Vec::new();
                 target
                     .write_http_origin_form(&mut location)

@@ -79,14 +79,7 @@ impl Uri {
     /// (RFC 9110 §7.1); userinfo is stripped for HTTP-family schemes (RFC 9110 §4.2.4)
     /// and kept for others, which that rule does not cover.
     pub fn write_http_absolute_form(&self, buf: &mut Vec<u8>) -> Result<(), WireError> {
-        if matches!(self.inner, UriInner::Asterisk) {
-            return Err(WireError::AsteriskMismatch);
-        }
-        let Some(scheme) = self.scheme() else {
-            return Err(WireError::NoScheme);
-        };
-        write_http_absolute_form(self, scheme, buf);
-        Ok(())
+        self.write_http_absolute(None, false, buf)
     }
 
     /// [`write_http_absolute_form`](Self::write_http_absolute_form) with `scheme`
@@ -100,14 +93,40 @@ impl Uri {
         scheme: &Protocol,
         buf: &mut Vec<u8>,
     ) -> Result<(), WireError> {
-        if matches!(self.inner, UriInner::Asterisk) {
+        self.write_http_absolute(Some(scheme), false, buf)
+    }
+
+    /// Write absolute-form without adding a root to a target with neither
+    /// path nor query. This preserves server-wide OPTIONS through a proxy
+    /// (RFC 9112 §3.2.4). An explicit root or query still names a resource.
+    ///
+    /// An authority without a scheme uses `default_scheme` when supplied.
+    /// The same userinfo and fragment rules apply as for
+    /// [`write_http_absolute_form`](Self::write_http_absolute_form).
+    pub fn write_http_absolute_form_preserving_empty_path(
+        &self,
+        default_scheme: Option<&Protocol>,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        self.write_http_absolute(default_scheme, true, buf)
+    }
+
+    fn write_http_absolute(
+        &self,
+        default_scheme: Option<&Protocol>,
+        preserve_empty_path: bool,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        if self.is_asterisk() {
             return Err(WireError::AsteriskMismatch);
         }
-        match self.scheme() {
-            Some(own) => write_http_absolute_form(self, own, buf),
-            None if self.authority().is_some() => write_http_absolute_form(self, scheme, buf),
-            None => return Err(WireError::NoAuthority),
-        }
+        let scheme = match (self.scheme(), default_scheme) {
+            (Some(own), _) => own,
+            (None, None) => return Err(WireError::NoScheme),
+            (None, Some(default)) if self.authority().is_some() => default,
+            (None, Some(_)) => return Err(WireError::NoAuthority),
+        };
+        write_http_absolute_form(self, scheme, preserve_empty_path, buf);
         Ok(())
     }
 
@@ -228,7 +247,12 @@ fn write_host_port(authority: AuthorityRef<'_>, buf: &mut Vec<u8>) {
 
 /// `scheme:[//[userinfo@]host[:port]]path[?query]`, userinfo only outside the
 /// HTTP family.
-fn write_http_absolute_form(uri: &Uri, scheme: &Protocol, buf: &mut Vec<u8>) {
+fn write_http_absolute_form(
+    uri: &Uri,
+    scheme: &Protocol,
+    preserve_empty_path: bool,
+    buf: &mut Vec<u8>,
+) {
     buf.extend_from_slice(scheme.as_str().as_bytes());
     let authority = uri.authority();
     if let Some(authority) = authority {
@@ -238,7 +262,9 @@ fn write_http_absolute_form(uri: &Uri, scheme: &Protocol, buf: &mut Vec<u8>) {
     } else {
         buf.push(b':');
     }
-    write_path_query(uri, buf, authority.is_some());
+    if !preserve_empty_path || !uri.is_path_empty() || uri.query().is_some() {
+        write_path_query(uri, buf, authority.is_some());
+    }
 }
 
 fn write_absolute_form(

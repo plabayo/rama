@@ -685,3 +685,40 @@ fn http_authority_form_canonicalize_drops_empty_port() {
     let canonical = uri.canonicalize();
     assert_eq!(write_authority(&canonical).unwrap(), "example.com");
 }
+
+#[test]
+fn absolute_form_can_preserve_a_missing_path_without_editing_the_output() {
+    for (input, expected) in [
+        ("http://user:pass@[::1]:8080#ignored", "http://[::1]:8080"),
+        ("https://example.com/", "https://example.com/"),
+        ("https://example.com?", "https://example.com/?"),
+        ("https://example.com/a%2Fb?x", "https://example.com/a%2Fb?x"),
+    ] {
+        let uri = parse_graceful(input).unwrap();
+        let mut out = b"OPTIONS ".to_vec();
+        uri.write_http_absolute_form_preserving_empty_path(Some(&Protocol::HTTP), &mut out)
+            .unwrap();
+        assert_eq!(out, format!("OPTIONS {expected}").as_bytes());
+    }
+    let uri = Uri::parse_authority_form("example.com:81").unwrap();
+    let mut out = buf();
+    uri.write_http_absolute_form_preserving_empty_path(Some(&Protocol::HTTP), &mut out)
+        .unwrap();
+    assert_eq!(out, b"http://example.com:81");
+}
+
+#[test]
+fn authority_boundaries_before_escaping_a_target() {
+    for (input, expected) in [
+        ("x+1.2-a://[::1]:80/a b", Some("[::1]:80")),
+        ("http://example.test?list[]", Some("example.test")),
+        ("http://name here#fragment", Some("name here")),
+        ("file:///tmp", Some("")),
+        ("//example.test/path", None),
+        ("/next?url=https://example.test", None),
+        ("1x://example.test", None),
+    ] {
+        let range = crate::uri::util::absolute_authority_range(input);
+        assert_eq!(range.map(|range| &input[range]), expected);
+    }
+}

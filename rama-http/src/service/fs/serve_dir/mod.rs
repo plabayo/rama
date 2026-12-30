@@ -10,7 +10,7 @@ use rama_core::error::BoxError;
 use rama_core::error::BoxErrorExt as _;
 use rama_core::telemetry::tracing;
 use rama_http_types::OriginalRouterUri;
-use rama_net::uri::util::percent_encoding::percent_decode;
+use rama_net::uri::{PathRef, util::percent_encoding::percent_decode};
 use rama_utils::include_dir::Dir;
 use rama_utils::octets::kib;
 use std::fmt;
@@ -464,10 +464,10 @@ impl<F> ServeDir<F> {
         // rejects anything that survives as a defensive backstop.
         let canonical_uri = req.uri().clone().canonicalize();
 
-        let requested_path = canonical_uri.path_or_root();
+        let requested_path = canonical_uri.path_ref_or_root();
         let Some(path_to_file) =
             self.variant
-                .build_and_validate_path(&self.base, requested_path.as_ref(), &self.hidden)
+                .build_and_validate_path(&self.base, requested_path, &self.hidden)
         else {
             return if let Some(fallback) = self.fallback.as_ref() {
                 future::serve_fallback(fallback, req).await
@@ -728,14 +728,15 @@ impl ServeVariant {
     fn build_and_validate_path(
         &self,
         source: &DirSource,
-        requested_path: &str,
+        requested_path: PathRef<'_>,
         hidden: &HiddenPathFilter,
     ) -> Option<PathBuf> {
         match self {
             Self::Directory { .. } => {
-                let path = requested_path.trim_start_matches('/');
-
-                let path_decoded = percent_decode(path.as_ref()).decode_utf8().ok()?;
+                // Keep the filesystem policy strict about UTF-8. Decode once before
+                // validating the relative path, including any encoded separators.
+                let path = requested_path.trimmed_slashes().as_encoded_str();
+                let path_decoded = percent_decode(path.as_bytes()).decode_utf8().ok()?;
 
                 // Reject path-traversal (`..`), absolute paths, smuggled
                 // prefixes (`/foo/c:/bar`, #204) and reserved device names via

@@ -785,11 +785,7 @@ impl Pseudo {
             // form and carries `:path = *`, required for http(s) and how a received
             // `*` reads back for every scheme. The origin-form writer normalises an
             // absent path to `/`, so the absent path is detected via the typed accessor.
-            let path = if method == Method::OPTIONS
-                && !uri.is_asterisk()
-                && uri.is_path_empty()
-                && uri.query().is_none()
-            {
+            let path = if crate::proto::ext::is_server_wide_options(&method, uri) {
                 PathSource::Static("*")
             } else if wire_scheme
                 .is_some_and(|scheme| crate::proto::ext::sends_empty_path(uri, scheme))

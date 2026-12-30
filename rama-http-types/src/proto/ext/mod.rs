@@ -172,6 +172,13 @@ pub fn extended_connect_pseudo_scheme(scheme: &rama_net::Protocol) -> &rama_net:
     }
 }
 
+/// An OPTIONS request with neither a path nor a query addresses the server
+/// as a whole (RFC 9112 §3.2.4). An empty query still addresses a resource.
+#[must_use]
+pub fn is_server_wide_options(method: &crate::Method, uri: &rama_net::uri::Uri) -> bool {
+    *method == crate::Method::OPTIONS && uri.is_path_empty() && uri.query().is_none()
+}
+
 /// Whether an HTTP/2 or HTTP/3 request for `uri` sends an empty `:path`: only a target without
 /// path and query whose `:scheme` on the wire, `wire_scheme` (after
 /// [`extended_connect_pseudo_scheme`]), is not http(s), which turn a missing path into `/`

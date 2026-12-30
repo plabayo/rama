@@ -197,11 +197,9 @@ use crate::address::{
     UserInfoRef,
 };
 
-/// Preserved utility submodule (re-exports the `percent_encoding` crate).
-///
-/// Kept for source-compat with existing consumers via the
-/// `rama_net::uri::util::percent_encoding::…` path.
+/// URI component scanning and percent-encoding utilities.
 pub mod util {
+    pub use super::parser::absolute_authority_range;
     pub use ::percent_encoding;
 }
 

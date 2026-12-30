@@ -14,7 +14,7 @@ use super::path::{
     trim_ascii_slashes,
 };
 
-use rama_core::bytes::BytesMut;
+use rama_core::bytes::{Buf as _, BytesMut};
 
 /// Mutable view of a [`Uri`](super::Uri)'s path component.
 ///
@@ -85,6 +85,22 @@ impl<'a> PathMut<'a> {
     /// Clear the path entirely.
     pub fn clear(&mut self) -> &mut Self {
         self.owned.path.clear();
+        self
+    }
+
+    /// Root a path at exactly one leading slash, keeping every interior and
+    /// trailing slash. Useful for local links where `//` would name an authority.
+    pub fn ensure_single_leading_slash(&mut self) -> &mut Self {
+        let path = &mut self.owned.path;
+        if !path.starts_with(b"/") {
+            let mut rooted = BytesMut::with_capacity(path.len() + 1);
+            rooted.extend_from_slice(b"/");
+            rooted.extend_from_slice(path);
+            *path = rooted;
+        } else if path.starts_with(b"//") {
+            let leading = path.iter().take_while(|&&byte| byte == b'/').count();
+            path.advance(leading - 1);
+        }
         self
     }
 

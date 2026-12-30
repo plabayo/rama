@@ -492,3 +492,21 @@ fn partial_strip_never_splits_a_utf8_character() {
     assert!(uri.path_mut().strip_suffix_with_opts("\u{e9}", partial));
     assert_eq!(uri.path().unwrap().as_encoded_str(), "/caf");
 }
+
+#[test]
+fn single_leading_slash_preserves_the_rest_of_the_path() {
+    for (path, expected) in [
+        ("", "/"),
+        ("///", "/"),
+        ("a:b", "/a:b"),
+        ("/a/", "/a/"),
+        ("///a//b//", "/a//b//"),
+        ("//%2Ffoo", "/%2Ffoo"),
+    ] {
+        let mut uri = Uri::default().with_path(PathRef::from_raw_str(path));
+        uri.path_mut()
+            .ensure_single_leading_slash()
+            .ensure_single_leading_slash();
+        assert_eq!(uri.path().unwrap(), expected);
+    }
+}

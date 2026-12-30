@@ -739,12 +739,7 @@ pub(crate) fn encode_request_fields<B>(
     let http_scheme = scheme.is_some_and(Protocol::is_http);
 
     let authority_len = target.len();
-    if !connect
-        && request.method() == Method::OPTIONS
-        && request.uri().is_path_empty()
-        && request.uri().query().is_none()
-    {
-        // RFC 9112 §3.2.4: an OPTIONS request without a path is for the whole server.
+    if ext::is_server_wide_options(request.method(), request.uri()) {
         target.extend_from_slice(b"*");
     } else if !connect && !scheme.is_some_and(|scheme| ext::sends_empty_path(request.uri(), scheme))
     {
