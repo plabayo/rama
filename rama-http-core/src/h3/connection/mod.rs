@@ -67,13 +67,31 @@ use crate::{
     proto::{
         DEFAULT_MAX_HEADER_LIST_SIZE, DEFAULT_MAX_INFORMATIONAL_RESPONSES,
         DEFAULT_REFUSED_STREAM_BUDGET,
-        rate_budget::{RateBudget, RefusedStreams},
+        rate_budget::{BudgetCounter, RateBudget, RefusedStreams},
     },
     server::conn::{HeaderReadTimeout, IdleTimeout},
 };
 
 mod critical_streams;
 pub(super) mod receive;
+
+/// Optional local limits on unknown and reserved frames across all streams of one
+/// connection. Neither limit is advertised. Exceeding either closes the connection
+/// with `H3_EXCESSIVE_LOAD`, including unrelated streams. Leave both unset for
+/// transparent relays and peers that make heavy use of extensions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IgnoredFrameLimits {
+    /// Count each ignored frame once, including empty frames.
+    pub frames: Option<RateBudget>,
+    /// Charge the declared payload length in one go, excluding frame headers.
+    /// The burst must accommodate the largest extension frame to be tolerated.
+    pub payload_bytes: Option<RateBudget>,
+}
+
+struct IgnoredFrames {
+    frames: BudgetCounter,
+    payload_bytes: BudgetCounter,
+}
 
 /// Local HTTP/3 connection budgets. Peer limits are negotiated independently.
 #[derive(Clone, Debug)]
@@ -176,6 +194,9 @@ pub struct Config {
     /// and [`RateBudget::with_ceiling`] ends it. Defaults to a burst of 1000 regained at 33
     /// per second, as for HTTP/2. `None` ends such streams without end.
     pub refused_stream_budget: Option<RateBudget>,
+    /// Aggregate limits on ignored extension frames. Disabled by default. Independent
+    /// of cooperative yielding, observation limits and the refused stream budget.
+    pub ignored_frame_limits: Option<Box<IgnoredFrameLimits>>,
     /// Accept Extended CONNECT (RFC 9220) as a server, advertising
     /// `SETTINGS_ENABLE_CONNECT_PROTOCOL`. The service decides which `:protocol`
     /// tokens it serves; RFC 9220 §3 recommends `501` for others.
@@ -223,6 +244,7 @@ impl Default for Config {
             max_pending_uni_streams: 32,
             max_informational_responses: DEFAULT_MAX_INFORMATIONAL_RESPONSES,
             refused_stream_budget: Some(DEFAULT_REFUSED_STREAM_BUDGET),
+            ignored_frame_limits: None,
             extended_connect: false,
             datagrams: Some(DatagramConfig::default()),
             strict_connect_framing: false,
@@ -682,6 +704,7 @@ pub(crate) struct Shared {
     pub(crate) schedule: super::priority::Schedule,
     /// Charged for each stream ended for what the peer sent on it.
     refused_streams: Mutex<RefusedStreams>,
+    ignored_frames: Option<Box<Mutex<IgnoredFrames>>>,
     /// Taken by the one record of this connection's datagram drops.
     #[cfg(feature = "opentelemetry")]
     drops_metrics: Mutex<Option<super::H3Metrics>>,
@@ -1041,6 +1064,16 @@ impl Shared {
                 config.max_requests.saturating_add(config.max_pushes),
             ),
             refused_streams: Mutex::new(RefusedStreams::new(config.refused_stream_budget)),
+            ignored_frames: config
+                .ignored_frame_limits
+                .as_deref()
+                .filter(|limits| limits.frames.is_some() || limits.payload_bytes.is_some())
+                .map(|limits| {
+                    Box::new(Mutex::new(IgnoredFrames {
+                        frames: BudgetCounter::new(limits.frames),
+                        payload_bytes: BudgetCounter::new(limits.payload_bytes),
+                    }))
+                }),
             #[cfg(feature = "opentelemetry")]
             drops_metrics: Mutex::new(config.metrics.clone()),
             config,
@@ -1096,6 +1129,41 @@ impl Shared {
             ));
         }
         state.error.filter(|error| !error.is_clean_close())
+    }
+
+    /// The decoder emits one Ignored event per frame, even when skipping in chunks.
+    pub(crate) fn charge_ignored(&self, len: u64) -> Result<(), Error> {
+        let Some(counters) = &self.ignored_frames else {
+            return Ok(());
+        };
+        Self::charge_ignored_limits(counters, self.role, len)
+    }
+
+    fn charge_ignored_limits(
+        counters: &Mutex<IgnoredFrames>,
+        role: Role,
+        len: u64,
+    ) -> Result<(), Error> {
+        let mut counters = counters.lock();
+        let now = Instant::now();
+        let frames_ok = counters.frames.try_take(now, 1);
+        let bytes_ok = counters.payload_bytes.try_take(now, len);
+        if frames_ok && bytes_ok {
+            return Ok(());
+        }
+        let frames = counters.frames.total();
+        let payload_bytes = counters.payload_bytes.total();
+        drop(counters);
+        tracing::warn!(
+            protocol = "h3",
+            ?role,
+            frames,
+            payload_bytes,
+            frame_limit_exceeded = !frames_ok,
+            byte_limit_exceeded = !bytes_ok,
+            "ignored frames exceeded their connection budget",
+        );
+        Err(Error::connection(Code::H3_EXCESSIVE_LOAD, "ignored frame budget exhausted").remote())
     }
 
     /// Charge a stream ended for what the peer sent on it to the refused stream budget:
@@ -2003,6 +2071,9 @@ async fn receive_uni(
                 ))
             })? {
                 budget.consume().await;
+                if let FrameEvent::Ignored { len, .. } = &event {
+                    shared.charge_ignored(*len)?;
+                }
                 let mut state = shared.state.lock();
                 state.control.receive(&event)?;
                 if let Some(observation) = &mut state.observation {

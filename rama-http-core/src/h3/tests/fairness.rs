@@ -19,8 +19,8 @@ use rama_http_types::{
 };
 
 use crate::h3::{
-    Error, body,
-    connection::{Config, Shared},
+    Error, RateBudget, body,
+    connection::{Config, IgnoredFrameLimits, Shared},
     control::Role,
     cooperative::OPERATIONS_PER_QUANTUM,
     frame::FrameEvent,
@@ -136,6 +136,39 @@ fn ignored_frame_flood_yields_and_preserves_following_data() {
     let payload = payload.unwrap();
     assert_eq!(payload, b"payload".as_slice());
     assert_eq!(payload.as_ptr(), payload_pointer);
+}
+
+#[test]
+fn ignored_payload_bytes_are_charged_once_across_streams_before_skipping() {
+    for role in [Role::Client, Role::Server] {
+        let config = Config {
+            ignored_frame_limits: Some(Box::new(IgnoredFrameLimits {
+                frames: None,
+                payload_bytes: Some(RateBudget::lifetime(3)),
+            })),
+            read_chunk_size: 1,
+            ..Default::default()
+        };
+        let shared = Shared::new(config, role, Default::default()).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        // Exactly three extension bytes across chunks, an empty frame, then ordinary DATA.
+        let wire = Bytes::from_static(b"\x21\x03abc\x21\x00\x00\x01d");
+        let mut reader = Reader::new(ReadyRecv(wire), shared.clone(), 0);
+        reader.phase = Phase::Body;
+        assert_matches!(
+            reader.poll_event(&mut cx),
+            Poll::Ready(Ok(Some(FrameEvent::DataHeader { len: 1 })))
+        );
+        assert_matches!(reader.poll_event(&mut cx), Poll::Ready(Ok(Some(FrameEvent::DataChunk(bytes)))) if bytes == b"d"[..]);
+        assert_matches!(reader.poll_event(&mut cx), Poll::Ready(Ok(None)));
+
+        let wire = Bytes::from_static(b"\x21\x01");
+        let mut reader = Reader::new(ReadyRecv(wire), shared.clone(), 4);
+        reader.phase = Phase::Body;
+        assert_matches!(reader.poll_event(&mut cx), Poll::Ready(Err(error))
+            if error.code() == Code::H3_EXCESSIVE_LOAD && error.is_remote_failure());
+        assert_eq!(shared.refused_streams(), 0);
+    }
 }
 
 struct EmptyFrames {
