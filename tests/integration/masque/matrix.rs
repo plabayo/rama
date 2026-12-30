@@ -470,6 +470,10 @@ rows! {
         perspective: MitmEgress,
         ..BASE
     };
+}
+
+#[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
+rows! {
     ten_runs_direct_rustls => Case { lifecycle: Lifecycle::TenRuns, quic: QuicTls::Rustls, ..BASE };
     ten_runs_mitm_rustls => Case {
         lifecycle: Lifecycle::TenRuns,
@@ -480,6 +484,7 @@ rows! {
 }
 
 // Rustls on every carrier and perspective.
+#[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
 rows! {
     rustls_direct_h1 => Case { quic: QuicTls::Rustls, carrier: Http1, ..BASE };
     rustls_direct_h3_capsules => Case { quic: QuicTls::Rustls, carrier: Http3Capsule, ..BASE };
@@ -562,10 +567,14 @@ macro_rules! cross_product {
 
 cross_product! {
     full_cross_product_direct_boring => (Direct, QuicTls::Boring);
-    full_cross_product_direct_rustls => (Direct, QuicTls::Rustls);
     full_cross_product_mitm_boring => (MitmEgress, QuicTls::Boring);
-    full_cross_product_mitm_rustls => (MitmEgress, QuicTls::Rustls);
     full_cross_product_relay_boring => (RelayEgress, QuicTls::Boring);
+}
+
+#[cfg(all(feature = "rustls", any(feature = "ring", feature = "aws-lc")))]
+cross_product! {
+    full_cross_product_direct_rustls => (Direct, QuicTls::Rustls);
+    full_cross_product_mitm_rustls => (MitmEgress, QuicTls::Rustls);
     full_cross_product_relay_rustls => (RelayEgress, QuicTls::Rustls);
 }
 

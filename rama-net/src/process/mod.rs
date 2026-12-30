@@ -4,6 +4,9 @@
 //! authorization decisions: a process can exit and its PID can be reused.
 //! Retain a child/process handle and check its lifetime when identifying a child.
 
+mod resources;
+pub use resources::{Resources, resources};
+
 use crate::transport::TransportProtocol;
 use std::{io, net::SocketAddr};
 

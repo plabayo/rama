@@ -53,7 +53,7 @@ use crate::tls::boring::client as boring_client;
 #[cfg(all(feature = "boring", feature = "quic"))]
 use crate::quic::tls::BoringTlsProvider;
 #[cfg(all(feature = "rustls", feature = "quic"))]
-use crate::quic::tls::default_tls_provider;
+use crate::quic::tls::rustls_tls_provider;
 #[cfg(feature = "rustls")]
 use crate::tls::rustls::client as rustls_client;
 #[cfg(any(feature = "rustls", feature = "boring"))]
@@ -237,7 +237,7 @@ impl<const PROXY: bool, Q> TlsStage<PROXY, TlsClientConfig, Q> {
         Self {
             tls,
             #[cfg(all(feature = "quic", any(feature = "boring", feature = "rustls")))]
-            quic_tls: default_tls_provider().ok(),
+            quic_tls: rustls_tls_provider().ok(),
             quic,
         }
     }
@@ -925,7 +925,7 @@ impl<T, Q, D, F, const PROXY: bool> EasyHttpConnectorBuilder<T, ProxyStage<PROXY
 
     #[cfg(feature = "rustls")]
     #[cfg_attr(docsrs, doc(cfg(feature = "rustls")))]
-    /// Support https connections by using ruslts for tls
+    /// Use Rustls for HTTPS on both TCP and QUIC.
     ///
     /// The final HTTP transition automatically applies the HTTP version
     /// negotiated through TLS to the original request.
@@ -2044,6 +2044,32 @@ mod tests {
             size <= kib(64),
             "{name} connector future is {size} bytes; connector error adapters must not duplicate nested future storage"
         );
+    }
+
+    #[cfg(all(feature = "quic", feature = "boring", feature = "rustls"))]
+    #[tokio::test]
+    async fn quic_follows_the_tls_stage_unless_overridden() {
+        let builder = || {
+            EasyHttpConnectorBuilder::new(WeakScope::detached())
+                .with_default_transport_connector()
+                .without_dns_connector()
+                .without_proxy_support()
+        };
+
+        let automatic = builder().with_default_tls_support(TlsClientConfig::new());
+        let pinned = builder().with_tls_support_using_rustls(TlsClientConfig::new());
+        // Only the Boring adapter implements ECH from endpoint configuration.
+        assert!(automatic.stage.quic_tls.unwrap().supports_ech());
+        // Feature unification can enable packet crypto in rama-quic alone.
+        // If it is unavailable, an explicit Rustls choice must fail closed.
+        let available = crate::quic::tls::rustls_tls_provider().is_ok();
+        assert_eq!(pinned.stage.quic_tls.is_some(), available);
+        if let Some(provider) = &pinned.stage.quic_tls {
+            assert!(!provider.supports_ech());
+        }
+        let provider: Arc<dyn QuicClientConfigProvider> = Arc::new(BoringTlsProvider::new());
+        let custom = pinned.with_quic_tls_provider(provider.clone());
+        assert!(Arc::ptr_eq(&custom.stage.quic_tls.unwrap(), &provider));
     }
 
     #[tokio::test]

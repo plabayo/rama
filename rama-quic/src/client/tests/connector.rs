@@ -225,7 +225,7 @@ mod out_of_band {
     use rama_tls::server::TlsServerConfig;
 
     use super::*;
-    use crate::{ServerConfig, tls::TlsOptions};
+    use crate::tls::{QuicServerConfigProvider as _, TlsOptions};
 
     #[tokio::test]
     async fn an_alpn_offer_must_be_negotiated_unless_agreed_out_of_band() {
@@ -240,11 +240,12 @@ mod out_of_band {
                     .with_server_auth(identity.clone());
                 let server = Endpoint::bind_server(
                     WeakScope::detached(),
-                    ServerConfig::try_from_rama_tls(
-                        &tls,
-                        TlsOptions::default().with_alpn(AlpnPolicy::OutOfBandAgreement),
-                    )
-                    .unwrap(),
+                    crate::tls::RustlsTlsProvider::configured()
+                        .server_config(
+                            &tls,
+                            TlsOptions::default().with_alpn(AlpnPolicy::OutOfBandAgreement),
+                        )
+                        .unwrap(),
                     SocketAddress::local_ipv4(0),
                 )
                 .await
@@ -259,9 +260,18 @@ mod out_of_band {
                         pending::<()>().await;
                     }
                 });
-                let quic = connector(
+                let client_tls = TlsClientConfig::new()
+                    .try_with_server_trust_anchors([identity.cert_chain.last().unwrap().clone()])
+                    .unwrap()
+                    .with_alpn(
+                        [ApplicationProtocol::from(b"rama-quic-test")]
+                            .into_iter()
+                            .collect(),
+                    );
+                let quic = QuicConnector::new(
                     SharedQuicEndpoint::managed(WeakScope::detached()),
-                    &identity,
+                    client_tls,
+                    std::sync::Arc::new(crate::tls::RustlsTlsProvider::configured()),
                 );
                 let input =
                     ConnectRequest::new(HostWithPort::localhost_domain_with_port(address.port()));

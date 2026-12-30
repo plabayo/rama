@@ -116,8 +116,7 @@ impl Pair {
             .with_store_server_cert_chain(true)
             .try_with_server_trust_anchors([identity.cert_chain.last().unwrap().clone()])
             .unwrap();
-        // Select explicitly: dev-dependencies also enable Rustls, whose default
-        // would otherwise silently make the Boring test run exercise Rustls.
+        // Exercise the same provider selection as production, including mixed builds.
         let (client_provider, server_provider) = rama_quic::test_utils::tls_providers().unwrap();
         let mut server_config = rama_quic::ServerConfig::try_from_rama_tls_with_provider(
             &server_tls,

@@ -41,6 +41,14 @@ use crate::{
 
 pub(super) const HEADERS: &[ValuesExercise] = &[
     decode!(Accept, |h| {
+        let offers = [
+            rama_http_types::mime::TEXT_PLAIN_UTF_8,
+            rama_http_types::mime::APPLICATION_JSON,
+        ];
+        if let Some(index) = h.preferred_index(&offers) {
+            let selected = offers.get(index..=index).unwrap_or_default();
+            assert_eq!(h.preferred_index(selected), Some(0));
+        }
         for qv in h.0.iter() {
             quality_value(qv);
             mime_type(&qv.value);

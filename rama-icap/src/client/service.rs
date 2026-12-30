@@ -1,5 +1,9 @@
-use rama_core::{Service, extensions::ExtensionsRef, io::Io};
-use rama_net::client::{ConnectionError, ConnectorService, EstablishedClientConnection};
+use rama_core::{Service, error::BoxError, extensions::ExtensionsRef, io::Io};
+use rama_net::client::{
+    ConnectRequest, ConnectionError, ConnectorService, EstablishedClientConnection,
+    pool::{BasicConnId, BasicConnIdentifier, LruDropPool, PooledConnector},
+};
+use std::time::Duration;
 
 use crate::{client::ClientConnection, io::ConnectionOptions};
 
@@ -23,7 +27,39 @@ pub struct Client<S> {
     options: ConnectionOptions,
 }
 
+/// A transport pool for the standard ICAP connection request.
+/// Use separate clients or pool partitions for distinct trust or tenant policies.
+pub type PooledClient<S> = Client<
+    PooledConnector<
+        S,
+        LruDropPool<<S as ConnectorService<ConnectRequest>>::Connection, BasicConnId>,
+        BasicConnIdentifier,
+    >,
+>;
+
 impl<S> Client<S> {
+    /// Pool transports below ICAP framing. The health watcher discards
+    /// connections with incomplete transactions. Keep the resulting client
+    /// across requests. The wait bound covers pool admission only.
+    pub fn pooled(
+        inner: S,
+        max_active: usize,
+        max_total: usize,
+        idle: Duration,
+        wait: Duration,
+    ) -> Result<PooledClient<S>, BoxError>
+    where
+        S: ConnectorService<ConnectRequest>,
+    {
+        let pool = LruDropPool::try_new(max_active, max_total)?
+            .with_drop_connection_if_no_response(false)
+            .with_idle_timeout(idle);
+        Ok(Client::new(
+            PooledConnector::new(inner, pool, BasicConnIdentifier::new())
+                .with_wait_for_pool_timeout(wait),
+        ))
+    }
+
     /// Create an ICAP connector over `inner`.
     pub const fn new(inner: S) -> Self {
         Self {

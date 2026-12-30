@@ -708,9 +708,11 @@ mod concrete_transport_tests {
                     .with_alpn(Default::default());
                 let server = Endpoint::bind_server(
                     WeakScope::detached(),
-                    ServerConfig::try_from_rama_tls(
+                    // Only Rustls supports an out-of-band HTTP/3 agreement.
+                    ServerConfig::try_from_rama_tls_with_provider(
                         &server_tls,
                         TlsOptions::default().with_alpn(AlpnPolicy::OutOfBandAgreement),
+                        &rama_quic::tls::RustlsTlsProvider::configured(),
                     )
                     .unwrap(),
                     SocketAddress::local_ipv4(0),
@@ -766,6 +768,7 @@ mod concrete_transport_tests {
                     tls.set_alpn_policy(policy);
                 }
                 let connector = Http3Connector::builder(WeakScope::detached())
+                    .with_tls_provider(rama_quic::tls::rustls_tls_provider().unwrap())
                     .with_tls_config(tls)
                     .build_lazy()
                     .unwrap();

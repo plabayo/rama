@@ -225,7 +225,7 @@ impl Library {
         let runtime = roto::Runtime::from_lib(self.items).map_err(|e| e.to_string())?;
         runtime
             .check(path.as_ref())
-            .map_err(|error| report(&error))?;
+            .map_err(crate::compile_error::report)?;
         self.diagnostics.finish_compilation()
     }
 
@@ -268,7 +268,9 @@ impl Library {
     fn compile_tree(mut self, tree: roto::load::FileTree) -> Result<Program, BoxError> {
         self.finish_modules();
         let runtime = roto::Runtime::from_lib(self.items).map_err(|e| e.to_string())?;
-        let compiled = runtime.compile(tree).map_err(|error| report(&error))?;
+        let compiled = runtime
+            .compile(tree)
+            .map_err(crate::compile_error::report)?;
         self.diagnostics.finish_compilation()?;
         Ok(Program(
             compiled,
@@ -276,10 +278,4 @@ impl Library {
             crate::Startup::default(),
         ))
     }
-}
-
-fn report(error: &roto::RotoReport) -> BoxError {
-    let mut message = String::new();
-    let _written = error.write(&mut message, false);
-    message.into()
 }

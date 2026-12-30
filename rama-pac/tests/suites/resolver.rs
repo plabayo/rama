@@ -1,6 +1,9 @@
 //! Script providers and the resolver that drives them.
 
+use rama_net::address::{Domain, ip::ipnet::IpNet};
+use rama_pac::{PacDirectives, PacGenerator};
 use std::assert_matches;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -1945,4 +1948,125 @@ async fn scoped_worker_dns_can_poll_timers() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn networks_match_literals_in_rule_order() {
+    let route = || "PROXY internal:8080".parse::<PacDirectives>().unwrap();
+    let script = PacGenerator::new()
+        .with_network(
+            PacDirectives::direct(),
+            "192.0.2.1".parse::<std::net::IpAddr>().unwrap(),
+        )
+        .with_network(route(), "192.0.2.0/25".parse::<IpNet>().unwrap())
+        .with_network(route(), "2001:db8::/33".parse::<IpNet>().unwrap())
+        .with_network(PacDirectives::direct(), "::/0".parse::<IpNet>().unwrap())
+        .with_route(route(), [Domain::from_static("example.org")])
+        .generate();
+    let resolver = crate::resolver_builder()
+        .build_static(script.as_str())
+        .unwrap();
+    for (host, matched) in [
+        ("192.0.2.1", false),
+        ("192.0.2.127", true),
+        ("192.0.2.128", false),
+        ("[2001:db8::1]", true),
+        ("[2001:db8:8000::]", false),
+        ("[::1]", false),
+        ("www.example.org", true),
+        ("unrelated.test", false),
+    ] {
+        let request = format!("http://{host}/");
+        let routes = resolver.find_proxy(&uri(&request)).await.unwrap();
+        assert_eq!(
+            routes.to_string(),
+            if matched {
+                "PROXY internal:8080"
+            } else {
+                "DIRECT"
+            },
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_networks_agree_with_ipnet_at_every_prefix_boundary() {
+    // Decreasing prefix lengths let a single script exercise every mask.
+    // Flip the first bit outside each prefix to miss the next narrower rule.
+    for (base, width) in [
+        ("198.51.100.171", 32u8),
+        ("2001:db8:fedc:ba98:7654:3210:abcd:9876", 128),
+    ] {
+        let base = base.parse::<IpAddr>().unwrap();
+        let mut rules = Vec::new();
+        let mut generator = PacGenerator::new();
+        for bits in (0..=width).rev() {
+            let net = IpNet::new(base, bits).unwrap();
+            let route = format!("PROXY test:{}", 8000 + u16::from(bits));
+            generator.set_network(route.parse().unwrap(), net);
+            rules.push((net, route));
+        }
+        let script = generator.generate();
+        let resolver = crate::resolver_builder()
+            .build_static(script.as_str())
+            .unwrap();
+        for bits in 0..=width {
+            let address = if bits == width {
+                base
+            } else {
+                let shift = width - bits - 1;
+                match base {
+                    IpAddr::V4(v) => IpAddr::V4(Ipv4Addr::from(u32::from(v) ^ (1 << shift))),
+                    IpAddr::V6(v) => IpAddr::V6(Ipv6Addr::from(u128::from(v) ^ (1 << shift))),
+                }
+            };
+            let host = match address {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            let expected = rules
+                .iter()
+                .find(|(net, _)| net.contains(&address))
+                .unwrap();
+            let result = resolver
+                .find_proxy(&uri(&format!("http://{host}/")))
+                .await
+                .unwrap();
+            assert_eq!(result.to_string(), expected.1, "{host}/{bits}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn literal_parser_handles_browser_spellings_and_rejects_malformed_hosts() {
+    // Feed the PAC entry point directly. A URI parser would reject or
+    // canonicalize the host before the script could examine it.
+    let mut generator = PacGenerator::new();
+    for network in ["::/0", "0.0.0.0/0"] {
+        generator.set_network(
+            "PROXY test:8080".parse().unwrap(),
+            network.parse::<IpNet>().unwrap(),
+        );
+    }
+    let script = generator.generate();
+    let script = script.as_str().replacen("FindProxyForURL", "lookup", 1);
+    let probe = format!(
+        r#"{script}
+function FindProxyForURL(url, host) {{
+  var valid = ["[2001:DB8::1]", "::FFFF:192.0.2.1", "255.255.255.255", "::"];
+  var invalid = ["[::1", "1:2:3", "012.0.0.1", "0.0.0.256", ":::", "::0::", "bad.example",
+                 "1:2:3:4:5:6:7:8::", "1:2:3:4:5:6:7:8:9", "fe80::1%lo", "[192.0.2.1]"];
+  var i;
+  for (i = 0; i < valid.length; ++i) if (lookup(url, valid[i]) !== "PROXY test:8080") return "PROXY fail:1";
+  for (i = 0; i < invalid.length; ++i) if (lookup(url, invalid[i]) !== "DIRECT") return "PROXY fail:2";
+  return "DIRECT";
+}}"#
+    );
+    let resolver = crate::resolver_builder().build_static(probe).unwrap();
+    let result = resolver
+        .find_proxy(&uri("http://test.example/"))
+        .await
+        .unwrap();
+    assert_eq!(result.to_string(), "DIRECT");
 }

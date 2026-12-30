@@ -461,6 +461,7 @@ std = [
     "dep:rama-json",
     "dep:tokio-util",
     "dep:tracing-subscriber",
+    "dep:windows-sys",
     "rama-core/std",
     "rama-json/std",
     "rama-icap?/std",
@@ -723,6 +724,9 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"], opti
 
 [target.'cfg(target_family = "unix")'.dependencies]
 rama-unix = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_EventLog", "Win32_Security"], optional = true }
 
 [build-dependencies]
 rustversion = { workspace = true }

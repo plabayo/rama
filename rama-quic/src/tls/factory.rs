@@ -181,27 +181,25 @@ pub trait QuicServerConfigProvider: fmt::Debug + Send + Sync {
 }
 
 /// Select the feature-default configuration provider once when constructing a connector.
-/// Rustls with an enabled cryptographic implementation is preferred, then BoringSSL.
+/// Prefer BoringSSL like the HTTP client, then Rustls with an enabled crypto provider.
+/// Pass an explicit provider to pin a backend regardless of feature unification.
 pub fn default_tls_provider() -> Result<Arc<dyn QuicClientConfigProvider>, TlsConfigError> {
-    #[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
-    {
-        Ok(Arc::new(RustlsTlsProvider::new(
-            rustls_crypto::configured_provider(),
-        )))
+    core::cfg_select! {
+        feature = "boring" => Ok(Arc::new(BoringTlsProvider::new())),
+        feature = "rustls" => rustls_tls_provider(),
+        _ => Err(TlsConfigError::BackendUnavailable),
     }
-    #[cfg(all(
-        feature = "boring",
-        not(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))
-    ))]
-    {
-        Ok(Arc::new(BoringTlsProvider::new()))
-    }
-    #[cfg(not(any(
-        feature = "boring",
-        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
-    )))]
-    {
-        Err(TlsConfigError::BackendUnavailable)
+}
+
+/// Select Rustls explicitly, even when feature unification also enables BoringSSL.
+/// Return [TlsConfigError::BackendUnavailable] if no Rustls packet provider is built.
+#[cfg(feature = "rustls")]
+pub fn rustls_tls_provider() -> Result<Arc<dyn QuicClientConfigProvider>, TlsConfigError> {
+    core::cfg_select! {
+        any(feature = "aws-lc", feature = "ring") => {
+            Ok(Arc::new(RustlsTlsProvider::configured()))
+        }
+        _ => Err(TlsConfigError::BackendUnavailable),
     }
 }
 
@@ -217,6 +215,12 @@ pub struct RustlsTlsProvider {
 
 #[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
 impl RustlsTlsProvider {
+    /// Pin Rustls for either endpoint using Rama's configured Rustls crypto provider.
+    /// This does not install a process-wide default or select BoringSSL in mixed builds.
+    pub fn configured() -> Self {
+        Self::new(rustls_crypto::configured_provider())
+    }
+
     /// Select Rustls's native cryptographic provider for this adapter.
     ///
     /// This backend-specific constructor intentionally accepts the Rustls type
@@ -618,27 +622,15 @@ impl ServerConfig {
     }
 }
 
-/// Select the feature-default server configuration provider.
+/// Select the server provider with the same priority as [default_tls_provider].
+#[cfg_attr(docsrs, doc(cfg(any(feature = "boring", feature = "rustls"))))]
 pub fn default_server_tls_provider() -> Result<Arc<dyn QuicServerConfigProvider>, TlsConfigError> {
-    #[cfg(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))]
-    {
-        Ok(Arc::new(RustlsTlsProvider::new(
-            rustls_crypto::configured_provider(),
-        )))
-    }
-    #[cfg(all(
-        feature = "boring",
-        not(all(feature = "rustls", any(feature = "aws-lc", feature = "ring")))
-    ))]
-    {
-        Ok(Arc::new(BoringTlsProvider::new()))
-    }
-    #[cfg(not(any(
-        feature = "boring",
-        all(feature = "rustls", any(feature = "aws-lc", feature = "ring"))
-    )))]
-    {
-        Err(TlsConfigError::BackendUnavailable)
+    core::cfg_select! {
+        feature = "boring" => Ok(Arc::new(BoringTlsProvider::new())),
+        all(feature = "rustls", any(feature = "aws-lc", feature = "ring")) => {
+            Ok(Arc::new(RustlsTlsProvider::configured()))
+        }
+        _ => Err(TlsConfigError::BackendUnavailable),
     }
 }
 
@@ -730,7 +722,7 @@ mod tests {
 
     #[cfg(any(target_vendor = "apple", windows))]
     fn check_platform_quic_configs(verify_native: bool) -> Result<(), BoxError> {
-        let provider = RustlsTlsProvider::new(rustls_crypto::configured_provider());
+        let provider = RustlsTlsProvider::configured();
         let (cert_chain, private_key) = generate_server_auth(GeneratedServerAuthConfig::default())?;
         let auth = ServerAuthData {
             cert_chain,
@@ -832,7 +824,7 @@ mod tests {
     #[cfg(any(target_vendor = "apple", windows))]
     #[test]
     fn platform_quic_sessions_resume_until_a_trust_event() -> Result<(), BoxError> {
-        let provider = RustlsTlsProvider::new(rustls_crypto::configured_provider());
+        let provider = RustlsTlsProvider::configured();
         let (cert_chain, private_key) = generate_server_auth(GeneratedServerAuthConfig::default())?;
         let auth = ServerAuthData {
             cert_chain,
@@ -942,7 +934,7 @@ mod tests {
 
     #[test]
     fn cached_rustls_configs_reject_ip_literal_sni() {
-        let provider = Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider()));
+        let provider = Arc::new(RustlsTlsProvider::configured());
         let cache = ClientConfigCache::new(provider, TlsOptions::default());
         let config = TlsClientConfig::new()
             .with_server_verify(ServerVerifyMode::Disable)
@@ -971,7 +963,7 @@ mod tests {
 
     #[test]
     fn native_settings_affect_only_the_selected_provider() {
-        let rustls = RustlsTlsProvider::new(rustls_crypto::configured_provider());
+        let rustls = RustlsTlsProvider::configured();
         let boring = BoringTlsProvider::new();
         let config =
             TlsClientConfig::new().with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect());
@@ -1043,7 +1035,7 @@ mod tests {
         let caches = [
             ClientConfigCache::new(Arc::new(BoringTlsProvider::new()), TlsOptions::default()),
             ClientConfigCache::new(
-                Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider())),
+                Arc::new(RustlsTlsProvider::configured()),
                 TlsOptions::default(),
             ),
         ];
@@ -1104,7 +1096,7 @@ mod tests {
         let configs = [
             ClientConfigCache::new(Arc::new(BoringTlsProvider::new()), TlsOptions::default()),
             ClientConfigCache::new(
-                Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider())),
+                Arc::new(RustlsTlsProvider::configured()),
                 TlsOptions::default(),
             ),
         ];
@@ -1143,7 +1135,7 @@ mod tests {
     #[test]
     fn config_caches_reuse_foreign_changes_and_apply_own_changes() {
         let rustls = ClientConfigCache::new(
-            Arc::new(RustlsTlsProvider::new(rustls_crypto::configured_provider())),
+            Arc::new(RustlsTlsProvider::configured()),
             TlsOptions::default(),
         );
         let boring =
@@ -1209,4 +1201,15 @@ mod tests {
             &retained_boring.crypto
         ));
     }
+}
+
+#[cfg(all(test, feature = "boring"))]
+#[test]
+fn default_providers_prefer_boring_when_available() {
+    let expected = format!("{:?}", BoringTlsProvider::new());
+    assert_eq!(format!("{:?}", default_tls_provider().unwrap()), expected);
+    assert_eq!(
+        format!("{:?}", default_server_tls_provider().unwrap()),
+        expected
+    );
 }

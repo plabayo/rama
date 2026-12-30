@@ -12,7 +12,7 @@ use rama_net::{
 };
 use rama_quic::{
     Endpoint, QuicConnectionInfo, ServerConfig,
-    tls::{QuicClientConfigProvider, TlsOptions, default_tls_provider},
+    tls::{QuicClientConfigProvider, TlsOptions, rustls_tls_provider},
 };
 use rama_tls::{
     client::{NegotiatedTlsParameters, TlsClientConfig},
@@ -26,7 +26,7 @@ use rama_quic::tls::BoringTlsProvider;
 
 fn providers() -> Vec<Arc<dyn QuicClientConfigProvider>> {
     vec![
-        default_tls_provider().unwrap(),
+        rustls_tls_provider().unwrap(),
         #[cfg(feature = "boring")]
         Arc::new(BoringTlsProvider::new()),
     ]

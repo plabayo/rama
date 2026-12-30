@@ -764,14 +764,33 @@ async fn http_connect_tunnel_carries_and_reuses_plain_icap() {
         HttpConnectProxyConnectorLayer::new().into_layer(
             HttpConnector::<_, ProxyRequestBody<Body>>::new(transport, WeakScope::detached()),
         );
-    let pool = LruDropPool::try_new(1, 2)
-        .unwrap()
-        .with_drop_connection_if_no_response(false);
-    let client = Arc::new(crate::client::Client::new(PooledConnector::new(
-        transport,
-        pool,
+    for (active, total) in [(0, 1), (1, 0), (2, 1)] {
+        assert!(
+            crate::client::Client::pooled(
+                transport.clone(),
+                active,
+                total,
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(2),
+            )
+            .is_err()
+        );
+    }
+    let unpooled = Arc::new(crate::client::Client::new(PooledConnector::new(
+        transport.clone(),
+        rama_net::client::pool::NoPool::default(),
         BasicConnIdentifier::new(),
     )));
+    let client = Arc::new(
+        crate::client::Client::pooled(
+            transport,
+            1,
+            2,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
     let mut endpoint = ServiceEndpoint::new("icap://icap.test/scan").unwrap();
     endpoint.insert_connection_extension(ProxyRoute::Proxy(
         "http://proxy.test:8080".parse::<ProxyAddress>().unwrap(),
@@ -790,7 +809,7 @@ async fn http_connect_tunnel_carries_and_reuses_plain_icap() {
     });
     let service = AdaptationLayer::new(client)
         .with_request_service(endpoint.clone())
-        .with_response_service(endpoint)
+        .with_response_service(endpoint.clone())
         .layer(inner);
     let response = Box::pin(service.serve(Request::new(Body::from("plain-connect-request"))))
         .await
@@ -806,6 +825,15 @@ async fn http_connect_tunnel_carries_and_reuses_plain_icap() {
         1,
         "OPTIONS, REQMOD and RESPMOD must reuse one CONNECT tunnel",
     );
+
+    // A caller can substitute its own pool without changing ICAP framing.
+    let options = OptionsService::new(unpooled);
+    for expected in [2, 3] {
+        Box::pin(options.serve(endpoint.options_request().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(tunnels.load(Ordering::Relaxed), expected);
+    }
 }
 
 #[tokio::test]

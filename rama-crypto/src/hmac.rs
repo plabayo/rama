@@ -48,6 +48,19 @@ cfg_select! {
 pub struct HmacSha2(Key);
 
 impl HmacSha2 {
+    /// Prepare a protocol-supplied key of arbitrary length (RFC 2104).
+    /// Use a high-entropy secret of at least 32 bytes for new protocols.
+    pub fn from_slice_256(key: &[u8]) -> Result<Self, BoxError> {
+        cfg_select! {
+            any(feature = "aws-lc", feature = "ring") => {
+                Ok(Self(Key::new(hmac::HMAC_SHA256, key)))
+            }
+            _ => {
+                Ok(Self(Key::Sha256(::hmac::Hmac::<::sha2::Sha256>::new_from_slice(key).context("initialize HMAC-SHA-256")?)))
+            }
+        }
+    }
+
     /// Create an HMAC-SHA-256 key from a 32-byte secret.
     pub fn new_256(seed: &[u8; 32]) -> Self {
         cfg_select! {
@@ -80,6 +93,19 @@ impl HmacSha2 {
                 rand::rngs::SysRng.try_fill_bytes(&mut key)
                     .context("generate HMAC-SHA-256 key")?;
                 Ok(Self::new_256(&key))
+            }
+        }
+    }
+
+    /// Prepare a protocol-supplied key of arbitrary length (RFC 2104).
+    /// Use a high-entropy secret of at least 64 bytes for new protocols.
+    pub fn from_slice_512(key: &[u8]) -> Result<Self, BoxError> {
+        cfg_select! {
+            any(feature = "aws-lc", feature = "ring") => {
+                Ok(Self(Key::new(hmac::HMAC_SHA512, key)))
+            }
+            _ => {
+                Ok(Self(Key::Sha512(::hmac::Hmac::<::sha2::Sha512>::new_from_slice(key).context("initialize HMAC-SHA-512")?)))
             }
         }
     }
@@ -183,6 +209,36 @@ impl HmacSha2 {
 #[cfg(test)]
 mod tests {
     use super::HmacSha2;
+
+    #[test]
+    fn long_keys_use_provider_key_normalization() {
+        let msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        let key = [0xaa; 131];
+        let mac = HmacSha2::from_slice_256(&key).unwrap();
+        // RFC 4231 test case 6.
+        assert_eq!(
+            sign(&mac, msg),
+            [
+                0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f, 0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5,
+                0xb7, 0x7f, 0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14, 0x05, 0x46, 0x04, 0x0f,
+                0x0e, 0xe3, 0x7f, 0x54
+            ]
+        );
+        let mac = HmacSha2::from_slice_512(&key).unwrap();
+        let tag = sign(&mac, msg);
+        assert_eq!(
+            tag,
+            [
+                0x80, 0xb2, 0x42, 0x63, 0xc7, 0xc1, 0xa3, 0xeb, 0xb7, 0x14, 0x93, 0xc1, 0xdd, 0x7b,
+                0xe8, 0xb4, 0x9b, 0x46, 0xd1, 0xf4, 0x1b, 0x4a, 0xee, 0xc1, 0x12, 0x1b, 0x01, 0x37,
+                0x83, 0xf8, 0xf3, 0x52, 0x6b, 0x56, 0xd0, 0x37, 0xe0, 0x5f, 0x25, 0x98, 0xbd, 0x0f,
+                0xd2, 0x21, 0x5d, 0x6a, 0x1e, 0x52, 0x95, 0xe6, 0x4f, 0x73, 0xf6, 0x3f, 0x0a, 0xec,
+                0x8b, 0x91, 0x5a, 0x98, 0x5d, 0x78, 0x65, 0x98
+            ]
+        );
+        mac.verify(msg, &tag).unwrap();
+        assert!(mac.verify(msg, &tag[..63]).is_err());
+    }
 
     fn sign(key: &HmacSha2, data: &[u8]) -> Vec<u8> {
         let mut signature = vec![0; key.signature_len()];

@@ -7,6 +7,9 @@
 //! path-based checks can race with concurrent directory changes.
 
 mod atomic;
+mod staged;
+#[doc(inline)]
+pub use staged::StagedFile;
 mod sanitize;
 #[doc(inline)]
 pub use atomic::{atomic_write, atomic_write_sync};

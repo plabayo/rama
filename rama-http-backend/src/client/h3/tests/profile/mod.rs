@@ -243,7 +243,13 @@ async fn fixture_with_connections(profile: QuicProfile, connections: usize) -> F
     let server_tls = TlsServerConfig::new()
         .with_alpn([ApplicationProtocol::HTTP_3].into_iter().collect())
         .with_server_auth(identity.clone());
-    let mut config = ServerConfig::try_from_rama_tls(&server_tls, TlsOptions::default()).unwrap();
+    // These wire tests exercise a BoringSSL client against an independent Rustls peer.
+    let mut config = ServerConfig::try_from_rama_tls_with_provider(
+        &server_tls,
+        TlsOptions::default(),
+        &rama_quic::tls::RustlsTlsProvider::configured(),
+    )
+    .unwrap();
     config.set_capture(CaptureLimits::default());
     let server = Endpoint::bind_server(WeakScope::detached(), config, SocketAddress::local_ipv4(0))
         .await

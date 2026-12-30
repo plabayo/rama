@@ -140,6 +140,20 @@ source during setup, you need C/C++ build tools even though rama itself is
 written in Rust. If `just qa` fails with a cryptic low-level compiler or linker
 error, a missing `cmake` or `clang`/`llvm` is the most likely cause.
 
+For a cross-build, install the Rust target and provide a C/C++ toolchain
+and sysroot for that same target. Keep CMake, Clang and libclang runnable
+on the build host so bindgen can read the target headers. For example,
+when targeting `aarch64-unknown-linux-gnu`, set
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` and the target-specific
+`CC_aarch64_unknown_linux_gnu` and `CXX_aarch64_unknown_linux_gnu`.
+Use `CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_gnu` for a custom sysroot.
+Global compiler overrides can also affect build scripts compiled for the host.
+
+Run `cargo check --locked -p rama-quic --no-default-features --features boring
+--target aarch64-unknown-linux-gnu` to check that configuration.
+Run `just rama-quic/qa-boring-isolation` to check the dependency graph
+and `just rama-quic/qa-backend boring` on the target to exercise handshakes.
+
 Once this is all done you should be able to run `just qa`.
 When all these pass you can be pretty certain that all tests in the GitHub CI step
 will also succeed. The difference still though is that GitHub Action will also run some of these tests on the MSRV and three platforms in total:

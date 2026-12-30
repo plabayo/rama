@@ -2,7 +2,7 @@
 
 mod service;
 #[doc(inline)]
-pub use service::Client;
+pub use service::{Client, PooledClient};
 
 pub mod options;
 

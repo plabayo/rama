@@ -1,5 +1,6 @@
-use crate::specifier::{QualityValue, sort_quality_values_non_empty_smallvec};
+use crate::specifier::{Quality, QualityValue, sort_quality_values_non_empty_smallvec};
 use rama_http_types::mime::{self, Mime};
+use std::cmp::Reverse;
 
 derive_non_empty_flat_csv_header! {
     #[header(name = ACCEPT, sep = Comma)]
@@ -85,6 +86,30 @@ derive_non_empty_flat_csv_header! {
     pub struct Accept(pub NonEmptySmallVec<7, QualityValue<Mime>>);
 }
 
+// Parameters constrain a range, then break ties within the same level.
+// A structured suffix is part of the subtype, not another wildcard.
+fn specificity(range: &Mime, offer: &Mime) -> Option<(u8, usize)> {
+    let rank = if range.essence_str() == offer.essence_str() {
+        2
+    } else if range.subtype() != mime::STAR || range.suffix().is_some() {
+        return None;
+    } else if range.type_() == offer.type_() {
+        1
+    } else if range.type_() == mime::STAR {
+        0
+    } else {
+        return None;
+    };
+    let mut count = 0usize;
+    for (name, value) in range.params() {
+        if offer.get_param(name) != Some(value) {
+            return None;
+        }
+        count = count.saturating_add(1);
+    }
+    Some((rank, count))
+}
+
 impl Accept {
     #[inline(always)]
     #[must_use]
@@ -120,6 +145,32 @@ impl Accept {
         Self::new_from_mime(mime::IMAGE_STAR)
     }
 
+    /// Select a concrete representation using RFC 9110 §12.5.1.
+    ///
+    /// The most specific applicable range determines each offer's quality,
+    /// even when that range excludes the offer. Ties use the first range
+    /// in this header and then the first offer. Preserve the original order
+    /// until selection. An empty or entirely excluded offer set returns None.
+    #[must_use]
+    pub fn preferred_index(&self, offers: &[Mime]) -> Option<usize> {
+        offers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, offer)| {
+                let (_, order, quality) = self
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, item)| {
+                        Some((specificity(&item.value, offer)?, Reverse(pos), item.quality))
+                    })
+                    .max_by_key(|&(specificity, order, _)| (specificity, order))?;
+                (quality != Quality::new_clamped(0)).then_some((quality, order, Reverse(index)))
+            })
+            .max()
+            .map(|(_, _, Reverse(index))| index)
+    }
+
     /// Sort (stable) the inner quality values by quality.
     #[inline(always)]
     pub fn sort_quality_values(&mut self) {
@@ -141,6 +192,60 @@ mod tests {
         mime::{TEXT_HTML, TEXT_PLAIN, TEXT_PLAIN_UTF_8},
     };
     use rama_utils::collections::non_empty_smallvec;
+
+    #[test]
+    fn most_specific_range_controls_quality() {
+        let select = |input, offers: &[Mime]| {
+            let header = HeaderValue::from_static(input);
+            Accept::decode(&mut std::iter::once(&header))
+                .unwrap()
+                .preferred_index(offers)
+        };
+        let offers = [TEXT_HTML, TEXT_PLAIN];
+        assert_eq!(select("*/*,text/html;q=0", &offers), Some(1));
+        assert_eq!(select("text/*;q=0,*/*", &offers), None);
+        assert_eq!(select("text/plain,text/html", &offers), Some(1));
+        assert_eq!(select("text/*", &offers), Some(0));
+        assert_eq!(select("*/*", &[]), None);
+        assert_eq!(
+            select("text/plain;charset=utf-8", &[TEXT_PLAIN, TEXT_PLAIN_UTF_8]),
+            Some(1)
+        );
+        assert_eq!(
+            select(
+                "application/json",
+                &["application/problem+json".parse().unwrap()]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn specificity_precedes_quality_across_field_lines() {
+        let header: Accept = test_decode(&[
+            "text/*;q=0.3, text/plain;q=0.7, text/plain;charset=utf-8;q=0",
+            "image/*;q=0.5, */*;q=0.1",
+        ])
+        .unwrap();
+        let offers = [
+            TEXT_PLAIN_UTF_8,
+            mime::APPLICATION_JSON,
+            TEXT_HTML,
+            mime::IMAGE_PNG,
+            TEXT_PLAIN,
+        ];
+        for (len, expected) in [
+            (5, Some(4)),
+            (4, Some(3)),
+            (3, Some(2)),
+            (2, Some(1)),
+            (1, None),
+        ] {
+            assert_eq!(header.preferred_index(&offers[..len]), expected);
+        }
+        let tied: Accept = test_decode(&["text/html;q=0, text/html, text/plain"]).unwrap();
+        assert_eq!(tied.preferred_index(&[TEXT_HTML, TEXT_PLAIN]), Some(1));
+    }
 
     macro_rules! test_header {
         ($name: ident, $input: expr, $expected: expr) => {
