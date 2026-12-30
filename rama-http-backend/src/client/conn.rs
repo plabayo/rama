@@ -209,6 +209,13 @@ where
         })
 }
 
+/// A completed TLS handshake without ALPN does not prove HTTP/2 support.
+pub(crate) fn requires_h2_confirmation(extensions: &Extensions) -> bool {
+    extensions
+        .get_ref::<NegotiatedTlsParameters>()
+        .is_some_and(|tls| tls.application_layer_protocol.is_none())
+}
+
 fn resolve_target_http_version<IO, Input>(io: &IO, input: &Input) -> Option<Version>
 where
     IO: ExtensionsRef,
@@ -863,10 +870,7 @@ where
             apply_h2_client_extensions_to_builder(&mut builder, input.extensions());
             response_limits.apply_h2(&mut builder);
 
-            let verify_peer = io
-                .extensions()
-                .get_ref::<NegotiatedTlsParameters>()
-                .is_some_and(|tls| tls.application_layer_protocol.is_none());
+            let verify_peer = requires_h2_confirmation(io.extensions());
             let (sender, conn) = builder.handshake(io).await.into_opaque_error()?;
             let peer_settings = verify_peer.then(|| conn.peer_settings_handle());
 
@@ -888,7 +892,6 @@ where
                 .instrument(conn_span),
             );
 
-            // A completed TLS handshake without ALPN does not prove HTTP/2 support.
             // There is no built-in deadline; a caller-supplied connector timeout
             // must include this readiness check as well as the TLS handshake.
             if let Some(peer_settings) = peer_settings

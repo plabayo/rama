@@ -164,13 +164,12 @@ impl ErrorResponse {
     /// Build the response for the configured proxy error policy.
     fn build(&self, context: RelayErrorContext<'_>, ingress: &WeakScope) -> Response {
         let abort = match context.reason {
-            RelayErrorReason::ProtocolMismatch => {
+            RelayErrorReason::ProtocolMismatch | RelayErrorReason::EgressConnectFailed => {
                 // Let the client receive the error on every admitted stream.
                 ingress.cancel(CLOSE_INGRESS);
                 false
             }
             RelayErrorReason::EgressClosed => true,
-            RelayErrorReason::EgressConnectFailed => context.version == Version::HTTP_2,
             RelayErrorReason::RequestFailed => {
                 self.abort_on_middleware_error && context.version != Version::HTTP_2
             }
@@ -265,8 +264,6 @@ impl HttpMitmRelay {
         http_server.http1_mut().set_half_close(true);
         // The relay observes upstream GOAWAY and EOF even before the first request.
         http_server.h2_mut().unset_idle_timeout();
-        // Mirrored upstream SETTINGS override the CONNECT baseline per connection.
-        http_server.h2_mut().set_enable_connect_protocol();
         http_server.h2_mut().set_observe_early_frames(true);
         http_server
             .h2_mut()
@@ -510,12 +507,11 @@ impl<M, P> HttpMitmRelay<M, P> {
                 ?target,
                 "client protocol conflicts with upstream HTTP version"
             );
-            // There is no live peer to bound an idle preconnect. Keep time
-            // for the client to send its request and receive the error response.
-            if detection.is_h2() && http_server.h2().idle_timeout().is_none() {
-                http_server.h2_mut().set_idle_timeout(IdleTimeout::DEFAULT);
-            }
-            return Ok(Some((detection, RelayState::Mismatch, None)));
+            return Ok(Some((
+                detection,
+                RelayState::Rejected(RelayErrorReason::ProtocolMismatch),
+                None,
+            )));
         }
         if !h2 {
             return Ok(Some((
@@ -641,15 +637,28 @@ impl<M, P> HttpMitmRelay<M, P> {
                     ingress_stream.extensions().insert(params);
                 }
             }
-            Some(Ok(None)) => {
+            Some(Ok(None)) if crate::client::requires_h2_confirmation(conn.extensions()) => {
                 return Err(BoxError::from_static_str(
-                    "upstream closed before initial H2 SETTINGS",
+                    "upstream TLS peer closed without ALPN or HTTP/2 SETTINGS",
                 ));
+            }
+            Some(Ok(None)) => {
+                // An HTTP/1-only origin may close on the h2 preface. The
+                // downstream still needs its own SETTINGS and gateway response.
+                tracing::debug!("upstream closed before initial H2 SETTINGS");
+                return Ok(Some((
+                    detection,
+                    RelayState::Rejected(RelayErrorReason::EgressConnectFailed),
+                    None,
+                )));
             }
             None | Some(Err(_)) => {
                 tracing::debug!("HTTP MITM Relay: using local SETTINGS without waiting further")
             }
         }
+        // Advertise extended CONNECT only with an upstream that can take
+        // requests. Mirrored SETTINGS still override this baseline.
+        http_server.h2_mut().set_enable_connect_protocol();
         let health = egress_connection_health(&conn);
         let client = middleware.layer(conn);
         Ok::<_, BoxError>(Some((
@@ -720,6 +729,14 @@ where
                     .context("serve HTTP MITM relay");
             }
         };
+        // Without a live peer, bound idle preconnects while allowing time
+        // for the client to send its request and receive the error response.
+        if matches!(relay_state, RelayState::Rejected(_))
+            && detection.is_h2()
+            && http_server.h2().idle_timeout().is_none()
+        {
+            http_server.h2_mut().set_idle_timeout(IdleTimeout::DEFAULT);
+        }
         let forbidden_trailers = self.forbidden_trailers.clone();
         let authority = self.authority.clone();
         let error_response = self.error_response.clone();
@@ -869,7 +886,7 @@ where
     Egress: Io + Unpin + ExtensionsRef,
     Middleware: Layer<HttpClientService<Body>>,
 {
-    Mismatch,
+    Rejected(RelayErrorReason),
     Http1(Mutex<Http1State<Egress, Middleware>>),
     Http2 {
         client: Middleware::Service,
@@ -949,6 +966,7 @@ where
     );
 
     let result = match (relay_mode, relay_state) {
+        (_, RelayState::Rejected(reason)) => Err(*reason),
         (RelayMode::Http1, RelayState::Http1(state)) => {
             let mut state = state.lock().await;
             serve_http1_request(&mut *state, req, scope, &method, &uri, version).await

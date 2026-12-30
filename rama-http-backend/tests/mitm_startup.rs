@@ -509,3 +509,35 @@ async fn graceful_cancel_during_peer_settings_finishes_a_slow_post() {
         timeout(SECOND, r.task).await.unwrap().unwrap().unwrap();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn origin_closing_before_settings_still_delivers_the_gateway_error() {
+    for target in [None, Some(Version::HTTP_2)] {
+        let mut r = relay(target, |_| {});
+        let (mut client, conn) = h2::client::handshake(MockSocket::new(r.client))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
+        let mut preface = [0; H2_MAGIC_PREFIX.len()];
+        timeout(SECOND, r.origin.read_exact(&mut preface))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&preface, H2_MAGIC_PREFIX);
+        // An HTTP/1-only origin may close as soon as it sees the h2 magic.
+        drop(r.origin);
+        tokio::task::yield_now().await;
+        let req = Request::get("http://example.com/")
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let (response, _) = client.send_request(req, true).unwrap();
+        assert_eq!(
+            timeout(SECOND, response).await.unwrap().unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(!client.is_extended_connect_protocol_enabled());
+        timeout(SECOND, driver).await.unwrap().unwrap().unwrap();
+        timeout(SECOND, r.task).await.unwrap().unwrap().unwrap();
+    }
+}
