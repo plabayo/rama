@@ -1328,9 +1328,9 @@ dependencies = [
 
 [[package]]
 name = "rama-boring"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f91e8ae76dbf6b0937e4b51e05ae4c050af73f7836fea2f2cce5d4bdfe77f14"
+checksum = "5eb5b56807d883151ecb95b979388e44d121fe86ea2ce6f92bafc7f5c70eee75"
 dependencies = [
  "bitflags",
  "foreign-types",
@@ -1341,9 +1341,9 @@ dependencies = [
 
 [[package]]
 name = "rama-boring-sys"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f426b3e6381fd0434d5f2a26a0e26ce4cd2d6b4317423339f9805c7d0c05df84"
+checksum = "8310728ff54982393fdfcfff4c79233354813dcc057e210a822cc6370b7509d1"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1353,9 +1353,9 @@ dependencies = [
 
 [[package]]
 name = "rama-boring-tokio"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59c656770b9ac308f414953743a363f5088bba3724fb6ce3444066fd07f0206f"
+checksum = "58cb7c667711129baa0b37863dfe22469d7ec9e212e41fbdacc85e6a3a1fbb17"
 dependencies = [
  "rama-boring",
  "rama-boring-sys",
