@@ -2,7 +2,7 @@
 
 The files in this directory are vendored from
 [jsonpath-standard/jsonpath-compliance-test-suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)
-at commit `e066b042b4ac29fc2677179781b5c07d9aa13da9`.
+at commit `9c3681e0822c4ac3c806c5c9b07c3737bc7d82be`.
 
 ## How rama uses this corpus
 
