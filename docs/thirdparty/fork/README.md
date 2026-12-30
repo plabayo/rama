@@ -37,12 +37,12 @@ as a distant relative.
     - Original: <https://github.com/hyperium/headers/blob/6a091bf3ae6ae39b22f4185a981efffe60a8b8e5/LICENSE>
     - Type: MIT
     - Copy: [./licenses/headers](./licenses/headers)
-- tonic: <https://github.com/grpc/grpc-rust/tree/d93048632f5dcf1073cc4a8708aa3d0159e18a45>
+- tonic: <https://github.com/grpc/grpc-rust/tree/f942524b017bc585a09c418a8b99b4060f7559b4>
   - developed upstream as `grpc/grpc-rust` (formerly `hyperium/tonic`); rama tracks the `tonic`,
     `tonic-prost`, `tonic-types`, `tonic-web`, `tonic-health` and build crates, not the new
     `grpc` crates
   - License:
-    - Original: <https://github.com/grpc/grpc-rust/blob/d93048632f5dcf1073cc4a8708aa3d0159e18a45/LICENSE>
+    - Original: <https://github.com/grpc/grpc-rust/blob/f942524b017bc585a09c418a8b99b4060f7559b4/LICENSE>
     - Type: MIT
     - Copy: [./licenses/tonic](./licenses/tonic)
 - http: <https://github.com/hyperium/http/tree/91b02a18413b9fe27eab7c1978953abb6445be7d>

@@ -414,6 +414,33 @@ impl<T> Streaming<T> {
         }
     }
 
+    /// Distinguish a second complete message from a framing error without
+    /// draining an arbitrary stream. The final poll also checks grpc-status.
+    pub(crate) async fn into_unary(mut self) -> Result<(T, Option<MetadataMap>), Status> {
+        let request = self.inner.direction == Direction::Request;
+        let message = self.message().await?.ok_or_else(|| {
+            Status::unimplemented(if request {
+                "Missing request message."
+            } else {
+                "Missing response message."
+            })
+        })?;
+        if self.message().await?.is_some() {
+            return Err(Status::unimplemented(if request {
+                "More than one request message."
+            } else {
+                "More than one response message."
+            }));
+        }
+        // Request trailers must not become caller-supplied initial metadata.
+        let trailers = if request {
+            None
+        } else {
+            self.inner.trailers.take().map(MetadataMap::from_headers)
+        };
+        Ok((message, trailers))
+    }
+
     /// Fetch the trailing metadata.
     ///
     /// This will drain the stream of all its messages to receive the trailing
@@ -584,6 +611,68 @@ mod tests {
             .unwrap()
             .block_on(collect(streaming(split(&wire, &sizes), None)));
         decoded.unwrap() == messages
+    }
+
+    #[tokio::test]
+    async fn unary_requires_exactly_one_message_and_checks_final_status() {
+        let message = frame(0, b"one");
+        let extra = frame(0, b"two");
+        for request in [true, false] {
+            for tail in [&[][..], &extra[..1], &extra[..HEADER_SIZE], &extra[..]] {
+                let wire = [message.as_slice(), tail].concat();
+                for cut in 0..=wire.len() {
+                    let frames = split(&wire, &[cut as u8])
+                        .into_iter()
+                        .map(Frame::data)
+                        .chain([
+                            Frame::data(Bytes::new()),
+                            Frame::trailers(status_trailers("0")),
+                        ])
+                        .map(Ok::<_, Status>);
+                    let body = Body::from_frame_stream(stream::iter(frames));
+                    let direction = if request {
+                        Direction::Request
+                    } else {
+                        Direction::Response(StatusCode::OK)
+                    };
+                    let result = Streaming::new(Raw, body, direction, None, None)
+                        .into_unary()
+                        .await;
+                    if tail.is_empty() {
+                        let (value, trailers) = result.unwrap();
+                        assert_eq!(value, "one");
+                        assert_eq!(trailers.is_some(), !request);
+                    } else {
+                        assert_eq!(
+                            result.unwrap_err().code(),
+                            if tail.len() == extra.len() {
+                                Code::Unimplemented
+                            } else {
+                                Code::Internal
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            streaming(vec![], None)
+                .into_unary()
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        let frames = [
+            Frame::data(Bytes::from(message)),
+            Frame::trailers(status_trailers("14")),
+        ];
+        let body = Body::from_frame_stream(stream::iter(frames.into_iter().map(Ok::<_, Status>)));
+        let response = Streaming::new_response(Raw, body, StatusCode::OK, None, None);
+        assert_eq!(
+            response.into_unary().await.unwrap_err().code(),
+            Code::Unavailable
+        );
     }
 
     #[tokio::test]
