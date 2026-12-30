@@ -100,8 +100,8 @@ enum Middleware {
 enum EgressMode {
     /// Egress ALPN said h2: egress handshake before ingress is served.
     Eager,
-    /// No hint: egress connects on the first ingress request.
-    Lazy,
+    /// No version hint: use the client preface to start the egress handshake.
+    Inferred,
 }
 
 #[derive(Clone)]
@@ -233,9 +233,7 @@ async fn harness_in_scope(
 
     let relay_scope = graceful.clone_weak();
     let relay_work = async move {
-        let mut relay = HttpMitmRelay::new(relay_scope).maybe_with_grace(grace);
-        // The origin controls closure in these propagation fixtures.
-        relay.h2_mut().maybe_set_idle_timeout(None);
+        let relay = HttpMitmRelay::new(relay_scope).maybe_with_grace(grace);
         let ingress = MockSocket::new(relay_ingress_stream);
         if let Some(scope) = ingress_scope {
             attach_scope(ingress.extensions(), &scope);
@@ -316,8 +314,7 @@ async fn harness_in_scope(
 }
 
 impl Harness {
-    /// Origin side of the egress connection, once handshaked. For the
-    /// lazy mode this completes on the first relayed request.
+    /// Origin side of the egress connection after the handshake.
     async fn origin(&mut self) -> OriginConn {
         self.origin
             .take()
@@ -443,9 +440,11 @@ async fn close_origin(mut origin: OriginConn, how: OriginClose) {
 
 /// The reported case: a preconnected (never used) h2 connection is closed
 /// by the origin after ~5s idle; the user navigates at 6.5s.
-async fn idle_preconnect_egress_close(how: OriginClose) {
-    let mut h = harness(EgressMode::Eager).await;
-    let mut origin = h.origin().await;
+async fn idle_preconnect_egress_close(mode: EgressMode, how: OriginClose) {
+    let mut h = harness(mode).await;
+    let mut origin = timeout(Duration::from_secs(1), h.origin())
+        .await
+        .expect("egress must handshake before the first request");
 
     tokio::select! {
         biased;
@@ -467,20 +466,31 @@ async fn idle_preconnect_egress_close(how: OriginClose) {
 
 #[tokio::test(start_paused = true)]
 async fn idle_preconnect_egress_eof_goes_away_on_ingress() {
-    idle_preconnect_egress_close(OriginClose::Eof).await;
+    idle_preconnect_egress_close(EgressMode::Eager, OriginClose::Eof).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn idle_preconnect_egress_goaway_goes_away_on_ingress() {
-    idle_preconnect_egress_close(OriginClose::GoAway).await;
+    idle_preconnect_egress_close(EgressMode::Eager, OriginClose::GoAway).await;
 }
 
-/// Long lived, lazily connected egress (no ALPN hint) closed after use.
-async fn idle_used_egress_close(how: OriginClose) {
-    let mut h = harness(EgressMode::Lazy).await;
+#[tokio::test(start_paused = true)]
+async fn client_preface_alone_starts_egress_and_propagates_idle_close() {
+    for how in [OriginClose::Eof, OriginClose::GoAway] {
+        idle_preconnect_egress_close(EgressMode::Inferred, how).await;
+    }
+}
 
+/// The default relay follows the origin across both idle windows, even without ALPN.
+async fn idle_used_egress_close(how: OriginClose) {
+    let mut h = harness(EgressMode::Inferred).await;
+
+    let mut origin = timeout(Duration::from_secs(1), h.origin()).await.unwrap();
+    timeout(Duration::from_secs(240), origin.accept())
+        .await
+        .unwrap_err();
+    assert!(!h.client_conn.is_finished());
     let resp = h.send(get("/first", &[])).await;
-    let mut origin = h.origin().await;
     let (_req, respond) = next_stream(&mut origin).await;
     respond_ok(respond, b"first");
     let (body, ()) = tokio::join!(read_body(resp), async {
@@ -495,20 +505,21 @@ async fn idle_used_egress_close(how: OriginClose) {
     tokio::select! {
         biased;
         accepted = origin.accept() => panic!("egress must be idle: {accepted:?}"),
-        () = sleep(Duration::from_secs(150)) => (),
+        () = sleep(Duration::from_secs(240)) => (),
     }
+    assert!(!h.client_conn.is_finished());
     close_origin(origin, how).await;
 
     h.assert_ingress_went_away().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn idle_used_lazy_egress_eof_goes_away_on_ingress() {
+async fn idle_used_inferred_egress_eof_goes_away_on_ingress() {
     idle_used_egress_close(OriginClose::Eof).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn idle_used_lazy_egress_goaway_goes_away_on_ingress() {
+async fn idle_used_inferred_egress_goaway_goes_away_on_ingress() {
     idle_used_egress_close(OriginClose::GoAway).await;
 }
 
@@ -874,11 +885,11 @@ async fn relay_grace_does_not_start_at_an_egress_goaway() {
     h.assert_ingress_went_away().await;
 }
 
-/// A lazily negotiated h2 egress gets the same budget once its transport ends.
+/// A preface-detected h2 egress gets the same budget once its transport ends.
 #[tokio::test(start_paused = true)]
-async fn a_lazy_h2_egress_end_starts_the_relay_grace() {
+async fn an_inferred_h2_egress_end_starts_the_relay_grace() {
     let mut h = harness_with_grace(
-        EgressMode::Lazy,
+        EgressMode::Inferred,
         Middleware::Propagate,
         Some(Duration::from_secs(2)),
     )
@@ -900,7 +911,7 @@ async fn a_lazy_h2_egress_end_starts_the_relay_grace() {
     close_origin(origin, OriginClose::Eof).await;
     timeout(Duration::from_secs(3), &mut h.relay)
         .await
-        .expect("the 2s grace applies to a lazily negotiated h2 egress")
+        .expect("the 2s grace applies to a preface-detected h2 egress")
         .expect("relay task")
         .expect("a relay cut by its grace ends without error");
 }

@@ -151,6 +151,7 @@ use rama_http_types::{
 };
 use rama_net::address::AuthorityRef;
 use rama_net::extensions::StreamTransformed;
+use rama_net::http::server::peek::H2_MAGIC_PREFIX;
 use rama_net::uri;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -383,10 +384,8 @@ struct ReadPreface<T, B> {
 #[derive(Debug)]
 pub(crate) struct Peer;
 
-const PREFACE: [u8; 24] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-
 fn valid_preface_part(offset: usize, bytes: &[u8]) -> bool {
-    PREFACE.get(offset..offset + bytes.len()) == Some(bytes)
+    H2_MAGIC_PREFIX.get(offset..offset + bytes.len()) == Some(bytes)
 }
 
 /// What a client sent first on an H2 connection, before any server output.
@@ -413,7 +412,7 @@ pub async fn inspect_client_initial_settings<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + ExtensionsRef,
 {
-    let mut prefix = [0; PREFACE.len()];
+    let mut prefix = [0; H2_MAGIC_PREFIX.len()];
     let mut received = 0;
     while received != prefix.len() {
         let count = io
@@ -434,6 +433,18 @@ where
         }
         received += count;
     }
+    let (io, frames) = inspect_client_settings_after_preface(io).await?;
+    Ok((io, Some(frames)))
+}
+
+/// Inspect initial SETTINGS after consuming the HTTP/2 magic. Replays the
+/// complete preface, SETTINGS and any read-ahead for the native server.
+pub(crate) async fn inspect_client_settings_after_preface<T>(
+    mut io: T,
+) -> Result<(Rewind<T>, ClientInitialFrames), crate::h2::Error>
+where
+    T: AsyncRead + AsyncWrite + Unpin + ExtensionsRef,
+{
     let mut header = [0; frame::HEADER_LEN];
     io.read_exact(&mut header)
         .await
@@ -462,18 +473,19 @@ where
     let connection_window_increment = buffered_connection_window_update(&read_ahead);
     let mut encoded = BytesMut::new();
     settings.encode(&mut encoded);
-    let mut rewind = BytesMut::with_capacity(prefix.len() + encoded.len() + read_ahead.len());
-    rewind.extend_from_slice(&prefix);
+    let mut rewind =
+        BytesMut::with_capacity(H2_MAGIC_PREFIX.len() + encoded.len() + read_ahead.len());
+    rewind.extend_from_slice(H2_MAGIC_PREFIX);
     // Preserve ignored flags as well as the literal ordered setting payload.
     rewind.extend_from_slice(&header);
     rewind.extend_from_slice(&encoded[frame::HEADER_LEN..]);
     rewind.extend_from_slice(&read_ahead);
     Ok((
         Rewind::new_buffered(io, rewind.freeze()),
-        Some(ClientInitialFrames {
+        ClientInitialFrames {
             settings,
             connection_window_increment,
-        }),
+        },
     ))
 }
 
@@ -1848,7 +1860,7 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut buf = [0; 24];
-        let mut rem = PREFACE.len() - self.pos;
+        let mut rem = H2_MAGIC_PREFIX.len() - self.pos;
 
         while rem > 0 {
             let mut buf = ReadBuf::new(&mut buf[..rem]);

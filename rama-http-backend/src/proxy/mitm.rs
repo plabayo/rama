@@ -5,7 +5,7 @@ use rama_core::{
     error::{BoxError, BoxErrorExt as _, ErrorContext as _, ErrorExt as _},
     extensions::ExtensionsRef,
     graceful::{Cause, Scope, WeakScope, attach_scope, enter_scope_with},
-    io::{AbortableIo, Bridge, BridgeIo, Io, rewind::Rewind},
+    io::{AbortableIo, Bridge, BridgeIo, Io},
     layer::ArcLayer,
     matcher::Matcher,
     service::service_fn,
@@ -26,9 +26,10 @@ use rama_http::{
 };
 use rama_http_core::{
     client::conn::http2::TransportEndSignal,
-    h2::server::inspect_client_initial_settings,
     server::conn::{
-        auto::Builder as AutoConnBuilder, http1::Builder as Http1ConnBuilder,
+        IdleTimeout,
+        auto::{Builder as AutoConnBuilder, Detection},
+        http1::Builder as Http1ConnBuilder,
         http2::Builder as H2ConnBuilder,
     },
 };
@@ -47,10 +48,7 @@ use rama_net::{
     uri::Uri,
 };
 use rama_utils::{guard::DropGuard, octets::mib_u32, time::deadline_after};
-use tokio::{
-    sync::{Mutex, watch},
-    time::Instant,
-};
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::{
     client::{
@@ -166,8 +164,12 @@ impl ErrorResponse {
     /// Build the response for the configured proxy error policy.
     fn build(&self, context: RelayErrorContext<'_>, ingress: &WeakScope) -> Response {
         let abort = match context.reason {
-            RelayErrorReason::ProtocolMismatch | RelayErrorReason::EgressClosed => true,
-            RelayErrorReason::EgressConnectFailed => context.version == Version::HTTP_2,
+            RelayErrorReason::ProtocolMismatch | RelayErrorReason::EgressConnectFailed => {
+                // Let the client receive the error on every admitted stream.
+                ingress.cancel(CLOSE_INGRESS);
+                false
+            }
+            RelayErrorReason::EgressClosed => true,
             RelayErrorReason::RequestFailed => {
                 self.abort_on_middleware_error && context.version != Version::HTTP_2
             }
@@ -207,9 +209,17 @@ pub type DefaultMiddleware = ArcLayer;
 /// HTTP/2 framing is unaffected.
 ///
 /// HTTP/2 header lists use [`H2SettingsLimits::header_list_size`] (256 KiB by
-/// default) when no peer header-list cap is mirrored, including lazy connections
-/// and late upstream SETTINGS. Explicit connection context settings retain their
+/// default) when no peer header-list cap is mirrored, including late upstream
+/// SETTINGS. Explicit connection context settings retain their
 /// precedence. The concurrent-stream fallback remains the native hop's cap.
+///
+/// The relay starts HTTP/2 upstream on the client's preface and initial
+/// SETTINGS, before the first request. An explicit egress [`TargetHttpVersion`]
+/// takes precedence. Conflicting versions yield [`RelayErrorReason::ProtocolMismatch`]
+/// and the connection drains. By default an established HTTP/2 pair stays
+/// open while idle until a peer closes it. Use [`Self::h2_mut`] to set an
+/// idle timeout. Without a compatible upstream the default first-request
+/// deadline still applies unless a timeout was explicitly configured.
 ///
 /// When an HTTP/2 egress connection ends (EOF, `GOAWAY`, error), the
 /// ingress connection is shut down gracefully with a `GOAWAY`, so idle
@@ -249,14 +259,11 @@ impl HttpMitmRelay {
     /// Create a new [`HttpMitmRelay`], ready to serve.
     pub fn new(scope: impl Into<WeakScope>) -> Self {
         let scope = scope.into();
-        // Baseline CONNECT-on for the *lazy* path (plain h2, no ALPN).
-        // The eager path in `serve()` overrides this per-conn via
-        // `H2ServerContextParams`, which is what closes #932 for TLS h2.
-        // See `rama_http_core::server::conn::http2::apply_h2_server_context_params`.
         let mut http_server = HttpServer::auto(scope.clone());
         // Request EOF must not discard a response still being produced by the origin.
         http_server.http1_mut().set_half_close(true);
-        http_server.h2_mut().set_enable_connect_protocol();
+        // The relay observes upstream GOAWAY and EOF even before the first request.
+        http_server.h2_mut().unset_idle_timeout();
         http_server.h2_mut().set_observe_early_frames(true);
         http_server
             .h2_mut()
@@ -391,11 +398,11 @@ impl<M, P> HttpMitmRelay<M, P> {
     }
 
     rama_utils::macros::generate_set_and_with! {
-        /// Hard cap on how long the eager phase-2 init waits for the
-        /// upstream's initial h2 SETTINGS frame before giving up and
-        /// proceeding without mirroring. Defaults to
-        /// [`DEFAULT_EAGER_PEER_SETTINGS_TIMEOUT`]. Only applies when
-        /// the egress IO carries `TargetHttpVersion(HTTP_2)`.
+        /// Budget for the upstream HTTP/2 handshake and SETTINGS. When h2 was
+        /// negotiated it includes the client preface. Otherwise normal server
+        /// deadlines apply until the client identifies itself and sends SETTINGS.
+        /// Late upstream SETTINGS skip mirroring.
+        /// Defaults to [`DEFAULT_EAGER_PEER_SETTINGS_TIMEOUT`].
         pub fn eager_peer_settings_timeout(mut self, timeout: Duration) -> Self {
             self.eager_peer_settings_timeout = timeout;
             self
@@ -435,41 +442,91 @@ impl<M, P> HttpMitmRelay<M, P> {
     }
 }
 
-impl<Ingress, Egress, M, P> Service<BridgeIo<Ingress, Egress>> for HttpMitmRelay<M, P>
-where
-    Ingress: Io + Unpin + ExtensionsRef,
-    Egress: Io + Unpin + ExtensionsRef,
-    (
-        RemoveRequestHeaderLayer,
-        M,
-        RemoveResponseHeaderLayer,
-        ValidateRequestHeaderLayer<Option<BoundAuthority<P>>>,
-    ): Layer<
-            HttpClientService<Body>,
-            Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
-        > + Clone,
-    M: Send + Sync + 'static + Clone,
-    P: Matcher<Request> + Clone,
-{
-    type Output = ();
-    type Error = BoxError;
+// A handoff keeps the accepted socket for the old worker. The caller
+// races the entire setup against the hard phase, including this wait.
+async fn until_shutdown<F: Future>(scope: &Scope, future: F) -> Option<F::Output> {
+    tokio::pin!(future);
+    match scope.run_until_cancelled(&mut future).await {
+        None if matches!(scope.cause(), Some(Cause::Handoff)) => Some(future.await),
+        result => result,
+    }
+}
 
-    async fn serve(
+impl<M, P> HttpMitmRelay<M, P> {
+    async fn prepare<I, E, L>(
         &self,
-        Bridge {
-            ingress: ingress_stream,
-            egress: egress_stream,
-        }: BridgeIo<Ingress, Egress>,
-    ) -> Result<Self::Output, Self::Error> {
-        let request_scope = self.scope.clone();
-        let (egress_health, egress_health_rx) = watch::channel(None);
-        let egress_health = Arc::new(egress_health);
-
-        tracing::debug!("HTTP MITM Relay: start");
-
+        relay_scope: &Scope,
+        http_server: &mut HttpServer<AutoConnBuilder>,
+        ingress_stream: &mut I,
+        egress_stream: E,
+        middleware: L,
+    ) -> Result<Option<(Detection, RelayState<E, L>, Option<WeakScope>)>, BoxError>
+    where
+        I: Io + Unpin + ExtensionsRef,
+        E: Io + Unpin + ExtensionsRef,
+        L: Layer<HttpClientService<Body>>,
+    {
+        let target = egress_stream
+            .extensions()
+            .get_ref::<TargetHttpVersion>()
+            .map(|t| t.0);
+        // A negotiated h2 connection shares one budget from the start. Without
+        // that hint, keep the auto server's deadlines until the client speaks.
+        let negotiated = (target == Some(Version::HTTP_2))
+            .then(|| deadline_after(Instant::now(), self.eager_peer_settings_timeout));
+        let inspect = async {
+            let Some(mut detection) = http_server.auto_builder().detect(ingress_stream).await?
+            else {
+                return Ok::<_, BoxError>(None);
+            };
+            let h2 = detection.is_h2() && target.is_none_or(|v| v == Version::HTTP_2);
+            let settings = if h2 {
+                detection.inspect_h2_settings(ingress_stream).await?
+            } else {
+                None
+            };
+            Ok(Some((detection, h2, settings)))
+        };
+        let detected = until_shutdown(relay_scope, async {
+            if let Some(deadline) = negotiated {
+                tokio::time::timeout_at(deadline, inspect)
+                    .await
+                    .map_err(|_elapsed| {
+                        BoxError::from_static_str("downstream initial H2 SETTINGS deadline elapsed")
+                    })?
+            } else {
+                inspect.await
+            }
+        })
+        .await;
+        let Some((detection, h2, downstream_settings)) = detected.transpose()?.flatten() else {
+            return Ok(None);
+        };
+        if target.is_some_and(|version| (version == Version::HTTP_2) != detection.is_h2()) {
+            tracing::debug!(
+                ?target,
+                "client protocol conflicts with upstream HTTP version"
+            );
+            return Ok(Some((
+                detection,
+                RelayState::Rejected(RelayErrorReason::ProtocolMismatch),
+                None,
+            )));
+        }
+        if !h2 {
+            return Ok(Some((
+                detection,
+                RelayState::Http1(Mutex::new(Http1State::New {
+                    egress_stream,
+                    middleware,
+                })),
+                None,
+            )));
+        }
+        let deadline = negotiated
+            .unwrap_or_else(|| deadline_after(Instant::now(), self.eager_peer_settings_timeout));
         // Use the same receive budget even when no peer SETTINGS can be mirrored
-        // (lazy h2 or a late upstream). Context overrides still take precedence.
-        let mut http_server = self.http_server.clone();
+        // because the upstream is late. Context overrides still take precedence.
         if let Some(limits) = ingress_stream.extensions().get_ref::<H2SettingsLimits>() {
             http_server
                 .h2_mut()
@@ -489,25 +546,6 @@ where
             .max_header_list_size
             .get_or_insert(egress_limits.header_list_size);
 
-        // Initial SETTINGS are selected before either native leg writes its frame.
-        // Mandatory downstream bytes cannot depend on a server SETTINGS response.
-        let deadline = deadline_after(Instant::now(), self.eager_peer_settings_timeout);
-        let egress_is_h2 = egress_stream
-            .extensions()
-            .get_ref::<TargetHttpVersion>()
-            .is_some_and(|target| target.0 == Version::HTTP_2);
-        let (ingress_stream, downstream_settings) = if egress_is_h2 {
-            tokio::time::timeout_at(deadline, inspect_client_initial_settings(ingress_stream))
-                .await
-                .map_err(|_elapsed| {
-                    BoxError::from_static_str("downstream initial H2 SETTINGS deadline elapsed")
-                })??
-        } else {
-            (
-                Rewind::new_buffered(ingress_stream, Default::default()),
-                None,
-            )
-        };
         if let Some(client) = downstream_settings {
             let params = &mut egress_params;
             // The relay forwards no pushes: whatever ENABLE_PUSH the client advertises,
@@ -540,7 +578,7 @@ where
             }
         }
         egress_stream.extensions().insert(egress_params);
-        // Eager and lazy egress both read the policy from the IO, never from the request.
+        // The egress reads the policy from the IO, never from the request.
         if !egress_stream
             .extensions()
             .contains::<HeaderValueWhitespacePolicy>()
@@ -550,7 +588,7 @@ where
                 .insert(self.header_value_whitespace);
         }
 
-        // Cancelled by the h2 egress transport task as it ends, eager or lazy: its hard phase is
+        // Cancelled by the h2 egress transport task as it ends: its hard phase is
         // that instant plus `grace`, however late the relay observes it.
         let egress_end = self.grace.map(|grace| {
             let end = Scope::new().with_grace(grace);
@@ -559,85 +597,157 @@ where
                 .insert(TransportEndSignal::new(end.clone_weak()));
             end.into_weak_scope()
         });
-        let forwarding = ValidateRequestHeaderLayer::custom(
-            self.authority.clone().map(BoundAuthority::for_forwarding),
+        let scope = self.scope.clone();
+        let handshake = tokio::time::timeout_at(
+            deadline,
+            http2_eager_handshake::<_, Body>(egress_stream, scope),
         );
-        let relay_state = if egress_is_h2 {
-            let scope = request_scope.clone();
-            let (conn, peer_handle) = tokio::time::timeout_at(
-                deadline,
-                http2_eager_handshake::<_, Body>(egress_stream, scope),
-            )
-            .await
-            .map_err(|_elapsed| {
-                BoxError::from_static_str("upstream H2 handshake deadline elapsed")
-            })??;
-            match tokio::time::timeout_at(deadline, peer_handle.await_settings()).await {
-                Ok(Some(peer)) => {
-                    let limits = ingress_stream
-                        .extensions()
-                        .get_ref::<H2SettingsLimits>()
-                        .copied()
-                        .unwrap_or_default();
-                    let mut params = ingress_stream
-                        .extensions()
-                        .get_ref::<H2ServerContextParams>()
-                        .cloned()
-                        .unwrap_or_default();
-                    if params.initial_settings.is_some() {
-                        tracing::debug!(
-                            "HTTP MITM Relay: explicit ingress H2 SETTINGS used as configured"
-                        );
-                    } else if let Some(settings) = fit_h2_settings(&peer.0, &limits, true) {
-                        if settings.config.max_header_list_size.is_none() {
-                            params
-                                .max_header_list_size
-                                .get_or_insert(limits.header_list_size);
-                        }
-                        params.initial_settings = Some(Arc::new(settings));
-                        ingress_stream.extensions().insert(params);
-                    }
-                }
-                Ok(None) => {
-                    return Err(BoxError::from_static_str(
-                        "upstream closed before initial H2 SETTINGS",
-                    ));
-                }
-                Err(_elapsed) => tracing::debug!(
-                    "HTTP MITM Relay: upstream H2 SETTINGS late; ingress uses its own"
-                ),
-            }
-            let health = egress_connection_health(&conn);
-            egress_health.send_replace(Some(health.clone()));
-            let client = (
-                RemoveRequestHeaderLayer::hop_by_hop(),
-                self.middleware.clone(),
-                RemoveResponseHeaderLayer::hop_by_hop(),
-                forwarding,
-            )
-                .layer(conn);
-            RelayState::Http2 { client, health }
-        } else {
-            RelayState::new(
-                egress_stream,
-                (
-                    RemoveRequestHeaderLayer::hop_by_hop(),
-                    self.middleware.clone(),
-                    RemoveResponseHeaderLayer::hop_by_hop(),
-                    forwarding,
-                ),
-            )
+        let Some(result) = until_shutdown(relay_scope, handshake).await else {
+            return Ok(None);
         };
+        let (conn, peer_handle) = result.map_err(|_elapsed| {
+            BoxError::from_static_str("upstream H2 handshake deadline elapsed")
+        })??;
+        // A request may already be buffered after SETTINGS. On shutdown
+        // skip mirroring and let the server drain it with GOAWAY.
+        let settings = tokio::time::timeout_at(deadline, peer_handle.await_settings());
+        match until_shutdown(relay_scope, settings).await {
+            Some(Ok(Some(peer))) => {
+                let limits = ingress_stream
+                    .extensions()
+                    .get_ref::<H2SettingsLimits>()
+                    .copied()
+                    .unwrap_or_default();
+                let mut params = ingress_stream
+                    .extensions()
+                    .get_ref::<H2ServerContextParams>()
+                    .cloned()
+                    .unwrap_or_default();
+                if params.initial_settings.is_some() {
+                    tracing::debug!(
+                        "HTTP MITM Relay: explicit ingress H2 SETTINGS used as configured"
+                    );
+                } else if let Some(settings) = fit_h2_settings(&peer.0, &limits, true) {
+                    if settings.config.max_header_list_size.is_none() {
+                        params
+                            .max_header_list_size
+                            .get_or_insert(limits.header_list_size);
+                    }
+                    params.initial_settings = Some(Arc::new(settings));
+                    ingress_stream.extensions().insert(params);
+                }
+            }
+            Some(Ok(None)) if crate::client::requires_h2_confirmation(conn.extensions()) => {
+                return Err(BoxError::from_static_str(
+                    "upstream TLS peer closed without ALPN or HTTP/2 SETTINGS",
+                ));
+            }
+            Some(Ok(None)) => {
+                // An HTTP/1-only origin may close on the h2 preface. The
+                // downstream still needs its own SETTINGS and gateway response.
+                tracing::debug!("upstream closed before initial H2 SETTINGS");
+                return Ok(Some((
+                    detection,
+                    RelayState::Rejected(RelayErrorReason::EgressConnectFailed),
+                    None,
+                )));
+            }
+            None | Some(Err(_)) => {
+                tracing::debug!("HTTP MITM Relay: using local SETTINGS without waiting further")
+            }
+        }
+        // Advertise extended CONNECT only with an upstream that can take
+        // requests. Mirrored SETTINGS still override this baseline.
+        http_server.h2_mut().set_enable_connect_protocol();
+        let health = egress_connection_health(&conn);
+        let client = middleware.layer(conn);
+        Ok::<_, BoxError>(Some((
+            detection,
+            RelayState::Http2 { client, health },
+            egress_end,
+        )))
+    }
+}
 
+impl<Ingress, Egress, M, P> Service<BridgeIo<Ingress, Egress>> for HttpMitmRelay<M, P>
+where
+    Ingress: Io + Unpin + ExtensionsRef,
+    Egress: Io + Unpin + ExtensionsRef,
+    (
+        RemoveRequestHeaderLayer,
+        M,
+        RemoveResponseHeaderLayer,
+        ValidateRequestHeaderLayer<Option<BoundAuthority<P>>>,
+    ): Layer<
+            HttpClientService<Body>,
+            Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
+        > + Clone,
+    M: Send + Sync + 'static + Clone,
+    P: Matcher<Request> + Clone,
+{
+    type Output = ();
+    type Error = BoxError;
+
+    async fn serve(
+        &self,
+        Bridge {
+            ingress: mut ingress_stream,
+            egress: egress_stream,
+        }: BridgeIo<Ingress, Egress>,
+    ) -> Result<Self::Output, Self::Error> {
+        let request_scope = self.scope.clone();
+
+        tracing::debug!("HTTP MITM Relay: start");
+
+        let mut http_server = self.http_server.clone();
+        let Ok(relay_scope) = enter_scope_with(ingress_stream.extensions(), &self.scope) else {
+            return Err(BoxError::from_static_str("the ingress scope is closed"));
+        };
+        let middleware = (
+            RemoveRequestHeaderLayer::hop_by_hop(),
+            self.middleware.clone(),
+            RemoveResponseHeaderLayer::hop_by_hop(),
+            ValidateRequestHeaderLayer::custom(
+                self.authority.clone().map(BoundAuthority::for_forwarding),
+            ),
+        );
+        let setup = self.prepare(
+            &relay_scope,
+            &mut http_server,
+            &mut ingress_stream,
+            egress_stream,
+            middleware,
+        );
+        let Some(result) = relay_scope.run_until_aborted(setup).await else {
+            return Ok(());
+        };
+        let (detection, relay_state, egress_end) = match result {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                return crate::server::map_boxed_http_core_result(Err(error))
+                    .context("serve HTTP MITM relay");
+            }
+        };
+        // Without a live peer, bound idle preconnects while allowing time
+        // for the client to send its request and receive the error response.
+        if matches!(relay_state, RelayState::Rejected(_))
+            && detection.is_h2()
+            && http_server.h2().idle_timeout().is_none()
+        {
+            http_server.h2_mut().set_idle_timeout(IdleTimeout::DEFAULT);
+        }
         let forbidden_trailers = self.forbidden_trailers.clone();
         let authority = self.authority.clone();
         let error_response = self.error_response.clone();
         // The ingress drains once the h2 egress stops taking requests (GOAWAY included), and is
         // cut `grace` after the egress transport ended; the server makes its connection a child.
-        let Ok(relay_scope) = enter_scope_with(ingress_stream.extensions(), &self.scope) else {
-            return Err(BoxError::from_static_str("the ingress scope is closed"));
+        let relay_scope = match &relay_state {
+            RelayState::Http2 { health, .. } => {
+                relay_scope.with_signal(egress_h2_gone(health.clone()))
+            }
+            _ => relay_scope,
         };
-        let relay_scope = relay_scope.with_signal(egress_h2_gone(egress_health_rx));
         let relay_scope = match egress_end {
             Some(end) => relay_scope.with_hard_signal(end.aborted()),
             None => relay_scope,
@@ -646,10 +756,11 @@ where
         let close_ingress = relay_scope.clone_weak();
         let abort_on_drop = close_ingress.clone();
         let mut abort_on_drop = DropGuard::new(move || abort_on_drop.abort(CLOSE_INGRESS));
-        let relay_state = Arc::new((Mutex::new(relay_state), self.upgrade_fallback.clone()));
+        let relay_state = Arc::new((relay_state, self.upgrade_fallback.clone()));
         let result = http_server
-            .serve(
+            .serve_after_detection(
                 AbortableIo::new(&relay_scope, ingress_stream),
+                detection,
                 service_fn(move |req: Request| {
                     // Inherited by the forwarded request and the upstream's response.
                     req.extensions().insert(forbidden_trailers.clone());
@@ -658,7 +769,6 @@ where
                     let error_response = error_response.clone();
                     let close_ingress = close_ingress.clone();
                     let scope = request_scope.clone();
-                    let egress_health = egress_health.clone();
                     async move {
                         let req = match authority.validate(req).await {
                             Ok(req) => req,
@@ -672,7 +782,6 @@ where
                             req,
                             scope,
                             close_ingress,
-                            &egress_health,
                             &error_response,
                         )
                         .await;
@@ -777,23 +886,22 @@ where
     Egress: Io + Unpin + ExtensionsRef,
     Middleware: Layer<HttpClientService<Body>>,
 {
-    Uninitialized {
-        egress_stream: Option<Egress>,
-        middleware: Middleware,
-    },
-    Http1 {
-        client: Middleware::Service,
-    },
+    Rejected(RelayErrorReason),
+    Http1(Mutex<Http1State<Egress, Middleware>>),
     Http2 {
         client: Middleware::Service,
         health: Arc<ConnectionHealthWatcher>,
     },
-    Closed,
 }
 
-/// Egress h2 connection health, published once that connection exists:
-/// before serving ingress (eager) or on the first request (lazy).
-type EgressHealth = watch::Sender<Option<Arc<ConnectionHealthWatcher>>>;
+enum Http1State<Egress, Middleware: Layer<HttpClientService<Body>>> {
+    New {
+        egress_stream: Egress,
+        middleware: Middleware,
+    },
+    Ready(Middleware::Service),
+    Closed,
+}
 
 fn egress_connection_health(conn: &HttpClientService<Body>) -> Arc<ConnectionHealthWatcher> {
     conn.extensions()
@@ -803,15 +911,7 @@ fn egress_connection_health(conn: &HttpClientService<Body>) -> Arc<ConnectionHea
 /// Resolves once the egress h2 connection can no longer take requests
 /// (EOF, GOAWAY, connection error), so ingress can be told with a
 /// graceful GOAWAY instead of finding out on its next request.
-async fn egress_h2_gone(mut egress_health: watch::Receiver<Option<Arc<ConnectionHealthWatcher>>>) {
-    let health = match egress_health.wait_for(Option::is_some).await {
-        Ok(health) => health.clone(),
-        Err(_) => None,
-    };
-    let Some(health) = health else {
-        // never an h2 egress: nothing to follow
-        return std::future::pending().await;
-    };
+async fn egress_h2_gone(health: Arc<ConnectionHealthWatcher>) {
     let mut changed = health.watch();
     while health.health() != ConnectionHealth::Broken {
         if changed.changed().await.is_none() {
@@ -821,25 +921,11 @@ async fn egress_h2_gone(mut egress_health: watch::Receiver<Option<Arc<Connection
     tracing::debug!("egress h2 connection is gone: gracefully shut down ingress");
 }
 
-impl<Egress, Middleware> RelayState<Egress, Middleware>
-where
-    Egress: Io + Unpin + ExtensionsRef,
-    Middleware: Layer<HttpClientService<Body>>,
-{
-    fn new(egress_stream: Egress, middleware: Middleware) -> Self {
-        Self::Uninitialized {
-            egress_stream: Some(egress_stream),
-            middleware,
-        }
-    }
-}
-
 async fn handle_relay_request<Egress, Middleware>(
-    relay_state: &Mutex<RelayState<Egress, Middleware>>,
+    relay_state: &RelayState<Egress, Middleware>,
     req: Request,
     scope: WeakScope,
     close_ingress: WeakScope,
-    egress_health: &EgressHealth,
     error_response: &ErrorResponse,
 ) -> Response
 where
@@ -879,27 +965,18 @@ where
         "dispatching request on MITM relay egress"
     );
 
-    let result = match relay_mode {
-        RelayMode::Http1 => {
-            let mut state = relay_state.lock().await;
+    let result = match (relay_mode, relay_state) {
+        (_, RelayState::Rejected(reason)) => Err(*reason),
+        (RelayMode::Http1, RelayState::Http1(state)) => {
+            let mut state = state.lock().await;
             serve_http1_request(&mut *state, req, scope, &method, &uri, version).await
         }
-        RelayMode::Http2 => {
-            // Acquire-release: only briefly grab the state lock to
-            // ensure the egress h2 client is connected, then drop
-            // it. The actual upstream serve must NOT hold the lock
-            // (see `serve_http2_request` rationale).
-            let client_and_req = {
-                let mut state = relay_state.lock().await;
-                relay_connect_http2_if_needed(&mut *state, req, scope, egress_health).await
-            };
-
-            match client_and_req {
-                Ok((client, health, req)) => {
-                    serve_http2_request(&client, &health, req, &method, &uri, version).await
-                }
-                Err(reason) => Err(reason),
-            }
+        (RelayMode::Http2, RelayState::Http2 { client, health }) => {
+            serve_http2_request(client, health, req, &method, &uri, version).await
+        }
+        _ => {
+            tracing::debug!(?version, "request conflicts with the egress HTTP version");
+            Err(RelayErrorReason::ProtocolMismatch)
         }
     };
     match result {
@@ -918,7 +995,7 @@ where
 }
 
 async fn serve_http1_request<Egress, Middleware>(
-    state: &mut RelayState<Egress, Middleware>,
+    state: &mut Http1State<Egress, Middleware>,
     req: Request,
     scope: WeakScope,
     method: &Method,
@@ -932,187 +1009,63 @@ where
             Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
         > + Clone,
 {
-    let req = relay_connect_http1_if_needed(state, req, scope).await?;
-
-    match state {
-        RelayState::Http1 { client } => {
-            let result = client.serve(req).await.into_box_error();
-            match result {
-                Ok(mut resp) => {
-                    if resp.extensions().contains::<ConnectionClose>()
-                        && !resp.extensions().contains::<OnUpgrade>()
-                    {
-                        tracing::debug!(
-                            http.request.method = %method,
-                            url.full = %uri,
-                            http.version = %resp.version(),
-                            "upstream closed fixed HTTP/1 MITM relay connection"
-                        );
-                        *state = RelayState::Closed;
-                        if resp.version() == Version::HTTP_11 {
-                            resp.headers_mut()
-                                .insert(header::CONNECTION, HeaderValue::from_static("close"));
-                        }
-                    }
-                    Ok(resp)
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        http.request.method = %method,
-                        url.full = %uri,
-                        ?version,
-                        "upstream MITM relay request failed: {err}"
-                    );
-                    *state = RelayState::Closed;
-                    Err(RelayErrorReason::RequestFailed)
-                }
-            }
-        }
-        RelayState::Closed => Err(RelayErrorReason::EgressClosed),
-        RelayState::Http2 { .. } | RelayState::Uninitialized { .. } => {
-            *state = RelayState::Closed;
-            Err(RelayErrorReason::ProtocolMismatch)
-        }
-    }
-}
-
-async fn relay_connect_http1_if_needed<Egress, Middleware>(
-    state: &mut RelayState<Egress, Middleware>,
-    req: Request,
-    scope: WeakScope,
-) -> Result<Request, RelayErrorReason>
-where
-    Egress: Io + Unpin + ExtensionsRef,
-    Middleware: Layer<
-            HttpClientService<Body>,
-            Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
-        > + Clone,
-{
-    match state {
-        RelayState::Http1 { .. } => Ok(req),
-        RelayState::Http2 { .. } => {
-            tracing::debug!("received HTTP/1 relay request on HTTP/2 relay state; closing relay");
-            *state = RelayState::Closed;
-            Err(RelayErrorReason::ProtocolMismatch)
-        }
-        RelayState::Closed => Err(RelayErrorReason::EgressClosed),
-        RelayState::Uninitialized { .. } => {
-            let req = connect_relay(state, req, scope).await?;
-            if let RelayState::Http1 { .. } = state {
-                Ok(req)
-            } else {
-                tracing::debug!("failed to initialize HTTP/1 relay state from first request");
-                *state = RelayState::Closed;
-                Err(RelayErrorReason::ProtocolMismatch)
-            }
-        }
-    }
-}
-
-async fn relay_connect_http2_if_needed<Egress, Middleware>(
-    state: &mut RelayState<Egress, Middleware>,
-    req: Request,
-    scope: WeakScope,
-    egress_health: &EgressHealth,
-) -> Result<(Middleware::Service, Arc<ConnectionHealthWatcher>, Request), RelayErrorReason>
-where
-    Egress: Io + Unpin + ExtensionsRef,
-    Middleware: Layer<
-            HttpClientService<Body>,
-            Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
-        > + Clone,
-{
-    match state {
-        RelayState::Http2 { client, health } => Ok((client.clone(), health.clone(), req)),
-        RelayState::Http1 { .. } => {
-            tracing::debug!("received HTTP/2 relay request on HTTP/1 relay state; closing relay");
-            *state = RelayState::Closed;
-            Err(RelayErrorReason::ProtocolMismatch)
-        }
-        RelayState::Closed => Err(RelayErrorReason::EgressClosed),
-        RelayState::Uninitialized { .. } => {
-            let req = connect_relay(state, req, scope).await?;
-            if let RelayState::Http2 { client, health } = state {
-                egress_health.send_replace(Some(health.clone()));
-                Ok((client.clone(), health.clone(), req))
-            } else {
-                tracing::debug!("failed to initialize HTTP/2 relay state from first request");
-                *state = RelayState::Closed;
-                Err(RelayErrorReason::ProtocolMismatch)
-            }
-        }
-    }
-}
-
-async fn connect_relay<Egress, Middleware>(
-    state: &mut RelayState<Egress, Middleware>,
-    req: Request,
-    scope: WeakScope,
-) -> Result<Request, RelayErrorReason>
-where
-    Egress: Io + Unpin + ExtensionsRef,
-    Middleware: Layer<
-            HttpClientService<Body>,
-            Service: Service<Request, Output = Response, Error: Into<BoxError>> + Clone,
-        > + Clone,
-{
-    let RelayState::Uninitialized {
-        egress_stream,
-        middleware,
-    } = state
-    else {
-        return Ok(req);
+    let req = if matches!(state, Http1State::New { .. }) {
+        let Http1State::New {
+            egress_stream,
+            middleware,
+        } = std::mem::replace(state, Http1State::Closed)
+        else {
+            return Err(RelayErrorReason::EgressClosed);
+        };
+        // The first request can inherit a target or fallback from ingress.
+        // Keep the detected protocol on an otherwise unbound transport.
+        egress_stream
+            .extensions()
+            .get_ref_or_insert(|| TargetHttpVersion(version));
+        let EstablishedClientConnection { input, conn } =
+            http_connect_with(egress_stream, req, scope, ResponseLimits::RELAY_EGRESS)
+                .await
+                .map_err(|err| {
+                    tracing::debug!("failed to establish egress HTTP connection: {err}");
+                    RelayErrorReason::EgressConnectFailed
+                })?;
+        *state = Http1State::Ready(middleware.layer(conn));
+        input
+    } else {
+        req
     };
-
-    let Some(egress_stream) = egress_stream.take() else {
-        *state = RelayState::Closed;
+    let Http1State::Ready(client) = state else {
         return Err(RelayErrorReason::EgressClosed);
     };
-
-    // The lazy connector reads request-scoped knobs, whereas the eager connector
-    // reads the IO. Carry the relay's egress budget across without replacing an
-    // explicit request override.
-    if let Some(egress_params) = egress_stream
-        .extensions()
-        .get_ref::<H2ClientContextParams>()
-    {
-        let mut params = req
-            .extensions()
-            .get_ref::<H2ClientContextParams>()
-            .cloned()
-            .unwrap_or_else(|| egress_params.clone());
-        if params.max_header_list_size.is_none() {
-            params.max_header_list_size = egress_params.max_header_list_size;
-        }
-        req.extensions().insert(params);
-    }
-    // The egress IO sets the outer whitespace policy, as it does eagerly.
-    match http_connect_with(egress_stream, req, scope, ResponseLimits::RELAY_EGRESS).await {
-        Ok(EstablishedClientConnection { input, conn }) => {
-            let version = input.version();
-            match RelayMode::try_from(version) {
-                Ok(RelayMode::Http1) => {
-                    let client = middleware.layer(conn);
-                    *state = RelayState::Http1 { client };
-                    Ok(input)
-                }
-                Ok(RelayMode::Http2) => {
-                    let health = egress_connection_health(&conn);
-                    let client = middleware.layer(conn);
-                    *state = RelayState::Http2 { client, health };
-                    Ok(input)
-                }
-                Err(err) => {
-                    tracing::debug!("failed to derive relay mode after egress connect: {err}");
-                    *state = RelayState::Closed;
-                    Err(RelayErrorReason::ProtocolMismatch)
+    let result = client.serve(req).await.into_box_error();
+    match result {
+        Ok(mut resp) => {
+            if resp.extensions().contains::<ConnectionClose>()
+                && !resp.extensions().contains::<OnUpgrade>()
+            {
+                tracing::debug!(
+                    http.request.method = %method,
+                    url.full = %uri,
+                    http.version = %resp.version(),
+                    "upstream closed fixed HTTP/1 MITM relay connection"
+                );
+                *state = Http1State::Closed;
+                if resp.version() == Version::HTTP_11 {
+                    resp.headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
                 }
             }
+            Ok(resp)
         }
         Err(err) => {
-            tracing::debug!("failed to establish egress HTTP connection: {err}");
-            *state = RelayState::Closed;
-            Err(RelayErrorReason::EgressConnectFailed)
+            tracing::debug!(
+                http.request.method = %method,
+                url.full = %uri,
+                ?version,
+                "upstream MITM relay request failed: {err}"
+            );
+            *state = Http1State::Closed;
+            Err(RelayErrorReason::RequestFailed)
         }
     }
 }
@@ -1128,9 +1081,6 @@ async fn serve_http2_request<Client>(
 where
     Client: Service<Request, Output = Response, Error: Into<BoxError>>,
 {
-    // No relay state lock across the upstream serve: h2 streams share
-    // one `RelayState`, holding it would serialise all of them.
-    //
     // Egress failures never cut the ingress connection: other ingress
     // streams may still be finishing on the same egress connection (e.g.
     // after an upstream graceful GOAWAY). Once egress is gone for good,

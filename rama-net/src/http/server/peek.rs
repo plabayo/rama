@@ -1182,7 +1182,8 @@ fn h2_server_preface_verdict(bytes: &[u8]) -> PeekVerdict<()> {
 /// Bytes a client skips before the status line, as browsers do.
 const MAX_STATUS_LINE_JUNK: usize = 4;
 
-const H2_MAGIC_PREFIX: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// The fixed part of the HTTP/2 client connection preface (RFC 9113 §3.4).
+pub const H2_MAGIC_PREFIX: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// [`PrefixedIo`] alias used by [`HttpPeekRouter`].
 pub type HttpPrefixedIo<S> = PrefixedIo<ReplayReader, S>;

@@ -21,7 +21,7 @@ pub use conn::{
     MaxInformationalResponses, NoHttp3Leg, RefusedStreamBudget, http_connect,
     http2_eager_handshake,
 };
-pub(crate) use conn::{ResponseLimits, http_connect_with};
+pub(crate) use conn::{ResponseLimits, http_connect_with, requires_h2_confirmation};
 
 mod bind_body;
 #[doc(inline)]

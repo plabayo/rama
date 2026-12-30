@@ -17,7 +17,7 @@ impl HttpCoreConnServer for Http2Builder {}
 impl HttpCoreConnServer for AutoBuilder {}
 
 /// A utility function to map boxed, potentially http-core errors, to our own error type.
-fn map_boxed_http_core_result(result: Result<(), BoxError>) -> HttpServeResult {
+pub(crate) fn map_boxed_http_core_result(result: Result<(), BoxError>) -> HttpServeResult {
     match result {
         Ok(_) => Ok(()),
         Err(err) => match err.downcast::<rama_http_core::Error>() {
@@ -64,6 +64,8 @@ fn map_http_core_err_to_result(err: rama_http_core::Error) -> HttpServeResult {
 
     Err(err.into())
 }
+
+pub(super) use private::serve_auto;
 
 mod private {
     use super::{map_boxed_http_core_result, map_http_core_result};
@@ -221,26 +223,48 @@ mod private {
             S: Service<Request, Output = Response, Error = Infallible> + Clone,
             Response: IntoResponse + Send + 'static,
         {
-            let service = RamaHttpService::new(service);
-            let stream = Box::pin(io);
-            let (guard, released) = oneshot::channel::<()>();
-            // Boxed so the connection's state is freed once it ends,
-            // not kept for as long as an upgraded transport lives.
-            let result = Box::pin(async {
-                let mut conn = pin!(
-                    self.serve_connection_with_upgrades(stream, service)
-                        .with_upgrade_guard(guard)
-                );
-                serve_scoped!(
-                    conn,
-                    scope,
-                    map_boxed_http_core_result,
-                    conn.awaiting_first_request()
-                )
+            serve_auto(io, service, scope, |stream, service| {
+                self.serve_connection_with_upgrades(stream, service)
             })
-            .await;
-            upgrade_closed(released, &scope).await;
-            result
+            .await
         }
+    }
+
+    pub(crate) async fn serve_auto<'a, IO, S, Response>(
+        io: IO,
+        service: S,
+        scope: Scope,
+        connect: impl FnOnce(
+            std::pin::Pin<Box<IO>>,
+            RamaHttpService<S>,
+        ) -> rama_http_core::server::conn::auto::UpgradeableConnection<
+            'a,
+            std::pin::Pin<Box<IO>>,
+            RamaHttpService<S>,
+        > + Send,
+    ) -> HttpServeResult
+    where
+        IO: Io + ExtensionsRef,
+        S: Service<Request, Output = Response, Error = Infallible> + Clone,
+        Response: IntoResponse + Send + 'static,
+    {
+        let service = RamaHttpService::new(service);
+        let stream = Box::pin(io);
+        let (guard, released) = oneshot::channel::<()>();
+        // Boxed so the connection's state is freed once it ends,
+        // not kept for as long as an upgraded transport lives.
+        let result = Box::pin(async {
+            let conn = connect(stream, service);
+            let mut conn = pin!(conn.with_upgrade_guard(guard));
+            serve_scoped!(
+                conn,
+                scope,
+                map_boxed_http_core_result,
+                conn.awaiting_first_request()
+            )
+        })
+        .await;
+        upgrade_closed(released, &scope).await;
+        result
     }
 }

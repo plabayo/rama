@@ -1335,10 +1335,7 @@ async fn test_mitm_relay_mirrors_h2_settings_inner(
             .unwrap();
     });
 
-    // Egress IO carries TargetHttpVersion(HTTP_2) so the relay takes
-    // the eager phase-2 branch and actually mirrors. Without this,
-    // the relay would fall through to the lazy path and the ingress
-    // would keep its server-defaults (no mirror).
+    // Exercise the negotiated version, as on a TLS connection with h2 ALPN.
     let egress = MockSocket::new(relay_egress_stream);
     egress
         .extensions()
@@ -1563,7 +1560,7 @@ async fn h2_mitm_relay_eager_handshake_sends_the_egress_io_settings_upstream() {
 
 #[tokio::test]
 async fn h2_mitm_relay_passes_the_client_pseudo_header_order_upstream() {
-    for eager in [false, true] {
+    for hinted in [false, true] {
         let (client_stream, relay_ingress_stream) = tokio::io::duplex(kib(16));
         let (relay_egress_stream, server_stream) = tokio::io::duplex(kib(16));
 
@@ -1589,7 +1586,7 @@ async fn h2_mitm_relay_passes_the_client_pseudo_header_order_upstream() {
         });
 
         let egress = MockSocket::new(relay_egress_stream);
-        if eager {
+        if hinted {
             egress
                 .extensions()
                 .insert(TargetHttpVersion(Version::HTTP_2));
@@ -1624,7 +1621,7 @@ async fn h2_mitm_relay_passes_the_client_pseudo_header_order_upstream() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(upstream, Some(order), "eager: {eager}");
+        assert_eq!(upstream, Some(order), "hinted: {hinted}");
 
         drop(conn);
         cancel_drop_guard.disarm().cancel();

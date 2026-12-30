@@ -39,7 +39,7 @@ fn settings(cap: Option<u32>) -> Arc<Settings> {
 enum Mode {
     #[default]
     Eager,
-    Lazy,
+    Inferred,
     LateSettings,
 }
 
@@ -95,7 +95,7 @@ async fn relay_headers(case: Case) -> Outcome {
         }
         ingress.extensions().insert(case.ingress);
         egress.extensions().insert(case.egress);
-        if !matches!(case.mode, Mode::Lazy) {
+        if !matches!(case.mode, Mode::Inferred) {
             // Same selection as a TLS connection that negotiated h2 via ALPN.
             egress
                 .extensions()
@@ -173,14 +173,7 @@ async fn relay_headers(case: Case) -> Outcome {
             );
         }
         let response = sender.send_request(request).await.unwrap();
-        // A rejected lazy ingress request never opens the egress connection.
-        let egress_cap = if matches!(case.mode, Mode::Lazy)
-            && response.status() == StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
-        {
-            None
-        } else {
-            egress_settings_rx.await.unwrap()
-        };
+        let egress_cap = egress_settings_rx.await.unwrap();
         driver.abort();
         relay.abort();
         origin_task.abort();
@@ -196,7 +189,7 @@ async fn relay_headers(case: Case) -> Outcome {
 
 #[tokio::test(start_paused = true)]
 async fn omitted_header_caps_relay_large_cookies_and_response_headers() {
-    for mode in [Mode::Eager, Mode::Lazy, Mode::LateSettings] {
+    for mode in [Mode::Eager, Mode::Inferred, Mode::LateSettings] {
         let result = relay_headers(Case {
             mode,
             ..Default::default()
@@ -216,23 +209,17 @@ async fn omitted_header_caps_relay_large_cookies_and_response_headers() {
         assert_eq!(
             result.ingress_cap,
             match mode {
-                Mode::Eager => None,
-                Mode::Lazy | Mode::LateSettings => Some(kib_u32(256)),
+                Mode::Eager | Mode::Inferred => None,
+                Mode::LateSettings => Some(kib_u32(256)),
             }
         );
-        assert_eq!(
-            result.egress_cap,
-            match mode {
-                Mode::Lazy => Some(kib_u32(256)),
-                Mode::Eager | Mode::LateSettings => None,
-            }
-        );
+        assert_eq!(result.egress_cap, None);
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn omitted_header_caps_enforce_each_hops_configured_budget() {
-    for mode in [Mode::Eager, Mode::Lazy, Mode::LateSettings] {
+    for mode in [Mode::Eager, Mode::Inferred, Mode::LateSettings] {
         for limit in [kib_u32(16), kib_u32(32), kib_u32(256)] {
             let accepted = relay_headers(Case {
                 mode,
@@ -275,7 +262,7 @@ async fn omitted_header_caps_enforce_each_hops_configured_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn omitted_header_caps_use_independent_ingress_and_egress_limits() {
-    for mode in [Mode::Eager, Mode::Lazy, Mode::LateSettings] {
+    for mode in [Mode::Eager, Mode::Inferred, Mode::LateSettings] {
         // A small request budget must not constrain a large response.
         let response = relay_headers(Case {
             mode,
@@ -326,7 +313,7 @@ async fn omitted_header_caps_use_independent_ingress_and_egress_limits() {
 
 #[tokio::test(start_paused = true)]
 async fn omitted_header_caps_can_be_expanded_above_the_default() {
-    for mode in [Mode::Eager, Mode::Lazy, Mode::LateSettings] {
+    for mode in [Mode::Eager, Mode::Inferred, Mode::LateSettings] {
         let result = relay_headers(Case {
             mode,
             limit: kib_u32(512),
@@ -383,7 +370,7 @@ async fn advertised_header_caps_are_mirrored_fitted_and_enforced() {
 
 #[tokio::test(start_paused = true)]
 async fn explicit_context_header_caps_take_precedence_over_fallbacks() {
-    for mode in [Mode::Eager, Mode::Lazy, Mode::LateSettings] {
+    for mode in [Mode::Eager, Mode::Inferred, Mode::LateSettings] {
         for literal in [false, true] {
             let mut ingress = H2ServerContextParams::default();
             let mut egress = H2ClientContextParams::default();
@@ -436,7 +423,7 @@ async fn explicit_context_header_caps_take_precedence_over_fallbacks() {
 
 #[tokio::test(start_paused = true)]
 async fn explicit_initial_frames_keep_precedence_over_scalars_and_peer_frames() {
-    for mode in [Mode::Eager, Mode::Lazy, Mode::LateSettings] {
+    for mode in [Mode::Eager, Mode::Inferred, Mode::LateSettings] {
         let result = relay_headers(Case {
             mode,
             origin_cap: Some(kib_u32(32)),

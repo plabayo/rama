@@ -107,6 +107,29 @@ impl HttpServer<AutoConnBuilder> {
 }
 
 impl HttpServer<AutoConnBuilder> {
+    pub(crate) fn auto_builder(&self) -> &AutoConnBuilder {
+        &self.builder
+    }
+
+    pub(crate) async fn serve_after_detection<S, Response, IO>(
+        &self,
+        stream: IO,
+        detection: rama_http_core::server::conn::auto::Detection,
+        service: S,
+    ) -> HttpServeResult
+    where
+        S: Service<Request, Output = Response, Error = Infallible> + Clone,
+        Response: IntoResponse + Send + 'static,
+        IO: Io + ExtensionsRef,
+    {
+        let scope = connection_scope(&stream, &self.scope);
+        super::core_conn::serve_auto(stream, service, scope, |stream, service| {
+            self.builder
+                .serve_detected_with_upgrades(stream, service, detection)
+        })
+        .await
+    }
+
     #[inline(always)]
     /// Http1 builder.
     pub fn http1(&self) -> &Http1ConnBuilder {
