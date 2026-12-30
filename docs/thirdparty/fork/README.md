@@ -22,9 +22,9 @@ as a distant relative.
     - Original: <https://github.com/hyperium/h3/blob/84856726b074ce7711b8c2c610bfdecf22a22e55/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h3](./licenses/h3)
-- hyper: <https://github.com/hyperium/hyper/tree/71325101031883ddb4f338041458fc6877161ea7>
+- hyper: <https://github.com/hyperium/hyper/tree/600df4ee23e7a387ca9e7ef45bfe63c2fd2761a4>
   - License:
-    - Original: <https://github.com/hyperium/hyper/blob/71325101031883ddb4f338041458fc6877161ea7/LICENSE>
+    - Original: <https://github.com/hyperium/hyper/blob/600df4ee23e7a387ca9e7ef45bfe63c2fd2761a4/LICENSE>
     - Type: MIT
     - Copy: [./licenses/hyper](./licenses/hyper)
 - hyper-util: <https://github.com/hyperium/hyper-util/tree/c8a7787e8864f351e459754e56131d9a84a372dc>

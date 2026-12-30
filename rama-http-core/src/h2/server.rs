@@ -712,6 +712,14 @@ where
         }
     }
 
+    pub(crate) fn update_adaptive_window(&mut self, size: u32) -> Result<(), crate::h2::Error> {
+        if size > proto::MAX_WINDOW_SIZE {
+            return Err(UserError::InvalidSettingValue.into());
+        }
+        self.connection.update_adaptive_window(size)?;
+        Ok(())
+    }
+
     rama_utils::macros::generate_set_and_with! {
         /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
         /// flow control for received data.

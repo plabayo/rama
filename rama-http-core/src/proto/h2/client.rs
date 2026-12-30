@@ -359,8 +359,7 @@ where
         let mut this = self.project();
         match this.ponger.poll(cx) {
             Poll::Ready(ping::Ponged::SizeUpdate(wnd)) => {
-                this.conn.try_set_target_window_size(wnd)?;
-                this.conn.try_set_initial_window_size(wnd)?;
+                this.conn.update_adaptive_window(wnd)?;
             }
             Poll::Ready(ping::Ponged::KeepAliveTimedOut) => {
                 debug!("connection keep-alive timed out");

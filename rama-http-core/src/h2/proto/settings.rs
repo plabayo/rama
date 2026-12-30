@@ -36,6 +36,8 @@ pub(crate) fn with_local_caps(
 pub(crate) struct Settings {
     /// Our local SETTINGS sync state with the remote.
     local: Local,
+    /// Latest adaptive stream window while a SETTINGS exchange is in flight.
+    pending_window: Option<u32>,
     /// Received SETTINGS frame pending processing. The ACK must be written to
     /// the socket first then the settings applied **before** receiving any
     /// further frames.
@@ -66,6 +68,7 @@ impl Settings {
             // We assume the initial local SETTINGS were flushed during
             // the handshake process.
             local: Local::WaitingAck(local),
+            pending_window: None,
             remote: None,
             has_received_remote_initial_settings: false,
             initial_sent_at,
@@ -108,7 +111,7 @@ impl Settings {
                     }
 
                     streams.apply_local_settings(local, &frame)?;
-                    self.local = Local::Synced;
+                    self.local_acknowledged();
                     if let Some(sent) = self.initial_sent_at.take() {
                         self.rtt = Some(Instant::now().saturating_duration_since(sent));
                     }
@@ -128,6 +131,26 @@ impl Settings {
             streams.record_remote_settings(&frame);
             self.remote = Some(frame);
             Ok(())
+        }
+    }
+
+    fn local_acknowledged(&mut self) {
+        self.local = Local::Synced;
+        self.queue_pending_window();
+    }
+
+    pub(crate) fn update_adaptive_window(&mut self, size: u32) {
+        self.pending_window = Some(size);
+        self.queue_pending_window();
+    }
+
+    fn queue_pending_window(&mut self) {
+        if self.is_synced()
+            && let Some(size) = self.pending_window.take()
+        {
+            let mut settings = frame::Settings::default();
+            settings.config.initial_window_size = Some(size);
+            self.local = Local::ToSend(settings);
         }
     }
 
@@ -218,5 +241,30 @@ impl Settings {
         }
 
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_window_waits_for_settings_and_keeps_the_latest_sample() {
+        let mut settings = Settings::new(frame::Settings::default(), None);
+        settings.update_adaptive_window(100_000);
+        settings.update_adaptive_window(200_000);
+        assert!(matches!(settings.local, Local::WaitingAck(_)));
+        assert!(matches!(
+            settings.send_settings(frame::Settings::default()),
+            Err(UserError::SendSettingsWhilePending)
+        ));
+        settings.local_acknowledged();
+        let Local::ToSend(ref next) = settings.local else {
+            panic!("no window update queued")
+        };
+        assert_eq!(next.config.initial_window_size, Some(200_000));
+        assert_eq!(settings.pending_window, None);
+        settings.update_adaptive_window(300_000);
+        assert_eq!(settings.pending_window, Some(300_000));
     }
 }

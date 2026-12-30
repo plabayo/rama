@@ -201,7 +201,12 @@ impl AsyncRead for H2Upgraded {
         }
         let cnt = std::cmp::min(self.buf.len(), read_buf.remaining());
         read_buf.put_slice(&self.buf[..cnt]);
-        self.buf.advance(cnt);
+        if cnt == self.buf.len() {
+            // An empty slice would retain the frame while the tunnel is idle.
+            self.buf = Bytes::new();
+        } else {
+            self.buf.advance(cnt);
+        }
         _ = self.recv_stream.flow_control().release_capacity(cnt);
         Poll::Ready(Ok(()))
     }

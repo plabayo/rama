@@ -259,6 +259,12 @@ where
         })
     }
 
+    pub(crate) fn update_adaptive_window(&mut self, size: WindowSize) -> Result<(), Reason> {
+        self.inner.streams.set_target_connection_window_size(size)?;
+        self.inner.settings.update_adaptive_window(size);
+        Ok(())
+    }
+
     rama_utils::macros::generate_set_and_with! {
         /// connection flow control
         pub(crate) fn target_window_size(mut self, size: WindowSize) -> Result<Self, Reason> {
