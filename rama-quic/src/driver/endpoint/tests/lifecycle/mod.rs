@@ -134,13 +134,6 @@ fn loopback_socket() -> Socket {
     Socket::from_std(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).unwrap()
 }
 
-/// A loopback socket that receives only from `peer`, keeping out parallel tests' Initials.
-fn loopback_socket_from(peer: SocketAddr) -> Socket {
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    socket.connect(peer).unwrap();
-    Socket::from_std(socket).unwrap()
-}
-
 /// The receive budget of the endpoint's only connection.
 fn connection_budget(endpoint: &Endpoint) -> PacketBudget {
     let state = endpoint.inner.state.lock();
@@ -181,16 +174,10 @@ struct FaultySocket {
     single_segment: bool,
     /// While closed, sends stay `Pending` (the waker is kept and woken on open).
     gate: Arc<SendGate>,
-    /// Injected receive failure: at once, or right after the next successful batch.
-    recv_fault: Arc<Mutex<Option<RecvFault>>>,
+    /// Fail receives once the test arms the fault.
+    recv_fault: Arc<AtomicBool>,
     /// Reports every send handle's destruction and the locks held at that moment.
     probe: Option<Arc<SenderProbe>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RecvFault {
-    Now,
-    AfterNextBatch,
 }
 
 /// Counts destroyed send handles and those destroyed while the endpoint lock or any
@@ -307,19 +294,14 @@ impl DatagramSocket for FaultySocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        let fault = *self.recv_fault.lock();
-        if fault == Some(RecvFault::Now) {
+        if self.recv_fault.load(Ordering::SeqCst) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "injected receive fault",
             )
             .into()));
         }
-        let result = self.inner.poll_recv(cx, buffers, metadata);
-        if fault == Some(RecvFault::AfterNextBatch) && matches!(result, Poll::Ready(Ok(_))) {
-            *self.recv_fault.lock() = Some(RecvFault::Now);
-        }
-        result
+        self.inner.poll_recv(cx, buffers, metadata)
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -441,12 +423,7 @@ fn gated_socket() -> (Socket, Arc<SendGate>) {
 /// their destruction to `probe`.
 pub(super) fn breakable_socket(
     probe: Option<Arc<SenderProbe>>,
-) -> (
-    Socket,
-    Arc<SendGate>,
-    Arc<Mutex<Option<RecvFault>>>,
-    Arc<AtomicUsize>,
-) {
+) -> (Socket, Arc<SendGate>, Arc<AtomicBool>, Arc<AtomicUsize>) {
     let std_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     std_socket.set_nonblocking(true).unwrap();
     let inner = rama_udp::UdpPacketSocket::from_socket(
@@ -454,7 +431,7 @@ pub(super) fn breakable_socket(
     )
     .unwrap();
     let gate = Arc::new(SendGate::default());
-    let recv_fault = Arc::new(Mutex::new(None));
+    let recv_fault = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicUsize::new(0));
     let socket = Socket::new(FaultySocket {
         inner,
@@ -471,8 +448,8 @@ pub(super) fn breakable_socket(
 }
 
 /// Fail `socket`'s receive path and make sure the endpoint driver looks at it.
-pub(super) fn fail_receiver(endpoint: &Endpoint, fault: &Mutex<Option<RecvFault>>) {
-    *fault.lock() = Some(RecvFault::Now);
+pub(super) fn fail_receiver(endpoint: &Endpoint, fault: &AtomicBool) {
+    fault.store(true, Ordering::SeqCst);
     endpoint.inner.state.lock().wake_driver();
 }
 
@@ -4715,6 +4692,29 @@ async fn a_retry_lifetime_beyond_the_clock_is_refused_and_the_attempt_is_kept() 
     tokio::join!(client.shutdown(), server.shutdown());
 }
 
+/// Generate a real client Initial without a live client that could retransmit or send
+/// a close to a reused port. TestSocket delivers exactly these entries before the fault.
+fn initial_datagram(config: ClientConfig, peer_port: u16) -> (Vec<u8>, DatagramMetadata) {
+    let mut client = proto::Endpoint::new(
+        Arc::new(EndpointConfig::try_with_rand_key().unwrap()),
+        None,
+        true,
+        None,
+    );
+    let now = now();
+    let mut meta = super::metadata(0, None);
+    meta.peer = meta.peer.with_port(peer_port);
+    let (_, mut connection) = client
+        .connect(now, config, meta.local, "localhost")
+        .unwrap();
+    let mut packet = Vec::new();
+    let transmit = connection.poll_transmit(now, 1, &mut packet).unwrap();
+    packet.truncate(transmit.size);
+    meta.len = packet.len();
+    meta.original_len = packet.len();
+    (packet, meta)
+}
+
 /// Attempts still queued on a socket that fails can no longer be answered: they are released
 /// at failure time (no engine state, no lease). An attempt the application already holds
 /// from that socket is refused with `LocallyClosed` when accepted, and its release lets the
@@ -4722,33 +4722,37 @@ async fn a_retry_lifetime_beyond_the_clock_is_refused_and_the_attempt_is_kept() 
 #[tokio::test]
 async fn attempts_queued_on_a_socket_that_fails_are_released_and_a_held_one_is_refused() {
     let (client_config, server_config) = configs();
-    let (socket_a, _gate, fault_a, _) = breakable_socket(None);
+    let socket = TestSocket {
+        entries: [
+            initial_datagram(client_config.clone(), 5555),
+            initial_datagram(client_config, 5556),
+        ]
+        .into(),
+        recv_errors: [io::ErrorKind::PermissionDenied].into(),
+        ..TestSocket::default()
+    };
     let server = endpoint_with(
         EndpointConfig::try_with_rand_key().unwrap(),
         Some(server_config),
-        socket_a,
+        Socket::new(socket).unwrap(),
     );
-    let addr_a = server.local_addr().unwrap();
-    let held_client = endpoint(None, WeakScope::detached(), Duration::from_secs(1));
-    let queued_client = endpoint(None, WeakScope::detached(), Duration::from_secs(1));
-    let held_connecting = held_client
-        .connect_with(client_config.clone(), addr_a, "localhost")
-        .unwrap();
-    let held = tokio::time::timeout(Duration::from_secs(2), server.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let queued_connecting = queued_client
-        .connect_with(client_config, addr_a, "localhost")
-        .unwrap();
-    wait_until(|| queued_attempts(&server) == 1).await;
+    // Stop the first pass after both Initials. Take one and rebind before yielding
+    // to the current-thread driver, whose next pass will see the receive error.
+    {
+        let mut state = server.inner.state.lock();
+        state.recv_state.forced_recv_allowance = Some(2);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(state.drive_recv(&mut cx, now(), &mut Vec::new()).unwrap());
+        assert_eq!(state.recv_state.incoming.len(), 2);
+    }
+    let held = server.accept().now_or_never().unwrap().unwrap();
     server
-        .rebind_abstract(loopback_socket_from(held_client.local_addr().unwrap()))
+        .rebind_abstract(Socket::new(TestSocket::default()).unwrap())
         .unwrap();
     assert_eq!(server.stats().retained_sockets, 2);
     assert_eq!(server.inner.state.lock().inner.pending_incoming(), 2);
+    assert_eq!(server.stats().receive_queue.queued_datagrams, 1);
 
-    fail_receiver(&server, &fault_a);
     wait_for(
         "the queued attempt is released",
         Duration::from_secs(3),
@@ -4778,95 +4782,83 @@ async fn attempts_queued_on_a_socket_that_fails_are_released_and_a_held_one_is_r
         || server.stats().retained_sockets == 1,
     )
     .await;
-    drop((held_connecting, queued_connecting));
-    tokio::join!(
-        held_client.shutdown(),
-        queued_client.shutdown(),
-        server.shutdown()
-    );
+    assert_ne!(server.shutdown().await, ShutdownOutcome::DriverFailed);
 }
 
-/// An Initial admitted in a receive pass that then fails: the attempt is released (no
-/// engine state, no queue charge) before the failure is judged. On the active socket the
-/// failure ends the driver; on a retiring socket it is isolated and the endpoint continues.
+/// An Initial admitted in a receive pass that then fails must be released before
+/// the failure is judged. Only the active socket's failure ends the driver.
 #[tokio::test]
 async fn an_attempt_admitted_before_a_receive_fault_in_the_same_pass_is_released_cleanly() {
     let (client_config, server_config) = configs();
+    let failing_endpoint = || {
+        let socket = TestSocket {
+            entries: [initial_datagram(client_config.clone(), 5555)].into(),
+            recv_errors: [io::ErrorKind::PermissionDenied].into(),
+            ..TestSocket::default()
+        };
+        let endpoint = endpoint_with(
+            EndpointConfig::try_with_rand_key().unwrap(),
+            Some(server_config.clone()),
+            Socket::new(socket).unwrap(),
+        );
+        // A measured allowance could end the pass between the Initial and the error.
+        endpoint.inner.state.lock().recv_state.forced_recv_allowance = Some(usize::MAX);
+        endpoint
+    };
 
-    let (socket, _gate, fault, _) = breakable_socket(None);
-    *fault.lock() = Some(RecvFault::AfterNextBatch);
-    let fatal = endpoint_with(
-        EndpointConfig::try_with_rand_key().unwrap(),
-        Some(server_config.clone()),
-        socket,
-    );
-    // One pass must see both the Initial and the fault: the measured allowance could end it
-    // in between, which is the separate queued-attempt case tested below.
-    fatal.inner.state.lock().recv_state.forced_recv_allowance = Some(usize::MAX);
-    let client = endpoint(None, WeakScope::detached(), Duration::from_secs(1));
-    let connecting = client
-        .connect_with(
-            client_config.clone(),
-            fatal.local_addr().unwrap(),
-            "localhost",
-        )
-        .unwrap();
+    let fatal = failing_endpoint();
     wait_for("the failing driver is gone", Duration::from_secs(3), || {
         fatal.inner.state.lock().driver_lost
     })
     .await;
-    {
-        let state = fatal.inner.state.lock();
-        assert_eq!(state.inner.pending_incoming(), 0, "no orphan attempt");
-        assert_eq!(state.recv_state.incoming.len(), 0);
-    }
+    assert_eq!(fatal.stats().received_datagrams, 1);
+    assert_eq!(fatal.inner.state.lock().inner.pending_incoming(), 0);
+    assert_eq!(queued_attempts(&fatal), 0);
     assert_eq!(fatal.stats().receive_queue.queued_datagrams, 0);
     assert_eq!(fatal.shutdown().await, ShutdownOutcome::DriverFailed);
-    drop(connecting);
 
-    let (socket, _gate, fault, _) = breakable_socket(None);
-    let server = endpoint_with(
-        EndpointConfig::try_with_rand_key().unwrap(),
-        Some(server_config),
-        socket,
-    );
-    server.inner.state.lock().recv_state.forced_recv_allowance = Some(usize::MAX);
-    let addr_a = server.local_addr().unwrap();
+    let server = failing_endpoint();
     let pin = pin_active_socket(&server);
+    // A replacement may reuse an address and receive another Initial from the
+    // same peer. Only the attempt on the failing socket should disappear.
+    let replacement = TestSocket {
+        entries: [initial_datagram(client_config, 5555)].into(),
+        ..TestSocket::default()
+    };
     server
-        .rebind_abstract(loopback_socket_from(client.local_addr().unwrap()))
-        .unwrap();
-    *fault.lock() = Some(RecvFault::AfterNextBatch);
-    let connecting = client
-        .connect_with(client_config, addr_a, "localhost")
+        .rebind_abstract(Socket::new(replacement).unwrap())
         .unwrap();
     wait_for("A fails", Duration::from_secs(3), || {
-        server.stats().received_datagrams >= 1
-            && !server
-                .inner
-                .state
-                .lock()
-                .sockets
-                .live()
-                .is_some_and(|s| s.is_usable(pin.id()))
+        !server
+            .inner
+            .state
+            .lock()
+            .sockets
+            .live()
+            .unwrap()
+            .is_usable(pin.id())
     })
     .await;
+    assert_eq!(server.stats().received_datagrams, 2);
     {
         let state = server.inner.state.lock();
+        assert_eq!(state.inner.pending_incoming(), 1);
+        assert_eq!(state.recv_state.incoming.len(), 1);
         assert_eq!(
-            state.inner.pending_incoming(),
-            0,
-            "the attempt admitted on the failing socket was released"
+            state.recv_state.incoming.front().unwrap().lease.id(),
+            state.sockets.live().unwrap().active_id(),
+            "only the replacement socket's attempt survives"
         );
-        assert_eq!(state.recv_state.incoming.len(), 0);
     }
+    assert_eq!(server.stats().receive_queue.queued_datagrams, 1);
+    server.accept().now_or_never().unwrap().unwrap().ignore();
+    assert_eq!(server.inner.state.lock().inner.pending_incoming(), 0);
+    assert_eq!(queued_attempts(&server), 0);
     assert_eq!(server.stats().receive_queue.queued_datagrams, 0);
     assert_eq!(server.stats().retained_sockets, 2, "pinned");
     release_lease(&server, pin);
     assert_eq!(server.stats().retained_sockets, 1);
-    drop(connecting);
     assert_ne!(server.shutdown().await, ShutdownOutcome::DriverFailed);
-    client.shutdown().await;
 }
 
 /// One datagram handed to the network by a [`SegmentingSocket`], with its metadata.
@@ -4964,7 +4956,7 @@ struct SegmentingSocket {
     segments: Arc<Segments>,
     /// Injected receive failure, as [`FaultySocket`] takes one, so [`fail_receiver`] can retire
     /// a socket that is part-way through a descriptor.
-    recv_fault: Arc<Mutex<Option<RecvFault>>>,
+    recv_fault: Arc<AtomicBool>,
 }
 
 /// Whether a [`SegmentingSocket`] offers segmentation: not before it is armed, never after
@@ -5018,8 +5010,7 @@ impl DatagramSocket for SegmentingSocket {
         buffers: &mut [IoSliceMut<'_>],
         metadata: &mut [DatagramMetadata],
     ) -> Poll<Result<usize, DatagramError>> {
-        let fault = *self.recv_fault.lock();
-        if fault == Some(RecvFault::Now) {
+        if self.recv_fault.load(Ordering::SeqCst) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "injected receive fault",
@@ -5033,11 +5024,7 @@ impl DatagramSocket for SegmentingSocket {
                 return Poll::Pending;
             }
         }
-        let result = self.inner.poll_recv(cx, buffers, metadata);
-        if fault == Some(RecvFault::AfterNextBatch) && matches!(result, Poll::Ready(Ok(_))) {
-            *self.recv_fault.lock() = Some(RecvFault::Now);
-        }
-        result
+        self.inner.poll_recv(cx, buffers, metadata)
     }
 
     fn capabilities(&self) -> DatagramCapabilities {
@@ -5219,7 +5206,7 @@ pub(super) fn breakable_segmenting_socket(
     Socket,
     Arc<Mutex<SegmentLog>>,
     Arc<Segments>,
-    Arc<Mutex<Option<RecvFault>>>,
+    Arc<AtomicBool>,
 ) {
     let std_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     breakable_segmenting_socket_from(std_socket, hold_after)
@@ -5232,7 +5219,7 @@ fn breakable_segmenting_socket_from(
     Socket,
     Arc<Mutex<SegmentLog>>,
     Arc<Segments>,
-    Arc<Mutex<Option<RecvFault>>>,
+    Arc<AtomicBool>,
 ) {
     std_socket.set_nonblocking(true).unwrap();
     let inner = rama_udp::UdpPacketSocket::from_socket(
@@ -5249,14 +5236,14 @@ fn breakable_segmenting_packet_socket(
     Socket,
     Arc<Mutex<SegmentLog>>,
     Arc<Segments>,
-    Arc<Mutex<Option<RecvFault>>>,
+    Arc<AtomicBool>,
 ) {
     let log = Arc::new(Mutex::new(SegmentLog {
         hold_after,
         ..SegmentLog::default()
     }));
     let segments = Arc::new(Segments::default());
-    let recv_fault = Arc::new(Mutex::new(None));
+    let recv_fault = Arc::new(AtomicBool::new(false));
     let socket = Socket::new(SegmentingSocket {
         inner,
         log: log.clone(),
