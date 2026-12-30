@@ -1,6 +1,5 @@
 //! BoringSSL-backed self-signed certificate generation (feature `boring`).
 
-#[path = "request.rs"]
 pub mod request;
 
 use super::{
@@ -837,5 +836,4 @@ pub fn self_signed_server_auth_mirror_cert_with_extensions(
 }
 
 #[cfg(test)]
-#[path = "boring_tests.rs"]
 mod tests;

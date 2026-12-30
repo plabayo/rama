@@ -126,9 +126,9 @@ impl<S: Subscriber> Layer<S> for NativeLogLayer {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use linux::Sink;
 
 #[cfg(windows)]

@@ -9,6 +9,5 @@ pub use ::tracing_subscriber as subscriber;
 #[cfg_attr(docsrs, doc(cfg(target_vendor = "apple")))]
 pub mod apple;
 
-// Other Unix targets exercise the datagram formatter in unit tests only.
-#[cfg(any(windows, target_os = "linux", all(test, unix)))]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod native;
