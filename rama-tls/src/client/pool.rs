@@ -1745,6 +1745,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tunnel_reuse_requires_both_client_identities_to_match() {
+        fn request(origin: Option<u8>, proxy: Option<u8>) -> Extensions {
+            let credentials = |id| {
+                TlsClientAuth(ClientAuth::Single(ClientAuthData {
+                    private_key: PrivatePkcs8KeyDer::from(vec![id]).into(),
+                    cert_chain: vec![CertificateDer::from(vec![id])],
+                }))
+            };
+            let request = routed(Extensions::new());
+            if let Some(id) = origin {
+                request.insert(credentials(id));
+            }
+            if let Some(id) = proxy {
+                let hop = Extensions::new();
+                hop.insert(credentials(id));
+                request.insert(ProxyConnectionExtensions(hop));
+            }
+            request
+        }
+
+        let original = request(Some(1), Some(2));
+        let connection = tunnel_for(&original, |_| {}).await;
+        TlsConnectionReuse::new(TestProvider, &original).publish(&connection, None);
+        let policy = connection.get_ref::<ConnectionReuse>().unwrap();
+        for origin in [None, Some(1), Some(2)] {
+            for proxy in [None, Some(1), Some(2)] {
+                assert_eq!(
+                    policy.matches(&request(origin, proxy)),
+                    origin == Some(1) && proxy == Some(2),
+                    "origin={origin:?}, proxy={proxy:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_leg_key_follows_its_hop_settings_and_not_the_origin() {
         let origin = with_hop_verify(ServerVerifyMode::Disable);
         let hop = tunnel_rules(&origin).await;
