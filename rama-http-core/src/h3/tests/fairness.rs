@@ -56,10 +56,52 @@ impl RecvStream for ReadyRecv {
 }
 
 #[test]
+fn data_is_drained_before_reading_again_and_fin_requires_a_complete_frame() {
+    struct DataThenFin(Option<Bytes>, Arc<AtomicUsize>);
+    impl RecvStream for DataThenFin {
+        fn poll_chunk(
+            &mut self,
+            _: &mut Context<'_>,
+            _: usize,
+        ) -> Poll<Result<Option<Bytes>, Error>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(self.0.take()))
+        }
+        fn stop(&mut self, _: Code) {}
+    }
+
+    for role in [Role::Client, Role::Server] {
+        for len in 0..=3 {
+            let shared = Shared::new(Config::default(), role, Default::default()).unwrap();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let wire = Bytes::from_static(&b"\x00\x03abc"[..2 + len]);
+            let mut reader = Reader::new(DataThenFin(Some(wire), polls.clone()), shared, 0);
+            reader.phase = Phase::Body;
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_matches!(
+                reader.poll_event(&mut cx),
+                Poll::Ready(Ok(Some(FrameEvent::DataHeader { len: 3 })))
+            );
+            if len > 0 {
+                assert_matches!(reader.poll_event(&mut cx), Poll::Ready(Ok(Some(FrameEvent::DataChunk(bytes)))) if bytes == b"abc"[..len]);
+            }
+            assert_eq!(polls.load(Ordering::Relaxed), 1);
+            if len == 3 {
+                assert_matches!(reader.poll_event(&mut cx), Poll::Ready(Ok(None)));
+            } else {
+                assert_matches!(reader.poll_event(&mut cx), Poll::Ready(Err(error)) if error.code() == Code::H3_FRAME_ERROR && error.is_remote_failure());
+            }
+        }
+    }
+}
+
+#[test]
 fn ignored_frame_flood_yields_and_preserves_following_data() {
     let shared = Shared::new(Config::default(), Role::Server, Default::default()).unwrap();
     // 0x21 is an unknown frame type. All bytes are immediately available.
-    let mut wire = [0x21, 0].repeat(OPERATIONS_PER_QUANTUM * 4);
+    // A burst beyond 4096 extension frames must yield without losing the stream.
+    const FRAMES: usize = 4097;
+    let mut wire = [0x21, 0].repeat(FRAMES);
     wire.extend_from_slice(b"\x00\x07payload");
     let wire = Bytes::from(wire);
     let payload_pointer = wire.as_ptr().wrapping_add(wire.len() - 7);
@@ -73,7 +115,9 @@ fn ignored_frame_flood_yields_and_preserves_following_data() {
     let mut data_header = false;
     let mut payload = None;
     let mut complete = false;
-    for _ in 0..OPERATIONS_PER_QUANTUM {
+    // Each extension produces Header and Ignored events. Allow three more
+    // polls for the DATA header, payload and FIN.
+    for _ in 0..(2 * FRAMES).div_ceil(OPERATIONS_PER_QUANTUM) + 3 {
         match reader.poll_event(&mut cx) {
             Poll::Pending => (),
             Poll::Ready(Ok(Some(FrameEvent::DataHeader { len }))) => {

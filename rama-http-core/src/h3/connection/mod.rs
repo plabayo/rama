@@ -1983,7 +1983,7 @@ async fn receive_uni(
                 .map_or(0, |record| record.control_payload_budget()),
         );
     let mut budget = super::cooperative::Budget::default();
-    // One control stream per connection, so this bounds the connection's ignored frames.
+    // Limit qlog events for ignored control frames without limiting extension traffic.
     let ignored_frames = qlog::PeerEventBudget::new("ignored_frames", qlog::IGNORED_FRAME_EVENTS);
     let observe_control = shared.config.observation.is_some();
     loop {
