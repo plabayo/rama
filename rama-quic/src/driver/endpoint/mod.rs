@@ -1041,6 +1041,9 @@ impl EndpointDriver {
             Err(error) => return Err(error),
         };
         keep_going |= endpoint.drive_incoming_timeout(cx, now, retired);
+        let refusing =
+            endpoint.recv_state.connections.close.is_some() && endpoint.refuse_queued(now, retired);
+        keep_going |= refusing;
         keep_going |= endpoint.drive_route_expiry(cx, now, retired);
         if let Some(sockets) = endpoint.sockets.live_mut() {
             let driven = sockets.drive_responses(cx, now)?;
@@ -1054,7 +1057,8 @@ impl EndpointDriver {
         }
 
         let finished = (self.0.shared.ref_count.load(Ordering::Relaxed) == 0 || endpoint.shutdown)
-            && endpoint.recv_state.connections.is_empty();
+            && endpoint.recv_state.connections.is_empty()
+            && !refusing;
         Ok((!finished).then_some(keep_going))
     }
 }
@@ -1541,20 +1545,8 @@ impl Drop for AcceptInFlight<'_> {
 
 impl EndpointInner {
     pub(crate) fn refuse(&self, incoming: crate::proto::Incoming, lease: Lease) {
-        let received_on = lease.id();
         let mut state = self.state.lock();
-        if incoming.is_expired() {
-            state.inner.ignore(incoming);
-        } else {
-            state.stats.refused_handshakes += 1;
-            let mut response_buffer = Vec::new();
-            if let Some(transmit) = state.inner.refuse(incoming, &mut response_buffer) {
-                state
-                    .sockets
-                    .respond(received_on, transmit, &response_buffer);
-            }
-        }
-        let retired = state.sockets.release(lease, now());
+        let retired = state.refuse(incoming, lease, now());
         state.wake_driver();
         drop(state);
         drop(retired);
@@ -1762,6 +1754,35 @@ impl State {
         }
     }
 
+    fn refuse(
+        &mut self,
+        incoming: crate::proto::Incoming,
+        lease: Lease,
+        now: Instant,
+    ) -> Option<Socket> {
+        if incoming.is_expired() {
+            self.inner.ignore(incoming);
+        } else {
+            self.stats.refused_handshakes += 1;
+            let mut buffer = Vec::new();
+            if let Some(transmit) = self.inner.refuse(incoming, &mut buffer) {
+                self.sockets.respond(lease.id(), transmit, &buffer);
+            }
+        }
+        self.sockets.release(lease, now)
+    }
+
+    /// Keep close bounded and retire sockets outside the endpoint lock.
+    fn refuse_queued(&mut self, now: Instant, retired: &mut Vec<Socket>) -> bool {
+        for _ in 0..IO_LOOP_BOUND {
+            let Some(queued) = self.recv_state.incoming.pop_front() else {
+                return false;
+            };
+            retired.extend(self.refuse(queued.incoming, queued.lease, now));
+        }
+        !self.recv_state.incoming.is_empty()
+    }
+
     fn drive_incoming_timeout(
         &mut self,
         cx: &mut Context<'_>,
@@ -1924,8 +1945,14 @@ impl State {
                 continue;
             };
             visited = true;
-            let progress =
-                recv_state.poll_socket(cx, inner, socket, now, packet_budget, &mut cycle);
+            let progress = recv_state.poll_socket(
+                cx,
+                inner,
+                socket,
+                crate::driver::now,
+                packet_budget,
+                &mut cycle,
+            );
             keep_going |= progress.keep_going;
             // A client answered with a Retry returns to this socket's address.
             if progress.retried
@@ -2122,7 +2149,7 @@ impl Future for Accept<'_> {
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         let mut endpoint = this.endpoint.inner.state.lock();
-        if endpoint.driver_lost {
+        if endpoint.driver_lost || endpoint.recv_state.connections.close.is_some() {
             return Poll::Ready(None);
         }
         if let Some(QueuedIncoming {
@@ -2138,9 +2165,6 @@ impl Future for Accept<'_> {
             drop(_permit);
             let incoming = Incoming::new(incoming, this.endpoint.inner.clone(), lease);
             return Poll::Ready(Some(incoming));
-        }
-        if endpoint.recv_state.connections.close.is_some() {
-            return Poll::Ready(None);
         }
         loop {
             match this.notify.as_mut().poll(ctx) {
@@ -2260,7 +2284,6 @@ struct PacketDispatch<'a> {
     endpoint: &'a mut crate::proto::Endpoint,
     connections: &'a ConnectionSet,
     budget: &'a PacketBudget,
-    now: Instant,
     received: &'a mut u64,
     dropped: &'a mut u64,
 }
@@ -2269,8 +2292,8 @@ impl PacketDispatch<'_> {
     fn deliver(
         &mut self,
         socket: &mut Socket,
-        peer: crate::proto::Peer,
-        local: Option<SocketAddr>,
+        received_at: Instant,
+        (peer, local): (crate::proto::Peer, Option<SocketAddr>),
         ecn: Option<rama_quic_proto::EcnCodepoint>,
         payload: impl AsRef<[u8]> + Into<BytesMut>,
         progress: &mut PollProgress,
@@ -2287,7 +2310,7 @@ impl PacketDispatch<'_> {
         let mut response_buffer = Vec::new();
         match self
             .endpoint
-            .handle(self.now, peer, local, ecn, buf, &mut response_buffer)
+            .handle(received_at, peer, local, ecn, buf, &mut response_buffer)
         {
             Some(DatagramEvent::NewConnection(incoming)) => {
                 if self.connections.close.is_some() {
@@ -2410,7 +2433,7 @@ impl RecvState {
         cx: &mut Context,
         endpoint: &mut crate::proto::Endpoint,
         socket: &mut Socket,
-        now: Instant,
+        mut received_at: impl FnMut() -> Instant,
         budget: &PacketBudget,
         cycle: &mut WorkCycle,
     ) -> PollProgress {
@@ -2418,7 +2441,6 @@ impl RecvState {
             endpoint,
             connections: &self.connections,
             budget,
-            now,
             received: &mut self.received_datagrams,
             dropped: &mut self.dropped_packets,
         };
@@ -2435,8 +2457,8 @@ impl RecvState {
                         } else if !bytes.is_empty() {
                             dispatch.deliver(
                                 socket,
-                                crate::proto::Peer::Connected,
-                                None,
+                                received_at(),
+                                (crate::proto::Peer::Connected, None),
                                 None,
                                 bytes,
                                 &mut progress,
@@ -2503,6 +2525,9 @@ impl RecvState {
                         ));
                         return progress;
                     }
+                    // A connection task can transmit between two batches in one pass.
+                    // Timestamp each batch after receiving it, once for all its segments.
+                    let batch_time = received_at();
                     cycle.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         if meta.truncated || meta.original_len > meta.len {
@@ -2519,12 +2544,19 @@ impl RecvState {
                         if data.is_empty() {
                             continue;
                         }
-                        let (peer, local) = socket.received_addresses(meta);
+                        let addresses = socket.received_addresses(meta);
                         let ecn = meta.ecn.and_then(proto_ecn);
                         for segment in
                             data.chunks(meta.segment_size.map_or(data.len(), |size| size.get()))
                         {
-                            dispatch.deliver(socket, peer, local, ecn, segment, &mut progress);
+                            dispatch.deliver(
+                                socket,
+                                batch_time,
+                                addresses,
+                                ecn,
+                                segment,
+                                &mut progress,
+                            );
                         }
                     }
                 }

@@ -2,7 +2,7 @@ use super::{Definition, Error, HttpFile};
 use crate::headers::authorization::Credentials as _;
 use crate::{HeaderName, HeaderValue, Request};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use rama_net::uri::Uri;
+use rama_net::uri::{Uri, util::absolute_authority_range};
 use rama_net::user::Basic;
 use rand::RngExt as _;
 use std::borrow::Cow;
@@ -168,26 +168,15 @@ impl HttpFile<'_> {
 }
 
 fn encode_target(target: &str) -> Result<Cow<'_, str>, &'static str> {
-    let authority = target.split_once("://").filter(|(scheme, _)| {
-        scheme
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    });
-
-    if let Some((scheme, rest)) = authority {
-        let end = memchr::memchr3(b'/', b'?', b'#', rest.as_bytes()).unwrap_or(rest.len());
-        let host = &rest[..end];
+    if let Some(authority) = absolute_authority_range(target) {
+        let host = &target[authority.clone()];
         if host.contains(char::is_whitespace) {
             return Err("whitespace in authority");
         }
 
         // Preserve IPv6 delimiters, even with bracketed query keys.
         if host.contains('[') {
-            let (prefix, path) = target.split_at(scheme.len() + 3 + end);
+            let (prefix, path) = target.split_at(authority.end);
             if path.contains(['[', ']']) {
                 return Ok(Cow::Owned(format!(
                     "{}{}",

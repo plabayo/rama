@@ -9,45 +9,45 @@ as a distant relative.
 
 ### hyperium
 
-- h2: <https://github.com/hyperium/h2/tree/025dae27c9e5bb78470c646b838d99a3a299aec3>
+- h2: <https://github.com/hyperium/h2/tree/39a3c7c3fc511db2a402f9c93a4b1877c3cf8933>
   - License:
-    - Original: <https://github.com/hyperium/h2/blob/025dae27c9e5bb78470c646b838d99a3a299aec3/LICENSE>
+    - Original: <https://github.com/hyperium/h2/blob/39a3c7c3fc511db2a402f9c93a4b1877c3cf8933/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h2](./licenses/h2)
-- h3: <https://github.com/hyperium/h3/tree/84856726b074ce7711b8c2c610bfdecf22a22e55>
+- h3: <https://github.com/hyperium/h3/tree/059daa9706a43fed7d2d940b5c64403d0a19eb03>
   - reviewed as the starting donor for HTTP/3 wire types and QPACK.
   - the shipped code in `rama-http-types` (`proto::h3`) and `rama-http-core` (`h3`) is
     Rama-original, using Rama types throughout rather than the `http` crate.
   - License:
-    - Original: <https://github.com/hyperium/h3/blob/84856726b074ce7711b8c2c610bfdecf22a22e55/LICENSE>
+    - Original: <https://github.com/hyperium/h3/blob/059daa9706a43fed7d2d940b5c64403d0a19eb03/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h3](./licenses/h3)
-- hyper: <https://github.com/hyperium/hyper/tree/71325101031883ddb4f338041458fc6877161ea7>
+- hyper: <https://github.com/hyperium/hyper/tree/600df4ee23e7a387ca9e7ef45bfe63c2fd2761a4>
   - License:
-    - Original: <https://github.com/hyperium/hyper/blob/71325101031883ddb4f338041458fc6877161ea7/LICENSE>
+    - Original: <https://github.com/hyperium/hyper/blob/600df4ee23e7a387ca9e7ef45bfe63c2fd2761a4/LICENSE>
     - Type: MIT
     - Copy: [./licenses/hyper](./licenses/hyper)
-- hyper-util: <https://github.com/hyperium/hyper-util/tree/c8a7787e8864f351e459754e56131d9a84a372dc>
+- hyper-util: <https://github.com/hyperium/hyper-util/tree/e391fbb96e43dd74d5706c1449c12def9daa4dee>
   - License:
-    - Original: <https://github.com/hyperium/hyper-util/blob/c8a7787e8864f351e459754e56131d9a84a372dc/LICENSE>
+    - Original: <https://github.com/hyperium/hyper-util/blob/e391fbb96e43dd74d5706c1449c12def9daa4dee/LICENSE>
     - Type: MIT
     - Copy: [./licenses/hyper-util](./licenses/hyper-util)
-- headers: <https://github.com/hyperium/headers/tree/6a091bf3ae6ae39b22f4185a981efffe60a8b8e5>
+- headers: <https://github.com/hyperium/headers/tree/22cd38b53c50b4497ba53d2e06c340946b86244a>
   - License:
-    - Original: <https://github.com/hyperium/headers/blob/6a091bf3ae6ae39b22f4185a981efffe60a8b8e5/LICENSE>
+    - Original: <https://github.com/hyperium/headers/blob/22cd38b53c50b4497ba53d2e06c340946b86244a/LICENSE>
     - Type: MIT
     - Copy: [./licenses/headers](./licenses/headers)
-- tonic: <https://github.com/grpc/grpc-rust/tree/d93048632f5dcf1073cc4a8708aa3d0159e18a45>
+- tonic: <https://github.com/grpc/grpc-rust/tree/f942524b017bc585a09c418a8b99b4060f7559b4>
   - developed upstream as `grpc/grpc-rust` (formerly `hyperium/tonic`); rama tracks the `tonic`,
     `tonic-prost`, `tonic-types`, `tonic-web`, `tonic-health` and build crates, not the new
     `grpc` crates
   - License:
-    - Original: <https://github.com/grpc/grpc-rust/blob/d93048632f5dcf1073cc4a8708aa3d0159e18a45/LICENSE>
+    - Original: <https://github.com/grpc/grpc-rust/blob/f942524b017bc585a09c418a8b99b4060f7559b4/LICENSE>
     - Type: MIT
     - Copy: [./licenses/tonic](./licenses/tonic)
-- http: <https://github.com/hyperium/http/tree/91b02a18413b9fe27eab7c1978953abb6445be7d>
+- http: <https://github.com/hyperium/http/tree/a80bfdaaf93cb9b37d6cc56272314ac31ae19754>
   - License:
-    - Original: <https://github.com/hyperium/http/blob/91b02a18413b9fe27eab7c1978953abb6445be7d/LICENSE-MIT>
+    - Original: <https://github.com/hyperium/http/blob/a80bfdaaf93cb9b37d6cc56272314ac31ae19754/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/http](./licenses/http)
 - http-body: <https://github.com/hyperium/http-body/tree/1fcaaff2e2cb3bc2083b8b32a9001ca1c39b91e2>
@@ -67,7 +67,7 @@ as a distant relative.
 
 ### quinn-rs
 
-- <https://github.com/quinn-rs/quinn/tree/4b435cf674c41cea6998b492c44b30cd0e53681f>
+- <https://github.com/quinn-rs/quinn/tree/72f03d46210409be84d57368461779e8e5e80e9a>
   - QUIC transport adapted into `rama-quic`, reusing Rama's UDP, TLS, runtime and
     utilities while preserving useful upstream structure.
   - reviewed against upstream `main` (`4b435cf`, 2026-12-06): the client bounds Retry tokens and
@@ -86,28 +86,28 @@ as a distant relative.
     including Initials that arrive before or during the accept (a ClientHello spanning
     several datagrams), so the handshake signature never holds the lock.
   - License:
-    - Original: <https://github.com/quinn-rs/quinn/blob/4b435cf674c41cea6998b492c44b30cd0e53681f/LICENSE-MIT>
-      and <https://github.com/quinn-rs/quinn/blob/4b435cf674c41cea6998b492c44b30cd0e53681f/LICENSE-APACHE>
+    - Original: <https://github.com/quinn-rs/quinn/blob/72f03d46210409be84d57368461779e8e5e80e9a/LICENSE-MIT>
+      and <https://github.com/quinn-rs/quinn/blob/72f03d46210409be84d57368461779e8e5e80e9a/LICENSE-APACHE>
     - Type: MIT OR Apache-2.0 (Copyright (c) 2018 The quinn Developers)
     - Copy: [./licenses/quinn/LICENSE-MIT](./licenses/quinn/LICENSE-MIT),
       [./licenses/quinn/LICENSE-APACHE](./licenses/quinn/LICENSE-APACHE)
 
 ### tower-rs
 
-- <https://github.com/tower-rs/tower/tree/df06d70dbea345facbffb5881fe8647f53bf424d>
+- <https://github.com/tower-rs/tower/tree/52469796236bc95ccd9c2e7a4f4f16e9b33dcae1>
   - Service / Layer traits
   - Some layers such as timeout, filter, most of util ones
   - License:
-    - Original: <https://github.com/tower-rs/tower/blob/df06d70dbea345facbffb5881fe8647f53bf424d/LICENSE>
+    - Original: <https://github.com/tower-rs/tower/blob/52469796236bc95ccd9c2e7a4f4f16e9b33dcae1/LICENSE>
     - Type: MIT
     - Copy: [./licenses/tower](./licenses/tower)
-- <https://github.com/tower-rs/tower-http/tree/8569ec8b99f661eb0a4406a2e032504188d9f3fd>
+- <https://github.com/tower-rs/tower-http/tree/047e05a9b59116f8f5335325fb5935f36b92e0f1>
   - pretty much everything
   - now kept directly in sync "conceptual logic wise",
     but originally forked as an actual `tower-async` package as found in
     <https://github.com/plabayo/tower-async/tree/57798b7baea8e212197a226a2481fa282591dda4>
   - License:
-    - Original: <https://github.com/tower-rs/tower-http/blob/8569ec8b99f661eb0a4406a2e032504188d9f3fd/tower-http/LICENSE>
+    - Original: <https://github.com/tower-rs/tower-http/blob/047e05a9b59116f8f5335325fb5935f36b92e0f1/tower-http/LICENSE>
     - Type: MIT
     - Copy: [./licenses/tower-http](./licenses/tower-http)
 
@@ -116,23 +116,23 @@ as a distant relative.
 These are forks made within other code repositories,
 but still directly in function of Rama.
 
-- <https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b>
+- <https://github.com/cloudflare/boring/tree/cc9175c0eeedecacec1d4ba846d7ed25fdebe1e5>
   - boring:
     - Fork: <https://github.com/plabayo/rama-boring/tree/master/boring>
     - License:
-      - Original: <https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring/LICENSE>
+      - Original: <https://github.com/cloudflare/boring/blob/cc9175c0eeedecacec1d4ba846d7ed25fdebe1e5/boring/LICENSE>
       - Type: Apache 2.0
       - Copy: [./licenses/boring](./licenses/boring)
   - boring-sys:
     - Fork: <https://github.com/plabayo/rama-boring/tree/master/boring-sys>
     - License:
-      - Original: <https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/LICENSE-MIT>
+      - Original: <https://github.com/cloudflare/boring/blob/cc9175c0eeedecacec1d4ba846d7ed25fdebe1e5/boring-sys/LICENSE-MIT>
       - Type: MIT
       - Copy: [./licenses/boring-sys](./licenses/boring-sys)
   - tokio-boring:
     - Fork: <https://github.com/plabayo/rama-boring/tree/master/tokio-boring>
     - License:
-      - Original: <https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/tokio-boring/LICENSE-MIT>
+      - Original: <https://github.com/cloudflare/boring/blob/cc9175c0eeedecacec1d4ba846d7ed25fdebe1e5/tokio-boring/LICENSE-MIT>
       - Type: MIT
       - Copy: [./licenses/tokio-boring](./licenses/tokio-boring)
 
@@ -216,23 +216,23 @@ not be kept in sync with upstream — they are now part of `rama`.
 - [serde_html_form 0.4.2](https://codeberg.org/jplatte/serde_html_form/commit/4257a0ba694e00c73cd421f6e99f1ea34a92441f)
   - Scalar and repeated-value Serde adapters in `rama_net::codec::form`. [MIT license](./licenses/serde_html_form).
 
-- <https://github.com/quinn-rs/quinn/tree/4b435cf674c41cea6998b492c44b30cd0e53681f/quinn-udp>
+- <https://github.com/quinn-rs/quinn/tree/72f03d46210409be84d57368461779e8e5e80e9a/quinn-udp>
   - Generic UDP socket code adapted for Rama.
   - Reviewed against upstream `main` (`4b435cf`, 2026-12-06). Rama pairs the socket and its UDP
     state under one shared owner. Its Linux ICMP receiver enables the transport error queue for
     the lifetime of that receiver. Rama builds the Windows socket state after `bind` and drops
     datagrams with truncated control data. WASI is outside the supported socket backends.
   - License:
-    - Original: <https://github.com/quinn-rs/quinn/blob/4b435cf674c41cea6998b492c44b30cd0e53681f/LICENSE-MIT>
+    - Original: <https://github.com/quinn-rs/quinn/blob/72f03d46210409be84d57368461779e8e5e80e9a/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/quinn-udp](./licenses/quinn-udp)
-- <https://github.com/tokio-rs/axum/tree/42236ec2c233195154e22a454ba76af4cf7e35ac>
+- <https://github.com/tokio-rs/axum/tree/5e14a02096a7666c0047349f5dd0c3573b9535f3>
   - IntoResponse Code
   - (Optional)FromRequest/ (Optional)FromRequestParts code
   - Error/BoxError
   - web::extract inspiration + Path (param) deserializion code
   - License:
-    - Original: <https://github.com/tokio-rs/axum/blob/42236ec2c233195154e22a454ba76af4cf7e35ac/LICENSE>
+    - Original: <https://github.com/tokio-rs/axum/blob/5e14a02096a7666c0047349f5dd0c3573b9535f3/LICENSE>
     - Type: MIT
     - Copy: [./licenses/axum](./licenses/axum)
 - <https://github.com/dtolnay/paste/tree/6a302522990cbfd9de4e0c61d91854622f7b2999>
@@ -310,7 +310,7 @@ of the rama ecosystem.
     - Original: <https://github.com/thomcc/arcstr/blob/faa7692b0d6662bb177b3aefa80a6a13f897554d/LICENSE-MIT>
     - Type: MIT
     - Copy: [./licenses/arcstr](./licenses/arcstr)
-- <https://github.com/rustls/rustls-native-certs/tree/a34daa557d03f6f36cd1681a710ca6f8b4769c4f>
+- <https://github.com/rustls/rustls-native-certs/tree/c4c2fdbaa2482069d010ebb63d78369c9d1f157b>
   - Forked into [`rama-crypto::native_certs`](https://github.com/plabayo/rama/tree/main/rama-crypto/src/native_certs)
     as rama's tls-implementation agnostic native trust store loader, used by
     both the rustls and boring client connectors.
@@ -323,15 +323,15 @@ of the rama ecosystem.
     - Broaden the Windows reader to both the current-user and local-machine
       ROOT + CA stores (carried over from rama's previous boring-only logic).
   - License:
-    - Original: <https://github.com/rustls/rustls-native-certs/blob/a34daa557d03f6f36cd1681a710ca6f8b4769c4f/LICENSE-MIT>
+    - Original: <https://github.com/rustls/rustls-native-certs/blob/c4c2fdbaa2482069d010ebb63d78369c9d1f157b/LICENSE-MIT>
     - Type: MIT (offered as Apache-2.0 OR ISC OR MIT)
     - Copy: [../licenses/rustls-native-certs](../licenses/rustls-native-certs)
-- <https://github.com/rustls/rustls-platform-verifier/tree/0c2b41714a59d9117412db98d8b6031d2735393b>
+- <https://github.com/rustls/rustls-platform-verifier/tree/3394da20674614b1d4b6f9c872e010d9cb3adb14>
   - Forked into [`rama-crypto::platform_verifier`](https://github.com/plabayo/rama/tree/main/rama-crypto/src/platform_verifier)
   - Reasons for forking: usable by both TLS backends (not only rustls), returns
     the verified chain, and verifies on Android without a separate app component.
   - License:
-    - Original: <https://github.com/rustls/rustls-platform-verifier/blob/0c2b41714a59d9117412db98d8b6031d2735393b/LICENSE-MIT>
+    - Original: <https://github.com/rustls/rustls-platform-verifier/blob/3394da20674614b1d4b6f9c872e010d9cb3adb14/LICENSE-MIT>
     - Type: MIT (offered as Apache-2.0 OR MIT)
     - Copy: [../licenses/rustls-platform-verifier](../licenses/rustls-platform-verifier)
 
@@ -350,12 +350,12 @@ Third-party test data vendored verbatim and used only by the test suite
     - Type: MIT
     - Copy: [./licenses/html5lib-tests](./licenses/html5lib-tests)
 
-- <https://github.com/jsonpath-standard/jsonpath-compliance-test-suite/tree/e066b042b4ac29fc2677179781b5c07d9aa13da9>
+- <https://github.com/jsonpath-standard/jsonpath-compliance-test-suite/tree/9c3681e0822c4ac3c806c5c9b07c3737bc7d82be>
   - The generated `cts.json` corpus and schema, vendored under
     [`rama-json/tests/jsonpath-compliance`](https://github.com/plabayo/rama/tree/main/rama-json/tests/jsonpath-compliance)
     and used to exercise the RFC 9535 JSONPath selectors supported by
     rama-json's streaming matcher.
   - License:
-    - Original: <https://github.com/jsonpath-standard/jsonpath-compliance-test-suite/blob/e066b042b4ac29fc2677179781b5c07d9aa13da9/LICENSE>
+    - Original: <https://github.com/jsonpath-standard/jsonpath-compliance-test-suite/blob/9c3681e0822c4ac3c806c5c9b07c3737bc7d82be/LICENSE>
     - Type: BSD-2-Clause
     - Copy: [./licenses/jsonpath-compliance-test-suite](./licenses/jsonpath-compliance-test-suite)

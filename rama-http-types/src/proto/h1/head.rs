@@ -18,7 +18,7 @@ use crate::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version,
     proto::{
         HeaderByteLength,
-        ext::Protocol,
+        ext::{Protocol, is_server_wide_options},
         h1::ext::{ReasonPhrase, RequestTargetForm},
     },
 };
@@ -381,7 +381,7 @@ pub fn encode_request_target(
         };
         if via_http_proxy && (uri.scheme().is_some() || uri.authority().is_some()) {
             write_absolute_form(method, uri, Some(protocol), output)
-        } else if is_server_wide(method, uri) {
+        } else if is_server_wide_options(method, uri) {
             output.push(b'*');
             Ok(())
         } else {
@@ -391,11 +391,6 @@ pub fn encode_request_target(
     result.map_err(|_error| HeadError::new(HeadErrorKind::InvalidTarget))
 }
 
-/// RFC 9112 §3.2.4: an OPTIONS request without a path is for the server as a whole.
-fn is_server_wide(method: &Method, uri: &Uri) -> bool {
-    *method == Method::OPTIONS && uri.is_path_empty() && uri.query().is_none()
-}
-
 /// A server-wide OPTIONS stays path-less up to the last hop, which sends it as `*`.
 fn write_absolute_form(
     method: &Method,
@@ -403,15 +398,13 @@ fn write_absolute_form(
     default_scheme: Option<&rama_net::Protocol>,
     output: &mut Vec<u8>,
 ) -> Result<(), rama_net::uri::WireError> {
-    let start = output.len();
-    match default_scheme {
-        Some(scheme) => uri.write_http_absolute_form_with_default_scheme(scheme, output)?,
-        None => uri.write_http_absolute_form(output)?,
+    if is_server_wide_options(method, uri) {
+        uri.write_http_absolute_form_preserving_empty_path(default_scheme, output)
+    } else if let Some(scheme) = default_scheme {
+        uri.write_http_absolute_form_with_default_scheme(scheme, output)
+    } else {
+        uri.write_http_absolute_form(output)
     }
-    if is_server_wide(method, uri) && output[start..].ends_with(b"/") {
-        output.pop();
-    }
-    Ok(())
 }
 
 /// Encode HTTP header fields and the empty line ending them, as a trailer
@@ -793,6 +786,11 @@ mod tests {
                 Method::OPTIONS,
                 "http://origin.example/",
                 "OPTIONS http://origin.example/ HTTP/1.1\r\n",
+            ),
+            (
+                Method::OPTIONS,
+                "http://origin.example?",
+                "OPTIONS http://origin.example/? HTTP/1.1\r\n",
             ),
             (
                 Method::OPTIONS,

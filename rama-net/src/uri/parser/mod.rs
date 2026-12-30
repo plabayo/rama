@@ -195,6 +195,19 @@ fn try_parse_absolute(bytes: &Bytes, mode: ParserMode) -> Result<Option<Uri>, Pa
     }))
 }
 
+/// Locate the authority of an absolute URI before escaping its components.
+///
+/// Returns the byte range after `scheme://` up to the path, query or fragment.
+/// Only the scheme grammar and delimiters are checked. The authority may be
+/// empty or invalid. Parse the resulting URI before using it as a target.
+#[must_use]
+pub fn absolute_authority_range(input: &str) -> Option<core::ops::Range<usize>> {
+    let bytes = input.as_bytes();
+    let after_colon = scheme::find_scheme_end(bytes)? + 1;
+    let (start, end) = authority::find_optional_authority(bytes, after_colon)?;
+    Some(start..end)
+}
+
 /// Parse an absolute URI directly from borrowed bytes.
 ///
 /// This is the non-retaining counterpart to [`try_parse_absolute`].

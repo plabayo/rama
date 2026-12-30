@@ -278,7 +278,7 @@ fn retained_datagrams_use_temporary_space_only_within_the_udp_bound() {
                 &mut Context::from_waker(Waker::noop()),
                 &mut endpoint,
                 &mut socket,
-                Instant::now(),
+                Instant::now,
                 &budget,
                 &mut WorkCycle::with_allowance(1),
             )
@@ -321,7 +321,7 @@ fn consumed_oversize_datagrams_are_counted_without_growing_or_stopping_the_endpo
         &mut Context::from_waker(Waker::noop()),
         &mut endpoint,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     );
@@ -334,7 +334,7 @@ fn consumed_oversize_datagrams_are_counted_without_growing_or_stopping_the_endpo
         &mut Context::from_waker(Waker::noop()),
         &mut endpoint,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     );
@@ -376,7 +376,7 @@ fn receive_discards_truncated_groups_and_splits_complete_groups() {
             &mut Context::from_waker(Waker::noop()),
             &mut endpoint,
             &mut socket,
-            Instant::now(),
+            Instant::now,
             &budget,
             &mut cycle,
         )
@@ -409,7 +409,7 @@ fn invalid_receive_length_returns_error_instead_of_indexing_past_buffer() {
             &mut Context::from_waker(Waker::noop()),
             &mut endpoint,
             &mut socket,
-            Instant::now(),
+            Instant::now,
             &budget,
             &mut cycle,
         )
@@ -452,7 +452,7 @@ fn stateless_response_uses_actual_local_address_not_original_destination() {
         &mut cx,
         &mut endpoint,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     )
@@ -642,16 +642,9 @@ fn saturated_endpoint_budget_drops_packets_before_engine_work() {
         })
         .unwrap();
         let mut cycle = recv.recv_limiter.start_cycle(Instant::now);
-        recv.poll_socket(
-            cx,
-            endpoint,
-            &mut socket,
-            Instant::now(),
-            &budget,
-            &mut cycle,
-        )
-        .into_result()
-        .unwrap();
+        recv.poll_socket(cx, endpoint, &mut socket, Instant::now, &budget, &mut cycle)
+            .into_result()
+            .unwrap();
         socket.drive_responses(cx, Instant::now()).unwrap();
         captured.lock().len()
     };
@@ -1554,16 +1547,21 @@ fn full_batches_are_accepted_and_a_poll_drains_every_ready_batch() {
     // A fixed allowance keeps the outcome independent of the host clock: work stays
     // allowed for both batches, so one poll must drain both.
     let mut cycle = WorkCycle::with_allowance(usize::MAX);
+    let mut stamps = 0;
     recv.poll_socket(
         &mut cx,
         &mut engine,
         &mut socket,
-        Instant::now(),
+        || {
+            stamps += 1;
+            Instant::now()
+        },
         &budget,
         &mut cycle,
     )
     .into_result()
     .unwrap();
+    assert_eq!(stamps, 2);
     assert_eq!(
         recv.received_datagrams,
         (2 * BATCH_SIZE) as u64,
@@ -1584,7 +1582,7 @@ fn full_batches_are_accepted_and_a_poll_drains_every_ready_batch() {
         &mut cx,
         &mut engine,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     )
@@ -1622,7 +1620,7 @@ fn receive_entry_count_and_truncation_guards_each_fire_alone() {
             &mut cx,
             &mut engine,
             &mut socket,
-            Instant::now(),
+            Instant::now,
             &budget,
             &mut cycle
         )
@@ -1644,7 +1642,7 @@ fn receive_entry_count_and_truncation_guards_each_fire_alone() {
             &mut cx,
             &mut engine,
             &mut socket,
-            Instant::now(),
+            Instant::now,
             &budget,
             &mut cycle
         )
@@ -1668,7 +1666,7 @@ fn receive_entry_count_and_truncation_guards_each_fire_alone() {
         &mut cx,
         &mut engine,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     )
@@ -1699,7 +1697,7 @@ fn connection_reset_on_receive_is_ignored_but_other_errors_are_fatal() {
         &mut cx,
         &mut engine,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     )
@@ -1716,7 +1714,7 @@ fn connection_reset_on_receive_is_ignored_but_other_errors_are_fatal() {
             &mut cx,
             &mut engine,
             &mut socket,
-            Instant::now(),
+            Instant::now,
             &budget,
             &mut cycle
         )
@@ -2023,7 +2021,7 @@ fn receive_grows_for_a_later_socket_gro_capability() {
         &mut Context::from_waker(Waker::noop()),
         &mut endpoint,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     )
@@ -2040,7 +2038,7 @@ fn receive_grows_for_a_later_socket_gro_capability() {
         &mut Context::from_waker(Waker::noop()),
         &mut endpoint,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut cycle,
     )
@@ -2092,7 +2090,7 @@ fn a_single_receive_slot_reserves_only_one_gro_buffer() {
         &mut Context::from_waker(Waker::noop()),
         &mut endpoint,
         &mut socket,
-        Instant::now(),
+        Instant::now,
         &budget,
         &mut WorkCycle::with_allowance(1),
     )

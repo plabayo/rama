@@ -225,6 +225,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_header_distinguishes_absent_and_invalid_values() {
+        for value in [None, Some(""), Some("not a mime type")] {
+            let parts = parts_with(value.map(|v| ("content-type", v)).as_slice());
+            let err = TypedHeader::<ContentType>::from_parts_state_ref_pair(&parts, &())
+                .await
+                .unwrap_err();
+            assert_eq!(err.name(), &header::CONTENT_TYPE);
+            assert_eq!(err.is_missing(), value.is_none());
+            assert_eq!(std::error::Error::source(&err).is_some(), value.is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn test_get_typed_header() {
         let req = Request::builder()
             .header("content-type", "application/json")

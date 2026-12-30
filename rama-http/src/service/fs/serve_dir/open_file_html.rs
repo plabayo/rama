@@ -15,7 +15,7 @@ use crate::protocols::html::{
 };
 use crate::service::fs::serve_dir::{HiddenPathFilter, open_file::OpenFileOutput};
 use jiff::{Timestamp, tz::TimeZone};
-use rama_net::uri::{PathRef, Uri};
+use rama_net::uri::Uri;
 use rama_utils::include_dir;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt as _;
@@ -190,11 +190,10 @@ impl DirEntry {
 /// Generate HTML page for directory listing with file details and navigation.
 fn generate_directory_html(entries: Vec<DirEntry>, uri: &Uri) -> String {
     let canonical_uri = uri.clone().canonicalize();
-    // A path starting with `//` would read as an authority in an href.
-    let uri_path = format!("/{}", canonical_uri.path_or_root().trim_start_matches('/'));
+    let mut base_link = Uri::default().with_path(canonical_uri.path_ref_or_root());
+    base_link.path_mut().ensure_single_leading_slash();
+    let uri_path = base_link.path_ref_or_root();
     let title_text = format!("Directory listing for .{uri_path}");
-
-    let base_link = Uri::default().with_path(PathRef::from_raw_str(&uri_path));
 
     let rows: Vec<_> = entries
         .into_iter()
@@ -224,18 +223,14 @@ fn generate_directory_html(entries: Vec<DirEntry>, uri: &Uri) -> String {
         })
         .collect();
 
-    let mut crumbs: Vec<(String, String)> = Vec::new();
-    let mut current = String::new();
-    for part in uri_path.trim_start_matches('/').split('/') {
-        if !part.is_empty() {
-            current.push('/');
-            current.push_str(part);
-            crumbs.push((current.clone(), part.to_owned()));
-        }
-    }
-    let crumb_links: Vec<_> = crumbs
-        .into_iter()
-        .map(|(path, label)| (" » ", a!(href = path, label)))
+    let mut current = Uri::default();
+    let crumb_links: Vec<_> = uri_path
+        .segments()
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            current.path_mut().push_segment(part);
+            (" » ", a!(href = current.to_string(), part.to_string()))
+        })
         .collect();
 
     html!(
@@ -400,6 +395,22 @@ mod test {
             let payload = generate_directory_html(entries, &uri);
             assert!(!payload.contains(r#"href="//"#), "{target}: {payload}");
         }
+    }
+
+    #[test]
+    fn listing_links_keep_encoded_segments_and_drop_the_query() {
+        let uri = Uri::parse("https://example.com///a%2Fb//c%20d/?q=1#frag").unwrap();
+        let entries = vec![DirEntry::new(
+            "x%y".into(),
+            false,
+            SystemTime::UNIX_EPOCH,
+            0,
+        )];
+        let page = generate_directory_html(entries, &uri);
+        for href in ["/a%2Fb", "/a%2Fb/c%20d", "/a%2Fb//c%20d/x%25y"] {
+            assert!(page.contains(&format!(r#"href="{href}""#)), "{page}");
+        }
+        assert!(!page.contains("example.com") && !page.contains("?q="));
     }
 
     /// Regression test for [GHSA-cwv4-h3j5-w3cf]: filenames containing

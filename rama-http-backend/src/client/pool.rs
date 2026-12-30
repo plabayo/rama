@@ -34,8 +34,9 @@ use rama_net::{
 use rama_tls::client::TlsPoolId;
 
 use super::{
-    BindBodyToConnLayer, BindBodyToConnector, Http1BodyDrainConfig, MaxInformationalResponses,
-    RefusedStreamBudget, h2_preferences::H2WirePreferences, proxy::forwarding_proxy,
+    BindBodyToConnLayer, BindBodyToConnector, H2MaxQueuedInformationalBytes, Http1BodyDrainConfig,
+    MaxInformationalResponses, RefusedStreamBudget, h2_preferences::H2WirePreferences,
+    proxy::forwarding_proxy,
 };
 #[cfg(feature = "quic")]
 use {
@@ -134,6 +135,7 @@ fn wire_digest(extensions: &Extensions, http1: bool) -> Option<WireDigest> {
             extensions.get_ref::<ClientControlPreferences>(),
             extensions.get_ref::<HeaderValueWhitespacePolicy>(),
             extensions.get_ref::<RefusedStreamBudget>(),
+            extensions.get_ref::<H2MaxQueuedInformationalBytes>(),
         )
     });
     let preferences = (max_informational, multiplexed);
@@ -141,7 +143,7 @@ fn wire_digest(extensions: &Extensions, http1: bool) -> Option<WireDigest> {
         preferences,
         (
             None,
-            None | Some((None, None, None, None, None, None, None, None))
+            None | Some((None, None, None, None, None, None, None, None, None))
         )
     );
     (!none).then(|| {
@@ -167,10 +169,13 @@ fn has_wire_preferences(extensions: &Extensions) -> bool {
             EncoderPreferences,
             ClientControlPreferences,
             HeaderValueWhitespacePolicy,
+            H2MaxQueuedInformationalBytes,
             MaxInformationalResponses,
             RefusedStreamBudget,
         )>(),
-        (None, None, None, None, None, None, None, None, None, None)
+        (
+            None, None, None, None, None, None, None, None, None, None, None
+        )
     )
 }
 
@@ -187,10 +192,11 @@ fn has_wire_preferences(extensions: &Extensions) -> bool {
             EncoderPreferences,
             ClientControlPreferences,
             HeaderValueWhitespacePolicy,
+            H2MaxQueuedInformationalBytes,
             MaxInformationalResponses,
             RefusedStreamBudget,
         )>(),
-        (None, None, None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None, None, None)
     )
 }
 
@@ -557,9 +563,10 @@ mod tests {
     use tokio::time::sleep;
 
     use super::{
-        FallbackHttpVersion, Http1BodyDrainConfig, HttpConnIdentifier, HttpPooledConnector,
-        HttpPooledConnectorConfig, MaxInformationalResponses, RefusedStreamBudget,
-        connection_version_requirement, expected_streams,
+        FallbackHttpVersion, H2MaxQueuedInformationalBytes, Http1BodyDrainConfig,
+        HttpConnIdentifier, HttpPooledConnector, HttpPooledConnectorConfig,
+        MaxInformationalResponses, RefusedStreamBudget, connection_version_requirement,
+        expected_streams,
     };
     use crate::client::proxy::layer::HttpConnectProxyConnectorLayer;
     use crate::client::{HttpConnectRequestAdapter, HttpConnectorLayer};
@@ -917,6 +924,14 @@ mod tests {
                 extensions.insert(MaxInformationalResponses(max));
             })
         };
+        let queued = |version, bytes| {
+            id(version, &move |extensions: &Extensions| {
+                extensions.insert(H2MaxQueuedInformationalBytes(bytes));
+            })
+        };
+        assert_ne!(queued(Version::HTTP_2, 84), queued(Version::HTTP_2, 126));
+        assert_ne!(queued(Version::HTTP_2, 84), id(Version::HTTP_2, &|_| {}));
+        assert_eq!(queued(Version::HTTP_11, 84), queued(Version::HTTP_11, 126));
         let budget = |version, budget| {
             id(version, &move |extensions: &Extensions| {
                 extensions.insert(RefusedStreamBudget(budget));

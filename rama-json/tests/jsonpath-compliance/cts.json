@@ -3935,6 +3935,11 @@
       "invalid_selector": true
     },
     {
+      "name": "filter, decimal literal with two minus signs is invalid",
+      "selector": "$[?@ == --1.5]",
+      "invalid_selector": true
+    },
+    {
       "name": "filter, equals number, invalid no int digit",
       "selector": "$[?@.a==.1]",
       "invalid_selector": true
@@ -3952,6 +3957,11 @@
     {
       "name": "filter, equals number, invalid leading 0",
       "selector": "$[?@.a==01]",
+      "invalid_selector": true
+    },
+    {
+      "name": "filter, decimal literal with a leading zero is invalid",
+      "selector": "$[?@ == 01.5]",
       "invalid_selector": true
     },
     {
@@ -4966,6 +4976,46 @@
       "name": "filter, not not exists",
       "selector": "$[?!!@.a]",
       "invalid_selector": true
+    },
+    {
+      "name": "filter, unpaired high surrogate escape in a filter literal is invalid",
+      "selector": "$[?'\\uD800' == '\\uD800']",
+      "invalid_selector": true,
+      "tags": [
+        "unicode"
+      ]
+    },
+    {
+      "name": "filter, strings are ordered by Unicode scalar value",
+      "selector": "$[?@ > '\\uE000']",
+      "document": [
+        "😀"
+      ],
+      "result": [
+        "😀"
+      ],
+      "result_paths": [
+        "$[0]"
+      ],
+      "tags": [
+        "unicode"
+      ]
+    },
+    {
+      "name": "filter, filter literals accept a raw supplementary character",
+      "selector": "$[?@ == '😀']",
+      "document": [
+        "😀"
+      ],
+      "result": [
+        "😀"
+      ],
+      "result_paths": [
+        "$[0]"
+      ],
+      "tags": [
+        "unicode"
+      ]
     },
     {
       "name": "index selector, first element",
@@ -8104,6 +8154,24 @@
       ]
     },
     {
+      "name": "functions, length, length counts a supplementary Unicode character once",
+      "selector": "$[?length(@) == 1]",
+      "document": [
+        "😀"
+      ],
+      "result": [
+        "😀"
+      ],
+      "result_paths": [
+        "$[0]"
+      ],
+      "tags": [
+        "function",
+        "length",
+        "unicode"
+      ]
+    },
+    {
       "name": "functions, length, array data",
       "selector": "$[?length(@.a)>=2]",
       "document": [
@@ -8897,21 +8965,23 @@
       ]
     },
     {
-      "name": "functions, match, explicit caret",
+      "name": "functions, match, caret is an ordinary character",
       "selector": "$[?match(@, '^ab.*')]",
       "document": [
         "abc",
         "axc",
         "ab",
-        "xab"
+        "xab",
+        "^abc",
+        "^ab"
       ],
       "result": [
-        "abc",
-        "ab"
+        "^abc",
+        "^ab"
       ],
       "result_paths": [
-        "$[0]",
-        "$[2]"
+        "$[4]",
+        "$[5]"
       ],
       "tags": [
         "function",
@@ -8919,16 +8989,58 @@
       ]
     },
     {
-      "name": "functions, match, explicit dollar",
+      "name": "functions, match, dollar is an ordinary character",
       "selector": "$[?match(@, '.*bc$')]",
       "document": [
         "abc",
         "axc",
         "ab",
-        "abcx"
+        "abcx",
+        "abc$",
+        "xbc$"
       ],
       "result": [
-        "abc"
+        "abc$",
+        "xbc$"
+      ],
+      "result_paths": [
+        "$[4]",
+        "$[5]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, caret in the middle",
+      "selector": "$[?match(@, 'a^b')]",
+      "document": [
+        "a^b",
+        "ab",
+        "b"
+      ],
+      "result": [
+        "a^b"
+      ],
+      "result_paths": [
+        "$[0]"
+      ],
+      "tags": [
+        "function",
+        "match"
+      ]
+    },
+    {
+      "name": "functions, match, dollar in the middle",
+      "selector": "$[?match(@, 'a$b')]",
+      "document": [
+        "a$b",
+        "ab",
+        "a"
+      ],
+      "result": [
+        "a$b"
       ],
       "result_paths": [
         "$[0]"
@@ -9418,6 +9530,44 @@
       ]
     },
     {
+      "name": "functions, search, caret is an ordinary character",
+      "selector": "$[?search(@, '^b')]",
+      "document": [
+        "abc",
+        "bc",
+        "a^bc"
+      ],
+      "result": [
+        "a^bc"
+      ],
+      "result_paths": [
+        "$[2]"
+      ],
+      "tags": [
+        "function",
+        "search"
+      ]
+    },
+    {
+      "name": "functions, search, dollar is an ordinary character",
+      "selector": "$[?search(@, 'b$')]",
+      "document": [
+        "ab",
+        "ab$c",
+        "b"
+      ],
+      "result": [
+        "ab$c"
+      ],
+      "result_paths": [
+        "$[1]"
+      ],
+      "tags": [
+        "function",
+        "search"
+      ]
+    },
+    {
       "name": "functions, search, alternation",
       "selector": "$[?search(@, 'ab|cd')]",
       "document": [
@@ -9549,6 +9699,15 @@
       "tags": [
         "function",
         "value"
+      ]
+    },
+    {
+      "name": "whitespace, filter, nonbreaking space before a segment is invalid",
+      "selector": "$ .a",
+      "invalid_selector": true,
+      "tags": [
+        "unicode",
+        "whitespace"
       ]
     },
     {
@@ -9964,6 +10123,49 @@
         "$[0]"
       ],
       "tags": [
+        "whitespace"
+      ]
+    },
+    {
+      "name": "whitespace, filter, space before the closing parenthesis of a comparison",
+      "selector": "$[?(1 == 1 )]",
+      "document": [
+        0
+      ],
+      "result": [
+        0
+      ],
+      "result_paths": [
+        "$[0]"
+      ],
+      "tags": [
+        "filter",
+        "whitespace"
+      ]
+    },
+    {
+      "name": "whitespace, filter, trailing space after the final segment is invalid",
+      "selector": "$.a ",
+      "invalid_selector": true,
+      "tags": [
+        "whitespace"
+      ]
+    },
+    {
+      "name": "whitespace, filter, space inside a singular index segment is invalid",
+      "selector": "$[?@[ 0 ] == 1]",
+      "invalid_selector": true,
+      "tags": [
+        "filter",
+        "whitespace"
+      ]
+    },
+    {
+      "name": "whitespace, filter, space inside a singular name segment is invalid",
+      "selector": "$[?@['a' ] == 1]",
+      "invalid_selector": true,
+      "tags": [
+        "filter",
         "whitespace"
       ]
     },

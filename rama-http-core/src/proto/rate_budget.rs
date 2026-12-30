@@ -14,9 +14,9 @@ const FALLBACK_FLAG_THRESHOLD: u64 = 1024;
 /// [lifetime](Self::lifetime) budget regains nothing, which makes it a budget for the whole
 /// life of the connection.
 ///
-/// A rate tolerates a peer that stays below it for as long as the connection lives. Such a
-/// steady drip is flagged in the logs each time its lifetime total doubles, and an optional
-/// [ceiling](Self::with_ceiling) on that total ends it.
+/// A peer can stay below the rate for as long as the connection lives. An optional
+/// [ceiling](Self::with_ceiling) also limits the lifetime total. For refused streams
+/// the logs flag a steady drip each time that total doubles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RateBudget {
     burst: u32,
@@ -87,9 +87,7 @@ pub(crate) enum Refusal {
 /// [`RateBudget`] and counted for the connection's whole life.
 #[derive(Debug)]
 pub(crate) struct RefusedStreams {
-    allowance: Option<Allowance>,
-    ceiling: Option<u64>,
-    total: u64,
+    counter: BudgetCounter,
     /// The lifetime total to flag next, doubled each time it is reached.
     flag_at: Option<u64>,
 }
@@ -101,22 +99,17 @@ impl RefusedStreams {
             Some(0) | None => FALLBACK_FLAG_THRESHOLD,
         };
         Self {
-            allowance: budget.map(Allowance::new),
-            ceiling: budget.and_then(|budget| budget.ceiling),
-            total: 0,
+            counter: BudgetCounter::new(budget),
             flag_at: Some(flag_at),
         }
     }
 
     /// Count one refused stream at `now` and tell what the connection is to do about it.
     pub(crate) fn record(&mut self, now: Instant) -> Refusal {
-        self.total = self.total.saturating_add(1);
-        let total = self.total;
-        if let Some(allowance) = self.allowance.as_mut() {
-            let over_ceiling = self.ceiling.is_some_and(|ceiling| total > ceiling);
-            if over_ceiling || !allowance.try_take(now) {
-                return Refusal::Exhausted { total };
-            }
+        let covered = self.counter.try_take(now, 1);
+        let total = self.counter.total();
+        if !covered {
+            return Refusal::Exhausted { total };
         }
         if self.flag_at == Some(total) {
             self.flag_at = total.checked_mul(2);
@@ -157,7 +150,40 @@ impl RefusedStreams {
     /// The streams refused over the connection's whole life.
     #[cfg(any(test, feature = "quic", feature = "unstable"))]
     pub(crate) fn total(&self) -> u64 {
+        self.counter.total()
+    }
+}
+
+/// One connection's running count, including the charge that exceeded its limit.
+#[derive(Debug)]
+pub(crate) struct BudgetCounter {
+    allowance: Option<Allowance>,
+    ceiling: Option<u64>,
+    total: u64,
+}
+
+impl BudgetCounter {
+    pub(crate) fn new(budget: Option<RateBudget>) -> Self {
+        Self {
+            allowance: budget.map(Allowance::new),
+            ceiling: budget.and_then(|budget| budget.ceiling),
+            total: 0,
+        }
+    }
+
+    pub(crate) fn total(&self) -> u64 {
         self.total
+    }
+
+    pub(crate) fn try_take(&mut self, now: Instant, units: u64) -> bool {
+        let next = self.total.checked_add(units);
+        self.total = next.unwrap_or(u64::MAX);
+        if self.ceiling.is_some_and(|max| next.is_none_or(|n| n > max)) {
+            return false;
+        }
+        self.allowance
+            .as_mut()
+            .is_none_or(|a| a.try_take(now, units))
     }
 }
 
@@ -190,16 +216,16 @@ impl Allowance {
         }
     }
 
-    /// Take one event at `now`, or report that the budget does not cover it.
-    fn try_take(&mut self, now: Instant) -> bool {
+    /// Take a single charge in events or bytes.
+    fn try_take(&mut self, now: Instant, units: u64) -> bool {
         match self {
             Self::Rated { bucket, epoch } => {
                 let epoch = *epoch.get_or_insert(now);
                 let at = u64::try_from(now.saturating_duration_since(epoch).as_nanos())
                     .unwrap_or(u64::MAX);
-                matches!(bucket.try_acquire(at, 1), Acquire::Granted)
+                matches!(bucket.try_acquire(at, units), Acquire::Granted)
             }
-            Self::Lifetime { left } => match left.checked_sub(1) {
+            Self::Lifetime { left } => match left.checked_sub(units) {
                 Some(rest) => {
                     *left = rest;
                     true
@@ -214,6 +240,21 @@ impl Allowance {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn weighted_charges_refill_but_never_pass_the_ceiling() {
+        let now = Instant::now();
+        let budget = RateBudget::rated(Rate::per_sec(4), 4).with_ceiling(6);
+        let mut bytes = BudgetCounter::new(Some(budget));
+        assert!(bytes.try_take(now, 4));
+        let later = now + Duration::from_millis(500);
+        assert!(bytes.try_take(later, 2));
+        assert!(bytes.try_take(later, 0));
+        assert!(!bytes.try_take(later + Duration::from_secs(1), 1));
+
+        let mut bytes = BudgetCounter::new(Some(budget));
+        assert!(!bytes.try_take(now, 5));
+    }
 
     #[test]
     fn a_lifetime_budget_is_never_regained() {
@@ -312,7 +353,7 @@ mod tests {
     fn the_lifetime_total_and_its_flag_do_not_overflow() {
         let now = Instant::now();
         let mut streams = RefusedStreams::new(None);
-        streams.total = u64::MAX - 1;
+        streams.counter.total = u64::MAX - 1;
         streams.flag_at = Some(u64::MAX);
         assert_eq!(streams.record(now), Refusal::Flag { total: u64::MAX });
         // Saturated, the total stays put and has no further threshold to reach.

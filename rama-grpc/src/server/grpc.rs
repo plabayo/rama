@@ -1,11 +1,6 @@
-use std::{fmt, pin::pin};
+use std::fmt;
 
-use rama_core::{
-    error::BoxError,
-    extensions::ExtensionsRef as _,
-    futures::Stream,
-    stream::{self, StreamExt},
-};
+use rama_core::{error::BoxError, extensions::ExtensionsRef as _, futures::Stream, stream};
 use rama_http::headers::{ContentType, HeaderMapExt as _};
 use rama_http_types::{Body, StreamingBody};
 
@@ -17,7 +12,6 @@ use crate::{
     Request, Status,
     codec::{Codec, Streaming},
     server::{ClientStreamingService, ServerStreamingService, StreamingService, UnaryService},
-    status::metadata_limit_exceeded,
 };
 
 /// A gRPC Server handler.
@@ -288,27 +282,15 @@ where
 
         let (parts, body) = request.into_parts();
 
-        let mut stream = pin!(Streaming::new_request(
+        let (message, _) = Streaming::new_request(
             self.codec.decoder(),
             body,
             request_compression_encoding,
             self.max_decoding_message_size,
-        ));
-
-        let message = stream
-            .try_next()
-            .await?
-            .ok_or_else(|| Status::internal("Missing request message."))?;
-
-        let mut req = Request::from_http_parts(parts, message);
-
-        if let Some(trailers) = stream.trailers().await? {
-            req.metadata_mut().try_merge(trailers).map_err(|err| {
-                metadata_limit_exceeded("request trailers exceed header limit", err)
-            })?;
-        }
-
-        Ok(req)
+        )
+        .into_unary()
+        .await?;
+        Ok(Request::from_http_parts(parts, message))
     }
 
     fn map_request_streaming<B>(

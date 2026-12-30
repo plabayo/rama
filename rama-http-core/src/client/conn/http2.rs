@@ -779,6 +779,20 @@ impl Builder {
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// Limit the decoded bytes of informational headers queued per stream (default 1 MiB).
+        /// Zero rejects the first interim response. Reading releases bytes but does not
+        /// restore the lifetime count.
+        /// Exceeding either limit resets the stream with `ENHANCE_YOUR_CALM`.
+        ///
+        /// This is a local buffer limit, independent of the advertised header list size.
+        /// Raise it for relays that need to forward larger bursts of interim responses.
+        pub fn max_queued_informational_bytes(mut self, max: usize) -> Self {
+            self.h2_builder.max_queued_informational_bytes = max;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Configures the budget of streams this endpoint refuses or resets for what the
         /// peer sent on them: a protocol or message error of the peer, or a local limit it
         /// ran into.

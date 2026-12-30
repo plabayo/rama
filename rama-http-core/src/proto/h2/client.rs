@@ -108,6 +108,7 @@ pub(crate) struct Config {
     pub(crate) max_send_buffer_size: u32,
     pub(crate) max_pending_accept_reset_streams: Option<usize>,
     pub(crate) max_informational_responses: usize,
+    pub(crate) max_queued_informational_bytes: usize,
     pub(crate) refused_stream_budget: Option<RateBudget>,
     pub(crate) data_frame_budget: Option<usize>,
     pub(crate) header_table_size: Option<u32>,
@@ -141,6 +142,7 @@ impl Default for Config {
             max_send_buffer_size: DEFAULT_MAX_SEND_BUF_SIZE,
             max_pending_accept_reset_streams: None,
             max_informational_responses: DEFAULT_MAX_INFORMATIONAL_RESPONSES,
+            max_queued_informational_bytes: DEFAULT_MAX_HEADER_LIST_SIZE,
             refused_stream_budget: Some(DEFAULT_REFUSED_STREAM_BUDGET),
             data_frame_budget: None,
             header_table_size: None,
@@ -165,6 +167,7 @@ pub(crate) fn new_builder(config: &Config) -> Builder {
         .with_max_headers(config.max_headers)
         .with_max_send_buffer_size(config.max_send_buffer_size)
         .with_max_informational_responses(config.max_informational_responses)
+        .with_max_queued_informational_bytes(config.max_queued_informational_bytes)
         .maybe_with_refused_stream_budget(config.refused_stream_budget)
         .maybe_with_data_frame_budget(config.data_frame_budget)
         .with_enable_push(config.enable_push)
@@ -356,8 +359,7 @@ where
         let mut this = self.project();
         match this.ponger.poll(cx) {
             Poll::Ready(ping::Ponged::SizeUpdate(wnd)) => {
-                this.conn.try_set_target_window_size(wnd)?;
-                this.conn.try_set_initial_window_size(wnd)?;
+                this.conn.update_adaptive_window(wnd)?;
             }
             Poll::Ready(ping::Ponged::KeepAliveTimedOut) => {
                 debug!("connection keep-alive timed out");

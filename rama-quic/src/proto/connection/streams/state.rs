@@ -1205,22 +1205,24 @@ impl StreamsState {
         self.send_window = send_window;
     }
 
-    /// Set the receive_window and returns whether the receive_window has been
-    /// expanded or shrunk: true if expanded, false if shrunk.
+    /// Returns whether the peer can be granted additional connection credit.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
-        let receive_window = receive_window.into();
-        let mut expanded = false;
-        if receive_window > self.receive_window {
-            self.local_max_data = self
-                .local_max_data
-                .saturating_add(receive_window - self.receive_window);
-            expanded = true;
-        } else {
-            let diff = self.receive_window - receive_window;
-            self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
+        let old = std::mem::replace(&mut self.receive_window, receive_window.into_inner());
+        if self.receive_window <= old {
+            self.receive_window_shrink_debt += old - self.receive_window;
+            return false;
         }
-        self.receive_window = receive_window;
-        expanded
+        self.credit_window(self.receive_window - old)
+    }
+
+    // Already advertised credit cannot be withdrawn. Both reads and window
+    // growth first consume any excess left over from an earlier shrink.
+    fn credit_window(&mut self, credit: u64) -> bool {
+        let absorbed = credit.min(self.receive_window_shrink_debt);
+        self.receive_window_shrink_debt -= absorbed;
+        let old = self.local_max_data;
+        self.local_max_data = old.saturating_add(credit - absorbed);
+        self.local_max_data > old
     }
 
     /// Add the slots of a stream this side opens.
@@ -1242,13 +1244,7 @@ impl StreamsState {
     /// suppress sending further updates until the window increases significantly
     /// again.
     pub(super) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
-        if credits > self.receive_window_shrink_debt {
-            let net_credits = credits - self.receive_window_shrink_debt;
-            self.local_max_data = self.local_max_data.saturating_add(net_credits);
-            self.receive_window_shrink_debt = 0;
-        } else {
-            self.receive_window_shrink_debt -= credits;
-        }
+        self.credit_window(credits);
 
         if self.local_max_data > VarInt::MAX.into_inner() {
             return ShouldTransmit(false);
@@ -3907,6 +3903,25 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, 0);
         assert_eq!(server.local_max_data, prev_local_max_data + credits);
         assert!(should_transmit.should_transmit());
+    }
+
+    #[test]
+    fn window_changes_only_grant_credit_beyond_the_advertised_limit() {
+        let mut server = make(Side::Server);
+        let window = server.receive_window as u32;
+        let initial = server.local_max_data;
+        for _ in 0..3 {
+            assert!(!server.set_receive_window((window - 100).into()));
+            assert!(!server.set_receive_window((window - 30).into()));
+            assert!(!server.set_receive_window(window.into()));
+            assert_eq!(server.local_max_data, initial);
+        }
+        assert!(!server.set_receive_window((window - 100).into()));
+        assert!(!server.add_read_credits(40).should_transmit());
+        assert!(server.set_receive_window((window + 10).into()));
+        assert_eq!(server.local_max_data, initial + 50);
+        assert!(!server.add_read_credits(10).should_transmit());
+        assert_eq!(server.local_max_data, initial + 60);
     }
 
     #[test]

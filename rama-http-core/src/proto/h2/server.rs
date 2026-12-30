@@ -576,15 +576,10 @@ where
         if let Some((_, estimator)) = &mut self.ping {
             match estimator.poll(cx) {
                 Poll::Ready(ping::Ponged::SizeUpdate(wnd)) => {
-                    if let Err(err) = self.conn.try_set_target_window_size(wnd) {
+                    if let Err(err) = self.conn.update_adaptive_window(wnd) {
                         let reason = err.reason().unwrap_or(Reason::INTERNAL_ERROR);
                         debug!("target window size failed to update: {err}; reason = {reason}");
                         self.conn.abrupt_shutdown(reason);
-                    }
-                    if let Err(err) = self.conn.try_set_initial_window_size(wnd) {
-                        let reason = err.reason().unwrap_or(Reason::INTERNAL_ERROR);
-                        trace!("initial window size failed to update: {err}; reason = {reason}");
-                        // this may fail for legit reasons...so we only log it
                     }
                 }
                 Poll::Ready(ping::Ponged::KeepAliveTimedOut) => {

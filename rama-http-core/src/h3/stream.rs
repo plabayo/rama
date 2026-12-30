@@ -285,7 +285,7 @@ impl<R: RecvStream> Reader<R> {
                             .await
                     }));
                 }
-                Some(FrameEvent::Ignored { .. }) => (),
+                Some(FrameEvent::Ignored { len, .. }) => self.shared.charge_ignored(len)?,
                 Some(event) => return Poll::Ready(Ok(Some(event))),
                 None => {
                     if let Some(mut bytes) = ready!(

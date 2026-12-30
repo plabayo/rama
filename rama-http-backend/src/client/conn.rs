@@ -62,6 +62,14 @@ use std::{error::Error as StdError, marker::PhantomData};
 #[extension(tags(http))]
 pub struct MaxInformationalResponses(pub usize);
 
+/// Maximum decoded bytes of HTTP/2 interim headers buffered per stream (default 1 MiB).
+/// Applies locally, without changing the peer's SETTINGS or the emulated wire profile.
+/// Read like [`MaxInformationalResponses`], with a connector default set by
+/// [`HttpConnector::with_h2_max_queued_informational_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Extension)]
+#[extension(tags(http))]
+pub struct H2MaxQueuedInformationalBytes(pub usize);
+
 /// The budget of streams an HTTP/2 or HTTP/3 client connection refuses or resets for what
 /// its origin sent on them, a protocol or message error or a local limit such as
 /// [`MaxInformationalResponses`]: a burst tolerated at once and regained over time, past
@@ -83,6 +91,7 @@ pub struct RefusedStreamBudget(pub Option<RateBudget>);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResponseLimits {
     max_informational_responses: Option<MaxInformationalResponses>,
+    h2_max_queued_informational_bytes: Option<H2MaxQueuedInformationalBytes>,
     refused_stream_budget: Option<RefusedStreamBudget>,
     header_value_whitespace: Option<HeaderValueWhitespacePolicy>,
     /// Whether only the transport, not the input, sets the outer whitespace policy.
@@ -93,6 +102,7 @@ impl ResponseLimits {
     /// No limit set: each protocol keeps its own default.
     pub(crate) const UNSET: Self = Self {
         max_informational_responses: None,
+        h2_max_queued_informational_bytes: None,
         refused_stream_budget: None,
         header_value_whitespace: None,
         header_value_whitespace_from_transport: false,
@@ -112,6 +122,8 @@ impl ResponseLimits {
         Self {
             max_informational_responses: resolve_extension(input, transport)
                 .or(self.max_informational_responses),
+            h2_max_queued_informational_bytes: resolve_extension(input, transport)
+                .or(self.h2_max_queued_informational_bytes),
             refused_stream_budget: resolve_extension(input, transport)
                 .or(self.refused_stream_budget),
             header_value_whitespace: resolve_extension(
@@ -130,6 +142,9 @@ impl ResponseLimits {
     }
 
     fn apply_h2(self, builder: &mut http2::Builder) {
+        if let Some(max) = self.h2_max_queued_informational_bytes {
+            builder.set_max_queued_informational_bytes(max.0);
+        }
         if let Some(max) = self.max_informational_responses {
             builder.set_max_informational_responses(max.0);
         }
@@ -525,6 +540,15 @@ impl<S, Body> HttpConnector<S, Body> {
         /// each protocol its own default.
         pub fn max_informational_responses(mut self, max: Option<usize>) -> Self {
             self.response_limits.max_informational_responses = max.map(MaxInformationalResponses);
+            self
+        }
+    }
+
+    generate_set_and_with! {
+        /// Set the local per-stream budget for queued HTTP/2 interim headers.
+        /// An input or transport [`H2MaxQueuedInformationalBytes`] overrides this default.
+        pub fn h2_max_queued_informational_bytes(mut self, max: Option<usize>) -> Self {
+            self.response_limits.h2_max_queued_informational_bytes = max.map(H2MaxQueuedInformationalBytes);
             self
         }
     }
@@ -1127,6 +1151,15 @@ impl<Body, Q> HttpConnectorLayer<Body, Q> {
     }
 
     generate_set_and_with! {
+        /// Set the local per-stream budget for queued HTTP/2 interim headers.
+        /// An input or transport [`H2MaxQueuedInformationalBytes`] overrides this default.
+        pub fn h2_max_queued_informational_bytes(mut self, max: Option<usize>) -> Self {
+            self.response_limits.h2_max_queued_informational_bytes = max.map(H2MaxQueuedInformationalBytes);
+            self
+        }
+    }
+
+    generate_set_and_with! {
         /// See [`HttpConnector::with_refused_stream_budget`].
         pub fn refused_stream_budget(mut self, budget: Option<RefusedStreamBudget>) -> Self {
             self.response_limits.refused_stream_budget = budget;
@@ -1669,6 +1702,7 @@ mod response_limits_tests {
         );
         let connector = ResponseLimits {
             max_informational_responses: Some(MaxInformationalResponses(30)),
+            h2_max_queued_informational_bytes: None,
             refused_stream_budget: Some(RefusedStreamBudget(Some(RateBudget::lifetime(3)))),
             header_value_whitespace: Some(trim),
             header_value_whitespace_from_transport: false,

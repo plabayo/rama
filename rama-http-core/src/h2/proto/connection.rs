@@ -110,6 +110,8 @@ pub(crate) struct Config {
     pub reset_stream_max: Option<usize>,
     pub remote_reset_stream_max: usize,
     pub max_informational_responses: usize,
+    /// Local decoded byte limit for interim responses still queued on a stream.
+    pub max_queued_informational_bytes: usize,
     pub refused_stream_budget: Option<RateBudget>,
     pub settings: frame::Settings,
     pub send_alt_svc: bool,
@@ -210,6 +212,7 @@ where
                 remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
                 remote_max_initiated,
                 local_max_informational_responses: config.max_informational_responses,
+                max_queued_informational_bytes: config.max_queued_informational_bytes,
                 local_refused_stream_budget: config.refused_stream_budget,
                 headers_pseudo_order: config.headers_pseudo_order.clone(),
                 early_frame_ctx: config.early_frame_ctx.clone(),
@@ -254,6 +257,12 @@ where
                 _phantom: PhantomData,
             },
         })
+    }
+
+    pub(crate) fn update_adaptive_window(&mut self, size: WindowSize) -> Result<(), Reason> {
+        self.inner.streams.set_target_connection_window_size(size)?;
+        self.inner.settings.update_adaptive_window(size);
+        Ok(())
     }
 
     rama_utils::macros::generate_set_and_with! {

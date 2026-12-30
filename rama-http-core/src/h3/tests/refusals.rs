@@ -4,7 +4,7 @@ use super::{LIMIT, Pair};
 use crate::{
     h3::{
         Error, RateBudget, client,
-        connection::Config,
+        connection::{Config, IgnoredFrameLimits},
         frame::{FrameDecoder, FrameEvent},
         push::Pushes,
         qpack::{Decoder, DecoderConfig, Encoder, EncoderConfig, ErrorScope},
@@ -76,6 +76,46 @@ async fn raw_peer(budget: Option<RateBudget>, config: Config) -> (Pair, Server) 
     let (server, driver) = server::handshake(pair.server.clone(), config).unwrap();
     spawn(driver.run());
     (pair, server)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignored_frame_limit_is_shared_by_request_and_control_streams() {
+    timeout(LIMIT, async {
+        let config = Config {
+            ignored_frame_limits: Some(Box::new(IgnoredFrameLimits {
+                frames: Some(RateBudget::lifetime(1)),
+                payload_bytes: None,
+            })),
+            ..Default::default()
+        };
+        let (pair, mut server) = raw_peer(None, config).await;
+        // An empty extension consumes the single frame. A normal exchange still works.
+        let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
+        send.write_all(&[0x21, 0]).await.unwrap();
+        send.write_chunk(valid_head()).await.unwrap();
+        send.finish().unwrap();
+        let (_, responder) = server.accept().await.unwrap().resolve().await.unwrap();
+        assert!(answered(&mut recv, responder).await);
+        assert!(served(&pair, &mut server).await);
+
+        // SETTINGS and another empty extension on a different stream.
+        let mut control = pair.client.open_uni().await.unwrap();
+        control.write_all(&[0, 4, 0, 0x21, 0]).await.unwrap();
+        let error = server.accept().await.err().unwrap();
+        assert_eq!(error.scope(), ErrorScope::Connection);
+        assert_eq!(error.code(), Code::H3_EXCESSIVE_LOAD);
+        assert_ne!(error, Error::TOO_MANY_REFUSED_STREAMS);
+        let ConnectionError::ApplicationClosed(close) = pair.client.closed().await else {
+            panic!("expected an HTTP/3 application close");
+        };
+        assert_eq!(
+            close.error_code.into_inner(),
+            Code::H3_EXCESSIVE_LOAD.value()
+        );
+        pair.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 /// The peer sends a request head without a method; the error the server ends it with.

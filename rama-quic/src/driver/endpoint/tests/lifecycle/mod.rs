@@ -1509,6 +1509,34 @@ async fn queued_incoming_attempt_is_charged_until_the_application_takes_it() {
 }
 
 #[tokio::test]
+async fn closing_refuses_queued_attempts_on_their_receiving_socket() {
+    let (client_config, server_config) = configs();
+    let server = endpoint(
+        Some(server_config),
+        WeakScope::detached(),
+        Duration::from_secs(1),
+    );
+    let client = endpoint(None, WeakScope::detached(), Duration::from_secs(1));
+    let connecting = client
+        .connect_with(client_config, server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    wait_until(|| server.stats().receive_queue.queued_datagrams == 1).await;
+
+    server.close(VarInt::from_u32(1), b"closing");
+    assert!(server.accept().await.is_none());
+    let error = tokio::time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_matches!(error, ConnectionError::ConnectionClosed(ref close)
+        if close.error_code == rama_quic_proto::TransportErrorCode::CONNECTION_REFUSED);
+    let stats = server.stats();
+    assert_eq!(stats.refused_handshakes, 1);
+    assert_eq!(stats.receive_queue.queued_bytes, 0);
+    tokio::join!(client.shutdown(), server.shutdown());
+}
+
+#[tokio::test]
 async fn closed_endpoint_refuses_new_connects_and_accepts() {
     let (client_config, server_config) = configs();
     let server = endpoint(

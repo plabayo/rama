@@ -471,6 +471,7 @@ mod tests {
             remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             remote_max_initiated: None,
             local_max_informational_responses: 0,
+            max_queued_informational_bytes: 0,
             local_refused_stream_budget: None,
             local_no_rfc7540_priorities: false,
             headers_pseudo_order: None,

@@ -675,15 +675,48 @@ async fn test_fallbacks_to_different_precompressed_variant_if_not_found(svc: Ser
 
 #[tokio::test]
 async fn redirect_to_trailing_slash_on_dir() {
-    let svc = ServeDir::new("..");
+    const FILES: Dir = include_dir!("$CARGO_MANIFEST_DIR/../test-files");
+    for svc in [
+        ServeDir::new("../test-files"),
+        ServeDir::new_embedded(FILES),
+    ] {
+        for (target, expected) in [
+            ("/foo", "/foo/"),
+            ("//foo", "/foo/"),
+            ("/foo?", "/foo/?"),
+            ("//foo?a=1&a=%26#fragment", "/foo/?a=1&a=%26"),
+            ("///f%6Fo?q=a%2Fb", "/f%6Fo/?q=a%2Fb"),
+            ("https://other.example/foo?x=1", "/foo/?x=1"),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(target)
+                    .body(Body::empty())
+                    .unwrap();
+                let res = svc.serve(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT, "{target}");
+                assert_eq!(res.headers()[header::LOCATION], expected, "{target}");
+            }
+        }
+    }
+}
 
-    let req = Request::builder().uri("/src").body(Body::empty()).unwrap();
-    let res = svc.serve(req).await.unwrap();
-
-    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
-
-    let location = &res.headers()[rama_http_types::header::LOCATION];
-    assert_eq!(location, "/src/");
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_redirect_keeps_a_leading_backslash_encoded() {
+    let root = rama_utils::fs::tempdir().unwrap();
+    #[expect(
+        clippy::join_absolute_paths,
+        reason = "backslash is a filename character on Unix"
+    )]
+    std::fs::create_dir(root.path().join(r"\foo")).unwrap();
+    let req = Request::builder()
+        .uri(r"//\foo")
+        .body(Body::empty())
+        .unwrap();
+    let res = ServeDir::new(root.path()).serve(req).await.unwrap();
+    assert_eq!(res.headers()[header::LOCATION], "/%5Cfoo/");
 }
 
 #[tokio::test]
@@ -2357,7 +2390,7 @@ fn test_build_and_validate_path_reserved_dos_names() {
     for path in reserved {
         let result = variant.build_and_validate_path(
             &DirSource::Filesystem(base.into()),
-            path,
+            rama_net::uri::PathRef::from_raw_str(path),
             &HiddenPathFilter::default(),
         );
         if cfg!(windows) {

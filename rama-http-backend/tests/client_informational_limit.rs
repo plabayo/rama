@@ -11,8 +11,8 @@ use rama_core::{
 };
 use rama_http::{Body, Request, Response, StatusCode, Version};
 use rama_http_backend::client::{
-    Http3Transport, HttpClientService, HttpConnector, MaxInformationalResponses,
-    RefusedStreamBudget, http_connect, http2_eager_handshake,
+    H2MaxQueuedInformationalBytes, Http3Transport, HttpClientService, HttpConnector,
+    MaxInformationalResponses, RefusedStreamBudget, http_connect, http2_eager_handshake,
 };
 use rama_http_core::{
     h2::{RateBudget, server as h2_server},
@@ -167,6 +167,28 @@ async fn h2_status(source: Source, eager: bool, count: usize) -> Option<StatusCo
     };
     let origin = origin.await.expect("origin task").expect("HTTP/2 origin");
     h2_exchange(client, origin, count).await
+}
+
+#[tokio::test]
+async fn h2_buffer_limit_is_local_and_the_opening_request_can_override_it() {
+    for (input_limit, expected) in [(None, None), (Some(42), Some(StatusCode::OK))] {
+        let (client_io, origin_io) = tokio::io::duplex(64 * 1024);
+        let origin = spawn(h2_server::Builder::new().handshake(ServiceInput::new(origin_io)));
+        let io = ServiceInput::new(client_io);
+        io.extensions().insert(H2MaxQueuedInformationalBytes(41));
+        let input = request(Version::HTTP_2);
+        if let Some(max) = input_limit {
+            input
+                .extensions()
+                .insert(H2MaxQueuedInformationalBytes(max));
+        }
+        let client = http_connect::<_, _, Body>(io, input, WeakScope::detached())
+            .await
+            .unwrap()
+            .conn;
+        let origin = origin.await.unwrap().unwrap();
+        assert_eq!(h2_exchange(client, origin, 1).await, expected);
+    }
 }
 
 /// Where the budget of refused requests is configured.

@@ -1,4 +1,4 @@
-use std::{fmt, pin::pin};
+use std::fmt;
 
 use rama_core::{
     error::BoxError,
@@ -151,22 +151,14 @@ impl<T> Grpc<T> {
         let (mut parts, body, extensions) =
             self.streaming(request, path, codec).await?.into_parts();
 
-        let mut body = pin!(body);
+        let (message, trailers) = body.into_unary().await.map_err(|mut status| {
+            match status.metadata_mut().try_merge(parts.clone()) {
+                Ok(()) => status,
+                Err(err) => metadata_limit_exceeded("response metadata exceeds header limit", err),
+            }
+        })?;
 
-        let message = body
-            .try_next()
-            .await
-            .map_err(
-                |mut status| match status.metadata_mut().try_merge(parts.clone()) {
-                    Ok(()) => status,
-                    Err(err) => {
-                        metadata_limit_exceeded("response metadata exceeds header limit", err)
-                    }
-                },
-            )?
-            .ok_or_else(|| Status::internal("Missing response message."))?;
-
-        if let Some(trailers) = body.trailers().await? {
+        if let Some(trailers) = trailers {
             parts.try_merge(trailers).map_err(|err| {
                 metadata_limit_exceeded("response trailers exceed header limit", err)
             })?;
