@@ -328,13 +328,16 @@ fn directory_step(
     redirect_to_trailing_slash: bool,
     html_as_default_extension: bool,
 ) -> io::Result<DirectoryStep> {
-    let uri_path = uri.path_or_root();
+    let path = uri.path_ref_or_root();
+    let trailing_slash = path
+        .last_segment()
+        .is_some_and(|segment| segment.is_empty());
 
     // A trailing slash means the client is referring to a directory.
     // If the path resolves to something other than an existing directory
     // (a file, or nothing at all), we must NOT silently strip the slash
     // and serve a file. Root `/` is exempted: it always means "this dir".
-    if uri_path.ends_with('/') && uri_path != "/" && is_directory != Some(true) {
+    if trailing_slash && path != "/" && is_directory != Some(true) {
         return Ok(DirectoryStep::Respond(OpenFileOutput::FileNotFound));
     }
 
@@ -351,15 +354,18 @@ fn directory_step(
 
     match mode {
         DirectoryServeMode::AppendIndexHtml => {
-            if uri_path.ends_with('/') || !redirect_to_trailing_slash {
+            if trailing_slash || !redirect_to_trailing_slash {
                 path_to_file.push("index.html");
                 Ok(DirectoryStep::Serve)
             } else {
-                let uri = match append_slash_on_path(uri.clone()) {
-                    Ok(uri) => uri,
-                    Err(err) => return Ok(DirectoryStep::Respond(err)),
-                };
-                let location = HeaderValue::try_from(uri.to_string())
+                // Normalise leading slashes too. A Location starting with // names an authority.
+                let mut target = uri.clone();
+                target.path_mut().append_trailing_slash();
+                let mut location = Vec::new();
+                target
+                    .write_http_origin_form(&mut location)
+                    .map_err(io::Error::other)?;
+                let location = HeaderValue::try_from(location)
                     .inspect_err(|err| {
                         tracing::debug!("failed to parse uri as header value for loc: {err}");
                     })
@@ -977,13 +983,6 @@ fn try_parse_range(
         Ok(mut ranges) => ranges.pop().map(Ok),
         Err(_err) => Some(Err(RangeError::Unsatisfiable)),
     }
-}
-
-/// Append a trailing slash to a URI path for directory redirection.
-fn append_slash_on_path(mut uri: Uri) -> Result<Uri, OpenFileOutput> {
-    // Scheme, authority and query are preserved; only the path gains a `/`.
-    uri.ensure_path_trailing_slash();
-    Ok(uri)
 }
 
 #[cfg(test)]
