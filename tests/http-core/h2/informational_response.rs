@@ -601,3 +601,74 @@ async fn final_response_cannot_be_informational() {
 
     join(client, srv).await;
 }
+
+#[tokio::test]
+async fn informational_budget_counts_only_queued_bytes_but_all_responses() {
+    // Each :status costs 42 decoded bytes. Two fit exactly until a third arrives.
+    for (consume, max_count, max_bytes, reset) in [
+        (false, 3, None, false),
+        (false, 3, Some(126), false),
+        (false, 3, Some(125), true),
+        (true, 3, Some(84), false),
+        (true, 2, Some(84), true),
+    ] {
+        let (io, mut srv) = mock::new();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let peer = async move {
+            let settings = srv.assert_client_handshake().await;
+            assert_frame_eq(settings, frames::settings().with_max_header_list_size(84));
+            srv.recv_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            let hints = || frames::headers(1).response(StatusCode::EARLY_HINTS);
+            srv.send_frame(hints()).await;
+            released.await.unwrap();
+            srv.send_frame(hints()).await;
+            srv.send_frame(hints()).await;
+            if reset {
+                srv.recv_frame(frames::reset(1).reason(Reason::ENHANCE_YOUR_CALM))
+                    .await;
+            } else {
+                srv.send_frame(frames::headers(1).response(200).eos()).await;
+            }
+            done.send(()).unwrap();
+        };
+        let requester = async move {
+            let mut builder = client::Builder::new()
+                .with_max_header_list_size(84)
+                .with_max_informational_responses(max_count);
+            if let Some(max) = max_bytes {
+                builder.set_max_queued_informational_bytes(max);
+            }
+            let (mut client, conn) = builder.handshake::<_, Bytes>(io).await.unwrap();
+            let (mut response, _) = client
+                .send_request(Request::get("https://example.com/").body(()).unwrap(), true)
+                .unwrap();
+            let check = async move {
+                if consume {
+                    let hint = poll_fn(|cx| response.poll_informational(cx))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(hint.status(), StatusCode::EARLY_HINTS);
+                }
+                release.send(()).unwrap();
+                finished.await.unwrap();
+                if reset {
+                    assert_eq!(
+                        response.await.unwrap_err().reason(),
+                        Some(Reason::ENHANCE_YOUR_CALM)
+                    );
+                } else {
+                    assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+                }
+            };
+            join(conn, check).await.0.unwrap();
+        };
+        join(peer, requester).await;
+    }
+}

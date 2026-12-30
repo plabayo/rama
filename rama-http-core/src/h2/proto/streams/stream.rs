@@ -144,6 +144,8 @@ pub(super) struct Stream {
 
     /// Interim (1xx) responses received on this stream.
     pub informational_responses: usize,
+    /// Decoded bytes in unconsumed informational headers.
+    pub queued_informational_bytes: usize,
 }
 
 impl fmt::Debug for Stream {
@@ -301,6 +303,7 @@ impl Stream {
             pending_push_promises: store::Queue::new(),
             content_length: ContentLength::Omitted,
             informational_responses: 0,
+            queued_informational_bytes: 0,
         })
     }
 

@@ -9,9 +9,9 @@ as a distant relative.
 
 ### hyperium
 
-- h2: <https://github.com/hyperium/h2/tree/025dae27c9e5bb78470c646b838d99a3a299aec3>
+- h2: <https://github.com/hyperium/h2/tree/39a3c7c3fc511db2a402f9c93a4b1877c3cf8933>
   - License:
-    - Original: <https://github.com/hyperium/h2/blob/025dae27c9e5bb78470c646b838d99a3a299aec3/LICENSE>
+    - Original: <https://github.com/hyperium/h2/blob/39a3c7c3fc511db2a402f9c93a4b1877c3cf8933/LICENSE>
     - Type: MIT
     - Copy: [./licenses/h2](./licenses/h2)
 - h3: <https://github.com/hyperium/h3/tree/84856726b074ce7711b8c2c610bfdecf22a22e55>

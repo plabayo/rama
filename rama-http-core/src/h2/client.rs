@@ -392,6 +392,8 @@ pub struct Builder {
 
     /// Maximum interim (1xx) responses accepted for one request.
     max_informational_responses: usize,
+    /// Local decoded byte limit for interim responses still queued on a stream.
+    max_queued_informational_bytes: usize,
 
     /// Budget of streams refused or reset for what the peer sent.
     ///
@@ -805,6 +807,7 @@ impl Builder {
             overwrite_replay_settings: false,
             stream_id: 1.into(),
             max_informational_responses: DEFAULT_MAX_INFORMATIONAL_RESPONSES,
+            max_queued_informational_bytes: crate::proto::DEFAULT_MAX_HEADER_LIST_SIZE,
             refused_stream_budget: Some(DEFAULT_REFUSED_STREAM_BUDGET),
             data_frame_budget: proto::DataFrameBudget::Auto,
             headers_pseudo_order: None,
@@ -1284,6 +1287,20 @@ impl Builder {
         /// [`Builder::with_refused_stream_budget`].
         pub fn max_informational_responses(mut self, max: usize) -> Self {
             self.max_informational_responses = max;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
+        /// Limit the decoded bytes of informational headers queued per stream (default 1 MiB).
+        /// Zero rejects the first interim response. Reading releases bytes but does not
+        /// restore the lifetime count.
+        /// Exceeding either limit resets the stream with `ENHANCE_YOUR_CALM`.
+        ///
+        /// This is a local buffer limit, independent of the advertised header list size.
+        /// Raise it for relays that need to forward larger bursts of interim responses.
+        pub fn max_queued_informational_bytes(mut self, max: usize) -> Self {
+            self.max_queued_informational_bytes = max;
             self
         }
     }
@@ -1774,6 +1791,7 @@ where
                 reset_stream_max: builder.reset_stream_max,
                 remote_reset_stream_max: builder.pending_accept_reset_stream_max,
                 max_informational_responses: builder.max_informational_responses,
+                max_queued_informational_bytes: builder.max_queued_informational_bytes,
                 refused_stream_budget: builder.refused_stream_budget,
                 settings: initial_settings,
                 send_alt_svc: false,

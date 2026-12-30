@@ -1946,6 +1946,7 @@ where
                             remote_reset_stream_max: self.builder.pending_accept_reset_stream_max,
                             // A server receives no responses.
                             max_informational_responses: 0,
+                            max_queued_informational_bytes: 0,
                             refused_stream_budget: self.builder.refused_stream_budget,
                             settings: self.builder.settings.clone(),
                             send_alt_svc: self.builder.send_alt_svc,

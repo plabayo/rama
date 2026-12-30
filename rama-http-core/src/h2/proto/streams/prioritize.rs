@@ -904,12 +904,15 @@ impl Prioritize {
                             let pp_promised_id = pp.promised_id();
                             let Some(mut pushed) = stream.store_mut().find_mut(pp_promised_id)
                             else {
-                                warn!(
-                                    "h2 proto: prioritize frame: no push Ptr found for PushPromise promised id: {pp_promised_id:?}"
-                                );
-                                return Err(crate::h2::proto::Error::library_go_away(
-                                    Reason::INTERNAL_ERROR,
-                                ));
+                                // GOAWAY may unlink the promised stream before we flush.
+                                // The parent can still have a response or reset to send.
+                                if !stream.pending_send.is_empty()
+                                    || stream.state.is_scheduled_reset()
+                                {
+                                    self.pending_send.push(&mut stream);
+                                }
+                                counts.transition_after(stream);
+                                continue;
                             };
                             pushed.is_pending_push = false;
                             // Transition stream from pending_push to pending_open

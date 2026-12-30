@@ -17,8 +17,9 @@ mod conn;
 pub use conn::Http3Leg;
 #[doc(inline)]
 pub use conn::{
-    HttpConnector, HttpConnectorLayer, HttpConnectorTransport, MaxInformationalResponses,
-    NoHttp3Leg, RefusedStreamBudget, http_connect, http2_eager_handshake,
+    H2MaxQueuedInformationalBytes, HttpConnector, HttpConnectorLayer, HttpConnectorTransport,
+    MaxInformationalResponses, NoHttp3Leg, RefusedStreamBudget, http_connect,
+    http2_eager_handshake,
 };
 pub(crate) use conn::{ResponseLimits, http_connect_with};
 

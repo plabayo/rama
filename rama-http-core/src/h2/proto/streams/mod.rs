@@ -92,6 +92,9 @@ pub(crate) struct Config {
     /// resetting it.
     pub local_max_informational_responses: usize,
 
+    /// Local decoded byte limit for interim responses still queued on a stream.
+    pub max_queued_informational_bytes: usize,
+
     /// Budget of streams refused or reset for what the peer sent. Past it we issue a
     /// GOAWAY. `None` refuses without end.
     pub local_refused_stream_budget: Option<RateBudget>,

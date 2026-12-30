@@ -67,6 +67,7 @@ pub(super) struct Recv {
 
     /// Interim (1xx) responses accepted on one stream.
     max_informational_responses: usize,
+    max_queued_informational_bytes: usize,
 
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
@@ -83,7 +84,7 @@ pub(super) enum Event {
     Headers(peer::PollMessage),
     Data(DataEvent),
     Trailers(HeaderMap),
-    InformationalHeaders(peer::PollMessage),
+    InformationalHeaders(peer::PollMessage, usize),
 }
 
 #[derive(Debug)]
@@ -146,6 +147,7 @@ impl Recv {
             is_push_enabled: config.local_push_enabled,
             refuse_push_promises: config.refuse_push_promises,
             max_informational_responses: config.local_max_informational_responses,
+            max_queued_informational_bytes: config.max_queued_informational_bytes,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
         })
     }
@@ -406,7 +408,10 @@ impl Recv {
             }
         } else {
             // A peer may not hold a request open with interim responses without end.
-            if stream.informational_responses >= self.max_informational_responses {
+            if stream.informational_responses >= self.max_informational_responses
+                || header_size
+                    > self.max_queued_informational_bytes - stream.queued_informational_bytes
+            {
                 proto_err!(stream: "too many informational responses; stream={:?}", stream.id);
                 return Err(Error::library_reset(stream.id, Reason::ENHANCE_YOUR_CALM).into());
             }
@@ -435,9 +440,11 @@ impl Recv {
 
             // Push the informational response onto the stream's recv buffer
             // with a special event type so it can be polled separately
-            stream
-                .pending_recv
-                .push_back(&mut self.buffer, Event::InformationalHeaders(message));
+            stream.pending_recv.push_back(
+                &mut self.buffer,
+                Event::InformationalHeaders(message, header_size),
+            );
+            stream.queued_informational_bytes += header_size;
             stream.notify_recv();
         }
 
@@ -499,7 +506,8 @@ impl Recv {
                 Some(Event::Headers(peer::PollMessage::Client(response))) => {
                     return Poll::Ready(Ok(response));
                 }
-                Some(Event::InformationalHeaders(_)) => {
+                Some(Event::InformationalHeaders(_, size)) => {
+                    stream.queued_informational_bytes -= size;
                     tracing::trace!(
                         "Skipping informational response in poll_response - should be consumed via poll_informational; stream_id={:?}",
                         stream.id,
@@ -543,7 +551,8 @@ impl Recv {
                     );
                     return Poll::Ready(None);
                 }
-                Event::InformationalHeaders(peer::PollMessage::Client(response)) => {
+                Event::InformationalHeaders(peer::PollMessage::Client(response), size) => {
+                    stream.queued_informational_bytes -= size;
                     // Found an informational response, return it
                     return Poll::Ready(Some(Ok(response)));
                 }
@@ -1224,6 +1233,7 @@ impl Recv {
         counts: &mut Counts,
     ) {
         let mut to_release: WindowSize = 0;
+        stream.queued_informational_bytes = 0;
         while let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
             if let Event::Data(data) = &event {
                 if data.is_budgeted {
@@ -1601,6 +1611,7 @@ mod tests {
             remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             remote_max_initiated: None,
             local_max_informational_responses: 0,
+            max_queued_informational_bytes: 0,
             local_refused_stream_budget: None,
             local_no_rfc7540_priorities: false,
             headers_pseudo_order: None,
