@@ -7,6 +7,9 @@ use core::{
 use rama_core::bytes::{Bytes, BytesMut};
 use rama_net::address::{Domain, DomainBuilder, DomainLabels as _};
 
+mod decode;
+pub(super) use decode::{Decoder, Input};
+
 /// A fully qualified DNS name in uncompressed wire format.
 ///
 /// Unlike [`Domain`], this type preserves DNS label boundaries and arbitrary
@@ -108,11 +111,7 @@ impl Name {
     /// Compression pointers are invalid here. The returned name shares the
     /// input allocation.
     pub fn from_wire_bytes(wire: &Bytes) -> Result<Self, NameParseError> {
-        let consumed = validate_prefix(wire)?;
-        if consumed != wire.len() {
-            return Err(NameParseError(NameParseErrorKind::TrailingData));
-        }
-        Ok(Self::from_valid_wire(wire.clone()))
+        Self::from_rdata(wire, 0..wire.len())
     }
 
     /// Parse a possibly compressed DNS name at `offset` in a complete message.
@@ -124,68 +123,7 @@ impl Name {
     /// together guarantee termination in work bounded per name, without
     /// rejecting long valid chains.
     pub fn from_message(message: &[u8], offset: usize) -> Result<(Self, usize), NameParseError> {
-        let mut wire = BytesMut::with_capacity(64);
-        let mut cursor = offset;
-        let mut encoded_end = None;
-        let mut pointer_ceiling = offset;
-        let mut pointers = 0usize;
-
-        loop {
-            let Some(&label_len) = message.get(cursor) else {
-                return Err(NameParseError(NameParseErrorKind::TruncatedLabel));
-            };
-
-            if label_len & 0xc0 == 0xc0 {
-                let Some(&second) = message.get(cursor + 1) else {
-                    return Err(NameParseError(
-                        NameParseErrorKind::TruncatedCompressionPointer,
-                    ));
-                };
-                pointers += 1;
-                if pointers > MAX_COMPRESSION_POINTERS {
-                    return Err(NameParseError(
-                        NameParseErrorKind::TooManyCompressionPointers,
-                    ));
-                }
-                let target = usize::from(u16::from_be_bytes([label_len & 0x3f, second]));
-                if target >= pointer_ceiling {
-                    return Err(NameParseError(
-                        NameParseErrorKind::NonPriorCompressionPointer,
-                    ));
-                }
-                encoded_end.get_or_insert(cursor + 2);
-                pointer_ceiling = target;
-                cursor = target;
-                continue;
-            }
-            if label_len & 0xc0 != 0 {
-                return Err(NameParseError(NameParseErrorKind::InvalidLabelKind));
-            }
-            if label_len == 0 {
-                wire.extend_from_slice(b"\0");
-                let consumed = encoded_end
-                    .unwrap_or(cursor + 1)
-                    .checked_sub(offset)
-                    .ok_or(NameParseError(
-                        NameParseErrorKind::NonPriorCompressionPointer,
-                    ))?;
-                return Ok((Self::from_valid_wire(wire.freeze()), consumed));
-            }
-
-            let label_start = cursor + 1;
-            let label_end = label_start
-                .checked_add(usize::from(label_len))
-                .ok_or(NameParseError(NameParseErrorKind::NameTooLong))?;
-            let label = message
-                .get(label_start..label_end)
-                .ok_or(NameParseError(NameParseErrorKind::TruncatedLabel))?;
-            if wire.len() + 1 + label.len() + 1 > Self::MAX_WIRE_LEN {
-                return Err(NameParseError(NameParseErrorKind::NameTooLong));
-            }
-            wire.extend_from_slice(&[label_len]);
-            wire.extend_from_slice(label);
-            cursor = label_end;
-        }
+        Decoder::new(Input::Borrowed(message)).read(offset, message.len())
     }
 
     /// Return this name's case-preserving, uncompressed wire representation.
@@ -225,9 +163,26 @@ impl Name {
         builder.finish_fqdn().ok()
     }
 
-    pub(super) fn parse_prefix(wire: &Bytes) -> Result<(Self, usize), NameParseError> {
-        let consumed = validate_prefix(wire)?;
-        Ok((Self::from_valid_wire(wire.slice(..consumed)), consumed))
+    pub(super) fn from_rdata(
+        packet: &Bytes,
+        range: core::ops::Range<usize>,
+    ) -> Result<Self, NameParseError> {
+        let len = validate_prefix(&packet[range.clone()])?;
+        if len != range.len() {
+            return Err(NameParseError(NameParseErrorKind::TrailingData));
+        }
+        Ok(Self(packet.slice(range)))
+    }
+
+    pub(super) fn parse_prefix(
+        wire: &Bytes,
+        start: usize,
+    ) -> Result<(Self, usize), NameParseError> {
+        let consumed = validate_prefix(&wire[start..])?;
+        Ok((
+            Self::from_valid_wire(wire.slice(start..start + consumed)),
+            consumed,
+        ))
     }
 
     fn from_valid_wire(wire: Bytes) -> Self {
@@ -289,7 +244,7 @@ impl From<Domain> for Name {
     }
 }
 
-fn validate_prefix(wire: &[u8]) -> Result<usize, NameParseError> {
+pub(super) fn validate_prefix(wire: &[u8]) -> Result<usize, NameParseError> {
     let mut offset = 0usize;
     loop {
         let Some(&label_len) = wire.get(offset) else {
@@ -372,6 +327,8 @@ enum NameParseErrorKind {
     TrailingData,
     TruncatedCompressionPointer,
     NonPriorCompressionPointer,
+    OverlappingPointer,
+    OutsideRdata,
     TooManyCompressionPointers,
     InvalidLabelKind,
 }
@@ -390,6 +347,10 @@ impl fmt::Display for NameParseError {
             NameParseErrorKind::TruncatedCompressionPointer => {
                 "DNS name ends within a compression pointer"
             }
+            NameParseErrorKind::OverlappingPointer => {
+                "DNS compression target overlaps a later name"
+            }
+            NameParseErrorKind::OutsideRdata => "DNS name extends beyond RDLENGTH",
             NameParseErrorKind::NonPriorCompressionPointer => {
                 "DNS compression pointer does not refer to a prior name occurrence"
             }
@@ -398,6 +359,23 @@ impl fmt::Display for NameParseError {
             }
             NameParseErrorKind::InvalidLabelKind => "DNS name uses an unsupported label kind",
         })
+    }
+}
+
+impl NameParseError {
+    pub(super) fn is_truncated(&self) -> bool {
+        matches!(
+            self.0,
+            NameParseErrorKind::TruncatedLabel | NameParseErrorKind::TruncatedCompressionPointer
+        )
+    }
+
+    pub(super) fn in_rdata(self) -> Self {
+        if self.is_truncated() || matches!(self.0, NameParseErrorKind::MissingRootLabel) {
+            Self(NameParseErrorKind::OutsideRdata)
+        } else {
+            self
+        }
     }
 }
 

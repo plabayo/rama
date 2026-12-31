@@ -1,17 +1,17 @@
 //! DNS wire-format vocabulary and parsing.
 //!
-//! This module contains protocol data, not request-context extensions.
-//! [`Name`] handles case-preserving DNS names and RFC 1035 compression;
-//! [`ServiceBinding`] represents the common RDATA wire format used by both
-//! [`RecordType::SVCB`] and [`RecordType::HTTPS`] resource records.
+//! [`Name`] preserves case and resolves RFC 1035 compression. [`RecordData`]
+//! represents the data portion of a resource record (RDATA). For example,
+//! [`ServiceBinding`] decodes both [`RecordType::SVCB`] (service binding) and
+//! [`RecordType::HTTPS`] (the HTTP-specific binding).
 //!
-//! [`Message`] assembles that vocabulary into an RFC 1035 message parser for
-//! the header, question section, and answer section. It stops there: the
-//! authority and additional sections are skipped, and telemetry policy such as
-//! answer caps, name normalisation, and string flattening stays with the
-//! caller. Parsing is lenient by default and keeps every record decoded before
-//! a failure; [`Message::parse_strict`] rejects such a message instead, while
-//! still handing that partial result back with the error.
+//! [`Message`] parses the header, questions and answers. By default it keeps
+//! records decoded before a failure. [`Message::parse_strict`] returns an
+//! error with the partial result. Neither path walks the authority or
+//! additional sections.
+//!
+//! Use [`CompleteMessage`] for policy and forwarding. It checks all four
+//! sections and the end of the packet, retaining the original wire spans.
 
 mod address;
 mod message;
@@ -23,13 +23,18 @@ mod service_binding;
 mod txt;
 
 pub use address::{AddressRdataParseError, parse_a_rdata, parse_aaaa_rdata};
+pub use message::complete::{
+    CompleteMessage, CompleteMessageError, CompleteMessageErrorKind, Edns, EdnsFlags, Section, Soa,
+    WireEntry,
+};
 pub use message::{
-    Message, MessageHeader, MessageParseError, Question, RecordData, ResourceRecord,
+    HeaderFlag, HeaderFlags, Message, MessageHeader, MessageParseError, OpCode, Question,
+    RdataError, RecordData, ResourceRecord, RrsetKey,
 };
 pub use name::{Name, NameParseError};
 pub use record_class::RecordClass;
 pub use record_type::RecordType;
-pub use response_code::ResponseCode;
+pub use response_code::{ExtendedResponseCode, ResponseCode};
 pub use service_binding::{
     AlpnList, ServiceBinding, ServiceBindingParseError, SvcParam, SvcParamKey,
 };

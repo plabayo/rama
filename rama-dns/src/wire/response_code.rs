@@ -1,12 +1,13 @@
+use super::HeaderFlags;
 use rama_utils::macros::enums::enum_builder;
 
 enum_builder! {
     /// A DNS response code (RCODE) from the IANA DNS RCODEs registry.
     ///
-    /// The message header carries only the low four bits; EDNS(0) and TSIG
-    /// widen the field by supplying the upper bits, so values above 15 only
-    /// occur once those extensions have been read. Unassigned and private-use
-    /// values are retained by [`ResponseCode::Unknown`].
+    /// The header carries the low four bits. Extension mechanisms for DNS
+    /// (EDNS) supply eight more bits (see [`super::CompleteMessage::response_code`]).
+    /// Transaction signatures (TSIG) carry a separate error field.
+    /// [`ResponseCode::Unknown`] retains unassigned and private-use values.
     ///
     /// This list reflects a snapshot of the [IANA DNS RCODEs registry] taken on
     /// 2026-09-16, restricted to the values that fit the octet this enum
@@ -62,5 +63,30 @@ enum_builder! {
         BADTRUNC => 22,
         /// Reports a bad or missing server cookie.
         BADCOOKIE => 23,
+    }
+}
+
+/// The twelve-bit response code including the DNS extension (EDNS) bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ExtendedResponseCode(u16);
+
+impl ExtendedResponseCode {
+    /// Combine the upper eight bits from the OPT (options) record with the
+    /// four bits in the header.
+    #[must_use]
+    pub const fn from_parts(flags: HeaderFlags, extension: u8) -> Self {
+        Self(((extension as u16) << 4) | flags.rcode() as u16)
+    }
+
+    /// The complete value, including codes too large for [`ResponseCode`].
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Convert to the existing octet-sized type only when lossless.
+    #[must_use]
+    pub fn maybe_response_code(self) -> Option<ResponseCode> {
+        u8::try_from(self.0).ok().map(ResponseCode::from)
     }
 }

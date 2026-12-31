@@ -43,7 +43,8 @@ enum_builder! {
     }
 }
 
-/// A validated ALPN protocol-name list backed by one shared wire buffer.
+/// Protocol identifiers for ALPN (Application-Layer Protocol Negotiation).
+/// The validated list shares one wire buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlpnList {
     wire: Bytes,
@@ -169,7 +170,8 @@ pub enum SvcParam {
     Port(u16),
     /// IPv4 address hints.
     Ipv4Hint(Box<[Ipv4Addr]>),
-    /// An RFC 9848 ECHConfigList, including its redundant length prefix.
+    /// An Encrypted ClientHello (ECH) configuration list, including its
+    /// length prefix (RFC 9848).
     ///
     /// DNS validates the list framing but leaves version-specific ECHConfig
     /// interpretation to TLS.
@@ -251,7 +253,7 @@ impl fmt::Display for ParamKeyName {
     }
 }
 
-/// Decoded RDATA shared by SVCB and HTTPS resource records.
+/// Decoded record data (RDATA) shared by SVCB (service binding) and HTTPS records.
 ///
 /// This client-side wire model is intentionally parse-only. DNS record
 /// construction and authoritative-server encoding are outside its scope.
@@ -295,14 +297,15 @@ impl ServiceBinding {
             ));
         };
         let priority = u16::from_be_bytes([priority_bytes[0], priority_bytes[1]]);
-        let target_wire = rdata.slice(2..);
-        let (target, target_len) = Name::parse_prefix(&target_wire).map_err(|error| {
+        let (target, target_len) = Name::parse_prefix(rdata, 2).map_err(|error| {
             ServiceBindingParseError(ServiceBindingParseErrorKind::InvalidTarget(error))
         })?;
 
         let mut offset = 2 + target_len;
         let mut previous_key = None;
-        let mut params = Vec::new();
+        // Every parameter needs at least a key and a length. Bound the
+        // initial reservation for records containing one large value.
+        let mut params = Vec::with_capacity(((rdata.len() - offset) / 4).min(8));
         while offset < rdata.len() {
             let Some(header) = rdata.get(offset..offset.saturating_add(4)) else {
                 return Err(ServiceBindingParseError(
@@ -331,7 +334,7 @@ impl ServiceBinding {
                     ServiceBindingParseErrorKind::TruncatedParamValue(key),
                 ));
             }
-            params.push(parse_param(key, rdata.slice(offset..value_end))?);
+            params.push(parse_param(key, rdata, offset..value_end)?);
             previous_key = Some(key_number);
             offset = value_end;
         }
@@ -531,7 +534,7 @@ impl ServiceBinding {
         }
     }
 
-    /// Return the framed ECHConfigList, if present.
+    /// Return the framed Encrypted ClientHello (ECH) configuration list, if present.
     #[must_use]
     pub fn ech_config_list(&self) -> Option<&Bytes> {
         match self.param(SvcParamKey::Ech) {
@@ -596,7 +599,14 @@ impl fmt::Display for ServiceBinding {
     }
 }
 
-fn parse_param(key: SvcParamKey, value: Bytes) -> Result<SvcParam, ServiceBindingParseError> {
+fn parse_param(
+    key: SvcParamKey,
+    rdata: &Bytes,
+    range: core::ops::Range<usize>,
+) -> Result<SvcParam, ServiceBindingParseError> {
+    // Borrow during validation. Only parameters retaining their wire value
+    // need a shared handle. Typed hint lists own their converted addresses.
+    let value = &rdata[range.clone()];
     let invalid_value =
         || ServiceBindingParseError(ServiceBindingParseErrorKind::InvalidParamValue(key));
     match key {
@@ -627,7 +637,7 @@ fn parse_param(key: SvcParamKey, value: Bytes) -> Result<SvcParam, ServiceBindin
             Ok(SvcParam::Mandatory(keys.into_boxed_slice()))
         }
         SvcParamKey::Alpn => {
-            let protocols = AlpnList::from_wire(value).ok_or_else(invalid_value)?;
+            let protocols = AlpnList::from_wire(rdata.slice(range)).ok_or_else(invalid_value)?;
             Ok(SvcParam::Alpn(protocols))
         }
         SvcParamKey::NoDefaultAlpn => {
@@ -638,7 +648,7 @@ fn parse_param(key: SvcParamKey, value: Bytes) -> Result<SvcParam, ServiceBindin
             }
         }
         SvcParamKey::Port => {
-            let [high, low] = value.as_ref() else {
+            let [high, low] = value else {
                 return Err(invalid_value());
             };
             Ok(SvcParam::Port(u16::from_be_bytes([*high, *low])))
@@ -658,10 +668,10 @@ fn parse_param(key: SvcParamKey, value: Bytes) -> Result<SvcParam, ServiceBindin
             ))
         }
         SvcParamKey::Ech => {
-            if !valid_ech_config_list(&value) {
+            if !valid_ech_config_list(value) {
                 return Err(invalid_value());
             }
-            Ok(SvcParam::Ech(value))
+            Ok(SvcParam::Ech(rdata.slice(range)))
         }
         SvcParamKey::Ipv6Hint => {
             if value.is_empty() || !value.len().is_multiple_of(16) {
@@ -681,7 +691,10 @@ fn parse_param(key: SvcParamKey, value: Bytes) -> Result<SvcParam, ServiceBindin
                     .into_boxed_slice(),
             ))
         }
-        SvcParamKey::Invalid | SvcParamKey::Unknown(_) => Ok(SvcParam::Unknown { key, value }),
+        SvcParamKey::Invalid | SvcParamKey::Unknown(_) => Ok(SvcParam::Unknown {
+            key,
+            value: rdata.slice(range),
+        }),
     }
 }
 
