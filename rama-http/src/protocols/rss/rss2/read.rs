@@ -27,8 +27,8 @@ use crate::protocols::rss::feed_ext::names::attr;
 use crate::protocols::rss::feed_ext::parse::{FeedExtAcc, ItemExtAcc, Ns, classify_ns};
 use crate::protocols::rss::feed_ext::{DublinCoreTermsFeed, FeedExtensions};
 use crate::protocols::rss::parse_util::{
-    attr_uri, attr_value, enclosure_from_attrs, end_event_parts, parse_rss2_date, parse_uri,
-    push_general_ref, push_text,
+    OpenElements, Parent, atom_link_from_attrs, attr_uri, attr_value, enclosure_from_attrs,
+    end_event_parts, parse_rss2_date, parse_uri, push_general_ref, push_text,
 };
 
 /// Channel-level metadata of an RSS 2.0 feed — everything an [`Rss2Feed`]
@@ -273,7 +273,7 @@ struct Rss2Reader<R> {
 
     // Cross-event state.
     text_buf: String,
-    depth: i32,
+    elements: OpenElements,
     saw_root: bool,
     channel_link_set: bool,
 
@@ -317,7 +317,7 @@ where
             buf: Vec::with_capacity(4096),
             strict,
             text_buf: String::new(),
-            depth: 0,
+            elements: OpenElements::default(),
             saw_root: false,
             channel_link_set: false,
             channel: Rss2Channel::default(),
@@ -417,22 +417,31 @@ where
 
         match ev {
             Event::Start(e) => {
-                self.depth += 1;
                 let ns = classify_ns(&rr);
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
+                let parent = self.elements.open(ns, local);
+                if self.elements.parent() == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
                 self.text_buf.clear();
 
+                // Image children are handled separately on close. Do not start
+                // extension accumulators that would never see their end event.
+                if self.in_image_block {
+                    return Ok(Action::Continue);
+                }
                 let consumed = if self.in_item {
-                    self.item_acc.on_start(ns, local, &e)
+                    self.item_acc.on_start(ns, local, &e, parent)
                 } else {
-                    self.feed_acc.on_start(ns, local, &e)
+                    self.feed_acc.on_start(ns, local, &e, parent)
                 };
                 if !consumed
+                    && parent == Parent::Channel
                     && !self.in_item
                     && ns == Ns::Atom
                     && local == atom_elem::LINK
-                    && let Some(link) = crate::protocols::rss::parse_util::atom_link_from_attrs(&e)
+                    && let Some(link) = atom_link_from_attrs(&e)
                 {
                     self.channel.atom_links.push(link);
                     return Ok(Action::Continue);
@@ -460,13 +469,13 @@ where
                             if self.strict {
                                 return Err(FeedParseError::new(format!(
                                     "RSS 2.0: nested or re-opened <item> at depth {}",
-                                    self.depth,
+                                    self.elements.depth(),
                                 )));
                             }
                             tracing::debug!(
                                 "rss2: nested or re-opened <item> at depth {} — \
                                  partial outer item discarded",
-                                self.depth,
+                                self.elements.depth(),
                             );
                         }
                         self.in_item = true;
@@ -478,7 +487,7 @@ where
                             Ok(Action::Continue)
                         }
                     }
-                    elem::IMAGE if !self.in_item => {
+                    elem::IMAGE if !self.in_item && parent == Parent::Channel => {
                         self.in_image_block = true;
                         Ok(Action::Continue)
                     }
@@ -513,19 +522,29 @@ where
                 let ns = classify_ns(&rr);
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
+                let parent = self.elements.parent();
+                if parent == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
 
+                // Image children are handled separately on close. Do not start
+                // extension accumulators that would never see their end event.
+                if self.in_image_block {
+                    return Ok(Action::Continue);
+                }
                 let consumed = if self.in_item {
-                    self.item_acc.on_empty(ns, local, &e)
+                    self.item_acc.on_empty(ns, local, &e, parent)
                 } else {
-                    self.feed_acc.on_empty(ns, local, &e)
+                    self.feed_acc.on_empty(ns, local, &e, parent)
                 };
                 if consumed {
                     return Ok(Action::Continue);
                 }
-                if !self.in_item
+                if parent == Parent::Channel
+                    && !self.in_item
                     && ns == Ns::Atom
                     && local == atom_elem::LINK
-                    && let Some(link) = crate::protocols::rss::parse_util::atom_link_from_attrs(&e)
+                    && let Some(link) = atom_link_from_attrs(&e)
                 {
                     self.channel.atom_links.push(link);
                     return Ok(Action::Continue);
@@ -540,32 +559,43 @@ where
                 Ok(Action::Continue)
             }
             Event::Text(e) => {
-                push_text(&mut self.text_buf, &e);
+                if self.elements.parent() != Parent::Ignored {
+                    push_text(&mut self.text_buf, &e);
+                }
                 Ok(Action::Continue)
             }
             // quick-xml 0.40 surfaces entity references as standalone events
             // rather than expanding them inside `Text`; resolve and accumulate
             // them so `&amp;` etc. survive into the captured text.
             Event::GeneralRef(e) => {
+                let before = self.text_buf.len();
                 push_general_ref(&mut self.text_buf, &e, self.strict)?;
+                if self.elements.parent() == Parent::Ignored {
+                    self.text_buf.truncate(before);
+                }
                 Ok(Action::Continue)
             }
             Event::CData(e) => {
-                self.text_buf.push_str(e.as_ref());
+                if self.elements.parent() != Parent::Ignored {
+                    self.text_buf.push_str(e.as_ref());
+                }
                 Ok(Action::Continue)
             }
             Event::End(e) => {
-                self.depth -= 1;
+                let closed = self.elements.close();
+                if closed == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
                 let ns = classify_ns(&rr);
                 let mut name = [0u8; 64];
-                let (local, text) = end_event_parts(e, &mut name, &mut self.text_buf);
+                let (local, text) = end_event_parts(e, ns, &mut name, &mut self.text_buf);
                 self.handle_end(ns, local, text)
             }
             Event::Eof => {
-                if self.strict && self.depth > 0 {
+                if self.strict && self.elements.depth() > 0 {
                     return Err(FeedParseError::new(format!(
                         "truncated RSS 2.0 document ({} unclosed elements at EOF)",
-                        self.depth
+                        self.elements.depth()
                     )));
                 }
                 Ok(Action::Eof)
@@ -623,6 +653,10 @@ where
                 _ => {}
             }
         } else if self.in_image_block {
+            if ns != Ns::None || !matches!(self.elements.parent(), Parent::Image | Parent::Channel)
+            {
+                return Ok(Action::Continue);
+            }
             match local {
                 elem::URL => self.image_url = parse_uri(&text),
                 elem::TITLE => self.image_title = text,
@@ -630,7 +664,7 @@ where
                 elem::WIDTH => self.image_width = text.parse().ok(),
                 elem::HEIGHT => self.image_height = text.parse().ok(),
                 elem::DESCRIPTION => self.image_description = Some(text),
-                elem::IMAGE => {
+                elem::IMAGE if self.elements.parent() == Parent::Channel => {
                     self.in_image_block = false;
                     if let (Some(url), Some(link)) = (self.image_url.take(), self.image_link.take())
                     {
@@ -650,7 +684,7 @@ where
             let Some(text) = self.feed_acc.on_end(ns, local, text) else {
                 return Ok(Action::Continue);
             };
-            if ns != Ns::None {
+            if ns != Ns::None || self.elements.parent() != Parent::Channel {
                 return Ok(Action::Continue);
             }
             match local {

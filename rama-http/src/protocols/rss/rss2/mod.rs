@@ -1,5 +1,5 @@
 mod builder;
-mod names;
+pub(super) mod names;
 mod read;
 mod types;
 mod write;
@@ -12,4 +12,5 @@ pub use types::{
 };
 pub(super) use write::{
     format_rss2_date, write_rss2_channel_close, write_rss2_channel_open, write_rss2_item,
+    write_rss2_item_fields,
 };

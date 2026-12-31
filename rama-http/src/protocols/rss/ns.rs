@@ -23,6 +23,9 @@ pub(super) const ITUNES_NS: &str = "http://www.itunes.com/dtds/podcast-1.0.dtd";
 
 /// Podcasting 2.0 — <https://podcastindex.org/namespace/1.0>.
 pub(super) const PODCAST_NS: &str = "https://podcastindex.org/namespace/1.0";
+/// Equivalent namespace required by the Podcast Namespace specification.
+pub(super) const PODCAST_NS_ALIAS: &str =
+    "https://github.com/Podcastindex-org/podcast-namespace/blob/main/docs/1.0.md";
 
 /// Dublin Core Metadata Element Set.
 pub(super) const DC_NS: &str = "http://purl.org/dc/elements/1.1/";

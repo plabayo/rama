@@ -15,19 +15,30 @@ const EXPECTED_ITEMS: usize = 512;
 
 fn benchmark_feed() -> &'static [u8] {
     static INPUT: OnceLock<Vec<u8>> = OnceLock::new();
+    INPUT.get_or_init(|| repeat_episode(FEED))
+}
+
+fn metadata_feed() -> &'static [u8] {
+    static INPUT: OnceLock<Vec<u8>> = OnceLock::new();
     INPUT.get_or_init(|| {
-        let source = std::str::from_utf8(FEED).unwrap();
-        let item_start = source.find("<item>").unwrap();
-        let item_end = item_start + source[item_start..].find("</item>").unwrap() + 7;
-        let item = &source.as_bytes()[item_start..item_end];
-        let mut input = Vec::with_capacity(FEED.len() + item.len() * (EXPECTED_ITEMS - 1));
-        input.extend_from_slice(&FEED[..item_start]);
-        for _ in 0..EXPECTED_ITEMS {
-            input.extend_from_slice(item);
-        }
-        input.extend_from_slice(&FEED[item_end..]);
-        input
+        repeat_episode(include_bytes!(
+            "../rama-http/tests/rss-corpus/podcast-metadata.rss.xml"
+        ))
     })
+}
+
+fn repeat_episode(feed: &[u8]) -> Vec<u8> {
+    let source = std::str::from_utf8(feed).unwrap();
+    let item_start = source.find("<item>").unwrap();
+    let item_end = item_start + source[item_start..].find("</item>").unwrap() + 7;
+    let item = &source.as_bytes()[item_start..item_end];
+    let mut input = Vec::with_capacity(feed.len() + item.len() * (EXPECTED_ITEMS - 1));
+    input.extend_from_slice(&feed[..item_start]);
+    for _ in 0..EXPECTED_ITEMS {
+        input.extend_from_slice(item);
+    }
+    input.extend_from_slice(&feed[item_end..]);
+    input
 }
 
 fn invalid_utf8_stream() -> &'static [u8] {
@@ -101,6 +112,39 @@ fn rss2_lenient(bencher: divan::Bencher) {
             let items = pollster_block_on(parse(false));
             assert_eq!(items, EXPECTED_ITEMS);
             black_box(items)
+        });
+}
+
+/// Include live broadcasts and per-episode value splits. Keep the
+/// original podcast benchmark separate for comparisons across releases.
+#[divan::bench(sample_count = 100)]
+fn rss2_metadata(bencher: divan::Bencher) {
+    let feed = metadata_feed();
+    let parse_metadata = || {
+        pollster_block_on(async {
+            let stream = Rss2FeedStream::new_strict(BufReader::new(feed))
+                .await
+                .unwrap();
+            stream.collect().await.unwrap()
+        })
+    };
+    let parsed = parse_metadata();
+    assert_eq!(parsed.items.len(), EXPECTED_ITEMS);
+    assert_eq!(
+        parsed.extensions.podcast.as_ref().unwrap().live_items.len(),
+        1
+    );
+    assert_eq!(
+        parsed.items[EXPECTED_ITEMS - 1].podcast().unwrap().values[0]
+            .time_splits
+            .len(),
+        2
+    );
+    drop(parsed);
+    bencher
+        .counter(BytesCount::new(feed.len()))
+        .bench_local(|| {
+            black_box(parse_metadata());
         });
 }
 

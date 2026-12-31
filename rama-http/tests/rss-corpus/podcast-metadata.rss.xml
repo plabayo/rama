@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Podcast namespace containers, live vs. recorded items, nested Apple categories. -->
+<rss version="2.0" xmlns:p="https://podcastindex.org/namespace/1.0"
+     xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Radio</title>
+    <link>https://radio.example/</link>
+    <description>Live &amp; recorded</description>
+    <itunes:category text="Arts">
+      <itunes:category text="Design"/>
+      <itunes:category text="Books"></itunes:category>
+    </itunes:category>
+    <itunes:category text="Technology"/>
+    <p:updateFrequency complete="false" dtstart="2026-03-01" rrule="FREQ=WEEKLY;X-CUSTOM=1">Arts &amp; news every week</p:updateFrequency>
+    <p:podping usesPodping="false"></p:podping>
+    <p:txt purpose="verify">  A &amp; B  </p:txt>
+    <p:txt><![CDATA[ <free> ]]></p:txt>
+    <p:block id="directory">yes</p:block>
+    <p:block>no</p:block>
+    <p:license url="https://radio.example/license">custom</p:license>
+    <p:location country="BE" rel="creator">Brussels</p:location>
+    <p:location country="FR" rel="subject">Paris</p:location>
+    <p:image href="https://radio.example/art.jpg" alt="Art &amp; design" height="600" width="900" aspect-ratio="3/2" type="image/jpeg" purpose="cover"/>
+    <p:remoteItem feedGuid="direct"/>
+    <p:publisher><p:remoteItem feedGuid="publisher"></p:remoteItem></p:publisher>
+    <p:podroll>
+      <p:remoteItem feedGuid="first"/>
+      <p:remoteItem feedGuid="second"/>
+    </p:podroll>
+    <p:value type="lightning" method="keysend" suggested="0.000000050">
+      <p:valueRecipient type="node" address="host" split="80" fee="false" customKey="1" customValue="A &amp; B"/>
+    </p:value>
+    <p:liveItem status="live" start="2026-03-01T10:00:00Z" end="2026-03-01T10:30:00Z">
+      <title>On air</title>
+      <guid isPermaLink="false">stream</guid>
+      <enclosure url="https://radio.example/live" type="audio/mpeg" length="0"/>
+      <p:contentLink href="https://radio.example/player">Listen &amp; chat</p:contentLink>
+      <p:chat server="chat.example" protocol="irc" space="#live" accountId="radio"/>
+      <p:alternateEnclosure type="audio/ogg"><p:source uri="https://radio.example/live.ogg"/></p:alternateEnclosure>
+    </p:liveItem>
+    <item>
+      <title>Recorded</title>
+      <itunes:duration>1:03:04</itunes:duration>
+      <p:txt purpose="test">Episode only</p:txt>
+      <p:license>CC-BY-4.0</p:license>
+      <p:funding url="https://radio.example/support">Support</p:funding>
+      <p:socialInteract protocol="activitypub" uri="https://social.example/1" priority="1" accountId="a" accountUrl="https://social.example/a"/>
+      <p:person href="https://radio.example/person" img="https://radio.example/person.jpg">Host</p:person>
+      <p:value type="lightning" method="keysend">
+        <p:valueRecipient type="node" address="host" split="100"/>
+        <p:valueTimeSplit startTime="1.25" duration="15">
+          <p:valueRecipient type="node" address="guest" split="100"></p:valueRecipient>
+        </p:valueTimeSplit>
+        <p:valueTimeSplit startTime="20" duration="50" remoteStartTime="0.5" remotePercentage="12.5">
+          <p:remoteItem feedGuid="guest" itemGuid="track"/>
+        </p:valueTimeSplit>
+      </p:value>
+    </item>
+  </channel>
+</rss>

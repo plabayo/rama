@@ -14,9 +14,15 @@
 )]
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rama_http::protocols::rss::{AtomFeedStream, Feed, FeedStream, Rss2FeedStream};
+use rama_http::protocols::rss::{
+    AtomFeedStream, Feed, FeedStream, ITunes, ITunesFeed, PodcastChatProtocol, PodcastLiveStatus,
+    PodcastLocationRel, PodcastRecipientType, PodcastRecurrenceRule, PodcastSocialProtocol,
+    PodcastTxtPurpose, PodcastValueMethod, PodcastValueType, Rss2FeedStream,
+};
 use rama_net::uri::Uri;
 
 fn corpus_dir() -> PathBuf {
@@ -874,7 +880,6 @@ async fn feed_item_content_returns_none_for_atom_out_of_line() {
 /// at item level must parse into PodloveChapters and survive round-trip.
 #[tokio::test]
 async fn podlove_chapters_preserved() {
-    use std::time::Duration;
     let bytes = load(&corpus_dir().join("edge-podlove-chapters.rss.xml"));
     let Feed::Rss2(feed) = parse_bytes(bytes).await else {
         panic!("expected RSS");
@@ -1190,4 +1195,521 @@ async fn rss2_stream_writer_from_async_item_source() {
     };
     assert_eq!(parsed.items.len(), 5);
     assert_eq!(parsed.title, "From DB");
+}
+
+#[tokio::test]
+async fn podcast_metadata_keeps_its_scope_and_order() {
+    let Feed::Rss2(feed) = parse_bytes(load(&corpus_dir().join("podcast-metadata.rss.xml"))).await
+    else {
+        panic!("expected RSS")
+    };
+    let apple = feed.extensions.itunes.as_deref().unwrap();
+    let groups = apple.category_groups().take(3).collect::<Vec<_>>();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].name, "Arts");
+    assert_eq!(groups[0].subcategories, ["Design", "Books"]);
+    assert_eq!(groups[1].name, "Technology");
+    assert!(groups[1].subcategories.is_empty());
+
+    let pc = feed.extensions.podcast.as_deref().unwrap();
+    let schedule = pc.update_frequency.as_ref().unwrap();
+    assert_eq!(schedule.text, "Arts & news every week");
+    assert_eq!(schedule.dtstart.as_deref(), Some("2026-03-01"));
+    assert_eq!(
+        schedule.rrule.as_ref().map(|r| r.as_str()),
+        Some("FREQ=WEEKLY;X-CUSTOM=1")
+    );
+    assert_eq!(schedule.complete, Some(false));
+    assert_eq!(pc.podping, Some(false));
+    assert_eq!(pc.txts.len(), 2);
+    assert_eq!(pc.txts[0].purpose, Some(PodcastTxtPurpose::Verify));
+    assert_eq!(pc.txts[0].text.as_ref(), "  A & B  ");
+    assert_eq!(pc.txts[1].text.as_ref(), " <free> ");
+    assert!(pc.blocks[0].blocked && !pc.blocks[1].blocked);
+    assert_eq!(pc.blocks[0].id.as_deref(), Some("directory"));
+    assert_eq!(
+        pc.locations().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        ["Brussels", "Paris"]
+    );
+    assert_eq!(pc.location.as_ref().unwrap().country.as_deref(), Some("BE"));
+    assert_eq!(
+        pc.additional_locations[0].rel,
+        Some(PodcastLocationRel::Subject)
+    );
+    assert_eq!(
+        pc.license_uri().unwrap().to_string(),
+        "https://radio.example/license"
+    );
+    assert_eq!(pc.images[0].alt.as_deref(), Some("Art & design"));
+    assert_eq!(pc.images[0].width, Some(900));
+    assert_eq!(pc.images[0].height, Some(600));
+    assert_eq!(pc.images[0].aspect_ratio.as_deref(), Some("3/2"));
+    assert_eq!(
+        pc.images[0].uri().unwrap().to_string(),
+        "https://radio.example/art.jpg"
+    );
+    assert_eq!(pc.remote_items.len(), 1);
+    assert_eq!(pc.remote_items[0].feed_guid, "direct");
+    assert_eq!(
+        pc.publisher.as_ref().unwrap().remote_items[0].feed_guid,
+        "publisher"
+    );
+    assert_eq!(
+        pc.podroll.as_ref().unwrap().remote_items[1].feed_guid,
+        "second"
+    );
+    assert_eq!(pc.values[0].suggested.as_deref(), Some("0.000000050"));
+    let recipient = &pc.values[0].recipients[0];
+    assert_eq!(pc.values[0].type_, PodcastValueType::Lightning);
+    assert_eq!(pc.values[0].method, PodcastValueMethod::Keysend);
+    assert_eq!(recipient.type_, PodcastRecipientType::Node);
+    assert_eq!(recipient.split, 80);
+    assert_eq!(recipient.address.as_ref(), "host");
+    assert_eq!(recipient.fee, Some(false));
+    assert_eq!(recipient.custom_value.as_deref(), Some("A & B"));
+
+    assert_eq!(pc.live_items.len(), 1);
+    let live = &pc.live_items[0];
+    assert_eq!(live.status, PodcastLiveStatus::Live);
+    assert_eq!(
+        live.end_time().unwrap().as_second() - live.start_time().unwrap().as_second(),
+        1800
+    );
+    assert!(schedule.start().unwrap().time().is_none());
+    assert_eq!(live.item.title.as_deref(), Some("On air"));
+    assert_eq!(live.item.guid.as_ref().unwrap().value, "stream");
+    assert!(!live.item.guid.as_ref().unwrap().permalink);
+    assert_eq!(live.item.enclosures.len(), 1);
+    assert_eq!(
+        live.item.enclosures[0].url.to_string(),
+        "https://radio.example/live"
+    );
+    let nested = live.item.podcast().unwrap();
+    assert_eq!(nested.content_links[0].title.as_ref(), "Listen & chat");
+    assert_eq!(
+        nested.chat.as_ref().unwrap().space.as_deref(),
+        Some("#live")
+    );
+    assert_eq!(nested.alternate_enclosures[0].sources.len(), 1);
+    assert_eq!(
+        nested.chat.as_ref().unwrap().protocol,
+        PodcastChatProtocol::Irc
+    );
+    assert!(pc.chat.is_none());
+
+    assert_eq!(feed.items.len(), 1);
+    let recorded = &feed.items[0];
+    assert_eq!(
+        recorded.itunes().unwrap().duration(),
+        Some(Duration::from_secs(3784))
+    );
+    let item = recorded.podcast().unwrap();
+    assert_eq!(item.txts[0].text.as_ref(), "Episode only");
+    assert_eq!(item.license.as_deref(), Some("CC-BY-4.0"));
+    assert_eq!(item.fundings[0].title.as_deref(), Some("Support"));
+    assert_eq!(item.social_interacts[0].priority, Some(1));
+    assert_eq!(
+        item.social_interacts[0].protocol,
+        PodcastSocialProtocol::ActivityPub
+    );
+    assert!(item.persons[0].image_uri().is_some() && item.persons[0].link_uri().is_some());
+    assert!(item.remote_items.is_empty());
+    assert_eq!(item.values[0].recipients.len(), 1);
+    let splits = &item.values[0].time_splits;
+    assert_eq!(splits[0].start_time, Duration::from_millis(1250));
+    assert_eq!(splits[0].recipients[0].address.as_ref(), "guest");
+    assert_eq!(splits[1].remote_items[0].feed_guid, "guest");
+    assert_eq!(
+        splits[1].remote_start_time,
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(splits[1].effective_remote_percentage(), Some(12.5));
+}
+
+#[test]
+fn itunes_duration_is_checked_without_rewriting_the_source() {
+    for (raw, expected) in [
+        ("71", Some(71)),
+        ("61:00", Some(3660)),
+        ("0:01:02", Some(62)),
+        ("59:59", Some(3599)),
+        ("60", Some(60)),
+        ("1:60", None),
+        ("1:60:00", None),
+        ("+1", None),
+        ("1:+1", None),
+        ("1::02", None),
+        ("-1", None),
+        ("1:2:3:4", None),
+        ("18446744073709551615:00", None),
+    ] {
+        let itunes = ITunes {
+            duration: Some(raw.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(itunes.duration().map(|d| d.as_secs()), expected, "{raw}");
+        assert_eq!(itunes.duration.as_deref(), Some(raw));
+    }
+}
+
+async fn podcast_rss(channel: &str) -> Feed {
+    parse_bytes(
+        format!(
+            r#"<rss version="2.0" xmlns:p="https://podcastindex.org/namespace/1.0">
+    <channel><title>Show</title><link>https://radio.example/</link><description>Radio</description>
+    {channel}</channel></rss>"#
+        )
+        .into_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn podcast_missing_and_malformed_flags_do_not_grant_permission() {
+    let invalid = r#"<p:block>maybe</p:block><p:locked/><p:locked></p:locked><p:locked>unknown</p:locked><p:podping/><p:podping usesPodping="bad"/>"#;
+    let Feed::Rss2(feed) = podcast_rss(invalid).await else {
+        panic!("expected RSS")
+    };
+    assert!(feed.extensions.podcast.is_none());
+    let xml = String::from_utf8(serialize(Feed::Rss2(feed)).await.unwrap()).unwrap();
+    assert!(!xml.contains("<podcast:"));
+    let feed = podcast_rss(&format!(r#"<p:locked owner="owner@example.com">yes</p:locked>{invalid}<p:license>A &amp; B</p:license>"#)).await;
+    let Feed::Rss2(rss) = &feed else {
+        panic!("expected RSS")
+    };
+    let pc = rss.extensions.podcast.as_ref().unwrap();
+    assert_eq!(pc.locked, Some(true));
+    assert_eq!(pc.locked_owner.as_deref(), Some("owner@example.com"));
+    assert!(pc.update_frequency.is_none() && pc.podping.is_none());
+    let xml = String::from_utf8(serialize(feed).await.unwrap()).unwrap();
+    assert!(xml.contains("<podcast:license><![CDATA[A & B]]></podcast:license>"));
+}
+
+#[tokio::test]
+async fn podcast_remote_percentage_preserves_spelling_and_effective_share() {
+    for (raw, expected) in [
+        (None, Some(100.0)),
+        (Some("-1"), Some(0.0)),
+        (Some("0"), Some(0.0)),
+        (Some("12.50"), Some(12.5)),
+        (Some("101"), Some(100.0)),
+        (Some("NaN"), None),
+    ] {
+        let attr = raw
+            .map(|v| format!(r#"remotePercentage="{v}""#))
+            .unwrap_or_default();
+        let feed = podcast_rss(&format!(
+            r#"<item><title>Concert</title>
+            <p:value type="lightning" method="keysend">
+              <p:valueTimeSplit startTime="0" duration="60" {attr}>
+                <p:remoteItem feedGuid="guest"/>
+              </p:valueTimeSplit>
+            </p:value></item>"#
+        ))
+        .await;
+        let Feed::Rss2(rss) = &feed else {
+            panic!("expected RSS")
+        };
+        let split = &rss.items[0].podcast().unwrap().values[0].time_splits[0];
+        assert_eq!(split.remote_percentage.as_deref(), raw);
+        assert_eq!(split.effective_remote_percentage(), expected);
+        assert_eq!(
+            parse_bytes(serialize(feed.clone()).await.unwrap()).await,
+            feed
+        );
+    }
+}
+
+#[tokio::test]
+async fn podcast_namespace_alias_and_foreign_wrappers_in_rss() {
+    let bytes = br#"<rss version="2.0" xmlns:q="https://github.com/Podcastindex-org/podcast-namespace/blob/main/docs/1.0.md" xmlns:x="urn:foreign">
+      <channel><title>Show</title><link>https://radio.example/</link><description>Radio</description>
+      <image><url>https://radio.example/a.jpg</url><title>Art</title><link>https://radio.example/</link>
+        <q:txt>ignored</q:txt><q:future><title>wrong</title></q:future><x:title>wrong</x:title>
+      </image>
+      <x:extra><image><title>wrong</title></image><q:txt>wrong</q:txt><q:podping usesPodping="true"/></x:extra>
+      <x:txt>foreign</x:txt><q:txt purpose="custom"/><q:updateFrequency dtstart="2026-04-01T10:00:00+02:00"/>
+      <q:future><q:txt>ignored</q:txt><item><title>Not an episode</title></item></q:future>
+      <q:liveItem status="pending" start="2026-04-01T10:00:00Z"><x:extra><q:txt>ignored</q:txt></x:extra><q:txt>live</q:txt></q:liveItem>
+      <item><title>Real</title><x:extra><q:txt>ignored</q:txt></x:extra><q:txt>item</q:txt><q:podping usesPodping="true"/></item>
+      </channel></rss>"#;
+    let feed = parse_bytes(bytes.to_vec()).await;
+    let strict = FeedStream::new_strict(Cursor::new(bytes))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(feed, strict);
+    let Feed::Rss2(rss) = &feed else {
+        panic!("expected RSS")
+    };
+    assert_eq!(rss.title, "Show");
+    assert_eq!(rss.image.as_ref().unwrap().title, "Art");
+    let pc = rss.extensions.podcast.as_ref().unwrap();
+    assert_eq!(pc.txts.len(), 1);
+    assert!(pc.txts[0].text.is_empty());
+    assert_eq!(
+        pc.update_frequency.as_ref().unwrap().dtstart.as_deref(),
+        Some("2026-04-01T10:00:00+02:00")
+    );
+    assert!(pc.podping.is_none());
+    assert_eq!(pc.live_items[0].item.podcast().unwrap().txts.len(), 1);
+    assert_eq!(rss.items.len(), 1);
+    assert_eq!(rss.items[0].title.as_deref(), Some("Real"));
+    assert_eq!(rss.items[0].podcast().unwrap().txts.len(), 1);
+    let out = serialize(feed.clone()).await.unwrap();
+    let xml = std::str::from_utf8(&out).unwrap();
+    assert!(xml.contains(r#"xmlns:podcast="https://podcastindex.org/namespace/1.0""#));
+    assert!(!xml.contains("github.com/Podcastindex-org"));
+    assert_eq!(parse_bytes(out).await, feed);
+}
+
+#[tokio::test]
+async fn podcast_in_atom_isolated_from_source_and_adjacent_entries() {
+    let feed = parse_bytes(br#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:p="https://podcastindex.org/namespace/1.0" xmlns:x="urn:other">
+    <id>urn:show</id><title>Sta<x:note>wrong &amp; <![CDATA[skip]]></x:note>tion</title><updated>2026-01-01T00:00:00Z</updated>
+    <author><name>Real</name><p:name><name>Wrong</name></p:name></author>
+    <item xmlns=""><entry xmlns="http://www.w3.org/2005/Atom"><title>Wrong</title></entry></item>
+    <x:wrapper><p:txt>wrong</p:txt></x:wrapper><p:txt>channel</p:txt><p:podping usesPodping="true"/>
+    <p:liveItem xmlns="" status="ended" start="2026-01-01T00:00:00Z"><title>Broadcast</title><p:txt>live</p:txt></p:liveItem>
+    <entry><id>urn:one</id><title>First</title><updated>2026-01-01T00:00:00Z</updated>
+      <source><title>Original</title><p:txt>source only</p:txt><p:future><title>ignore</title></p:future></source>
+      <x:wrapper><p:txt>ignored</p:txt></x:wrapper><p:txt>entry</p:txt>
+    </entry>
+    <entry><id>urn:two</id><title>Second</title><updated>2026-01-01T00:00:00Z</updated></entry></feed>"#.to_vec()).await;
+    let Feed::Atom(atom) = &feed else {
+        panic!("expected Atom")
+    };
+    assert_eq!(atom.title.value, "Station");
+    assert_eq!(atom.authors[0].name, "Real");
+    let pc = atom.extensions.podcast.as_ref().unwrap();
+    assert_eq!(pc.txts.len(), 1);
+    assert_eq!(pc.podping, Some(true));
+    assert_eq!(pc.live_items[0].item.title.as_deref(), Some("Broadcast"));
+    assert_eq!(atom.entries.len(), 2);
+    let entry = &atom.entries[0];
+    assert_eq!(
+        entry.source.as_ref().unwrap().title.as_ref().unwrap().value,
+        "Original"
+    );
+    assert_eq!(entry.podcast().unwrap().txts.len(), 1);
+    assert_eq!(entry.podcast().unwrap().txts[0].text.as_ref(), "entry");
+    assert!(atom.entries[1].podcast().is_none());
+    assert_eq!(
+        parse_bytes(serialize(feed.clone()).await.unwrap()).await,
+        feed
+    );
+}
+
+#[tokio::test]
+async fn podcast_routing_tracks_the_parent_instead_of_document_depth() {
+    let channel = r#"<channel xmlns:p="https://podcastindex.org/namespace/1.0"
+      xmlns:i="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:x="urn:backup">
+      <title>Ra<x:extra>wrong &amp; <![CDATA[skip]]></x:extra>dio</title><link>https://radio.example/</link><description>Radio</description>
+      <image><url>https://radio.example/a</url><title>Artwork</title><link>https://radio.example/cover</link></image>
+      <i:category text="Arts"><x:backup><i:category text="Wrong"/></x:backup><i:category text="Books"/></i:category>
+      <p:locked owner="correct">yes</p:locked>
+      <p:locked>yes<x:annotation>skip</x:annotation>no</p:locked><p:block>n<x:note/>o</p:block>
+      <p:person>Alice</p:person><p:txt>station</p:txt><p:podping usesPodping="false"/>
+      <p:liveItem status="live" start="2026-03-01T10:00:00Z">
+        <x:backup><i:title>Wrong</i:title></x:backup>
+        <channel><item><p:txt>wrong</p:txt><enclosure url="https://radio.example/wrong" length="0" type="audio/mpeg"/></item></channel>
+        <a:feed xmlns:a="http://www.w3.org/2005/Atom"><a:entry><p:txt>wrong</p:txt></a:entry></a:feed>
+        <dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Host</dc:creator>
+        <dc:future xmlns:dc="http://purl.org/dc/elements/1.1/">Unknown</dc:future>
+        <p:txt>real</p:txt>
+        <title>Real</title>
+        <link>https://radio.example/session</link>
+        <description>Live show</description>
+        <author>dj@radio.example</author>
+        <comments>https://radio.example/chat</comments>
+        <pubDate>Sun, 01 Mar 2026 10:00:00 GMT</pubDate>
+        <category domain="https://radio.example/topics">Sports</category>
+        <category>Commentary</category>
+        <source url="https://radio.example/feed">Station</source>
+      </p:liveItem>
+      <item><title>Episode</title><p:txt>one</p:txt><p:txt>two</p:txt></item></channel>"#;
+    let bare = parse_bytes(channel.as_bytes().to_vec()).await;
+    let wrapped = parse_bytes(format!(r#"<rss version="2.0" xmlns:p="https://podcastindex.org/namespace/1.0">
+        <a:entry xmlns:a="http://www.w3.org/2005/Atom"><item><title>Foreign</title></item></a:entry>
+        <backup><p:txt>wrong</p:txt><p:podping usesPodping="true"/></backup>
+        <x:extra xmlns:x="urn:backup"><p:txt>wrong</p:txt><item><title>Wrong</title></item></x:extra>
+        {channel}</rss>"#).into_bytes()).await;
+    assert_eq!(bare, wrapped);
+    let Feed::Rss2(feed) = bare else {
+        panic!("expected RSS")
+    };
+    assert_eq!(feed.title, "Radio");
+    assert_eq!(feed.image.unwrap().title, "Artwork");
+    let apple = feed.extensions.itunes.unwrap();
+    assert_eq!(apple.categories, ["Arts", "Books"]);
+    assert_eq!(apple.subcategory_indices, [1]);
+    let pc = feed.extensions.podcast.unwrap();
+    assert_eq!(pc.locked, Some(true));
+    assert_eq!(pc.locked_owner.as_deref(), Some("correct"));
+    assert!(pc.blocks.is_empty());
+    assert_eq!(pc.txts.len(), 1);
+    assert_eq!(pc.persons[0].name, "Alice");
+    assert_eq!(pc.podping, Some(false));
+    assert!(pc.live_items[0].item.itunes().is_none());
+    let live = &pc.live_items[0].item;
+    assert!(live.enclosures.is_empty());
+    assert_eq!(
+        live.link.as_ref().unwrap().to_string(),
+        "https://radio.example/session"
+    );
+    assert_eq!(live.description.as_deref(), Some("Live show"));
+    assert_eq!(live.author.as_deref(), Some("dj@radio.example"));
+    assert_eq!(live.comments.as_deref(), Some("https://radio.example/chat"));
+    assert_eq!(live.pub_date, pc.live_items[0].start_time());
+    assert_eq!(live.categories[0].name, "Sports");
+    assert_eq!(
+        live.categories[0].domain.as_deref(),
+        Some("https://radio.example/topics")
+    );
+    assert_eq!(live.categories[1].name, "Commentary");
+    assert!(live.categories[1].domain.is_none());
+    let source = live.source.as_ref().unwrap();
+    assert_eq!(source.title, "Station");
+    assert_eq!(source.url.to_string(), "https://radio.example/feed");
+    assert_eq!(
+        live.extensions
+            .dublin_core
+            .as_ref()
+            .unwrap()
+            .creator
+            .as_deref(),
+        Some("Host")
+    );
+    assert_eq!(live.podcast().unwrap().txts.len(), 1);
+    assert_eq!(live.podcast().unwrap().txts[0].text.as_ref(), "real");
+    assert_eq!(feed.items[0].podcast().unwrap().txts.len(), 2);
+}
+
+#[test]
+fn itunes_category_indices_are_bounded_and_artwork_is_typed() {
+    let apple = ITunesFeed {
+        categories: ["Arts", "Books", "Science"].map(String::from).to_vec(),
+        subcategory_indices: vec![0, 1, 1, 0, 3, usize::MAX],
+        image: Some("https://radio.example/cover".into()),
+        ..Default::default()
+    };
+    let mut groups = apple.category_groups();
+    assert_eq!(groups.next().unwrap().subcategories, ["Books"]);
+    let science = groups.next().unwrap();
+    assert_eq!(science.name, "Science");
+    assert!(science.subcategories.is_empty());
+    assert!(groups.next().is_none());
+
+    // A gap before a child must preserve it for the next root. The final
+    // out-of-bounds index must never extend the slice past the last name.
+    let later = ITunesFeed {
+        categories: ["Science", "Arts", "Books"].map(String::from).to_vec(),
+        subcategory_indices: vec![2, 3],
+        ..Default::default()
+    };
+    let groups = later.category_groups().take(3).collect::<Vec<_>>();
+    assert_eq!(groups.len(), 2);
+    assert!(groups[0].subcategories.is_empty());
+    assert_eq!(groups[1].subcategories, ["Books"]);
+    let item = ITunes {
+        image: apple.image.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        apple.image_uri().unwrap().to_string(),
+        "https://radio.example/cover"
+    );
+    assert_eq!(item.image_uri(), apple.image_uri());
+}
+
+#[tokio::test]
+async fn podcast_tokens_preserve_unknown_values_and_original_spelling() {
+    let feed = podcast_rss(r#"
+      <p:updateFrequency complete="true" dtstart="2026-03-01T10:00:00+02:00" rrule="FREQ=WEEKLY;INTERVAL=2">Every other week</p:updateFrequency>
+      <p:podping usesPodping="yes"/>
+      <p:txt purpose="applepodcastsverify">ok</p:txt>
+      <p:txt purpose="own &amp; future">   </p:txt>
+      <p:txt purpose="verify">prefix<x:note xmlns:x="urn:x"/>token</p:txt>
+      <p:txt purpose="verify">prefix<x:note xmlns:x="urn:x">wrong</x:note>token</p:txt>
+      <p:liveItem status=" Live " start="missing"><p:txt>skip<p:person/>this</p:txt></p:liveItem>
+      <p:liveItem status="LIVE" start="2026-03-01T10:00:00Z"/>
+      <p:liveItem status="future" start="2026-03-01T10:00:00Z"/>
+      <item><title>One</title>
+        <p:image alt="missing href"/>
+        <p:image xmlns:x="urn:x" x:href="bad" href="https://radio.example/art?a=1&amp;b=2" width="bad" height="100"/>
+        <p:txt purpose="custom">ignore<p:future/>this</p:txt>
+        <p:socialInteract protocol="disabled"/>
+        <p:value type="custom" method="keysend">
+          <p:valueRecipient split="bogus" type="node" address="skip"/>
+          <p:valueRecipient split="1" type="lnaddress" address="host@example.org" fee="true"/>
+        </p:value>
+      </item>"#).await;
+    let Feed::Rss2(rss) = &feed else {
+        panic!("expected RSS")
+    };
+    let pc = rss.extensions.podcast.as_ref().unwrap();
+    let schedule = pc.update_frequency.as_ref().unwrap();
+    assert_eq!(schedule.rrule, Some(PodcastRecurrenceRule::EveryTwoWeeks));
+    assert_eq!(schedule.complete, Some(true));
+    assert_eq!(schedule.start().unwrap().time().unwrap().hour(), 10);
+    assert_eq!(pc.podping, Some(true));
+    assert_eq!(pc.txts.len(), 2);
+    assert_eq!(
+        pc.txts[0].purpose,
+        Some(PodcastTxtPurpose::ApplePodcastsVerify)
+    );
+    assert_eq!(
+        pc.txts[1].purpose.as_ref().unwrap().as_str(),
+        "own & future"
+    );
+    assert_eq!(pc.txts[1].text.as_ref(), "   ");
+    assert_eq!(pc.live_items.len(), 3);
+    for (live, raw) in pc.live_items.iter().zip([" Live ", "LIVE", "future"]) {
+        assert!(matches!(live.status, PodcastLiveStatus::Unknown(_)));
+        assert_eq!(live.status.as_str(), raw);
+        assert!(live.item.podcast().is_none());
+        assert!(live.end_time().is_none());
+    }
+    assert!(pc.live_items[0].start_time().is_none());
+    let item = rss.items[0].podcast().unwrap();
+    assert!(item.txts.is_empty());
+    assert_eq!(item.images.len(), 1);
+    assert_eq!(
+        item.images[0].href.as_ref(),
+        "https://radio.example/art?a=1&b=2"
+    );
+    assert_eq!(item.images[0].width, None);
+    assert_eq!(item.images[0].height, Some(100));
+    assert_eq!(
+        item.social_interacts[0].protocol,
+        PodcastSocialProtocol::Disabled
+    );
+    assert!(item.social_interacts[0].uri.is_none());
+    assert_eq!(item.values[0].type_.as_str(), "custom");
+    let recipients = &item.values[0].recipients;
+    assert_eq!(recipients.len(), 1);
+    assert_eq!(recipients[0].type_, PodcastRecipientType::LightningAddress);
+    assert_eq!(recipients[0].fee, Some(true));
+    let out = serialize(feed.clone()).await.unwrap();
+    let xml = std::str::from_utf8(&out).unwrap();
+    assert!(xml.contains(r#"rrule="FREQ=WEEKLY;INTERVAL=2""#));
+    assert!(xml.contains(r#"complete="true""#));
+    assert!(xml.contains(r#"fee="true""#));
+    assert_eq!(parse_bytes(out).await, feed);
+}
+
+#[tokio::test]
+async fn strict_reader_counts_open_elements_after_a_truncated_item() {
+    let input =
+        br#"<rss version="2.0"><channel><title>Radio</title><link>https://radio.example/</link>
+        <description>News</description><item><title>Episode</title>"#;
+    let stream = FeedStream::new_strict(Cursor::new(input)).await.unwrap();
+    let err = stream.collect().await.expect_err("the item is incomplete");
+    assert!(
+        err.error.message.contains("3 unclosed elements"),
+        "{}",
+        err.error
+    );
 }
