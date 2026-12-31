@@ -9,6 +9,23 @@
 //! (`.itunes()`, `.podcast()`, `.dublin_core()`, `.dublin_core_terms()`,
 //! `.content()`, `.media()`, `.podlove()`). The DCMI relationship shortcut is
 //! available on whole feeds and streaming headers as well as items/entries.
+//!
+//! ## Podcast metadata
+//!
+//! Read the release label from [`PodcastFeed::update_frequency`] and
+//! inspect its optional calendar fields independently. A missing completion
+//! flag differs from an explicit `false`. TXT records, locations and
+//! additional artwork retain their order. Live broadcasts are separate from
+//! regular items and carry their own RSS item fields and extensions.
+//! Both readers finalize the header when the first item or entry starts.
+//! Place channel metadata, including live items, before that point.
+//!
+//! When upgrading exhaustive struct literals for [`PodcastFeed`], [`Podcast`],
+//! [`PodcastLocation`] or [`ITunesFeed`], specify new fields or use
+//! `..Default::default()`. Use `..` for patterns that ignore new fields.
+//! The singular location now holds the first occurrence instead of the last.
+//! See [`PodcastFeed::locations`] for all occurrences and
+//! [`ITunesFeed::category_groups`] for the ordered category hierarchy.
 
 // Per-extension type definitions, organised by namespace.
 pub mod content;
@@ -29,12 +46,17 @@ pub(super) mod write;
 pub use content::Content;
 pub use dublin_core::{DublinCore, DublinCoreFeed};
 pub use dublin_core_terms::{DublinCoreTerms, DublinCoreTermsFeed};
-pub use itunes::{ITunes, ITunesFeed};
+pub use itunes::{ITunes, ITunesCategory, ITunesFeed};
 pub use media::{MediaContent, MediaRss, MediaThumbnail};
 pub use podcast::{
-    Podcast, PodcastAlternateEnclosure, PodcastChapters, PodcastEpisode, PodcastFeed,
-    PodcastFunding, PodcastIntegrity, PodcastLocation, PodcastPerson, PodcastRemoteItem,
-    PodcastSeason, PodcastSoundbite, PodcastSource, PodcastTrailer, PodcastTranscript,
+    Podcast, PodcastAlternateEnclosure, PodcastBlock, PodcastChapters, PodcastChat,
+    PodcastChatProtocol, PodcastContentLink, PodcastEpisode, PodcastFeed, PodcastFunding,
+    PodcastImage, PodcastIntegrity, PodcastLiveItem, PodcastLiveStatus, PodcastLocation,
+    PodcastLocationRel, PodcastPerson, PodcastPodroll, PodcastPublisher, PodcastRecipientType,
+    PodcastRecurrenceRule, PodcastRemoteItem, PodcastSeason, PodcastSocialInteract,
+    PodcastSocialProtocol, PodcastSoundbite, PodcastSource, PodcastTrailer, PodcastTranscript,
+    PodcastTxt, PodcastTxtPurpose, PodcastUpdateFrequency, PodcastValue, PodcastValueMethod,
+    PodcastValueRecipient, PodcastValueTimeSplit, PodcastValueType,
 };
 pub use podlove::{PodloveChapter, PodloveChapters};
 

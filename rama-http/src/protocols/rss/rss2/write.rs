@@ -3,6 +3,7 @@ use quick_xml::{
     Writer,
     events::{BytesEnd, BytesStart, BytesText, Event},
 };
+use std::io::Write;
 
 use super::names::elem;
 use super::read::Rss2Channel;
@@ -22,7 +23,7 @@ use crate::protocols::rss::ser::{
 /// `atom_links`). The header is written before items are known, so the writer
 /// can't gate declarations on what items actually use — declaring up front
 /// keeps the document well-formed for any item the caller goes on to emit.
-pub(in crate::protocols::rss) fn write_rss2_channel_open<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_rss2_channel_open<W: Write>(
     w: &mut Writer<W>,
     channel: &Rss2Channel,
 ) -> Result<(), XmlWriteError> {
@@ -124,7 +125,7 @@ pub(in crate::protocols::rss) fn write_rss2_channel_open<W: std::io::Write>(
 
 /// Write a single `<category>` element (with optional `domain` attribute).
 /// Shared by the channel- and item-level category loops.
-fn write_rss2_category<W: std::io::Write>(
+fn write_rss2_category<W: Write>(
     w: &mut Writer<W>,
     cat: &Rss2Category,
 ) -> Result<(), XmlWriteError> {
@@ -140,7 +141,7 @@ fn write_rss2_category<W: std::io::Write>(
 
 /// Close `</channel></rss>`. Pairs with [`write_rss2_channel_open`] so callers
 /// can interleave items from an external source between the two.
-pub(in crate::protocols::rss) fn write_rss2_channel_close<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_rss2_channel_close<W: Write>(
     w: &mut Writer<W>,
 ) -> Result<(), XmlWriteError> {
     w.write_event(Event::End(BytesEnd::new(elem::CHANNEL)))?;
@@ -148,12 +149,22 @@ pub(in crate::protocols::rss) fn write_rss2_channel_close<W: std::io::Write>(
     Ok(())
 }
 
-pub(in crate::protocols::rss) fn write_rss2_item<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_rss2_item<W: Write>(
     w: &mut Writer<W>,
     item: &Rss2Item,
 ) -> Result<(), XmlWriteError> {
     w.write_event(Event::Start(BytesStart::new(elem::ITEM)))?;
 
+    write_rss2_item_fields(w, item)?;
+    w.write_event(Event::End(BytesEnd::new(elem::ITEM)))?;
+    Ok(())
+}
+
+/// A live stream contains the same RSS fields under its own wrapper.
+pub(in crate::protocols::rss) fn write_rss2_item_fields<W: Write>(
+    w: &mut Writer<W>,
+    item: &Rss2Item,
+) -> Result<(), XmlWriteError> {
     write_opt_text_elem(w, elem::TITLE, item.title.as_deref())?;
     if let Some(link) = &item.link {
         write_text_elem(w, elem::LINK, &link.to_string())?;
@@ -231,7 +242,6 @@ pub(in crate::protocols::rss) fn write_rss2_item<W: std::io::Write>(
         ext_write::write_podlove_chapters(w, chapters)?;
     }
 
-    w.write_event(Event::End(BytesEnd::new(elem::ITEM)))?;
     Ok(())
 }
 

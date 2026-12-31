@@ -27,8 +27,8 @@ use crate::protocols::rss::feed_ext::names::attr;
 use crate::protocols::rss::feed_ext::parse::{FeedExtAcc, ItemExtAcc, Ns, classify_ns};
 use crate::protocols::rss::feed_ext::{DublinCoreTermsFeed, FeedExtensions};
 use crate::protocols::rss::parse_util::{
-    atom_category_from_attrs, atom_link_from_attrs, attr_uri_reference, attr_value,
-    end_event_parts, make_atom_text, parse_rfc3339_lax, parse_uri, parse_uri_reference,
+    OpenElements, Parent, atom_category_from_attrs, atom_link_from_attrs, attr_uri_reference,
+    attr_value, end_event_parts, make_atom_text, parse_rfc3339_lax, parse_uri, parse_uri_reference,
     push_general_ref, push_text,
 };
 
@@ -262,7 +262,7 @@ struct AtomReader<R> {
     strict: bool,
 
     text_buf: String,
-    depth: i32,
+    elements: OpenElements,
     saw_root: bool,
     feed_id_set: bool,
     feed_updated_parsed: bool,
@@ -323,7 +323,7 @@ where
             buf: Vec::with_capacity(4096),
             strict,
             text_buf: String::new(),
-            depth: 0,
+            elements: OpenElements::default(),
             saw_root: false,
             feed_id_set: false,
             feed_updated_parsed: false,
@@ -413,8 +413,8 @@ where
     /// Start and Empty arms of [`Self::step`]; the `in_person` boolean is
     /// inlined at the call sites (a method call would borrow `self` as a
     /// unit and clash with the `self.buf` borrow held by the current event).
-    fn person_child_is_valid(local: &str) -> bool {
-        matches!(local, elem::NAME | elem::URI | elem::EMAIL)
+    fn person_child_is_valid(ns: Ns, local: &str) -> bool {
+        ns == Ns::Atom && matches!(local, elem::NAME | elem::URI | elem::EMAIL)
     }
 
     async fn step(&mut self) -> Result<Action, FeedParseError> {
@@ -432,51 +432,38 @@ where
 
         match ev {
             Event::Start(e) => {
-                self.depth += 1;
                 let ns = classify_ns(&rr);
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
-                self.text_buf.clear();
-
-                // Person-construct containment: any non-{name,uri,email}
-                // child of an <author>/<contributor> must not mutate the
-                // enclosing entry/feed state (link/category/content/typed
-                // text/etc.) Strict mode rejects; lenient mode swallows.
-                // For type="xhtml" typed-text we still consume the inner
-                // subtree so the parser depth stays in sync.
-                // (Inline the four-bool check rather than calling
-                // `self.in_person()` — the latter would borrow `self` as
-                // a unit and clash with the `self.buf` borrow held by `ev`.
-                // Reading individual bool fields is a split borrow.)
+                let parent = self.elements.open(ns, local);
+                if parent == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
+                // An invalid person child must not start an extension or
+                // dispatch any of its descendants to the surrounding feed.
                 let in_person = self.in_author
                     || self.in_feed_author
                     || self.in_contributor
                     || self.in_feed_contributor;
-                if in_person && !Self::person_child_is_valid(local) {
+                if in_person && !Self::person_child_is_valid(ns, local) {
                     if self.strict {
                         return Err(FeedParseError::new(format!(
                             "Atom person element may only contain <name>/<uri>/<email>, \
                              found <{local}>"
                         )));
                     }
-                    if matches!(
-                        local,
-                        elem::TITLE | elem::SUMMARY | elem::CONTENT | elem::RIGHTS | elem::SUBTITLE
-                    ) && attr_value(&e, attr::TYPE).as_deref() == Some("xhtml")
-                    {
-                        drop(e);
-                        let _ =
-                            capture_xhtml_subtree_async(&mut self.nsr, &mut self.buf, self.strict)
-                                .await?;
-                        self.depth -= 1;
-                    }
+                    self.elements.ignore_current();
                     return Ok(Action::Continue);
                 }
+                if self.elements.parent() == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
+                self.text_buf.clear();
 
                 let consumed = if self.in_entry {
-                    self.entry_acc.on_start(ns, local, &e)
+                    self.entry_acc.on_start(ns, local, &e, parent)
                 } else {
-                    self.feed_acc.on_start(ns, local, &e)
+                    self.feed_acc.on_start(ns, local, &e, parent)
                 };
                 if consumed {
                     return Ok(Action::Continue);
@@ -500,13 +487,13 @@ where
                             if self.strict {
                                 return Err(FeedParseError::new(format!(
                                     "Atom: nested or re-opened <entry> at depth {}",
-                                    self.depth,
+                                    self.elements.depth(),
                                 )));
                             }
                             tracing::debug!(
                                 "atom: nested or re-opened <entry> at depth {} — \
                                  partial outer entry discarded",
-                                self.depth,
+                                self.elements.depth(),
                             );
                         }
                         self.in_entry = true;
@@ -618,13 +605,17 @@ where
                 let ns = classify_ns(&rr);
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
+                let parent = self.elements.parent();
+                if parent == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
 
                 // Same person-construct containment as for Start events.
                 let in_person = self.in_author
                     || self.in_feed_author
                     || self.in_contributor
                     || self.in_feed_contributor;
-                if in_person && !Self::person_child_is_valid(local) {
+                if in_person && !Self::person_child_is_valid(ns, local) {
                     if self.strict {
                         return Err(FeedParseError::new(format!(
                             "Atom person element may only contain <name>/<uri>/<email>, \
@@ -635,9 +626,9 @@ where
                 }
 
                 let consumed = if self.in_entry {
-                    self.entry_acc.on_empty(ns, local, &e)
+                    self.entry_acc.on_empty(ns, local, &e, parent)
                 } else {
-                    self.feed_acc.on_empty(ns, local, &e)
+                    self.feed_acc.on_empty(ns, local, &e, parent)
                 };
                 if consumed || ns != Ns::Atom {
                     return Ok(Action::Continue);
@@ -675,32 +666,43 @@ where
                 Ok(Action::Continue)
             }
             Event::Text(e) => {
-                push_text(&mut self.text_buf, &e);
+                if self.elements.parent() != Parent::Ignored {
+                    push_text(&mut self.text_buf, &e);
+                }
                 Ok(Action::Continue)
             }
             // quick-xml 0.40 surfaces entity references as standalone events
             // rather than expanding them inside `Text`; resolve and accumulate
             // them so `&amp;` etc. survive into the captured text.
             Event::GeneralRef(e) => {
+                let before = self.text_buf.len();
                 push_general_ref(&mut self.text_buf, &e, self.strict)?;
+                if self.elements.parent() == Parent::Ignored {
+                    self.text_buf.truncate(before);
+                }
                 Ok(Action::Continue)
             }
             Event::CData(e) => {
-                self.text_buf.push_str(e.as_ref());
+                if self.elements.parent() != Parent::Ignored {
+                    self.text_buf.push_str(e.as_ref());
+                }
                 Ok(Action::Continue)
             }
             Event::End(e) => {
-                self.depth -= 1;
+                let closed = self.elements.close();
+                if closed == Parent::Ignored {
+                    return Ok(Action::Continue);
+                }
                 let ns = classify_ns(&rr);
                 let mut name = [0u8; 64];
-                let (local, text) = end_event_parts(e, &mut name, &mut self.text_buf);
+                let (local, text) = end_event_parts(e, ns, &mut name, &mut self.text_buf);
                 self.handle_end(ns, local, text)
             }
             Event::Eof => {
-                if self.strict && self.depth > 0 {
+                if self.strict && self.elements.depth() > 0 {
                     return Err(FeedParseError::new(format!(
                         "truncated Atom document ({} unclosed elements at EOF)",
-                        self.depth
+                        self.elements.depth()
                     )));
                 }
                 Ok(Action::Eof)
@@ -721,7 +723,7 @@ where
         if t == "xhtml" {
             let xml =
                 capture_xhtml_subtree_async(&mut self.nsr, &mut self.buf, self.strict).await?;
-            self.depth -= 1;
+            self.elements.close();
             // Children of `<atom:source>` belong to the source, not the
             // enclosing entry. The text/html path is intercepted by the
             // source branch in `handle_end`, but the xhtml path bypasses
@@ -811,7 +813,7 @@ where
         // outermost </source>. Inner sources (malformed nesting) just
         // decrement the depth — neither their children nor their close
         // touch the outer source's accumulated state.
-        if self.source_depth > 0 && ns == Ns::Atom {
+        if self.source_depth > 0 && ns == Ns::Atom && !self.entry_acc.in_podcast() {
             if local == elem::SOURCE {
                 self.source_depth -= 1;
                 if self.source_depth == 0 {

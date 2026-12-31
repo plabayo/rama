@@ -94,9 +94,14 @@ pub use stream::{AtomStreamWriter, FeedStream, FeedStreamWriter, Rss2StreamWrite
 
 pub use feed_ext::{
     Content, DublinCore, DublinCoreFeed, DublinCoreTerms, DublinCoreTermsFeed, FeedExtensions,
-    ITunes, ITunesFeed, ItemExtensions, MediaContent, MediaRss, MediaThumbnail, Podcast,
-    PodcastAlternateEnclosure, PodcastChapters, PodcastEpisode, PodcastFeed, PodcastFunding,
-    PodcastIntegrity, PodcastLocation, PodcastPerson, PodcastRemoteItem, PodcastSeason,
-    PodcastSoundbite, PodcastSource, PodcastTrailer, PodcastTranscript, PodloveChapter,
+    ITunes, ITunesCategory, ITunesFeed, ItemExtensions, MediaContent, MediaRss, MediaThumbnail,
+    Podcast, PodcastAlternateEnclosure, PodcastBlock, PodcastChapters, PodcastChat,
+    PodcastChatProtocol, PodcastContentLink, PodcastEpisode, PodcastFeed, PodcastFunding,
+    PodcastImage, PodcastIntegrity, PodcastLiveItem, PodcastLiveStatus, PodcastLocation,
+    PodcastLocationRel, PodcastPerson, PodcastPodroll, PodcastPublisher, PodcastRecipientType,
+    PodcastRecurrenceRule, PodcastRemoteItem, PodcastSeason, PodcastSocialInteract,
+    PodcastSocialProtocol, PodcastSoundbite, PodcastSource, PodcastTrailer, PodcastTranscript,
+    PodcastTxt, PodcastTxtPurpose, PodcastUpdateFrequency, PodcastValue, PodcastValueMethod,
+    PodcastValueRecipient, PodcastValueTimeSplit, PodcastValueType, PodloveChapter,
     PodloveChapters,
 };

@@ -13,18 +13,25 @@
 //! `xmlns:pod="https://podcastindex.org/namespace/1.0"` and writing
 //! `<pod:person>` is parsed identically to `<podcast:person>`).
 
-use quick_xml::name::ResolveResult;
+mod podcast_fields;
 
-use super::names::{attr, content, dc, dcterms, itunes, media, podcast, psc};
+use crate::protocols::rss::ns;
+use podcast_fields::{PodcastAcc, Target};
+use quick_xml::name::ResolveResult;
+use std::time::Duration;
+
+use super::names::{attr, content, dc, dcterms, itunes, media, psc};
 use super::podlove::{PodloveChapter, parse_start as parse_psc_start};
 use super::{
     Content, DublinCore, DublinCoreFeed, DublinCoreTerms, DublinCoreTermsFeed, FeedExtensions,
     ITunes, ITunesFeed, ItemExtensions, MediaContent, MediaRss, MediaThumbnail, Podcast,
-    PodcastAlternateEnclosure, PodcastChapters, PodcastEpisode, PodcastFeed, PodcastFunding,
-    PodcastIntegrity, PodcastLocation, PodcastPerson, PodcastRemoteItem, PodcastSeason,
-    PodcastSoundbite, PodcastSource, PodcastTrailer, PodcastTranscript, PodloveChapters,
+    PodcastAlternateEnclosure, PodcastFeed, PodcastFunding, PodcastIntegrity, PodcastLocation,
+    PodcastPerson, PodcastRemoteItem, PodcastSoundbite, PodcastSource, PodcastTrailer,
+    PodcastTranscript, PodloveChapters,
 };
-use crate::protocols::rss::parse_util::{Attrs, attr_value, parse_rss2_date};
+use crate::protocols::rss::parse_util::{
+    Attrs, Parent, attr_as, attr_text, attr_value, parse_rss2_date,
+};
 
 /// Recognised XML namespaces. Anything outside this set is treated as unknown
 /// and ignored by the accumulators.
@@ -58,7 +65,6 @@ pub(in crate::protocols::rss) enum Ns {
 /// the document uses is irrelevant. URIs come from [`super::ns`] so the writer
 /// and parser never disagree on a single byte.
 pub(in crate::protocols::rss) fn classify_ns(rr: &ResolveResult<'_>) -> Ns {
-    use crate::protocols::rss::ns;
     const ATOM: &str = ns::ATOM_NS;
     const ITUNES: &str = ns::ITUNES_NS;
     const PODCAST: &str = ns::PODCAST_NS;
@@ -73,7 +79,7 @@ pub(in crate::protocols::rss) fn classify_ns(rr: &ResolveResult<'_>) -> Ns {
         ResolveResult::Bound(n) => match n.0 {
             ATOM => Ns::Atom,
             ITUNES => Ns::ITunes,
-            PODCAST => Ns::Podcast,
+            PODCAST | ns::PODCAST_NS_ALIAS => Ns::Podcast,
             DC => Ns::Dc,
             DCTERMS => Ns::DcTerms,
             MEDIA => Ns::Media,
@@ -97,7 +103,7 @@ fn media_content_from_attrs(e: &Attrs<'_>) -> MediaContent {
         // Media RSS spec calls for integer seconds but some publishers
         // emit decimals (e.g. "42.5"). Accept both — float input is
         // truncated to whole seconds, matching what the writer emits.
-        duration: attr_value(e, attr::DURATION)
+        duration: attr_text(e, attr::DURATION)
             .and_then(|v| {
                 v.parse::<u64>().ok().or_else(|| {
                     v.parse::<f64>()
@@ -106,11 +112,11 @@ fn media_content_from_attrs(e: &Attrs<'_>) -> MediaContent {
                         .map(|n| n as u64)
                 })
             })
-            .map(std::time::Duration::from_secs),
-        width: attr_value(e, attr::WIDTH).and_then(|v| v.parse().ok()),
-        height: attr_value(e, attr::HEIGHT).and_then(|v| v.parse().ok()),
-        file_size: attr_value(e, attr::FILE_SIZE).and_then(|v| v.parse().ok()),
-        bitrate: attr_value(e, attr::BITRATE).and_then(|v| v.parse().ok()),
+            .map(Duration::from_secs),
+        width: attr_text(e, attr::WIDTH).and_then(|v| v.parse().ok()),
+        height: attr_text(e, attr::HEIGHT).and_then(|v| v.parse().ok()),
+        file_size: attr_text(e, attr::FILE_SIZE).and_then(|v| v.parse().ok()),
+        bitrate: attr_text(e, attr::BITRATE).and_then(|v| v.parse().ok()),
         title: None,
         description: None,
     }
@@ -119,8 +125,8 @@ fn media_content_from_attrs(e: &Attrs<'_>) -> MediaContent {
 fn media_thumbnail_from_attrs(e: &Attrs<'_>) -> MediaThumbnail {
     MediaThumbnail {
         url: attr_value(e, attr::URL).unwrap_or_default(),
-        width: attr_value(e, attr::WIDTH).and_then(|v| v.parse().ok()),
-        height: attr_value(e, attr::HEIGHT).and_then(|v| v.parse().ok()),
+        width: attr_text(e, attr::WIDTH).and_then(|v| v.parse().ok()),
+        height: attr_text(e, attr::HEIGHT).and_then(|v| v.parse().ok()),
     }
 }
 
@@ -139,6 +145,8 @@ fn podcast_location_from_attrs(e: &Attrs<'_>) -> PodcastLocation {
         name: String::new(),
         geo: attr_value(e, attr::GEO),
         osm: attr_value(e, attr::OSM),
+        rel: attr_as(e, attr::REL),
+        country: attr_as(e, attr::COUNTRY),
     }
 }
 
@@ -153,10 +161,10 @@ fn podcast_trailer_from_attrs(e: &Attrs<'_>) -> PodcastTrailer {
     PodcastTrailer {
         title: String::new(),
         url: attr_value(e, attr::URL).unwrap_or_default(),
-        pub_date: attr_value(e, attr::PUB_DATE).and_then(|v| parse_rss2_date(&v)),
-        length: attr_value(e, attr::LENGTH).and_then(|v| v.parse().ok()),
+        pub_date: attr_text(e, attr::PUB_DATE).and_then(|v| parse_rss2_date(&v)),
+        length: attr_text(e, attr::LENGTH).and_then(|v| v.parse().ok()),
         type_: attr_value(e, attr::TYPE),
-        season: attr_value(e, attr::SEASON).and_then(|v| v.parse().ok()),
+        season: attr_text(e, attr::SEASON).and_then(|v| v.parse().ok()),
     }
 }
 
@@ -164,10 +172,10 @@ fn podcast_trailer_from_attrs(e: &Attrs<'_>) -> PodcastTrailer {
 /// Rejects non-finite (NaN/+Inf/-Inf) and negative values — most podcast
 /// clients refuse such timestamps and some crash on them. Returns
 /// [`Duration::ZERO`] when the attribute is absent or unparseable.
-fn duration_attr(e: &Attrs<'_>, name: &str) -> std::time::Duration {
-    attr_value(e, name)
+fn duration_attr(e: &Attrs<'_>, name: &str) -> Duration {
+    attr_text(e, name)
         .and_then(|v| v.parse::<f64>().ok())
-        .and_then(|v| std::time::Duration::try_from_secs_f64(v).ok())
+        .and_then(|v| Duration::try_from_secs_f64(v).ok())
         .unwrap_or_default()
 }
 
@@ -191,16 +199,16 @@ fn podcast_transcript_from_attrs(e: &Attrs<'_>) -> PodcastTranscript {
 fn podcast_alternate_enclosure_from_attrs(e: &Attrs<'_>) -> PodcastAlternateEnclosure {
     PodcastAlternateEnclosure {
         type_: attr_value(e, attr::TYPE).unwrap_or_default(),
-        length: attr_value(e, attr::LENGTH).and_then(|v| v.parse().ok()),
-        bitrate: attr_value(e, attr::BITRATE)
+        length: attr_text(e, attr::LENGTH).and_then(|v| v.parse().ok()),
+        bitrate: attr_text(e, attr::BITRATE)
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0),
-        height: attr_value(e, attr::HEIGHT).and_then(|v| v.parse().ok()),
+        height: attr_text(e, attr::HEIGHT).and_then(|v| v.parse().ok()),
         lang: attr_value(e, attr::LANG),
         title: attr_value(e, attr::TITLE),
         rel: attr_value(e, attr::REL),
         codecs: attr_value(e, attr::CODECS),
-        default: attr_value(e, attr::DEFAULT).is_some_and(|v| is_truthy(&v)),
+        default: attr_text(e, attr::DEFAULT).is_some_and(|v| is_truthy(&v)),
         sources: Vec::new(),
         integrity: None,
     }
@@ -236,7 +244,6 @@ fn podcast_remote_item_from_attrs(e: &Attrs<'_>) -> PodcastRemoteItem {
 macro_rules! impl_set_dc {
     ($name:ident, $t:ty) => {
         fn $name(d: &mut $t, has: &mut bool, local: &str, text: String) {
-            *has = true;
             match local {
                 dc::TITLE => d.title = Some(text),
                 dc::CREATOR => d.creator = Some(text),
@@ -253,8 +260,9 @@ macro_rules! impl_set_dc {
                 dc::RELATION => d.relation = Some(text),
                 dc::COVERAGE => d.coverage = Some(text),
                 dc::RIGHTS => d.rights = Some(text),
-                _ => *has = false,
+                _ => return,
             }
+            *has = true;
         }
     };
 }
@@ -310,8 +318,8 @@ pub(in crate::protocols::rss) struct ItemExtAcc {
     has_dc_terms: bool,
     media: MediaRss,
     has_media: bool,
-    podcast: Podcast,
-    has_podcast: bool,
+    podcast: Option<Box<Podcast>>,
+    podcast_acc: PodcastAcc,
     content: Option<Content>,
     /// Stack of `<media:content>` elements currently open. The topmost entry
     /// receives nested `<media:title>`/`<media:description>` children; on its
@@ -319,12 +327,6 @@ pub(in crate::protocols::rss) struct ItemExtAcc {
     /// single slot) is required so a nested `<media:content>` doesn't silently
     /// overwrite its parent.
     pending_media: Vec<MediaContent>,
-    pending_person: Option<PodcastPerson>,
-    pending_location: Option<PodcastLocation>,
-    pending_soundbite: Option<PodcastSoundbite>,
-    pending_season: Option<PodcastSeason>,
-    pending_episode: Option<PodcastEpisode>,
-    pending_alternate_enclosure: Option<PodcastAlternateEnclosure>,
     /// Open `<psc:chapters>` block accumulating its `<psc:chapter>` children.
     /// Finalised into `podlove` on the matching End event.
     pending_psc: Option<PodloveChapters>,
@@ -332,6 +334,10 @@ pub(in crate::protocols::rss) struct ItemExtAcc {
 }
 
 impl ItemExtAcc {
+    pub(in crate::protocols::rss) fn in_podcast(&self) -> bool {
+        self.podcast_acc.active()
+    }
+
     /// Record an `<itunes:image href="…">` from either its start or
     /// self-closing form.
     fn set_itunes_image(&mut self, e: &Attrs<'_>) {
@@ -347,49 +353,17 @@ impl ItemExtAcc {
         ns: Ns,
         local: &str,
         e: &Attrs<'_>,
+        parent: Parent,
     ) -> bool {
+        if ns == Ns::Podcast || self.podcast_acc.active() {
+            self.podcast_acc
+                .open(ns, local, e, false, parent, Target::Item(&mut self.podcast));
+            return true;
+        }
         match (ns, local) {
             (Ns::ITunes, itunes::IMAGE) => self.set_itunes_image(e),
             (Ns::Media, media::CONTENT) => {
                 self.pending_media.push(media_content_from_attrs(e));
-            }
-            (Ns::Podcast, podcast::PERSON) => {
-                self.pending_person = Some(podcast_person_from_attrs(e))
-            }
-            (Ns::Podcast, podcast::LOCATION) => {
-                self.pending_location = Some(podcast_location_from_attrs(e))
-            }
-            (Ns::Podcast, podcast::SOUNDBITE) => {
-                self.pending_soundbite = Some(podcast_soundbite_from_attrs(e));
-            }
-            (Ns::Podcast, podcast::ALTERNATE_ENCLOSURE) => {
-                self.pending_alternate_enclosure = Some(podcast_alternate_enclosure_from_attrs(e));
-            }
-            (Ns::Podcast, podcast::SOURCE) => {
-                let Some(alt) = self.pending_alternate_enclosure.as_mut() else {
-                    return false;
-                };
-                if let Some(source) = podcast_source_from_attrs(e) {
-                    alt.sources.push(source);
-                }
-            }
-            (Ns::Podcast, podcast::INTEGRITY) => {
-                let Some(alt) = self.pending_alternate_enclosure.as_mut() else {
-                    return false;
-                };
-                alt.integrity = Some(podcast_integrity_from_attrs(e));
-            }
-            (Ns::Podcast, podcast::SEASON) => {
-                self.pending_season = Some(PodcastSeason {
-                    number: 0,
-                    name: attr_value(e, attr::NAME),
-                });
-            }
-            (Ns::Podcast, podcast::EPISODE) => {
-                self.pending_episode = Some(PodcastEpisode {
-                    number: 0.0,
-                    display: attr_value(e, attr::DISPLAY),
-                });
             }
             (Ns::Psc, psc::CHAPTERS) => {
                 // Spec default for version is "1.2" if the attribute is absent.
@@ -410,7 +384,13 @@ impl ItemExtAcc {
         ns: Ns,
         local: &str,
         e: &Attrs<'_>,
+        parent: Parent,
     ) -> bool {
+        if ns == Ns::Podcast || self.podcast_acc.active() {
+            self.podcast_acc
+                .open(ns, local, e, true, parent, Target::Item(&mut self.podcast));
+            return true;
+        }
         match (ns, local) {
             (Ns::ITunes, itunes::IMAGE) => self.set_itunes_image(e),
             (Ns::Media, media::CONTENT) => {
@@ -420,73 +400,6 @@ impl ItemExtAcc {
             (Ns::Media, media::THUMBNAIL) => {
                 self.media.thumbnail = Some(media_thumbnail_from_attrs(e));
                 self.has_media = true;
-            }
-            (Ns::Podcast, podcast::TRANSCRIPT) => {
-                self.podcast
-                    .transcripts
-                    .push(podcast_transcript_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::ALTERNATE_ENCLOSURE) => {
-                self.podcast
-                    .alternate_enclosures
-                    .push(podcast_alternate_enclosure_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::SOURCE) => {
-                let Some(alt) = self.pending_alternate_enclosure.as_mut() else {
-                    return false;
-                };
-                if let Some(source) = podcast_source_from_attrs(e) {
-                    alt.sources.push(source);
-                }
-            }
-            (Ns::Podcast, podcast::INTEGRITY) => {
-                let Some(alt) = self.pending_alternate_enclosure.as_mut() else {
-                    return false;
-                };
-                alt.integrity = Some(podcast_integrity_from_attrs(e));
-            }
-            (Ns::Podcast, podcast::CHAPTERS) => {
-                self.podcast.chapters = Some(PodcastChapters {
-                    url: attr_value(e, attr::URL).unwrap_or_default(),
-                    type_: attr_value(e, attr::TYPE).unwrap_or_default(),
-                });
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::PERSON) => {
-                self.podcast.persons.push(podcast_person_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::LOCATION) => {
-                self.podcast.location = Some(podcast_location_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::SOUNDBITE) => {
-                self.podcast
-                    .soundbites
-                    .push(podcast_soundbite_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::SEASON) => {
-                self.podcast.season = Some(PodcastSeason {
-                    number: 0,
-                    name: attr_value(e, attr::NAME),
-                });
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::EPISODE) => {
-                self.podcast.episode = Some(PodcastEpisode {
-                    number: 0.0,
-                    display: attr_value(e, attr::DISPLAY),
-                });
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::REMOTE_ITEM) => {
-                self.podcast
-                    .remote_items
-                    .push(podcast_remote_item_from_attrs(e));
-                self.has_podcast = true;
             }
             (Ns::Psc, psc::CHAPTER) => {
                 // <psc:chapter> only makes sense inside a <psc:chapters>
@@ -517,6 +430,11 @@ impl ItemExtAcc {
         local: &str,
         text: String,
     ) -> Option<String> {
+        if self.podcast_acc.active() {
+            self.podcast_acc
+                .end(ns, local, text, Target::Item(&mut self.podcast));
+            return None;
+        }
         match (ns, local) {
             // iTunes item text elements
             (Ns::ITunes, itunes::TITLE) => self.itunes.title = Some(text),
@@ -573,64 +491,6 @@ impl ItemExtAcc {
                 self.has_media = true;
                 return None;
             }
-            // Podcast 2.0 item-level pending finalizers
-            (Ns::Podcast, podcast::PERSON) => {
-                if let Some(mut p) = self.pending_person.take() {
-                    p.name = text;
-                    self.podcast.persons.push(p);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::LOCATION) => {
-                if let Some(mut l) = self.pending_location.take() {
-                    l.name = text;
-                    self.podcast.location = Some(l);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::SOUNDBITE) => {
-                if let Some(mut s) = self.pending_soundbite.take() {
-                    if !text.is_empty() {
-                        s.title = Some(text);
-                    }
-                    self.podcast.soundbites.push(s);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::SEASON) => {
-                if let Some(mut s) = self.pending_season.take() {
-                    s.number = text.trim().parse().unwrap_or(0);
-                    self.podcast.season = Some(s);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::EPISODE) => {
-                if let Some(mut ep) = self.pending_episode.take() {
-                    ep.number = text
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(0.0);
-                    self.podcast.episode = Some(ep);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::ALTERNATE_ENCLOSURE) => {
-                if let Some(alt) = self.pending_alternate_enclosure.take() {
-                    self.podcast.alternate_enclosures.push(alt);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::SOURCE | podcast::INTEGRITY) => {
-                return None;
-            }
             // Dublin Core (any field)
             (Ns::Dc, field) => {
                 set_dc_item(&mut self.dc, &mut self.has_dc, field, text);
@@ -656,7 +516,7 @@ impl ItemExtAcc {
     pub(in crate::protocols::rss) fn finish(self) -> ItemExtensions {
         ItemExtensions {
             itunes: self.has_itunes.then(|| Box::new(self.itunes)),
-            podcast: self.has_podcast.then(|| Box::new(self.podcast)),
+            podcast: self.podcast,
             dublin_core: self.has_dc.then(|| Box::new(self.dc)),
             dublin_core_terms: self.has_dc_terms.then(|| Box::new(self.dc_terms)),
             content: self.content.map(Box::new),
@@ -675,17 +535,35 @@ pub(in crate::protocols::rss) struct FeedExtAcc {
     has_dc: bool,
     dc_terms: DublinCoreTermsFeed,
     has_dc_terms: bool,
-    podcast: PodcastFeed,
-    has_podcast: bool,
+    podcast: Option<Box<PodcastFeed>>,
+    podcast_acc: PodcastAcc,
     in_itunes_owner: bool,
-    pending_locked_owner: Option<String>,
-    pending_person: Option<PodcastPerson>,
-    pending_location: Option<PodcastLocation>,
-    pending_funding: Option<PodcastFunding>,
-    pending_trailer: Option<PodcastTrailer>,
+    category_has_parent: bool,
 }
 
 impl FeedExtAcc {
+    fn category(&mut self, e: &Attrs<'_>, parent: Parent) {
+        if !matches!(
+            parent,
+            Parent::Channel | Parent::AtomFeed | Parent::Category
+        ) {
+            return;
+        }
+        let name = attr_value(e, attr::TEXT);
+        if matches!(parent, Parent::Channel | Parent::AtomFeed) {
+            self.category_has_parent = name.is_some();
+        }
+        if let Some(name) = name {
+            if parent == Parent::Category && self.category_has_parent {
+                self.itunes
+                    .subcategory_indices
+                    .push(self.itunes.categories.len());
+            }
+            self.itunes.categories.push(name);
+            self.has_itunes = true;
+        }
+    }
+
     /// Record an `<itunes:image href="…">` from either its start or
     /// self-closing form.
     fn set_itunes_image(&mut self, e: &Attrs<'_>) {
@@ -700,44 +578,21 @@ impl FeedExtAcc {
         ns: Ns,
         local: &str,
         e: &Attrs<'_>,
+        parent: Parent,
     ) -> bool {
+        if ns == Ns::Podcast || self.podcast_acc.active() {
+            self.podcast_acc
+                .open(ns, local, e, false, parent, Target::Feed(&mut self.podcast));
+            return true;
+        }
         match (ns, local) {
             (Ns::ITunes, itunes::IMAGE) => self.set_itunes_image(e),
             (Ns::ITunes, itunes::CATEGORY) => {
-                // Apple's canonical shape nests subcategories inside their
-                // parent: `<itunes:category text="Technology">
-                //   <itunes:category text="Software How-To"/>
-                // </itunes:category>`. The parent's Start event carries the
-                // parent name on the `text` attribute, which the self-closing
-                // arm (in `on_empty`) would never see. Both forms flatten to
-                // the same `categories` Vec; the writer emits them as flat
-                // siblings.
-                if let Some(v) = attr_value(e, attr::TEXT) {
-                    self.itunes.categories.push(v);
-                    self.has_itunes = true;
-                }
+                self.category(e, parent);
             }
             (Ns::ITunes, itunes::OWNER) => {
                 self.in_itunes_owner = true;
                 self.has_itunes = true;
-            }
-            (Ns::Podcast, podcast::PERSON) => {
-                self.pending_person = Some(podcast_person_from_attrs(e))
-            }
-            (Ns::Podcast, podcast::LOCATION) => {
-                self.pending_location = Some(podcast_location_from_attrs(e))
-            }
-            (Ns::Podcast, podcast::FUNDING) => {
-                self.pending_funding = Some(podcast_funding_from_attrs(e))
-            }
-            (Ns::Podcast, podcast::TRAILER) => {
-                self.pending_trailer = Some(podcast_trailer_from_attrs(e))
-            }
-            (Ns::Podcast, podcast::LOCKED) => {
-                // `<podcast:locked owner="...">yes|no</podcast:locked>` — the
-                // owner attribute lives only on the Start; capture it now and
-                // finalise on End alongside the truthy text content.
-                self.pending_locked_owner = attr_value(e, attr::OWNER);
             }
             _ => return false,
         }
@@ -749,37 +604,16 @@ impl FeedExtAcc {
         ns: Ns,
         local: &str,
         e: &Attrs<'_>,
+        parent: Parent,
     ) -> bool {
+        if ns == Ns::Podcast || self.podcast_acc.active() {
+            self.podcast_acc
+                .open(ns, local, e, true, parent, Target::Feed(&mut self.podcast));
+            return true;
+        }
         match (ns, local) {
             (Ns::ITunes, itunes::IMAGE) => self.set_itunes_image(e),
-            (Ns::ITunes, itunes::CATEGORY) => {
-                if let Some(v) = attr_value(e, attr::TEXT) {
-                    self.itunes.categories.push(v);
-                    self.has_itunes = true;
-                }
-            }
-            (Ns::Podcast, podcast::REMOTE_ITEM) => {
-                self.podcast
-                    .remote_items
-                    .push(podcast_remote_item_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::PERSON) => {
-                self.podcast.persons.push(podcast_person_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::LOCATION) => {
-                self.podcast.location = Some(podcast_location_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::FUNDING) => {
-                self.podcast.fundings.push(podcast_funding_from_attrs(e));
-                self.has_podcast = true;
-            }
-            (Ns::Podcast, podcast::TRAILER) => {
-                self.podcast.trailers.push(podcast_trailer_from_attrs(e));
-                self.has_podcast = true;
-            }
+            (Ns::ITunes, itunes::CATEGORY) => self.category(e, parent),
             _ => return false,
         }
         true
@@ -791,7 +625,15 @@ impl FeedExtAcc {
         local: &str,
         text: String,
     ) -> Option<String> {
+        if self.podcast_acc.active() {
+            self.podcast_acc
+                .end(ns, local, text, Target::Feed(&mut self.podcast));
+            return None;
+        }
         match (ns, local) {
+            (Ns::ITunes, itunes::CATEGORY) => {
+                return None;
+            }
             // iTunes feed text elements
             (Ns::ITunes, itunes::AUTHOR) => self.itunes.author = Some(text),
             (Ns::ITunes, itunes::TITLE) => self.itunes.title = Some(text),
@@ -810,62 +652,6 @@ impl FeedExtAcc {
             }
             (Ns::ITunes, itunes::OWNER) => {
                 self.in_itunes_owner = false;
-                return None;
-            }
-            // Podcast 2.0 feed text elements + pending finalizers
-            (Ns::Podcast, podcast::GUID) => {
-                self.podcast.guid = Some(text);
-                self.has_podcast = true;
-                return None;
-            }
-            (Ns::Podcast, podcast::LOCKED) => {
-                self.podcast.locked = Some(is_truthy(&text));
-                self.podcast.locked_owner = self.pending_locked_owner.take();
-                self.has_podcast = true;
-                return None;
-            }
-            (Ns::Podcast, podcast::MEDIUM) => {
-                self.podcast.medium = Some(text);
-                self.has_podcast = true;
-                return None;
-            }
-            (Ns::Podcast, podcast::LICENSE) => {
-                self.podcast.license = Some(text);
-                self.has_podcast = true;
-                return None;
-            }
-            (Ns::Podcast, podcast::PERSON) => {
-                if let Some(mut p) = self.pending_person.take() {
-                    p.name = text;
-                    self.podcast.persons.push(p);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::LOCATION) => {
-                if let Some(mut l) = self.pending_location.take() {
-                    l.name = text;
-                    self.podcast.location = Some(l);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::FUNDING) => {
-                if let Some(mut f) = self.pending_funding.take() {
-                    if !text.is_empty() {
-                        f.title = Some(text);
-                    }
-                    self.podcast.fundings.push(f);
-                    self.has_podcast = true;
-                }
-                return None;
-            }
-            (Ns::Podcast, podcast::TRAILER) => {
-                if let Some(mut t) = self.pending_trailer.take() {
-                    t.title = text;
-                    self.podcast.trailers.push(t);
-                    self.has_podcast = true;
-                }
                 return None;
             }
             // Dublin Core (any field)
@@ -888,7 +674,7 @@ impl FeedExtAcc {
     pub(in crate::protocols::rss) fn finish(self) -> FeedExtensions {
         FeedExtensions {
             itunes: self.has_itunes.then(|| Box::new(self.itunes)),
-            podcast: self.has_podcast.then(|| Box::new(self.podcast)),
+            podcast: self.podcast,
             dublin_core: self.has_dc.then(|| Box::new(self.dc)),
             dublin_core_terms: self.has_dc_terms.then(|| Box::new(self.dc_terms)),
         }

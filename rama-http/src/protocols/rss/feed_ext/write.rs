@@ -3,26 +3,28 @@
 //! regardless of the host format, so RSS 2.0 and Atom serialization both route
 //! through here.
 
+mod podcast_fields;
 use jiff::Timestamp;
 use quick_xml::{
     Writer,
     events::{BytesEnd, BytesStart, BytesText, Event},
 };
 use rama_net::uri::Uri;
+use std::io::Write;
 
 use super::names::{attr, dc, dcterms, itunes, media, podcast, psc};
 use super::podlove::format_start as format_psc_start;
 use super::{
     DublinCore, DublinCoreFeed, DublinCoreTerms, DublinCoreTermsFeed, ITunes, ITunesFeed, MediaRss,
-    Podcast, PodcastAlternateEnclosure, PodcastFeed, PodcastLocation, PodcastPerson,
-    PodcastRemoteItem, PodloveChapters,
+    Podcast, PodcastAlternateEnclosure, PodcastFeed, PodcastLocation, PodcastLocationRel,
+    PodcastPerson, PodcastRemoteItem, PodloveChapters,
 };
 use crate::protocols::rss::rss2::format_rss2_date;
 use crate::protocols::rss::ser::{
     XmlWriteError, write_escaped_text_elem, write_opt_text_elem, write_text_elem,
 };
 
-pub(in crate::protocols::rss) fn write_itunes_feed<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_itunes_feed<W: Write>(
     w: &mut Writer<W>,
     itunes: &ITunesFeed,
 ) -> Result<(), XmlWriteError> {
@@ -35,10 +37,20 @@ pub(in crate::protocols::rss) fn write_itunes_feed<W: std::io::Write>(
         tag.push_attribute((attr::HREF, img.as_str()));
         w.write_event(Event::Empty(tag))?;
     }
-    for cat in &itunes.categories {
+    for cat in itunes.category_groups() {
         let mut tag = BytesStart::new(itunes::CATEGORY_TAG);
-        tag.push_attribute((attr::TEXT, cat.as_str()));
-        w.write_event(Event::Empty(tag))?;
+        tag.push_attribute((attr::TEXT, cat.name));
+        if cat.subcategories.is_empty() {
+            w.write_event(Event::Empty(tag))?;
+        } else {
+            w.write_event(Event::Start(tag))?;
+            for child in cat.subcategories {
+                let mut tag = BytesStart::new(itunes::CATEGORY_TAG);
+                tag.push_attribute((attr::TEXT, child.as_str()));
+                w.write_event(Event::Empty(tag))?;
+            }
+            w.write_event(Event::End(BytesEnd::new(itunes::CATEGORY_TAG)))?;
+        }
     }
     if let Some(explicit) = itunes.explicit {
         write_text_elem(
@@ -64,7 +76,7 @@ pub(in crate::protocols::rss) fn write_itunes_feed<W: std::io::Write>(
     Ok(())
 }
 
-pub(in crate::protocols::rss) fn write_itunes_item<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_itunes_item<W: Write>(
     w: &mut Writer<W>,
     itunes: &ITunes,
 ) -> Result<(), XmlWriteError> {
@@ -99,7 +111,7 @@ pub(in crate::protocols::rss) fn write_itunes_item<W: std::io::Write>(
     Ok(())
 }
 
-pub(in crate::protocols::rss) fn write_podcast_feed<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_podcast_feed<W: Write>(
     w: &mut Writer<W>,
     pc: &PodcastFeed,
 ) -> Result<(), XmlWriteError> {
@@ -116,23 +128,13 @@ pub(in crate::protocols::rss) fn write_podcast_feed<W: std::io::Write>(
             write_text_elem(w, podcast::LOCKED_TAG, body)?;
         }
     }
-    for f in &pc.fundings {
-        let mut tag = BytesStart::new(podcast::FUNDING_TAG);
-        tag.push_attribute((attr::URL, f.url.as_str()));
-        if let Some(title) = &f.title {
-            w.write_event(Event::Start(tag))?;
-            w.write_event(Event::Text(BytesText::new(title)))?;
-            w.write_event(Event::End(BytesEnd::new(podcast::FUNDING_TAG)))?;
-        } else {
-            w.write_event(Event::Empty(tag))?;
-        }
-    }
+    podcast_fields::write_funding(w, &pc.fundings)?;
     write_opt_text_elem(w, podcast::MEDIUM_TAG, pc.medium.as_deref())?;
-    write_opt_text_elem(w, podcast::LICENSE_TAG, pc.license.as_deref())?;
+    podcast_fields::write_license(w, pc.license.as_deref(), pc.license_url.as_deref())?;
     for person in &pc.persons {
         write_podcast_person(w, person)?;
     }
-    if let Some(loc) = &pc.location {
+    for loc in pc.locations() {
         write_podcast_location(w, loc)?;
     }
     for trailer in &pc.trailers {
@@ -157,10 +159,18 @@ pub(in crate::protocols::rss) fn write_podcast_feed<W: std::io::Write>(
     for ri in &pc.remote_items {
         write_podcast_remote_item(w, ri)?;
     }
-    Ok(())
+    podcast_fields::write_shared_fields(
+        w,
+        &pc.txts,
+        &pc.images,
+        pc.chat.as_deref(),
+        &pc.social_interacts,
+        &pc.values,
+    )?;
+    podcast_fields::write_feed_fields(w, pc)
 }
 
-pub(in crate::protocols::rss) fn write_podcast_item<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_podcast_item<W: Write>(
     w: &mut Writer<W>,
     pc: &Podcast,
 ) -> Result<(), XmlWriteError> {
@@ -206,7 +216,7 @@ pub(in crate::protocols::rss) fn write_podcast_item<W: std::io::Write>(
     for person in &pc.persons {
         write_podcast_person(w, person)?;
     }
-    if let Some(loc) = &pc.location {
+    for loc in pc.locations() {
         write_podcast_location(w, loc)?;
     }
     if let Some(season) = &pc.season {
@@ -235,10 +245,18 @@ pub(in crate::protocols::rss) fn write_podcast_item<W: std::io::Write>(
     for ri in &pc.remote_items {
         write_podcast_remote_item(w, ri)?;
     }
-    Ok(())
+    podcast_fields::write_shared_fields(
+        w,
+        &pc.txts,
+        &pc.images,
+        pc.chat.as_deref(),
+        &pc.social_interacts,
+        &pc.values,
+    )?;
+    podcast_fields::write_item_fields(w, pc)
 }
 
-fn write_podcast_alternate_enclosure<W: std::io::Write>(
+fn write_podcast_alternate_enclosure<W: Write>(
     w: &mut Writer<W>,
     alt: &PodcastAlternateEnclosure,
 ) -> Result<(), XmlWriteError> {
@@ -291,7 +309,7 @@ fn write_podcast_alternate_enclosure<W: std::io::Write>(
     Ok(())
 }
 
-fn write_podcast_remote_item<W: std::io::Write>(
+fn write_podcast_remote_item<W: Write>(
     w: &mut Writer<W>,
     ri: &PodcastRemoteItem,
 ) -> Result<(), XmlWriteError> {
@@ -313,7 +331,7 @@ fn write_podcast_remote_item<W: std::io::Write>(
     Ok(())
 }
 
-fn write_podcast_person<W: std::io::Write>(
+fn write_podcast_person<W: Write>(
     w: &mut Writer<W>,
     person: &PodcastPerson,
 ) -> Result<(), XmlWriteError> {
@@ -336,11 +354,17 @@ fn write_podcast_person<W: std::io::Write>(
     Ok(())
 }
 
-fn write_podcast_location<W: std::io::Write>(
+fn write_podcast_location<W: Write>(
     w: &mut Writer<W>,
     loc: &PodcastLocation,
 ) -> Result<(), XmlWriteError> {
     let mut tag = BytesStart::new(podcast::LOCATION_TAG);
+    podcast_fields::push_optional_attribute(
+        &mut tag,
+        attr::REL,
+        loc.rel.as_ref().map(PodcastLocationRel::as_str),
+    );
+    podcast_fields::push_optional_attribute(&mut tag, attr::COUNTRY, loc.country.as_deref());
     if let Some(geo) = &loc.geo {
         tag.push_attribute((attr::GEO, geo.as_str()));
     }
@@ -406,24 +430,21 @@ macro_rules! impl_dc_fields {
 impl_dc_fields!(DublinCore);
 impl_dc_fields!(DublinCoreFeed);
 
-pub(in crate::protocols::rss) fn write_dc_item_fields<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_dc_item_fields<W: Write>(
     w: &mut Writer<W>,
     dc: &DublinCore,
 ) -> Result<(), XmlWriteError> {
     write_dc_fields(w, &dc.fields())
 }
 
-pub(in crate::protocols::rss) fn write_dc_feed_fields<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_dc_feed_fields<W: Write>(
     w: &mut Writer<W>,
     dc: &DublinCoreFeed,
 ) -> Result<(), XmlWriteError> {
     write_dc_fields(w, &dc.fields())
 }
 
-fn write_dc_fields<W: std::io::Write>(
-    w: &mut Writer<W>,
-    view: &DcView<'_>,
-) -> Result<(), XmlWriteError> {
+fn write_dc_fields<W: Write>(w: &mut Writer<W>, view: &DcView<'_>) -> Result<(), XmlWriteError> {
     write_opt_text_elem(w, dc::TITLE_TAG, view.title)?;
     write_opt_text_elem(w, dc::CREATOR_TAG, view.creator)?;
     write_opt_text_elem(w, dc::SUBJECT_TAG, view.subject)?;
@@ -444,7 +465,7 @@ fn write_dc_fields<W: std::io::Write>(
     Ok(())
 }
 
-fn write_uri_elems<W: std::io::Write>(
+fn write_uri_elems<W: Write>(
     w: &mut Writer<W>,
     tag: &str,
     values: &[Uri],
@@ -459,7 +480,7 @@ fn write_uri_elems<W: std::io::Write>(
 // element order and URI escaping logic single-sourced for both host formats.
 macro_rules! impl_write_dcterms {
     ($name:ident, $t:ty) => {
-        pub(in crate::protocols::rss) fn $name<W: std::io::Write>(
+        pub(in crate::protocols::rss) fn $name<W: Write>(
             w: &mut Writer<W>,
             terms: &$t,
         ) -> Result<(), XmlWriteError> {
@@ -486,7 +507,7 @@ macro_rules! impl_write_dcterms {
 impl_write_dcterms!(write_dcterms_item_fields, DublinCoreTerms);
 impl_write_dcterms!(write_dcterms_feed_fields, DublinCoreTermsFeed);
 
-pub(in crate::protocols::rss) fn write_media_item<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_media_item<W: Write>(
     w: &mut Writer<W>,
     m: &MediaRss,
 ) -> Result<(), XmlWriteError> {
@@ -546,7 +567,7 @@ pub(in crate::protocols::rss) fn write_media_item<W: std::io::Write>(
     Ok(())
 }
 
-pub(in crate::protocols::rss) fn write_podlove_chapters<W: std::io::Write>(
+pub(in crate::protocols::rss) fn write_podlove_chapters<W: Write>(
     w: &mut Writer<W>,
     chapters: &PodloveChapters,
 ) -> Result<(), XmlWriteError> {
