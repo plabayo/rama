@@ -1,4 +1,4 @@
-//! DNS support for Rama.
+//! Domain Name System (DNS) support for Rama.
 //!
 //! # Resolvers
 //!
@@ -82,17 +82,19 @@
 //!
 //! ## DNS wire data
 //!
-//! The [`wire`] module provides provider-neutral DNS wire vocabulary. It
-//! decodes A, AAAA, CNAME, and TXT RDATA as well as the shared RDATA used by
-//! SVCB and HTTPS records. DNS names, TXT string boundaries, and unknown
-//! service parameters are preserved.
+//! The [`wire`] module decodes DNS resource records, including IPv4 and IPv6
+//! addresses (A and AAAA), canonical names (CNAME), text (TXT) and service
+//! bindings (SVCB and HTTPS). It preserves name spelling, text boundaries
+//! and unknown service parameters.
 //!
-//! [`wire::Message`] parses an RFC 1035 message on top of that vocabulary:
-//! header flags including [`wire::ResponseCode`], the question section, and
-//! the answer section, with compression resolved and RDATA decoded into typed
-//! values. Parsing stops after the answer section, keeps whatever decoded
-//! before a malformed record unless the strict constructors are used, and
-//! leaves normalisation policy to the caller.
+//! [`wire::Message`] reads the header, questions and answers. It keeps records
+//! decoded before a malformed answer. Use [`wire::Message::parse_strict`] to
+//! reject an incomplete answer section.
+//!
+//! For forwarding or filtering, [`wire::CompleteMessage`] also checks the
+//! authority and additional sections and the end of the packet. It exposes
+//! original bytes and offsets, options from the extension mechanisms for
+//! DNS (EDNS) and signature markers.
 //!
 //! ## Rama
 //!

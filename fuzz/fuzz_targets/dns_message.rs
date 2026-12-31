@@ -1,4 +1,4 @@
-//! Fuzz the RFC 1035 DNS message parser: header, questions, and answers.
+//! Fuzz both the partial and complete DNS message readers.
 //!
 //! Arbitrary octets must either parse or return a typed error — never panic,
 //! read out of bounds, or hang on a compression loop. The hook also asserts
@@ -9,17 +9,90 @@
 //! back that same message either way.
 //!
 //! Run with:
+//!     RAMA_DNS_CORPUS_DIR="$PWD/fuzz/corpus/dns_message" cargo test -p rama-dns --lib dns_message_corpus
 //!     cargo +nightly fuzz run dns_message -- -max_len=65535
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use rama::{
     bytes::Bytes,
-    dns::wire::{Message, MessageHeader},
+    dns::wire::{CompleteMessage, Message, MessageHeader, RecordData, Section},
 };
 
 fuzz_target!(|data: &[u8]| {
-    let shared = Message::parse_bytes(&Bytes::copy_from_slice(data));
+    let bytes = Bytes::copy_from_slice(data);
+    let complete = CompleteMessage::parse_bytes(&bytes);
+    assert_eq!(complete, CompleteMessage::parse(data));
+    match complete {
+        Ok(packet) => {
+            assert_eq!(packet.as_wire(), data);
+            let header = packet.header();
+            assert_eq!(
+                packet.questions().len(),
+                usize::from(header.question_count())
+            );
+            assert_eq!(packet.answers().len(), usize::from(header.answer_count()));
+            assert_eq!(
+                packet.authority().len(),
+                usize::from(header.authority_count())
+            );
+            assert_eq!(
+                packet.additional().len(),
+                usize::from(header.additional_count())
+            );
+            let mut rest = data;
+            for section in [
+                Section::Header,
+                Section::Question,
+                Section::Answer,
+                Section::Authority,
+                Section::Additional,
+            ] {
+                let part = packet.section_bytes(section);
+                assert!(rest.starts_with(part));
+                rest = &rest[part.len()..];
+            }
+            assert!(rest.is_empty());
+            for record in packet
+                .answers()
+                .iter()
+                .chain(packet.authority())
+                .chain(packet.additional())
+            {
+                let raw = &data[record.range()];
+                assert!(raw.starts_with(&data[record.name_range()]));
+                assert!(raw.ends_with(&data[record.rdata_range()]));
+            }
+
+            #[expect(
+                clippy::expect_used,
+                reason = "a disagreement between readers is a fuzz failure"
+            )]
+            let prefix = Message::parse_bytes_strict(&bytes)
+                .expect("a complete DNS message must have a valid legacy prefix");
+            assert_eq!(prefix.header(), header);
+            assert_eq!(prefix.answers().len(), packet.answers().len());
+            for (record, legacy) in packet.answers().iter().zip(prefix.answers()) {
+                match record.value().data() {
+                    RecordData::Dname(_) | RecordData::Soa(_) => {
+                        assert_eq!(record.value().name(), legacy.name());
+                        assert_eq!(record.value().record_type(), legacy.record_type());
+                        assert_eq!(record.value().class(), legacy.class());
+                        assert_eq!(record.value().ttl(), legacy.ttl());
+                        assert!(
+                            matches!(legacy.data(),RecordData::Opaque(v) if v.as_ref()==&data[record.rdata_range()])
+                        );
+                    }
+                    _ => assert_eq!(record.value(), legacy),
+                }
+            }
+            if let Some(opt) = packet.edns() {
+                let _ = opt.options().count();
+            }
+        }
+        Err(error) => assert!(error.offset() <= data.len()),
+    }
+    let shared = Message::parse_bytes(&bytes);
     let Ok(message) = Message::parse(data) else {
         assert!(data.len() < MessageHeader::WIRE_LEN);
         assert!(

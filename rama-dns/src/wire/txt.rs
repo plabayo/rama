@@ -43,6 +43,11 @@ impl Txt {
         })
     }
 
+    pub(super) fn from_bytes(wire: Bytes) -> Result<Self, TxtParseError> {
+        let string_count = validate_rdata(&wire)?;
+        Ok(Self { wire, string_count })
+    }
+
     /// Construct one TXT record from decoded binary character-strings.
     ///
     /// At least one string is required. Every string may contain arbitrary

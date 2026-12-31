@@ -20,6 +20,11 @@
 /// Distinct variants sharing a value use a deterministic variant tie-break.
 /// They also expose `variant_name`, the bare mnemonic that `Display` and
 /// `Debug` decorate, for use as a stable label.
+///
+/// Strict numeric enums expose `ALL` in declaration order. Protocol values
+/// can be sparse or out of order, so use `TryFrom` to decode them. Strict
+/// `@U8` enums have a one-byte layout via `#[repr(u8)]`. The `=>` values
+/// define conversions independently of Rust's discriminants.
 //
 // Each kind has one body. The mode travels as bracketed groups: the `Unknown`
 // variant ident (plus an optional display hook) when unknown values are kept,
@@ -27,6 +32,16 @@
 // one mode sits in a repetition over the metavariable of its group. `@String`
 // adds a third group, `case_sensitive` or empty, which picks its string match.
 macro_rules! __enum_builder {
+    (
+        $(#[$m:meta])*
+        @U8
+        #[strict]
+        $($rest:tt)*
+    ) => {
+        $crate::macros::enums::enum_builder! {
+            $(#[$m])* #[repr(u8)] @number u8 #[strict] $($rest)*
+        }
+    };
     (
         $(#[$m:meta])*
         @U8
@@ -52,12 +67,22 @@ macro_rules! __enum_builder {
         $(#[$m:meta])*
         @number $number:ident
         #[strict]
-        $enum_vis:vis enum $enum_name:ident { $($body:tt)* }
+        $enum_vis:vis enum $enum_name:ident {
+            $( $(#[$enum_meta:meta])* $enum_var:ident => $enum_val:expr ),* $(,)?
+        }
     ) => {
         $crate::macros::enums::enum_builder! {
             $(#[$m])*
             @__number $number [] [$crate::macros::enums::UnknownEnumValue]
-            $enum_vis enum $enum_name { $($body)* }
+            $enum_vis enum $enum_name {
+                $( $(#[$enum_meta])* $enum_var => $enum_val, )*
+            }
+        }
+
+        impl $enum_name {
+            /// All variants in declaration order, independent of their protocol values.
+            #[allow(dead_code)]
+            $enum_vis const ALL: &'static [Self] = &[$(Self::$enum_var),*];
         }
     };
     (

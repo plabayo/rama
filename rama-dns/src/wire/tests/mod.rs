@@ -995,7 +995,7 @@ fn message_parses_header_questions_and_compressed_typed_answers() {
     let header = message.header();
     assert_eq!(header.id(), 0x1234);
     assert!(header.is_response());
-    assert_eq!(header.opcode(), 0);
+    assert_eq!(header.opcode().bits(), 0);
     assert!(header.is_authoritative());
     assert!(!header.is_truncated());
     assert!(header.is_recursion_desired());
@@ -1050,7 +1050,7 @@ fn message_header_reads_each_flag_bit_opcode_rcode_and_count_separately() {
     ];
     for (index, &(mask, _)) in bits.iter().enumerate() {
         let header = MessageHeader::parse(&dns_message(0, mask, [0; 4], &[])).unwrap();
-        assert_eq!(header.flags(), mask);
+        assert_eq!(header.flags().bits(), mask);
         for (other, &(other_mask, accessor)) in bits.iter().enumerate() {
             assert_eq!(
                 accessor(&header),
@@ -1059,14 +1059,14 @@ fn message_header_reads_each_flag_bit_opcode_rcode_and_count_separately() {
             );
         }
         // No flag bit leaks into the OPCODE or RCODE fields.
-        assert_eq!(header.opcode(), 0);
+        assert_eq!(header.opcode().bits(), 0);
         assert_eq!(header.response_code(), ResponseCode::NoError);
     }
 
     for opcode in 0..16_u8 {
         let flags = u16::from(opcode) << 11;
         let header = MessageHeader::parse(&dns_message(0, flags, [0; 4], &[])).unwrap();
-        assert_eq!(header.opcode(), opcode);
+        assert_eq!(header.opcode().bits(), opcode);
         assert_eq!(header.response_code(), ResponseCode::NoError);
         assert!(!header.is_response());
     }
@@ -1074,12 +1074,12 @@ fn message_header_reads_each_flag_bit_opcode_rcode_and_count_separately() {
     for rcode in 0..16_u8 {
         let header = MessageHeader::parse(&dns_message(0, u16::from(rcode), [0; 4], &[])).unwrap();
         assert_eq!(header.response_code(), ResponseCode::from(rcode));
-        assert_eq!(header.opcode(), 0);
+        assert_eq!(header.opcode().bits(), 0);
     }
 
     let header = MessageHeader::parse(&dns_message(0xbeef, 0xffff, [9, 2, 3, 4], &[])).unwrap();
     assert_eq!(header.id(), 0xbeef);
-    assert_eq!(header.opcode(), 0xf);
+    assert_eq!(header.opcode().bits(), 0xf);
     assert_eq!(header.response_code(), ResponseCode::Unknown(15));
     assert!(bits.iter().all(|&(_, accessor)| accessor(&header)));
     assert_eq!(header.question_count(), 9);
@@ -1773,3 +1773,5 @@ fn decoded_service_binding_constructor_matches_wire_validation() {
     ServiceBinding::from_parts(0, root, vec![SvcParam::Ech(Bytes::from_static(&[0, 0]))])
         .unwrap_err();
 }
+
+mod complete;

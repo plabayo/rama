@@ -1,5 +1,13 @@
 mod nested {
     rama_utils::macros::enums::enum_builder! {
+        @U8
+        #[strict]
+        pub enum Version {
+            Current => 5,
+        }
+    }
+
+    rama_utils::macros::enums::enum_builder! {
         /// Strict enums are not `Copy` by default; a caller can opt in.
         #[derive(Copy)]
         @String
@@ -22,8 +30,8 @@ mod nested {
         @U16
         #[strict]
         pub enum StrictNumberEnum {
-            Small => 1,
             Large => 300,
+            Small => 1,
         }
     }
 
@@ -331,6 +339,24 @@ fn strict_bytes_enum_expands_without_caller_imports() {
         known
     );
     serde_json::from_str::<StrictByteEnum>("[110,111]").unwrap_err();
+}
+
+#[test]
+fn strict_numeric_variants_follow_declaration_order() {
+    use nested::{StrictNumberEnum, Version};
+
+    // A single variant would otherwise need no storage.
+    assert_eq!(size_of::<Version>(), 1);
+    assert_eq!(Version::ALL, &[Version::Current]);
+    assert_eq!(u8::from(Version::Current), 5);
+    Version::try_from(0).unwrap_err();
+
+    const FIRST: StrictNumberEnum = StrictNumberEnum::ALL[0];
+    assert_eq!(FIRST, StrictNumberEnum::Large);
+    assert_eq!(
+        StrictNumberEnum::ALL,
+        &[StrictNumberEnum::Large, StrictNumberEnum::Small]
+    );
 }
 
 #[test]
