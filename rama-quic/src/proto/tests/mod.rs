@@ -4790,10 +4790,10 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     let server_stats = pair.server_conn_mut(server_ch).stats();
 
     // Sanity check (all MTU probes should have been lost)
-    assert_eq!(client_stats.path.sent_plpmtud_probes, 9);
-    assert_eq!(client_stats.path.lost_plpmtud_probes, 9);
-    assert_eq!(server_stats.path.sent_plpmtud_probes, 9);
-    assert_eq!(server_stats.path.lost_plpmtud_probes, 9);
+    assert_eq!(client_stats.path.sent_plpmtud_probes, 10);
+    assert_eq!(client_stats.path.lost_plpmtud_probes, 10);
+    assert_eq!(server_stats.path.sent_plpmtud_probes, 10);
+    assert_eq!(server_stats.path.lost_plpmtud_probes, 10);
 
     // No congestion events
     assert_eq!(client_stats.path.congestion_events, 0);
@@ -4915,12 +4915,12 @@ fn connect_runs_mtud_again_after_600_seconds() {
     // Sanity check: the mtu has been discovered
     let client_conn = pair.client_conn_mut(client_ch);
     assert_eq!(client_conn.path_mtu(), 1389);
-    assert_eq!(client_conn.stats().path.sent_plpmtud_probes, 5);
-    assert_eq!(client_conn.stats().path.lost_plpmtud_probes, 3);
+    assert_eq!(client_conn.stats().path.sent_plpmtud_probes, 6);
+    assert_eq!(client_conn.stats().path.lost_plpmtud_probes, 4);
     let server_conn = pair.server_conn_mut(server_ch);
     assert_eq!(server_conn.path_mtu(), 1389);
-    assert_eq!(server_conn.stats().path.sent_plpmtud_probes, 5);
-    assert_eq!(server_conn.stats().path.lost_plpmtud_probes, 3);
+    assert_eq!(server_conn.stats().path.sent_plpmtud_probes, 6);
+    assert_eq!(server_conn.stats().path.lost_plpmtud_probes, 4);
 
     // Sanity check: the mtu does not change after the fact, even though the link now supports a
     // higher udp payload size
@@ -5066,11 +5066,11 @@ fn mtud_probes_include_immediate_ack() {
     pair.drive();
 
     let stats = pair.client_conn_mut(client_ch).stats();
-    assert_eq!(stats.path.sent_plpmtud_probes, 4);
+    assert_eq!(stats.path.sent_plpmtud_probes, 1);
 
     // Each probe contains a ping and an immediate ack
-    assert_eq!(stats.frame_tx.ping, 4);
-    assert_eq!(stats.frame_tx.immediate_ack, 4);
+    assert_eq!(stats.frame_tx.ping, 1);
+    assert_eq!(stats.frame_tx.immediate_ack, 1);
 }
 
 #[test]

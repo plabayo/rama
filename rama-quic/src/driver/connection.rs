@@ -570,9 +570,9 @@ impl EndpointLink {
 /// A connection holds at most four of these worth of bytes: the one on the handle it sends from,
 /// the one on the handle kept aside for another path, the one waiting for a station, and the
 /// buffer the engine writes the next one into. Each holds one descriptor, which is at most
-/// [`MAX_TRANSMIT_SEGMENTS`] datagrams — fewer when the socket offers fewer — of at most the path
-/// MTU, except an MTU probe, which is deliberately larger. A count of datagrams alone does not
-/// bound that.
+/// [`MAX_TRANSMIT_SEGMENTS`] datagrams, fewer on sockets without batching. Each datagram
+/// fits the path MTU except an MTU probe, which is deliberately larger. A count of datagrams
+/// alone does not bound that.
 #[derive(Debug)]
 struct Held {
     id: crate::driver::udp::TransmitId,
@@ -795,9 +795,10 @@ enum Switch {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DriverStats {
-    /// Datagrams the socket refused for their destination, recovered like any packet loss.
+    /// Transmit descriptors with one or more datagrams refused for their destination.
+    /// Loss detection recovers the refused packets.
     pub send_failures: u64,
-    /// Datagrams the network stack rejected as too large, recovered by loss detection and MTU
+    /// Transmit descriptors rejected as too large, recovered by loss detection and MTU
     /// discovery.
     pub oversized_sends: u64,
     /// Occupancy and drop counters of this connection's queue of received packets.
@@ -3949,7 +3950,16 @@ impl State {
                     "QUIC send handle released",
                 ));
             };
-            let max_datagrams = socket.max_transmit_segments().min(MAX_TRANSMIT_SEGMENTS);
+            // Handshake flights need no software batching. Keep their buffers small
+            // and never let a software burst overrun this connection's turn.
+            let software_budget = if self.handshake_confirmed {
+                self.pass_allowance().saturating_sub(work.attempted)
+            } else {
+                0
+            };
+            let max_datagrams = socket
+                .max_transmit_segments(self.inner.current_mtu(), software_budget)
+                .min(MAX_TRANSMIT_SEGMENTS);
             // The descriptor in hand first, then one that had no station last time, then a new
             // one. Nothing is asked of the engine while something already produced has nowhere to
             // go, or past a blocked handle with no free station for another path to run on:

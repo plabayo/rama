@@ -3544,9 +3544,10 @@ async fn no_datagram_exceeds_the_confirmed_mtu_while_loss_recovery_runs() {
 /// probe from ordinary traffic at the moment it is emitted is open work.
 #[tokio::test]
 async fn mtu_discovery_probes_search_above_the_confirmed_mtu_within_the_configured_ceiling() {
+    const INITIAL: u16 = 1200;
     const CEILING: u16 = 1400;
     let (mut client_config, mut server_config) = configs();
-    let mut transport = crate::TransportConfig::default();
+    let mut transport = crate::TransportConfig::default().with_initial_mtu(INITIAL);
     let mut discovery = crate::proto::MtuDiscoveryConfig::default();
     discovery.set_upper_bound(CEILING);
     transport.maybe_set_mtu_discovery_config(Some(discovery));
@@ -3569,7 +3570,8 @@ async fn mtu_discovery_probes_search_above_the_confirmed_mtu_within_the_configur
         .unwrap()
         .unwrap();
     let (c, s) = handshake(connecting, incoming).await;
-    let at_first = usize::from(c.stats().path.current_mtu);
+    // The probe may already be acknowledged by the time the handshake future wakes.
+    let at_first = usize::from(INITIAL);
     let ceiling = c.max_datagram_payload();
     assert_eq!(
         ceiling,
@@ -3578,11 +3580,14 @@ async fn mtu_discovery_probes_search_above_the_confirmed_mtu_within_the_configur
     );
     assert!(ceiling > at_first, "and it is above the confirmed size");
 
-    wait_for("the search sends probes", Duration::from_secs(15), || {
-        c.stats().path.sent_plpmtud_probes >= 2
-    })
+    wait_for(
+        "the search confirms the ceiling",
+        Duration::from_secs(3),
+        || c.stats().path.current_mtu == CEILING,
+    )
     .await;
-    exchange(&c, &s, b"after the search started").await;
+    assert_eq!(c.stats().path.sent_plpmtud_probes, 1);
+    exchange(&c, &s, b"after the search").await;
 
     let sizes: Vec<usize> = log
         .lock()

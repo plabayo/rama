@@ -193,9 +193,11 @@ pub(crate) struct Socket {
 impl Socket {
     pub(crate) fn new<T: DatagramSocket>(socket: T) -> io::Result<Self> {
         let local_addr = socket.local_addr()?.into_canonical_ip_addr().into_std();
+        let native = UdpPacketSocket::from_datagram_socket(&socket);
+        // Only macOS has been measured. Keep other Apple platforms on their native limits.
+        let software_batch = cfg!(target_os = "macos") && native.is_some();
         let interface = if local_addr.is_ipv6() {
-            UdpPacketSocket::from_datagram_socket(&socket)
-                .map_or(0, UdpPacketSocket::bound_interface_index)
+            native.map_or(0, UdpPacketSocket::bound_interface_index)
         } else {
             0
         };
@@ -203,12 +205,13 @@ impl Socket {
             .peer_addr()
             .ok()
             .map(|peer| proto::Peer::from(peer.into_canonical_ip_addr()));
-        let socket = Self::from_transport(
+        let mut socket = Self::from_transport(
             Receive::Network(Box::new(socket)),
             Some(local_addr),
             fixed_peer,
         )
         .with_interface_index(interface);
+        socket.response_sender.software_batch = software_batch;
         Ok(socket)
     }
 
@@ -273,26 +276,24 @@ impl Socket {
 
     /// A send handle that owns `lease` on its registry socket.
     pub(crate) fn sender_for(&self, lease: Lease) -> Sender {
-        let mut sender = Sender::from_transport(
-            self.inner.sender(),
-            self.local_addr,
-            self.inner.capabilities(),
-            Some(lease),
-        );
-        sender.interface = self.interface_zone();
-        sender
+        self.sender(Some(lease))
     }
 
     /// A send handle outside any registry (tests).
     #[cfg(test)]
     pub(crate) fn create_sender(&self) -> Sender {
+        self.sender(None)
+    }
+
+    fn sender(&self, lease: Option<Lease>) -> Sender {
         let mut sender = Sender::from_transport(
             self.inner.sender(),
             self.local_addr,
             self.inner.capabilities(),
-            None,
+            lease,
         );
         sender.interface = self.interface_zone();
+        sender.software_batch = self.response_sender.software_batch;
         sender
     }
 
@@ -499,15 +500,17 @@ pub(crate) enum ResponseProgress {
 pub(crate) struct TransmitId(pub(crate) u64);
 
 /// What a backend has taken of the descriptor in the sender's hands.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct InFlight {
     id: TransmitId,
-    /// Bytes already accepted, which must never be offered again. Cleared when there is nothing
+    /// Bytes already handled (sent or individually refused), never offered again. Cleared when there is nothing
     /// left to send, when the descriptor is rejected, and when it is abandoned.
     offset: usize,
     /// Whether the backend took anything at all for this descriptor. It outlives the offset,
     /// because a prefix that left counts even when the rest never does.
     accepted: bool,
+    /// The first datagram refusal in a software burst, retained across Pending.
+    refusal: Option<io::Error>,
 }
 
 /// The concrete address for the path, from the received datagram or the socket bind.
@@ -535,6 +538,7 @@ pub(crate) struct Sender {
     /// response sender and for handles created outside a registry.
     lease: Option<Lease>,
     in_flight: Option<InFlight>,
+    software_batch: bool,
 }
 
 impl Sender {
@@ -562,6 +566,7 @@ impl Sender {
             interface: 0,
             lease,
             in_flight: None,
+            software_batch: false,
         }
     }
 
@@ -573,12 +578,13 @@ impl Sender {
     /// offered again.
     #[cfg(test)]
     fn accepted_prefix(&self) -> usize {
-        self.in_flight.map_or(0, |held| held.offset)
+        self.in_flight.as_ref().map_or(0, |held| held.offset)
     }
 
     /// Whether the backend has taken any part of the descriptor `id`.
     pub(crate) fn accepted_any(&self, id: TransmitId) -> bool {
         self.in_flight
+            .as_ref()
             .is_some_and(|held| held.id == id && held.accepted)
     }
 
@@ -587,18 +593,20 @@ impl Sender {
     pub(crate) fn abandon(&mut self, id: TransmitId) {
         if let Some(held) = self.in_flight.as_mut().filter(|held| held.id == id) {
             held.offset = 0;
+            held.refusal = None;
         }
     }
 
     /// The bytes of `id` still to send, starting a fresh attempt when the descriptor is new.
     fn resume(&mut self, id: TransmitId) -> usize {
-        match self.in_flight {
+        match &self.in_flight {
             Some(held) if held.id == id => held.offset,
             _ => {
                 self.in_flight = Some(InFlight {
                     id,
                     offset: 0,
                     accepted: false,
+                    refusal: None,
                 });
                 0
             }
@@ -635,14 +643,26 @@ impl Sender {
         }
     }
 
-    pub(crate) fn max_transmit_segments(&self) -> usize {
-        self.capabilities().max_send_segments.max(1)
+    /// On native macOS UDP, amortize engine work across a small burst. The socket
+    /// still sees individual datagrams via the normal split path in poll_transmit.
+    /// Limit extra buffering per connection to a burst of 8 KiB (five datagrams
+    /// at 1452 bytes).
+    pub(crate) fn max_transmit_segments(&self, mtu: u16, software_budget: usize) -> usize {
+        let segments = self.capabilities().max_send_segments.max(1);
+        if self.software_batch && segments == 1 {
+            software_budget
+                .min(octets::kib(8) / usize::from(mtu))
+                .max(1)
+        } else {
+            segments
+        }
     }
 
     /// Keep the same descriptor and bytes until Ready. Accepted fallback segments are never
     /// replayed after Pending. The caller owns the bytes for the whole operation.
     ///
-    /// Any `Err` ends the descriptor: segments already accepted stay sent, the unsent suffix
+    /// A per-datagram refusal in a software burst is reported after trying the rest.
+    /// Any returned `Err` ends the descriptor: segments already accepted stay sent, the unsent suffix
     /// is lost like any other dropped datagram, and the next call starts a new descriptor.
     pub(crate) fn poll_transmit(
         &mut self,
@@ -724,24 +744,19 @@ impl Sender {
                     ));
                 }
             };
+            let Some(held) = self.in_flight.as_mut() else {
+                return self.fail(SendError::descriptor("QUIC transmit has no descriptor"));
+            };
             match result {
-                Ok(()) => {
-                    offset += len;
-                    self.in_flight = Some(InFlight {
-                        id,
-                        offset,
-                        accepted: true,
-                    });
-                    if offset == payload.len() {
-                        // Nothing is left to send, so nothing may be offered again; that the
-                        // backend took this descriptor stays on record.
-                        self.in_flight = Some(InFlight {
-                            id,
-                            offset: 0,
-                            accepted: true,
-                        });
-                        return Poll::Ready(Ok(()));
-                    }
+                Ok(()) => held.accepted = true,
+                Err(error)
+                    if self.software_batch
+                        && split
+                        && error.send_failure() == SendFailure::Datagram =>
+                {
+                    // For a software burst these are independent sends. One refused
+                    // datagram must not turn into a burst of consecutive losses.
+                    held.refusal.get_or_insert_with(|| io_error(error));
                 }
                 Err(error) => {
                     // P1 segmented sends are atomic: a capability downgrade did not accept a
@@ -761,6 +776,18 @@ impl Sender {
                     return self.fail(error.into());
                 }
             }
+            offset += len;
+            if offset == payload.len() {
+                held.offset = 0;
+                return Poll::Ready(match held.refusal.take() {
+                    Some(error) => Err(SendError {
+                        class: SendFailure::Datagram,
+                        error,
+                    }),
+                    None => Ok(()),
+                });
+            }
+            held.offset = offset;
         }
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -771,6 +798,7 @@ impl Sender {
         // What the backend already took is still on record: a prefix that left, left.
         if let Some(held) = self.in_flight.as_mut() {
             held.offset = 0;
+            held.refusal = None;
         }
         Poll::Ready(Err(error))
     }
@@ -1517,10 +1545,105 @@ mod tests {
             );
         }
         assert_eq!(probe.lock().accepted.len(), 3);
-        assert_eq!(sender.max_transmit_segments(), 1);
+        assert_eq!(sender.max_transmit_segments(1452, 20), 1);
         let mut caps = DatagramCapabilities::portable();
         caps.max_send_segments = 7;
-        assert_eq!(fixture([], caps).0.max_transmit_segments(), 7);
+        assert_eq!(fixture([], caps).0.max_transmit_segments(1452, 20), 7);
+    }
+
+    #[test]
+    fn only_software_batches_are_limited_by_the_remaining_turn() {
+        let (mut sender, _) = fixture([], DatagramCapabilities::portable());
+        sender.software_batch = true;
+        for (budget, limit) in [(0, 1), (1, 1), (3, 3), (5, 5), (10, 5)] {
+            assert_eq!(sender.max_transmit_segments(1452, budget), limit);
+        }
+        let mut caps = DatagramCapabilities::portable();
+        caps.max_send_segments = 8;
+        let (sender, _) = fixture([], caps);
+        assert_eq!(sender.max_transmit_segments(1452, 0), 8);
+    }
+
+    #[test]
+    fn software_burst_continues_after_individual_refusals_across_pending() {
+        for failed in [0, 4, 9] {
+            let mut actions = Vec::new();
+            for index in 0..10 {
+                if index == 3 {
+                    actions.push(Action::Pending);
+                }
+                actions.push(if index == failed {
+                    Action::Fail(io::ErrorKind::HostUnreachable)
+                } else {
+                    Action::Sent
+                });
+            }
+            let (mut sender, probe) = fixture(actions, DatagramCapabilities::portable());
+            sender.software_batch = true;
+            let mut cx = Context::from_waker(Waker::noop());
+            let data = b"0123456789";
+            let mut poll =
+                || sender.poll_transmit(&mut cx, TransmitId(1), &transmit(10, Some(1)), data);
+            assert!(poll().is_pending());
+            assert_matches!(
+                poll(),
+                Poll::Ready(Err(SendError {
+                    class: SendFailure::Datagram,
+                    ..
+                }))
+            );
+            let received: Vec<_> = probe.lock().accepted.iter().map(|d| d.0[0]).collect();
+            let mut expected = data.to_vec();
+            expected.remove(failed);
+            assert_eq!(received, expected);
+            assert!(sender.accepted_any(TransmitId(1)));
+            assert_eq!(sender.accepted_prefix(), 0);
+        }
+    }
+
+    #[test]
+    fn software_burst_stops_at_fatal_errors() {
+        for action in [Action::Descriptor, Action::SocketGone] {
+            let (mut sender, probe) = fixture(
+                [Action::Sent, action, Action::Sent],
+                DatagramCapabilities::portable(),
+            );
+            sender.software_batch = true;
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_matches!(
+                sender.poll_transmit(&mut cx, TransmitId(1), &transmit(3, Some(1)), b"abc"),
+                Poll::Ready(Err(_))
+            );
+            assert_eq!(probe.lock().accepted.len(), 1);
+            assert!(sender.accepted_any(TransmitId(1)));
+            assert_eq!(sender.accepted_prefix(), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_software_batches_keep_udp_packet_boundaries() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Socket::from_std(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut sender = socket.create_sender();
+        assert_eq!(sender.capabilities().max_send_segments, 1);
+        assert_eq!(sender.max_transmit_segments(1452, 20), 5);
+        assert_eq!(sender.max_transmit_segments(4096, 20), 2);
+        assert_eq!(sender.max_transmit_segments(8192, 20), 1);
+        assert_eq!(sender.max_transmit_segments(u16::MAX, 20), 1);
+        let mut descriptor = transmit(7, Some(3));
+        descriptor.destination = proto::Peer::from(receiver.local_addr().unwrap());
+        std::future::poll_fn(|cx| sender.poll_transmit(cx, TransmitId(1), &descriptor, b"aaabbbc"))
+            .await
+            .unwrap();
+        let mut buf = [0; 8];
+        for expected in [b"aaa".as_slice(), b"bbb", b"c"] {
+            let n = tokio::time::timeout(Duration::from_secs(2), receiver.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
     }
 
     #[test]
