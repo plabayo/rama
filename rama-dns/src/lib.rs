@@ -94,7 +94,9 @@
 //! For forwarding or filtering, [`wire::CompleteMessage`] also checks the
 //! authority and additional sections and the end of the packet. It exposes
 //! original bytes and offsets, options from the extension mechanisms for
-//! DNS (EDNS) and signature markers.
+//! DNS (EDNS) and signature markers. Use [`wire::QueryBuilder`] to create
+//! queries, [`wire::CompleteMessage::reply`] for local answers and
+//! [`wire::CompleteMessage::edit_response`] for checked changes.
 //!
 //! ## Rama
 //!

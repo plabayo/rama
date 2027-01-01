@@ -1,6 +1,7 @@
 //! Shared wire vocabulary with separate partial and complete section walks.
 
 pub(super) mod complete;
+pub(super) mod encode;
 mod flags;
 mod header;
 mod opcode;

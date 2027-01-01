@@ -698,7 +698,7 @@ fn parse_param(
     }
 }
 
-fn valid_ech_config_list(value: &[u8]) -> bool {
+pub(super) fn valid_ech_config_list(value: &[u8]) -> bool {
     let Some(length_bytes) = value.get(..2) else {
         return false;
     };

@@ -1,5 +1,6 @@
 use super::OpCode;
 use crate::wire::ResponseCode;
+use rama_utils::macros::generate_set_and_with;
 
 /// One independent switch in the DNS header (RFC 1035 §4.1.1 and RFC 4035 §3).
 /// The operation and response codes occupy multiple bits and have separate
@@ -59,6 +60,12 @@ impl HeaderFlags {
         Some(self.bits())
     }
 
+    // A reconstructed packet must not originate a reserved bit. Unchanged
+    // forwarding keeps the received word intact.
+    pub(super) const fn without_reserved_bit(self) -> Self {
+        Self(self.0 & !Self::RESERVED_Z)
+    }
+
     /// Whether the sender set the reserved Z bit.
     #[must_use]
     pub const fn has_reserved_bit(self) -> bool {
@@ -71,14 +78,16 @@ impl HeaderFlags {
         self.0 & flag as u16 != 0
     }
 
-    /// Set or clear one flag without touching the other fields.
-    #[must_use]
-    pub const fn with_flag(self, flag: HeaderFlag, enabled: bool) -> Self {
-        let mask = flag as u16;
-        if enabled {
-            Self(self.0 | mask)
-        } else {
-            Self(self.0 & !mask)
+    generate_set_and_with! {
+        /// Set or clear one flag without touching the other fields.
+        pub const fn flag(mut self, flag: HeaderFlag, enabled: bool) -> Self {
+            let mask = flag as u16;
+            if enabled {
+                self.0 |= mask;
+            } else {
+                self.0 &= !mask;
+            }
+            self
         }
     }
 
@@ -91,11 +100,13 @@ impl HeaderFlags {
         OpCode::ALL[index as usize]
     }
 
-    /// Replace the operation code, including an unassigned code from a request.
-    #[must_use]
-    pub const fn with_opcode(self, opcode: OpCode) -> Self {
-        let bits = (opcode.bits() as u16) << Self::OPCODE_SHIFT;
-        Self((self.0 & !Self::OPCODE_MASK) | bits)
+    generate_set_and_with! {
+        /// Replace the operation code, including an unassigned code from a request.
+        pub const fn opcode(mut self, opcode: OpCode) -> Self {
+            let bits = (opcode.bits() as u16) << Self::OPCODE_SHIFT;
+            self.0 = (self.0 & !Self::OPCODE_MASK) | bits;
+            self
+        }
     }
 
     /// The four-bit response code (RCODE) in the header.

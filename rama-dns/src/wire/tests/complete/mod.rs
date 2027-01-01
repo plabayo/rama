@@ -2,6 +2,7 @@ use super::*;
 use CompleteMessageErrorKind as Kind;
 
 mod compression;
+mod encode;
 mod header;
 mod signatures;
 
@@ -75,14 +76,15 @@ fn dns_message_corpus() {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    for (name, packet) in [
+    let inputs = [
         ("query", Bytes::from_static(QUERY)),
         ("mixed", mixed_response()),
         ("opaque", Bytes::from_static(OPAQUE)),
         ("counts", impossible_counts().into()),
         ("cycle", compression_cycle().into()),
         ("bad-opt", short_option().into()),
-    ] {
+    ];
+    for (name, packet) in inputs.into_iter().chain(encode::corpus()) {
         // Shared and copied inputs must produce identical values and errors.
         assert_eq!(
             CompleteMessage::parse_bytes(&packet),
