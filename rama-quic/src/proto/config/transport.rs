@@ -607,6 +607,9 @@ impl TransportConfig {
         /// by all network interface drivers or packet inspection tools. The UDP layer will attempt to
         /// disable GSO automatically when unavailable, but this can lead to spurious packet loss at
         /// startup, temporarily degrading performance.
+        ///
+        /// On native macOS UDP sockets this also controls software batching. The engine
+        /// prepares several datagrams together and the socket sends each individually.
         pub fn enable_segmentation_offload(mut self, enabled: bool) -> Self {
             self.enable_segmentation_offload = enabled;
             self
@@ -889,8 +892,9 @@ impl Default for AckFrequencyConfig {
 /// QUIC packets padded to a particular size (called PMTU probes), and waiting to see if the remote
 /// peer responds with an ACK. If an ACK is received, that means the probe arrived at the remote
 /// peer, which in turn means that the network path's MTU is of at least the packet's size. If the
-/// probe is lost, it is sent another 2 times before concluding that the MTU is lower than the
-/// packet's size.
+/// first probe of the upper bound is lost, discovery falls back to binary search without
+/// shrinking the range. During binary search, three losses at a size are required to lower
+/// the upper bound.
 ///
 /// MTU discovery runs on a schedule (e.g. every 600 seconds) specified through
 /// [`MtuDiscoveryConfig::set_interval`]. The first run happens right after the handshake, and
@@ -920,12 +924,19 @@ impl Default for AckFrequencyConfig {
 pub struct MtuDiscoveryConfig {
     pub(crate) interval: Duration,
     pub(crate) upper_bound: u16,
-    pub(crate) probe_upper_bound_first: bool,
+    probe_upper_bound_first: Option<bool>,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
 }
 
 impl MtuDiscoveryConfig {
+    const DEFAULT_UPPER_BOUND: u16 = 1452;
+
+    pub(crate) fn probe_upper_bound_first(&self, limit: u16) -> bool {
+        self.probe_upper_bound_first
+            .unwrap_or(limit <= Self::DEFAULT_UPPER_BOUND)
+    }
+
     rama_utils::macros::generate_set_and_with! {
         /// Specifies the time to wait after completing MTU discovery before starting a new MTU
         /// discovery run.
@@ -954,19 +965,20 @@ impl MtuDiscoveryConfig {
 
     rama_utils::macros::generate_set_and_with! {
         /// Start each MTU search at the smaller of the configured upper bound and the
-        /// peer's maximum UDP payload size. Disabled by default.
+        /// peer's maximum UDP payload size. By default this is attempted for payloads up to
+        /// 1452 bytes. Higher effective limits (including 1472 for IPv4 over Ethernet)
+        /// use binary search. Set this to false to always start with binary search, or true to try
+        /// larger sizes first on known paths. Jumbo probes also require the peer to raise
+        /// its [maximum UDP payload size](crate::EndpointConfig::max_udp_payload_size).
         ///
-        /// On a known path such as loopback, this can confirm the full size in one round trip.
-        /// For jumbo packets the peer must also raise its [maximum UDP payload size](crate::EndpointConfig::max_udp_payload_size).
-        /// Application data still uses the confirmed MTU until the probe is acknowledged.
-        /// If the probe fails after retries, binary search resumes below that size. Leave
-        /// this disabled on unknown paths to avoid delaying discovery with oversized probes.
+        /// Application data uses the confirmed MTU until the probe is acknowledged. A single
+        /// loss starts the usual binary search, which can still confirm the full size.
         ///
         /// This also applies after migration and black hole recovery. Pick a bound supported
         /// by the local socket and consider the initial congestion window, as probe bytes
         /// count toward bytes in flight and can temporarily delay queued data.
         pub fn probe_upper_bound_first(mut self, value: bool) -> Self {
-            self.probe_upper_bound_first = value;
+            self.probe_upper_bound_first = Some(value);
             self
         }
     }
@@ -997,8 +1009,8 @@ impl Default for MtuDiscoveryConfig {
     fn default() -> Self {
         Self {
             interval: Duration::from_secs(600),
-            upper_bound: 1452,
-            probe_upper_bound_first: false,
+            upper_bound: Self::DEFAULT_UPPER_BOUND,
+            probe_upper_bound_first: None,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
         }

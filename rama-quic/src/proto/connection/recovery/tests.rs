@@ -1,6 +1,6 @@
 use super::loss_delay;
 use crate::proto::{
-    Duration, Instant, TIMER_GRANULARITY,
+    Duration, Instant, MtuDiscoveryConfig, TIMER_GRANULARITY,
     connection::{
         mtud::MtuDiscovery,
         pacing::Pacer,
@@ -442,16 +442,26 @@ impl super::Connection {
         assert_eq!(self.loss_probe_budget, 0);
     }
 
-    pub(crate) fn assert_mtu_progress_with_a_full_window(&mut self, now: Instant) {
+    pub(crate) fn assert_mtu_progress_with_a_full_window(
+        &mut self,
+        now: Instant,
+        upper_first: bool,
+    ) {
         assert!(self.handshake_confirmed());
         assert!(self.streams.can_send_stream_data());
-        self.path.mtud = MtuDiscovery::new(1200, 1200, Some(1452), Default::default());
+        self.path.mtud = MtuDiscovery::new(
+            1200,
+            1200,
+            Some(1452),
+            MtuDiscoveryConfig::default().with_probe_upper_bound_first(upper_first),
+        );
+        let rounds = if upper_first { 1 } else { 4 };
         let rtt = Duration::from_millis(20);
         self.path.rtt = RttEstimator::new(rtt);
         let probes = self.stats.path.sent_plpmtud_probes;
         let streams = self.stats.frame_tx.stream;
         let mut buf = Vec::new();
-        for step in 0..4 {
+        for step in 0..rounds {
             let sent_at = now + rtt * step;
             let window = self.path.congestion.window();
             self.path.in_flight.bytes = window;
@@ -489,11 +499,19 @@ impl super::Connection {
             )
             .unwrap();
         }
-        assert_eq!(self.path.current_mtu(), 1452, "converges within four RTTs");
+        assert_eq!(
+            self.path.current_mtu(),
+            1452,
+            "converges within {rounds} RTTs"
+        );
         self.path.in_flight.bytes = 0;
-        self.path.pacing = Pacer::starting(rtt, self.path.congestion.window(), 1452, now + rtt * 4);
+        self.path.pacing =
+            Pacer::starting(rtt, self.path.congestion.window(), 1452, now + rtt * rounds);
         buf.clear();
-        assert!(self.poll_transmit(now + rtt * 4, 10, &mut buf).is_some());
+        assert!(
+            self.poll_transmit(now + rtt * rounds, 10, &mut buf)
+                .is_some()
+        );
         assert!(
             self.stats.frame_tx.stream > streams,
             "application data resumes"
