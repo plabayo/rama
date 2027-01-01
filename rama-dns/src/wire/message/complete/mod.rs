@@ -47,6 +47,14 @@ pub struct CompleteMessage {
 }
 
 impl CompleteMessage {
+    pub(super) fn shared_wire(&self) -> Bytes {
+        self.wire.clone()
+    }
+
+    pub(super) fn records(&self) -> &[WireEntry<ResourceRecord>] {
+        &self.records
+    }
+
     /// Copy a single DNS packet after checking its header and size.
     pub fn parse(packet: &[u8]) -> Result<Self, CompleteMessageError> {
         let header = reader::header(packet)?;

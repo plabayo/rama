@@ -1,4 +1,4 @@
-//! Fuzz both the partial and complete DNS message readers.
+//! Fuzz the DNS message readers and checked response reconstruction.
 //!
 //! Arbitrary octets must either parse or return a typed error — never panic,
 //! read out of bounds, or hang on a compression loop. The hook also asserts
@@ -13,6 +13,9 @@
 //!     cargo +nightly fuzz run dns_message -- -max_len=65535
 #![no_main]
 
+#[path = "dns_message/encode.rs"]
+mod encode;
+
 use libfuzzer_sys::fuzz_target;
 use rama::{
     bytes::Bytes,
@@ -20,6 +23,9 @@ use rama::{
 };
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(header) = MessageHeader::parse(data) {
+        encode::check_header(&header);
+    }
     let bytes = Bytes::copy_from_slice(data);
     let complete = CompleteMessage::parse_bytes(&bytes);
     assert_eq!(complete, CompleteMessage::parse(data));
@@ -27,6 +33,11 @@ fuzz_target!(|data: &[u8]| {
         Ok(packet) => {
             assert_eq!(packet.as_wire(), data);
             let header = packet.header();
+            if header.is_response() {
+                encode::check_edits(&packet);
+            } else {
+                encode::check_replies(&packet);
+            }
             assert_eq!(
                 packet.questions().len(),
                 usize::from(header.question_count())

@@ -117,6 +117,9 @@ fn header_edits_change_only_the_requested_field() {
         let set = HeaderFlags::default().with_flag(flag, true);
         assert!(set.contains(flag));
         assert_eq!(set.bits(), mask);
+        let mut updated = HeaderFlags::default();
+        updated.set_opcode(OpCode::Query).set_flag(flag, true);
+        assert_eq!(updated, set);
         assert_eq!(set.with_flag(flag, true), set);
 
         let cleared = HeaderFlags::from_bits(u16::MAX).with_flag(flag, false);
