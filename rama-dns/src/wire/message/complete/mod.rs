@@ -51,7 +51,7 @@ impl CompleteMessage {
         self.wire.clone()
     }
 
-    pub(super) fn records(&self) -> &[WireEntry<ResourceRecord>] {
+    pub(crate) fn records(&self) -> &[WireEntry<ResourceRecord>] {
         &self.records
     }
 
@@ -84,6 +84,13 @@ impl CompleteMessage {
     #[must_use]
     pub const fn header(&self) -> &MessageHeader {
         &self.header
+    }
+
+    /// The single decoded question, if present. Use [`Self::questions`]
+    /// when the original wire offsets are also needed.
+    #[must_use]
+    pub fn question(&self) -> Option<&Question> {
+        self.question.as_ref().map(WireEntry::value)
     }
 
     /// Zero or one questions.

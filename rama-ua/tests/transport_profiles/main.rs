@@ -18,10 +18,10 @@ use rama_net::{
     client::pool::PoolPartition,
     fingerprint::FingerprintError,
     ip::{
-        TrafficClass,
+        IpFamily, TrafficClass,
         dispatch::Dispatcher,
         io::{PacketCapabilities, PacketReceiverExt, memory::linked_pair},
-        profile::{Family, Header, IpProfile, Path},
+        profile::{Header, IpProfile, Path},
     },
     transport::{
         TransportProtocol as Protocol,
@@ -98,7 +98,7 @@ use std::{collections::BTreeSet, fs, sync::Arc};
 use std::{net::SocketAddr, time::Duration as Time};
 use tokio::time::timeout;
 
-fn key(family: Family, protocol: Protocol) -> Key {
+fn key(family: IpFamily, protocol: Protocol) -> Key {
     Key {
         os: "Linux".into(),
         release: "7.0.14".into(),
@@ -119,8 +119,8 @@ fn key(family: Family, protocol: Protocol) -> Key {
 fn rows() -> Vec<Variant> {
     let mut rows = vec![];
     for (family, syn, udp) in [
-        (Family::V4, &fixtures::SYN4[..], &fixtures::UDP4[..]),
-        (Family::V6, &fixtures::SYN6[..], &fixtures::UDP6[..]),
+        (IpFamily::V4, &fixtures::SYN4[..], &fixtures::UDP4[..]),
+        (IpFamily::V6, &fixtures::SYN6[..], &fixtures::UDP6[..]),
     ] {
         let o = capture::syn(syn, Role::Passive).unwrap();
         rows.push(Variant::tcp(key(family, Protocol::Tcp), "syn", &o, 0).unwrap());
@@ -128,7 +128,7 @@ fn rows() -> Vec<Variant> {
             panic!()
         };
         rows.push(Variant::udp(key(family, Protocol::Udp), "echo", &d, 0).unwrap());
-        if family == Family::V4 {
+        if family == IpFamily::V4 {
             for (name, hop) in [("near", 63), ("far", 61)] {
                 let mut k = key(family, Protocol::Tcp);
                 k.release = "test".into();
@@ -273,7 +273,7 @@ fn shared_compiled_set() {
         .unwrap()
         .into_iter()
         .collect();
-    db.select_transport(&key(Family::V4, Protocol::Tcp), "syn")
+    db.select_transport(&key(IpFamily::V4, Protocol::Tcp), "syn")
         .unwrap();
     bytes[7] = 8;
     decode_compiled_profiles(&bytes).unwrap_err();
@@ -333,11 +333,11 @@ fn overflow_is_reported_for_the_affected_family() {
     }
     let db = build(variants);
     assert_eq!(
-        db.select_transport(&key(Family::V4, Protocol::Tcp), "syn")
+        db.select_transport(&key(IpFamily::V4, Protocol::Tcp), "syn")
             .unwrap_err(),
         Error::Limit
     );
-    db.select_transport(&key(Family::V6, Protocol::Tcp), "syn")
+    db.select_transport(&key(IpFamily::V6, Protocol::Tcp), "syn")
         .unwrap();
     let syn = capture::syn(&fixtures::SYN4, Role::Passive).unwrap();
     assert!(matches!(
@@ -354,13 +354,13 @@ fn duplicate_name_only_blocks_the_ambiguous_lookup() {
     variants.push(other);
     let db = build(variants);
     assert_eq!(
-        db.select_transport(&key(Family::V4, Protocol::Tcp), "syn")
+        db.select_transport(&key(IpFamily::V4, Protocol::Tcp), "syn")
             .unwrap_err(),
         Error::Duplicate
     );
-    db.select_transport(&key(Family::V6, Protocol::Tcp), "syn")
+    db.select_transport(&key(IpFamily::V6, Protocol::Tcp), "syn")
         .unwrap();
-    db.select_transport(&key(Family::V4, Protocol::Udp), "echo")
+    db.select_transport(&key(IpFamily::V4, Protocol::Udp), "echo")
         .unwrap();
 }
 
@@ -479,7 +479,7 @@ fn inspection_and_weighted_selection() {
 fn override_precedes_path_and_does_not_mutate_shared_variant() {
     let db = build(rows());
     let selected = db
-        .select_transport(&key(Family::V4, Protocol::Tcp), "syn")
+        .select_transport(&key(IpFamily::V4, Protocol::Tcp), "syn")
         .unwrap();
     let updated = selected
         .clone()
@@ -496,7 +496,7 @@ fn override_precedes_path_and_does_not_mutate_shared_variant() {
     assert_eq!(selected.variant(), updated.variant());
     assert_eq!(selected.tcp().unwrap().syn.hop_limit, 64);
     let path = Path {
-        family: Family::V4,
+        family: IpFamily::V4,
         mtu: 1400,
         endpoint: PacketCapabilities::new(1500, 1, 1),
     };
@@ -522,7 +522,7 @@ async fn udp_builder_keeps_quic_limits_local_to_quic() {
     let mut connector = UdpConnector::new(stack, ([192, 0, 2, 1], 0).into(), 1100);
     let ext = Extensions::new();
     build(rows())
-        .select_transport(&key(Family::V4, Protocol::Udp), "echo")
+        .select_transport(&key(IpFamily::V4, Protocol::Udp), "echo")
         .unwrap()
         .publish(&ext)
         .unwrap();
@@ -548,7 +548,7 @@ async fn quic_requires_df_without_changing_the_udp_selection() {
     let connector = UdpConnector::new(stack, ([192, 0, 2, 1], 0).into(), 1500);
     let ext = Extensions::new();
     build(rows())
-        .select_transport(&key(Family::V4, Protocol::Udp), "echo")
+        .select_transport(&key(IpFamily::V4, Protocol::Udp), "echo")
         .unwrap()
         .override_udp(|p| {
             p.ip.header = Header::V4 {
@@ -596,7 +596,7 @@ async fn quic_requires_df_without_changing_the_udp_selection() {
 
 #[tokio::test]
 async fn quic_bindings_keep_profile_and_limits_per_socket() {
-    for family in [Family::V4, Family::V6] {
+    for family in [IpFamily::V4, IpFamily::V6] {
         let (mut local, peer) = addresses(family);
         local.set_port(0);
         let (a, mut b) = linked_pair(8.try_into().unwrap(), 1500.try_into().unwrap());
@@ -620,11 +620,11 @@ async fn quic_bindings_keep_profile_and_limits_per_socket() {
                     p.apc = true;
                     p.mds = Some(1200);
                     p.ip.header = match family {
-                        Family::V4 => Header::V4 {
+                        IpFamily::V4 => Header::V4 {
                             dont_fragment: true,
                             generate_id: true,
                         },
-                        Family::V6 => Header::V6 {
+                        IpFamily::V6 => Header::V6 {
                             generate_label: true,
                         },
                     };
@@ -642,8 +642,8 @@ async fn quic_bindings_keep_profile_and_limits_per_socket() {
         let (two, other) = bind(49);
         assert_ne!(applied.selection, other.selection);
         let max = match family {
-            Family::V4 => one.capabilities().max_payload_ipv4,
-            Family::V6 => one.capabilities().max_payload_ipv6,
+            IpFamily::V4 => one.capabilities().max_payload_ipv4,
+            IpFamily::V6 => one.capabilities().max_payload_ipv6,
         };
         assert_eq!(max, 1300 - usize::from(family.header_len()) - 8 - 14);
         let mut first = one.create_sender().clone();
@@ -676,8 +676,8 @@ async fn quic_bindings_keep_profile_and_limits_per_socket() {
             let udp = decode(bytes, family, 17, hop);
             assert_eq!(&udp[udp.len() - 5..], &[4, 4, 4, 176, 0]);
             match family {
-                Family::V4 => assert_ne!(word(bytes, 4), 0),
-                Family::V6 => assert_ne!(long(bytes, 0) & 0xfffff, 0),
+                IpFamily::V4 => assert_ne!(word(bytes, 4), 0),
+                IpFamily::V6 => assert_ne!(long(bytes, 0) & 0xfffff, 0),
             }
         }
         assert_eq!(seen, [true, true]);
@@ -685,7 +685,7 @@ async fn quic_bindings_keep_profile_and_limits_per_socket() {
     }
 }
 
-fn path(family: Family) -> Path {
+fn path(family: IpFamily) -> Path {
     Path {
         family,
         mtu: 1500,
@@ -693,10 +693,10 @@ fn path(family: Family) -> Path {
     }
 }
 
-fn addresses(family: Family) -> (SocketAddr, SocketAddr) {
+fn addresses(family: IpFamily) -> (SocketAddr, SocketAddr) {
     let (a, b) = match family {
-        Family::V4 => ("192.0.2.1:4300", "192.0.2.2:443"),
-        Family::V6 => ("[2001:db8::1]:4300", "[2001:db8::2]:443"),
+        IpFamily::V4 => ("192.0.2.1:4300", "192.0.2.2:443"),
+        IpFamily::V6 => ("[2001:db8::1]:4300", "[2001:db8::2]:443"),
     };
     (a.parse().unwrap(), b.parse().unwrap())
 }
@@ -729,7 +729,7 @@ fn long(buf: &[u8], at: usize) -> u32 {
 }
 
 // Independent byte offsets and checksums. UDP excludes alignment and surplus.
-fn decode(packet: &[u8], family: Family, protocol: u8, hop: u8) -> &[u8] {
+fn decode(packet: &[u8], family: IpFamily, protocol: u8, hop: u8) -> &[u8] {
     fn valid(bytes: &[u8]) -> bool {
         let sum: u32 = bytes
             .chunks(2)
@@ -738,7 +738,7 @@ fn decode(packet: &[u8], family: Family, protocol: u8, hop: u8) -> &[u8] {
         sum > 0 && sum.is_multiple_of(65535)
     }
     let (mut pseudo, body) = match family {
-        Family::V4 => {
+        IpFamily::V4 => {
             assert_eq!(&packet[..2], &[0x45, 0]);
             assert_eq!(usize::from(word(packet, 2)), packet.len());
             assert_eq!(&packet[6..10], &[0x40, 0, hop, protocol]);
@@ -747,7 +747,7 @@ fn decode(packet: &[u8], family: Family, protocol: u8, hop: u8) -> &[u8] {
             p.extend([0, protocol]);
             (p, &packet[20..])
         }
-        Family::V6 => {
+        IpFamily::V6 => {
             assert_eq!(word(packet, 0) >> 4, 0x600);
             assert_eq!(usize::from(word(packet, 4)) + 40, packet.len());
             assert_eq!(&packet[6..8], &[protocol, hop]);
@@ -762,7 +762,7 @@ fn decode(packet: &[u8], family: Family, protocol: u8, hop: u8) -> &[u8] {
         body.len()
     };
     pseudo.extend((n as u16).to_be_bytes());
-    if family == Family::V6 {
+    if family == IpFamily::V6 {
         pseudo.extend([0, 0, 0, protocol]);
     }
     pseudo.extend(&body[..n]);
@@ -789,7 +789,7 @@ fn trace(row: &Variant, origin: u64) -> Vec<Vec<u8>> {
     let syn = send(&mut x, origin);
     let t = decode(&syn, family, 6, hop);
     assert_eq!((t[13], long(t, 4), word(t, 14)), (2, 100, p.initial_window));
-    let golden = if family == Family::V4 {
+    let golden = if family == IpFamily::V4 {
         &fixtures::SYN4[20..]
     } else {
         &fixtures::SYN6[40..]
@@ -811,7 +811,7 @@ fn trace(row: &Variant, origin: u64) -> Vec<Vec<u8>> {
         Ja4T::compute_from_observation(&syn_obs)
             .unwrap()
             .to_string(),
-        if family == Family::V4 {
+        if family == IpFamily::V4 {
             "64240_2-4-8-1-3_1460_10"
         } else {
             "64800_2-4-8-1-3_1440_10"
@@ -867,7 +867,7 @@ fn trace(row: &Variant, origin: u64) -> Vec<Vec<u8>> {
     receive(&mut y, deadline + 32, &last);
     assert_eq!(x.events().state, State::TimeWait);
     for (i, pkt) in [&syn, &ack, &lost, &retry, &fin, &last].iter().enumerate() {
-        if family == Family::V4 {
+        if family == IpFamily::V4 {
             assert_eq!(word(pkt, 4), 0x1234 + i as u16);
         } else {
             assert_eq!(long(pkt, 0) & 0xfffff, 0x1234);
@@ -969,7 +969,7 @@ async fn udp_options_and_independent_decode() {
                 } else {
                     assert_eq!(end, body.len());
                 }
-                if family == Family::V6 {
+                if family == IpFamily::V6 {
                     let label = long(&packet, 0) & 0xfffff;
                     assert_ne!(label, 0);
                     assert_eq!(prior.get_or_insert(label), &label);
@@ -993,8 +993,8 @@ async fn udp_options_and_independent_decode() {
 
 #[test]
 fn preparation_checks_modes_generators_and_negotiation() {
-    let v4 = path(Family::V4);
-    let ip = IpProfile::new(Family::V4);
+    let v4 = path(IpFamily::V4);
+    let ip = IpProfile::new(IpFamily::V4);
     let mut p = TcpPolicy::for_ip(ip);
     p.initial_rto = Time::from_secs(2);
     p.syn.ip_profile = Some(Header::V4 {
@@ -1006,7 +1006,7 @@ fn preparation_checks_modes_generators_and_negotiation() {
         generate_id: false,
     });
     let strict = p.prepare(v4, Mode::Strict).unwrap();
-    let (a, b) = addresses(Family::V4);
+    let (a, b) = addresses(IpFamily::V4);
     let mut x = Connection::with_ip_seed(a, b, strict.policy(), Role::Active, 42, 65535).unwrap();
     let mut remote = TcpPolicy::default();
     remote.syn_ack.options = Layout::EMPTY;
@@ -1057,11 +1057,11 @@ fn preparation_checks_modes_generators_and_negotiation() {
     Layout::replay(&[1, 1, 8, 10, 1, 2, 3, 4, 0, 0, 0, 0]).unwrap_err();
     Layout::replay(&[34, 4, 1, 2]).unwrap_err();
     Layout::replay(&[1; 44]).unwrap_err();
-    let mut u = UdpProfile::new(IpProfile::new(Family::V6));
+    let mut u = UdpProfile::new(IpProfile::new(IpFamily::V6));
     u.apc = true;
     u.mds = Some(1200);
     u.omit_ipv4_checksum = true;
-    let v6 = path(Family::V6);
+    let v6 = path(IpFamily::V6);
     u.prepare(v6, false, Mode::Strict).unwrap_err();
     assert_eq!(
         u.prepare(v6, false, Mode::BestEffort)
@@ -1077,7 +1077,7 @@ fn preparation_checks_modes_generators_and_negotiation() {
 async fn concurrent_extension_choices_and_ephemeral_listener_routes() {
     timeout(Time::from_secs(5), async {
         let db = build(rows());
-        let client_key = key(Family::V4, Protocol::Tcp);
+        let client_key = key(IpFamily::V4, Protocol::Tcp);
         let make = |hop| {
             let ext = Extensions::new();
             db.select_transport(&client_key, "syn")

@@ -9,7 +9,11 @@ use std::{
 use rama_core::bytes::Bytes;
 use rama_net::{address::Domain, tls::ApplicationProtocol};
 
-use super::{message::bounded_capacity, *};
+use super::{
+    fixtures::{binding, dns_message, question_wire, record_wire},
+    message::bounded_capacity,
+    *,
+};
 
 const FOO_EXAMPLE_COM: &[u8] = b"\x03foo\x07example\x03com\x00";
 
@@ -45,38 +49,6 @@ fn owned_txt_strings(iter: impl ExactSizeIterator<Item = Bytes>) -> Vec<Bytes> {
 const DNS_CLASS_IN: u16 = 1;
 const DNS_CLASS_CH: u16 = 3;
 
-fn dns_message(id: u16, flags: u16, counts: [u16; 4], sections: &[u8]) -> Vec<u8> {
-    let mut wire = Vec::with_capacity(MessageHeader::WIRE_LEN + sections.len());
-    wire.extend_from_slice(&id.to_be_bytes());
-    wire.extend_from_slice(&flags.to_be_bytes());
-    for count in counts {
-        wire.extend_from_slice(&count.to_be_bytes());
-    }
-    wire.extend_from_slice(sections);
-    wire
-}
-
-fn question_wire(name: &[u8], record_type: RecordType, class: u16) -> Vec<u8> {
-    let mut wire = name.to_vec();
-    wire.extend_from_slice(&u16::from(record_type).to_be_bytes());
-    wire.extend_from_slice(&class.to_be_bytes());
-    wire
-}
-
-fn record_wire(
-    name: &[u8],
-    record_type: RecordType,
-    class: u16,
-    ttl: u32,
-    rdata: &[u8],
-) -> Vec<u8> {
-    let mut wire = question_wire(name, record_type, class);
-    wire.extend_from_slice(&ttl.to_be_bytes());
-    wire.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    wire.extend_from_slice(rdata);
-    wire
-}
-
 /// One answer section holding a single record with a root owner name.
 fn one_answer(record_type: RecordType, class: u16, rdata: &[u8]) -> Vec<u8> {
     dns_message(
@@ -90,17 +62,6 @@ fn one_answer(record_type: RecordType, class: u16, rdata: &[u8]) -> Vec<u8> {
 fn points_into(slice: &[u8], parent: &[u8]) -> bool {
     let start = parent.as_ptr() as usize;
     (start..start + parent.len()).contains(&(slice.as_ptr() as usize))
-}
-
-fn binding(priority: u16, target: &[u8], params: &[(u16, &[u8])]) -> Vec<u8> {
-    let mut wire = priority.to_be_bytes().to_vec();
-    wire.extend_from_slice(target);
-    for (key, value) in params {
-        wire.extend_from_slice(&key.to_be_bytes());
-        wire.extend_from_slice(&(value.len() as u16).to_be_bytes());
-        wire.extend_from_slice(value);
-    }
-    wire
 }
 
 #[test]
@@ -482,6 +443,28 @@ fn record_type_covers_existing_and_new_resolver_types() {
         core::cmp::Ordering::Equal
     );
     assert!(SvcParamKey::Unknown(7) < SvcParamKey::Invalid);
+}
+
+#[test]
+fn folded_suffixes_respect_binary_label_boundaries_and_include_root() {
+    let name = Name::from_wire(b"\x03.\0X\x03Com\0").unwrap();
+    let mut buffer = [0; Name::MAX_WIRE_LEN];
+    assert!(name.folded_suffixes(&mut buffer).eq([
+        b"\x03.\0x\x03com\0".as_slice(),
+        b"\x03com\0",
+        b"\0",
+    ]));
+}
+
+#[test]
+fn record_helpers_distinguish_wire_types_and_decoded_data() {
+    let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    assert_eq!(RecordData::Aaaa(mapped).ip_addr(), Some(IpAddr::V6(mapped)));
+    assert!(
+        RecordData::Opaque(Bytes::from_static(&[0; 4]))
+            .ip_addr()
+            .is_none()
+    );
 }
 
 #[test]

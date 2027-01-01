@@ -218,3 +218,23 @@ enum_builder! {
         ReservedMax => 65535,
     }
 }
+
+impl RecordType {
+    /// Whether this type carries an IPv4 or IPv6 host address.
+    #[must_use]
+    pub const fn is_address(self) -> bool {
+        matches!(self, Self::A | Self::AAAA)
+    }
+
+    /// Whether this type uses the service binding format (RFC 9460).
+    #[must_use]
+    pub const fn is_service_binding(self) -> bool {
+        matches!(self, Self::HTTPS | Self::SVCB)
+    }
+
+    /// Whether this question requests a full or incremental zone transfer.
+    #[must_use]
+    pub const fn is_zone_transfer(self) -> bool {
+        matches!(self, Self::AXFR | Self::IXFR)
+    }
+}

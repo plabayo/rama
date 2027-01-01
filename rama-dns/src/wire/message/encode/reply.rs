@@ -44,6 +44,20 @@ impl MessageHeader {
 }
 
 impl CompleteMessage {
+    // A questionless QUERY can probe EDNS support (RFC 9619 §4). It
+    // needs the normal response flags and fresh OPT, but no question.
+    pub(crate) fn probe_response(&self, recursion_available: bool) -> Result<Bytes, EncodeError> {
+        if self.has_transaction_signature() {
+            return Err(EncodeError::Protected);
+        }
+        let flags = self
+            .header()
+            .reply_flags(ResponseCode::NoError)?
+            .with_flag(HeaderFlag::RecursionAvailable, recursion_available);
+        let out = Writer::new(self.header().id(), self.reply_capacity());
+        self.finish_reply(out, flags, Counts::default(), 0)
+    }
+
     /// Answer a parsed request with a fresh error, echoing only a safe
     /// question. A zero-question request stays questionless. Transaction
     /// signatures require a separate authenticated response path.
@@ -97,23 +111,28 @@ impl CompleteMessage {
             + usize::from(self.edns().is_some()) * MIN_RECORD_WIRE_LEN
     }
 
-    fn safe_question(&self) -> Option<&Question> {
+    // Admission and local replies must agree on which question can
+    // safely be echoed. A questionless probe is valid too (RFC 9619).
+    pub(crate) fn has_valid_query_sections(&self) -> bool {
         let header = self.header();
-        if header.is_truncated()
-            || header.flags().has_reserved_bit()
-            || self.response_code().bits() != 0
-            || !self.answers().is_empty()
-            || !self.authority().is_empty()
-        {
-            return None;
-        }
-        let q = self.questions().first()?.value();
-        (valid_question_type(q.record_type())
-            && !matches!(
-                q.class(),
-                RecordClass::Reserved | RecordClass::ReservedMax | RecordClass::NONE
-            ))
-        .then_some(q)
+        // Ignore unassigned request flags (RFC 8906 §4). Fresh replies
+        // start from a clean word and never copy the reserved bit.
+        !header.is_truncated()
+            && self.response_code().bits() == 0
+            && self.answers().is_empty()
+            && self.authority().is_empty()
+            && self.question().is_none_or(|question| {
+                valid_question_type(question.record_type())
+                    && !matches!(
+                        question.class(),
+                        RecordClass::Reserved | RecordClass::ReservedMax | RecordClass::NONE
+                    )
+            })
+    }
+
+    fn safe_question(&self) -> Option<&Question> {
+        let question = self.question()?;
+        self.has_valid_query_sections().then_some(question)
     }
 
     fn finish_reply(

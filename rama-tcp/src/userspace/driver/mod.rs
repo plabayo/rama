@@ -14,13 +14,12 @@ use rama_core::error::BoxErrorExt as _;
 use rama_core::io::BufSlot;
 use rama_crypto::hmac::HmacSha2;
 use rama_net::ip::{
-    IpProtocol,
+    IpFamily, IpProtocol,
     dispatch::{Dispatcher, Input},
     fragment::{DispatchError, Limits as FragmentLimits, Reassembler},
     io::{
         PacketCapabilities, PacketMetadata, PacketReceiverOwned, PacketSenderOwned, ReceiveBatch,
     },
-    profile::Family,
 };
 use rand::random;
 use slab::Slab;
@@ -682,7 +681,7 @@ impl Stack {
                 || candidate
                     .syn
                     .ip_profile
-                    .is_some_and(|h| h.family() != Family::of(addr.ip()))
+                    .is_some_and(|h| h.family() != IpFamily::of(addr.ip()))
                 || (peer.is_ipv6() && candidate.mtu < 1280)
                 || peers.insert(peer, self.policy(Some(candidate))?).is_some()
             {
@@ -694,7 +693,7 @@ impl Stack {
             .get()
             .syn
             .ip_profile
-            .is_some_and(|h| h.family() != Family::of(addr.ip()))
+            .is_some_and(|h| h.family() != IpFamily::of(addr.ip()))
             || addr.port() == 0
             || addr.ip().is_unspecified()
             || addr.ip().is_multicast()

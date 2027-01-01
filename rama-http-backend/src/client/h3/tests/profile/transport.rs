@@ -1,9 +1,9 @@
 use super::*;
 use rama_net::{
     ip::{
-        TrafficClass,
+        IpFamily, TrafficClass,
         io::{PacketReceiver, PacketReceiverExt, PacketSenderExt, memory::linked_pair},
-        profile::{Family, Header, IpProfile},
+        profile::{Header, IpProfile},
     },
     transport::{TransportProtocol, replay::Mode},
 };
@@ -59,7 +59,7 @@ async fn exchange() {
             release: "test".into(),
             build: "test".into(),
             sender: Sender::Client,
-            family: Family::V4,
+            family: IpFamily::V4,
             protocol: TransportProtocol::Udp,
             scenario: "h3".into(),
             path_class: "direct".into(),

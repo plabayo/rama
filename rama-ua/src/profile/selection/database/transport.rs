@@ -18,10 +18,7 @@ use rama_core::extensions::{Extension, Extensions};
 use rama_net::{
     client::pool::{PoolPartition, ReuseKey},
     fingerprint::FingerprintError,
-    ip::{
-        TrafficClass,
-        profile::{Family, Header},
-    },
+    ip::{IpFamily, TrafficClass, profile::Header},
     transport::{TransportProtocol, replay::Difference},
 };
 use rama_tcp::{
@@ -472,7 +469,7 @@ impl UserAgentDatabase {
             role,
             hops,
             Fields {
-                family: Family::of(observation.source.ip()),
+                family: IpFamily::of(observation.source.ip()),
                 hop: observation.hop_limit,
                 class: TrafficClass::from_bits(observation.traffic_class),
                 generated,
@@ -510,7 +507,7 @@ impl UserAgentDatabase {
             sender,
             hops,
             Fields {
-                family: Family::of(observation.header.source.ip()),
+                family: IpFamily::of(observation.header.source.ip()),
                 hop: observation.header.hop_limit,
                 class: TrafficClass::from_bits(observation.header.traffic_class),
                 generated,
@@ -618,7 +615,7 @@ impl UserAgentDatabase {
 
 #[derive(Clone, Copy)]
 struct Fields {
-    family: Family,
+    family: IpFamily,
     hop: u8,
     class: TrafficClass,
     generated: bool,

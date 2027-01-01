@@ -9,8 +9,8 @@ use super::{
 };
 use rama_net::{
     ip::{
-        EcnCodepoint,
-        profile::{Family, Header, IpProfile, Path},
+        EcnCodepoint, IpFamily,
+        profile::{Header, IpProfile, Path},
     },
     transport::replay::{Difference, Mode, Reason},
 };
@@ -124,8 +124,8 @@ impl Policy {
         let header = self.syn.ip_profile.ok_or_else(|| invalid("ip", "family"))?;
         let family = header.family();
         let minimum = match family {
-            Family::V4 => 576,
-            Family::V6 => 1280,
+            IpFamily::V4 => 576,
+            IpFamily::V6 => 1280,
         };
         let mtu = path.resolve(family, self.mtu, minimum, mode, &mut report)?;
         let max_mss = mtu - family.header_len() - 20;
@@ -230,8 +230,8 @@ impl Prepared {
         let header = requested
             .ip_profile
             .ok_or_else(|| invalid("ip", "family"))?;
-        if local.ipv4.is_some() != (header.family() == Family::V4)
-            || local.flow_label.is_some() != (header.family() == Family::V6)
+        if local.ipv4.is_some() != (header.family() == IpFamily::V4)
+            || local.flow_label.is_some() != (header.family() == IpFamily::V6)
         {
             return Err(invalid("ip", "family"));
         }

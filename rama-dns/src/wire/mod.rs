@@ -64,4 +64,6 @@ pub use service_binding::{
 pub use txt::{Txt, TxtParseError};
 
 #[cfg(test)]
+pub(crate) mod fixtures;
+#[cfg(test)]
 mod tests;

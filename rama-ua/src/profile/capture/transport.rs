@@ -12,8 +12,8 @@ use crate::profile::{
 };
 use rama_net::{
     ip::{
-        IpProtocol, TrafficClass,
-        profile::{Family, Header, IpProfile},
+        IpFamily, IpProtocol, TrafficClass,
+        profile::{Header, IpProfile},
     },
     transport::TransportProtocol as Protocol,
 };
@@ -50,7 +50,7 @@ pub struct TransportKey {
     pub release: Box<str>,
     pub build: Box<str>,
     pub sender: Sender,
-    pub family: Family,
+    pub family: IpFamily,
     pub protocol: Protocol,
     pub scenario: Box<str>,
     pub path_class: Box<str>,
@@ -107,8 +107,8 @@ impl TransportKey {
         w.u8(u8::from(k.sender == Sender::Server))?;
 
         w.u8(match self.family {
-            Family::V4 => 4,
-            Family::V6 => 6,
+            IpFamily::V4 => 4,
+            IpFamily::V6 => 6,
         })?;
         w.u8(match self.protocol {
             Protocol::Tcp => 6,
@@ -141,8 +141,8 @@ impl TransportKey {
         };
 
         let family = match r.u8()? {
-            4 => Family::V4,
-            6 => Family::V6,
+            4 => IpFamily::V4,
+            6 => IpFamily::V6,
             _ => return Err(INVALID),
         };
         let protocol = match r.u8()? {
@@ -254,8 +254,8 @@ impl TransportCapture {
         if o.is_reassembled()
             || o.udp_len < wire::HEADER_LEN
             || o.ip_options.as_deref() != Some(&[])
-            || o.next_header != (key.family == Family::V6).then_some(IpProtocol::UDP)
-            || (key.family == Family::V6 && o.checksum == 0)
+            || o.next_header != (key.family == IpFamily::V6).then_some(IpProtocol::UDP)
+            || (key.family == IpFamily::V6 && o.checksum == 0)
         {
             return Err(Error::Unsupported("UDP packet layout"));
         }
@@ -281,7 +281,7 @@ impl TransportCapture {
     pub(crate) fn check_context(&self, ctx: &ConnectionContext) -> Result<(), Error> {
         if ctx
             .ip_family
-            .is_some_and(|f| (f == ConnectionIpFamily::V4) != (self.key.family == Family::V4))
+            .is_some_and(|f| (f == ConnectionIpFamily::V4) != (self.key.family == IpFamily::V4))
             || ctx.transport.is_some_and(|t| {
                 self.key.protocol
                     != match t {
@@ -334,7 +334,7 @@ impl TransportCapture {
                 w.bytes(options.bytes())?;
             }
             (Protocol::Udp, Opening::Udp { checksum, apc, mds }) => {
-                if !checksum && k.family == Family::V6 {
+                if !checksum && k.family == IpFamily::V6 {
                     return Err(INVALID);
                 }
                 w.u8(17)?;

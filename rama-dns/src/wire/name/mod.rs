@@ -138,6 +138,39 @@ impl Name {
         self.0.len() == 1
     }
 
+    // Fold once for all suffix probes. A valid length octet is at
+    // most 63, so ASCII folding preserves even binary label boundaries.
+    pub(crate) fn folded_suffixes<'a>(
+        &self,
+        buffer: &'a mut [u8; Self::MAX_WIRE_LEN],
+    ) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let wire = &mut buffer[..self.0.len()];
+        wire.copy_from_slice(self.as_wire());
+        wire.make_ascii_lowercase();
+
+        core::iter::successors(Some(&*wire), |suffix| {
+            let len = usize::from(suffix[0]);
+            (len != 0).then(|| &suffix[len + 1..])
+        })
+    }
+
+    /// Return the whole labels before a matching suffix, without a root
+    /// terminator. An exact match has an empty prefix. A length octet
+    /// embedded in a binary label must never start a match.
+    pub(crate) fn prefix_before(&self, suffix: &Self) -> Option<&[u8]> {
+        let wire = self.as_wire();
+        let split = wire.len().checked_sub(suffix.as_wire().len())?;
+        if !wire[split..].eq_ignore_ascii_case(suffix.as_wire()) {
+            return None;
+        }
+
+        let mut offset = 0;
+        while offset < split {
+            offset += 1 + usize::from(wire[offset]);
+        }
+        (offset == split).then_some(&wire[..split])
+    }
+
     /// Convert this wire name to Rama's presentation-domain type.
     ///
     /// The root name and names with label octets that [`Domain`] cannot

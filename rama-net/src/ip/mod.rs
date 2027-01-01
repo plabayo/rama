@@ -21,6 +21,9 @@
 //! # Ok::<(), rama_net::ip::IpPacketError>(())
 //! ```
 
+use core::net::IpAddr;
+use serde::Serialize;
+
 pub mod dispatch;
 pub mod fragment;
 pub mod icmp;
@@ -43,6 +46,33 @@ pub use packet::{
     IpFragment, IpPacket, IpPacketError, Ipv4Header, Ipv4Option, Ipv4Options, Ipv4Packet,
     Ipv6Extension, Ipv6Extensions, Ipv6Header, Ipv6Packet, decrement_hop_limit, set_traffic_class,
 };
+
+/// The address family of an IP packet or address.
+#[derive(Serialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum IpFamily {
+    /// Internet Protocol version 4.
+    V4,
+    /// Internet Protocol version 6.
+    V6,
+}
+
+impl IpFamily {
+    /// The family of the address as represented. An IPv4-mapped IPv6
+    /// address is IPv6 until the caller canonicalizes it.
+    #[must_use]
+    pub const fn of(addr: IpAddr) -> Self {
+        if addr.is_ipv4() { Self::V4 } else { Self::V6 }
+    }
+
+    /// Fixed base header, without IPv4 options or IPv6 extensions.
+    #[must_use]
+    pub const fn header_len(self) -> u16 {
+        match self {
+            Self::V4 => 20,
+            Self::V6 => 40,
+        }
+    }
+}
 
 /// Conventional IP MTU in bytes on Ethernet without jumbo frames.
 pub const ETHERNET_MTU: u16 = 1500;
