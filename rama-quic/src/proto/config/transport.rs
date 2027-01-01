@@ -920,6 +920,7 @@ impl Default for AckFrequencyConfig {
 pub struct MtuDiscoveryConfig {
     pub(crate) interval: Duration,
     pub(crate) upper_bound: u16,
+    pub(crate) probe_upper_bound_first: bool,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
 }
@@ -952,6 +953,25 @@ impl MtuDiscoveryConfig {
     }
 
     rama_utils::macros::generate_set_and_with! {
+        /// Start each MTU search at the smaller of the configured upper bound and the
+        /// peer's maximum UDP payload size. Disabled by default.
+        ///
+        /// On a known path such as loopback, this can confirm the full size in one round trip.
+        /// For jumbo packets the peer must also raise its [maximum UDP payload size](crate::EndpointConfig::max_udp_payload_size).
+        /// Application data still uses the confirmed MTU until the probe is acknowledged.
+        /// If the probe fails after retries, binary search resumes below that size. Leave
+        /// this disabled on unknown paths to avoid delaying discovery with oversized probes.
+        ///
+        /// This also applies after migration and black hole recovery. Pick a bound supported
+        /// by the local socket and consider the initial congestion window, as probe bytes
+        /// count toward bytes in flight and can temporarily delay queued data.
+        pub fn probe_upper_bound_first(mut self, value: bool) -> Self {
+            self.probe_upper_bound_first = value;
+            self
+        }
+    }
+
+    rama_utils::macros::generate_set_and_with! {
         /// Specifies the amount of time that MTU discovery should wait after a black hole was detected
         /// before running again. Defaults to one minute.
         ///
@@ -965,7 +985,7 @@ impl MtuDiscoveryConfig {
 
     rama_utils::macros::generate_set_and_with! {
         /// Specifies the minimum MTU change to stop the MTU discovery phase.
-        /// Defaults to 20.
+        /// Defaults to 20. Values below one are treated as one byte.
         pub fn minimum_change(mut self, value: u16) -> Self {
             self.minimum_change = value;
             self
@@ -978,6 +998,7 @@ impl Default for MtuDiscoveryConfig {
         Self {
             interval: Duration::from_secs(600),
             upper_bound: 1452,
+            probe_upper_bound_first: false,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
         }

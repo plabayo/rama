@@ -210,19 +210,12 @@ impl EnabledMtuDiscovery {
 
     /// Returns the amount of bytes that should be sent as an MTU probe, if any
     fn poll_transmit(&mut self, now: Instant, current_mtu: u16, next_pn: u64) -> Option<u16> {
-        if matches!(&self.phase, Phase::Initial) {
-            // Start the first search
-            self.phase = Phase::Searching(SearchState::new(
-                current_mtu,
-                self.peer_max_udp_payload_size,
-                &self.config,
-            ));
-        } else if let Phase::Complete(next_mtud_activation) = &self.phase {
-            if now < *next_mtud_activation {
-                return None;
-            }
-
-            // Start a new search (we have reached the next activation time)
+        let starting = match self.phase {
+            Phase::Complete(deadline) if now < deadline => return None,
+            Phase::Initial | Phase::Complete(_) => true,
+            Phase::Searching(_) => false,
+        };
+        if starting {
             self.phase = Phase::Searching(SearchState::new(
                 current_mtu,
                 self.peer_max_udp_payload_size,
@@ -250,7 +243,10 @@ impl EnabledMtuDiscovery {
                 state.in_flight_probe = None;
             }
 
-            if let Some(probe_udp_payload_size) = state.next_mtu_to_probe(last_probe_succeeded) {
+            if let Some(probe_udp_payload_size) = state.next_mtu_to_probe(
+                last_probe_succeeded,
+                starting && self.config.probe_upper_bound_first,
+            ) {
                 state.in_flight_probe = Some(next_pn);
                 state.last_probed_mtu = probe_udp_payload_size;
                 return Some(probe_udp_payload_size);
@@ -339,21 +335,27 @@ impl SearchState {
             lost_probe_count: 0,
             lower_bound,
             upper_bound,
-            minimum_change: config.minimum_change,
+            minimum_change: config.minimum_change.max(1),
             // During initialization, we consider the lower bound to have already been
             // successfully probed
             last_probed_mtu: lower_bound,
         }
     }
 
-    /// Determines the next MTU to probe using binary search
-    fn next_mtu_to_probe(&mut self, last_probe_succeeded: bool) -> Option<u16> {
+    /// Choose a probe without increasing the confirmed MTU.
+    fn next_mtu_to_probe(&mut self, last_probe_succeeded: bool, try_upper: bool) -> Option<u16> {
         debug_assert_eq!(self.in_flight_probe, None);
 
         if last_probe_succeeded {
             self.lower_bound = self.last_probed_mtu;
         } else {
             self.upper_bound = self.last_probed_mtu - 1;
+        }
+
+        // A midpoint rounded down to the confirmed size cannot teach us anything.
+        let remaining = self.upper_bound.saturating_sub(self.lower_bound);
+        if try_upper || remaining <= 1 {
+            return (remaining >= self.minimum_change).then_some(self.upper_bound);
         }
 
         let next_mtu = (self.lower_bound as i32 + self.upper_bound as i32) / 2;
@@ -762,6 +764,136 @@ mod tests {
             fourth_probe_size,
             first_probe_size - (first_probe_size - 1_200) / 2 - 1
         );
+    }
+
+    #[test]
+    fn default_search_makes_progress_sooner_on_smaller_paths() {
+        let now = Instant::now();
+        for limit in [1280, 1392, 1440, 1452] {
+            let mut normal = default_mtud();
+            let mut upper = MtuDiscovery::new(
+                1200,
+                1200,
+                None,
+                MtuDiscoveryConfig::default().with_probe_upper_bound_first(true),
+            );
+            let baseline = drive_to_completion(&mut normal, now, limit);
+            let probes = drive_to_completion(&mut upper, now, limit);
+            assert!(completed(&normal) && completed(&upper));
+            assert!(normal.current_mtu() <= limit && upper.current_mtu() <= limit);
+            if limit == 1452 {
+                assert_eq!(probes, [1452]);
+                assert!(baseline.len() > probes.len());
+            } else {
+                let first_success =
+                    |sizes: &[u16]| sizes.iter().position(|&size| size <= limit).unwrap();
+                assert!(first_success(&baseline) < first_success(&probes));
+            }
+        }
+    }
+
+    #[test]
+    fn upper_probe_requires_confirmation_and_respects_peer_limit() {
+        let config = MtuDiscoveryConfig::default()
+            .with_upper_bound(8192)
+            .with_probe_upper_bound_first(true);
+        let mut mtu = MtuDiscovery::new(1200, 1200, None, config);
+        mtu.on_peer_max_udp_payload_size_received(4096);
+        let now = Instant::now();
+        assert_eq!(mtu.poll_transmit(now, 10), Some(4096));
+        assert!(!mtu.on_acked(SpaceId::Data, 9, 1200));
+        assert_eq!(mtu.current_mtu(), 1200);
+        assert_eq!(mtu.poll_transmit(now, 11), None);
+        assert!(mtu.on_acked(SpaceId::Data, 10, 4096));
+        assert_eq!(mtu.current_mtu(), 4096);
+        assert_eq!(mtu.poll_transmit(now, 11), None);
+        assert!(completed(&mtu));
+    }
+
+    #[test]
+    fn lost_upper_probe_falls_back_to_binary_search() {
+        let config = MtuDiscoveryConfig::default()
+            .with_upper_bound(8192)
+            .with_probe_upper_bound_first(true);
+        let mut mtu = MtuDiscovery::new(1200, 1200, None, config);
+        let now = Instant::now();
+        let probes = drive_to_completion(&mut mtu, now, 1452);
+        assert_eq!(&probes[..4], &[8192, 8192, 8192, 4695]);
+        assert!(completed(&mtu));
+        assert!((1400..=1452).contains(&mtu.current_mtu()));
+        let later = now + Duration::from_secs(601);
+        assert_eq!(drive_to_completion(&mut mtu, later, 8192), [8192]);
+        assert_eq!(mtu.current_mtu(), 8192);
+    }
+
+    #[test]
+    fn zero_minimum_change_terminates_without_repeating_the_confirmed_size() {
+        let config = MtuDiscoveryConfig::default().with_minimum_change(0);
+        let mut mtu = MtuDiscovery::new(1200, 1200, None, config);
+        let probes = drive_to_completion(&mut mtu, Instant::now(), 1452);
+        assert!(completed(&mtu));
+        assert_eq!(mtu.current_mtu(), 1452);
+        assert!(probes.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn losing_the_last_byte_never_probes_the_confirmed_size() {
+        for first in [false, true] {
+            for minimum in [1, 2] {
+                for limit in 1201..=1210 {
+                    let config = MtuDiscoveryConfig::default()
+                        .with_upper_bound(limit)
+                        .with_minimum_change(minimum)
+                        .with_probe_upper_bound_first(first);
+                    let mut mtu = MtuDiscovery::new(1200, 1200, None, config);
+                    let probes = drive_to_completion(&mut mtu, Instant::now(), 1200);
+                    assert!(probes.iter().all(|&size| size > 1200));
+                    if minimum == 1 {
+                        assert!(probes.ends_with(&[1201, 1201, 1201]));
+                    } else if limit == 1202 {
+                        assert_eq!(probes, [1202, 1202, 1202]);
+                    }
+                    assert_eq!(mtu.current_mtu(), 1200);
+                    assert!(completed(&mtu));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upper_probe_respects_path_reset_and_black_hole_cooldown() {
+        let config = MtuDiscoveryConfig::default().with_probe_upper_bound_first(true);
+        let mut mtu = MtuDiscovery::new(1200, 1200, Some(1400), config);
+        let now = Instant::now();
+        assert_eq!(mtu.poll_transmit(now, 1), Some(1400));
+        mtu.reset_for_new_path();
+        assert!(!mtu.on_acked(SpaceId::Data, 1, 1400));
+        assert_eq!(mtu.current_mtu(), 1200);
+        assert_eq!(mtu.poll_transmit(now, 2), Some(1400));
+        assert!(mtu.on_acked(SpaceId::Data, 2, 1400));
+        for pn in [4, 6, 8, 10] {
+            mtu.on_non_probe_lost(pn, 1400);
+        }
+        assert!(mtu.black_hole_detected(now));
+        assert_eq!(mtu.current_mtu(), 1200);
+        assert_eq!(mtu.poll_transmit(now, 11), None);
+        assert_eq!(
+            mtu.poll_transmit(now + Duration::from_secs(60), 11),
+            Some(1400)
+        );
+    }
+
+    #[test]
+    fn upper_probe_skips_insignificant_or_empty_ranges() {
+        for (limit, minimum) in [(1200, 0), (1219, 20)] {
+            let config = MtuDiscoveryConfig::default()
+                .with_upper_bound(limit)
+                .with_minimum_change(minimum)
+                .with_probe_upper_bound_first(true);
+            let mut mtu = MtuDiscovery::new(1200, 1200, None, config);
+            assert_eq!(mtu.poll_transmit(Instant::now(), 1), None);
+            assert!(completed(&mtu));
+        }
     }
 
     #[test]

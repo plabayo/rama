@@ -115,6 +115,47 @@ fn mtu_probes_wait_for_handshake_confirmation() {
 }
 
 #[test]
+fn upper_probe_delivers_queued_data_with_and_without_jumbo_support() {
+    for limit in [1400, 8192] {
+        let mut endpoint = EndpointConfig::try_with_rand_key().unwrap();
+        endpoint.max_udp_payload_size(8192).unwrap();
+        let mut pair = Pair::new(Arc::new(endpoint), server_config());
+        pair.mtu = limit;
+        let mut config = client_config();
+        Arc::get_mut(&mut config.transport)
+            .unwrap()
+            .set_mtu_discovery_config(
+                MtuDiscoveryConfig::default()
+                    .with_upper_bound(8192)
+                    .with_probe_upper_bound_first(true),
+            );
+        let client = pair.begin_connect(config);
+        pair.drive_client();
+        pair.drive_server();
+        pair.drive_client();
+        let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+        let payload = vec![0x5a; 32 * 1024];
+        assert_eq!(
+            pair.client_send(client, stream).write(&payload).unwrap(),
+            payload.len()
+        );
+        pair.client_send(client, stream).finish().unwrap();
+        assert!(!pair.drive_bounded());
+        let server = pair.server.assert_accept();
+        assert_eq!(stream_chunks(pair.server_recv(server, stream)), payload);
+        let path = pair.client_conn_mut(client).stats().path;
+        if limit == 8192 {
+            assert_eq!(path.sent_plpmtud_probes, 1);
+            assert_eq!(path.lost_plpmtud_probes, 0);
+            assert_eq!(path.current_mtu, 8192);
+        } else {
+            assert!(path.lost_plpmtud_probes >= 3);
+            assert!((1350..=1400).contains(&path.current_mtu));
+        }
+    }
+}
+
+#[test]
 fn a_pacer_pause_uses_the_window_only_when_most_of_it_is_in_flight() {
     let mut config = server_config();
     Arc::get_mut(&mut config.transport)
