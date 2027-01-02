@@ -47,7 +47,7 @@ pub(super) fn apply(
                 ip,
                 DnsAddressSource::Address,
             );
-            if paths.permits(path.access, destination) {
+            if paths.permits(&path, destination) {
                 retained |= requested;
             } else {
                 editor = editor.remove_address(entry)?;
@@ -56,18 +56,24 @@ pub(super) fn apply(
             && binding.is_service_mode()
         {
             let path = paths.access(rr.name());
-            let mut access = path.access;
-            let target = if binding.target().is_root() || binding.target() == rr.name() {
+            let target = if binding.target().is_root() {
                 rr.name()
             } else {
-                access = access.intersect(paths.access(binding.target()).access);
                 binding.target()
             };
+            let endpoint = (target != rr.name()).then(|| paths.access(target));
             editor = editor.retain_hints(entry, |ip| {
-                paths.permits(
-                    access,
-                    DnsDestination::new(path.origin, rr.name(), target, ip, DnsAddressSource::Hint),
-                )
+                endpoint.as_ref().is_none_or(|access| access.allows_ip(ip))
+                    && paths.permits(
+                        &path,
+                        DnsDestination::new(
+                            path.origin,
+                            rr.name(),
+                            target,
+                            ip,
+                            DnsAddressSource::Hint,
+                        ),
+                    )
             })?;
         }
     }

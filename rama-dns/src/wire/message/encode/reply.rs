@@ -3,9 +3,9 @@ use super::{
     writer::{Counts, Writer},
 };
 use crate::wire::{
-    CompleteMessage, HeaderFlag, HeaderFlags, MessageHeader, Question, RecordClass, RecordData,
-    RecordType, ResponseCode, Section,
-    message::{MIN_RECORD_WIRE_LEN, RECORD_FIELDS_WIRE_LEN},
+    CompleteMessage, HeaderFlag, HeaderFlags, MessageHeader, Name, Question, RecordClass,
+    RecordData, RecordType, ResponseCode, Section,
+    message::{MIN_QUESTION_WIRE_LEN, MIN_RECORD_WIRE_LEN, RECORD_FIELDS_WIRE_LEN},
 };
 use core::{fmt, net::IpAddr};
 use rama_core::bytes::Bytes;
@@ -72,6 +72,13 @@ impl CompleteMessage {
     /// Begin an unsigned local answer to a single IN (Internet class)
     /// question. The owner, type and class are fixed by the request.
     pub fn reply(&self) -> Result<ReplyBuilder<'_>, EncodeError> {
+        self.reply_with_answer_capacity(1)
+    }
+
+    pub(crate) fn reply_with_answer_capacity(
+        &self,
+        count: usize,
+    ) -> Result<ReplyBuilder<'_>, EncodeError> {
         let flags = self.header().reply_flags(ResponseCode::NoError)?;
         if self.has_transaction_signature() {
             return Err(EncodeError::Protected);
@@ -84,14 +91,13 @@ impl CompleteMessage {
             .filter(|q| q.class() == RecordClass::IN)
             .ok_or(EncodeError::InvalidRequest)?;
 
-        // Reserve a compressed owner and one typical address answer. Other
-        // types and additional answers grow on demand within the wire limit.
-        let address_len = if question.record_type() == RecordType::A {
-            4
-        } else {
-            16
-        };
-        let capacity = self.reply_capacity() + 2 + RECORD_FIELDS_WIRE_LEN + address_len;
+        // A local set may shrink during filtering. Reserve at most a full
+        // packet and let the writer check the size of the surviving records.
+        let record_len = address_record_len(Some(question.name()), question.record_type());
+        let capacity = self
+            .reply_capacity()
+            .saturating_add(count.saturating_mul(record_len))
+            .min(usize::from(u16::MAX));
         let mut out = Writer::new(self.header().id(), capacity);
         out.question(question.name(), question.record_type(), question.class())?;
         Ok(ReplyBuilder {
@@ -100,6 +106,7 @@ impl CompleteMessage {
             question,
             out,
             answers: 0,
+            ttl: 0,
         })
     }
 
@@ -220,9 +227,22 @@ impl ErrorReply<'_> {
     }
 }
 
+// A root owner takes one octet. Every other answer points back to
+// the question. For other types reserve the larger address width.
+fn address_record_len(owner: Option<&Name>, ty: RecordType) -> usize {
+    let owner_len = if owner.is_none_or(Name::is_root) {
+        1
+    } else {
+        2
+    };
+    let width = if ty == RecordType::A { 4 } else { 16 };
+    owner_len + RECORD_FIELDS_WIRE_LEN + width
+}
+
 /// A fresh unsigned reply. Each addition consumes the previous builder, so
 /// a failed addition cannot leave a partially usable packet. Encoding is
-/// synchronous and bounded by the DNS message size.
+/// synchronous and bounded by the DNS message size. All answers must
+/// use the same time to live (TTL) in seconds.
 #[must_use]
 pub struct ReplyBuilder<'a> {
     flags: HeaderFlags,
@@ -230,6 +250,7 @@ pub struct ReplyBuilder<'a> {
     question: &'a Question,
     out: Writer<'a>,
     answers: u16,
+    ttl: u32,
 }
 
 impl<'a> ReplyBuilder<'a> {
@@ -276,14 +297,39 @@ impl<'a> ReplyBuilder<'a> {
         self.append(ttl, |out| out.data(data))
     }
 
+    // A dynamic policy can prepare an answer before the owner is known.
+    // Use the smallest possible question as its absolute work bound.
+    // Exact rules must also fit the echoed name and an empty EDNS OPT.
+    pub(crate) fn max_address_count(owner: Option<&Name>, address: IpAddr) -> usize {
+        let ty = match address {
+            IpAddr::V4(_) => RecordType::A,
+            IpAddr::V6(_) => RecordType::AAAA,
+        };
+        let available = usize::from(u16::MAX) - MessageHeader::WIRE_LEN - MIN_QUESTION_WIRE_LEN;
+        let extra = owner.map_or(0, |name| name.as_wire().len() - 1 + MIN_RECORD_WIRE_LEN);
+        (available - extra) / address_record_len(owner, ty)
+    }
+
+    pub(crate) fn validate_ttl(ttl: u32) -> Result<(), EncodeError> {
+        // RFC 2181 §8 restricts newly issued TTLs to 31 bits. Forwarded
+        // records retain their original wire value.
+        if ttl > i32::MAX as u32 {
+            return Err(EncodeError::InvalidTtl);
+        }
+        Ok(())
+    }
+
     fn append(
         mut self,
         ttl: u32,
         write: impl FnOnce(&mut Writer<'a>) -> Result<(), EncodeError>,
     ) -> Result<Self, EncodeError> {
-        // RFC 2181 §8 restricts newly issued TTLs to 31 bits. Forwarded
-        // records retain their original wire value.
-        if ttl > i32::MAX as u32 {
+        // The builder emits one owner, class and type. Both answer
+        // methods therefore contribute to the same set (RFC 2181 §5.2).
+        if self.answers == 0 {
+            Self::validate_ttl(ttl)?;
+            self.ttl = ttl;
+        } else if self.ttl != ttl {
             return Err(EncodeError::InvalidTtl);
         }
         self.out.record(

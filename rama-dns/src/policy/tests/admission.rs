@@ -81,6 +81,7 @@ async fn errors_and_probes_never_dispatch() {
 async fn signed_transactions_cannot_receive_unsigned_local_results() {
     let server = DnsPolicyLayer::new(DnsRules::new([
         DnsRule::local_address(name("local"), Ipv4Addr::LOCALHOST.into(), 5).unwrap(),
+        DnsRule::local_no_data(name("local"), IpFamily::V6),
         DnsRule::exact(name(SITE), DnsRuleAction::Deny),
     ]))
     .layer(Exchange::default());
@@ -96,6 +97,10 @@ async fn signed_transactions_cannot_receive_unsigned_local_results() {
             ),
             extra(
                 &query("local", RecordType::A),
+                std::slice::from_ref(&signature),
+            ),
+            extra(
+                &query("local", RecordType::AAAA),
                 std::slice::from_ref(&signature),
             ),
             extra(

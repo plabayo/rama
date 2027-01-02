@@ -1,4 +1,4 @@
-use super::{DnsNameAccess, NameRule, Outcome, Pattern};
+use super::{DnsNameAccess, NameAction, NameRule, Pattern};
 use crate::wire::Name;
 use ahash::HashMap;
 use rama_net::ip::IpFamily;
@@ -50,18 +50,18 @@ fn scan(rules: &[NameRule], name: &Name) -> DnsNameAccess {
             Pattern::Suffix(suffix) => name.prefix_before(suffix).is_some(),
         };
         if matches {
-            first.consider(position, rule.family);
+            first.consider(position, rule.action.family());
             if first.v4 != NO_MATCH && first.v6 != NO_MATCH {
                 break;
             }
         }
     }
-    first.access(|i| rules.get(i).map(|rule| rule.result))
+    first.access(|i| rules.get(i).map(|rule| &rule.action))
 }
 
 pub(super) struct Index {
     names: HashMap<Box<[u8]>, Bucket>,
-    outcomes: Vec<Outcome>,
+    outcomes: Vec<NameAction>,
     rule_count: usize,
     has_suffixes: bool,
 }
@@ -91,13 +91,13 @@ impl Index {
             let wire = key.as_wire().to_ascii_lowercase().into_boxed_slice();
             let bucket = index.names.entry(wire).or_default();
             let position = index.outcomes.len();
-            let mut used = bucket.owner.consider(position, rule.family);
+            let mut used = bucket.owner.consider(position, rule.action.family());
             if suffix {
                 index.has_suffixes = true;
-                used |= bucket.descendants.consider(position, rule.family);
+                used |= bucket.descendants.consider(position, rule.action.family());
             }
             if used {
-                index.outcomes.push(rule.result);
+                index.outcomes.push(rule.action);
             }
         }
         index
@@ -121,7 +121,7 @@ impl Index {
                 }
             }
         }
-        first.access(|i| self.outcomes.get(i).copied())
+        first.access(|i| self.outcomes.get(i))
     }
 }
 
@@ -158,18 +158,21 @@ impl Matches {
         used
     }
 
-    fn access(self, get: impl Fn(usize) -> Option<Outcome>) -> DnsNameAccess {
+    fn access<'a>(self, get: impl Fn(usize) -> Option<&'a NameAction>) -> DnsNameAccess {
+        let winner = |position| get(position).map_or(DnsNameAccess::ALLOW, NameAction::access);
         DnsNameAccess {
-            v4: get(self.v4).unwrap_or(Outcome::Allow),
-            v6: get(self.v6).unwrap_or(Outcome::Allow),
+            v4: winner(self.v4).v4,
+            v6: winner(self.v6).v6,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{DnsRuleAction, Outcome};
     use super::*;
-    use core::net::Ipv4Addr;
+    use core::net::{Ipv4Addr, Ipv6Addr};
+    use rama_utils::collections::non_empty_vec;
 
     #[test]
     fn compiled_matches_scan_for_overlaps_and_local_answers() {
@@ -184,22 +187,34 @@ mod tests {
         .map(|s| Name::from_presentation(s).unwrap());
         let mut rules = Vec::new();
         for key in &names {
-            for family in [Some(IpFamily::V4), Some(IpFamily::V6), None] {
+            for action in [
+                NameAction::V4(Outcome::Deny),
+                NameAction::V6(Outcome::Deny),
+                NameAction::Both(DnsRuleAction::Deny),
+            ] {
                 rules.push(NameRule {
                     pattern: Pattern::Exact(key.clone()),
-                    family,
-                    result: Outcome::Deny,
+                    action: action.clone(),
                 });
                 rules.push(NameRule {
                     pattern: Pattern::Suffix(key.clone()),
-                    family,
-                    result: Outcome::Allow,
+                    action: match action.family() {
+                        Some(family) => NameAction::for_family(family, DnsRuleAction::Allow),
+                        None => NameAction::Both(DnsRuleAction::Allow),
+                    },
                 });
             }
             rules.push(NameRule {
                 pattern: Pattern::Exact(key.clone()),
-                family: Some(IpFamily::V4),
-                result: Outcome::local(Ipv4Addr::LOCALHOST.into(), 25).unwrap(),
+                action: NameAction::V4(
+                    Outcome::answer(Some(key), non_empty_vec![Ipv4Addr::LOCALHOST], 25).unwrap(),
+                ),
+            });
+            rules.push(NameRule {
+                pattern: Pattern::Exact(key.clone()),
+                action: NameAction::V6(
+                    Outcome::answer(Some(key), non_empty_vec![Ipv6Addr::LOCALHOST], 90).unwrap(),
+                ),
             });
         }
         // Move every rule through first place. A later exact name must
@@ -218,8 +233,7 @@ mod tests {
         let owner = Name::from_presentation("example").unwrap();
         let repeated = NameRule {
             pattern: Pattern::Exact(owner.clone()),
-            family: Some(IpFamily::V4),
-            result: Outcome::Deny,
+            action: NameAction::V4(Outcome::Deny),
         };
         let index = Index::compile(vec![repeated; 10_000]);
         assert_eq!(index.names.len(), 1);

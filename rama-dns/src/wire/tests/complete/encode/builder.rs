@@ -305,6 +305,15 @@ fn streamed_addresses_check_family_and_ttl() {
         request
             .reply()
             .unwrap()
+            .address(0, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap()
+            .answer(60, &RecordData::A(Ipv4Addr::UNSPECIFIED)),
+        Err(EncodeError::InvalidTtl)
+    );
+    assert_matches!(
+        request
+            .reply()
+            .unwrap()
             .address(1, IpAddr::V6(Ipv6Addr::LOCALHOST)),
         Err(EncodeError::WrongRecordType)
     );

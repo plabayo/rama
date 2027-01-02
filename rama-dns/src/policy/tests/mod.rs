@@ -21,6 +21,7 @@ mod context;
 mod destination;
 mod dynamic;
 mod filtering;
+mod local;
 
 const ID: u16 = 0x1234;
 const SITE: &str = "www.example";

@@ -1,9 +1,9 @@
 use super::{
-    DnsAddressSource, DnsDestination, DnsPolicy, DnsPolicyProvider, access::Outcome,
-    admission::admit, aliases::AliasChain, filter,
+    DnsAddressSource, DnsDestination, DnsPolicy, DnsPolicyProvider, admission::admit,
+    aliases::AliasChain, answer::Outcome, filter,
 };
 use crate::wire::{CompleteMessage, QueryBuilder, RecordType, ResponseCode, Section};
-use core::{error::Error, fmt, num::NonZeroU8};
+use core::{error::Error, fmt, net::IpAddr, num::NonZeroU8};
 use rama_core::{
     Layer, Service, ServiceInput,
     bytes::Bytes,
@@ -314,30 +314,70 @@ impl<S: Service<Packet, Output = Bytes>, P: DnsPolicyProvider<Packet>> DnsPolicy
     ) -> QueryAction {
         let recursion = self.layer.recursion_available;
         let access = chain.access();
-        match access.question(chain.record_type()) {
-            Outcome::Allow => QueryAction::Forward,
-            Outcome::Deny => DnsResponse::refuse(request, recursion).into(),
-            Outcome::Local { address, ttl } => {
-                let destination = DnsDestination::new(
-                    chain.origin(),
-                    chain.current(),
-                    chain.current(),
-                    address,
-                    DnsAddressSource::Local,
-                )
-                .on_paths(chain, &[]);
-                if !access.permits(policy, &destination) {
-                    return DnsResponse::refuse(request, recursion).into();
-                }
+        let ty = chain.record_type();
+        if access.denies(ty) {
+            return DnsResponse::refuse(request, recursion).into();
+        }
 
-                let reply = request.reply().and_then(|reply| {
-                    reply
-                        .with_recursion_available(recursion)
-                        .address(ttl, address)?
-                        .encode()
-                });
+        match (ty, &access.v4, &access.v6) {
+            (RecordType::A, Outcome::NoData, _) | (RecordType::AAAA, _, Outcome::NoData) => {
+                let reply = request
+                    .reply_with_answer_capacity(0)
+                    .and_then(|builder| builder.with_recursion_available(recursion).encode());
                 DnsResponse::from_encoded_reply(reply).into()
             }
+            (RecordType::A, Outcome::Answer(answer), _) => {
+                self.local_reply(request, chain, policy, answer.ttl, answer.addresses())
+            }
+            (RecordType::AAAA, _, Outcome::Answer(answer)) => {
+                self.local_reply(request, chain, policy, answer.ttl, answer.addresses())
+            }
+            _ => QueryAction::Forward,
+        }
+    }
+
+    fn local_reply(
+        &self,
+        request: &CompleteMessage,
+        chain: &AliasChain,
+        policy: &P::Policy,
+        ttl: u32,
+        addresses: impl ExactSizeIterator<Item = IpAddr>,
+    ) -> QueryAction {
+        let recursion = self.layer.recursion_available;
+        let count = addresses.len();
+        let mut allowed = addresses.filter(|&address| {
+            let destination = DnsDestination::new(
+                chain.origin(),
+                chain.current(),
+                chain.current(),
+                address,
+                DnsAddressSource::Local,
+            )
+            .on_paths(chain, &[]);
+            chain.access().permits(policy, &destination)
+        });
+
+        // A local set is terminal, even when every member is denied.
+        // Stream survivors into a fresh reply without a second collection.
+        let Some(first) = allowed.next() else {
+            return DnsResponse::refuse(request, recursion).into();
+        };
+        let reply = request
+            .reply_with_answer_capacity(count)
+            .and_then(|builder| {
+                let mut reply = builder
+                    .with_recursion_available(recursion)
+                    .address(ttl, first)?;
+                for address in allowed {
+                    reply = reply.address(ttl, address)?;
+                }
+                reply.encode()
+            });
+
+        match reply {
+            Ok(bytes) => QueryAction::Reply(bytes),
+            Err(_) => DnsResponse::refuse(request, recursion).into(),
         }
     }
 }

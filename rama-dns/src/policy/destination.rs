@@ -147,9 +147,7 @@ pub fn allows_service_target(
     target: &Name,
     ip: IpAddr,
 ) -> bool {
-    let mut access = policy.name_access(origin);
-    if origin != target {
-        access = access.intersect(policy.name_access(target));
-    }
-    access.permits(policy, &DnsDestination::egress(origin, target, ip))
+    let access = policy.name_access(origin);
+    (origin == target || policy.name_access(target).allows_ip(ip))
+        && access.permits(policy, &DnsDestination::egress(origin, target, ip))
 }

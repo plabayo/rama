@@ -47,7 +47,26 @@
 //! [`DnsPolicy::destination_action`] checks each permitted address in
 //! context, including local replies and service hints. A destination
 //! denial can further restrict a name. An allowance cannot undo a name
-//! denial. Address replacement is limited to explicit local answers.
+//! denial.
+//!
+//! A [local A rule](DnsRule::local_ipv4) answers an IPv4 question before
+//! dispatch. For example, two configured IPv4 addresses produce one reply
+//! with two A records and a shared time to live (TTL). A separate
+//! [AAAA rule](DnsRule::local_ipv6) can use its own addresses and TTL.
+//! Configure the entire set in one rule. Later rules for the same family
+//! follow normal first-match precedence.
+//!
+//! Without a matching rule the other family still goes upstream. For an
+//! IPv4-only local name, pair the A rule with [DnsRule::local_no_data]
+//! for IPv6. AAAA then gets a successful empty answer (NODATA) without
+//! an exchange. Other questions such as HTTPS and TXT may still go
+//! upstream. For private names, route those questions carefully because
+//! a cached name error (NXDOMAIN) can also hide the local A records.
+//!
+//! The service checks each candidate and refuses if none survive. When
+//! the name appears in another reply, for example as an alias target,
+//! the set restricts which addresses and hints may pass. Filtering never
+//! inserts replacement addresses into an upstream packet.
 //!
 //! One alias hop redirects a name to another name. For example, a
 //! canonical name (CNAME) record pointing from www.example to edge.example
@@ -76,6 +95,7 @@
 mod access;
 mod admission;
 mod aliases;
+mod answer;
 mod destination;
 mod filter;
 mod provider;

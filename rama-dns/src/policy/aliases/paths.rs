@@ -1,15 +1,34 @@
 use super::{AliasChain, Path, Refuse};
 use crate::{
-    policy::{DnsDestination, DnsNameAccess, DnsPolicy, access::Outcome},
+    policy::{DnsDestination, DnsNameAccess, DnsPolicy, DnsRuleAction},
     wire::{CompleteMessage, Name, RecordData, RecordType},
 };
 use ahash::{HashMap, HashSet};
+use core::net::IpAddr;
+use rama_utils::collections::smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 
 // Unrelated data is evaluated under its own name. An allowed question
 // must never confer its origin's privileges on unrelated additional data.
 pub(in crate::policy) struct PathAccess<'a> {
     pub(in crate::policy) origin: &'a Name,
-    pub(in crate::policy) access: DnsNameAccess,
+    restrictions: Restrictions<'a>,
+}
+
+// A single address only needs a membership test on each path. Building
+// an intersected answer set here would repeat that work for every record.
+enum Restrictions<'a> {
+    Related(SmallVec<&'a DnsNameAccess, 2>),
+    Unrelated(DnsNameAccess),
+}
+
+impl PathAccess<'_> {
+    pub(in crate::policy) fn allows_ip(&self, ip: IpAddr) -> bool {
+        match &self.restrictions {
+            Restrictions::Related(paths) => paths.iter().all(|access| access.allows_ip(ip)),
+            Restrictions::Unrelated(access) => access.allows_ip(ip),
+        }
+    }
 }
 
 // ServiceMode can offer several independent endpoints. Its target may
@@ -41,7 +60,7 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
             advanced: walk.advanced,
         };
         if let Some(target) = walk.glue {
-            paths.follow_alias(message, &target, primary.ty, primary.access)?;
+            paths.follow_alias(message, &target, primary.ty, &primary.access)?;
         }
         if walk.bindings {
             paths.bindings(message)?;
@@ -55,10 +74,10 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
         message: &CompleteMessage,
         start: &Name,
         ty: RecordType,
-        inherited: DnsNameAccess,
+        inherited: &DnsNameAccess,
     ) -> Result<(), Refuse> {
         let access = inherited.intersect(self.policy.name_access(start));
-        if access.question(ty) == Outcome::Deny {
+        if access.denies(ty) {
             return Err(Refuse);
         }
         if self
@@ -86,15 +105,22 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
         Ok(())
     }
 
-    fn service_target(&mut self, target: &'a Name, inherited: DnsNameAccess) -> Result<(), Refuse> {
-        let access = inherited.intersect(self.policy.name_access(target));
-        let effective = self
-            .direct
-            .get_or_insert_default()
-            .entry(target)
-            .and_modify(|previous| *previous = previous.intersect(access))
-            .or_insert(access);
-        if effective.question(RecordType::ANY) == Outcome::Deny {
+    fn service_target(
+        direct: &mut Option<HashMap<&'a Name, DnsNameAccess>>,
+        policy: &P,
+        target: &'a Name,
+        inherited: &DnsNameAccess,
+    ) -> Result<(), Refuse> {
+        let access = inherited.intersect(policy.name_access(target));
+        let effective = match direct.get_or_insert_default().entry(target) {
+            Entry::Vacant(slot) => slot.insert(access),
+            Entry::Occupied(slot) => {
+                let previous = slot.into_mut();
+                *previous = previous.intersect(access);
+                previous
+            }
+        };
+        if effective.denies(RecordType::ANY) {
             return Err(Refuse);
         }
         Ok(())
@@ -118,7 +144,7 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
             if binding.is_alias_mode() && rr.record_type() != self.primary.ty {
                 self.follow_alias(message, binding.target(), rr.record_type(), access)?;
             } else if binding.is_service_mode() && binding.target() != rr.name() {
-                self.service_target(binding.target(), access)?;
+                Self::service_target(&mut self.direct, self.policy, binding.target(), access)?;
             }
         }
 
@@ -141,7 +167,7 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
                     && binding.target() != rr.name()
                     && let Some(access) = source.access_at(rr.name())
                 {
-                    self.service_target(binding.target(), access)?;
+                    Self::service_target(&mut self.direct, self.policy, binding.target(), access)?;
                 }
             }
         }
@@ -170,7 +196,7 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
         }
         if !canonical.is_empty() || !subtrees.is_empty() {
             let mut buffer = [0; Name::MAX_WIRE_LEN];
-            for (&target, &access) in &direct {
+            for (&target, access) in &direct {
                 // A subtree alias affects strict descendants only.
                 let redirected = canonical.contains(target)
                     || (!subtrees.is_empty()
@@ -179,7 +205,7 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
                             .skip(1)
                             .any(|parent| subtrees.contains(parent)));
                 if redirected {
-                    self.follow_chain(message, target, RecordType::ANY, access)?;
+                    self.follow_chain(message, target, RecordType::ANY, access.clone())?;
                 }
             }
         }
@@ -189,13 +215,14 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
 
     pub(in crate::policy) fn permits(
         &self,
-        access: DnsNameAccess,
+        path: &PathAccess<'_>,
         destination: DnsDestination<'_>,
     ) -> bool {
-        access.permits(
-            self.policy,
-            &destination.on_paths(self.primary, &self.endpoints),
-        )
+        path.allows_ip(destination.original_ip())
+            && self
+                .policy
+                .destination_action(&destination.on_paths(self.primary, &self.endpoints))
+                == DnsRuleAction::Allow
     }
 
     pub(in crate::policy) fn current(&self) -> &Name {
@@ -203,24 +230,29 @@ impl<'a, P: DnsPolicy> AnswerPaths<'a, P> {
     }
 
     pub(in crate::policy) fn access<'n>(&'n self, name: &'n Name) -> PathAccess<'n> {
-        let mut access = self.primary.access_at(name);
-        if let Some(&direct) = self.direct.as_ref().and_then(|targets| targets.get(name)) {
-            access = Some(access.map_or(direct, |a| a.intersect(direct)));
+        let mut paths = SmallVec::new();
+        if let Some(primary) = self.primary.access_at(name) {
+            paths.push(primary);
+        }
+        if let Some(direct) = self.direct.as_ref().and_then(|targets| targets.get(name)) {
+            paths.push(direct);
         }
         for endpoint in &self.endpoints {
             if let Some(restriction) = endpoint.access_at(name) {
-                access = Some(access.map_or(restriction, |a| a.intersect(restriction)));
+                paths.push(restriction);
             }
         }
-        match access {
-            Some(access) => PathAccess {
-                origin: self.primary.origin(),
-                access,
-            },
-            None => PathAccess {
+
+        if paths.is_empty() {
+            PathAccess {
                 origin: name,
-                access: self.policy.name_access(name),
-            },
+                restrictions: Restrictions::Unrelated(self.policy.name_access(name)),
+            }
+        } else {
+            PathAccess {
+                origin: self.primary.origin(),
+                restrictions: Restrictions::Related(paths),
+            }
         }
     }
 }

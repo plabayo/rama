@@ -1,11 +1,16 @@
 mod names;
 
-use super::{DnsDestination, DnsNameAccess, DnsPolicy, DnsPolicyProvider, access::Outcome};
+use super::{DnsDestination, DnsNameAccess, DnsPolicy, DnsPolicyProvider, answer::Outcome};
 use crate::wire::{EncodeError, Name};
-use core::{fmt, net::IpAddr};
+use core::{
+    fmt,
+    hash::Hash,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 use names::Names;
 use rama_core::extensions::ExtensionsRef;
 use rama_net::{address::ip::IpNetSet, ip::IpFamily};
+use rama_utils::collections::NonEmptyVec;
 use std::sync::Arc;
 
 /// The effect of a [`DnsRule`] or a custom destination check.
@@ -18,7 +23,7 @@ pub enum DnsRuleAction {
     Deny,
 }
 
-impl From<DnsRuleAction> for Outcome {
+impl<T: Eq + Hash> From<DnsRuleAction> for Outcome<T> {
     fn from(action: DnsRuleAction) -> Self {
         match action {
             DnsRuleAction::Allow => Self::Allow,
@@ -40,8 +45,48 @@ enum Kind {
 #[derive(Clone)]
 struct NameRule {
     pattern: Pattern,
-    family: Option<IpFamily>,
-    result: Outcome,
+    action: NameAction,
+}
+
+// A rule for both families can only allow or deny. A local answer
+// selects its own family, including while stored in the compiled index.
+#[derive(Clone)]
+enum NameAction {
+    Both(DnsRuleAction),
+    V4(Outcome<Ipv4Addr>),
+    V6(Outcome<Ipv6Addr>),
+}
+
+impl NameAction {
+    fn for_family(family: IpFamily, action: DnsRuleAction) -> Self {
+        match family {
+            IpFamily::V4 => Self::V4(action.into()),
+            IpFamily::V6 => Self::V6(action.into()),
+        }
+    }
+
+    fn access(&self) -> DnsNameAccess {
+        match self {
+            Self::Both(DnsRuleAction::Allow) => DnsNameAccess::ALLOW,
+            Self::Both(DnsRuleAction::Deny) => DnsNameAccess::DENY,
+            Self::V4(v4) => DnsNameAccess {
+                v4: v4.clone(),
+                ..DnsNameAccess::ALLOW
+            },
+            Self::V6(v6) => DnsNameAccess {
+                v6: v6.clone(),
+                ..DnsNameAccess::ALLOW
+            },
+        }
+    }
+
+    fn family(&self) -> Option<IpFamily> {
+        match self {
+            Self::Both(_) => None,
+            Self::V4(_) => Some(IpFamily::V4),
+            Self::V6(_) => Some(IpFamily::V6),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -51,12 +96,8 @@ enum Pattern {
 }
 
 impl DnsRule {
-    fn name(pattern: Pattern, family: Option<IpFamily>, result: Outcome) -> Self {
-        Self(Kind::Name(NameRule {
-            pattern,
-            family,
-            result,
-        }))
+    fn name(pattern: Pattern, action: NameAction) -> Self {
+        Self(Kind::Name(NameRule { pattern, action }))
     }
 
     /// Match a name in both families, ignoring ASCII case. Denying both
@@ -64,26 +105,29 @@ impl DnsRule {
     /// prefixed service questions such as `_8443._https.www.example`.
     #[must_use]
     pub fn exact(name: Name, action: DnsRuleAction) -> Self {
-        Self::name(Pattern::Exact(name), None, Outcome::from(action))
+        Self::name(Pattern::Exact(name), NameAction::Both(action))
     }
 
     /// Match a single name for one address family and its service hints.
     #[must_use]
     pub fn exact_for(name: Name, family: IpFamily, action: DnsRuleAction) -> Self {
-        Self::name(Pattern::Exact(name), Some(family), Outcome::from(action))
+        Self::name(Pattern::Exact(name), NameAction::for_family(family, action))
     }
 
     /// Match the suffix and its descendants at whole label boundaries
     /// in both families.
     #[must_use]
     pub fn suffix(name: Name, action: DnsRuleAction) -> Self {
-        Self::name(Pattern::Suffix(name), None, Outcome::from(action))
+        Self::name(Pattern::Suffix(name), NameAction::Both(action))
     }
 
     /// Match a suffix for one address family and its service hints.
     #[must_use]
     pub fn suffix_for(name: Name, family: IpFamily, action: DnsRuleAction) -> Self {
-        Self::name(Pattern::Suffix(name), Some(family), Outcome::from(action))
+        Self::name(
+            Pattern::Suffix(name),
+            NameAction::for_family(family, action),
+        )
     }
 
     /// Match an address set. Group adjacent rules with the same action
@@ -94,17 +138,54 @@ impl DnsRule {
         Self(Kind::Network(NetworkRule { set, action }))
     }
 
-    /// Answer an exact A or AAAA question locally, subject to network rules.
-    /// Only that address is allowed for this family in other answers,
-    /// alias targets, address hints and destination checks. The other
-    /// family is independent. The time to live in seconds must fit in
-    /// 31 bits (RFC 2181 §8).
+    /// Return success with no records (NODATA) for this name and family.
+    /// Pair this with a local set for the other family when a name exists
+    /// only locally. No upstream lookup or negative cache lifetime is needed.
+    #[must_use]
+    pub fn local_no_data(name: Name, family: IpFamily) -> Self {
+        let action = match family {
+            IpFamily::V4 => NameAction::V4(Outcome::NoData),
+            IpFamily::V6 => NameAction::V6(Outcome::NoData),
+        };
+        Self::name(Pattern::Exact(name), action)
+    }
+
+    /// Answer an exact A or AAAA question with one address. See
+    /// [local_ipv4](Self::local_ipv4) and [local_ipv6](Self::local_ipv6)
+    /// for complete address sets.
     pub fn local_address(name: Name, address: IpAddr, ttl: u32) -> Result<Self, EncodeError> {
-        Ok(Self::name(
-            Pattern::Exact(name),
-            Some(IpFamily::of(address)),
-            Outcome::local(address, ttl)?,
-        ))
+        match address {
+            IpAddr::V4(ip) => Self::local_ipv4(name, NonEmptyVec::new(ip), ttl),
+            IpAddr::V6(ip) => Self::local_ipv6(name, NonEmptyVec::new(ip), ttl),
+        }
+    }
+
+    /// Answer an exact A question locally with the permitted IPv4 addresses,
+    /// in order, ignoring duplicates. The set also restricts other answers,
+    /// hints and egress for this name. The shared time to live in seconds
+    /// must fit in 31 bits. The set must fit a DNS message including the
+    /// question and an empty extension options record. Use a separate
+    /// rule for AAAA or [local_no_data](Self::local_no_data).
+    pub fn local_ipv4(
+        name: Name,
+        addresses: NonEmptyVec<Ipv4Addr>,
+        ttl: u32,
+    ) -> Result<Self, EncodeError> {
+        let outcome = Outcome::answer(Some(&name), addresses, ttl)?;
+        Ok(Self::name(Pattern::Exact(name), NameAction::V4(outcome)))
+    }
+
+    /// Answer an exact AAAA question locally with the permitted IPv6
+    /// addresses. The same ordering, filtering and lifetime rules as
+    /// [local_ipv4](Self::local_ipv4) apply. Mapped addresses also pass
+    /// the IPv4 checks before delivery.
+    pub fn local_ipv6(
+        name: Name,
+        addresses: NonEmptyVec<Ipv6Addr>,
+        ttl: u32,
+    ) -> Result<Self, EncodeError> {
+        let outcome = Outcome::answer(Some(&name), addresses, ttl)?;
+        Ok(Self::name(Pattern::Exact(name), NameAction::V6(outcome)))
     }
 }
 

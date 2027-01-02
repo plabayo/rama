@@ -1,7 +1,7 @@
 //! Walk only aliases reachable from this lookup. Never join two owners
 //! by address, and never retain this state across independent lookups.
 
-use super::{DnsNameAccess, DnsPolicy, access::Outcome};
+use super::{DnsNameAccess, DnsPolicy};
 use crate::wire::{CompleteMessage, Name, Question, RecordData, RecordType, ResourceRecord};
 use rama_core::bytes::BytesMut;
 use rama_utils::collections::smallvec::SmallVec;
@@ -40,7 +40,7 @@ impl AliasChain {
             origin: name.clone(),
             aliases: SmallVec::new(),
             ty,
-            initial: access,
+            initial: access.clone(),
             access,
         }
     }
@@ -53,8 +53,8 @@ impl AliasChain {
         self.aliases.last().map_or(&self.origin, |hop| &hop.target)
     }
 
-    pub(super) fn access(&self) -> DnsNameAccess {
-        self.access
+    pub(super) fn access(&self) -> &DnsNameAccess {
+        &self.access
     }
 
     pub(super) fn record_type(&self) -> RecordType {
@@ -84,7 +84,7 @@ impl AliasChain {
                 };
                 let hop = AliasHop {
                     target,
-                    before_binding: is_binding.then_some(self.access),
+                    before_binding: is_binding.then(|| self.access.clone()),
                 };
                 if next.as_ref().is_some_and(|known| known != &hop) {
                     return Err(Refuse);
@@ -122,7 +122,7 @@ impl AliasChain {
             }
 
             self.access = self.access.intersect(policy.name_access(&hop.target));
-            if self.access.question(self.ty) == Outcome::Deny {
+            if self.access.denies(self.ty) {
                 return Err(Refuse);
             }
             self.aliases.push(hop);
@@ -160,13 +160,13 @@ impl AliasChain {
             .chain(group.iter().map(|hop| &hop.target))
     }
 
-    fn access_at(&self, name: &Name) -> Option<DnsNameAccess> {
-        let mut access = self.access;
+    fn access_at(&self, name: &Name) -> Option<&DnsNameAccess> {
+        let mut access = &self.access;
         for hop in self.aliases.iter().rev() {
             if hop.target == *name {
                 return Some(access);
             }
-            if let Some(owner) = hop.before_binding {
+            if let Some(owner) = &hop.before_binding {
                 access = owner;
             }
         }
