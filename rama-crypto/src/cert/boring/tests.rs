@@ -825,6 +825,34 @@ fn mirror_strips_issuer_bound_and_unsatisfiable_extensions() {
 }
 
 #[test]
+fn mirror_preserves_mldsa_parameter_sets_and_uses_the_issuer_signature() -> Result<(), BoxError> {
+    for kind in [
+        CertificateKeyKind::MlDsa44,
+        CertificateKeyKind::MlDsa65,
+        CertificateKeyKind::MlDsa87,
+    ] {
+        let (issuer, key) = generate_test_ca(&TestCertData {
+            key_kind: kind,
+            ..sample_data("issuer.rama.test")
+        })?;
+        let (source, original) = issue_test_leaf(
+            &TestCertData {
+                key_kind: kind,
+                ..sample_data("leaf.rama.test")
+            },
+            &issuer,
+            &key,
+        )?;
+        let (leaf, replacement) = self_signed_server_auth_mirror_cert(&source, &issuer, &key)?;
+        assert_eq!(original.id(), replacement.id());
+        assert!(!original.public_eq(&replacement));
+        assert!(leaf.public_key()?.public_eq(&replacement));
+        assert!(leaf.verify(&key)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn mirror_uses_ec_key_for_ec_source() {
     let ca_data = sample_data("ca.rama.test");
     let (ca_cert, ca_key) = generate_test_ca(&ca_data).expect("generate CA");
@@ -981,6 +1009,9 @@ fn gen_ca_honors_key_kind() {
         (CertificateKeyKind::EcP384, Id::EC),
         (CertificateKeyKind::EcP521, Id::EC),
         (CertificateKeyKind::Ed25519, Id::ED25519),
+        (CertificateKeyKind::MlDsa44, Id::ML_DSA_44),
+        (CertificateKeyKind::MlDsa65, Id::ML_DSA_65),
+        (CertificateKeyKind::MlDsa87, Id::ML_DSA_87),
     ] {
         let data = TestCertData {
             key_kind: kind,

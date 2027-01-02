@@ -51,6 +51,9 @@ pub mod digest;
 #[cfg(feature = "boring")]
 pub mod p256;
 
+#[cfg(feature = "boring")]
+pub mod mldsa;
+
 #[cfg(feature = "pki")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pki")))]
 pub mod pem;
