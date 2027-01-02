@@ -98,6 +98,9 @@
 //! queries, [`wire::CompleteMessage::reply`] for local answers and
 //! [`wire::CompleteMessage::edit_response`] for checked changes.
 //!
+//! [`policy::DnsPolicyLayer`] layers name and address rules over a caller-supplied
+//! exchange. It can also answer locally without consulting a resolver.
+//!
 //! ## Rama
 //!
 //! Crate used by the end-user `rama` crate and `rama` crate authors alike.
@@ -121,4 +124,5 @@
 pub mod dial9;
 
 pub mod client;
+pub mod policy;
 pub mod wire;

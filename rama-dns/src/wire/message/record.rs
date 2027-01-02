@@ -1,6 +1,6 @@
 use core::{
     fmt,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Range,
 };
 
@@ -154,6 +154,27 @@ pub enum RecordData {
     ServiceBinding(ServiceBinding),
     /// Uninterpreted RDATA of a type or class this parser does not decode.
     Opaque(Bytes),
+}
+
+impl RecordData {
+    /// The decoded address, preserving the wire family of mapped addresses.
+    #[must_use]
+    pub const fn ip_addr(&self) -> Option<IpAddr> {
+        match self {
+            Self::A(ip) => Some(IpAddr::V4(*ip)),
+            Self::Aaaa(ip) => Some(IpAddr::V6(*ip)),
+            _ => None,
+        }
+    }
+
+    /// Borrow a decoded HTTPS or service binding (SVCB) record.
+    #[must_use]
+    pub const fn as_service_binding(&self) -> Option<&ServiceBinding> {
+        match self {
+            Self::ServiceBinding(binding) => Some(binding),
+            _ => None,
+        }
+    }
 }
 
 impl Question {

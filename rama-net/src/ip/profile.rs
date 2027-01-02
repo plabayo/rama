@@ -7,27 +7,8 @@ use super::TrafficClass;
 use super::io::PacketCapabilities;
 use crate::transport::replay::{Difference, Mode, Reason};
 use serde::Serialize;
-use std::net::IpAddr;
 
-#[derive(Serialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub enum Family {
-    V4,
-    V6,
-}
-
-impl Family {
-    pub fn of(addr: IpAddr) -> Self {
-        if addr.is_ipv4() { Self::V4 } else { Self::V6 }
-    }
-
-    /// Fixed base header, without IPv4 options or IPv6 extensions.
-    pub const fn header_len(self) -> u16 {
-        match self {
-            Self::V4 => 20,
-            Self::V6 => 40,
-        }
-    }
-}
+use super::IpFamily;
 
 /// A flow label is generated at flow creation. There is deliberately no
 /// setting for a literal captured label or identification value.
@@ -57,10 +38,10 @@ impl Header {
         )
     }
 
-    pub const fn family(self) -> Family {
+    pub const fn family(self) -> IpFamily {
         match self {
-            Self::V4 { .. } => Family::V4,
-            Self::V6 { .. } => Family::V6,
+            Self::V4 { .. } => IpFamily::V4,
+            Self::V6 { .. } => IpFamily::V6,
         }
     }
 }
@@ -73,14 +54,14 @@ pub struct IpProfile {
 }
 
 impl IpProfile {
-    pub const fn new(family: Family) -> Self {
+    pub const fn new(family: IpFamily) -> Self {
         Self {
             header: match family {
-                Family::V4 => Header::V4 {
+                IpFamily::V4 => Header::V4 {
                     dont_fragment: true,
                     generate_id: false,
                 },
-                Family::V6 => Header::V6 {
+                IpFamily::V6 => Header::V6 {
                     generate_label: false,
                 },
             },
@@ -92,7 +73,7 @@ impl IpProfile {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Path {
-    pub family: Family,
+    pub family: IpFamily,
     pub mtu: u16,
     pub endpoint: PacketCapabilities,
 }
@@ -102,7 +83,7 @@ impl Path {
     /// transport cannot be repaired by switching to another profile.
     pub fn resolve(
         self,
-        family: Family,
+        family: IpFamily,
         requested: u16,
         minimum: u16,
         mode: Mode,

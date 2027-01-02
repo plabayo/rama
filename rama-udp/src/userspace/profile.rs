@@ -8,8 +8,8 @@ use super::{
 use crate::{DatagramError, SendDatagram};
 use rama_net::{
     ip::{
-        ETHERNET_MTU, EcnCodepoint,
-        profile::{Family, Header, IpProfile, Path},
+        ETHERNET_MTU, EcnCodepoint, IpFamily,
+        profile::{Header, IpProfile, Path},
     },
     transport::replay::{Difference, Mode, Reason},
 };
@@ -142,7 +142,7 @@ impl UdpProfile {
         }
         let mtu = path.resolve(family, self.mtu, family.header_len() + 8, mode, &mut report)?;
         let mut omit = self.omit_ipv4_checksum;
-        if family == Family::V6 && omit {
+        if family == IpFamily::V6 && omit {
             mode.adjust(&mut report, "udp", "checksum", Reason::Unsupported)?;
             omit = false;
         }
@@ -237,7 +237,7 @@ impl Prepared {
     /// bits, including falling back to Not-ECT when path validation fails.
     /// Generic sends keep the selected option layout and IP generators.
     pub fn bind_transport(&self, stack: &Stack, local: SocketAddr) -> io::Result<Socket> {
-        if Family::of(local.ip()) != self.header.family() {
+        if IpFamily::of(local.ip()) != self.header.family() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut options = self.socket_options();
@@ -281,7 +281,7 @@ impl Prepared {
         datagram: &SendDatagram<'_>,
     ) -> Result<(SendReport, Vec<Difference>), SendError> {
         let mut report = self.report.clone();
-        if datagram.destination().is_ipv4() != (self.header.family() == Family::V4) {
+        if datagram.destination().is_ipv4() != (self.header.family() == IpFamily::V4) {
             return Err(SendError::Profile(Difference::new(
                 "udp",
                 "family",

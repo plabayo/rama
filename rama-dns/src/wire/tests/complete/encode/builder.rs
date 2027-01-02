@@ -165,6 +165,11 @@ fn fresh_replies_drop_request_options_and_unsupported_claims() {
     assert_eq!(opt.flags(), EdnsFlags::DNSSEC_OK);
     assert_eq!(opt.options().count(), 0);
 
+    let reserved =
+        CompleteMessage::parse(&dns_message(1, 0x0040, [1, 0, 0, 0], &QUERY[12..])).unwrap();
+    let wire = reserved.reply().unwrap().encode().unwrap();
+    assert_eq!(MessageHeader::parse(&wire).unwrap().flags().bits(), 0x8000);
+
     for wire in [
         dns_message(1, 0, [0; 4], &[]),
         dns_message(
@@ -174,7 +179,6 @@ fn fresh_replies_drop_request_options_and_unsupported_claims() {
             &question_wire(b"\0", RecordType::OPT, 1),
         ),
         dns_message(1, 0x0200, [1, 0, 0, 0], &QUERY[12..]),
-        dns_message(1, 0x0040, [1, 0, 0, 0], &QUERY[12..]),
     ] {
         let request = CompleteMessage::parse(&wire).unwrap();
         assert_matches!(request.reply(), Err(EncodeError::InvalidRequest));
@@ -296,6 +300,15 @@ fn streamed_addresses_check_family_and_ttl() {
     assert_eq!(
         parsed.answers()[2].value().data(),
         &RecordData::A(Ipv4Addr::new(192, 0, 2, 3))
+    );
+    assert_matches!(
+        request
+            .reply()
+            .unwrap()
+            .address(0, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap()
+            .answer(60, &RecordData::A(Ipv4Addr::UNSPECIFIED)),
+        Err(EncodeError::InvalidTtl)
     );
     assert_matches!(
         request

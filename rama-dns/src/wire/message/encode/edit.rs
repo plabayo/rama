@@ -75,7 +75,7 @@ impl<'a> ResponseEditor<'a> {
     /// records have the same owner or value.
     pub fn remove_address(mut self, entry: &Entry) -> Result<Self, EncodeError> {
         let index = self.index(entry)?;
-        if !matches!(entry.value().data(), RecordData::A(_) | RecordData::Aaaa(_)) {
+        if entry.value().data().ip_addr().is_none() {
             return Err(EncodeError::WrongRecordType);
         }
         *self.slot(index) = Change::RemoveAddress;
@@ -125,7 +125,7 @@ impl<'a> ResponseEditor<'a> {
         apply: impl FnOnce(&mut BindingChanges<'a>, &ServiceBinding) -> Result<(), EncodeError>,
     ) -> Result<(), EncodeError> {
         let index = self.index(entry)?;
-        let RecordData::ServiceBinding(binding) = entry.value().data() else {
+        let Some(binding) = entry.value().data().as_service_binding() else {
             return Err(EncodeError::WrongRecordType);
         };
 
@@ -228,7 +228,7 @@ impl<'a> ResponseEditor<'a> {
     ) -> Result<(), EncodeError> {
         let record = entry.value();
         if let Change::Binding(changes) = change {
-            let RecordData::ServiceBinding(binding) = record.data() else {
+            let Some(binding) = record.data().as_service_binding() else {
                 return Err(EncodeError::WrongRecordType);
             };
             return out.binding(binding, changes);

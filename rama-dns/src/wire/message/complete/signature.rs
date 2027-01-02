@@ -1,9 +1,60 @@
 use super::{CompleteMessage, Section, WireEntry};
 use crate::wire::message::record::RecordDataRef;
 use crate::wire::{
-    Name, RecordClass, RecordData, RecordType, ResourceRecord, RrsetKey,
+    MessageHeader, Name, RecordClass, RecordData, RecordType, ResourceRecord, RrsetKey,
     name::{Decoder, validate_prefix},
 };
+
+impl MessageHeader {
+    // The full reader can stop before it sees the signature, e.g. on
+    // duplicate OPT or UPDATE. Only for a header-only error, walk the
+    // declared envelopes without interpreting names or following pointers.
+    // If we lose the boundary, never assume the transaction is unsigned.
+    pub(crate) fn permits_unsigned_error(&self, packet: &[u8]) -> bool {
+        if self.additional_count() == 0 {
+            return true;
+        }
+        let mut offset = Self::WIRE_LEN;
+        for _ in 0..self.question_count() {
+            let Some(fields) = skip_name(packet, offset) else {
+                return false;
+            };
+            offset = fields + 4;
+        }
+        for count in [
+            self.answer_count(),
+            self.authority_count(),
+            self.additional_count(),
+        ] {
+            for _ in 0..count {
+                let Some(fields) = skip_name(packet, offset) else {
+                    return false;
+                };
+                let Ok((_, record)) = RecordDataRef::read(packet, fields) else {
+                    return false;
+                };
+                if record.record_type == RecordType::TSIG
+                    || (record.record_type == RecordType::SIG && record.rdata.starts_with(&[0, 0]))
+                {
+                    return false;
+                }
+                offset = record.offset + record.rdata.len();
+            }
+        }
+        offset == packet.len()
+    }
+}
+
+fn skip_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        match *packet.get(offset)? {
+            0 => return Some(offset + 1),
+            len @ 1..=63 => offset += 1 + usize::from(len),
+            192..=255 => return Some(offset + 2),
+            _ => return None,
+        }
+    }
+}
 
 impl CompleteMessage {
     /// Whether a transaction signature protects this packet.

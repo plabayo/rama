@@ -4,6 +4,13 @@ use core::net::Ipv4Addr;
 use icmp::*;
 
 #[test]
+fn family_preserves_ipv4_mapped_ipv6_until_canonicalization() {
+    let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    assert_eq!(IpFamily::of(mapped), IpFamily::V6);
+    assert_eq!(IpFamily::of(mapped.to_canonical()), IpFamily::V4);
+}
+
+#[test]
 fn checksum_preserves_odd_slice_boundaries() {
     let bytes = [0, 1, 0xf2, 3, 0xf4, 0xf5, 0xf6, 0xf7];
     assert_eq!(internet_checksum(&bytes), 0x220d); // RFC 1071 §3.

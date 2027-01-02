@@ -12,7 +12,7 @@ use tokio::{
     time::Instant,
 };
 
-fn synthetic(family: Family) -> TcpPolicy {
+fn synthetic(family: IpFamily) -> TcpPolicy {
     let mut p = TcpPolicy::for_ip(IpProfile::new(family));
     p.receive_capacity = 98304;
     p.initial_rto = Time::from_millis(1800);
@@ -32,7 +32,7 @@ fn synthetic(family: Family) -> TcpPolicy {
 
 type Sample = (u64, Vec<u8>);
 
-fn exercise(p: TcpPolicy, family: Family, role: Role, start: u64, iss: u32) -> [Sample; 10] {
+fn exercise(p: TcpPolicy, family: IpFamily, role: Role, start: u64, iss: u32) -> [Sample; 10] {
     let (a, b) = addresses(family);
     let active = role == Role::Active;
     let other = TcpPolicy::for_ip(IpProfile::new(family));
@@ -104,7 +104,7 @@ fn exercise(p: TcpPolicy, family: Family, role: Role, start: u64, iss: u32) -> [
 
 fn measured(
     packets: &[Sample; 10],
-    family: Family,
+    family: IpFamily,
     role: Role,
 ) -> Result<Variant, ProfileDataError> {
     let mut k = key(family, Protocol::Tcp);
@@ -128,7 +128,7 @@ fn measured(
 
 #[test]
 fn measured_windows_layouts_and_loss_replay() {
-    for family in [Family::V4, Family::V6] {
+    for family in [IpFamily::V4, IpFamily::V6] {
         for role in [Role::Active, Role::Passive] {
             let p = synthetic(family);
             let packets = exercise(p, family, role, 100, 1234);
@@ -175,7 +175,7 @@ fn measured_windows_layouts_and_loss_replay() {
 
 #[tokio::test(start_paused = true)]
 async fn measured_policy_reaches_driver_after_loss() {
-    let family = Family::V4;
+    let family = IpFamily::V4;
     let samples = exercise(synthetic(family), family, Role::Active, 100, 1234);
     let row = measured(&samples, family, Role::Active).unwrap();
     let db = build([row.clone()]);
@@ -266,7 +266,7 @@ async fn measured_policy_reaches_driver_after_loss() {
 
 #[test]
 fn reject_inconsistent_or_unmeasurable_samples() {
-    let family = Family::V4;
+    let family = IpFamily::V4;
     let role = Role::Active;
     let p = synthetic(family);
     let packets = exercise(p, family, role, 100, 1234);
@@ -323,8 +323,14 @@ fn reject_inconsistent_or_unmeasurable_samples() {
 #[cfg(feature = "embed-profiles")]
 #[test]
 fn trace_version_and_limits() {
-    let packets = exercise(synthetic(Family::V4), Family::V4, Role::Active, 100, 1234);
-    let row = measured(&packets, Family::V4, Role::Active).unwrap();
+    let packets = exercise(
+        synthetic(IpFamily::V4),
+        IpFamily::V4,
+        Role::Active,
+        100,
+        1234,
+    );
+    let row = measured(&packets, IpFamily::V4, Role::Active).unwrap();
     let value = row.canonical(kib(2)).unwrap();
     for end in 0..value.bytes.len() {
         Variant::from_canonical(

@@ -10,7 +10,7 @@ use super::{
 };
 use rama_core::bytes::Buf;
 use rama_net::ip::{
-    EcnCodepoint, IpPacket, IpProtocol, dispatch::Input, icmp::IcmpErrorKind, profile::Family,
+    EcnCodepoint, IpFamily, IpPacket, IpProtocol, dispatch::Input, icmp::IcmpErrorKind,
 };
 use std::{
     collections::VecDeque,
@@ -174,7 +174,7 @@ impl Connection {
         let p = *policy.get();
         if p.syn
             .ip_profile
-            .is_some_and(|h| h.family() != Family::of(local.ip()))
+            .is_some_and(|h| h.family() != IpFamily::of(local.ip()))
             || local == peer
             || local.is_ipv4() != peer.is_ipv4()
             || [local, peer].iter().any(|a| {

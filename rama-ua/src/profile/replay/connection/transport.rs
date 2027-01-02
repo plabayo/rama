@@ -22,8 +22,8 @@ use rama_net::{
     ConnectorTargetInputExt, ConnectorTransportProtocolInputExt,
     client::{ConnectRequest, ConnectionError, ConnectionErrorKind, EstablishedClientConnection},
     ip::{
-        EcnCodepoint,
-        profile::{Family, Header, Path},
+        EcnCodepoint, IpFamily,
+        profile::{Header, Path},
     },
     transport::replay::{Difference, Mode, Reason},
 };
@@ -418,7 +418,7 @@ impl TcpConnector {
 
     fn path(&self) -> Path {
         Path {
-            family: Family::of(self.local.ip()),
+            family: IpFamily::of(self.local.ip()),
             mtu: self.mtu,
             endpoint: self.stack.packet_capabilities(),
         }
@@ -563,7 +563,7 @@ impl UdpConnector {
 
     fn path(&self) -> Path {
         Path {
-            family: Family::of(self.local.ip()),
+            family: IpFamily::of(self.local.ip()),
             mtu: self.mtu,
             endpoint: self.stack.packet_capabilities(),
         }

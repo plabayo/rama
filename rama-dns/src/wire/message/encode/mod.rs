@@ -25,7 +25,7 @@ pub enum EncodeError {
     InvalidResponse,
     /// Unsupported question type or error code for this operation.
     UnsupportedOperation,
-    /// A locally generated time to live exceeded the 31-bit limit.
+    /// A local time to live exceeded 31 bits or differed within one record set.
     InvalidTtl,
     /// The record belongs to a different message.
     ForeignRecord,
@@ -50,7 +50,7 @@ impl fmt::Display for EncodeError {
             Self::InvalidRequest => f.write_str("invalid request for a local DNS response"),
             Self::InvalidResponse => f.write_str("invalid DNS response for editing"),
             Self::UnsupportedOperation => f.write_str("unsupported DNS operation"),
-            Self::InvalidTtl => f.write_str("local DNS time to live exceeds 31 bits"),
+            Self::InvalidTtl => f.write_str("invalid or inconsistent local DNS time to live"),
             Self::ForeignRecord => f.write_str("record belongs to another DNS message"),
             Self::WrongRecordType => f.write_str("incompatible DNS record type"),
             Self::Protected => f.write_str("DNS signature protects the requested change"),

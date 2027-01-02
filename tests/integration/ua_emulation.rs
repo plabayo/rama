@@ -13,8 +13,9 @@ use rama::http::{Method, Version};
 use rama::net::{
     client::{ConnectorTarget, EstablishedClientConnection},
     ip::{
+        IpFamily,
         io::{PacketReceiver, PacketReceiverExt, PacketSenderExt, memory::linked_pair},
-        profile::{Family, Header, IpProfile},
+        profile::{Header, IpProfile},
     },
     transport::TransportProtocol,
 };
@@ -539,7 +540,7 @@ async fn correlated_tls(
     let shape = |hop_limit| PacketShape {
         ip: IpProfile {
             hop_limit,
-            ..IpProfile::new(Family::V4)
+            ..IpProfile::new(IpFamily::V4)
         },
         options: Layout::replay(&[1, 1, 1, 1]).unwrap(),
     };
@@ -549,7 +550,7 @@ async fn correlated_tls(
             release: "test".into(),
             build: "test".into(),
             sender: Sender::Client,
-            family: Family::V4,
+            family: IpFamily::V4,
             protocol: TransportProtocol::Tcp,
             scenario: "h2".into(),
             path_class: "direct".into(),
