@@ -5,7 +5,13 @@ use crate::headers::ContentType;
 use crate::{Body, Response};
 use rama_core::telemetry::tracing;
 use rama_net::uri::Uri;
-use rama_utils::macros::generate_set_and_with;
+use rama_utils::{
+    collections::smallvec::SmallVec,
+    macros::{generate_set_and_with, match_ignore_ascii_case_str},
+};
+
+mod preferences;
+pub use preferences::{ContentSignal, InvalidPreference, RobotsPreference, RobotsPreferenceValue};
 
 /// A typed `robots.txt` payload that can be parsed, inspected, serialized, and returned as a response.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,64 +51,105 @@ impl RobotsTxt {
     fn parse_inner(input: &str, strict: bool) -> Result<Self, RobotsDirectiveParseError> {
         let mut robots = Self::new();
         let mut current_group = RobotsGroup::default();
+        let mut saw_rule = false;
 
         for (line_number, raw_line) in input.lines().enumerate() {
             let line_number = line_number + 1;
-            let Some((directive, value)) = parse_key_value(raw_line) else {
-                if strict && parse_directive_name(raw_line).is_some_and(is_supported_directive) {
+            let line = strip_comments_and_trim(raw_line)
+                .trim_start_matches('\u{feff}')
+                .trim_start();
+            let Some((directive, value)) = parse_directive(line) else {
+                continue;
+            };
+            // Preferences only have meaning within an agent group, even in strict mode.
+            let preference = matches!(directive, Directive::Usage | Directive::Signal);
+            if preference && current_group.user_agents.is_empty() {
+                continue;
+            }
+            // A malformed preference still ends a run of agent names.
+            if !current_group.user_agents.is_empty()
+                && (preference || directive == Directive::Delay)
+            {
+                saw_rule = true;
+            }
+            let Some(value) = value else {
+                if strict {
                     return Err(RobotsDirectiveParseError::new(
                         line_number,
                         raw_line.trim(),
-                        "expected `name: value` directive",
+                        if preference {
+                            "invalid content preference"
+                        } else {
+                            "expected `name: value` directive"
+                        },
                     ));
                 }
                 continue;
             };
 
-            let directive = directive.trim_start_matches('\u{feff}').trim();
-            let value = value.trim();
-
-            if is_user_agent_directive(directive) {
-                if value.is_empty() {
-                    if strict {
-                        return Err(RobotsDirectiveParseError::new(
-                            line_number,
-                            raw_line.trim(),
-                            "missing user-agent value",
-                        ));
-                    }
-                    continue;
-                }
-                if current_group.has_directives() {
-                    robots.groups.push(current_group);
-                    current_group = RobotsGroup::default();
-                }
-                current_group.user_agents.push(value.to_owned());
-            } else if directive.eq_ignore_ascii_case("allow") {
-                if !current_group.user_agents.is_empty() {
-                    current_group.rules.push(RobotsRule::allow(value));
-                }
-            } else if is_disallow_directive(directive) {
-                if !current_group.user_agents.is_empty() {
-                    current_group.rules.push(RobotsRule::disallow(value));
-                }
-            } else if directive.eq_ignore_ascii_case("crawl-delay") {
-                if !current_group.user_agents.is_empty() {
-                    let seconds = match value.parse::<f64>() {
-                        Ok(seconds) => seconds,
-                        Err(_) if strict => {
+            match directive {
+                Directive::Agent => {
+                    if value.is_empty() {
+                        if strict {
                             return Err(RobotsDirectiveParseError::new(
                                 line_number,
                                 raw_line.trim(),
-                                "invalid crawl-delay value",
+                                "missing user-agent value",
                             ));
                         }
-                        Err(_) => continue,
-                    };
-                    current_group.crawl_delay = Some(Duration::from_secs_f64(seconds));
+                        continue;
+                    }
+                    if current_group.has_directives() || saw_rule {
+                        saw_rule = false;
+                        robots.groups.push(current_group);
+                        current_group = RobotsGroup::default();
+                    }
+                    current_group.user_agents.push(value.to_owned());
                 }
-            } else if is_sitemap_directive(directive) {
-                robots.sitemaps.push(value.to_owned());
+                Directive::Allow => {
+                    if !current_group.user_agents.is_empty() {
+                        current_group.rules.push(RobotsRule::allow(value));
+                    }
+                }
+                Directive::Disallow => {
+                    if !current_group.user_agents.is_empty() {
+                        current_group.rules.push(RobotsRule::disallow(value));
+                    }
+                }
+                Directive::Usage | Directive::Signal => {
+                    if let Some(rule) = RobotsPreference::parse(directive, value, strict) {
+                        current_group.preferences.push(rule);
+                    } else if strict {
+                        return Err(RobotsDirectiveParseError::new(
+                            line_number,
+                            raw_line.trim(),
+                            "invalid content preference",
+                        ));
+                    }
+                }
+                Directive::Delay => {
+                    if !current_group.user_agents.is_empty() {
+                        let seconds = match value
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(|v| Duration::try_from_secs_f64(v).ok())
+                        {
+                            Some(seconds) => seconds,
+                            None if strict => {
+                                return Err(RobotsDirectiveParseError::new(
+                                    line_number,
+                                    raw_line.trim(),
+                                    "invalid crawl-delay value",
+                                ));
+                            }
+                            None => continue,
+                        };
+                        current_group.crawl_delay = Some(seconds);
+                    }
+                }
+                Directive::Sitemap => {
+                    robots.sitemaps.push(value.to_owned());
+                }
             }
         }
 
@@ -132,18 +179,20 @@ impl RobotsTxt {
     /// Resolve the effective rules for the given user-agent.
     #[must_use]
     pub fn rules_for(&self, user_agent: &str) -> RobotsClientRules<'_> {
-        let best_match_len = self
-            .groups
-            .iter()
-            .filter_map(|group| group.match_len(user_agent))
-            .max()
-            .unwrap_or_default();
-
-        let groups = self
-            .groups
-            .iter()
-            .filter(|group| group.match_len(user_agent) == Some(best_match_len))
-            .collect();
+        // A single match is typical. Retain tied groups in source order.
+        let mut groups = SmallVec::new();
+        let mut best = 0;
+        for group in &self.groups {
+            if let Some(length) = group.match_len(user_agent) {
+                if length > best {
+                    best = length;
+                    groups.clear();
+                }
+                if length == best {
+                    groups.push(group);
+                }
+            }
+        }
 
         RobotsClientRules {
             groups,
@@ -206,6 +255,8 @@ pub struct RobotsGroup {
     pub user_agents: Vec<String>,
     pub rules: Vec<RobotsRule>,
     pub crawl_delay: Option<Duration>,
+    /// Usage preferences, independent of the access rules.
+    pub preferences: Vec<RobotsPreference>,
 }
 
 impl RobotsGroup {
@@ -216,6 +267,7 @@ impl RobotsGroup {
             user_agents: vec![user_agent.into()],
             rules: Vec::new(),
             crawl_delay: None,
+            preferences: Vec::new(),
         }
     }
 
@@ -251,12 +303,20 @@ impl RobotsGroup {
         }
     }
 
+    generate_set_and_with! {
+        /// Add a Content-Usage or Content-Signal preference.
+        pub fn preference(mut self, preference: RobotsPreference) -> Self {
+            self.preferences.push(preference);
+            self
+        }
+    }
+
     fn is_empty(&self) -> bool {
-        self.user_agents.is_empty() && self.rules.is_empty() && self.crawl_delay.is_none()
+        self.user_agents.is_empty() && !self.has_directives()
     }
 
     fn has_directives(&self) -> bool {
-        !self.rules.is_empty() || self.crawl_delay.is_some()
+        !self.rules.is_empty() || self.crawl_delay.is_some() || !self.preferences.is_empty()
     }
 
     fn match_len(&self, user_agent: &str) -> Option<usize> {
@@ -272,8 +332,16 @@ impl fmt::Display for RobotsGroup {
         for user_agent in &self.user_agents {
             writeln!(f, "User-agent: {user_agent}")?;
         }
+        // Blank lines cannot separate two agent runs. An empty path
+        // matches nothing and keeps the following group's rules isolated.
+        if !self.user_agents.is_empty() && !self.has_directives() {
+            writeln!(f, "Disallow:")?;
+        }
         for rule in &self.rules {
             writeln!(f, "{rule}")?;
+        }
+        for preference in &self.preferences {
+            writeln!(f, "{preference}")?;
         }
         if let Some(delay) = self.crawl_delay {
             write!(f, "Crawl-delay: {}", format_duration(delay))?;
@@ -311,7 +379,7 @@ impl RobotsRule {
     /// Returns `true` if this rule matches the provided path.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
-        robots_path_matches(&self.path, path)
+        !self.path.is_empty() && robots_path_matches(&self.path, path)
     }
 
     fn match_len(&self) -> usize {
@@ -344,7 +412,7 @@ impl fmt::Display for RobotsRuleKind {
 /// The effective rules for a specific user-agent.
 #[derive(Debug, Clone)]
 pub struct RobotsClientRules<'a> {
-    groups: Vec<&'a RobotsGroup>,
+    groups: SmallVec<&'a RobotsGroup, 2>,
     sitemaps: &'a [String],
 }
 
@@ -469,43 +537,50 @@ fn robots_path_matches(pattern: &str, path: &str) -> bool {
     wildcard_match(pattern.as_bytes(), path.as_bytes(), anchored)
 }
 
-fn parse_key_value(line: &str) -> Option<(&str, &str)> {
-    let line = strip_comments_and_trim(line);
-
-    if line.is_empty() {
-        return None;
-    }
-
-    if let Some((directive, value)) = line.split_once(':') {
-        let directive = directive.trim();
-        if directive.is_empty() {
-            return None;
-        }
-        return Some((directive, value.trim()));
-    }
-
-    let sep = line.find([' ', '\t'])?;
-    let directive = line[..sep].trim();
-    let value = line[sep..].trim();
-
-    if directive.is_empty() || value.is_empty() || value.contains([' ', '\t']) {
-        return None;
-    }
-
-    Some((directive, value))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Directive {
+    Agent,
+    Allow,
+    Disallow,
+    Delay,
+    Sitemap,
+    Usage,
+    Signal,
 }
 
-fn parse_directive_name(line: &str) -> Option<&str> {
-    let line = strip_comments_and_trim(line);
-
-    if line.is_empty() {
-        return None;
+/// Borrow both parts. A missing value distinguishes a malformed supported
+/// directive from one we do not understand. Never guess a preference.
+fn parse_directive(line: &str) -> Option<(Directive, Option<&str>)> {
+    if let Some((key, value)) = line.split_once(':')
+        && let Some(directive) = directive_name(key.trim_end())
+    {
+        return Some((directive, Some(value.trim_start())));
     }
+    // A colon may belong to a value, e.g. a sitemap's URL. Recognize
+    // malformed preferences too so they still separate agent groups.
+    let (key, value) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let directive = directive_name(key)?;
+    let value = value.trim_start();
+    let valid = !matches!(directive, Directive::Usage | Directive::Signal)
+        && !value.is_empty()
+        && !value.contains([' ', '\t']);
+    Some((directive, valid.then_some(value)))
+}
 
-    let sep = line.find([':', ' ', '\t'])?;
-    let directive = line[..sep].trim();
-
-    (!directive.is_empty()).then_some(directive)
+fn directive_name(key: &str) -> Option<Directive> {
+    let directive = match_ignore_ascii_case_str! {
+        match (key) {
+            "user-agent" | "useragent" | "user agent" => Directive::Agent,
+            "allow" => Directive::Allow,
+            "disallow" | "dissallow" | "dissalow" | "disalow" | "diasllow" | "disallaw" => Directive::Disallow,
+            "crawl-delay" => Directive::Delay,
+            "sitemap" | "site-map" => Directive::Sitemap,
+            "content-usage" => Directive::Usage,
+            "content-signal" => Directive::Signal,
+            _ => return None,
+        }
+    };
+    Some(directive)
 }
 
 fn strip_comments_and_trim(line: &str) -> &str {
@@ -515,45 +590,6 @@ fn strip_comments_and_trim(line: &str) -> &str {
         .trim()
 }
 
-fn is_user_agent_directive(directive: &str) -> bool {
-    matches_any_ignore_ascii_case(directive, ["user-agent", "useragent", "user agent"])
-}
-
-fn is_disallow_directive(directive: &str) -> bool {
-    matches_any_ignore_ascii_case(
-        directive,
-        [
-            "disallow",
-            "dissallow",
-            "dissalow",
-            "disalow",
-            "diasllow",
-            "disallaw",
-        ],
-    )
-}
-
-fn is_sitemap_directive(directive: &str) -> bool {
-    matches_any_ignore_ascii_case(directive, ["sitemap", "site-map"])
-}
-
-fn is_supported_directive(directive: &str) -> bool {
-    is_user_agent_directive(directive)
-        || directive.eq_ignore_ascii_case("allow")
-        || is_disallow_directive(directive)
-        || directive.eq_ignore_ascii_case("crawl-delay")
-        || is_sitemap_directive(directive)
-}
-
-fn matches_any_ignore_ascii_case<'a>(
-    candidate: &str,
-    patterns: impl IntoIterator<Item = &'a str>,
-) -> bool {
-    patterns
-        .into_iter()
-        .any(|pattern| candidate.eq_ignore_ascii_case(pattern))
-}
-
 fn user_agent_tokens(user_agent: &str) -> impl Iterator<Item = &str> {
     user_agent
         .split(|c: char| !(c.is_ascii_alphabetic() || c == '-' || c == '_'))
@@ -561,31 +597,38 @@ fn user_agent_tokens(user_agent: &str) -> impl Iterator<Item = &str> {
 }
 
 fn wildcard_match(pattern: &[u8], text: &[u8], anchored: bool) -> bool {
-    if pattern.is_empty() {
-        return !anchored || text.is_empty();
-    }
-
-    if pattern[0] == b'*' {
-        let rest = &pattern[1..];
-        for offset in 0..=text.len() {
-            if wildcard_match(rest, &text[offset..], anchored) {
-                return true;
+    // Keep only the most recent star. Long untrusted directives must not
+    // grow the stack or recursively enumerate every split between stars.
+    let (mut i, mut j) = (0, 0);
+    let mut star = None;
+    while j < text.len() {
+        match pattern.get(i) {
+            None if !anchored => return true,
+            Some(b'*') => {
+                i += 1;
+                star = Some((i, j));
+            }
+            Some(&byte) if byte == text[j] => {
+                i += 1;
+                j += 1;
+            }
+            _ => {
+                let Some((resume, offset)) = &mut star else {
+                    return false;
+                };
+                *offset += 1;
+                i = *resume;
+                j = *offset;
             }
         }
-        return false;
     }
-
-    if text.is_empty() || pattern[0] != text[0] {
-        return false;
-    }
-
-    wildcard_match(&pattern[1..], &text[1..], anchored)
+    pattern[i..].iter().all(|&b| b == b'*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::header;
+    use crate::{header, headers::UsagePreference::Disallow};
 
     #[test]
     fn parse_and_render_robots_txt() {
@@ -616,6 +659,43 @@ mod tests {
         assert!(rendered.contains("Allow: /public/"));
         assert!(rendered.contains("Disallow: /tmp/"));
         assert!(rendered.contains("Sitemap: https://example.com/sitemap.xml"));
+    }
+
+    #[test]
+    fn mixed_case_directives_and_tied_groups_preserve_order_and_path_case() {
+        let doc = RobotsTxt::parse_strict(
+            "User-Agent: *\nDisallow: /\nuSeR-aGeNt: Agent\nAlLoW: /\n\
+             CoNtEnT-SiGnAl: AI-tRaIn=No\nUSERAGENT: AGENT\nDisaLlow: /Private\n\
+             user agent: agent\nCONTENT-USAGE: train-ai=n\n",
+        )
+        .unwrap();
+        let rules = doc.rules_for("aGeNt");
+        assert_eq!(rules.groups().len(), 3);
+        assert!(rules.is_allowed("/private"));
+        assert!(!rules.is_allowed("/Private"));
+        assert_eq!(rules.content_usage("/").unwrap().train_ai, Some(Disallow));
+        assert_eq!(rules.content_signal("/").unwrap().ai_train, Some(Disallow));
+        RobotsTxt::parse_strict("User-agent: *\nCONTENT-USAGE: Train-AI=n").unwrap_err();
+    }
+
+    #[test]
+    fn missing_separators_and_colons_in_values() {
+        for line in [
+            "User-agent ",
+            "Allow",
+            "Sitemap",
+            "Crawl-delay",
+            "\u{feff}Disallow a b",
+        ] {
+            assert_eq!(RobotsTxt::parse_strict(line).unwrap_err().line, 1);
+        }
+        let doc = RobotsTxt::parse_strict(
+            "Content-Usage train-ai=n\nContent-Signal ai-train=no\n\
+             Sitemap https://example.com/sitemap.xml\nUser-agent: *\nAllow: /",
+        )
+        .unwrap();
+        assert_eq!(doc.sitemaps, ["https://example.com/sitemap.xml"]);
+        assert!(doc.groups[0].preferences.is_empty());
     }
 
     #[test]

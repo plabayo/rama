@@ -15,15 +15,15 @@ use crate::{
     AccessControlExposeHeaders, AccessControlMaxAge, AccessControlRequestHeaders,
     AccessControlRequestMethod, AccessControlRequestPrivateNetwork, Age, Allow, AltSvc, AltUsed,
     Authorization, CacheControl, CapsuleProtocol, Connection, ContentDisposition, ContentEncoding,
-    ContentLength, ContentLocation, ContentRange, ContentSecurityPolicy, ContentType, Cookie,
-    CrossOriginEmbedderPolicy, CrossOriginEmbedderPolicyReportOnly, CrossOriginOpenerPolicy,
-    CrossOriginOpenerPolicyReportOnly, CrossOriginResourcePolicy, Date, ETag, EarlyData, Expect,
-    Expires, Host, IfMatch, IfModifiedSince, IfNoneMatch, IfRange, IfUnmodifiedSince, LastEventId,
-    LastModified, Location, Origin, PermissionsPolicy, Pragma, Priority, ProxyAuthorization,
-    ProxyStatus, Range, Referer, ReferrerPolicy, RetryAfter, SecWebSocketAccept,
-    SecWebSocketExtensions, SecWebSocketKey, SecWebSocketProtocol, SecWebSocketVersion, Server,
-    SetCookie, StrictTransportSecurity, Te, TransferEncoding, Upgrade, UserAgent, Vary,
-    XContentTypeOptions, XFrameOptions, XRequestedWith,
+    ContentLength, ContentLocation, ContentRange, ContentSecurityPolicy, ContentType, ContentUsage,
+    Cookie, CrossOriginEmbedderPolicy, CrossOriginEmbedderPolicyReportOnly,
+    CrossOriginOpenerPolicy, CrossOriginOpenerPolicyReportOnly, CrossOriginResourcePolicy, Date,
+    ETag, EarlyData, Expect, Expires, HeaderDecode, HeaderEncode, Host, IfMatch, IfModifiedSince,
+    IfNoneMatch, IfRange, IfUnmodifiedSince, LastEventId, LastModified, Location, Origin,
+    PermissionsPolicy, Pragma, Priority, ProxyAuthorization, ProxyStatus, Range, Referer,
+    ReferrerPolicy, RetryAfter, SecWebSocketAccept, SecWebSocketExtensions, SecWebSocketKey,
+    SecWebSocketProtocol, SecWebSocketVersion, Server, SetCookie, StrictTransportSecurity, Te,
+    TransferEncoding, Upgrade, UserAgent, Vary, XContentTypeOptions, XFrameOptions, XRequestedWith,
     encoding::{AcceptEncoding, Encoding},
     fuzz::{
         ValuesExercise,
@@ -238,6 +238,21 @@ pub(super) const HEADERS: &[ValuesExercise] = &[
         sink((h == ContentType::grpc(), ContentType::markdown_utf8() == h));
         mime_type(h.mime());
         sink(h.into_mime());
+    }),
+    // RFC 9651 §4.1 omits a dictionary with no recognized decisions.
+    // Check absence explicitly as well as equality for every emitted value.
+    ("ContentUsage", |values| {
+        if let Ok(h) = ContentUsage::decode(&mut values.iter()) {
+            display(&h);
+            roundtrip(&h);
+            let mut encoded = Vec::new();
+            h.encode(&mut encoded);
+            if h == ContentUsage::default() {
+                assert!(encoded.is_empty());
+            } else {
+                assert_eq!(ContentUsage::decode(&mut encoded.iter()).ok(), Some(h));
+            }
+        }
     }),
     decode!(Cookie, |h| {
         eq(&h);
