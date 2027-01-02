@@ -22,6 +22,7 @@ pub struct BoringTlsAcceptorConfig<'a> {
     pub cipher_suites: Option<&'a BoringServerCipherSuites>,
     pub supported_groups: Option<&'a BoringServerSupportedGroups>,
     pub signature_schemes: Option<&'a BoringServerSignatureSchemes>,
+    pub client_signature_schemes: Option<&'a BoringClientAuthSignatureSchemes>,
     pub cert_compression: Option<&'a BoringServerCertCompression>,
     pub ech_keys: Option<&'a BoringServerEchKeys>,
 }
@@ -57,6 +58,14 @@ pub trait BoringServerConfigExt: Sized {
     generate_set_and_with! {
         /// Signature schemes to sign the handshake with, in preference order.
         fn signature_schemes(self, schemes: Vec<SignatureScheme>) -> Self;
+    }
+    generate_set_and_with! {
+        /// Signatures accepted from a client in mutual TLS (CertificateRequest).
+        /// This selects CertificateVerify schemes when client authentication
+        /// is enabled. It neither enables client authentication nor constrains
+        /// the signatures inside certificate chains. Unset keeps provider
+        /// defaults. Empty lists, duplicates and unknown schemes are errors.
+        fn client_signature_schemes(self, schemes: Vec<SignatureScheme>) -> Self;
     }
     generate_set_and_with! {
         /// Certificate compression algorithms the server can compress with.
@@ -98,6 +107,12 @@ impl BoringServerConfigExt for TlsServerConfig {
         }
     }
     generate_set_and_with! {
+        fn client_signature_schemes(mut self, schemes: Vec<SignatureScheme>) -> Self {
+            self.insert(BoringClientAuthSignatureSchemes(schemes));
+            self
+        }
+    }
+    generate_set_and_with! {
         fn cert_compression(mut self, algorithms: Vec<CertificateCompressionAlgorithm>) -> Self {
             self.insert(BoringServerCertCompression(algorithms));
             self
@@ -124,6 +139,11 @@ pub struct BoringServerSupportedGroups(pub Vec<SupportedGroup>);
 #[derive(Debug, Clone, Extension)]
 #[extension(tags(tls), scope(connection))]
 pub struct BoringServerSignatureSchemes(pub Vec<SignatureScheme>);
+
+/// Signature schemes for client authentication in CertificateRequest.
+#[derive(Debug, Clone, Extension)]
+#[extension(tags(tls), scope(connection))]
+pub struct BoringClientAuthSignatureSchemes(pub Vec<SignatureScheme>);
 
 /// Certificate compression algorithms the server can compress with.
 #[derive(Debug, Clone, Extension)]

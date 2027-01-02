@@ -867,6 +867,74 @@ fn client_authentication_is_verified_and_retained_on_resumption() {
 }
 
 #[test]
+fn mldsa_mutual_authentication_reports_both_signatures() {
+    use rama_tls::{
+        SignatureScheme,
+        server::{CertificateAuthorityData, CertificateKeyKind},
+    };
+    use rama_tls_boring::{client::BoringClientConfigExt as _, server::BoringServerConfigExt as _};
+    for (kind, scheme) in [
+        (CertificateKeyKind::MlDsa44, SignatureScheme::ML_DSA_44),
+        (CertificateKeyKind::MlDsa65, SignatureScheme::ML_DSA_65),
+        (CertificateKeyKind::MlDsa87, SignatureScheme::ML_DSA_87),
+    ] {
+        let ca = CertificateAuthorityData::generate(SelfSignedCaConfig {
+            key_kind: kind,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut request = LeafCertRequest::default();
+        request.config.key_kind = kind;
+        let (mut cert_chain, private_key) = ca.issue_client_leaf(request.clone()).unwrap();
+        cert_chain.truncate(1);
+        let auth = ServerAuthData::new_self_signed_leaf(request).unwrap();
+        let (client, server) = configs_from(auth);
+        let backend = BoringTlsProvider::new();
+        let client = ClientConfig::try_from_rama_tls_with_provider(
+            &client
+                .with_signature_schemes(vec![scheme])
+                .with_client_auth(ClientAuth::Single(ClientAuthData {
+                    cert_chain,
+                    private_key,
+                })),
+            TlsOptions::default(),
+            &backend,
+        )
+        .unwrap()
+        .crypto;
+        let server = ServerConfig::try_from_rama_tls_with_provider(
+            &server
+                .with_client_signature_schemes(vec![scheme])
+                .with_client_verify(ClientVerifyMode::ClientAuth(
+                    ca.certificate_chain().to_vec(),
+                )),
+            TlsOptions::default(),
+            &backend,
+        )
+        .unwrap()
+        .crypto
+        .into_fixed();
+        let mut c = client
+            .start_session(Version::V1, "localhost", &params(Side::Client))
+            .unwrap();
+        let mut s = server
+            .start_session(Version::V1, &params(Side::Server))
+            .unwrap();
+        handshake(&mut *c, &mut *s).unwrap();
+        for session in [c, s] {
+            assert_eq!(
+                session
+                    .handshake_summary()
+                    .unwrap()
+                    .algorithms
+                    .peer_signature_scheme,
+                Some(scheme)
+            );
+        }
+    }
+}
+
+#[test]
 fn peer_chains_are_in_the_summary_only_when_stored() {
     let client_auth = client_identity("client");
     for (client_backend, server_backend) in [

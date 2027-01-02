@@ -23,9 +23,10 @@ mod config;
 pub(crate) mod ech;
 #[doc(inline)]
 pub use config::{
-    BoringServerCertCompression, BoringServerCertIssuer, BoringServerCipherSuites,
-    BoringServerConfigExt, BoringServerEchKeys, BoringServerSignatureSchemes,
-    BoringServerSupportedGroups, BoringTlsAcceptorConfig, BoringTlsAuth,
+    BoringClientAuthSignatureSchemes, BoringServerCertCompression, BoringServerCertIssuer,
+    BoringServerCipherSuites, BoringServerConfigExt, BoringServerEchKeys,
+    BoringServerSignatureSchemes, BoringServerSupportedGroups, BoringTlsAcceptorConfig,
+    BoringTlsAuth,
 };
 #[doc(inline)]
 pub use ech::{EchServerKey, EchServerKeys, EchServerKeysProvider, ReloadableEchServerKeys};

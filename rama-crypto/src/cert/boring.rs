@@ -164,7 +164,7 @@ pub fn aki_from_ca_pubkey_keyid(ca_cert: &X509Ref) -> Result<X509Extension, BoxE
 
 /// Message digest to use when signing a certificate with `key`.
 ///
-/// - `None` for EdDSA (Ed25519 / Ed448): a "pure" scheme that signs the message
+/// - `None` for EdDSA and ML-DSA: a "pure" scheme that signs the message
 ///   directly instead of a prehash, so `X509_sign` takes no digest.
 /// - ECDSA pairs the digest to the curve strength (P-384 → SHA-384,
 ///   P-521 → SHA-512), per common practice / CA-Browser-Forum guidance; an
@@ -172,7 +172,7 @@ pub fn aki_from_ca_pubkey_keyid(ca_cert: &X509Ref) -> Result<X509Extension, BoxE
 /// - Everything else (RSA, RSA-PSS, DSA) signs over SHA-256.
 fn signing_digest_for(key: &PKeyRef<Private>) -> Option<MessageDigest> {
     match key.id() {
-        Id::ED25519 | Id::ED448 => None,
+        Id::ED25519 | Id::ED448 | Id::ML_DSA_44 | Id::ML_DSA_65 | Id::ML_DSA_87 => None,
         Id::EC => Some(
             match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
                 Some(Nid::SECP521R1) => MessageDigest::sha512(),
@@ -213,6 +213,9 @@ fn generate_certificate_key(kind: CertificateKeyKind) -> Result<PKey<Private>, B
         CertificateKeyKind::EcP256 => ec(Nid::X9_62_PRIME256V1),
         CertificateKeyKind::EcP384 => ec(Nid::SECP384R1),
         CertificateKeyKind::EcP521 => ec(Nid::SECP521R1),
+        CertificateKeyKind::MlDsa44 => crate::mldsa::Algorithm::MlDsa44.generate_key(),
+        CertificateKeyKind::MlDsa65 => crate::mldsa::Algorithm::MlDsa65.generate_key(),
+        CertificateKeyKind::MlDsa87 => crate::mldsa::Algorithm::MlDsa87.generate_key(),
         CertificateKeyKind::Ed25519 => {
             let mut seed = [0_u8; 32];
             rand_bytes(&mut seed).context("generate Ed25519 private key bytes")?;
@@ -700,6 +703,9 @@ pub fn self_signed_server_auth_mirror_cert_with_extensions(
             PKey::from_ec_key(ec_key)
                 .context("x509 cert builder: create private key from EC key")?
         }
+        Id::ML_DSA_44 => crate::mldsa::Algorithm::MlDsa44.generate_key()?,
+        Id::ML_DSA_65 => crate::mldsa::Algorithm::MlDsa65.generate_key()?,
+        Id::ML_DSA_87 => crate::mldsa::Algorithm::MlDsa87.generate_key()?,
         Id::ED25519 => {
             let mut key = [0_u8; 32];
             rand_bytes(&mut key).context("generate Ed25519 private key bytes")?;

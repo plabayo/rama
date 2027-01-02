@@ -295,6 +295,8 @@ pub(super) struct TlsConfig {
     pub store_client_certificate_chain: bool,
     /// OpenSSL cipher string for TLS 1.2 and below, in preference order.
     pub(super) cipher_list: Option<String>,
+    /// Ordered signature schemes to request for client authentication.
+    client_signature_schemes: Option<Vec<SslSignatureAlgorithm>>,
     /// Key exchange groups, in preference order.
     pub(super) curves: Option<Vec<SslCurve>>,
     /// Algorithms the server can compress its certificate with.
@@ -330,6 +332,9 @@ impl TlsConfig {
                     builder.set_max_proto_version(Some(version))?;
                 }
             }
+        }
+        if let Some(prefs) = &self.client_signature_schemes {
+            builder.set_verify_algorithm_prefs(prefs)?;
         }
         if let Some(certs) = &self.client_cert_chain {
             let mut store = X509StoreBuilder::new()?;
@@ -790,6 +795,18 @@ impl TryFrom<super::config::BoringTlsAcceptorConfig<'_>> for TlsConfig {
         let curves = value
             .supported_groups
             .map(|groups| native_unique(groups.0.iter().filter_map(|g| (*g).rama_try_into().ok())));
+        let client_signature_schemes = if let Some(schemes) = value.client_signature_schemes {
+            let prefs = native_unique(schemes.0.iter().filter_map(|s| (*s).rama_try_into().ok()));
+            if prefs.len() != schemes.0.len() || prefs.is_empty() {
+                return Err(
+                    "empty, duplicate or unsupported client authentication signature schemes"
+                        .into(),
+                );
+            }
+            Some(prefs)
+        } else {
+            None
+        };
         let signing_prefs = value.signature_schemes.map(|schemes| {
             native_unique(schemes.0.iter().filter_map(|s| (*s).rama_try_into().ok())).into()
         });
@@ -809,6 +826,7 @@ impl TryFrom<super::config::BoringTlsAcceptorConfig<'_>> for TlsConfig {
             },
             cipher_list,
             curves,
+            client_signature_schemes,
             cert_compression: value.cert_compression.map(|c| c.0.clone()),
             alpn_protocols,
             require_alpn,

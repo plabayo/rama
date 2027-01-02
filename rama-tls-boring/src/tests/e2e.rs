@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use rama_boring_tokio::{SslStreamBuilder, accept};
 use rama_core::{
     Layer, Service as _, ServiceInput, error::BoxError, extensions::ExtensionsRef,
     service::service_fn, telemetry::tracing,
@@ -20,16 +21,17 @@ use rama_net::{
     tls::ServerName,
 };
 use rama_tls::{
-    SecureTransport, SupportedGroup,
+    ProtocolVersion, SecureTransport, SignatureScheme, SupportedGroup,
     client::{
-        DistrustedServerKeys, DynTlsServerCertChainPolicy, ServerCertChain, ServerCertChainKind,
-        ServerVerifyMode, TlsClientConfig, TlsServerCertChainPolicy, TlsServerCertPin,
-        TlsServerCertPinSet, TlsServerCertPins, TlsServerTrust,
+        ClientAuth, ClientAuthData, DistrustedServerKeys, DynTlsServerCertChainPolicy,
+        ServerCertChain, ServerCertChainKind, ServerVerifyMode, TlsClientConfig,
+        TlsServerCertChainPolicy, TlsServerCertPin, TlsServerCertPinSet, TlsServerCertPins,
+        TlsServerTrust,
     },
     server::{
         CertificateAuthorityData, CertificateIdentity, CertificateIssuanceContext,
-        CertificateKeyKind, DynamicCertIssuer, GeneratedServerAuthConfig, LeafCertConfig,
-        LeafCertRequest, SelfSignedCaConfig, ServerAuthData, TlsServerConfig,
+        CertificateKeyKind, ClientVerifyMode, DynamicCertIssuer, GeneratedServerAuthConfig,
+        LeafCertConfig, LeafCertRequest, SelfSignedCaConfig, ServerAuthData, TlsServerConfig,
     },
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
@@ -38,7 +40,7 @@ use crate::{
     client::{BoringClientConfigExt as _, TlsConnectorData, tls_connect},
     server::{
         BoringServerConfigExt as _, CacheKind, ServerCertIssuerData, ServerCertIssuerKind,
-        TlsAcceptorLayer,
+        TlsAcceptorData, TlsAcceptorLayer,
     },
 };
 
@@ -1117,4 +1119,86 @@ async fn omitted_root_is_in_the_verified_path_and_distrust_applies() {
         .await;
         assert!(!ok, "{name}: omitted distrusted anchor accepted");
     }
+}
+
+#[tokio::test]
+async fn mldsa44_client_authentication_has_independent_signature_preferences()
+-> Result<(), BoxError> {
+    let issuer = SelfSignedCaConfig {
+        key_kind: CertificateKeyKind::MlDsa44,
+        ..Default::default()
+    };
+    let ca = CertificateAuthorityData::generate(issuer.clone())?;
+    let mut request = LeafCertRequest::default();
+    request.config.key_kind = CertificateKeyKind::MlDsa44;
+    let mut auth = ServerAuthData::new_generated_ca(issuer, request)?;
+    let anchor = auth.cert_chain.pop().unwrap();
+    let server = TlsServerConfig::new()
+        .with_server_auth(auth)
+        .with_supported_versions(vec![ProtocolVersion::TLSv1_3])
+        .with_client_verify(ClientVerifyMode::ClientAuth(
+            ca.certificate_chain().to_vec(),
+        ))
+        .with_signature_schemes(vec![SignatureScheme::ML_DSA_44]);
+    for schemes in [
+        vec![],
+        vec![SignatureScheme::from(0xaaaa_u16)],
+        vec![SignatureScheme::ML_DSA_44; 2],
+    ] {
+        TlsAcceptorData::try_from(&server.clone().with_client_signature_schemes(schemes))
+            .unwrap_err();
+    }
+    for (kind, allowed, succeeds) in [
+        (
+            CertificateKeyKind::MlDsa44,
+            Some(SignatureScheme::ML_DSA_44),
+            true,
+        ),
+        (
+            CertificateKeyKind::MlDsa44,
+            Some(SignatureScheme::ECDSA_NISTP256_SHA256),
+            false,
+        ),
+        (
+            CertificateKeyKind::EcP256,
+            Some(SignatureScheme::ML_DSA_44),
+            false,
+        ),
+        (CertificateKeyKind::EcP256, None, true),
+    ] {
+        let mut request = LeafCertRequest::default();
+        request.config.key_kind = kind;
+        let (mut cert_chain, private_key) = ca.issue_client_leaf(request)?;
+        cert_chain.truncate(1);
+        let client = TlsClientConfig::new()
+            .with_server_name(ServerName::try_from(Host::from_static("localhost"))?)
+            .try_with_server_trust_anchors([anchor.clone()])?
+            .with_client_auth(ClientAuth::Single(ClientAuthData {
+                cert_chain,
+                private_key,
+            }))
+            .with_signature_schemes(vec![SignatureScheme::ML_DSA_44])
+            .with_supported_versions(vec![ProtocolVersion::TLSv1_3]);
+        let mut config = server.clone();
+        if let Some(scheme) = allowed {
+            config = config.with_client_signature_schemes(vec![scheme]);
+        }
+        let acceptor = TlsAcceptorData::try_from(&config)?
+            .into_static_acceptor_builder()?
+            .build();
+        let data = TlsConnectorData::try_from(&client)?;
+        let (a, b) = tokio::io::duplex(65536);
+        let (server_result, client_result) = tokio::join!(
+            accept(&acceptor, a),
+            SslStreamBuilder::new(data.into_ssl()?, b).connect()
+        );
+        if succeeds {
+            let stream = server_result.map_err(|e| e.to_string())?;
+            assert!(stream.ssl().peer_certificate().is_some());
+            client_result.map_err(|e| e.to_string())?;
+        } else {
+            server_result.unwrap_err();
+        }
+    }
+    Ok(())
 }

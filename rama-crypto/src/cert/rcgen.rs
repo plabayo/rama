@@ -57,6 +57,11 @@ fn signature_algorithm(
         CertificateKeyKind::EcP521 => Err(BoxError::from_static_str(
             "EC P-521 key generation requires the aws-lc certificate provider",
         )),
+        CertificateKeyKind::MlDsa44 | CertificateKeyKind::MlDsa65 | CertificateKeyKind::MlDsa87 => {
+            Err(BoxError::from_static_str(
+                "ML-DSA key generation requires the Boring certificate provider",
+            ))
+        }
         CertificateKeyKind::Ed25519 => Ok(&rcgen::PKCS_ED25519),
         CertificateKeyKind::Rsa2048 | CertificateKeyKind::Rsa4096 => Ok(&rcgen::PKCS_RSA_SHA256),
     }

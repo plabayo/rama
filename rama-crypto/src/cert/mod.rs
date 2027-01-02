@@ -247,6 +247,12 @@ pub enum CertificateKeyKind {
     EcP521,
     /// Ed25519 (EdDSA).
     Ed25519,
+    /// ML-DSA-44 (FIPS 204, RFC 9881), available with the Boring provider.
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204, RFC 9881), available with the Boring provider.
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204, RFC 9881), available with the Boring provider.
+    MlDsa87,
 }
 
 /// Configuration for a generated self-signed certificate authority.
