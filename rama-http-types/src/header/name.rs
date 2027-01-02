@@ -590,6 +590,9 @@ standard_headers! {
     /// type of data is actually sent.
     (ContentType, CONTENT_TYPE, b"content-type");
 
+    /// Usage preferences for the message content (IETF AIPREF).
+    (ContentUsage, CONTENT_USAGE, b"content-usage");
+
     /// Contains stored HTTP cookies previously sent by the server with the
     /// Set-Cookie header.
     ///

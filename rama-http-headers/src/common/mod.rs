@@ -6,6 +6,10 @@
 //! strongly-typed theme, the [mime](https://docs.rs/mime) crate
 //! is used, such as `ContentType(pub Mime)`.
 
+use crate::Error;
+use rama_http_types::HeaderValue;
+use rama_utils::collections::smallvec::SmallVec;
+
 //pub use self::accept_charset::AcceptCharset;
 // pub use self::accept_encoding::AcceptEncoding;
 //pub use self::accept_language::AcceptLanguage;
@@ -40,6 +44,7 @@ pub use self::content_security_policy::{
     SourceExpression, SourceList,
 };
 pub use self::content_type::ContentType;
+pub use self::content_usage::{ContentUsage, UsagePreference};
 pub use self::cookie::Cookie;
 pub use self::cross_origin_embedder_policy::{
     CrossOriginEmbedderPolicy, CrossOriginEmbedderPolicyReportOnly, CrossOriginEmbedderPolicyValue,
@@ -145,6 +150,7 @@ mod content_location;
 mod content_range;
 mod content_security_policy;
 mod content_type;
+mod content_usage;
 mod cookie;
 mod cross_origin_embedder_policy;
 mod cross_origin_opener_policy;
@@ -195,3 +201,24 @@ mod vary;
 mod x_content_type_options;
 mod x_frame_options;
 mod x_requested_with;
+
+/// RFC 9651 dictionaries are parsed after combining all field lines, including
+/// empty lines. Borrow the common single-line case.
+fn decode_dictionary<'a, T>(
+    values: &mut impl Iterator<Item = &'a HeaderValue>,
+    parse: impl FnOnce(&[u8]) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let first = values.next().ok_or_else(Error::invalid)?;
+    let Some(second) = values.next() else {
+        return parse(first.as_bytes());
+    };
+    // Short split dictionaries fit inline. A field line can end inside
+    // a structured value, so parse only after joining the lines.
+    let mut combined = SmallVec::<u8, 64>::new();
+    combined.extend(first.as_bytes());
+    for value in std::iter::once(second).chain(values) {
+        combined.extend(b", ");
+        combined.extend(value.as_bytes());
+    }
+    parse(&combined)
+}

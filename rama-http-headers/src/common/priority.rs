@@ -96,16 +96,7 @@ impl TypedHeader for Priority {
 
 impl HeaderDecode for Priority {
     fn decode<'i, I: Iterator<Item = &'i HeaderValue>>(values: &mut I) -> Result<Self, Error> {
-        let first = values.next().ok_or_else(Error::invalid)?;
-        let Some(second) = values.next() else {
-            return Self::parse(first.as_bytes());
-        };
-        let mut combined = Vec::from(first.as_bytes());
-        for value in std::iter::once(second).chain(values) {
-            combined.extend_from_slice(b", ");
-            combined.extend_from_slice(value.as_bytes());
-        }
-        Self::parse(&combined)
+        super::decode_dictionary(values, Self::parse)
     }
 }
 
